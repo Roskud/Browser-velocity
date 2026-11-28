@@ -1,0 +1,324 @@
+//! SQLite storage: connection setup, migrations and the database worker.
+//!
+//! All database access goes through [`Db`], a handle to a dedicated worker
+//! thread that owns the connection. The UI thread never touches the disk for
+//! queries: it either blocks on a (sub-millisecond) [`Db::call`] at well-defined
+//! points such as start-up, or uses [`Db::spawn`] and receives the result
+//! through a callback.
+
+pub mod migrations;
+
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc, Arc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use rusqlite::Connection;
+
+pub use migrations::{migrate, Migration, Schema, GLOBAL_SCHEMA, PROFILE_SCHEMA};
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("database error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("migration {version} ({name}) failed: {source}")]
+    Migration {
+        version: u32,
+        name: &'static str,
+        source: rusqlite::Error,
+    },
+    #[error(
+        "database schema version {found} is newer than this build supports ({supported}); \
+         update Velocity Browser to open this profile"
+    )]
+    SchemaTooNew { found: u32, supported: u32 },
+    #[error("this file is not a Velocity {expected} database")]
+    WrongDatabase { expected: &'static str },
+    #[error("database worker is not running")]
+    Closed,
+    #[error("i/o error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("invalid data: {0}")]
+    Invalid(String),
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// Milliseconds since the Unix epoch. The single timestamp format used in the
+/// database and in messages exchanged with the UI.
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Applies the connection-level settings every Velocity database uses.
+fn configure(conn: &Connection) -> Result<()> {
+    conn.busy_timeout(Duration::from_secs(5))?;
+    // WAL keeps readers and the writer from blocking each other and makes
+    // commits a sequential append; NORMAL sync is durable across application
+    // crashes (and loses at most the last transactions on power failure).
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA foreign_keys = ON;
+         PRAGMA temp_store = MEMORY;
+         PRAGMA cache_size = -4096;",
+    )?;
+    conn.set_prepared_statement_cache_capacity(64);
+    Ok(())
+}
+
+/// Opens (creating if needed) a database file and migrates it.
+pub fn open_connection(path: &Path, schema: &Schema) -> Result<Connection> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut conn = Connection::open(path)?;
+    configure(&conn)?;
+    migrate(&mut conn, schema)?;
+    Ok(conn)
+}
+
+/// Opens a private in-memory database (tests, private windows).
+pub fn open_memory_connection(schema: &Schema) -> Result<Connection> {
+    let mut conn = Connection::open_in_memory()?;
+    conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+    conn.set_prepared_statement_cache_capacity(64);
+    migrate(&mut conn, schema)?;
+    Ok(conn)
+}
+
+type Job = Box<dyn FnOnce(&mut Connection) + Send + 'static>;
+
+/// Counters describing the work done by a database worker.
+#[derive(Debug, Default)]
+pub struct DbStats {
+    jobs: AtomicU64,
+    busy_micros: AtomicU64,
+    max_micros: AtomicU64,
+    slow_jobs: AtomicU64,
+}
+
+/// A point-in-time copy of [`DbStats`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct DbStatsSnapshot {
+    pub jobs: u64,
+    pub busy_micros: u64,
+    pub max_micros: u64,
+    pub slow_jobs: u64,
+}
+
+/// Jobs slower than this are counted as slow (and logged).
+const SLOW_JOB: Duration = Duration::from_millis(50);
+
+impl DbStats {
+    fn record(&self, elapsed: Duration) {
+        let micros = elapsed.as_micros() as u64;
+        self.jobs.fetch_add(1, Ordering::Relaxed);
+        self.busy_micros.fetch_add(micros, Ordering::Relaxed);
+        self.max_micros.fetch_max(micros, Ordering::Relaxed);
+        if elapsed >= SLOW_JOB {
+            self.slow_jobs.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn snapshot(&self) -> DbStatsSnapshot {
+        DbStatsSnapshot {
+            jobs: self.jobs.load(Ordering::Relaxed),
+            busy_micros: self.busy_micros.load(Ordering::Relaxed),
+            max_micros: self.max_micros.load(Ordering::Relaxed),
+            slow_jobs: self.slow_jobs.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Handle to a database worker thread. Cheap to clone; the worker stops when
+/// the last handle is dropped.
+#[derive(Clone)]
+pub struct Db {
+    tx: mpsc::Sender<Job>,
+    stats: Arc<DbStats>,
+    path: Option<Arc<PathBuf>>,
+}
+
+impl std::fmt::Debug for Db {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Db").field("path", &self.path).finish()
+    }
+}
+
+impl Db {
+    /// Opens and migrates the database at `path`, then moves the connection to
+    /// a new worker thread.
+    pub fn open(path: &Path, schema: &Schema) -> Result<Db> {
+        let conn = open_connection(path, schema)?;
+        Ok(Self::start(conn, Some(path.to_path_buf())))
+    }
+
+    /// Opens a migrated in-memory database on a new worker thread.
+    pub fn open_in_memory(schema: &Schema) -> Result<Db> {
+        let conn = open_memory_connection(schema)?;
+        Ok(Self::start(conn, None))
+    }
+
+    fn start(mut conn: Connection, path: Option<PathBuf>) -> Db {
+        let (tx, rx) = mpsc::channel::<Job>();
+        let stats = Arc::new(DbStats::default());
+        let worker_stats = stats.clone();
+        thread::Builder::new()
+            .name("velocity-db".into())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    let started = Instant::now();
+                    job(&mut conn);
+                    let elapsed = started.elapsed();
+                    worker_stats.record(elapsed);
+                    if elapsed >= SLOW_JOB {
+                        tracing::warn!(elapsed_ms = elapsed.as_millis() as u64, "slow database job");
+                    }
+                }
+                // All handles are gone: fold the WAL back into the main file so
+                // the profile directory is left compact.
+                let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            })
+            .expect("failed to spawn database worker thread");
+        Db {
+            tx,
+            stats,
+            path: path.map(Arc::new),
+        }
+    }
+
+    /// File backing this database, if any.
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref().map(|p| p.as_path())
+    }
+
+    pub fn stats(&self) -> DbStatsSnapshot {
+        self.stats.snapshot()
+    }
+
+    /// Runs `f` on the worker and blocks until it returns.
+    pub fn call<T, F>(&self, f: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+    {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(Box::new(move |conn| {
+                let _ = tx.send(f(conn));
+            }))
+            .map_err(|_| Error::Closed)?;
+        rx.recv().map_err(|_| Error::Closed)?
+    }
+
+    /// Runs `f` on the worker and passes its result to `done`, which is
+    /// invoked on the worker thread (typically to post the result back to the
+    /// UI event loop).
+    pub fn spawn<T, F, D>(&self, f: F, done: D)
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+        D: FnOnce(Result<T>) + Send + 'static,
+    {
+        let job: Job = Box::new(move |conn| done(f(conn)));
+        if self.tx.send(job).is_err() {
+            tracing::error!("database worker is gone; dropping job");
+        }
+    }
+
+    /// Fire-and-forget write. Errors are logged.
+    pub fn execute<F>(&self, what: &'static str, f: F)
+    where
+        F: FnOnce(&mut Connection) -> Result<()> + Send + 'static,
+    {
+        self.spawn(f, move |result| {
+            if let Err(err) = result {
+                tracing::error!(%err, what, "database write failed");
+            }
+        });
+    }
+
+    /// Blocks until every job queued so far has run.
+    pub fn flush(&self) {
+        let _ = self.call(|_| Ok(()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn call_runs_on_worker_and_returns_value() {
+        let db = Db::open_in_memory(&PROFILE_SCHEMA).unwrap();
+        let n: i64 = db
+            .call(|conn| Ok(conn.query_row("SELECT COUNT(*) FROM bookmarks", [], |r| r.get(0))?))
+            .unwrap();
+        assert_eq!(n, 2);
+        assert!(db.stats().jobs >= 1);
+    }
+
+    #[test]
+    fn spawn_and_execute_preserve_order() {
+        let db = Db::open_in_memory(&PROFILE_SCHEMA).unwrap();
+        for i in 0..50 {
+            db.execute("insert setting", move |conn| {
+                conn.execute(
+                    "INSERT OR REPLACE INTO settings (key, value) VALUES ('k', ?1)",
+                    [i.to_string()],
+                )?;
+                Ok(())
+            });
+        }
+        let value: String = db
+            .call(|conn| {
+                Ok(conn.query_row("SELECT value FROM settings WHERE key = 'k'", [], |r| r.get(0))?)
+            })
+            .unwrap();
+        assert_eq!(value, "49");
+    }
+
+    #[test]
+    fn file_database_persists_and_uses_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested").join("velocity.db");
+        {
+            let db = Db::open(&path, &PROFILE_SCHEMA).unwrap();
+            let mode: String = db
+                .call(|conn| Ok(conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?))
+                .unwrap();
+            assert_eq!(mode.to_lowercase(), "wal");
+            db.call(|conn| {
+                conn.execute("INSERT INTO settings (key, value) VALUES ('a', '1')", [])?;
+                Ok(())
+            })
+            .unwrap();
+        }
+        let db = Db::open(&path, &PROFILE_SCHEMA).unwrap();
+        let value: String = db
+            .call(|conn| {
+                Ok(conn.query_row("SELECT value FROM settings WHERE key = 'a'", [], |r| r.get(0))?)
+            })
+            .unwrap();
+        assert_eq!(value, "1");
+    }
+
+    #[test]
+    fn errors_propagate_to_caller() {
+        let db = Db::open_in_memory(&PROFILE_SCHEMA).unwrap();
+        let result: Result<()> = db.call(|conn| {
+            conn.execute("INSERT INTO no_such_table VALUES (1)", [])?;
+            Ok(())
+        });
+        assert!(matches!(result, Err(Error::Sqlite(_))));
+    }
+}

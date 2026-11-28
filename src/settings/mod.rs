@@ -1,0 +1,528 @@
+//! Typed, validated, per-profile browser settings.
+//!
+//! Every field of [`Settings`] is stored as one row of the `settings` table
+//! (key = field name, value = JSON). Unknown or malformed rows fall back to
+//! the default for that field, so a damaged value can never prevent start-up.
+
+use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use crate::{
+    proxy::config::{FailoverSettings, ProxyEngine, ProxyMode, RotationSettings},
+    storage,
+};
+
+#[derive(Debug, thiserror::Error)]
+pub enum SettingsError {
+    #[error("unknown setting '{0}'")]
+    UnknownKey(String),
+    #[error("invalid value for '{key}': {reason}")]
+    InvalidValue { key: String, reason: String },
+    #[error(transparent)]
+    Storage(#[from] storage::Error),
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum StartupMode {
+    #[default]
+    NewTab,
+    RestoreSession,
+    Homepage,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Theme {
+    #[default]
+    Dark,
+    Light,
+    System,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Density {
+    #[default]
+    Comfortable,
+    Compact,
+}
+
+/// WebView2 tracking prevention level (Edge's built-in tracker blocking).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TrackingLevel {
+    Off,
+    Basic,
+    #[default]
+    Balanced,
+    Strict,
+}
+
+/// WebRTC IP handling policy. Values mirror Chromium's policy names.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WebRtcPolicy {
+    /// Chromium default; when a proxy is active, Velocity still restricts
+    /// non-proxied UDP while the kill switch is on.
+    #[default]
+    Auto,
+    /// Chromium's unrestricted default in every mode.
+    Default,
+    /// Only the default route's public address is exposed.
+    PublicInterfaceOnly,
+    /// WebRTC may only use TCP through the proxy; no direct UDP.
+    DisableNonProxiedUdp,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct ClearOnExit {
+    pub history: bool,
+    pub downloads: bool,
+    pub cookies: bool,
+    pub cache: bool,
+}
+
+impl ClearOnExit {
+    pub fn any(&self) -> bool {
+        self.history || self.downloads || self.cookies || self.cache
+    }
+}
+
+/// All persisted settings of one profile.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct Settings {
+    // ---- General ---------------------------------------------------------
+    pub startup_mode: StartupMode,
+    pub homepage: String,
+    pub show_home_button: bool,
+    /// Id of a built-in search engine, or "custom".
+    pub search_engine: String,
+    /// Search URL template with `%s` for the query (used when engine = custom).
+    pub custom_search_url: String,
+    /// "auto" (system language) or a UI language code ("en", "ru").
+    pub language: String,
+
+    // ---- Appearance ------------------------------------------------------
+    pub theme: Theme,
+    pub accent: String,
+    pub show_bookmarks_bar: bool,
+    pub native_window_frame: bool,
+    pub density: Density,
+
+    // ---- Tabs ------------------------------------------------------------
+    /// Minutes of inactivity before a background tab is suspended (0 = never).
+    pub tab_sleep_minutes: u32,
+    /// Minutes of inactivity before a background tab is unloaded (0 = never).
+    pub tab_discard_minutes: u32,
+    pub preload_new_tab: bool,
+    pub confirm_close_multiple: bool,
+    pub new_tab_next_to_current: bool,
+
+    // ---- Downloads -------------------------------------------------------
+    /// Empty = the system Downloads folder.
+    pub download_dir: String,
+    pub ask_download_location: bool,
+
+    // ---- Privacy ---------------------------------------------------------
+    pub tracking_prevention: TrackingLevel,
+    pub adblock_enabled: bool,
+    pub webrtc_policy: WebRtcPolicy,
+    pub password_autosave: bool,
+    pub general_autofill: bool,
+    pub block_notification_requests: bool,
+    pub clear_on_exit: ClearOnExit,
+
+    // ---- Proxy -----------------------------------------------------------
+    pub proxy_mode: ProxyMode,
+    pub proxy_active_id: Option<i64>,
+    pub proxy_pac_url: String,
+    /// Mandatory proxy ("kill switch"): never fall back to a direct
+    /// connection when the proxy is unavailable.
+    pub proxy_kill_switch: bool,
+    pub proxy_engine: ProxyEngine,
+    /// Connect to private/LAN addresses directly instead of through the proxy.
+    pub proxy_bypass_lan: bool,
+    pub proxy_rotation: RotationSettings,
+    pub proxy_failover: FailoverSettings,
+    /// HTTPS endpoint used to determine the external IP address.
+    pub proxy_check_url: String,
+
+    // ---- Performance / advanced -------------------------------------------
+    pub hardware_acceleration: bool,
+    pub devtools_enabled: bool,
+    pub file_urls_enabled: bool,
+}
+
+pub const DEFAULT_HOMEPAGE: &str = "velocity://newtab";
+pub const DEFAULT_CHECK_URL: &str = "https://www.cloudflare.com/cdn-cgi/trace";
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            startup_mode: StartupMode::NewTab,
+            homepage: DEFAULT_HOMEPAGE.into(),
+            show_home_button: false,
+            search_engine: "duckduckgo".into(),
+            custom_search_url: String::new(),
+            language: "auto".into(),
+
+            theme: Theme::Dark,
+            accent: "violet".into(),
+            show_bookmarks_bar: false,
+            native_window_frame: false,
+            density: Density::Comfortable,
+
+            tab_sleep_minutes: 15,
+            tab_discard_minutes: 120,
+            preload_new_tab: true,
+            confirm_close_multiple: false,
+            new_tab_next_to_current: false,
+
+            download_dir: String::new(),
+            ask_download_location: false,
+
+            tracking_prevention: TrackingLevel::Balanced,
+            adblock_enabled: true,
+            webrtc_policy: WebRtcPolicy::Auto,
+            password_autosave: false,
+            general_autofill: true,
+            block_notification_requests: false,
+            clear_on_exit: ClearOnExit::default(),
+
+            proxy_mode: ProxyMode::Direct,
+            proxy_active_id: None,
+            proxy_pac_url: String::new(),
+            proxy_kill_switch: false,
+            proxy_engine: ProxyEngine::Auto,
+            proxy_bypass_lan: true,
+            proxy_rotation: RotationSettings::default(),
+            proxy_failover: FailoverSettings::default(),
+            proxy_check_url: DEFAULT_CHECK_URL.into(),
+
+            hardware_acceleration: true,
+            devtools_enabled: true,
+            file_urls_enabled: true,
+        }
+    }
+}
+
+/// Settings baked into the WebView2 environment (browser arguments or
+/// environment options): changing them only takes effect after a restart.
+pub const RESTART_KEYS: &[&str] = &[
+    "hardware_acceleration",
+    "webrtc_policy",
+    "native_window_frame",
+    "tracking_prevention",
+];
+
+pub const ACCENTS: &[&str] = &["violet", "blue", "cyan", "emerald", "amber", "rose"];
+pub const LANGUAGES: &[&str] = &["auto", "en", "ru"];
+
+impl Settings {
+    fn to_map(&self) -> Map<String, Value> {
+        match serde_json::to_value(self) {
+            Ok(Value::Object(map)) => map,
+            _ => Map::new(),
+        }
+    }
+
+    /// Every setting key, in declaration order.
+    pub fn keys() -> Vec<String> {
+        Settings::default().to_map().keys().cloned().collect()
+    }
+
+    /// Loads settings, falling back to the default for any missing or
+    /// malformed key.
+    pub fn load(conn: &Connection) -> storage::Result<Settings> {
+        let mut map = Settings::default().to_map();
+        let mut stmt = conn.prepare_cached("SELECT key, value FROM settings")?;
+        let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (key, raw) = row?;
+            if !map.contains_key(&key) {
+                continue; // not a Settings field (other modules use this table too)
+            }
+            let Ok(value) = serde_json::from_str::<Value>(&raw) else {
+                tracing::warn!(key, "ignoring unparsable setting");
+                continue;
+            };
+            // Accept the stored value only if the whole struct still
+            // deserializes and validates with it.
+            let previous = map.insert(key.clone(), value);
+            let ok = serde_json::from_value::<Settings>(Value::Object(map.clone()))
+                .ok()
+                .map(|s| s.validate().is_ok())
+                .unwrap_or(false);
+            if !ok {
+                tracing::warn!(key, "ignoring invalid stored setting");
+                if let Some(previous) = previous {
+                    map.insert(key, previous);
+                }
+            }
+        }
+        Ok(serde_json::from_value(Value::Object(map)).unwrap_or_default())
+    }
+
+    /// Returns a copy with `key` set to `value`, after type checking and
+    /// validation. Does not persist.
+    pub fn with(&self, key: &str, value: Value) -> Result<Settings, SettingsError> {
+        let mut map = self.to_map();
+        if !map.contains_key(key) {
+            return Err(SettingsError::UnknownKey(key.to_string()));
+        }
+        map.insert(key.to_string(), value);
+        let updated: Settings =
+            serde_json::from_value(Value::Object(map)).map_err(|err| SettingsError::InvalidValue {
+                key: key.to_string(),
+                reason: err.to_string(),
+            })?;
+        updated.validate().map_err(|reason| SettingsError::InvalidValue {
+            key: key.to_string(),
+            reason,
+        })?;
+        Ok(updated)
+    }
+
+    /// JSON value of one key.
+    pub fn get(&self, key: &str) -> Option<Value> {
+        self.to_map().remove(key)
+    }
+
+    /// Persists a single key of `self`.
+    pub fn save_key(&self, conn: &Connection, key: &str) -> Result<(), SettingsError> {
+        let value = self
+            .get(key)
+            .ok_or_else(|| SettingsError::UnknownKey(key.to_string()))?;
+        conn.prepare_cached(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )
+        .and_then(|mut stmt| stmt.execute(params![key, value.to_string()]))
+        .map_err(storage::Error::from)?;
+        Ok(())
+    }
+
+    /// Persists every key.
+    pub fn save_all(&self, conn: &Connection) -> Result<(), SettingsError> {
+        for key in Settings::keys() {
+            self.save_key(conn, &key)?;
+        }
+        Ok(())
+    }
+
+    /// Semantic validation beyond what the types enforce.
+    pub fn validate(&self) -> Result<(), String> {
+        if !ACCENTS.contains(&self.accent.as_str()) {
+            return Err(format!("accent must be one of {ACCENTS:?}"));
+        }
+        if !LANGUAGES.contains(&self.language.as_str()) {
+            return Err(format!("language must be one of {LANGUAGES:?}"));
+        }
+        if self.tab_sleep_minutes > 24 * 60 || self.tab_discard_minutes > 7 * 24 * 60 {
+            return Err("tab timeout is out of range".into());
+        }
+        if self.homepage.len() > 2048 {
+            return Err("homepage is too long".into());
+        }
+        if !self.homepage.is_empty() && !is_allowed_page_url(&self.homepage) {
+            return Err("homepage must be an http(s) or velocity:// URL".into());
+        }
+        if !self.custom_search_url.is_empty() {
+            if !self.custom_search_url.contains("%s") {
+                return Err("search URL must contain %s where the query goes".into());
+            }
+            let probe = self.custom_search_url.replace("%s", "q");
+            if !is_http_url(&probe) {
+                return Err("search URL must be an http(s) URL".into());
+            }
+        }
+        if self.search_engine == "custom" && self.custom_search_url.is_empty() {
+            return Err("a custom search URL is required".into());
+        }
+        if !self.proxy_pac_url.is_empty() && !is_http_url(&self.proxy_pac_url) {
+            return Err("PAC URL must be an http(s) URL".into());
+        }
+        if self.proxy_mode == ProxyMode::Pac && self.proxy_pac_url.is_empty() {
+            return Err("a PAC URL is required for PAC mode".into());
+        }
+        if !self.proxy_check_url.starts_with("https://") || !is_http_url(&self.proxy_check_url) {
+            return Err("the IP check endpoint must be an https:// URL".into());
+        }
+        let rotation = &self.proxy_rotation;
+        if rotation.interval_secs != 0 && rotation.interval_secs < 10 {
+            return Err("rotation interval must be at least 10 seconds".into());
+        }
+        if rotation.schedule.len() > 48 {
+            return Err("too many schedule entries".into());
+        }
+        for entry in &rotation.schedule {
+            if crate::proxy::config::parse_schedule_time(entry).is_none() {
+                return Err(format!("'{entry}' is not a valid HH:MM time"));
+            }
+        }
+        let failover = &self.proxy_failover;
+        if failover.failure_threshold == 0 || failover.failure_threshold > 20 {
+            return Err("failover threshold must be between 1 and 20".into());
+        }
+        if failover.retest_secs < 10 {
+            return Err("failover re-test interval must be at least 10 seconds".into());
+        }
+        if self.download_dir.len() > 1024 {
+            return Err("download folder path is too long".into());
+        }
+        Ok(())
+    }
+
+    /// True when the proxy configuration promises that traffic never leaves
+    /// directly (kill switch active with a proxied mode).
+    pub fn proxy_is_mandatory(&self) -> bool {
+        self.proxy_kill_switch && self.proxy_mode.is_proxied()
+    }
+}
+
+fn is_http_url(value: &str) -> bool {
+    url::Url::parse(value)
+        .map(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some())
+        .unwrap_or(false)
+}
+
+fn is_allowed_page_url(value: &str) -> bool {
+    if let Some(rest) = value.strip_prefix("velocity://") {
+        return !rest.is_empty()
+            && rest
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '/');
+    }
+    is_http_url(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::{open_memory_connection, PROFILE_SCHEMA};
+    use serde_json::json;
+
+    fn conn() -> Connection {
+        open_memory_connection(&PROFILE_SCHEMA).unwrap()
+    }
+
+    #[test]
+    fn defaults_are_valid() {
+        let settings = Settings::default();
+        settings.validate().unwrap();
+        assert_eq!(settings.theme, Theme::Dark);
+        assert_eq!(settings.proxy_mode, ProxyMode::Direct);
+        assert!(!settings.proxy_is_mandatory());
+    }
+
+    #[test]
+    fn load_from_empty_database_gives_defaults() {
+        assert_eq!(Settings::load(&conn()).unwrap(), Settings::default());
+    }
+
+    #[test]
+    fn save_and_reload_single_key() {
+        let conn = conn();
+        let settings = Settings::default()
+            .with("show_bookmarks_bar", json!(true))
+            .unwrap()
+            .with("theme", json!("light"))
+            .unwrap();
+        settings.save_key(&conn, "show_bookmarks_bar").unwrap();
+        settings.save_key(&conn, "theme").unwrap();
+        let loaded = Settings::load(&conn).unwrap();
+        assert!(loaded.show_bookmarks_bar);
+        assert_eq!(loaded.theme, Theme::Light);
+    }
+
+    #[test]
+    fn save_all_roundtrip() {
+        let conn = conn();
+        let mut settings = Settings::default();
+        settings.proxy_rotation.interval_secs = 120;
+        settings.proxy_rotation.schedule = vec!["08:30".into()];
+        settings.clear_on_exit.cookies = true;
+        settings.save_all(&conn).unwrap();
+        assert_eq!(Settings::load(&conn).unwrap(), settings);
+    }
+
+    #[test]
+    fn rejects_unknown_key_and_wrong_type() {
+        let settings = Settings::default();
+        assert!(matches!(
+            settings.with("nope", json!(1)),
+            Err(SettingsError::UnknownKey(_))
+        ));
+        assert!(matches!(
+            settings.with("show_bookmarks_bar", json!("yes")),
+            Err(SettingsError::InvalidValue { .. })
+        ));
+        assert!(matches!(
+            settings.with("theme", json!("neon")),
+            Err(SettingsError::InvalidValue { .. })
+        ));
+    }
+
+    #[test]
+    fn semantic_validation() {
+        let s = Settings::default();
+        assert!(s.with("homepage", json!("javascript:alert(1)")).is_err());
+        assert!(s.with("homepage", json!("https://example.com/")).is_ok());
+        assert!(s.with("homepage", json!("velocity://newtab")).is_ok());
+        assert!(s.with("custom_search_url", json!("https://x.test/?q=")).is_err());
+        assert!(s
+            .with("custom_search_url", json!("https://x.test/?q=%s"))
+            .is_ok());
+        assert!(s.with("search_engine", json!("custom")).is_err());
+        assert!(s.with("proxy_mode", json!("pac")).is_err());
+        assert!(s.with("proxy_check_url", json!("http://insecure.test/")).is_err());
+        assert!(s.with("accent", json!("#ff0000")).is_err());
+        let rot = json!({"interval_secs": 5});
+        assert!(s.with("proxy_rotation", rot).is_err());
+        let rot = json!({"schedule": ["25:00"]});
+        assert!(s.with("proxy_rotation", rot).is_err());
+    }
+
+    #[test]
+    fn invalid_stored_values_fall_back_to_default() {
+        let conn = conn();
+        conn.execute_batch(
+            r#"INSERT INTO settings (key, value) VALUES
+               ('theme', '"neon"'),
+               ('tab_sleep_minutes', '"many"'),
+               ('homepage', '"javascript:alert(1)"'),
+               ('show_home_button', 'true'),
+               ('some_other_module_key', '123'),
+               ('accent', 'not json');"#,
+        )
+        .unwrap();
+        let loaded = Settings::load(&conn).unwrap();
+        let defaults = Settings::default();
+        assert_eq!(loaded.theme, defaults.theme);
+        assert_eq!(loaded.tab_sleep_minutes, defaults.tab_sleep_minutes);
+        assert_eq!(loaded.homepage, defaults.homepage);
+        assert_eq!(loaded.accent, defaults.accent);
+        assert!(loaded.show_home_button);
+    }
+
+    #[test]
+    fn kill_switch_semantics() {
+        let mut s = Settings::default();
+        s.proxy_kill_switch = true;
+        assert!(!s.proxy_is_mandatory(), "direct mode is never 'mandatory proxy'");
+        s.proxy_mode = ProxyMode::Fixed;
+        assert!(s.proxy_is_mandatory());
+    }
+
+    #[test]
+    fn restart_keys_exist() {
+        let keys = Settings::keys();
+        for key in RESTART_KEYS {
+            assert!(keys.iter().any(|k| k == key), "{key} is not a setting");
+        }
+    }
+}

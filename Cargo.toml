@@ -1,0 +1,101 @@
+[package]
+name = "velocity-browser"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Velocity Browser - a fast, privacy-focused Windows browser built on WebView2"
+authors = ["Velocity Browser contributors"]
+publish = false
+build = "build.rs"
+default-run = "velocity"
+
+[lib]
+name = "velocity_browser"
+path = "src/lib.rs"
+
+[[bin]]
+name = "velocity"
+path = "src/main.rs"
+
+[features]
+default = []
+# Development-only shell for Linux (WebKitGTK through wry). It exists so the
+# cross-platform parts of the browser shell can be exercised without Windows.
+# It is NOT a supported end-user configuration.
+linux-dev-shell = ["dep:wry", "dep:tao", "dep:gtk"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.43", features = ["bundled"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-platform-verifier = "0.6"
+tracing = { version = "0.1", default-features = false, features = ["std", "attributes"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt", "ansi", "registry"] }
+url = "2"
+idna = "1"
+base64 = "0.22"
+zeroize = "1"
+getrandom = "0.3"
+thiserror = "2"
+
+[target.'cfg(windows)'.dependencies]
+wry = { version = "0.58", default-features = false, features = ["os-webview", "devtools"] }
+tao = { version = "0.38", default-features = false, features = ["rwh_06"] }
+webview2-com = "0.39"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_WinRT",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(not(windows))'.dependencies]
+wry = { version = "0.58", optional = true, features = ["devtools"] }
+tao = { version = "0.38", optional = true }
+gtk = { version = "0.19", optional = true }
+
+[build-dependencies]
+winresource = "0.1"
+
+[dev-dependencies]
+tempfile = "3"
+rcgen = "0.14"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+debug = false
+
+# Faster optimized builds for local smoke runs and CI test passes.
+[profile.fastrel]
+inherits = "release"
+lto = "thin"
+codegen-units = 16
+strip = false
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 1

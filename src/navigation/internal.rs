@@ -1,0 +1,501 @@
+//! Internal pages and the mapping between the three URL forms they have:
+//!
+//! * the **display URL** shown to the user: `velocity://settings/privacy`
+//! * the **platform URL** actually loaded in the WebView, which depends on how
+//!   wry exposes custom protocols:
+//!   `https://velocity-internal.localhost/pages/settings.html#privacy` on
+//!   Windows and `velocity-internal://localhost/pages/settings.html#privacy`
+//!   elsewhere
+//! * the **asset path** inside the embedded UI bundle: `pages/settings.html`
+//!
+//! The origin check in [`classify_origin`] is the root of the IPC trust
+//! decision, so it compares scheme, host and port exactly.
+
+use serde::Serialize;
+
+/// wry custom-protocol name for internal pages shown inside tabs.
+///
+/// wry maps a custom protocol `name` to `https://name.<host>` on Windows and
+/// intercepts every URL starting with `https://name.`, so a short label such
+/// as `velocity` would hijack real sites like `velocity.example.com`. The
+/// label is deliberately unusual, and [`classify_origin`] only trusts the
+/// exact `.localhost` host.
+pub const INTERNAL_PROTOCOL: &str = "velocity-internal";
+/// wry custom-protocol name for the trusted browser UI (toolbar, popups).
+pub const UI_PROTOCOL: &str = "velocity-ui";
+
+/// How custom-protocol URLs look on the current platform.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UrlFlavor {
+    /// `https://<protocol>.localhost/...` (WebView2).
+    HttpsLocalhost,
+    /// `<protocol>://localhost/...` (WebKit).
+    CustomScheme,
+}
+
+impl UrlFlavor {
+    pub const fn current() -> UrlFlavor {
+        if cfg!(windows) {
+            UrlFlavor::HttpsLocalhost
+        } else {
+            UrlFlavor::CustomScheme
+        }
+    }
+
+    /// Origin (no trailing slash) of a custom protocol in this flavor.
+    pub fn origin(self, protocol: &str) -> String {
+        match self {
+            UrlFlavor::HttpsLocalhost => format!("https://{protocol}.localhost"),
+            UrlFlavor::CustomScheme => format!("{protocol}://localhost"),
+        }
+    }
+}
+
+/// Pages served under `velocity://`.
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum InternalPage {
+    NewTab,
+    Settings,
+    History,
+    Bookmarks,
+    Downloads,
+    Proxy,
+    Privacy,
+    Performance,
+    Profiles,
+    About,
+    Error,
+}
+
+impl InternalPage {
+    pub const ALL: [InternalPage; 11] = [
+        InternalPage::NewTab,
+        InternalPage::Settings,
+        InternalPage::History,
+        InternalPage::Bookmarks,
+        InternalPage::Downloads,
+        InternalPage::Proxy,
+        InternalPage::Privacy,
+        InternalPage::Performance,
+        InternalPage::Profiles,
+        InternalPage::About,
+        InternalPage::Error,
+    ];
+
+    pub const fn slug(self) -> &'static str {
+        match self {
+            InternalPage::NewTab => "newtab",
+            InternalPage::Settings => "settings",
+            InternalPage::History => "history",
+            InternalPage::Bookmarks => "bookmarks",
+            InternalPage::Downloads => "downloads",
+            InternalPage::Proxy => "proxy",
+            InternalPage::Privacy => "privacy",
+            InternalPage::Performance => "performance",
+            InternalPage::Profiles => "profiles",
+            InternalPage::About => "about",
+            InternalPage::Error => "error",
+        }
+    }
+
+    pub fn from_slug(slug: &str) -> Option<InternalPage> {
+        InternalPage::ALL.into_iter().find(|p| p.slug() == slug)
+    }
+
+    /// English fallback title (the page sets its localized title itself).
+    pub const fn default_title(self) -> &'static str {
+        match self {
+            InternalPage::NewTab => "New Tab",
+            InternalPage::Settings => "Settings",
+            InternalPage::History => "History",
+            InternalPage::Bookmarks => "Bookmarks",
+            InternalPage::Downloads => "Downloads",
+            InternalPage::Proxy => "Proxy Manager",
+            InternalPage::Privacy => "Privacy & Security",
+            InternalPage::Performance => "Performance",
+            InternalPage::Profiles => "Profiles",
+            InternalPage::About => "About Velocity",
+            InternalPage::Error => "Page unavailable",
+        }
+    }
+
+    /// Path of the page inside the embedded UI bundle.
+    pub fn asset_path(self) -> String {
+        format!("pages/{}.html", self.slug())
+    }
+
+    /// May the user navigate here by typing the address? The error page is
+    /// only ever shown by the browser itself.
+    pub const fn user_navigable(self) -> bool {
+        !matches!(self, InternalPage::Error)
+    }
+
+    /// Display URL of the page without a section.
+    pub fn display_url(self) -> String {
+        format!("velocity://{}", self.slug())
+    }
+}
+
+fn valid_section(section: &str) -> bool {
+    section.len() <= 64
+        && section
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// Parses a display URL (`velocity://page[/section][?query]`).
+/// Returns the page and its section (may be empty). The scheme is matched
+/// case-insensitively; anything unexpected yields `None`.
+pub fn parse_display(url: &str) -> Option<(InternalPage, String)> {
+    let rest = strip_prefix_ci(url.trim(), "velocity://")?;
+    let rest = rest.split(['?', '#']).next().unwrap_or("");
+    let rest = rest.trim_end_matches('/');
+    let (slug, section) = match rest.split_once('/') {
+        Some((slug, section)) => (slug, section),
+        None => (rest, ""),
+    };
+    let page = InternalPage::from_slug(&slug.to_ascii_lowercase())?;
+    if !valid_section(section) {
+        return None;
+    }
+    Some((page, section.to_string()))
+}
+
+fn strip_prefix_ci<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = value.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| &value[prefix.len()..])
+}
+
+/// Platform URL to load for a page, optionally with a section and a query
+/// string (`query` without the leading `?`).
+pub fn platform_url(flavor: UrlFlavor, page: InternalPage, section: &str, query: &str) -> String {
+    let mut url = format!("{}/{}", flavor.origin(INTERNAL_PROTOCOL), page.asset_path());
+    if !query.is_empty() {
+        url.push('?');
+        url.push_str(query);
+    }
+    if !section.is_empty() && valid_section(section) {
+        url.push('#');
+        url.push_str(section);
+    }
+    url
+}
+
+/// Converts a display URL to the platform URL, if it names an internal page.
+pub fn display_to_platform(flavor: UrlFlavor, display: &str) -> Option<String> {
+    let (page, section) = parse_display(display)?;
+    Some(platform_url(flavor, page, &section, ""))
+}
+
+/// Who a URL belongs to, for trust decisions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OriginKind {
+    /// The trusted browser UI bundle (toolbar, popups).
+    Ui,
+    /// An internal page (with the page, if the path names one).
+    Internal(Option<InternalPage>),
+    /// Anything else: the open web, files, blank pages.
+    Web,
+}
+
+/// Splits a platform URL into (origin, path, query, fragment) when it belongs
+/// to `protocol` in the given flavor. The comparison is exact: scheme, host
+/// and (absent) port must match, so `https://velocity-internal.localhost.evil`
+/// or `https://velocity-internal.localhost:8080` are not accepted.
+fn split_protocol_url<'a>(
+    flavor: UrlFlavor,
+    protocol: &str,
+    url: &'a str,
+) -> Option<(&'a str, &'a str, &'a str)> {
+    let origin = flavor.origin(protocol);
+    let head = url.get(..origin.len())?;
+    if !head.eq_ignore_ascii_case(&origin) {
+        return None;
+    }
+    let rest = &url[origin.len()..];
+    // The origin must end exactly here: next char starts the path (or nothing).
+    if !(rest.is_empty() || rest.starts_with('/') || rest.starts_with('?') || rest.starts_with('#')) {
+        return None;
+    }
+    let (before_fragment, fragment) = match rest.split_once('#') {
+        Some((a, b)) => (a, b),
+        None => (rest, ""),
+    };
+    let (path, query) = match before_fragment.split_once('?') {
+        Some((a, b)) => (a, b),
+        None => (before_fragment, ""),
+    };
+    Some((path, query, fragment))
+}
+
+/// Classifies the origin of a URL reported by the WebView.
+pub fn classify_origin(flavor: UrlFlavor, url: &str) -> OriginKind {
+    if split_protocol_url(flavor, UI_PROTOCOL, url).is_some() {
+        return OriginKind::Ui;
+    }
+    if let Some((path, _, _)) = split_protocol_url(flavor, INTERNAL_PROTOCOL, url) {
+        let page = path
+            .strip_prefix("/pages/")
+            .and_then(|p| p.strip_suffix(".html"))
+            .and_then(InternalPage::from_slug);
+        return OriginKind::Internal(page);
+    }
+    OriginKind::Web
+}
+
+/// True if `url` is on the internal-pages origin.
+pub fn is_internal_platform_url(flavor: UrlFlavor, url: &str) -> bool {
+    matches!(classify_origin(flavor, url), OriginKind::Internal(_))
+}
+
+/// Asset path (inside the UI bundle) requested by a custom-protocol URL, e.g.
+/// `velocity-internal://localhost/pages/settings.html?x` -> `pages/settings.html`.
+///
+/// wry hands custom-protocol requests to the handler in `protocol://host/path`
+/// form on every platform. Only the `localhost` host is served; see
+/// [`INTERNAL_PROTOCOL`] for why other hosts can reach the handler at all.
+pub fn asset_path_of_request(protocol: &str, request_uri: &str) -> Option<String> {
+    let rest = request_uri.strip_prefix(protocol)?.strip_prefix("://")?;
+    let (authority, path) = match rest.find(['/', '?', '#']) {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+    if !authority.eq_ignore_ascii_case("localhost") {
+        return None;
+    }
+    let path = path.split(['?', '#']).next().unwrap_or("");
+    let path = path.trim_start_matches('/');
+    if path.is_empty() {
+        return None;
+    }
+    // Only plain relative paths: the bundle lookup is an exact table match,
+    // this just rejects obviously hostile input early.
+    let ok = path.split('/').all(|part| {
+        !part.is_empty()
+            && part != "."
+            && part != ".."
+            && part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    });
+    ok.then(|| path.to_string())
+}
+
+/// A failed navigation encoded in the error page's query string.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ErrorPageInfo {
+    /// The URL that failed to load (what the address bar keeps showing).
+    pub failed_url: String,
+    /// Stable error kind identifier (see `NavErrorKind::code`).
+    pub code: String,
+}
+
+/// Platform URL of the error page for a failed navigation.
+pub fn error_page_url(flavor: UrlFlavor, failed_url: &str, code: &str, detail: &str) -> String {
+    let query: String = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("url", failed_url)
+        .append_pair("code", code)
+        .append_pair("detail", detail)
+        .finish();
+    platform_url(flavor, InternalPage::Error, "", &query)
+}
+
+/// Extracts the failed navigation from an error-page platform URL.
+pub fn parse_error_page_url(flavor: UrlFlavor, url: &str) -> Option<ErrorPageInfo> {
+    let (path, query, _) = split_protocol_url(flavor, INTERNAL_PROTOCOL, url)?;
+    if path != format!("/{}", InternalPage::Error.asset_path()) {
+        return None;
+    }
+    let mut failed_url = None;
+    let mut code = String::new();
+    for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+        match key.as_ref() {
+            "url" => failed_url = Some(value.into_owned()),
+            "code" => code = value.into_owned(),
+            _ => {}
+        }
+    }
+    Some(ErrorPageInfo {
+        failed_url: failed_url?,
+        code,
+    })
+}
+
+/// Converts a platform URL back to what the user should see. Web URLs are
+/// returned unchanged; the error page shows the URL that failed.
+pub fn platform_to_display(flavor: UrlFlavor, url: &str) -> String {
+    if let Some(info) = parse_error_page_url(flavor, url) {
+        return info.failed_url;
+    }
+    let Some((path, _query, fragment)) = split_protocol_url(flavor, INTERNAL_PROTOCOL, url) else {
+        return url.to_string();
+    };
+    let page = path
+        .strip_prefix("/pages/")
+        .and_then(|p| p.strip_suffix(".html"))
+        .and_then(InternalPage::from_slug);
+    match page {
+        Some(page) if !fragment.is_empty() && valid_section(fragment) => {
+            format!("{}/{}", page.display_url(), fragment)
+        }
+        Some(page) => page.display_url(),
+        None => "velocity://newtab".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WIN: UrlFlavor = UrlFlavor::HttpsLocalhost;
+    const KIT: UrlFlavor = UrlFlavor::CustomScheme;
+
+    #[test]
+    fn slugs_roundtrip() {
+        for page in InternalPage::ALL {
+            assert_eq!(InternalPage::from_slug(page.slug()), Some(page));
+        }
+        assert_eq!(InternalPage::from_slug("nope"), None);
+    }
+
+    #[test]
+    fn parses_display_urls() {
+        assert_eq!(
+            parse_display("velocity://settings"),
+            Some((InternalPage::Settings, String::new()))
+        );
+        assert_eq!(
+            parse_display("VELOCITY://Settings/privacy"),
+            Some((InternalPage::Settings, "privacy".into()))
+        );
+        assert_eq!(
+            parse_display("velocity://proxy/?x=1"),
+            Some((InternalPage::Proxy, String::new()))
+        );
+        assert_eq!(parse_display("velocity://unknown"), None);
+        assert_eq!(parse_display("velocity://settings/../x"), None);
+        assert_eq!(parse_display("velocity://settings/a/b"), None);
+        assert_eq!(parse_display("https://example.com"), None);
+        assert_eq!(parse_display("velocity:"), None);
+    }
+
+    #[test]
+    fn platform_urls_per_flavor() {
+        assert_eq!(
+            display_to_platform(WIN, "velocity://settings/privacy").unwrap(),
+            "https://velocity-internal.localhost/pages/settings.html#privacy"
+        );
+        assert_eq!(
+            display_to_platform(KIT, "velocity://newtab").unwrap(),
+            "velocity-internal://localhost/pages/newtab.html"
+        );
+    }
+
+    #[test]
+    fn display_roundtrip() {
+        for flavor in [WIN, KIT] {
+            for page in InternalPage::ALL {
+                if page == InternalPage::Error {
+                    continue;
+                }
+                let platform = platform_url(flavor, page, "", "");
+                assert_eq!(platform_to_display(flavor, &platform), page.display_url());
+            }
+            let platform = platform_url(flavor, InternalPage::Settings, "proxy", "");
+            assert_eq!(platform_to_display(flavor, &platform), "velocity://settings/proxy");
+        }
+        assert_eq!(
+            platform_to_display(WIN, "https://example.com/a?b#c"),
+            "https://example.com/a?b#c"
+        );
+    }
+
+    #[test]
+    fn origin_classification_is_exact() {
+        assert_eq!(
+            classify_origin(WIN, "https://velocity-ui.localhost/chrome.html"),
+            OriginKind::Ui
+        );
+        assert_eq!(
+            classify_origin(WIN, "https://velocity-internal.localhost/pages/history.html?x=1"),
+            OriginKind::Internal(Some(InternalPage::History))
+        );
+        assert_eq!(
+            classify_origin(WIN, "https://velocity-internal.localhost/other.js"),
+            OriginKind::Internal(None)
+        );
+        // Look-alike hosts, ports, schemes and userinfo tricks are the open web.
+        for hostile in [
+            "https://velocity-internal.localhost.evil.com/pages/settings.html",
+            "https://velocity-internal.localhost:8443/pages/settings.html",
+            "http://velocity-internal.localhost/pages/settings.html",
+            "https://velocity-internal.evil.com/pages/settings.html",
+            "https://velocity-internal.localhost@evil.com/pages/settings.html",
+            "https://evil.com/https://velocity-internal.localhost/pages/settings.html",
+            "https://velocity-ui.localhost.evil.com/chrome.html",
+            "https://xvelocity-ui.localhost/chrome.html",
+            "velocity-internal://localhost/pages/settings.html",
+            "about:blank",
+            "",
+        ] {
+            assert_eq!(classify_origin(WIN, hostile), OriginKind::Web, "{hostile}");
+        }
+        assert_eq!(
+            classify_origin(KIT, "velocity-internal://localhost/pages/settings.html"),
+            OriginKind::Internal(Some(InternalPage::Settings))
+        );
+        assert_eq!(
+            classify_origin(KIT, "velocity-internal://localhost.evil/pages/settings.html"),
+            OriginKind::Web
+        );
+        assert_eq!(
+            classify_origin(KIT, "https://velocity-internal.localhost/pages/settings.html"),
+            OriginKind::Web
+        );
+    }
+
+    #[test]
+    fn request_asset_paths() {
+        assert_eq!(
+            asset_path_of_request(INTERNAL_PROTOCOL, "velocity-internal://localhost/pages/newtab.html?x#y"),
+            Some("pages/newtab.html".into())
+        );
+        assert_eq!(
+            asset_path_of_request(UI_PROTOCOL, "velocity-ui://localhost/js/chrome.js"),
+            Some("js/chrome.js".into())
+        );
+        // Hosts other than localhost (real sites whose first label collides
+        // with the protocol name) are never served.
+        assert_eq!(
+            asset_path_of_request(INTERNAL_PROTOCOL, "velocity-internal://evil.com/pages/newtab.html"),
+            None
+        );
+        for hostile in [
+            "velocity-internal://localhost/../secret",
+            "velocity-internal://localhost/pages/../../x",
+            "velocity-internal://localhost/pages//x",
+            "velocity-internal://localhost/",
+            "velocity-internal://localhost",
+            "velocity-internal://localhost/a%2f..%2fb",
+            "velocity-internal://localhost/C:\\windows",
+            "other://localhost/pages/newtab.html",
+        ] {
+            assert_eq!(asset_path_of_request(INTERNAL_PROTOCOL, hostile), None, "{hostile}");
+        }
+    }
+
+    #[test]
+    fn error_page_roundtrip() {
+        let failed = "https://example.com/a?b=1&c=<script>#frag";
+        let url = error_page_url(WIN, failed, "dns", "ERR_NAME_NOT_RESOLVED");
+        assert!(url.starts_with("https://velocity-internal.localhost/pages/error.html?"));
+        let info = parse_error_page_url(WIN, &url).unwrap();
+        assert_eq!(info.failed_url, failed);
+        assert_eq!(info.code, "dns");
+        assert_eq!(platform_to_display(WIN, &url), failed);
+        assert_eq!(parse_error_page_url(WIN, "https://example.com/pages/error.html?url=x"), None);
+        assert!(!InternalPage::Error.user_navigable());
+    }
+}

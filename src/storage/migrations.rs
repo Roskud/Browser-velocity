@@ -1,0 +1,384 @@
+//! Schema migrations.
+//!
+//! Each database carries its schema version in `PRAGMA user_version`.
+//! Migrations are append-only: never edit a released migration, add a new one.
+//! Every migration runs inside its own transaction, so a failed upgrade leaves
+//! the database at the last fully applied version.
+
+use rusqlite::Connection;
+
+use super::{Error, Result};
+
+/// One schema step. `version` values must be contiguous and start at 1.
+pub struct Migration {
+    pub version: u32,
+    pub name: &'static str,
+    pub sql: &'static str,
+}
+
+/// A database kind: its identity (`PRAGMA application_id`) and its migrations.
+/// The identity stops one kind of database from being opened as another.
+pub struct Schema {
+    pub name: &'static str,
+    pub application_id: i32,
+    pub migrations: &'static [Migration],
+}
+
+/// Per-profile database (`profiles/<id>/velocity.db`).
+pub const PROFILE_SCHEMA: Schema = Schema {
+    name: "profile",
+    application_id: 0x5645_4C50, // "VELP"
+    migrations: PROFILE_MIGRATIONS,
+};
+
+/// Installation-wide database (`global.db`).
+pub const GLOBAL_SCHEMA: Schema = Schema {
+    name: "global",
+    application_id: 0x5645_4C47, // "VELG"
+    migrations: GLOBAL_MIGRATIONS,
+};
+
+/// Schema of the per-profile database (`profiles/<id>/velocity.db`).
+pub const PROFILE_MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "initial profile schema",
+        sql: r#"
+CREATE TABLE settings (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+) WITHOUT ROWID;
+
+CREATE TABLE history_urls (
+    id          INTEGER PRIMARY KEY,
+    url         TEXT NOT NULL UNIQUE,
+    title       TEXT NOT NULL DEFAULT '',
+    host        TEXT NOT NULL DEFAULT '',
+    visit_count INTEGER NOT NULL DEFAULT 0,
+    typed_count INTEGER NOT NULL DEFAULT 0,
+    last_visit  INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX history_urls_last_visit ON history_urls(last_visit DESC);
+CREATE INDEX history_urls_host ON history_urls(host);
+
+CREATE TABLE history_visits (
+    id         INTEGER PRIMARY KEY,
+    url_id     INTEGER NOT NULL REFERENCES history_urls(id) ON DELETE CASCADE,
+    visit_time INTEGER NOT NULL,
+    transition INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX history_visits_time ON history_visits(visit_time DESC);
+CREATE INDEX history_visits_url ON history_visits(url_id);
+
+CREATE TABLE bookmarks (
+    id         INTEGER PRIMARY KEY,
+    parent_id  INTEGER REFERENCES bookmarks(id) ON DELETE CASCADE,
+    position   INTEGER NOT NULL DEFAULT 0,
+    is_folder  INTEGER NOT NULL DEFAULT 0,
+    title      TEXT NOT NULL DEFAULT '',
+    url        TEXT,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX bookmarks_parent ON bookmarks(parent_id, position);
+CREATE INDEX bookmarks_url ON bookmarks(url);
+INSERT INTO bookmarks (id, parent_id, position, is_folder, title, created_at)
+    VALUES (1, NULL, 0, 1, 'Bookmarks bar', 0), (2, NULL, 1, 1, 'Other bookmarks', 0);
+
+CREATE TABLE downloads (
+    id             INTEGER PRIMARY KEY,
+    url            TEXT NOT NULL,
+    path           TEXT NOT NULL,
+    mime           TEXT NOT NULL DEFAULT '',
+    total_bytes    INTEGER NOT NULL DEFAULT -1,
+    received_bytes INTEGER NOT NULL DEFAULT 0,
+    state          TEXT NOT NULL,
+    danger         TEXT NOT NULL DEFAULT 'safe',
+    error          TEXT,
+    started_at     INTEGER NOT NULL,
+    ended_at       INTEGER
+);
+CREATE INDEX downloads_started ON downloads(started_at DESC);
+
+CREATE TABLE sessions (
+    kind       TEXT PRIMARY KEY,
+    data       TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+) WITHOUT ROWID;
+
+CREATE TABLE closed_tabs (
+    id        INTEGER PRIMARY KEY,
+    data      TEXT NOT NULL,
+    closed_at INTEGER NOT NULL
+);
+
+CREATE TABLE proxies (
+    id         INTEGER PRIMARY KEY,
+    name       TEXT NOT NULL,
+    scheme     TEXT NOT NULL,
+    host       TEXT NOT NULL,
+    port       INTEGER NOT NULL,
+    username   TEXT,
+    -- Password protected by the OS vault (DPAPI on Windows). Never plaintext.
+    secret     BLOB,
+    group_name TEXT NOT NULL DEFAULT '',
+    favorite   INTEGER NOT NULL DEFAULT 0,
+    notes      TEXT NOT NULL DEFAULT '',
+    position   INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    last_check TEXT
+);
+CREATE INDEX proxies_group ON proxies(group_name, position);
+
+CREATE TABLE proxy_checks (
+    id         INTEGER PRIMARY KEY,
+    proxy_id   INTEGER NOT NULL REFERENCES proxies(id) ON DELETE CASCADE,
+    checked_at INTEGER NOT NULL,
+    data       TEXT NOT NULL
+);
+CREATE INDEX proxy_checks_proxy ON proxy_checks(proxy_id, checked_at DESC);
+
+CREATE TABLE proxy_rules (
+    id       INTEGER PRIMARY KEY,
+    position INTEGER NOT NULL DEFAULT 0,
+    pattern  TEXT NOT NULL,
+    action   TEXT NOT NULL,
+    proxy_id INTEGER REFERENCES proxies(id) ON DELETE CASCADE,
+    enabled  INTEGER NOT NULL DEFAULT 1,
+    note     TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX proxy_rules_position ON proxy_rules(position);
+
+CREATE TABLE site_permissions (
+    origin     TEXT NOT NULL,
+    kind       TEXT NOT NULL,
+    decision   TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (origin, kind)
+) WITHOUT ROWID;
+
+CREATE TABLE site_settings (
+    host  TEXT NOT NULL,
+    key   TEXT NOT NULL,
+    value TEXT NOT NULL,
+    PRIMARY KEY (host, key)
+) WITHOUT ROWID;
+
+CREATE TABLE favicons (
+    host       TEXT PRIMARY KEY,
+    data       TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+) WITHOUT ROWID;
+
+CREATE TABLE filter_lists (
+    id         INTEGER PRIMARY KEY,
+    name       TEXT NOT NULL,
+    url        TEXT NOT NULL UNIQUE,
+    enabled    INTEGER NOT NULL DEFAULT 1,
+    updated_at INTEGER,
+    rule_count INTEGER NOT NULL DEFAULT 0,
+    license    TEXT NOT NULL DEFAULT ''
+);
+"#,
+    },
+];
+
+/// Schema of the installation-wide database (`global.db`).
+pub const GLOBAL_MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    name: "initial global schema",
+    sql: r#"
+CREATE TABLE profiles (
+    id         TEXT PRIMARY KEY,
+    name       TEXT NOT NULL,
+    color      TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    last_used  INTEGER NOT NULL DEFAULT 0,
+    position   INTEGER NOT NULL DEFAULT 0
+) WITHOUT ROWID;
+
+CREATE TABLE global_settings (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+) WITHOUT ROWID;
+
+CREATE TABLE launches (
+    id         INTEGER PRIMARY KEY,
+    started_at INTEGER NOT NULL,
+    version    TEXT NOT NULL,
+    profile    TEXT NOT NULL DEFAULT '',
+    data       TEXT NOT NULL
+);
+CREATE INDEX launches_started ON launches(started_at DESC);
+"#,
+}];
+
+/// Current schema version of a connection.
+pub fn schema_version(conn: &Connection) -> Result<u32> {
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    Ok(version.max(0) as u32)
+}
+
+/// Brings `conn` up to the newest version of `schema`.
+///
+/// Returns the number of migrations that were applied. A database written by
+/// a newer build (higher `user_version`) is refused instead of being opened
+/// with a schema this build does not understand, and so is a database of a
+/// different kind.
+pub fn migrate(conn: &mut Connection, schema: &Schema) -> Result<u32> {
+    let migrations = schema.migrations;
+    debug_assert!(
+        migrations
+            .iter()
+            .enumerate()
+            .all(|(i, m)| m.version as usize == i + 1),
+        "migration versions must be contiguous and start at 1"
+    );
+    let latest = migrations.last().map(|m| m.version).unwrap_or(0);
+    let current = schema_version(conn)?;
+    let application_id: i32 = conn.query_row("PRAGMA application_id", [], |row| row.get(0))?;
+    if application_id == 0 && current == 0 {
+        // Fresh file: claim it. PRAGMA does not accept bound parameters; the
+        // value is a compile-time constant.
+        conn.execute_batch(&format!(
+            "PRAGMA application_id = {}",
+            schema.application_id
+        ))?;
+    } else if application_id != schema.application_id {
+        return Err(Error::WrongDatabase {
+            expected: schema.name,
+        });
+    }
+    if current > latest {
+        return Err(Error::SchemaTooNew {
+            found: current,
+            supported: latest,
+        });
+    }
+    let mut applied = 0;
+    for migration in migrations.iter().filter(|m| m.version > current) {
+        let tx = conn.transaction()?;
+        tx.execute_batch(migration.sql)
+            .map_err(|source| Error::Migration {
+                version: migration.version,
+                name: migration.name,
+                source,
+            })?;
+        tx.execute_batch(&format!("PRAGMA user_version = {}", migration.version))?;
+        tx.commit()?;
+        applied += 1;
+        tracing::info!(
+            version = migration.version,
+            name = migration.name,
+            "applied database migration"
+        );
+    }
+    Ok(applied)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fresh_database_reaches_latest_version() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        let applied = migrate(&mut conn, &PROFILE_SCHEMA).unwrap();
+        assert_eq!(applied as usize, PROFILE_MIGRATIONS.len());
+        assert_eq!(
+            schema_version(&conn).unwrap(),
+            PROFILE_MIGRATIONS.last().unwrap().version
+        );
+        // Root bookmark folders are seeded by the schema.
+        let roots: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM bookmarks WHERE parent_id IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(roots, 2);
+    }
+
+    #[test]
+    fn migrate_is_idempotent() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate(&mut conn, &PROFILE_SCHEMA).unwrap();
+        assert_eq!(migrate(&mut conn, &PROFILE_SCHEMA).unwrap(), 0);
+        // A profile database is not a global database.
+        assert!(matches!(
+            migrate(&mut conn, &GLOBAL_SCHEMA),
+            Err(Error::WrongDatabase { .. })
+        ));
+    }
+
+    #[test]
+    fn newer_database_is_refused() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate(&mut conn, &PROFILE_SCHEMA).unwrap();
+        conn.execute_batch("PRAGMA user_version = 9999").unwrap();
+        match migrate(&mut conn, &PROFILE_SCHEMA) {
+            Err(Error::SchemaTooNew { found, .. }) => assert_eq!(found, 9999),
+            other => panic!("expected SchemaTooNew, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn failed_migration_rolls_back() {
+        const BROKEN_STEPS: &[Migration] = &[
+            Migration {
+                version: 1,
+                name: "ok",
+                sql: "CREATE TABLE a (x INTEGER);",
+            },
+            Migration {
+                version: 2,
+                name: "broken",
+                sql: "CREATE TABLE b (x INTEGER); THIS IS NOT SQL;",
+            },
+        ];
+        const BROKEN: Schema = Schema {
+            name: "broken",
+            application_id: 42,
+            migrations: BROKEN_STEPS,
+        };
+        let mut conn = Connection::open_in_memory().unwrap();
+        assert!(matches!(
+            migrate(&mut conn, &BROKEN),
+            Err(Error::Migration { version: 2, .. })
+        ));
+        assert_eq!(schema_version(&conn).unwrap(), 1);
+        // Table `b` from the failed step must not exist.
+        let exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name = 'b'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(exists, 0);
+    }
+
+    #[test]
+    fn foreign_sqlite_file_is_refused() {
+        // Some other application's database (non-zero user_version, no id).
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE t (x); PRAGMA user_version = 1;")
+            .unwrap();
+        assert!(matches!(
+            migrate(&mut conn, &PROFILE_SCHEMA),
+            Err(Error::WrongDatabase { .. })
+        ));
+    }
+
+    #[test]
+    fn global_schema_applies() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate(&mut conn, &GLOBAL_SCHEMA).unwrap();
+        conn.execute(
+            "INSERT INTO profiles (id, name, color, created_at) VALUES ('p', 'P', '#fff', 1)",
+            [],
+        )
+        .unwrap();
+    }
+}
