@@ -1,0 +1,93 @@
+/* velocity://error */
+.page-error #app {
+  display: block;
+  overflow-y: auto;
+}
+.err {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 12px;
+  max-width: 600px;
+  margin: 0 auto;
+  padding: 16vh 28px 48px;
+}
+.err-icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 56px;
+  height: 56px;
+  margin-bottom: 8px;
+  border-radius: 18px;
+  background: var(--bg-2);
+  border: 1px solid var(--line);
+  color: var(--text-2);
+}
+.err-icon .icon {
+  width: 26px;
+  height: 26px;
+  stroke-width: 1.5;
+}
+.err h1 {
+  font-size: 24px;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+}
+.err-host {
+  color: var(--accent);
+  font-weight: 600;
+  word-break: break-all;
+}
+.err-text {
+  color: var(--text-2);
+  line-height: 1.6;
+}
+.err-note {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-m);
+  background: var(--accent-soft);
+  color: var(--text-1);
+  line-height: 1.5;
+}
+.err-note .icon {
+  color: var(--accent);
+}
+.err-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+.err-details {
+  margin-top: 18px;
+  width: 100%;
+  color: var(--text-3);
+  font-size: var(--font-size-s);
+}
+.err-details summary {
+  cursor: pointer;
+  width: max-content;
+}
+.err-details summary:hover {
+  color: var(--text-2);
+}
+.err-details dl {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 6px 16px;
+  margin: 12px 0 0;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-m);
+  background: var(--bg-1);
+}
+.err-details dd {
+  margin: 0;
+  min-width: 0;
+  color: var(--text-2);
+  word-break: break-all;
+}

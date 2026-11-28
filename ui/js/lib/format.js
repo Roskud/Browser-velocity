@@ -1,0 +1,97 @@
+// Formatting helpers shared by the UI documents.
+
+import { lang, t } from "./i18n.js";
+
+const locale = lang === "ru" ? "ru-RU" : "en-US";
+
+/** 1536 -> "1.5 KB" */
+export function formatBytes(bytes) {
+  if (!Number.isFinite(bytes) || bytes < 0) return "";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let value = bytes;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  const digits = unit === 0 || value >= 100 ? 0 : value >= 10 ? 1 : 2;
+  return `${value.toLocaleString(locale, { maximumFractionDigits: digits })} ${units[unit]}`;
+}
+
+/** Milliseconds as a compact latency: "42 ms", "1.3 s". */
+export function formatMs(ms) {
+  if (!Number.isFinite(ms)) return "";
+  if (ms < 1000) return `${Math.round(ms)} ms`;
+  return `${(ms / 1000).toLocaleString(locale, { maximumFractionDigits: 1 })} s`;
+}
+
+/** Seconds as a duration: "45 s", "3 min", "2 h 5 min". */
+export function formatDuration(seconds) {
+  if (!Number.isFinite(seconds) || seconds < 0) return "";
+  if (seconds < 60) return `${Math.round(seconds)} ${t("unit.s")}`;
+  const minutes = Math.round(seconds / 60);
+  if (minutes < 60) return `${minutes} ${t("unit.min")}`;
+  const hours = Math.floor(minutes / 60);
+  const rest = minutes % 60;
+  return rest ? `${hours} ${t("unit.h")} ${rest} ${t("unit.min")}` : `${hours} ${t("unit.h")}`;
+}
+
+const timeFormat = new Intl.DateTimeFormat(locale, { hour: "2-digit", minute: "2-digit" });
+const dateFormat = new Intl.DateTimeFormat(locale, { day: "numeric", month: "long", year: "numeric" });
+const dayFormat = new Intl.DateTimeFormat(locale, { weekday: "long", day: "numeric", month: "long" });
+const dateTimeFormat = new Intl.DateTimeFormat(locale, {
+  day: "numeric",
+  month: "short",
+  hour: "2-digit",
+  minute: "2-digit",
+});
+
+export function formatTime(ms) {
+  return timeFormat.format(new Date(ms));
+}
+
+export function formatDate(ms) {
+  return dateFormat.format(new Date(ms));
+}
+
+export function formatDateTime(ms) {
+  return dateTimeFormat.format(new Date(ms));
+}
+
+function startOfDay(date) {
+  return new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
+}
+
+/** "Today", "Yesterday" or a full date, for grouping lists by day. */
+export function dayLabel(ms) {
+  const today = startOfDay(new Date());
+  const day = startOfDay(new Date(ms));
+  const diff = Math.round((today - day) / 86400000);
+  if (diff === 0) return t("time.today");
+  if (diff === 1) return t("time.yesterday");
+  if (diff < 7) return dayFormat.format(new Date(ms));
+  return formatDate(ms);
+}
+
+/** Identifier of the local day a timestamp falls on (for grouping). */
+export function dayKey(ms) {
+  return startOfDay(new Date(ms));
+}
+
+/** "just now", "5 min ago", "3 h ago", or a date. */
+export function relativeTime(ms) {
+  const seconds = Math.max(0, (Date.now() - ms) / 1000);
+  if (seconds < 45) return t("time.just_now");
+  if (seconds < 3600) return t("time.minutes_ago", { n: Math.max(1, Math.round(seconds / 60)) });
+  if (seconds < 86400) return t("time.hours_ago", { n: Math.round(seconds / 3600) });
+  return formatDateTime(ms);
+}
+
+/** Percentage 0..100 with at most one decimal. */
+export function formatPercent(value) {
+  return `${value.toLocaleString(locale, { maximumFractionDigits: 1 })}%`;
+}
+
+export function formatNumber(value) {
+  return Number(value).toLocaleString(locale);
+}

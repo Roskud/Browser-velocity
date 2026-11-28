@@ -1,0 +1,336 @@
+//! Chromium command-line arguments passed to WebView2 environments.
+//!
+//! WebView2 has no runtime API for proxy configuration or WebRTC IP policy;
+//! both are browser arguments fixed when an environment (and its browser
+//! process) is created. This module is the single place those arguments are
+//! built, and [`check_args_are_safe`] guarantees that nothing here - today or
+//! after a careless edit - weakens the engine's security.
+
+use crate::settings::WebRtcPolicy;
+
+/// How a network context reaches the internet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NetworkMode {
+    /// Connect directly; ignore system proxy settings.
+    Direct,
+    /// Use the system (WinINET) proxy configuration.
+    System,
+    /// Send everything to the local Velocity gateway on this loopback port.
+    Gateway { port: u16 },
+    /// Evaluate this PAC script URL natively.
+    PacUrl(String),
+}
+
+impl NetworkMode {
+    /// Does traffic in this mode leave through a proxy chosen by Velocity?
+    pub fn is_proxied(&self) -> bool {
+        matches!(self, NetworkMode::Gateway { .. } | NetworkMode::PacUrl(_))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BrowserArgsConfig {
+    pub network: NetworkMode,
+    pub webrtc: WebRtcPolicy,
+    /// Mandatory-proxy mode: with `WebRtcPolicy::Auto`, also forbid WebRTC
+    /// from sending UDP around the proxy.
+    pub kill_switch: bool,
+    pub hardware_acceleration: bool,
+}
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ArgsError {
+    #[error("the PAC URL contains characters that cannot be passed safely")]
+    UnsafePacUrl,
+    #[error("refusing unsafe browser argument: {0}")]
+    Forbidden(String),
+}
+
+/// Switches that must never reach the engine: each one disables a security
+/// boundary (sandbox, same-origin policy, certificate validation, site
+/// isolation) or opens a remote-control channel.
+pub const FORBIDDEN_SWITCHES: &[&str] = &[
+    "--no-sandbox",
+    "--disable-sandbox",
+    "--disable-gpu-sandbox",
+    "--disable-seccomp-filter-sandbox",
+    "--disable-setuid-sandbox",
+    "--disable-web-security",
+    "--disable-site-isolation-trials",
+    "--disable-site-isolation-for-policy",
+    "--ignore-certificate-errors",
+    "--ignore-certificate-errors-spki-list",
+    "--ignore-ssl-errors",
+    "--ignore-urlfetcher-cert-requests",
+    "--allow-running-insecure-content",
+    "--allow-insecure-localhost",
+    "--allow-file-access-from-files",
+    "--disable-popup-blocking",
+    "--remote-debugging-port",
+    "--remote-debugging-pipe",
+    "--remote-debugging-address",
+    "--remote-allow-origins",
+    "--user-data-dir",
+    "--load-extension",
+    "--disable-extensions-except",
+    "--unsafely-treat-insecure-origin-as-secure",
+    "--reduce-security-for-testing",
+    "--enable-automation",
+    "--host-resolver-rules",
+    "--host-rules",
+    "--ssl-key-log-file",
+    "--single-process",
+    "--in-process-gpu",
+    "--renderer-cmd-prefix",
+    "--utility-cmd-prefix",
+    "--gpu-launcher",
+    "--no-zygote",
+];
+
+/// Features that must not appear in `--disable-features`.
+pub const FORBIDDEN_DISABLED_FEATURES: &[&str] = &[
+    "IsolateOrigins",
+    "site-per-process",
+    "SitePerProcess",
+    "msSmartScreenProtection",
+    "NetworkServiceSandbox",
+    "RendererAppContainer",
+    "StrictOriginIsolation",
+    "BlockInsecurePrivateNetworkRequests",
+    "CertificateTransparencyEnforcement",
+];
+
+/// Verifies that a browser-argument string contains nothing forbidden.
+pub fn check_args_are_safe(args: &str) -> Result<(), ArgsError> {
+    for token in args.split_whitespace() {
+        let name = token.split('=').next().unwrap_or(token).to_ascii_lowercase();
+        if FORBIDDEN_SWITCHES.contains(&name.as_str()) {
+            return Err(ArgsError::Forbidden(name));
+        }
+        if name == "--disable-features" {
+            let value = token.split_once('=').map(|(_, v)| v).unwrap_or("");
+            for feature in value.trim_matches('"').split(',') {
+                if FORBIDDEN_DISABLED_FEATURES
+                    .iter()
+                    .any(|f| f.eq_ignore_ascii_case(feature.trim()))
+                {
+                    return Err(ArgsError::Forbidden(format!("--disable-features={feature}")));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// WebRTC IP handling policy value for the Chromium switch, if any.
+fn webrtc_policy_value(config: &BrowserArgsConfig) -> Option<&'static str> {
+    match config.webrtc {
+        WebRtcPolicy::Default => None,
+        WebRtcPolicy::PublicInterfaceOnly => Some("default_public_interface_only"),
+        WebRtcPolicy::DisableNonProxiedUdp => Some("disable_non_proxied_udp"),
+        WebRtcPolicy::Auto => {
+            (config.kill_switch && config.network.is_proxied()).then_some("disable_non_proxied_udp")
+        }
+    }
+}
+
+/// Builds the additional browser arguments for an environment.
+pub fn build_browser_args(config: &BrowserArgsConfig) -> Result<String, ArgsError> {
+    // wry's default also disables SmartScreen (`msSmartScreenProtection`);
+    // a browser must keep reputation checks on, so only the two cosmetic
+    // Edge UI features are disabled here.
+    let mut args = vec!["--disable-features=msWebOOUI,msPdfOOUI".to_string()];
+
+    match &config.network {
+        NetworkMode::Direct => args.push("--no-proxy-server".into()),
+        NetworkMode::System => {}
+        NetworkMode::Gateway { port } => {
+            // A fixed proxy: Chromium never falls back to a direct connection
+            // for a `--proxy-server` configuration, so if the gateway refuses
+            // a connection the request fails instead of leaking.
+            args.push(format!("--proxy-server=http://127.0.0.1:{port}"));
+            // QUIC (UDP) cannot be carried by the gateway; make sure it is
+            // not attempted around it.
+            args.push("--disable-quic".into());
+        }
+        NetworkMode::PacUrl(url) => {
+            let safe = url.len() <= 2048
+                && (url.starts_with("http://") || url.starts_with("https://"))
+                && !url
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '`'));
+            if !safe {
+                return Err(ArgsError::UnsafePacUrl);
+            }
+            args.push(format!("--proxy-pac-url={url}"));
+        }
+    }
+
+    if let Some(policy) = webrtc_policy_value(config) {
+        args.push(format!("--force-webrtc-ip-handling-policy={policy}"));
+    }
+
+    if !config.hardware_acceleration {
+        args.push("--disable-gpu".into());
+    }
+
+    let joined = args.join(" ");
+    check_args_are_safe(&joined)?;
+    Ok(joined)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(network: NetworkMode) -> BrowserArgsConfig {
+        BrowserArgsConfig {
+            network,
+            webrtc: WebRtcPolicy::Auto,
+            kill_switch: false,
+            hardware_acceleration: true,
+        }
+    }
+
+    #[test]
+    fn direct_and_system() {
+        assert_eq!(
+            build_browser_args(&config(NetworkMode::Direct)).unwrap(),
+            "--disable-features=msWebOOUI,msPdfOOUI --no-proxy-server"
+        );
+        assert_eq!(
+            build_browser_args(&config(NetworkMode::System)).unwrap(),
+            "--disable-features=msWebOOUI,msPdfOOUI"
+        );
+    }
+
+    #[test]
+    fn gateway_mode_pins_loopback_proxy() {
+        let args = build_browser_args(&config(NetworkMode::Gateway { port: 54321 })).unwrap();
+        assert!(args.contains("--proxy-server=http://127.0.0.1:54321"));
+        assert!(args.contains("--disable-quic"));
+        assert!(!args.contains("--no-proxy-server"));
+        // No bypass list and no direct fallback entry.
+        assert!(!args.contains("--proxy-bypass-list"));
+        assert!(!args.contains("direct://"));
+    }
+
+    #[test]
+    fn smartscreen_stays_enabled() {
+        for network in [
+            NetworkMode::Direct,
+            NetworkMode::System,
+            NetworkMode::Gateway { port: 1 },
+        ] {
+            let args = build_browser_args(&config(network)).unwrap();
+            assert!(!args.contains("msSmartScreenProtection"));
+        }
+    }
+
+    #[test]
+    fn webrtc_policy_matrix() {
+        let flag = "--force-webrtc-ip-handling-policy=";
+        let mut c = config(NetworkMode::Gateway { port: 1 });
+        assert!(!build_browser_args(&c).unwrap().contains(flag), "auto without kill switch");
+        c.kill_switch = true;
+        assert!(build_browser_args(&c)
+            .unwrap()
+            .contains("--force-webrtc-ip-handling-policy=disable_non_proxied_udp"));
+        // Kill switch has no meaning without a proxy.
+        let mut direct = config(NetworkMode::Direct);
+        direct.kill_switch = true;
+        assert!(!build_browser_args(&direct).unwrap().contains(flag));
+        // Explicit choices apply in every mode.
+        direct.webrtc = WebRtcPolicy::PublicInterfaceOnly;
+        assert!(build_browser_args(&direct)
+            .unwrap()
+            .contains("=default_public_interface_only"));
+        direct.webrtc = WebRtcPolicy::DisableNonProxiedUdp;
+        assert!(build_browser_args(&direct).unwrap().contains("=disable_non_proxied_udp"));
+        c.webrtc = WebRtcPolicy::Default;
+        assert!(!build_browser_args(&c).unwrap().contains(flag), "explicit default wins");
+    }
+
+    #[test]
+    fn hardware_acceleration_toggle() {
+        let mut c = config(NetworkMode::Direct);
+        assert!(!build_browser_args(&c).unwrap().contains("--disable-gpu"));
+        c.hardware_acceleration = false;
+        assert!(build_browser_args(&c).unwrap().ends_with("--disable-gpu"));
+    }
+
+    #[test]
+    fn pac_url_cannot_inject_switches() {
+        let ok = build_browser_args(&config(NetworkMode::PacUrl("https://pac.example/proxy.pac".into())));
+        assert_eq!(
+            ok.unwrap(),
+            "--disable-features=msWebOOUI,msPdfOOUI --proxy-pac-url=https://pac.example/proxy.pac"
+        );
+        for hostile in [
+            "https://pac.example/x --no-sandbox",
+            "https://pac.example/x\t--disable-web-security",
+            "https://pac.example/x\" --remote-debugging-port=9222 \"",
+            "https://pac.example/x\n--no-sandbox",
+            "file:///C:/evil.pac",
+            "javascript:alert(1)",
+            "data:application/x-ns-proxy-autoconfig,function FindProxyForURL(){return 'DIRECT'}",
+            "",
+        ] {
+            assert_eq!(
+                build_browser_args(&config(NetworkMode::PacUrl(hostile.into()))),
+                Err(ArgsError::UnsafePacUrl),
+                "{hostile:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_generated_configuration_is_safe() {
+        let networks = [
+            NetworkMode::Direct,
+            NetworkMode::System,
+            NetworkMode::Gateway { port: 8080 },
+            NetworkMode::PacUrl("http://pac.example/p.pac".into()),
+        ];
+        let policies = [
+            WebRtcPolicy::Auto,
+            WebRtcPolicy::Default,
+            WebRtcPolicy::PublicInterfaceOnly,
+            WebRtcPolicy::DisableNonProxiedUdp,
+        ];
+        for network in &networks {
+            for webrtc in policies {
+                for kill_switch in [false, true] {
+                    for hardware_acceleration in [false, true] {
+                        let args = build_browser_args(&BrowserArgsConfig {
+                            network: network.clone(),
+                            webrtc,
+                            kill_switch,
+                            hardware_acceleration,
+                        })
+                        .unwrap();
+                        check_args_are_safe(&args).unwrap();
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn forbidden_switches_are_detected() {
+        for args in [
+            "--no-sandbox",
+            "--proxy-server=http://127.0.0.1:1 --disable-web-security",
+            "--IGNORE-CERTIFICATE-ERRORS",
+            "--remote-debugging-port=9222",
+            "--disable-features=msWebOOUI,IsolateOrigins",
+            "--disable-features=msSmartScreenProtection",
+            "--disable-features=\"site-per-process\"",
+            "--user-data-dir=C:\\x",
+            "--host-resolver-rules=MAP * 1.2.3.4",
+        ] {
+            assert!(check_args_are_safe(args).is_err(), "{args}");
+        }
+        check_args_are_safe("--disable-features=msWebOOUI,msPdfOOUI --disable-gpu").unwrap();
+    }
+}

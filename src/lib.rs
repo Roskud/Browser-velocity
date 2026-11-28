@@ -7,10 +7,20 @@
 //!
 //! See `docs/ARCHITECTURE.md` for the module map and data flow.
 
+pub mod app;
+pub mod bookmarks;
+pub mod browser;
+pub mod downloads;
+pub mod history;
 pub mod navigation;
+pub mod profiles;
 pub mod proxy;
+pub mod security;
 pub mod settings;
 pub mod storage;
+pub mod tabs;
+pub mod ui;
+pub mod webview;
 
 /// Version of the browser (from Cargo.toml).
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

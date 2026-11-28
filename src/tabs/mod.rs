@@ -1,0 +1,611 @@
+//! Tab model: the tab strip of one window, independent of any WebView.
+//!
+//! [`TabStrip`] is the single source of truth for which tabs exist, their
+//! order, which one is active and what was recently closed. WebViews are
+//! attached to tabs by the shell; a tab without a WebView is "unloaded"
+//! (restored lazily, or discarded to save memory).
+
+pub mod lifecycle;
+pub mod session;
+
+use std::collections::VecDeque;
+
+use serde::{Deserialize, Serialize};
+
+use crate::navigation::Security;
+
+pub type TabId = u64;
+
+/// Network context of tabs that use the profile's default routing.
+pub const DEFAULT_CONTEXT: &str = "default";
+
+/// Maximum number of remembered closed tabs.
+pub const CLOSED_TABS_LIMIT: usize = 25;
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TabState {
+    /// No WebView exists; `url` is loaded when the tab is activated.
+    Unloaded,
+    /// A WebView exists and runs normally.
+    Live,
+    /// The WebView is suspended (scripts paused, memory trimmed).
+    Sleeping,
+    /// The renderer process crashed.
+    Crashed,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct Tab {
+    pub id: TabId,
+    /// Display URL (internal pages as `velocity://...`).
+    pub url: String,
+    pub title: String,
+    /// Favicon as a `data:` URL.
+    pub favicon: Option<String>,
+    pub loading: bool,
+    pub can_go_back: bool,
+    pub can_go_forward: bool,
+    pub pinned: bool,
+    pub muted: bool,
+    pub audible: bool,
+    /// Zoom factor (1.0 = 100 %).
+    pub zoom: f64,
+    pub state: TabState,
+    /// Network context: [`DEFAULT_CONTEXT`] or `proxy:<id>` for a tab bound
+    /// to its own proxy container.
+    pub context: String,
+    /// When the tab was last the active tab (Unix ms).
+    pub last_active_ms: i64,
+    /// Requests blocked on the current page.
+    pub blocked: u32,
+    pub security: Security,
+    /// Error code when the tab shows the error page.
+    pub error: Option<String>,
+    /// Tab this one was opened from.
+    pub opener: Option<TabId>,
+}
+
+impl Tab {
+    pub fn new(id: TabId, url: impl Into<String>) -> Tab {
+        let url = url.into();
+        Tab {
+            id,
+            title: crate::navigation::fallback_title(&url),
+            security: crate::navigation::display_url(&url).security,
+            url,
+            favicon: None,
+            loading: false,
+            can_go_back: false,
+            can_go_forward: false,
+            pinned: false,
+            muted: false,
+            audible: false,
+            zoom: 1.0,
+            state: TabState::Unloaded,
+            context: DEFAULT_CONTEXT.to_string(),
+            last_active_ms: 0,
+            blocked: 0,
+            error: None,
+            opener: None,
+        }
+    }
+
+    /// Proxy profile id for tabs bound to a proxy container.
+    pub fn proxy_id(&self) -> Option<i64> {
+        self.context.strip_prefix("proxy:")?.parse().ok()
+    }
+}
+
+/// A closed tab that can be reopened.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct ClosedTab {
+    pub url: String,
+    pub title: String,
+    pub pinned: bool,
+    pub context: String,
+    pub index: usize,
+    pub closed_at_ms: i64,
+}
+
+/// Where a new tab goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InsertAt {
+    End,
+    /// Directly right of the active tab.
+    AfterActive,
+    /// Right of the opener and of tabs already opened from it.
+    AfterOpener(TabId),
+    Index(usize),
+}
+
+#[derive(Debug, PartialEq)]
+pub struct CloseOutcome {
+    pub closed: Tab,
+    pub index: usize,
+    /// Tab that became active because the active tab was closed.
+    pub activated: Option<TabId>,
+}
+
+#[derive(Debug, Default)]
+pub struct TabStrip {
+    tabs: Vec<Tab>,
+    active: Option<TabId>,
+    /// Activation order, most recent last.
+    mru: Vec<TabId>,
+    closed: VecDeque<ClosedTab>,
+    next_id: TabId,
+}
+
+impl TabStrip {
+    pub fn new() -> TabStrip {
+        TabStrip {
+            next_id: 1,
+            ..Default::default()
+        }
+    }
+
+    /// Allocates a tab id unique within this strip.
+    pub fn allocate_id(&mut self) -> TabId {
+        let id = self.next_id.max(1);
+        self.next_id = id + 1;
+        id
+    }
+
+    pub fn len(&self) -> usize {
+        self.tabs.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tabs.is_empty()
+    }
+
+    pub fn tabs(&self) -> &[Tab] {
+        &self.tabs
+    }
+
+    pub fn ids(&self) -> Vec<TabId> {
+        self.tabs.iter().map(|t| t.id).collect()
+    }
+
+    pub fn get(&self, id: TabId) -> Option<&Tab> {
+        self.tabs.iter().find(|t| t.id == id)
+    }
+
+    pub fn get_mut(&mut self, id: TabId) -> Option<&mut Tab> {
+        self.tabs.iter_mut().find(|t| t.id == id)
+    }
+
+    pub fn index_of(&self, id: TabId) -> Option<usize> {
+        self.tabs.iter().position(|t| t.id == id)
+    }
+
+    pub fn active_id(&self) -> Option<TabId> {
+        self.active
+    }
+
+    pub fn active(&self) -> Option<&Tab> {
+        self.active.and_then(|id| self.get(id))
+    }
+
+    pub fn active_mut(&mut self) -> Option<&mut Tab> {
+        let id = self.active?;
+        self.get_mut(id)
+    }
+
+    fn pinned_count(&self) -> usize {
+        self.tabs.iter().take_while(|t| t.pinned).count()
+    }
+
+    /// Clamps an index into the region (pinned or unpinned) a tab belongs to.
+    fn clamp_index(&self, index: usize, pinned: bool, len_after: usize) -> usize {
+        let pinned_count = self.pinned_count();
+        if pinned {
+            index.min(pinned_count)
+        } else {
+            index.clamp(pinned_count, len_after)
+        }
+    }
+
+    /// Inserts `tab` and returns its index. Pinned tabs always stay in front.
+    pub fn insert(&mut self, tab: Tab, at: InsertAt, activate: bool) -> usize {
+        let wanted = match at {
+            InsertAt::End => self.tabs.len(),
+            InsertAt::Index(i) => i,
+            InsertAt::AfterActive => self
+                .active
+                .and_then(|id| self.index_of(id))
+                .map_or(self.tabs.len(), |i| i + 1),
+            InsertAt::AfterOpener(opener) => match self.index_of(opener) {
+                Some(i) => {
+                    // Keep children grouped right of the opener, in open order.
+                    let mut end = i + 1;
+                    while end < self.tabs.len() && self.tabs[end].opener == Some(opener) {
+                        end += 1;
+                    }
+                    end
+                }
+                None => self.tabs.len(),
+            },
+        };
+        let index = self.clamp_index(wanted, tab.pinned, self.tabs.len());
+        let id = tab.id;
+        self.next_id = self.next_id.max(id + 1);
+        self.tabs.insert(index, tab);
+        if activate || self.active.is_none() {
+            self.activate(id);
+        }
+        index
+    }
+
+    /// Makes `id` the active tab. Returns false if it does not exist.
+    pub fn activate(&mut self, id: TabId) -> bool {
+        if self.index_of(id).is_none() {
+            return false;
+        }
+        self.active = Some(id);
+        self.mru.retain(|t| *t != id);
+        self.mru.push(id);
+        true
+    }
+
+    /// Removes a tab. If it was active, picks the next active tab: the opener
+    /// when the user came straight from it, otherwise the right neighbor,
+    /// otherwise the left one.
+    pub fn close(&mut self, id: TabId, now_ms: i64) -> Option<CloseOutcome> {
+        let index = self.index_of(id)?;
+        let was_active = self.active == Some(id);
+        let previous_active = self
+            .mru
+            .iter()
+            .rev()
+            .find(|t| **t != id)
+            .copied();
+        let closed = self.tabs.remove(index);
+        self.mru.retain(|t| *t != id);
+        for tab in &mut self.tabs {
+            if tab.opener == Some(id) {
+                tab.opener = None;
+            }
+        }
+        let mut activated = None;
+        if was_active {
+            self.active = None;
+            let next = match closed.opener {
+                Some(opener) if previous_active == Some(opener) && self.index_of(opener).is_some() => {
+                    Some(opener)
+                }
+                _ => self
+                    .tabs
+                    .get(index)
+                    .or_else(|| index.checked_sub(1).and_then(|i| self.tabs.get(i)))
+                    .map(|t| t.id),
+            };
+            if let Some(next) = next {
+                self.activate(next);
+                activated = Some(next);
+            }
+        }
+        if is_restorable(&closed.url) {
+            self.push_closed(ClosedTab {
+                url: closed.url.clone(),
+                title: closed.title.clone(),
+                pinned: closed.pinned,
+                context: closed.context.clone(),
+                index,
+                closed_at_ms: now_ms,
+            });
+        }
+        Some(CloseOutcome {
+            closed,
+            index,
+            activated,
+        })
+    }
+
+    pub fn push_closed(&mut self, tab: ClosedTab) {
+        self.closed.push_back(tab);
+        while self.closed.len() > CLOSED_TABS_LIMIT {
+            self.closed.pop_front();
+        }
+    }
+
+    /// Most recently closed tab, removed from the list.
+    pub fn pop_closed(&mut self) -> Option<ClosedTab> {
+        self.closed.pop_back()
+    }
+
+    pub fn closed(&self) -> impl Iterator<Item = &ClosedTab> {
+        self.closed.iter().rev()
+    }
+
+    pub fn clear_closed(&mut self) {
+        self.closed.clear();
+    }
+
+    /// Moves a tab to `to` (an index in the resulting order), staying within
+    /// its pinned/unpinned region. Returns the final index.
+    pub fn move_tab(&mut self, id: TabId, to: usize) -> Option<usize> {
+        let from = self.index_of(id)?;
+        let tab = self.tabs.remove(from);
+        let index = self.clamp_index(to, tab.pinned, self.tabs.len());
+        self.tabs.insert(index, tab);
+        Some(index)
+    }
+
+    /// Pins or unpins a tab, moving it to the boundary of the pinned region.
+    pub fn set_pinned(&mut self, id: TabId, pinned: bool) -> Option<usize> {
+        let from = self.index_of(id)?;
+        if self.tabs[from].pinned == pinned {
+            return Some(from);
+        }
+        let mut tab = self.tabs.remove(from);
+        tab.pinned = pinned;
+        let index = self.pinned_count();
+        self.tabs.insert(index, tab);
+        Some(index)
+    }
+
+    /// Neighbor of the active tab in strip order, wrapping around.
+    pub fn neighbor(&self, forward: bool) -> Option<TabId> {
+        let index = self.index_of(self.active?)?;
+        let len = self.tabs.len();
+        let next = if forward {
+            (index + 1) % len
+        } else {
+            (index + len - 1) % len
+        };
+        Some(self.tabs[next].id)
+    }
+
+    /// Tab for Ctrl+1..Ctrl+9 (9 selects the last tab).
+    pub fn by_number(&self, number: u8) -> Option<TabId> {
+        match number {
+            1..=8 => self.tabs.get(number as usize - 1).map(|t| t.id),
+            9 => self.tabs.last().map(|t| t.id),
+            _ => None,
+        }
+    }
+
+    /// Unpinned tabs other than `keep`.
+    pub fn others(&self, keep: TabId) -> Vec<TabId> {
+        self.tabs
+            .iter()
+            .filter(|t| t.id != keep && !t.pinned)
+            .map(|t| t.id)
+            .collect()
+    }
+
+    /// Unpinned tabs right of `id`.
+    pub fn right_of(&self, id: TabId) -> Vec<TabId> {
+        match self.index_of(id) {
+            Some(index) => self.tabs[index + 1..]
+                .iter()
+                .filter(|t| !t.pinned)
+                .map(|t| t.id)
+                .collect(),
+            None => Vec::new(),
+        }
+    }
+
+    /// Most recently used tab other than the active one (Ctrl+Tab target in
+    /// MRU order is not used; this is for diagnostics and tests).
+    pub fn mru(&self) -> &[TabId] {
+        &self.mru
+    }
+}
+
+/// Should a closed/saved tab with this URL be restorable?
+pub fn is_restorable(url: &str) -> bool {
+    !(url.is_empty() || url == "about:blank" || url == "velocity://newtab")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn strip_with(n: usize) -> (TabStrip, Vec<TabId>) {
+        let mut strip = TabStrip::new();
+        let mut ids = Vec::new();
+        for i in 0..n {
+            let id = strip.allocate_id();
+            strip.insert(
+                Tab::new(id, format!("https://site{i}.example/")),
+                InsertAt::End,
+                i == 0,
+            );
+            ids.push(id);
+        }
+        (strip, ids)
+    }
+
+    #[test]
+    fn first_tab_becomes_active() {
+        let mut strip = TabStrip::new();
+        let id = strip.allocate_id();
+        strip.insert(Tab::new(id, "https://a.example/"), InsertAt::End, false);
+        assert_eq!(strip.active_id(), Some(id));
+    }
+
+    #[test]
+    fn insert_positions() {
+        let (mut strip, ids) = strip_with(3);
+        strip.activate(ids[0]);
+        let a = strip.allocate_id();
+        strip.insert(Tab::new(a, "https://a.example/"), InsertAt::AfterActive, false);
+        assert_eq!(strip.ids(), vec![ids[0], a, ids[1], ids[2]]);
+        let b = strip.allocate_id();
+        strip.insert(Tab::new(b, "https://b.example/"), InsertAt::Index(99), true);
+        assert_eq!(strip.ids().last(), Some(&b));
+        assert_eq!(strip.active_id(), Some(b));
+    }
+
+    #[test]
+    fn children_group_after_opener_in_open_order() {
+        let (mut strip, ids) = strip_with(3);
+        let mut children = Vec::new();
+        for _ in 0..3 {
+            let id = strip.allocate_id();
+            let mut tab = Tab::new(id, "https://child.example/");
+            tab.opener = Some(ids[0]);
+            strip.insert(tab, InsertAt::AfterOpener(ids[0]), false);
+            children.push(id);
+        }
+        assert_eq!(
+            strip.ids(),
+            vec![ids[0], children[0], children[1], children[2], ids[1], ids[2]]
+        );
+    }
+
+    #[test]
+    fn closing_active_tab_selects_right_then_left() {
+        let (mut strip, ids) = strip_with(3);
+        strip.activate(ids[1]);
+        let outcome = strip.close(ids[1], 1).unwrap();
+        assert_eq!(outcome.activated, Some(ids[2]));
+        let outcome = strip.close(ids[2], 2).unwrap();
+        assert_eq!(outcome.activated, Some(ids[0]));
+        let outcome = strip.close(ids[0], 3).unwrap();
+        assert_eq!(outcome.activated, None);
+        assert!(strip.is_empty());
+        assert_eq!(strip.active_id(), None);
+    }
+
+    #[test]
+    fn closing_child_returns_to_opener() {
+        let (mut strip, ids) = strip_with(3);
+        strip.activate(ids[0]);
+        let child = strip.allocate_id();
+        let mut tab = Tab::new(child, "https://child.example/");
+        tab.opener = Some(ids[0]);
+        strip.insert(tab, InsertAt::End, true);
+        let outcome = strip.close(child, 1).unwrap();
+        assert_eq!(outcome.activated, Some(ids[0]));
+    }
+
+    #[test]
+    fn closing_inactive_tab_keeps_active() {
+        let (mut strip, ids) = strip_with(3);
+        strip.activate(ids[0]);
+        let outcome = strip.close(ids[2], 1).unwrap();
+        assert_eq!(outcome.activated, None);
+        assert_eq!(strip.active_id(), Some(ids[0]));
+        assert!(strip.close(9999, 1).is_none());
+    }
+
+    #[test]
+    fn pinned_tabs_stay_in_front() {
+        let (mut strip, ids) = strip_with(4);
+        assert_eq!(strip.set_pinned(ids[2], true), Some(0));
+        assert_eq!(strip.ids(), vec![ids[2], ids[0], ids[1], ids[3]]);
+        // Unpinned tab cannot be moved in front of a pinned one.
+        assert_eq!(strip.move_tab(ids[3], 0), Some(1));
+        assert_eq!(strip.ids(), vec![ids[2], ids[3], ids[0], ids[1]]);
+        // Pinned tab cannot leave the pinned region.
+        assert_eq!(strip.move_tab(ids[2], 3), Some(0));
+        // A new unpinned tab inserted at index 0 lands after the pinned ones.
+        let n = strip.allocate_id();
+        assert_eq!(
+            strip.insert(Tab::new(n, "https://n.example/"), InsertAt::Index(0), false),
+            1
+        );
+        // Unpinning moves the tab to the start of the unpinned region.
+        assert_eq!(strip.set_pinned(ids[2], false), Some(0));
+        assert!(strip.tabs().iter().all(|t| !t.pinned));
+    }
+
+    #[test]
+    fn move_tab_reorders() {
+        let (mut strip, ids) = strip_with(4);
+        assert_eq!(strip.move_tab(ids[0], 2), Some(2));
+        assert_eq!(strip.ids(), vec![ids[1], ids[2], ids[0], ids[3]]);
+        assert_eq!(strip.move_tab(ids[3], 0), Some(0));
+        assert_eq!(strip.ids(), vec![ids[3], ids[1], ids[2], ids[0]]);
+        assert_eq!(strip.move_tab(ids[1], 99), Some(3));
+    }
+
+    #[test]
+    fn neighbors_wrap() {
+        let (mut strip, ids) = strip_with(3);
+        strip.activate(ids[2]);
+        assert_eq!(strip.neighbor(true), Some(ids[0]));
+        strip.activate(ids[0]);
+        assert_eq!(strip.neighbor(false), Some(ids[2]));
+        assert_eq!(strip.neighbor(true), Some(ids[1]));
+    }
+
+    #[test]
+    fn number_shortcuts() {
+        let (strip, ids) = strip_with(10);
+        assert_eq!(strip.by_number(1), Some(ids[0]));
+        assert_eq!(strip.by_number(8), Some(ids[7]));
+        assert_eq!(strip.by_number(9), Some(ids[9]));
+        assert_eq!(strip.by_number(0), None);
+        let (strip, _) = strip_with(2);
+        assert_eq!(strip.by_number(5), None);
+    }
+
+    #[test]
+    fn closed_tabs_are_remembered_and_capped() {
+        let (mut strip, ids) = strip_with(CLOSED_TABS_LIMIT + 10);
+        for (i, id) in ids.iter().enumerate().skip(1) {
+            strip.close(*id, i as i64);
+        }
+        assert_eq!(strip.closed().count(), CLOSED_TABS_LIMIT);
+        let last = strip.pop_closed().unwrap();
+        assert_eq!(last.url, format!("https://site{}.example/", ids.len() - 1));
+        assert_eq!(strip.closed().count(), CLOSED_TABS_LIMIT - 1);
+    }
+
+    #[test]
+    fn blank_and_newtab_are_not_remembered() {
+        let mut strip = TabStrip::new();
+        for url in ["velocity://newtab", "about:blank", ""] {
+            let id = strip.allocate_id();
+            strip.insert(Tab::new(id, url), InsertAt::End, true);
+            strip.close(id, 1);
+        }
+        assert_eq!(strip.closed().count(), 0);
+    }
+
+    #[test]
+    fn close_others_and_right_skip_pinned() {
+        let (mut strip, ids) = strip_with(5);
+        strip.set_pinned(ids[4], true);
+        // order: [4*, 0, 1, 2, 3]
+        assert_eq!(strip.others(ids[1]), vec![ids[0], ids[2], ids[3]]);
+        assert_eq!(strip.right_of(ids[1]), vec![ids[2], ids[3]]);
+        assert_eq!(strip.right_of(ids[4]), vec![ids[0], ids[1], ids[2], ids[3]]);
+    }
+
+    #[test]
+    fn closing_opener_clears_children_links() {
+        let (mut strip, ids) = strip_with(2);
+        strip.get_mut(ids[1]).unwrap().opener = Some(ids[0]);
+        strip.close(ids[0], 1);
+        assert_eq!(strip.get(ids[1]).unwrap().opener, None);
+    }
+
+    #[test]
+    fn proxy_context_parsing() {
+        let mut tab = Tab::new(1, "https://a.example/");
+        assert_eq!(tab.proxy_id(), None);
+        tab.context = "proxy:42".into();
+        assert_eq!(tab.proxy_id(), Some(42));
+        tab.context = "proxy:x".into();
+        assert_eq!(tab.proxy_id(), None);
+    }
+
+    #[test]
+    fn ids_never_repeat() {
+        let mut strip = TabStrip::new();
+        let a = strip.allocate_id();
+        strip.insert(Tab::new(a, "https://a.example/"), InsertAt::End, true);
+        strip.close(a, 1);
+        let b = strip.allocate_id();
+        assert_ne!(a, b);
+        // Inserting a tab with an externally chosen id bumps the allocator.
+        strip.insert(Tab::new(100, "https://x.example/"), InsertAt::End, true);
+        assert!(strip.allocate_id() > 100);
+    }
+}

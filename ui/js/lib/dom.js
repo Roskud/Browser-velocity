@@ -1,0 +1,136 @@
+// DOM construction helpers.
+//
+// The UI never builds markup from strings: page titles, URLs and other text
+// that comes from the web are attacker-controlled, so they are only ever
+// assigned through `textContent` / attributes here. The documents are also
+// served with `require-trusted-types-for 'script'`, which makes assigning a
+// plain string to a markup sink throw instead of creating an injection point.
+
+import { ICONS } from "./icons.js";
+
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+function append(node, child) {
+  if (child === null || child === undefined || child === false) return;
+  if (Array.isArray(child)) {
+    for (const item of child) append(node, item);
+  } else if (child instanceof Node) {
+    node.appendChild(child);
+  } else {
+    node.appendChild(document.createTextNode(String(child)));
+  }
+}
+
+/**
+ * Creates an element.
+ *
+ *   h("button.icon-btn.active", { title: "Back", onclick: fn, dataset: { id: 3 } }, icon("back"))
+ *
+ * `props` keys: `class` (string), `text`, `dataset`, `style` (object applied
+ * through CSSOM), `attrs` (raw attributes), `on*` listeners, and any other
+ * key is set as a DOM property.
+ */
+export function h(spec, props, ...children) {
+  const parts = spec.split(".");
+  const node = document.createElement(parts[0] || "div");
+  if (parts.length > 1) node.className = parts.slice(1).join(" ");
+  if (props && (props instanceof Node || typeof props !== "object" || Array.isArray(props))) {
+    children.unshift(props);
+    props = null;
+  }
+  if (props) {
+    for (const [key, value] of Object.entries(props)) {
+      if (value === undefined || value === null) continue;
+      if (key === "class") {
+        if (value) node.className = (node.className + " " + value).trim();
+      } else if (key === "text") {
+        node.textContent = String(value);
+      } else if (key === "dataset") {
+        for (const [name, data] of Object.entries(value)) {
+          if (data !== undefined && data !== null) node.dataset[name] = String(data);
+        }
+      } else if (key === "style") {
+        for (const [name, css] of Object.entries(value)) {
+          if (name.startsWith("--")) node.style.setProperty(name, css);
+          else node.style[name] = css;
+        }
+      } else if (key === "attrs") {
+        for (const [name, attr] of Object.entries(value)) {
+          if (attr !== undefined && attr !== null && attr !== false) {
+            node.setAttribute(name, attr === true ? "" : String(attr));
+          }
+        }
+      } else if (key.startsWith("on") && typeof value === "function") {
+        node.addEventListener(key.slice(2).toLowerCase(), value);
+      } else {
+        node[key] = value;
+      }
+    }
+  }
+  append(node, children);
+  return node;
+}
+
+/** Creates an inline SVG icon from the path table (no markup strings). */
+export function icon(name, extraClass) {
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("aria-hidden", "true");
+  svg.setAttribute("class", extraClass ? "icon " + extraClass : "icon");
+  const data = ICONS[name] || ICONS.dot;
+  for (const d of Array.isArray(data) ? data : [data]) {
+    const path = document.createElementNS(SVG_NS, "path");
+    path.setAttribute("d", d);
+    svg.appendChild(path);
+  }
+  return svg;
+}
+
+/** Empties a node. */
+export function clear(node) {
+  node.replaceChildren();
+  return node;
+}
+
+/** Replaces the children of `node`. */
+export function mount(node, ...children) {
+  const fragment = document.createDocumentFragment();
+  append(fragment, children);
+  node.replaceChildren(fragment);
+  return node;
+}
+
+export function $(selector, root) {
+  return (root || document).querySelector(selector);
+}
+
+export function $$(selector, root) {
+  return Array.from((root || document).querySelectorAll(selector));
+}
+
+/**
+ * A favicon element: the image when a `data:` URL is known, otherwise a
+ * letter tile derived from the host. Remote favicon URLs are never loaded by
+ * the UI (that would be a request outside the tab's network context).
+ */
+export function favicon(dataUrl, label) {
+  if (typeof dataUrl === "string" && dataUrl.startsWith("data:image/")) {
+    return h("img.favicon", { src: dataUrl, alt: "", draggable: false });
+  }
+  const letter = (label || "").replace(/^(https?:\/\/)?(www\.)?/, "").charAt(0) || "•";
+  return h("span.favicon.letter", { text: letter });
+}
+
+/** Debounces `fn` by `ms`. */
+export function debounce(fn, ms) {
+  let timer = 0;
+  return (...args) => {
+    clearTimeout(timer);
+    timer = setTimeout(() => fn(...args), ms);
+  };
+}
+
+/** Reads a query parameter of the document URL. */
+export function queryParam(name) {
+  return new URLSearchParams(location.search).get(name);
+}

@@ -264,6 +264,9 @@ mod tests {
             .call(|conn| Ok(conn.query_row("SELECT COUNT(*) FROM bookmarks", [], |r| r.get(0))?))
             .unwrap();
         assert_eq!(n, 2);
+        // Stats are recorded after a job returns its result; a second job
+        // guarantees the first one has been counted.
+        db.flush();
         assert!(db.stats().jobs >= 1);
     }
 

@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Velocity</title>
+    <script src="js/lib/boot.js"></script>
+    <link rel="stylesheet" href="css/tokens.css" />
+    <link rel="stylesheet" href="css/base.css" />
+    <link rel="stylesheet" href="css/chrome.css" />
+    <script type="module" src="js/chrome/main.js"></script>
+  </head>
+  <body class="chrome">
+    <div id="chrome">
+      <!-- Resize grips for the custom window frame (top edge and corners). -->
+      <div class="grip grip-n" data-edge="n"></div>
+      <div class="grip grip-nw" data-edge="nw"></div>
+      <div class="grip grip-ne" data-edge="ne"></div>
+
+      <div id="tabstrip" class="tabstrip">
+        <div id="private-badge" class="private-badge hidden"></div>
+        <div id="tabs" class="tabs" role="tablist"></div>
+        <button id="new-tab" class="icon-btn new-tab" data-i18n-title="chrome.new_tab"></button>
+        <div class="drag-region" id="drag-region"></div>
+        <div id="window-controls" class="window-controls">
+          <button class="wc" id="wc-min" data-i18n-title="window.minimize"></button>
+          <button class="wc" id="wc-max" data-i18n-title="window.maximize"></button>
+          <button class="wc wc-close" id="wc-close" data-i18n-title="window.close"></button>
+        </div>
+      </div>
+
+      <div id="toolbar" class="toolbar">
+        <div class="nav-buttons">
+          <button id="btn-back" class="icon-btn" data-i18n-title="chrome.back"></button>
+          <button id="btn-forward" class="icon-btn" data-i18n-title="chrome.forward"></button>
+          <button id="btn-reload" class="icon-btn" data-i18n-title="chrome.reload"></button>
+          <button id="btn-home" class="icon-btn hidden" data-i18n-title="chrome.home"></button>
+        </div>
+
+        <div id="omnibox" class="omnibox" tabindex="0" role="button">
+          <button id="site-info" class="site-info" tabindex="-1"></button>
+          <div id="url" class="url"></div>
+          <div class="omnibox-actions">
+            <button id="zoom-badge" class="zoom-badge hidden" tabindex="-1"></button>
+            <button id="btn-star" class="icon-btn omni-btn" tabindex="-1" data-i18n-title="chrome.bookmark"></button>
+          </div>
+        </div>
+
+        <div class="toolbar-actions">
+          <button id="proxy-chip" class="proxy-chip" data-i18n-title="chrome.proxy"></button>
+          <button id="btn-shield" class="icon-btn has-count" data-i18n-title="chrome.shield"></button>
+          <button id="btn-downloads" class="icon-btn" data-i18n-title="chrome.downloads"></button>
+          <button id="btn-profile" class="profile-btn" data-i18n-title="chrome.profile"></button>
+          <button id="btn-menu" class="icon-btn" data-i18n-title="chrome.menu"></button>
+        </div>
+        <div id="progress" class="progress"></div>
+      </div>
+
+      <div id="bookmarks-bar" class="bookmarks-bar hidden"></div>
+
+      <div id="findbar" class="findbar hidden">
+        <div class="find-box">
+          <input id="find-input" class="find-input" type="text" spellcheck="false" autocomplete="off"
+                 data-i18n-placeholder="find.placeholder" />
+          <span id="find-count" class="find-count"></span>
+        </div>
+        <button id="find-prev" class="icon-btn" data-i18n-title="find.previous"></button>
+        <button id="find-next" class="icon-btn" data-i18n-title="find.next"></button>
+        <button id="find-close" class="icon-btn" data-i18n-title="find.close"></button>
+      </div>
+
+      <div id="infobars" class="infobars"></div>
+    </div>
+    <div id="toast" class="toast hidden"></div>
+  </body>
+</html>

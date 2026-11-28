@@ -1,0 +1,211 @@
+//! Browser commands: everything the user can ask the browser to do through a
+//! keyboard shortcut, a menu item or a toolbar button.
+
+/// A browser-level action. Commands carry no data beyond what identifies
+/// them; anything parameterized (open this URL, close that tab) has its own
+/// IPC call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Command {
+    // Tabs
+    NewTab,
+    CloseTab,
+    ReopenClosedTab,
+    DuplicateTab,
+    TogglePinTab,
+    ToggleMuteTab,
+    NextTab,
+    PrevTab,
+    /// 1-8 select that tab, 9 selects the last one.
+    SelectTab(u8),
+    MoveTabLeft,
+    MoveTabRight,
+    // Windows
+    NewWindow,
+    NewPrivateWindow,
+    CloseWindow,
+    ToggleFullscreen,
+    // Navigation
+    Back,
+    Forward,
+    Reload,
+    HardReload,
+    Stop,
+    Home,
+    FocusAddressBar,
+    // Page
+    Find,
+    FindNext,
+    FindPrev,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+    Print,
+    ViewSource,
+    DevTools,
+    // Browser UI
+    MainMenu,
+    ToggleBookmarksBar,
+    BookmarkPage,
+    OpenBookmarks,
+    OpenHistory,
+    OpenDownloads,
+    OpenSettings,
+    OpenProxyManager,
+    OpenPrivacy,
+    OpenPerformance,
+    OpenProfiles,
+    OpenAbout,
+    ClearBrowsingData,
+    // Proxy
+    ProxySwitcher,
+    RotateProxy,
+    /// Close the open popup, leave fullscreen, or stop loading.
+    Escape,
+}
+
+/// Commands with a fixed name (everything except `SelectTab`).
+const NAMED: &[(Command, &str)] = &[
+    (Command::NewTab, "new_tab"),
+    (Command::CloseTab, "close_tab"),
+    (Command::ReopenClosedTab, "reopen_closed_tab"),
+    (Command::DuplicateTab, "duplicate_tab"),
+    (Command::TogglePinTab, "toggle_pin_tab"),
+    (Command::ToggleMuteTab, "toggle_mute_tab"),
+    (Command::NextTab, "next_tab"),
+    (Command::PrevTab, "prev_tab"),
+    (Command::MoveTabLeft, "move_tab_left"),
+    (Command::MoveTabRight, "move_tab_right"),
+    (Command::NewWindow, "new_window"),
+    (Command::NewPrivateWindow, "new_private_window"),
+    (Command::CloseWindow, "close_window"),
+    (Command::ToggleFullscreen, "toggle_fullscreen"),
+    (Command::Back, "back"),
+    (Command::Forward, "forward"),
+    (Command::Reload, "reload"),
+    (Command::HardReload, "hard_reload"),
+    (Command::Stop, "stop"),
+    (Command::Home, "home"),
+    (Command::FocusAddressBar, "focus_address_bar"),
+    (Command::Find, "find"),
+    (Command::FindNext, "find_next"),
+    (Command::FindPrev, "find_prev"),
+    (Command::ZoomIn, "zoom_in"),
+    (Command::ZoomOut, "zoom_out"),
+    (Command::ZoomReset, "zoom_reset"),
+    (Command::Print, "print"),
+    (Command::ViewSource, "view_source"),
+    (Command::DevTools, "devtools"),
+    (Command::MainMenu, "main_menu"),
+    (Command::ToggleBookmarksBar, "toggle_bookmarks_bar"),
+    (Command::BookmarkPage, "bookmark_page"),
+    (Command::OpenBookmarks, "open_bookmarks"),
+    (Command::OpenHistory, "open_history"),
+    (Command::OpenDownloads, "open_downloads"),
+    (Command::OpenSettings, "open_settings"),
+    (Command::OpenProxyManager, "open_proxy_manager"),
+    (Command::OpenPrivacy, "open_privacy"),
+    (Command::OpenPerformance, "open_performance"),
+    (Command::OpenProfiles, "open_profiles"),
+    (Command::OpenAbout, "open_about"),
+    (Command::ClearBrowsingData, "clear_browsing_data"),
+    (Command::ProxySwitcher, "proxy_switcher"),
+    (Command::RotateProxy, "rotate_proxy"),
+    (Command::Escape, "escape"),
+];
+
+impl Command {
+    /// Stable name used by the UI (`command.run`).
+    pub fn name(self) -> String {
+        if let Command::SelectTab(n) = self {
+            return format!("select_tab_{n}");
+        }
+        NAMED
+            .iter()
+            .find(|(command, _)| *command == self)
+            .map(|(_, name)| (*name).to_string())
+            .unwrap_or_default()
+    }
+
+    pub fn from_name(name: &str) -> Option<Command> {
+        if let Some(n) = name.strip_prefix("select_tab_") {
+            return match n.parse::<u8>() {
+                Ok(n @ 1..=9) => Some(Command::SelectTab(n)),
+                _ => None,
+            };
+        }
+        NAMED
+            .iter()
+            .find(|(_, candidate)| *candidate == name)
+            .map(|(command, _)| *command)
+    }
+
+    /// Every command (with `SelectTab` expanded), for tests and the UI.
+    pub fn all() -> Vec<Command> {
+        let mut all: Vec<Command> = NAMED.iter().map(|(command, _)| *command).collect();
+        all.extend((1..=9).map(Command::SelectTab));
+        all
+    }
+}
+
+/// Zoom levels offered by Ctrl+Plus / Ctrl+Minus, as factors.
+pub const ZOOM_STEPS: &[f64] = &[
+    0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0, 5.0,
+];
+
+/// The next zoom step above (`zoom_in`) or below the current factor.
+pub fn next_zoom(current: f64, zoom_in: bool) -> f64 {
+    const EPSILON: f64 = 0.005;
+    if zoom_in {
+        ZOOM_STEPS
+            .iter()
+            .copied()
+            .find(|step| *step > current + EPSILON)
+            .unwrap_or(*ZOOM_STEPS.last().expect("non-empty"))
+    } else {
+        ZOOM_STEPS
+            .iter()
+            .rev()
+            .copied()
+            .find(|step| *step < current - EPSILON)
+            .unwrap_or(ZOOM_STEPS[0])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn names_roundtrip_and_are_unique() {
+        let all = Command::all();
+        let names: HashSet<String> = all.iter().map(|c| c.name()).collect();
+        assert_eq!(names.len(), all.len());
+        for command in all {
+            let name = command.name();
+            assert!(!name.is_empty());
+            assert_eq!(Command::from_name(&name), Some(command), "{name}");
+        }
+    }
+
+    #[test]
+    fn unknown_names() {
+        for name in ["", "nope", "select_tab_0", "select_tab_10", "select_tab_x", "NEW_TAB"] {
+            assert_eq!(Command::from_name(name), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn zoom_steps() {
+        assert_eq!(next_zoom(1.0, true), 1.1);
+        assert_eq!(next_zoom(1.0, false), 0.9);
+        assert_eq!(next_zoom(5.0, true), 5.0);
+        assert_eq!(next_zoom(0.25, false), 0.25);
+        // Arbitrary factors (e.g. from Ctrl+wheel) snap to the next step.
+        assert_eq!(next_zoom(1.07, true), 1.1);
+        assert_eq!(next_zoom(1.07, false), 1.0);
+        // Floating point noise around a step does not get stuck.
+        assert_eq!(next_zoom(1.1000001, true), 1.25);
+        assert_eq!(next_zoom(0.8999999, false), 0.8);
+    }
+}

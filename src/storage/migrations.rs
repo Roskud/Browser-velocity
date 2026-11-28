@@ -54,6 +54,9 @@ CREATE TABLE history_urls (
     url         TEXT NOT NULL UNIQUE,
     title       TEXT NOT NULL DEFAULT '',
     host        TEXT NOT NULL DEFAULT '',
+    -- Unicode-lowercased "url title", so substring search is case-insensitive
+    -- for every script (SQLite's LIKE only folds ASCII).
+    search_text TEXT NOT NULL DEFAULT '',
     visit_count INTEGER NOT NULL DEFAULT 0,
     typed_count INTEGER NOT NULL DEFAULT 0,
     last_visit  INTEGER NOT NULL DEFAULT 0
@@ -77,6 +80,7 @@ CREATE TABLE bookmarks (
     is_folder  INTEGER NOT NULL DEFAULT 0,
     title      TEXT NOT NULL DEFAULT '',
     url        TEXT,
+    search_text TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL
 );
 CREATE INDEX bookmarks_parent ON bookmarks(parent_id, position);

@@ -1,0 +1,507 @@
+//! Download manager model: persistence, file-name hygiene and the safety
+//! policy for opening downloaded files.
+//!
+//! The transfer itself is performed by WebView2 (which also applies
+//! SmartScreen reputation checks and the Mark of the Web). This module tracks
+//! the downloads and decides what the browser is willing to do with the
+//! resulting files.
+
+use std::path::{Path, PathBuf};
+
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::Serialize;
+
+use crate::storage::{now_ms, Result};
+
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DownloadState {
+    InProgress,
+    Paused,
+    Completed,
+    Interrupted,
+    Cancelled,
+}
+
+impl DownloadState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            DownloadState::InProgress => "in_progress",
+            DownloadState::Paused => "paused",
+            DownloadState::Completed => "completed",
+            DownloadState::Interrupted => "interrupted",
+            DownloadState::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn parse(value: &str) -> DownloadState {
+        match value {
+            "in_progress" => DownloadState::InProgress,
+            "paused" => DownloadState::Paused,
+            "completed" => DownloadState::Completed,
+            "cancelled" => DownloadState::Cancelled,
+            _ => DownloadState::Interrupted,
+        }
+    }
+
+    pub const fn is_active(self) -> bool {
+        matches!(self, DownloadState::InProgress | DownloadState::Paused)
+    }
+}
+
+/// How risky it is to open a file of this type.
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Danger {
+    Safe,
+    /// The file type can run code when opened (programs, scripts, installers,
+    /// shortcuts, macro-enabled documents...).
+    Executable,
+}
+
+impl Danger {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Danger::Safe => "safe",
+            Danger::Executable => "executable",
+        }
+    }
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct Download {
+    pub id: i64,
+    pub url: String,
+    pub path: String,
+    pub mime: String,
+    /// -1 when the size is unknown.
+    pub total_bytes: i64,
+    pub received_bytes: i64,
+    pub state: DownloadState,
+    pub danger: Danger,
+    pub error: Option<String>,
+    pub started_at: i64,
+    pub ended_at: Option<i64>,
+}
+
+/// File extensions that execute code (or configure the system) when opened
+/// on Windows.
+const EXECUTABLE_EXTENSIONS: &[&str] = &[
+    "exe", "msi", "msp", "mst", "msix", "msixbundle", "appx", "appxbundle", "appinstaller", "com",
+    "scr", "pif", "cpl", "bat", "cmd", "ps1", "psm1", "psd1", "ps1xml", "vbs", "vbe", "vb", "js",
+    "jse", "ws", "wsf", "wsc", "wsh", "hta", "jar", "jnlp", "lnk", "url", "scf", "inf", "ins",
+    "isp", "reg", "msc", "msh", "msh1", "msh2", "mshxml", "application", "gadget", "dll", "ocx",
+    "sys", "drv", "chm", "hlp", "iso", "img", "vhd", "vhdx", "settingcontent-ms", "website",
+    "docm", "dotm", "xlsm", "xltm", "xlam", "pptm", "potm", "ppam", "ppsm", "sldm", "py", "pyw",
+    "rb", "pl", "sh", "apk", "deb", "rpm", "action", "workflow", "library-ms", "search-ms",
+    "diagcab", "diagcfg", "diagpkg", "cab", "xll", "wll", "xbap", "ade", "adp", "mde", "accde",
+];
+
+/// Classifies a file by its (final) extension.
+pub fn classify_danger(path: &str) -> Danger {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    // Windows ignores trailing dots and spaces: "evil.exe." runs as evil.exe.
+    let name = name.trim_end_matches(['.', ' ']);
+    let extension = match name.rsplit_once('.') {
+        Some((_, ext)) => ext.to_ascii_lowercase(),
+        None => return Danger::Safe,
+    };
+    if EXECUTABLE_EXTENSIONS.contains(&extension.as_str()) {
+        Danger::Executable
+    } else {
+        Danger::Safe
+    }
+}
+
+const RESERVED_NAMES: &[&str] = &[
+    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
+    "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+];
+
+/// Turns an untrusted suggested file name into a safe single path component.
+pub fn sanitize_filename(name: &str) -> String {
+    // Keep only the last component of anything path-like.
+    let name = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let mut clean: String = name
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '|' | '?' | '*' => '_',
+            c if c.is_control() => '_',
+            // Bidirectional overrides can make "exe.txt" read as "txt.exe".
+            '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' => '_',
+            c => c,
+        })
+        .collect();
+    clean = clean.trim().trim_end_matches(['.', ' ']).to_string();
+    while clean.starts_with('.') {
+        clean.remove(0);
+    }
+    if clean.is_empty() {
+        return "download".to_string();
+    }
+    let stem = clean.split('.').next().unwrap_or("").to_ascii_lowercase();
+    if RESERVED_NAMES.contains(&stem.as_str()) {
+        clean.insert(0, '_');
+    }
+    // Keep the extension when shortening.
+    const MAX_CHARS: usize = 150;
+    if clean.chars().count() > MAX_CHARS {
+        let (stem, ext) = match clean.rsplit_once('.') {
+            Some((stem, ext)) if ext.chars().count() <= 16 => (stem.to_string(), format!(".{ext}")),
+            _ => (clean.clone(), String::new()),
+        };
+        let keep = MAX_CHARS.saturating_sub(ext.chars().count());
+        clean = stem.chars().take(keep).collect::<String>() + &ext;
+    }
+    clean
+}
+
+/// Picks a path in `dir` that does not exist yet: `name.ext`, `name (1).ext`...
+pub fn unique_path(dir: &Path, filename: &str, exists: impl Fn(&Path) -> bool) -> PathBuf {
+    let filename = sanitize_filename(filename);
+    let candidate = dir.join(&filename);
+    if !exists(&candidate) {
+        return candidate;
+    }
+    let (stem, ext) = match filename.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => (stem.to_string(), format!(".{ext}")),
+        _ => (filename.clone(), String::new()),
+    };
+    for n in 1..10_000 {
+        let candidate = dir.join(format!("{stem} ({n}){ext}"));
+        if !exists(&candidate) {
+            return candidate;
+        }
+    }
+    dir.join(format!("{stem} ({}){ext}", now_ms()))
+}
+
+/// What the browser does when asked to open a downloaded file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenDecision {
+    /// Hand the file to the shell.
+    Open,
+    /// Ask the user first: the file type can run code.
+    Confirm,
+    /// Refuse: not a finished download we know about.
+    Refuse,
+}
+
+/// Opening policy. Only finished downloads recorded by this browser may be
+/// opened; executable types always need an explicit confirmation.
+pub fn open_decision(download: &Download) -> OpenDecision {
+    if download.state != DownloadState::Completed {
+        return OpenDecision::Refuse;
+    }
+    // Re-classify from the path: never trust the stored column alone.
+    match classify_danger(&download.path) {
+        Danger::Executable => OpenDecision::Confirm,
+        Danger::Safe => OpenDecision::Open,
+    }
+}
+
+fn row_to_download(row: &rusqlite::Row<'_>) -> rusqlite::Result<Download> {
+    let path: String = row.get(2)?;
+    Ok(Download {
+        id: row.get(0)?,
+        url: row.get(1)?,
+        mime: row.get(3)?,
+        total_bytes: row.get(4)?,
+        received_bytes: row.get(5)?,
+        state: DownloadState::parse(&row.get::<_, String>(6)?),
+        danger: classify_danger(&path),
+        error: row.get(7)?,
+        started_at: row.get(8)?,
+        ended_at: row.get(9)?,
+        path,
+    })
+}
+
+const COLUMNS: &str =
+    "id, url, path, mime, total_bytes, received_bytes, state, error, started_at, ended_at";
+
+/// Records a new download and returns its id.
+pub fn insert(
+    conn: &Connection,
+    url: &str,
+    path: &str,
+    mime: &str,
+    total_bytes: i64,
+) -> Result<i64> {
+    conn.prepare_cached(
+        "INSERT INTO downloads (url, path, mime, total_bytes, received_bytes, state, danger, started_at)
+         VALUES (?1, ?2, ?3, ?4, 0, 'in_progress', ?5, ?6)",
+    )?
+    .execute(params![
+        url,
+        path,
+        mime,
+        total_bytes,
+        classify_danger(path).as_str(),
+        now_ms()
+    ])?;
+    Ok(conn.last_insert_rowid())
+}
+
+pub fn update_progress(
+    conn: &Connection,
+    id: i64,
+    received_bytes: i64,
+    total_bytes: i64,
+    state: DownloadState,
+) -> Result<()> {
+    conn.prepare_cached(
+        "UPDATE downloads SET received_bytes = ?2, total_bytes = ?3, state = ?4 WHERE id = ?1",
+    )?
+    .execute(params![id, received_bytes, total_bytes, state.as_str()])?;
+    Ok(())
+}
+
+/// Marks a download as finished (completed, interrupted or cancelled).
+pub fn finish(
+    conn: &Connection,
+    id: i64,
+    state: DownloadState,
+    path: Option<&str>,
+    error: Option<&str>,
+) -> Result<()> {
+    conn.prepare_cached(
+        "UPDATE downloads SET state = ?2, error = ?3, ended_at = ?4,
+             path = COALESCE(?5, path),
+             danger = CASE WHEN ?5 IS NULL THEN danger ELSE ?6 END,
+             received_bytes = CASE WHEN ?2 = 'completed' AND total_bytes > 0
+                                   THEN total_bytes ELSE received_bytes END
+         WHERE id = ?1",
+    )?
+    .execute(params![
+        id,
+        state.as_str(),
+        error,
+        now_ms(),
+        path,
+        path.map(|p| classify_danger(p).as_str()).unwrap_or("safe"),
+    ])?;
+    Ok(())
+}
+
+pub fn get(conn: &Connection, id: i64) -> Result<Option<Download>> {
+    conn.prepare_cached(&format!("SELECT {COLUMNS} FROM downloads WHERE id = ?1"))?
+        .query_row([id], row_to_download)
+        .optional()
+        .map_err(Into::into)
+}
+
+/// Downloads, newest first, optionally filtered by URL/path substring.
+pub fn list(conn: &Connection, text: &str, limit: u32, offset: u32) -> Result<Vec<Download>> {
+    let pattern = format!("%{}%", crate::history::escape_like(&text.trim().to_lowercase()));
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {COLUMNS} FROM downloads
+         WHERE lower(url) LIKE ?1 ESCAPE '\\' OR lower(path) LIKE ?1 ESCAPE '\\'
+         ORDER BY started_at DESC, id DESC LIMIT ?2 OFFSET ?3"
+    ))?;
+    let rows = stmt.query_map(params![pattern, limit.min(1000), offset], row_to_download)?;
+    rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+}
+
+/// Removes an entry from the list (the file on disk is left alone).
+pub fn remove(conn: &Connection, id: i64) -> Result<()> {
+    conn.execute("DELETE FROM downloads WHERE id = ?1", [id])?;
+    Ok(())
+}
+
+/// Clears finished downloads from the list.
+pub fn clear_finished(conn: &Connection) -> Result<usize> {
+    Ok(conn.execute(
+        "DELETE FROM downloads WHERE state NOT IN ('in_progress', 'paused')",
+        [],
+    )?)
+}
+
+/// Clears entries started in `from_ms..to_ms`, except running ones.
+pub fn clear_range(conn: &Connection, from_ms: i64, to_ms: i64) -> Result<usize> {
+    Ok(conn.execute(
+        "DELETE FROM downloads WHERE started_at >= ?1 AND started_at < ?2
+             AND state NOT IN ('in_progress', 'paused')",
+        params![from_ms, to_ms],
+    )?)
+}
+
+/// Start-up repair: transfers that were running when the browser last exited
+/// cannot be resumed (WebView2 owns them), so they are marked interrupted.
+pub fn mark_stale_interrupted(conn: &Connection) -> Result<usize> {
+    Ok(conn.execute(
+        "UPDATE downloads SET state = 'interrupted', error = 'browser_closed', ended_at = ?1
+         WHERE state IN ('in_progress', 'paused')",
+        [now_ms()],
+    )?)
+}
+
+/// Number of running downloads.
+pub fn active_count(conn: &Connection) -> Result<i64> {
+    Ok(conn.query_row(
+        "SELECT COUNT(*) FROM downloads WHERE state IN ('in_progress', 'paused')",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::{open_memory_connection, PROFILE_SCHEMA};
+
+    fn conn() -> Connection {
+        open_memory_connection(&PROFILE_SCHEMA).unwrap()
+    }
+
+    #[test]
+    fn danger_classification() {
+        for path in [
+            "C:\\Users\\me\\Downloads\\setup.exe",
+            "setup.EXE",
+            "invoice.pdf.exe",
+            "evil.exe.",
+            "evil.exe  ",
+            "evil.exe . .",
+            "script.ps1",
+            "macro.docm",
+            "shortcut.lnk",
+            "/home/me/run.sh",
+            "installer.msi",
+            "page.hta",
+            "disk.iso",
+        ] {
+            assert_eq!(classify_danger(path), Danger::Executable, "{path}");
+        }
+        for path in [
+            "photo.jpg",
+            "report.pdf",
+            "archive.zip",
+            "notes.txt",
+            "exe",
+            "no_extension",
+            "song.mp3",
+            "my.exe.txt",
+            "C:\\dir.exe\\file.txt",
+        ] {
+            assert_eq!(classify_danger(path), Danger::Safe, "{path}");
+        }
+    }
+
+    #[test]
+    fn filename_sanitizing() {
+        assert_eq!(sanitize_filename("report.pdf"), "report.pdf");
+        assert_eq!(sanitize_filename("../../etc/passwd"), "passwd");
+        assert_eq!(sanitize_filename("..\\..\\Windows\\system32\\evil.dll"), "evil.dll");
+        assert_eq!(sanitize_filename("C:\\autoexec.bat"), "autoexec.bat");
+        assert_eq!(sanitize_filename("a<b>c:d\"e|f?g*h.txt"), "a_b_c_d_e_f_g_h.txt");
+        assert_eq!(sanitize_filename("name.txt. . ."), "name.txt");
+        assert_eq!(sanitize_filename("   "), "download");
+        assert_eq!(sanitize_filename(""), "download");
+        assert_eq!(sanitize_filename("..."), "download");
+        assert_eq!(sanitize_filename(".htaccess"), "htaccess");
+        assert_eq!(sanitize_filename("CON"), "_CON");
+        assert_eq!(sanitize_filename("nul.txt"), "_nul.txt");
+        assert_eq!(sanitize_filename("COM1.log"), "_COM1.log");
+        assert_eq!(sanitize_filename("tab\tnew\nline.txt"), "tab_new_line.txt");
+        // Right-to-left override spoofing ("...gpj.exe" shown as "...exe.jpg").
+        assert_eq!(sanitize_filename("photo\u{202E}gpj.exe"), "photo_gpj.exe");
+        assert_eq!(sanitize_filename("отчёт 2026.pdf"), "отчёт 2026.pdf");
+    }
+
+    #[test]
+    fn long_names_keep_extension() {
+        let long = format!("{}.tar.gz", "x".repeat(400));
+        let clean = sanitize_filename(&long);
+        assert_eq!(clean.chars().count(), 150);
+        assert!(clean.ends_with(".gz"));
+        let long_unicode = format!("{}.pdf", "я".repeat(400));
+        let clean = sanitize_filename(&long_unicode);
+        assert_eq!(clean.chars().count(), 150);
+        assert!(clean.ends_with(".pdf"));
+    }
+
+    #[test]
+    fn unique_paths() {
+        let dir = Path::new("/downloads");
+        let taken = ["/downloads/a.txt", "/downloads/a (1).txt", "/downloads/noext"];
+        let exists = |p: &Path| taken.contains(&p.to_string_lossy().replace('\\', "/").as_str());
+        assert_eq!(unique_path(dir, "b.txt", exists), dir.join("b.txt"));
+        assert_eq!(unique_path(dir, "a.txt", exists), dir.join("a (2).txt"));
+        assert_eq!(unique_path(dir, "noext", exists), dir.join("noext (1)"));
+        assert_eq!(unique_path(dir, "../../a.txt", exists), dir.join("a (2).txt"));
+    }
+
+    #[test]
+    fn lifecycle_in_database() {
+        let conn = conn();
+        let id = insert(&conn, "https://example.com/file.zip", "/d/file.zip", "application/zip", 1000).unwrap();
+        assert_eq!(active_count(&conn).unwrap(), 1);
+        update_progress(&conn, id, 400, 1000, DownloadState::InProgress).unwrap();
+        let d = get(&conn, id).unwrap().unwrap();
+        assert_eq!((d.received_bytes, d.state), (400, DownloadState::InProgress));
+        assert_eq!(open_decision(&d), OpenDecision::Refuse);
+
+        finish(&conn, id, DownloadState::Completed, Some("/d/file (1).zip"), None).unwrap();
+        let d = get(&conn, id).unwrap().unwrap();
+        assert_eq!(d.state, DownloadState::Completed);
+        assert_eq!(d.received_bytes, 1000);
+        assert_eq!(d.path, "/d/file (1).zip");
+        assert!(d.ended_at.is_some());
+        assert_eq!(open_decision(&d), OpenDecision::Open);
+        assert_eq!(active_count(&conn).unwrap(), 0);
+    }
+
+    #[test]
+    fn executables_need_confirmation() {
+        let conn = conn();
+        let id = insert(&conn, "https://example.com/setup.exe", "/d/setup.exe", "", -1).unwrap();
+        finish(&conn, id, DownloadState::Completed, None, None).unwrap();
+        let d = get(&conn, id).unwrap().unwrap();
+        assert_eq!(d.danger, Danger::Executable);
+        assert_eq!(open_decision(&d), OpenDecision::Confirm);
+        // Even if the stored danger column were tampered with, the path decides.
+        conn.execute("UPDATE downloads SET danger = 'safe'", []).unwrap();
+        assert_eq!(open_decision(&get(&conn, id).unwrap().unwrap()), OpenDecision::Confirm);
+    }
+
+    #[test]
+    fn interrupted_and_cancelled_cannot_be_opened() {
+        let conn = conn();
+        let a = insert(&conn, "https://example.com/a.txt", "/d/a.txt", "", -1).unwrap();
+        finish(&conn, a, DownloadState::Interrupted, None, Some("network")).unwrap();
+        let b = insert(&conn, "https://example.com/b.txt", "/d/b.txt", "", -1).unwrap();
+        finish(&conn, b, DownloadState::Cancelled, None, None).unwrap();
+        for id in [a, b] {
+            assert_eq!(open_decision(&get(&conn, id).unwrap().unwrap()), OpenDecision::Refuse);
+        }
+        assert_eq!(get(&conn, a).unwrap().unwrap().error.as_deref(), Some("network"));
+    }
+
+    #[test]
+    fn stale_downloads_are_interrupted_at_startup() {
+        let conn = conn();
+        insert(&conn, "https://example.com/a.bin", "/d/a.bin", "", -1).unwrap();
+        let done = insert(&conn, "https://example.com/b.bin", "/d/b.bin", "", -1).unwrap();
+        finish(&conn, done, DownloadState::Completed, None, None).unwrap();
+        assert_eq!(mark_stale_interrupted(&conn).unwrap(), 1);
+        let all = list(&conn, "", 10, 0).unwrap();
+        assert_eq!(all.iter().filter(|d| d.state == DownloadState::Interrupted).count(), 1);
+        assert_eq!(all.iter().filter(|d| d.state == DownloadState::Completed).count(), 1);
+    }
+
+    #[test]
+    fn list_filter_remove_clear() {
+        let conn = conn();
+        let a = insert(&conn, "https://example.com/Report.PDF", "/d/Report.PDF", "", -1).unwrap();
+        let b = insert(&conn, "https://other.example/x.zip", "/d/x.zip", "", -1).unwrap();
+        finish(&conn, a, DownloadState::Completed, None, None).unwrap();
+        assert_eq!(list(&conn, "report", 10, 0).unwrap().len(), 1);
+        assert_eq!(list(&conn, "", 10, 0).unwrap().len(), 2);
+        assert_eq!(list(&conn, "", 1, 1).unwrap().len(), 1);
+        assert_eq!(clear_finished(&conn).unwrap(), 1, "running downloads stay listed");
+        assert_eq!(list(&conn, "", 10, 0).unwrap()[0].id, b);
+        remove(&conn, b).unwrap();
+        assert!(list(&conn, "", 10, 0).unwrap().is_empty());
+    }
+}

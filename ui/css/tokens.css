@@ -1,0 +1,158 @@
+/* Velocity design tokens.
+ *
+ * Graphite surfaces, blue-violet accent. Every color used by the UI comes from
+ * here; components never hard-code colors. `data-theme` and `data-accent` on
+ * <html> are set before first paint by js/lib/boot.js.
+ */
+:root {
+  color-scheme: dark;
+
+  /* Surfaces, darkest to lightest */
+  --bg-0: #0c0d11;
+  --bg-1: #13151b;
+  --bg-2: #1a1d25;
+  --bg-3: #232732;
+  --bg-4: #2d3240;
+  --bg-elevated: #1c1f28;
+  --scrim: rgba(5, 6, 9, 0.6);
+
+  --line: rgba(255, 255, 255, 0.07);
+  --line-strong: rgba(255, 255, 255, 0.13);
+
+  --text-1: #eceef5;
+  --text-2: #a8aec0;
+  --text-3: #6d7488;
+  --text-on-accent: #ffffff;
+
+  --accent-a: #4f8cff;
+  --accent-b: #7c5cff;
+  --accent: #7c5cff;
+  --accent-hover: #8f73ff;
+  --accent-soft: rgba(124, 92, 255, 0.16);
+  --accent-softer: rgba(124, 92, 255, 0.09);
+  --accent-ring: rgba(124, 92, 255, 0.55);
+  --accent-gradient: linear-gradient(135deg, var(--accent-a), var(--accent-b));
+
+  --ok: #3ddc97;
+  --ok-soft: rgba(61, 220, 151, 0.14);
+  --warn: #ffb648;
+  --warn-soft: rgba(255, 182, 72, 0.14);
+  --danger: #ff5d7a;
+  --danger-soft: rgba(255, 93, 122, 0.14);
+  --danger-solid: #e5334f;
+
+  --radius-xs: 5px;
+  --radius-s: 8px;
+  --radius-m: 10px;
+  --radius-l: 14px;
+  --radius-xl: 20px;
+
+  --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --shadow-2: 0 8px 28px rgba(0, 0, 0, 0.45);
+
+  --font-ui: "Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI", system-ui, -apple-system,
+    "Helvetica Neue", "Noto Sans", sans-serif;
+  --font-mono: "Cascadia Code", "Cascadia Mono", Consolas, "DejaVu Sans Mono", monospace;
+  --font-size: 13px;
+  --font-size-s: 12px;
+  --font-size-xs: 11px;
+  --font-size-l: 15px;
+
+  --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --fast: 120ms;
+  --medium: 200ms;
+
+  /* Chrome metrics (kept in sync with src/browser/layout.rs) */
+  --tabstrip-height: 40px;
+  --toolbar-height: 44px;
+  --bookmarks-height: 32px;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+
+  --bg-0: #e8eaf0;
+  --bg-1: #f6f7fa;
+  --bg-2: #ffffff;
+  --bg-3: #eceef4;
+  --bg-4: #dfe3ec;
+  --bg-elevated: #ffffff;
+  --scrim: rgba(30, 34, 46, 0.35);
+
+  --line: rgba(20, 24, 40, 0.09);
+  --line-strong: rgba(20, 24, 40, 0.17);
+
+  --text-1: #171a23;
+  --text-2: #4d5466;
+  --text-3: #8189a0;
+
+  --accent-soft: rgba(124, 92, 255, 0.13);
+  --accent-softer: rgba(124, 92, 255, 0.07);
+
+  --ok: #0e9f67;
+  --warn: #b86e00;
+  --danger: #d92b4b;
+
+  --shadow-1: 0 1px 2px rgba(20, 24, 40, 0.12);
+  --shadow-2: 0 8px 28px rgba(20, 24, 40, 0.18);
+}
+
+:root[data-accent="blue"] {
+  --accent-a: #38bdf8;
+  --accent-b: #3b82f6;
+  --accent: #3b82f6;
+  --accent-hover: #5b98f8;
+  --accent-soft: rgba(59, 130, 246, 0.17);
+  --accent-softer: rgba(59, 130, 246, 0.09);
+  --accent-ring: rgba(59, 130, 246, 0.55);
+}
+:root[data-accent="cyan"] {
+  --accent-a: #22d3ee;
+  --accent-b: #0891b2;
+  --accent: #0ea5c4;
+  --accent-hover: #22b8d6;
+  --accent-soft: rgba(14, 165, 196, 0.17);
+  --accent-softer: rgba(14, 165, 196, 0.09);
+  --accent-ring: rgba(14, 165, 196, 0.55);
+}
+:root[data-accent="emerald"] {
+  --accent-a: #34d399;
+  --accent-b: #059669;
+  --accent: #10a877;
+  --accent-hover: #22bd8b;
+  --accent-soft: rgba(16, 168, 119, 0.17);
+  --accent-softer: rgba(16, 168, 119, 0.09);
+  --accent-ring: rgba(16, 168, 119, 0.55);
+}
+:root[data-accent="amber"] {
+  --accent-a: #fbbf24;
+  --accent-b: #ea8a0c;
+  --accent: #e39212;
+  --accent-hover: #f0a52e;
+  --accent-soft: rgba(227, 146, 18, 0.17);
+  --accent-softer: rgba(227, 146, 18, 0.09);
+  --accent-ring: rgba(227, 146, 18, 0.55);
+  --text-on-accent: #1a1203;
+}
+:root[data-accent="rose"] {
+  --accent-a: #fb7185;
+  --accent-b: #e11d67;
+  --accent: #ec3f73;
+  --accent-hover: #f15c88;
+  --accent-soft: rgba(236, 63, 115, 0.17);
+  --accent-softer: rgba(236, 63, 115, 0.09);
+  --accent-ring: rgba(236, 63, 115, 0.55);
+}
+
+:root[data-density="compact"] {
+  --tabstrip-height: 34px;
+  --toolbar-height: 38px;
+  --bookmarks-height: 28px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --fast: 0ms;
+    --medium: 0ms;
+  }
+}

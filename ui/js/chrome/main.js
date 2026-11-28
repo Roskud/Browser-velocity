@@ -1,0 +1,676 @@
+// Browser chrome: tab strip, toolbar, bookmarks bar, find bar and info bars.
+//
+// This document is a pure view of state owned by the host. The host pushes a
+// `state` snapshot whenever something changes; user actions are sent back as
+// commands. Nothing here talks to the network.
+
+import { call, send, on } from "../lib/bridge.js";
+import { h, icon, mount, $, favicon, debounce } from "../lib/dom.js";
+import { t, localize } from "../lib/i18n.js";
+
+const root = document.documentElement;
+const els = {
+  chrome: $("#chrome"),
+  tabs: $("#tabs"),
+  newTab: $("#new-tab"),
+  privateBadge: $("#private-badge"),
+  back: $("#btn-back"),
+  forward: $("#btn-forward"),
+  reload: $("#btn-reload"),
+  home: $("#btn-home"),
+  omnibox: $("#omnibox"),
+  siteInfo: $("#site-info"),
+  url: $("#url"),
+  zoom: $("#zoom-badge"),
+  star: $("#btn-star"),
+  proxy: $("#proxy-chip"),
+  shield: $("#btn-shield"),
+  downloads: $("#btn-downloads"),
+  profile: $("#btn-profile"),
+  menu: $("#btn-menu"),
+  progress: $("#progress"),
+  bookmarks: $("#bookmarks-bar"),
+  findbar: $("#findbar"),
+  findInput: $("#find-input"),
+  findCount: $("#find-count"),
+  infobars: $("#infobars"),
+  toast: $("#toast"),
+};
+
+/** Latest snapshot from the host. */
+let state = null;
+/** Favicons by tab id (pushed separately; they are large). */
+const favicons = new Map();
+/** Tab elements by id, reused across renders. */
+const tabNodes = new Map();
+
+// ---------------------------------------------------------------- helpers --
+
+function rectOf(node) {
+  const r = node.getBoundingClientRect();
+  return { x: r.left, y: r.top, width: r.width, height: r.height };
+}
+
+function openPopup(kind, anchorNode, align, data) {
+  send("overlay.open", { kind, anchor: rectOf(anchorNode), align: align || "start", data: data || {} });
+}
+
+function run(name) {
+  send("command.run", { name });
+}
+
+function setIcon(button, name) {
+  if (button.dataset.icon === name) return;
+  button.dataset.icon = name;
+  mount(button, icon(name));
+}
+
+// ------------------------------------------------------------------- tabs --
+
+function tabClasses(tab, active) {
+  let cls = "tab";
+  if (active) cls += " active";
+  if (tab.pinned) cls += " pinned";
+  if (tab.state === "unloaded") cls += " unloaded";
+  if (tab.state === "sleeping") cls += " sleeping";
+  if (tab.state === "crashed") cls += " crashed";
+  return cls;
+}
+
+function createTabNode(id) {
+  const iconBox = h("span.tab-icon");
+  const title = h("span.tab-title");
+  const audio = h("button.tab-audio.hidden", { tabIndex: -1 });
+  const close = h("button.tab-close", { tabIndex: -1, title: t("chrome.close_tab") }, icon("close"));
+  const node = h("div.tab", { role: "tab", dataset: { id } }, iconBox, title, audio, close);
+  node.parts = { iconBox, title, audio, close };
+
+  close.addEventListener("click", (event) => {
+    event.stopPropagation();
+    send("tabs.close", { id });
+  });
+  audio.addEventListener("click", (event) => {
+    event.stopPropagation();
+    send("tabs.mute", { id, muted: audio.dataset.muted !== "1" });
+  });
+  node.addEventListener("auxclick", (event) => {
+    if (event.button === 1) {
+      event.preventDefault();
+      send("tabs.close", { id });
+    }
+  });
+  node.addEventListener("contextmenu", (event) => {
+    event.preventDefault();
+    send("overlay.open", {
+      kind: "tab_menu",
+      anchor: { x: event.clientX, y: event.clientY, width: 0, height: 0 },
+      align: "start",
+      data: { id },
+    });
+  });
+  node.addEventListener("pointerdown", (event) => beginTabPointer(event, node, id));
+  return node;
+}
+
+function renderTabIcon(node, tab) {
+  const signature = [tab.loading, tab.state, favicons.get(tab.id) || "", tab.url, tab.context].join("|");
+  if (node.dataset.iconSig === signature) return;
+  node.dataset.iconSig = signature;
+  const box = node.parts.iconBox;
+  let content;
+  if (tab.loading) content = h("span.spinner");
+  else if (tab.state === "crashed") content = icon("alert");
+  else if (tab.url.startsWith("velocity://")) content = icon(internalIcon(tab.url));
+  else content = favicon(favicons.get(tab.id), tab.title || tab.url);
+  mount(box, content, tab.context !== "default" ? h("span.tab-proxy-dot") : null);
+}
+
+function internalIcon(url) {
+  const page = url.slice("velocity://".length).split(/[/?#]/)[0];
+  return (
+    {
+      newtab: "tab",
+      settings: "settings",
+      history: "history",
+      bookmarks: "bookmark",
+      downloads: "download",
+      proxy: "proxy",
+      privacy: "shield",
+      performance: "zap",
+      profiles: "user",
+      about: "info",
+    }[page] || "globe"
+  );
+}
+
+function renderTabs() {
+  const seen = new Set();
+  let previous = null;
+  for (const tab of state.tabs) {
+    seen.add(tab.id);
+    let node = tabNodes.get(tab.id);
+    if (!node) {
+      node = createTabNode(tab.id);
+      tabNodes.set(tab.id, node);
+    }
+    const active = tab.id === state.active;
+    const cls = tabClasses(tab, active);
+    if (node.className !== cls && !node.classList.contains("dragging")) node.className = cls;
+    node.setAttribute("aria-selected", active ? "true" : "false");
+    const title = tab.title || tab.url || t("chrome.new_tab");
+    if (node.parts.title.textContent !== title) node.parts.title.textContent = title;
+    const tooltip = tab.url && tab.url !== title ? `${title}\n${tab.url}` : title;
+    if (node.title !== tooltip) node.title = tooltip;
+    renderTabIcon(node, tab);
+
+    const audio = node.parts.audio;
+    const showAudio = tab.audible || tab.muted;
+    audio.classList.toggle("hidden", !showAudio);
+    if (showAudio) {
+      const muted = tab.muted ? "1" : "0";
+      if (audio.dataset.muted !== muted) {
+        audio.dataset.muted = muted;
+        audio.title = t(tab.muted ? "chrome.unmute_tab" : "chrome.mute_tab");
+        mount(audio, icon(tab.muted ? "volume-off" : "volume"));
+      }
+    }
+
+    // Keep DOM order equal to the model order with minimal moves.
+    const expected = previous ? previous.nextSibling : els.tabs.firstChild;
+    if (node !== expected) els.tabs.insertBefore(node, expected);
+    previous = node;
+  }
+  for (const [id, node] of tabNodes) {
+    if (!seen.has(id)) {
+      node.remove();
+      tabNodes.delete(id);
+      favicons.delete(id);
+    }
+  }
+}
+
+// Tab activation and drag-to-reorder share one pointer gesture.
+let drag = null;
+
+function beginTabPointer(event, node, id) {
+  if (event.button !== 0 || event.target.closest(".tab-close, .tab-audio")) return;
+  send("tabs.activate", { id });
+  const siblings = Array.from(els.tabs.children).filter(
+    (other) => other.classList.contains("pinned") === node.classList.contains("pinned")
+  );
+  drag = {
+    id,
+    node,
+    startX: event.clientX,
+    moved: false,
+    siblings,
+    rects: siblings.map((other) => other.getBoundingClientRect()),
+    from: siblings.indexOf(node),
+    to: siblings.indexOf(node),
+    pointerId: event.pointerId,
+  };
+  node.setPointerCapture(event.pointerId);
+  node.addEventListener("pointermove", moveTabPointer);
+  node.addEventListener("pointerup", endTabPointer);
+  node.addEventListener("pointercancel", endTabPointer);
+}
+
+function moveTabPointer(event) {
+  if (!drag) return;
+  const dx = event.clientX - drag.startX;
+  if (!drag.moved) {
+    if (Math.abs(dx) < 5) return;
+    drag.moved = true;
+    drag.node.classList.add("dragging");
+  }
+  const own = drag.rects[drag.from];
+  const first = drag.rects[0];
+  const last = drag.rects[drag.rects.length - 1];
+  const clamped = Math.max(first.left - own.left, Math.min(last.right - own.right, dx));
+  drag.node.style.transform = `translateX(${clamped}px)`;
+  const center = own.left + own.width / 2 + clamped;
+  let target = drag.from;
+  for (let i = 0; i < drag.rects.length; i++) {
+    const r = drag.rects[i];
+    if (center >= r.left && center <= r.right) {
+      target = i;
+      break;
+    }
+  }
+  if (target === drag.to) return;
+  drag.to = target;
+  drag.siblings.forEach((other, index) => {
+    if (other === drag.node) return;
+    other.classList.add("shifting");
+    let shift = 0;
+    if (drag.from < target && index > drag.from && index <= target) shift = -own.width;
+    if (drag.from > target && index >= target && index < drag.from) shift = own.width;
+    other.style.transform = shift ? `translateX(${shift}px)` : "";
+  });
+}
+
+function endTabPointer() {
+  if (!drag) return;
+  const { node, id, moved, from, to, siblings, pointerId } = drag;
+  node.removeEventListener("pointermove", moveTabPointer);
+  node.removeEventListener("pointerup", endTabPointer);
+  node.removeEventListener("pointercancel", endTabPointer);
+  if (node.hasPointerCapture(pointerId)) node.releasePointerCapture(pointerId);
+  for (const other of siblings) {
+    other.classList.remove("shifting", "dragging");
+    other.style.transform = "";
+  }
+  drag = null;
+  if (moved && from !== to && state) {
+    const pinnedCount = state.tabs.filter((tab) => tab.pinned).length;
+    const base = node.classList.contains("pinned") ? 0 : pinnedCount;
+    send("tabs.move", { id, index: base + to });
+  }
+}
+
+// ---------------------------------------------------------------- toolbar --
+
+function renderUrl(display) {
+  if (!display || !display.short) {
+    els.url.classList.add("placeholder");
+    mount(els.url, t("omnibox.placeholder"));
+    return;
+  }
+  els.url.classList.remove("placeholder");
+  const text = display.short;
+  const start = Math.max(0, Math.min(display.host_start, text.length));
+  const end = Math.max(start, Math.min(display.host_end, text.length));
+  mount(els.url, text.slice(0, start), h("span.host", { text: text.slice(start, end) }), text.slice(end));
+}
+
+const SECURITY = {
+  secure: { icon: "lock", label: "", title: "security.secure" },
+  insecure: { icon: "alert", label: "security.not_secure", title: "security.insecure" },
+  certificate_error: { icon: "alert", label: "security.cert_error", title: "security.cert_error_long" },
+  internal: { icon: "zap", label: "Velocity", title: "security.internal", raw: true },
+  local: { icon: "file", label: "security.file", title: "security.local" },
+  neutral: { icon: "search", label: "", title: "security.neutral" },
+};
+
+function renderSiteInfo(display) {
+  const kind = (display && display.security) || "neutral";
+  const info = SECURITY[kind] || SECURITY.neutral;
+  const signature = kind + "|" + root.lang;
+  if (els.siteInfo.dataset.sig === signature) return;
+  els.siteInfo.dataset.sig = signature;
+  els.siteInfo.className = "site-info " + kind;
+  els.siteInfo.title = t(info.title);
+  const label = info.label ? (info.raw ? info.label : t(info.label)) : "";
+  mount(els.siteInfo, icon(info.icon), label ? h("span", { text: label }) : null);
+}
+
+function renderProxy(proxy) {
+  const signature = JSON.stringify(proxy);
+  if (els.proxy.dataset.sig === signature) return;
+  els.proxy.dataset.sig = signature;
+  let cls = "proxy-chip";
+  if (proxy.status === "error") cls += " error";
+  else if (proxy.status === "warn") cls += " warn";
+  else if (proxy.proxied) cls += " proxied";
+  els.proxy.className = cls;
+  els.proxy.title = proxy.tooltip || t("chrome.proxy");
+  mount(
+    els.proxy,
+    icon(proxy.kill_switch ? "shield-check" : proxy.proxied ? "proxy" : "globe"),
+    h("span.label", { text: proxy.label || t("proxy.direct") }),
+    proxy.country ? h("span.cc", { text: proxy.country }) : null
+  );
+}
+
+function renderToolbar() {
+  const nav = state.nav;
+  els.back.disabled = !nav.can_back;
+  els.forward.disabled = !nav.can_forward;
+  setIcon(els.reload, nav.loading ? "close" : "reload");
+  els.reload.title = t(nav.loading ? "chrome.stop" : "chrome.reload");
+  els.home.classList.toggle("hidden", !state.settings.show_home_button);
+  els.progress.classList.toggle("loading", !!nav.loading);
+
+  renderUrl(nav.display);
+  renderSiteInfo(nav.display);
+
+  const zoomPercent = Math.round((nav.zoom || 1) * 100);
+  els.zoom.classList.toggle("hidden", zoomPercent === 100);
+  els.zoom.textContent = zoomPercent + "%";
+
+  els.star.classList.toggle("on", !!nav.bookmarked);
+  els.star.title = t(nav.bookmarked ? "chrome.bookmark_edit" : "chrome.bookmark");
+  const starIcon = nav.bookmarked ? "star-on" : "star";
+  if (els.star.dataset.icon !== starIcon) {
+    els.star.dataset.icon = starIcon;
+    mount(els.star, icon("star", nav.bookmarked ? "filled" : ""));
+  }
+  els.star.disabled = !nav.can_bookmark;
+
+  renderProxy(state.proxy);
+
+  const blocked = nav.blocked || 0;
+  mount(
+    els.shield,
+    icon(state.privacy && state.privacy.protection ? "shield-check" : "shield"),
+    blocked > 0 ? h("span.count", { text: blocked > 99 ? "99+" : String(blocked) }) : null
+  );
+
+  const downloads = state.downloads || {};
+  els.downloads.classList.toggle("busy", downloads.active > 0);
+  if (downloads.active > 0 && typeof downloads.progress === "number") {
+    const angle = Math.round(downloads.progress * 360);
+    els.downloads.style.setProperty(
+      "background",
+      `conic-gradient(var(--accent-soft) ${angle}deg, transparent ${angle}deg)`
+    );
+  } else {
+    els.downloads.style.removeProperty("background");
+  }
+
+  const profile = state.profile || {};
+  els.profile.textContent = (profile.name || "?").trim().charAt(0);
+  els.profile.title = `${t("chrome.profile")}: ${profile.name || ""}`;
+  if (profile.color) els.profile.style.background = profile.color;
+}
+
+// ---------------------------------------------------------- bookmarks bar --
+
+function renderBookmarks() {
+  const visible = !!state.settings.show_bookmarks_bar;
+  els.bookmarks.classList.toggle("hidden", !visible);
+  if (!visible) return;
+  const items = state.bookmarks_bar || [];
+  const signature = JSON.stringify(items);
+  if (els.bookmarks.dataset.sig === signature) return;
+  els.bookmarks.dataset.sig = signature;
+  if (items.length === 0) {
+    mount(els.bookmarks, h("span.bm-empty", { text: t("bookmarks.bar_empty") }));
+    return;
+  }
+  mount(
+    els.bookmarks,
+    items.map((item) => {
+      const button = h(
+        "button.bm-item",
+        { title: item.url ? `${item.title}\n${item.url}` : item.title },
+        item.is_folder ? icon("folder") : favicon(item.favicon, item.title || item.url),
+        h("span.label", { text: item.title || item.url || "" })
+      );
+      button.addEventListener("click", (event) => {
+        if (item.is_folder) {
+          openPopup("bookmark_folder", button, "start", { id: item.id });
+        } else {
+          send("tabs.open", { url: item.url, disposition: event.ctrlKey ? "background" : "current" });
+        }
+      });
+      button.addEventListener("auxclick", (event) => {
+        if (event.button === 1 && !item.is_folder) send("tabs.open", { url: item.url, disposition: "background" });
+      });
+      return button;
+    })
+  );
+}
+
+// --------------------------------------------------------------- find bar --
+
+let findOpen = false;
+
+function renderFind() {
+  const find = state.find;
+  const open = !!(find && find.open);
+  if (open !== findOpen) {
+    findOpen = open;
+    els.findbar.classList.toggle("hidden", !open);
+    if (open) {
+      els.findInput.value = find.text || "";
+      requestAnimationFrame(() => {
+        els.findInput.focus();
+        els.findInput.select();
+      });
+    }
+  }
+  if (!open) return;
+  const hasText = els.findInput.value.length > 0;
+  els.findCount.classList.toggle("none", hasText && find.matches === 0 && find.counted);
+  els.findCount.textContent = !hasText || !find.counted ? "" : `${find.active}/${find.matches}`;
+}
+
+const sendFind = debounce(() => send("find.start", { text: els.findInput.value }), 90);
+
+// -------------------------------------------------------------- info bars --
+
+function renderInfobars() {
+  const bars = state.infobars || [];
+  const signature = JSON.stringify(bars);
+  if (els.infobars.dataset.sig === signature) return;
+  els.infobars.dataset.sig = signature;
+  mount(
+    els.infobars,
+    bars.map((bar) =>
+      h(
+        "div.infobar",
+        { class: bar.kind || "info" },
+        icon(bar.kind === "danger" || bar.kind === "warn" ? "alert" : "info"),
+        h("span.text", { text: bar.text_key ? t(bar.text_key, bar.params) : bar.text || "" }),
+        h(
+          "div.actions",
+          (bar.actions || []).map((action) =>
+            h("button.btn.small", {
+              class: action.primary ? "primary" : "",
+              text: action.label_key ? t(action.label_key) : action.label || "",
+              onclick: () => send("infobar.action", { id: bar.id, action: action.id }),
+            })
+          )
+        ),
+        h(
+          "button.icon-btn",
+          { title: t("common.dismiss"), onclick: () => send("infobar.action", { id: bar.id, action: "dismiss" }) },
+          icon("close")
+        )
+      )
+    )
+  );
+}
+
+// ------------------------------------------------------------------ toast --
+
+let toastTimer = 0;
+
+function showToast(toast) {
+  clearTimeout(toastTimer);
+  els.toast.className = "toast " + (toast.kind || "info");
+  const iconName = { ok: "check", warn: "alert", danger: "alert" }[toast.kind] || "info";
+  mount(els.toast, icon(iconName), h("span", { text: toast.text_key ? t(toast.text_key, toast.params) : toast.text || "" }));
+  toastTimer = setTimeout(() => els.toast.classList.add("hidden"), toast.duration_ms || 4000);
+}
+
+// ----------------------------------------------------------------- render --
+
+let lastHeight = -1;
+
+function reportLayout() {
+  const height = Math.ceil(els.chrome.getBoundingClientRect().height);
+  if (height === lastHeight) return;
+  lastHeight = height;
+  send("chrome.layout", { height });
+}
+
+function render() {
+  if (!state) return;
+  root.dataset.maximized = state.window.maximized ? "1" : "0";
+  root.dataset.fullscreen = state.window.fullscreen ? "1" : "0";
+  if (state.window.private) {
+    els.privateBadge.classList.remove("hidden");
+    if (!els.privateBadge.firstChild) {
+      mount(els.privateBadge, icon("private"), h("span", { text: t("chrome.private") }));
+    }
+  }
+  setIcon($("#wc-max"), state.window.maximized ? "win-restore" : "win-maximize");
+  $("#wc-max").title = t(state.window.maximized ? "window.restore" : "window.maximize");
+  renderTabs();
+  renderToolbar();
+  renderBookmarks();
+  renderFind();
+  renderInfobars();
+  reportLayout();
+}
+
+// ------------------------------------------------------------ interaction --
+
+function wire() {
+  setIcon(els.newTab, "plus");
+  setIcon(els.back, "back");
+  setIcon(els.forward, "forward");
+  setIcon(els.home, "home");
+  setIcon(els.downloads, "download");
+  setIcon(els.menu, "menu");
+  setIcon($("#wc-min"), "win-minimize");
+  setIcon($("#wc-close"), "win-close");
+  setIcon($("#find-prev"), "chevron-up");
+  setIcon($("#find-next"), "chevron-down");
+  setIcon($("#find-close"), "close");
+
+  els.newTab.addEventListener("click", () => run("new_tab"));
+  els.back.addEventListener("click", () => run("back"));
+  els.forward.addEventListener("click", () => run("forward"));
+  els.reload.addEventListener("click", (event) => {
+    if (state && state.nav.loading) run("stop");
+    else run(event.shiftKey || event.ctrlKey ? "hard_reload" : "reload");
+  });
+  els.home.addEventListener("click", () => run("home"));
+
+  const openOmnibox = () =>
+    openPopup("omnibox", els.omnibox, "cover", { text: state ? state.nav.display.full : "" });
+  els.omnibox.addEventListener("mousedown", (event) => {
+    if (event.button !== 0 || event.target.closest("button")) return;
+    event.preventDefault();
+    openOmnibox();
+  });
+  els.omnibox.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" || event.key === " ") openOmnibox();
+  });
+
+  els.siteInfo.addEventListener("click", () => openPopup("site_info", els.siteInfo, "start"));
+  els.zoom.addEventListener("click", () => openPopup("zoom", els.zoom, "end"));
+  els.star.addEventListener("click", () => openPopup("bookmark", els.star, "end"));
+  els.proxy.addEventListener("click", () => openPopup("proxy", els.proxy, "end"));
+  els.shield.addEventListener("click", () => openPopup("shield", els.shield, "end"));
+  els.downloads.addEventListener("click", () => openPopup("downloads", els.downloads, "end"));
+  els.profile.addEventListener("click", () => openPopup("profile", els.profile, "end"));
+  els.menu.addEventListener("click", () => openPopup("main_menu", els.menu, "end"));
+
+  // Window controls and frame.
+  $("#wc-min").addEventListener("click", () => send("window.minimize"));
+  $("#wc-max").addEventListener("click", () => send("window.maximize"));
+  $("#wc-close").addEventListener("click", () => send("window.close"));
+  for (const grip of document.querySelectorAll(".grip")) {
+    grip.addEventListener("mousedown", (event) => {
+      if (event.button === 0) send("window.resize", { edge: grip.dataset.edge });
+    });
+  }
+  // Fallback for engines without CSS `app-region` support: drag the window
+  // from empty tab-strip space, double-click to maximize.
+  const strip = $("#tabstrip");
+  strip.addEventListener("mousedown", (event) => {
+    if (event.button !== 0 || root.dataset.frame === "native") return;
+    if (event.target === strip || event.target.id === "drag-region") {
+      if (event.detail === 2) send("window.maximize");
+      else send("window.drag");
+    }
+  });
+  strip.addEventListener("dblclick", (event) => {
+    if (event.target === els.tabs) run("new_tab");
+  });
+  // Mouse wheel over the tab strip switches tabs.
+  els.tabs.addEventListener(
+    "wheel",
+    (event) => {
+      if (Math.abs(event.deltaY) < 20) return;
+      run(event.deltaY > 0 ? "next_tab" : "prev_tab");
+    },
+    { passive: true }
+  );
+
+  // Find bar.
+  els.findInput.addEventListener("input", sendFind);
+  els.findInput.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      send(event.shiftKey ? "find.prev" : "find.next", { text: els.findInput.value });
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      send("find.stop");
+    }
+  });
+  $("#find-prev").addEventListener("click", () => send("find.prev", { text: els.findInput.value }));
+  $("#find-next").addEventListener("click", () => send("find.next", { text: els.findInput.value }));
+  $("#find-close").addEventListener("click", () => send("find.stop"));
+
+  // Keyboard shortcuts typed while the toolbar has focus are resolved by the
+  // host with the same table it uses everywhere else.
+  window.addEventListener("keydown", (event) => {
+    const accelerator = event.ctrlKey || event.altKey || event.metaKey || /^F\d+$/.test(event.key);
+    if (!accelerator) return;
+    send("chrome.key", {
+      vk: event.keyCode,
+      ctrl: event.ctrlKey || event.metaKey,
+      shift: event.shiftKey,
+      alt: event.altKey,
+    });
+    // Engine defaults that must not run inside the toolbar document.
+    if (/^F(5|7)$/.test(event.key) || (event.ctrlKey && /^[rpso]$/i.test(event.key))) {
+      event.preventDefault();
+    }
+  });
+
+  window.addEventListener("contextmenu", (event) => {
+    if (!event.target.closest("input")) event.preventDefault();
+  });
+  new ResizeObserver(reportLayout).observe(els.chrome);
+}
+
+// Host events.
+on("state", (snapshot) => {
+  state = snapshot;
+  render();
+});
+on("favicon", ({ id, data }) => {
+  if (data) favicons.set(id, data);
+  else favicons.delete(id);
+  const node = tabNodes.get(id);
+  const tab = state && state.tabs.find((candidate) => candidate.id === id);
+  if (node && tab) renderTabIcon(node, tab);
+});
+on("toast", showToast);
+on("ui.popup", ({ kind }) => {
+  const anchors = {
+    omnibox: [els.omnibox, "cover"],
+    main_menu: [els.menu, "end"],
+    proxy: [els.proxy, "end"],
+    downloads: [els.downloads, "end"],
+    bookmark: [els.star, "end"],
+    shield: [els.shield, "end"],
+    profile: [els.profile, "end"],
+    zoom: [els.zoom.classList.contains("hidden") ? els.star : els.zoom, "end"],
+    site_info: [els.siteInfo, "start"],
+  };
+  const entry = anchors[kind];
+  if (!entry) return;
+  const data = kind === "omnibox" ? { text: state ? state.nav.display.full : "" } : {};
+  openPopup(kind, entry[0], entry[1], data);
+});
+on("find.focus", () => {
+  els.findInput.focus();
+  els.findInput.select();
+});
+
+localize();
+wire();
+call("chrome.ready")
+  .then((snapshot) => {
+    state = snapshot;
+    for (const [id, data] of Object.entries(snapshot.favicons || {})) favicons.set(Number(id), data);
+    render();
+  })
+  .catch((error) => console.error("chrome.ready failed", error));

@@ -1,0 +1,318 @@
+//! Protection of stored secrets (proxy passwords).
+//!
+//! Secrets are never written to SQLite in plaintext. On Windows they are
+//! encrypted with DPAPI (`CryptProtectData`), which binds them to the Windows
+//! user account: the database file alone, copied to another machine or read
+//! by another user, does not reveal them.
+//!
+//! On other platforms (development builds only) there is no persistent
+//! protection; secrets live in memory for the session and must be re-entered
+//! after a restart. That limitation is deliberate - a made-up "encryption"
+//! with a key stored next to the data would only look secure.
+
+use std::{
+    collections::HashMap,
+    fmt,
+    sync::{Arc, Mutex},
+};
+
+use zeroize::Zeroize;
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum VaultError {
+    #[error("the stored secret cannot be read on this device or by this user; enter it again")]
+    Unavailable,
+    #[error("the operating system refused to protect the secret: {0}")]
+    Os(String),
+    #[error("stored secret is damaged")]
+    Corrupt,
+}
+
+/// A secret string that is wiped from memory when dropped and never printed.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Secret(String);
+
+impl Secret {
+    pub fn new(value: impl Into<String>) -> Secret {
+        Secret(value.into())
+    }
+
+    /// The secret itself. Call sites must not log or persist the result.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Secret(***)")
+    }
+}
+
+impl fmt::Display for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("***")
+    }
+}
+
+/// Turns secrets into opaque blobs safe to store, and back.
+pub trait SecretVault: Send + Sync {
+    fn protect(&self, secret: &Secret) -> Result<Vec<u8>, VaultError>;
+    fn unprotect(&self, blob: &[u8]) -> Result<Secret, VaultError>;
+    /// Human-readable description for the security page.
+    fn description(&self) -> &'static str;
+    /// Do protected blobs survive a restart?
+    fn is_persistent(&self) -> bool;
+}
+
+/// The vault for the current platform.
+pub fn platform_vault() -> Arc<dyn SecretVault> {
+    #[cfg(windows)]
+    {
+        Arc::new(dpapi::DpapiVault)
+    }
+    #[cfg(not(windows))]
+    {
+        Arc::new(MemoryVault::new())
+    }
+}
+
+const MEMORY_MAGIC: &[u8; 4] = b"VMEM";
+
+/// Session-only vault: blobs are references into process memory.
+pub struct MemoryVault {
+    /// Random per-process id so blobs from another run are recognized as
+    /// unavailable rather than resolving to the wrong secret.
+    run_id: u64,
+    secrets: Mutex<HashMap<u64, Secret>>,
+}
+
+impl MemoryVault {
+    pub fn new() -> MemoryVault {
+        let mut bytes = [0u8; 8];
+        let _ = getrandom::fill(&mut bytes);
+        MemoryVault {
+            run_id: u64::from_le_bytes(bytes),
+            secrets: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl Default for MemoryVault {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SecretVault for MemoryVault {
+    fn protect(&self, secret: &Secret) -> Result<Vec<u8>, VaultError> {
+        let mut bytes = [0u8; 8];
+        getrandom::fill(&mut bytes).map_err(|e| VaultError::Os(e.to_string()))?;
+        let handle = u64::from_le_bytes(bytes);
+        self.secrets
+            .lock()
+            .map_err(|_| VaultError::Corrupt)?
+            .insert(handle, secret.clone());
+        let mut blob = Vec::with_capacity(20);
+        blob.extend_from_slice(MEMORY_MAGIC);
+        blob.extend_from_slice(&self.run_id.to_le_bytes());
+        blob.extend_from_slice(&handle.to_le_bytes());
+        Ok(blob)
+    }
+
+    fn unprotect(&self, blob: &[u8]) -> Result<Secret, VaultError> {
+        if blob.len() != 20 || &blob[..4] != MEMORY_MAGIC {
+            // A DPAPI blob on a non-Windows build, or garbage.
+            return Err(VaultError::Unavailable);
+        }
+        let run_id = u64::from_le_bytes(blob[4..12].try_into().map_err(|_| VaultError::Corrupt)?);
+        let handle = u64::from_le_bytes(blob[12..20].try_into().map_err(|_| VaultError::Corrupt)?);
+        if run_id != self.run_id {
+            return Err(VaultError::Unavailable);
+        }
+        self.secrets
+            .lock()
+            .map_err(|_| VaultError::Corrupt)?
+            .get(&handle)
+            .cloned()
+            .ok_or(VaultError::Unavailable)
+    }
+
+    fn description(&self) -> &'static str {
+        "Session memory only (development build): proxy passwords are not saved to disk"
+    }
+
+    fn is_persistent(&self) -> bool {
+        false
+    }
+}
+
+#[cfg(windows)]
+mod dpapi {
+    use super::{Secret, SecretVault, VaultError};
+    use windows::{
+        core::w,
+        Win32::{
+            Foundation::{LocalFree, HLOCAL},
+            Security::Cryptography::{
+                CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+            },
+        },
+    };
+    use zeroize::Zeroize;
+
+    const DPAPI_MAGIC: &[u8; 4] = b"VDP1";
+    /// Domain separation for Velocity's DPAPI blobs. Not a secret: it keeps
+    /// blobs from being interchangeable with other applications' blobs.
+    const ENTROPY: &[u8] = b"Velocity Browser / proxy credentials / v1";
+
+    pub struct DpapiVault;
+
+    fn blob(bytes: &[u8]) -> CRYPT_INTEGER_BLOB {
+        CRYPT_INTEGER_BLOB {
+            cbData: bytes.len() as u32,
+            pbData: bytes.as_ptr() as *mut u8,
+        }
+    }
+
+    /// Copies an output blob allocated by DPAPI and frees the original.
+    unsafe fn take(out: CRYPT_INTEGER_BLOB) -> Vec<u8> {
+        if out.pbData.is_null() {
+            return Vec::new();
+        }
+        let slice = std::slice::from_raw_parts_mut(out.pbData, out.cbData as usize);
+        let copy = slice.to_vec();
+        slice.zeroize();
+        let _ = LocalFree(Some(HLOCAL(out.pbData as *mut _)));
+        copy
+    }
+
+    impl SecretVault for DpapiVault {
+        fn protect(&self, secret: &Secret) -> Result<Vec<u8>, VaultError> {
+            let input = blob(secret.expose().as_bytes());
+            let entropy = blob(ENTROPY);
+            let mut output = CRYPT_INTEGER_BLOB::default();
+            // SAFETY: the input blobs point at live buffers for the duration
+            // of the call; the output blob is released by `take`.
+            unsafe {
+                CryptProtectData(
+                    &input,
+                    w!("Velocity Browser proxy credential"),
+                    Some(&entropy),
+                    None,
+                    None,
+                    CRYPTPROTECT_UI_FORBIDDEN,
+                    &mut output,
+                )
+                .map_err(|e| VaultError::Os(e.message()))?;
+                let mut protected = take(output);
+                let mut result = Vec::with_capacity(protected.len() + 4);
+                result.extend_from_slice(DPAPI_MAGIC);
+                result.append(&mut protected);
+                Ok(result)
+            }
+        }
+
+        fn unprotect(&self, data: &[u8]) -> Result<Secret, VaultError> {
+            if data.len() <= 4 || &data[..4] != DPAPI_MAGIC {
+                return Err(VaultError::Unavailable);
+            }
+            let input = blob(&data[4..]);
+            let entropy = blob(ENTROPY);
+            let mut output = CRYPT_INTEGER_BLOB::default();
+            // SAFETY: as in `protect`.
+            unsafe {
+                CryptUnprotectData(
+                    &input,
+                    None,
+                    Some(&entropy),
+                    None,
+                    None,
+                    CRYPTPROTECT_UI_FORBIDDEN,
+                    &mut output,
+                )
+                // Wrong user, wrong machine or tampered data all end up here.
+                .map_err(|_| VaultError::Unavailable)?;
+                let mut plain = take(output);
+                let text = String::from_utf8(plain.clone()).map_err(|_| VaultError::Corrupt);
+                plain.zeroize();
+                text.map(Secret::new)
+            }
+        }
+
+        fn description(&self) -> &'static str {
+            "Windows Data Protection API (DPAPI), bound to your Windows account"
+        }
+
+        fn is_persistent(&self) -> bool {
+            true
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secrets_are_never_printed() {
+        let secret = Secret::new("hunter2");
+        assert_eq!(format!("{secret:?}"), "Secret(***)");
+        assert_eq!(format!("{secret}"), "***");
+        assert_eq!(secret.expose(), "hunter2");
+        #[derive(Debug)]
+        #[allow(dead_code)]
+        struct Holder {
+            user: String,
+            password: Secret,
+        }
+        let debug = format!(
+            "{:?}",
+            Holder {
+                user: "u".into(),
+                password: secret
+            }
+        );
+        assert!(!debug.contains("hunter2"));
+    }
+
+    #[test]
+    fn memory_vault_roundtrip() {
+        let vault = MemoryVault::new();
+        let blob = vault.protect(&Secret::new("pässword ✓")).unwrap();
+        assert!(!blob.windows(4).any(|w| w == b"p\xc3\xa4s"), "blob must not contain the secret");
+        assert_eq!(vault.unprotect(&blob).unwrap().expose(), "pässword ✓");
+        assert!(!vault.is_persistent());
+    }
+
+    #[test]
+    fn memory_vault_rejects_foreign_blobs() {
+        let a = MemoryVault::new();
+        let b = MemoryVault::new();
+        let blob = a.protect(&Secret::new("x")).unwrap();
+        assert_eq!(b.unprotect(&blob), Err(VaultError::Unavailable));
+        assert_eq!(a.unprotect(b"VDP1\x01\x02\x03"), Err(VaultError::Unavailable));
+        assert_eq!(a.unprotect(b""), Err(VaultError::Unavailable));
+        let mut tampered = blob.clone();
+        tampered[15] ^= 0xff;
+        assert_eq!(a.unprotect(&tampered), Err(VaultError::Unavailable));
+    }
+
+    #[test]
+    fn platform_vault_roundtrip() {
+        let vault = platform_vault();
+        let blob = vault.protect(&Secret::new("s3cr3t")).unwrap();
+        assert_eq!(vault.unprotect(&blob).unwrap().expose(), "s3cr3t");
+        assert!(!blob.windows(6).any(|w| w == b"s3cr3t"));
+    }
+}

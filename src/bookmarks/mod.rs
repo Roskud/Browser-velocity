@@ -1,0 +1,450 @@
+//! Bookmarks: a tree of folders and URLs with two fixed roots.
+
+mod html;
+
+pub use html::{export_html, import_html, ImportStats};
+
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::Serialize;
+
+use crate::storage::{self, now_ms};
+
+/// Root folder shown in the bookmarks bar.
+pub const BAR_ID: i64 = 1;
+/// Root folder for everything else.
+pub const OTHER_ID: i64 = 2;
+
+#[derive(Debug, thiserror::Error)]
+pub enum BookmarkError {
+    #[error("bookmark not found")]
+    NotFound,
+    #[error("the root folders cannot be changed")]
+    RootIsFixed,
+    #[error("a folder cannot be moved into itself")]
+    Cycle,
+    #[error("the parent is not a folder")]
+    ParentNotFolder,
+    #[error("this kind of URL cannot be bookmarked")]
+    UrlNotAllowed,
+    #[error(transparent)]
+    Storage(#[from] storage::Error),
+}
+
+impl From<rusqlite::Error> for BookmarkError {
+    fn from(err: rusqlite::Error) -> Self {
+        BookmarkError::Storage(err.into())
+    }
+}
+
+type Result<T> = std::result::Result<T, BookmarkError>;
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct Bookmark {
+    pub id: i64,
+    pub parent_id: Option<i64>,
+    pub position: i64,
+    pub is_folder: bool,
+    pub title: String,
+    pub url: Option<String>,
+    pub created_at: i64,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct BookmarkNode {
+    #[serde(flatten)]
+    pub bookmark: Bookmark,
+    pub children: Vec<BookmarkNode>,
+}
+
+/// URLs that may be stored as bookmarks. Script URLs (bookmarklets) are
+/// refused: opening one would run arbitrary script in the current page.
+pub fn is_allowed_url(url: &str) -> bool {
+    let lower = url.trim_start().to_ascii_lowercase();
+    url.len() <= 4096
+        && (lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("file://")
+            || lower.starts_with("velocity://"))
+}
+
+fn search_text(title: &str, url: Option<&str>) -> String {
+    format!("{} {}", title.to_lowercase(), url.unwrap_or("").to_lowercase())
+}
+
+fn row_to_bookmark(row: &rusqlite::Row<'_>) -> rusqlite::Result<Bookmark> {
+    Ok(Bookmark {
+        id: row.get(0)?,
+        parent_id: row.get(1)?,
+        position: row.get(2)?,
+        is_folder: row.get::<_, i64>(3)? != 0,
+        title: row.get(4)?,
+        url: row.get(5)?,
+        created_at: row.get(6)?,
+    })
+}
+
+const COLUMNS: &str = "id, parent_id, position, is_folder, title, url, created_at";
+
+pub fn get(conn: &Connection, id: i64) -> Result<Bookmark> {
+    conn.prepare_cached(&format!("SELECT {COLUMNS} FROM bookmarks WHERE id = ?1"))?
+        .query_row([id], row_to_bookmark)
+        .optional()?
+        .ok_or(BookmarkError::NotFound)
+}
+
+fn require_folder(conn: &Connection, id: i64) -> Result<()> {
+    match get(conn, id) {
+        Ok(b) if b.is_folder => Ok(()),
+        Ok(_) => Err(BookmarkError::ParentNotFolder),
+        Err(e) => Err(e),
+    }
+}
+
+fn child_count(conn: &Connection, parent_id: i64) -> Result<i64> {
+    Ok(conn
+        .prepare_cached("SELECT COUNT(*) FROM bookmarks WHERE parent_id = ?1")?
+        .query_row([parent_id], |r| r.get(0))?)
+}
+
+/// Rewrites positions of a folder's children to 0..n in their current order.
+fn renumber(conn: &Connection, parent_id: i64) -> Result<()> {
+    let ids: Vec<i64> = conn
+        .prepare_cached("SELECT id FROM bookmarks WHERE parent_id = ?1 ORDER BY position, id")?
+        .query_map([parent_id], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut stmt = conn.prepare_cached("UPDATE bookmarks SET position = ?2 WHERE id = ?1")?;
+    for (position, id) in ids.iter().enumerate() {
+        stmt.execute(params![id, position as i64])?;
+    }
+    Ok(())
+}
+
+/// Adds a bookmark (`url = Some`) or a folder (`url = None`). `position` of
+/// `None` appends.
+pub fn add(
+    conn: &Connection,
+    parent_id: i64,
+    title: &str,
+    url: Option<&str>,
+    position: Option<i64>,
+) -> Result<i64> {
+    require_folder(conn, parent_id)?;
+    if let Some(url) = url {
+        if !is_allowed_url(url) {
+            return Err(BookmarkError::UrlNotAllowed);
+        }
+    }
+    let count = child_count(conn, parent_id)?;
+    let position = position.map_or(count, |p| p.clamp(0, count));
+    conn.prepare_cached("UPDATE bookmarks SET position = position + 1 WHERE parent_id = ?1 AND position >= ?2")?
+        .execute(params![parent_id, position])?;
+    let title: String = title.chars().take(512).collect();
+    conn.prepare_cached(
+        "INSERT INTO bookmarks (parent_id, position, is_folder, title, url, search_text, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+    )?
+    .execute(params![
+        parent_id,
+        position,
+        url.is_none() as i64,
+        title,
+        url,
+        search_text(&title, url),
+        now_ms()
+    ])?;
+    Ok(conn.last_insert_rowid())
+}
+
+/// Changes title and/or URL.
+pub fn update(conn: &Connection, id: i64, title: Option<&str>, url: Option<&str>) -> Result<()> {
+    let existing = get(conn, id)?;
+    if existing.parent_id.is_none() {
+        return Err(BookmarkError::RootIsFixed);
+    }
+    let title: String = title
+        .map(|t| t.chars().take(512).collect())
+        .unwrap_or(existing.title);
+    let url = match (existing.is_folder, url) {
+        (true, _) => None,
+        (false, Some(url)) => {
+            if !is_allowed_url(url) {
+                return Err(BookmarkError::UrlNotAllowed);
+            }
+            Some(url.to_string())
+        }
+        (false, None) => existing.url,
+    };
+    conn.prepare_cached("UPDATE bookmarks SET title = ?2, url = ?3, search_text = ?4 WHERE id = ?1")?
+        .execute(params![id, title, url, search_text(&title, url.as_deref())])?;
+    Ok(())
+}
+
+/// Removes a bookmark or a folder with everything in it.
+pub fn remove(conn: &Connection, id: i64) -> Result<()> {
+    let existing = get(conn, id)?;
+    let Some(parent_id) = existing.parent_id else {
+        return Err(BookmarkError::RootIsFixed);
+    };
+    conn.execute("DELETE FROM bookmarks WHERE id = ?1", [id])?;
+    renumber(conn, parent_id)
+}
+
+fn is_descendant(conn: &Connection, candidate: i64, ancestor: i64) -> Result<bool> {
+    let mut current = Some(candidate);
+    let mut hops = 0;
+    while let Some(id) = current {
+        if id == ancestor {
+            return Ok(true);
+        }
+        current = conn
+            .prepare_cached("SELECT parent_id FROM bookmarks WHERE id = ?1")?
+            .query_row([id], |r| r.get::<_, Option<i64>>(0))
+            .optional()?
+            .flatten();
+        hops += 1;
+        if hops > 10_000 {
+            return Ok(true); // corrupt tree: refuse the move
+        }
+    }
+    Ok(false)
+}
+
+/// Moves a bookmark to `new_parent` at `position` (index among the new
+/// siblings; `None` appends).
+pub fn move_to(conn: &Connection, id: i64, new_parent: i64, position: Option<i64>) -> Result<()> {
+    let existing = get(conn, id)?;
+    let Some(old_parent) = existing.parent_id else {
+        return Err(BookmarkError::RootIsFixed);
+    };
+    require_folder(conn, new_parent)?;
+    if is_descendant(conn, new_parent, id)? {
+        return Err(BookmarkError::Cycle);
+    }
+    // Detach, close the gap, then insert at the requested slot.
+    conn.execute("UPDATE bookmarks SET parent_id = NULL, position = -1 WHERE id = ?1", [id])?;
+    renumber(conn, old_parent)?;
+    let count = child_count(conn, new_parent)?;
+    let position = position.map_or(count, |p| p.clamp(0, count));
+    conn.execute(
+        "UPDATE bookmarks SET position = position + 1 WHERE parent_id = ?1 AND position >= ?2",
+        params![new_parent, position],
+    )?;
+    conn.execute(
+        "UPDATE bookmarks SET parent_id = ?2, position = ?3 WHERE id = ?1",
+        params![id, new_parent, position],
+    )?;
+    Ok(())
+}
+
+pub fn children(conn: &Connection, parent_id: i64) -> Result<Vec<Bookmark>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {COLUMNS} FROM bookmarks WHERE parent_id = ?1 ORDER BY position, id"
+    ))?;
+    let rows = stmt.query_map([parent_id], row_to_bookmark)?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// The whole tree: the two roots with nested children.
+pub fn tree(conn: &Connection) -> Result<Vec<BookmarkNode>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {COLUMNS} FROM bookmarks ORDER BY parent_id IS NOT NULL, parent_id, position, id"
+    ))?;
+    let all: Vec<Bookmark> = stmt
+        .query_map([], row_to_bookmark)?
+        .collect::<rusqlite::Result<_>>()?;
+    fn build(all: &[Bookmark], parent: Option<i64>, depth: usize) -> Vec<BookmarkNode> {
+        if depth > 64 {
+            return Vec::new();
+        }
+        all.iter()
+            .filter(|b| b.parent_id == parent)
+            .map(|b| BookmarkNode {
+                bookmark: b.clone(),
+                children: if b.is_folder {
+                    build(all, Some(b.id), depth + 1)
+                } else {
+                    Vec::new()
+                },
+            })
+            .collect()
+    }
+    Ok(build(&all, None, 0))
+}
+
+/// Bookmarks (not folders) pointing at `url`.
+pub fn find_by_url(conn: &Connection, url: &str) -> Result<Vec<Bookmark>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {COLUMNS} FROM bookmarks WHERE url = ?1 ORDER BY id"
+    ))?;
+    let rows = stmt.query_map([url], row_to_bookmark)?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+pub fn is_bookmarked(conn: &Connection, url: &str) -> Result<bool> {
+    Ok(conn
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM bookmarks WHERE url = ?1)")?
+        .query_row([url], |r| r.get::<_, i64>(0))?
+        != 0)
+}
+
+/// Case-insensitive search over titles and URLs.
+pub fn search(conn: &Connection, text: &str, limit: u32) -> Result<Vec<Bookmark>> {
+    let needle = text.trim().to_lowercase();
+    if needle.is_empty() {
+        return Ok(Vec::new());
+    }
+    let pattern = format!("%{}%", crate::history::escape_like(&needle));
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {COLUMNS} FROM bookmarks
+         WHERE is_folder = 0 AND search_text LIKE ?1 ESCAPE '\\'
+         ORDER BY created_at DESC LIMIT ?2"
+    ))?;
+    let rows = stmt.query_map(params![pattern, limit], row_to_bookmark)?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+pub fn count(conn: &Connection) -> Result<i64> {
+    Ok(conn.query_row("SELECT COUNT(*) FROM bookmarks WHERE is_folder = 0", [], |r| r.get(0))?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::{open_memory_connection, PROFILE_SCHEMA};
+
+    fn conn() -> Connection {
+        open_memory_connection(&PROFILE_SCHEMA).unwrap()
+    }
+
+    fn titles(conn: &Connection, parent: i64) -> Vec<String> {
+        children(conn, parent).unwrap().into_iter().map(|b| b.title).collect()
+    }
+
+    #[test]
+    fn add_and_order() {
+        let conn = conn();
+        add(&conn, BAR_ID, "A", Some("https://a.example/"), None).unwrap();
+        add(&conn, BAR_ID, "C", Some("https://c.example/"), None).unwrap();
+        add(&conn, BAR_ID, "B", Some("https://b.example/"), Some(1)).unwrap();
+        add(&conn, BAR_ID, "First", Some("https://f.example/"), Some(-5)).unwrap();
+        assert_eq!(titles(&conn, BAR_ID), ["First", "A", "B", "C"]);
+        let positions: Vec<i64> = children(&conn, BAR_ID).unwrap().iter().map(|b| b.position).collect();
+        assert_eq!(positions, [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn rejects_script_urls_and_bad_parents() {
+        let conn = conn();
+        for url in ["javascript:alert(1)", " JavaScript:alert(1)", "data:text/html,x", "vbscript:x"] {
+            assert!(matches!(
+                add(&conn, BAR_ID, "x", Some(url), None),
+                Err(BookmarkError::UrlNotAllowed)
+            ));
+        }
+        let leaf = add(&conn, BAR_ID, "leaf", Some("https://a.example/"), None).unwrap();
+        assert!(matches!(
+            add(&conn, leaf, "x", Some("https://b.example/"), None),
+            Err(BookmarkError::ParentNotFolder)
+        ));
+        assert!(matches!(
+            add(&conn, 9999, "x", Some("https://b.example/"), None),
+            Err(BookmarkError::NotFound)
+        ));
+        assert!(matches!(
+            update(&conn, leaf, None, Some("javascript:alert(1)")),
+            Err(BookmarkError::UrlNotAllowed)
+        ));
+    }
+
+    #[test]
+    fn roots_are_protected() {
+        let conn = conn();
+        assert!(matches!(remove(&conn, BAR_ID), Err(BookmarkError::RootIsFixed)));
+        assert!(matches!(update(&conn, OTHER_ID, Some("x"), None), Err(BookmarkError::RootIsFixed)));
+        assert!(matches!(move_to(&conn, BAR_ID, OTHER_ID, None), Err(BookmarkError::RootIsFixed)));
+    }
+
+    #[test]
+    fn remove_folder_cascades_and_renumbers() {
+        let conn = conn();
+        add(&conn, BAR_ID, "A", Some("https://a.example/"), None).unwrap();
+        let folder = add(&conn, BAR_ID, "Folder", None, None).unwrap();
+        add(&conn, folder, "Inner", Some("https://i.example/"), None).unwrap();
+        let sub = add(&conn, folder, "Sub", None, None).unwrap();
+        add(&conn, sub, "Deep", Some("https://d.example/"), None).unwrap();
+        add(&conn, BAR_ID, "Z", Some("https://z.example/"), None).unwrap();
+        assert_eq!(count(&conn).unwrap(), 4);
+        remove(&conn, folder).unwrap();
+        assert_eq!(count(&conn).unwrap(), 2);
+        assert_eq!(titles(&conn, BAR_ID), ["A", "Z"]);
+        let positions: Vec<i64> = children(&conn, BAR_ID).unwrap().iter().map(|b| b.position).collect();
+        assert_eq!(positions, [0, 1]);
+    }
+
+    #[test]
+    fn move_between_and_within_folders() {
+        let conn = conn();
+        let a = add(&conn, BAR_ID, "A", Some("https://a.example/"), None).unwrap();
+        let b = add(&conn, BAR_ID, "B", Some("https://b.example/"), None).unwrap();
+        let c = add(&conn, BAR_ID, "C", Some("https://c.example/"), None).unwrap();
+        move_to(&conn, c, BAR_ID, Some(0)).unwrap();
+        assert_eq!(titles(&conn, BAR_ID), ["C", "A", "B"]);
+        move_to(&conn, c, BAR_ID, None).unwrap();
+        assert_eq!(titles(&conn, BAR_ID), ["A", "B", "C"]);
+        move_to(&conn, a, OTHER_ID, None).unwrap();
+        assert_eq!(titles(&conn, BAR_ID), ["B", "C"]);
+        assert_eq!(titles(&conn, OTHER_ID), ["A"]);
+        assert_eq!(get(&conn, b).unwrap().position, 0);
+    }
+
+    #[test]
+    fn cycles_are_refused() {
+        let conn = conn();
+        let outer = add(&conn, BAR_ID, "Outer", None, None).unwrap();
+        let inner = add(&conn, outer, "Inner", None, None).unwrap();
+        assert!(matches!(move_to(&conn, outer, inner, None), Err(BookmarkError::Cycle)));
+        assert!(matches!(move_to(&conn, outer, outer, None), Err(BookmarkError::Cycle)));
+        move_to(&conn, inner, BAR_ID, None).unwrap();
+    }
+
+    #[test]
+    fn tree_structure() {
+        let conn = conn();
+        let folder = add(&conn, BAR_ID, "Folder", None, None).unwrap();
+        add(&conn, folder, "Inner", Some("https://i.example/"), None).unwrap();
+        add(&conn, OTHER_ID, "Other", Some("https://o.example/"), None).unwrap();
+        let tree = tree(&conn).unwrap();
+        assert_eq!(tree.len(), 2);
+        assert_eq!(tree[0].bookmark.id, BAR_ID);
+        assert_eq!(tree[0].children[0].bookmark.title, "Folder");
+        assert_eq!(tree[0].children[0].children[0].bookmark.title, "Inner");
+        assert_eq!(tree[1].children[0].bookmark.title, "Other");
+        let json = serde_json::to_value(&tree).unwrap();
+        assert_eq!(json[0]["children"][0]["title"], "Folder");
+    }
+
+    #[test]
+    fn lookup_and_search() {
+        let conn = conn();
+        add(&conn, BAR_ID, "Rust Язык", Some("https://rust-lang.org/"), None).unwrap();
+        add(&conn, OTHER_ID, "Rust again", Some("https://rust-lang.org/"), None).unwrap();
+        assert!(is_bookmarked(&conn, "https://rust-lang.org/").unwrap());
+        assert!(!is_bookmarked(&conn, "https://other.example/").unwrap());
+        assert_eq!(find_by_url(&conn, "https://rust-lang.org/").unwrap().len(), 2);
+        assert_eq!(search(&conn, "язык", 10).unwrap().len(), 1);
+        assert_eq!(search(&conn, "RUST-LANG", 10).unwrap().len(), 2);
+        assert!(search(&conn, " ", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn update_changes_fields() {
+        let conn = conn();
+        let id = add(&conn, BAR_ID, "Old", Some("https://old.example/"), None).unwrap();
+        update(&conn, id, Some("New"), None).unwrap();
+        update(&conn, id, None, Some("https://new.example/")).unwrap();
+        let b = get(&conn, id).unwrap();
+        assert_eq!((b.title.as_str(), b.url.as_deref()), ("New", Some("https://new.example/")));
+        assert_eq!(search(&conn, "new.example", 10).unwrap().len(), 1);
+        assert_eq!(search(&conn, "old", 10).unwrap().len(), 0);
+    }
+}

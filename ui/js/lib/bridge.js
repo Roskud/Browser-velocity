@@ -1,0 +1,90 @@
+// Message bridge to the Rust host.
+//
+// Every document generates a random token on load. Requests carry it, and the
+// host addresses replies and events to `window["__vb_<token>"]`, so a document
+// that replaces this one cannot receive data meant for it (see src/ui/ipc.rs).
+
+const tokenBytes = crypto.getRandomValues(new Uint8Array(16));
+const token = Array.from(tokenBytes, (b) => b.toString(16).padStart(2, "0")).join("");
+
+let nextId = 1;
+const pending = new Map();
+const listeners = new Map();
+
+function receive(message) {
+  if (!message || typeof message !== "object") return;
+  if (typeof message.event === "string") {
+    const handlers = listeners.get(message.event);
+    if (handlers) {
+      for (const handler of Array.from(handlers)) {
+        try {
+          handler(message.data);
+        } catch (error) {
+          console.error("event handler failed", message.event, error);
+        }
+      }
+    }
+    return;
+  }
+  const entry = pending.get(message.id);
+  if (!entry) return;
+  pending.delete(message.id);
+  if (message.ok) {
+    entry.resolve(message.data);
+  } else {
+    const info = message.error || {};
+    const error = new Error(info.message || "request failed");
+    error.code = info.code || "error";
+    entry.reject(error);
+  }
+}
+
+Object.defineProperty(window, "__vb_" + token, {
+  value: receive,
+  enumerable: false,
+  writable: false,
+  configurable: false,
+});
+
+function post(message) {
+  const text = JSON.stringify(message);
+  if (window.ipc && typeof window.ipc.postMessage === "function") {
+    window.ipc.postMessage(text);
+    return true;
+  }
+  return false;
+}
+
+/** Calls a host command; resolves with its result or rejects with `{code, message}`. */
+export function call(cmd, args) {
+  return new Promise((resolve, reject) => {
+    const id = nextId++;
+    pending.set(id, { resolve, reject });
+    if (!post({ id, cmd, args: args === undefined ? {} : args, t: token })) {
+      pending.delete(id);
+      const error = new Error("host bridge unavailable");
+      error.code = "no_host";
+      reject(error);
+    }
+  });
+}
+
+/** Fire-and-forget command (errors are logged, not thrown). */
+export function send(cmd, args) {
+  call(cmd, args).catch((error) => {
+    if (error.code !== "no_host") console.warn(cmd, error.code, error.message);
+  });
+}
+
+/** Subscribes to a host event. Returns an unsubscribe function. */
+export function on(event, handler) {
+  let handlers = listeners.get(event);
+  if (!handlers) {
+    handlers = new Set();
+    listeners.set(event, handlers);
+  }
+  handlers.add(handler);
+  return () => handlers.delete(handler);
+}
+
+export const bridgeToken = token;

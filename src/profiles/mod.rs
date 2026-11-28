@@ -1,0 +1,356 @@
+//! User profiles.
+//!
+//! A profile is a directory (`profiles/<id>/`) with its own database and its
+//! own WebView2 user data folders, plus a row in the global registry. Nothing
+//! is shared between profiles: history, bookmarks, cookies, cache, settings
+//! and proxy configuration are all physically separate. Each profile runs in
+//! its own browser process (see `app::instance`).
+
+use std::{fs, io, path::Path};
+
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::Serialize;
+
+use crate::{
+    app::paths::{is_valid_profile_id, AppPaths},
+    storage::{self, now_ms},
+};
+
+pub const DEFAULT_PROFILE_ID: &str = "default";
+
+/// Avatar colors offered in the UI.
+pub const PROFILE_COLORS: &[&str] = &[
+    "#7c5cff", "#3b82f6", "#06b6d4", "#10b981", "#f59e0b", "#f43f5e", "#a855f7", "#64748b",
+];
+
+#[derive(Debug, thiserror::Error)]
+pub enum ProfileError {
+    #[error("profile not found")]
+    NotFound,
+    #[error("profile name must be 1-40 characters")]
+    InvalidName,
+    #[error("unknown profile color")]
+    InvalidColor,
+    #[error("the last remaining profile cannot be deleted")]
+    LastProfile,
+    #[error("the profile is in use; close its windows first")]
+    InUse,
+    #[error(transparent)]
+    Storage(#[from] storage::Error),
+    #[error(transparent)]
+    Io(#[from] io::Error),
+}
+
+impl From<rusqlite::Error> for ProfileError {
+    fn from(err: rusqlite::Error) -> Self {
+        ProfileError::Storage(err.into())
+    }
+}
+
+type Result<T> = std::result::Result<T, ProfileError>;
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct Profile {
+    pub id: String,
+    pub name: String,
+    pub color: String,
+    pub created_at: i64,
+    pub last_used: i64,
+    pub position: i64,
+}
+
+fn row_to_profile(row: &rusqlite::Row<'_>) -> rusqlite::Result<Profile> {
+    Ok(Profile {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        color: row.get(2)?,
+        created_at: row.get(3)?,
+        last_used: row.get(4)?,
+        position: row.get(5)?,
+    })
+}
+
+const COLUMNS: &str = "id, name, color, created_at, last_used, position";
+
+fn clean_name(name: &str) -> Result<String> {
+    let name: String = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    if name.is_empty() || name.chars().count() > 40 || name.chars().any(char::is_control) {
+        return Err(ProfileError::InvalidName);
+    }
+    Ok(name)
+}
+
+pub fn list(conn: &Connection) -> Result<Vec<Profile>> {
+    let mut stmt =
+        conn.prepare_cached(&format!("SELECT {COLUMNS} FROM profiles ORDER BY position, created_at"))?;
+    let rows = stmt.query_map([], row_to_profile)?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+pub fn get(conn: &Connection, id: &str) -> Result<Profile> {
+    conn.prepare_cached(&format!("SELECT {COLUMNS} FROM profiles WHERE id = ?1"))?
+        .query_row([id], row_to_profile)
+        .optional()?
+        .ok_or(ProfileError::NotFound)
+}
+
+/// Makes sure at least the default profile exists and returns all profiles.
+pub fn ensure_default(conn: &Connection) -> Result<Vec<Profile>> {
+    let existing = list(conn)?;
+    if !existing.is_empty() {
+        return Ok(existing);
+    }
+    conn.execute(
+        "INSERT INTO profiles (id, name, color, created_at, last_used, position)
+         VALUES (?1, ?2, ?3, ?4, 0, 0)",
+        params![DEFAULT_PROFILE_ID, "Personal", PROFILE_COLORS[0], now_ms()],
+    )?;
+    list(conn)
+}
+
+fn slug(name: &str) -> String {
+    let mut slug = String::new();
+    for c in name.chars() {
+        if c.is_ascii_alphanumeric() {
+            slug.push(c.to_ascii_lowercase());
+        } else if !slug.ends_with('-') && !slug.is_empty() {
+            slug.push('-');
+        }
+        if slug.len() >= 20 {
+            break;
+        }
+    }
+    let slug = slug.trim_matches('-').to_string();
+    if slug.is_empty() {
+        "profile".to_string()
+    } else {
+        slug
+    }
+}
+
+fn random_suffix() -> String {
+    let mut bytes = [0u8; 4];
+    if getrandom::fill(&mut bytes).is_err() {
+        bytes = (now_ms() as u32).to_le_bytes();
+    }
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Creates a profile and returns it. The id is derived from the name plus a
+/// random suffix so that ids are unique and never reused.
+pub fn create(conn: &Connection, name: &str, color: &str) -> Result<Profile> {
+    let name = clean_name(name)?;
+    if !PROFILE_COLORS.contains(&color) {
+        return Err(ProfileError::InvalidColor);
+    }
+    let position: i64 =
+        conn.query_row("SELECT COALESCE(MAX(position), -1) + 1 FROM profiles", [], |r| r.get(0))?;
+    for _ in 0..8 {
+        let id = format!("{}-{}", slug(&name), random_suffix());
+        debug_assert!(is_valid_profile_id(&id));
+        let inserted = conn.execute(
+            "INSERT OR IGNORE INTO profiles (id, name, color, created_at, last_used, position)
+             VALUES (?1, ?2, ?3, ?4, 0, ?5)",
+            params![id, name, color, now_ms(), position],
+        )?;
+        if inserted == 1 {
+            return get(conn, &id);
+        }
+    }
+    Err(ProfileError::Storage(storage::Error::Invalid(
+        "could not allocate a profile id".into(),
+    )))
+}
+
+pub fn rename(conn: &Connection, id: &str, name: &str) -> Result<()> {
+    let name = clean_name(name)?;
+    match conn.execute("UPDATE profiles SET name = ?2 WHERE id = ?1", params![id, name])? {
+        0 => Err(ProfileError::NotFound),
+        _ => Ok(()),
+    }
+}
+
+pub fn set_color(conn: &Connection, id: &str, color: &str) -> Result<()> {
+    if !PROFILE_COLORS.contains(&color) {
+        return Err(ProfileError::InvalidColor);
+    }
+    match conn.execute("UPDATE profiles SET color = ?2 WHERE id = ?1", params![id, color])? {
+        0 => Err(ProfileError::NotFound),
+        _ => Ok(()),
+    }
+}
+
+/// Records that a profile was just used.
+pub fn touch(conn: &Connection, id: &str) -> Result<()> {
+    conn.execute("UPDATE profiles SET last_used = ?2 WHERE id = ?1", params![id, now_ms()])?;
+    Ok(())
+}
+
+/// The profile to start with: the most recently used one.
+pub fn last_used(conn: &Connection) -> Result<Profile> {
+    let profiles = ensure_default(conn)?;
+    profiles
+        .into_iter()
+        .max_by_key(|p| (p.last_used, std::cmp::Reverse(p.position)))
+        .ok_or(ProfileError::NotFound)
+}
+
+/// Deletes a profile: its registry row and its whole data directory.
+///
+/// Refused while the profile is running and for the last remaining profile.
+/// The caller is responsible for having asked the user to confirm.
+pub fn delete(conn: &Connection, paths: &AppPaths, id: &str) -> Result<()> {
+    let profile = get(conn, id)?;
+    if list(conn)?.len() <= 1 {
+        return Err(ProfileError::LastProfile);
+    }
+    let profile_paths = paths.profile(&profile.id).ok_or(ProfileError::NotFound)?;
+    if crate::app::instance::is_running(&profile_paths) {
+        return Err(ProfileError::InUse);
+    }
+    remove_profile_dir(&paths.profiles_dir(), profile_paths.dir())?;
+    conn.execute("DELETE FROM profiles WHERE id = ?1", [id])?;
+    Ok(())
+}
+
+/// Removes a profile directory, refusing anything that is not a direct,
+/// non-symlink child of the profiles directory.
+fn remove_profile_dir(profiles_dir: &Path, dir: &Path) -> io::Result<()> {
+    if dir.parent() != Some(profiles_dir) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "profile directory is outside the profiles folder",
+        ));
+    }
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            // Never follow a link: remove the link itself, not its target.
+            fs::remove_file(dir).or_else(|_| fs::remove_dir(dir))
+        }
+        Ok(_) => fs::remove_dir_all(dir),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::{open_memory_connection, GLOBAL_SCHEMA};
+
+    fn conn() -> Connection {
+        open_memory_connection(&GLOBAL_SCHEMA).unwrap()
+    }
+
+    #[test]
+    fn default_profile_is_created_once() {
+        let conn = conn();
+        let profiles = ensure_default(&conn).unwrap();
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].id, DEFAULT_PROFILE_ID);
+        assert_eq!(ensure_default(&conn).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn create_rename_recolor() {
+        let conn = conn();
+        ensure_default(&conn).unwrap();
+        let work = create(&conn, "  Work   Stuff ", PROFILE_COLORS[1]).unwrap();
+        assert_eq!(work.name, "Work Stuff");
+        assert!(work.id.starts_with("work-stuff-"));
+        assert!(is_valid_profile_id(&work.id));
+        let cyr = create(&conn, "Работа", PROFILE_COLORS[2]).unwrap();
+        assert!(cyr.id.starts_with("profile-"), "non-ASCII names get a generic slug");
+        assert_ne!(create(&conn, "Work Stuff", PROFILE_COLORS[1]).unwrap().id, work.id);
+
+        rename(&conn, &work.id, "Job").unwrap();
+        set_color(&conn, &work.id, PROFILE_COLORS[3]).unwrap();
+        let updated = get(&conn, &work.id).unwrap();
+        assert_eq!((updated.name.as_str(), updated.color.as_str()), ("Job", PROFILE_COLORS[3]));
+        assert_eq!(list(&conn).unwrap().len(), 4);
+    }
+
+    #[test]
+    fn validation() {
+        let conn = conn();
+        assert!(matches!(create(&conn, "   ", PROFILE_COLORS[0]), Err(ProfileError::InvalidName)));
+        assert!(matches!(
+            create(&conn, &"x".repeat(41), PROFILE_COLORS[0]),
+            Err(ProfileError::InvalidName)
+        ));
+        assert!(matches!(create(&conn, "ok", "red"), Err(ProfileError::InvalidColor)));
+        assert!(matches!(
+            create(&conn, "ok", "javascript:alert(1)"),
+            Err(ProfileError::InvalidColor)
+        ));
+        assert!(matches!(rename(&conn, "missing", "x"), Err(ProfileError::NotFound)));
+    }
+
+    #[test]
+    fn last_used_selection() {
+        let conn = conn();
+        ensure_default(&conn).unwrap();
+        let work = create(&conn, "Work", PROFILE_COLORS[1]).unwrap();
+        assert_eq!(last_used(&conn).unwrap().id, DEFAULT_PROFILE_ID);
+        touch(&conn, &work.id).unwrap();
+        assert_eq!(last_used(&conn).unwrap().id, work.id);
+    }
+
+    #[test]
+    fn delete_removes_data_and_respects_guards() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::at(dir.path());
+        let conn = conn();
+        ensure_default(&conn).unwrap();
+        assert!(matches!(
+            delete(&conn, &paths, DEFAULT_PROFILE_ID),
+            Err(ProfileError::LastProfile)
+        ));
+
+        let work = create(&conn, "Work", PROFILE_COLORS[1]).unwrap();
+        let work_paths = paths.profile(&work.id).unwrap();
+        fs::create_dir_all(work_paths.webview_dir("default")).unwrap();
+        fs::write(work_paths.db(), b"data").unwrap();
+
+        // A running profile cannot be deleted.
+        let guard = crate::app::instance::acquire(&work_paths, |_| {}).unwrap();
+        assert!(matches!(delete(&conn, &paths, &work.id), Err(ProfileError::InUse)));
+        drop(guard);
+
+        delete(&conn, &paths, &work.id).unwrap();
+        assert!(!work_paths.dir().exists());
+        assert!(matches!(get(&conn, &work.id), Err(ProfileError::NotFound)));
+        assert!(matches!(delete(&conn, &paths, "missing"), Err(ProfileError::NotFound)));
+    }
+
+    #[test]
+    fn remove_profile_dir_refuses_foreign_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let profiles = dir.path().join("profiles");
+        let outside = dir.path().join("precious");
+        fs::create_dir_all(&profiles).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("file"), b"keep me").unwrap();
+        assert!(remove_profile_dir(&profiles, &outside).is_err());
+        assert!(remove_profile_dir(&profiles, &profiles.join("a").join("b")).is_err());
+        assert!(outside.join("file").exists());
+        // Missing directories are fine.
+        remove_profile_dir(&profiles, &profiles.join("gone")).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_profile_dir_is_unlinked_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let profiles = dir.path().join("profiles");
+        let target = dir.path().join("target");
+        fs::create_dir_all(&profiles).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("file"), b"keep me").unwrap();
+        let link = profiles.join("linked");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        remove_profile_dir(&profiles, &link).unwrap();
+        assert!(!link.exists());
+        assert!(target.join("file").exists(), "the link target must survive");
+    }
+}

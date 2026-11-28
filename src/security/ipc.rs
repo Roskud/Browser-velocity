@@ -1,0 +1,480 @@
+//! IPC trust model.
+//!
+//! Every WebView can post messages to the host process (wry injects
+//! `window.ipc` everywhere), so the host must decide *who is speaking* and
+//! *what they may ask for* before acting on anything.
+//!
+//! * The speaker ([`Principal`]) is derived from two facts the web content
+//!   cannot forge: which WebView the message arrived on (fixed when the
+//!   WebView was created) and the URL of the document that sent it (reported
+//!   by the browser engine, not by the page).
+//! * What a speaker may do is decided by [`is_allowed`], a default-deny table
+//!   keyed by command name. A page on the open web is never allowed anything.
+
+use crate::navigation::{
+    internal::{classify_origin, OriginKind, UrlFlavor},
+    InternalPage,
+};
+
+/// Which kind of WebView a message arrived on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewKind {
+    /// The toolbar/tab-strip WebView.
+    Chrome,
+    /// The popup WebView (menus, address-bar palette, bubbles).
+    Overlay,
+    /// A tab.
+    Content,
+}
+
+/// Who is speaking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Principal {
+    Chrome,
+    Overlay,
+    /// An internal page shown in a tab.
+    Page(InternalPage),
+    /// Anything else. Never trusted.
+    Web,
+}
+
+/// Determines the speaker of a message.
+///
+/// A message is only attributed to a trusted principal when the WebView kind
+/// and the sending document agree: the UI WebViews must be showing their own
+/// UI document, and a tab must be showing an internal page. Everything else -
+/// a web page in a tab, an unexpected document in a UI WebView - is `Web`.
+pub fn principal_for(view: ViewKind, source_url: &str, flavor: UrlFlavor) -> Principal {
+    let ui_document = |name: &str| {
+        let origin = flavor.origin(crate::navigation::UI_PROTOCOL);
+        source_url
+            .strip_prefix(origin.as_str())
+            .map(|rest| rest.split(['?', '#']).next() == Some(name))
+            .unwrap_or(false)
+    };
+    match (view, classify_origin(flavor, source_url)) {
+        (ViewKind::Chrome, OriginKind::Ui) if ui_document("/chrome.html") => Principal::Chrome,
+        (ViewKind::Overlay, OriginKind::Ui) if ui_document("/overlay.html") => Principal::Overlay,
+        (ViewKind::Content, OriginKind::Internal(Some(page))) => Principal::Page(page),
+        _ => Principal::Web,
+    }
+}
+
+/// A set of principals in the capability table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Who {
+    Chrome,
+    Overlay,
+    /// Every internal page.
+    AnyPage,
+    Page(InternalPage),
+}
+
+use InternalPage as P;
+
+/// Capability table: `(command or prefix ending in '.', who may call it)`.
+///
+/// Lookup picks the exact command if present, otherwise the longest matching
+/// prefix. A command with no matching entry is denied.
+const CAPABILITIES: &[(&str, &[Who])] = &[
+    // --- common page plumbing ------------------------------------------------
+    ("page.init", &[Who::AnyPage]),
+    ("page.subscribe", &[Who::AnyPage]),
+    (
+        "app.info",
+        &[
+            Who::Chrome,
+            Who::Overlay,
+            Who::Page(P::About),
+            Who::Page(P::Settings),
+            Who::Page(P::Performance),
+            Who::Page(P::Privacy),
+        ],
+    ),
+    (
+        "app.restart",
+        &[
+            Who::Chrome,
+            Who::Page(P::Settings),
+            Who::Page(P::Proxy),
+            Who::Page(P::Privacy),
+        ],
+    ),
+    // --- browser UI ----------------------------------------------------------
+    ("chrome.", &[Who::Chrome]),
+    ("window.", &[Who::Chrome]),
+    ("overlay.", &[Who::Chrome, Who::Overlay]),
+    ("command.run", &[Who::Chrome, Who::Overlay]),
+    ("find.", &[Who::Chrome]),
+    ("infobar.", &[Who::Chrome]),
+    ("contextmenu.", &[Who::Overlay]),
+    ("permission.", &[Who::Chrome, Who::Overlay]),
+    // --- tabs and navigation -------------------------------------------------
+    ("tabs.open", &[Who::Chrome, Who::Overlay, Who::AnyPage]),
+    (
+        "tabs.list",
+        &[Who::Chrome, Who::Overlay, Who::Page(P::Performance)],
+    ),
+    ("tabs.discard", &[Who::Chrome, Who::Page(P::Performance)]),
+    ("tabs.", &[Who::Chrome, Who::Overlay]),
+    ("nav.go", &[Who::Chrome, Who::Overlay, Who::Page(P::NewTab)]),
+    ("nav.retry", &[Who::Page(P::Error)]),
+    ("nav.", &[Who::Chrome, Who::Overlay]),
+    ("omnibox.", &[Who::Overlay, Who::Page(P::NewTab)]),
+    // --- settings ------------------------------------------------------------
+    (
+        "settings.get",
+        &[
+            Who::Chrome,
+            Who::Overlay,
+            Who::Page(P::Settings),
+            Who::Page(P::Proxy),
+            Who::Page(P::Privacy),
+            Who::Page(P::NewTab),
+            Who::Page(P::Performance),
+        ],
+    ),
+    (
+        "settings.set",
+        &[
+            Who::Page(P::Settings),
+            Who::Page(P::Proxy),
+            Who::Page(P::Privacy),
+        ],
+    ),
+    ("settings.reset", &[Who::Page(P::Settings)]),
+    (
+        "search.engines",
+        &[Who::Overlay, Who::Page(P::Settings), Who::Page(P::NewTab)],
+    ),
+    // --- history -------------------------------------------------------------
+    ("history.top_sites", &[Who::Page(P::NewTab)]),
+    ("history.remove_site", &[Who::Page(P::NewTab)]),
+    ("history.", &[Who::Page(P::History)]),
+    // --- bookmarks -----------------------------------------------------------
+    ("bookmarks.bar", &[Who::Chrome, Who::Page(P::NewTab)]),
+    (
+        "bookmarks.folders",
+        &[Who::Overlay, Who::Page(P::Bookmarks)],
+    ),
+    ("bookmarks.update", &[Who::Overlay, Who::Page(P::Bookmarks)]),
+    ("bookmarks.remove", &[Who::Overlay, Who::Page(P::Bookmarks)]),
+    ("bookmarks.", &[Who::Page(P::Bookmarks)]),
+    // --- downloads -----------------------------------------------------------
+    (
+        "downloads.",
+        &[Who::Chrome, Who::Overlay, Who::Page(P::Downloads)],
+    ),
+    // --- proxy ---------------------------------------------------------------
+    (
+        "proxy.state",
+        &[
+            Who::Chrome,
+            Who::Overlay,
+            Who::Page(P::Proxy),
+            Who::Page(P::Privacy),
+            Who::Page(P::Error),
+            Who::Page(P::Performance),
+        ],
+    ),
+    ("proxy.activate", &[Who::Overlay, Who::Page(P::Proxy)]),
+    ("proxy.set_mode", &[Who::Overlay, Who::Page(P::Proxy)]),
+    ("proxy.rotate_now", &[Who::Overlay, Who::Page(P::Proxy)]),
+    ("proxy.test", &[Who::Overlay, Who::Page(P::Proxy)]),
+    ("proxy.", &[Who::Page(P::Proxy)]),
+    // --- privacy -------------------------------------------------------------
+    ("privacy.site_state", &[Who::Overlay, Who::Page(P::Privacy)]),
+    (
+        "privacy.set_site_protection",
+        &[Who::Overlay, Who::Page(P::Privacy)],
+    ),
+    ("privacy.clear_site", &[Who::Overlay, Who::Page(P::Privacy)]),
+    ("privacy.", &[Who::Page(P::Privacy)]),
+    // --- performance ---------------------------------------------------------
+    ("perf.", &[Who::Page(P::Performance)]),
+    // --- profiles ------------------------------------------------------------
+    (
+        "profiles.list",
+        &[Who::Chrome, Who::Overlay, Who::Page(P::Profiles)],
+    ),
+    (
+        "profiles.open",
+        &[Who::Overlay, Who::Page(P::Profiles)],
+    ),
+    ("profiles.", &[Who::Page(P::Profiles)]),
+    // --- error page ----------------------------------------------------------
+    ("error.", &[Who::Page(P::Error)]),
+];
+
+fn lookup(command: &str) -> Option<&'static [Who]> {
+    let mut best: Option<(&str, &'static [Who])> = None;
+    for (pattern, who) in CAPABILITIES {
+        let matches = if pattern.ends_with('.') {
+            command.starts_with(pattern) && command.len() > pattern.len()
+        } else {
+            command == *pattern
+        };
+        if !matches {
+            continue;
+        }
+        // Exact entries are longer than any prefix of the same command, so
+        // "longest pattern wins" also makes exact entries win.
+        if best.map(|(p, _)| pattern.len() > p.len()).unwrap_or(true) {
+            best = Some((pattern, who));
+        }
+    }
+    best.map(|(_, who)| who)
+}
+
+/// Is a command name well formed (`namespace.action`, lowercase)?
+pub fn is_valid_command_name(command: &str) -> bool {
+    command.len() <= 64
+        && command.split('.').count() >= 2
+        && command.split('.').all(|part| {
+            !part.is_empty()
+                && part
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        })
+}
+
+/// May `principal` invoke `command`? Default deny.
+pub fn is_allowed(principal: Principal, command: &str) -> bool {
+    if principal == Principal::Web || !is_valid_command_name(command) {
+        return false;
+    }
+    let Some(who) = lookup(command) else {
+        return false;
+    };
+    who.iter().any(|entry| match (entry, principal) {
+        (Who::Chrome, Principal::Chrome) => true,
+        (Who::Overlay, Principal::Overlay) => true,
+        (Who::AnyPage, Principal::Page(_)) => true,
+        (Who::Page(page), Principal::Page(actual)) => *page == actual,
+        _ => false,
+    })
+}
+
+/// Limits accepted on any single IPC message.
+pub const MAX_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WIN: UrlFlavor = UrlFlavor::HttpsLocalhost;
+    const KIT: UrlFlavor = UrlFlavor::CustomScheme;
+
+    const SAMPLE_COMMANDS: &[&str] = &[
+        "page.init",
+        "app.info",
+        "app.restart",
+        "chrome.ready",
+        "window.close",
+        "overlay.open",
+        "command.run",
+        "tabs.new",
+        "tabs.open",
+        "tabs.close",
+        "tabs.list",
+        "nav.go",
+        "nav.retry",
+        "omnibox.query",
+        "settings.get",
+        "settings.set",
+        "settings.reset",
+        "history.query",
+        "history.clear",
+        "history.top_sites",
+        "bookmarks.tree",
+        "bookmarks.add",
+        "bookmarks.import",
+        "downloads.list",
+        "downloads.open",
+        "proxy.list",
+        "proxy.add",
+        "proxy.export",
+        "proxy.state",
+        "proxy.activate",
+        "privacy.clear_data",
+        "privacy.site_state",
+        "perf.snapshot",
+        "profiles.list",
+        "profiles.delete",
+        "error.info",
+        "find.start",
+        "contextmenu.select",
+    ];
+
+    #[test]
+    fn web_content_is_allowed_nothing() {
+        for command in SAMPLE_COMMANDS {
+            assert!(!is_allowed(Principal::Web, command), "{command}");
+        }
+    }
+
+    #[test]
+    fn unknown_and_malformed_commands_are_denied() {
+        for principal in [
+            Principal::Chrome,
+            Principal::Overlay,
+            Principal::Page(P::Settings),
+        ] {
+            for command in [
+                "",
+                "nope",
+                "unknown.command",
+                "Tabs.New",
+                "tabs.",
+                ".new",
+                "tabs..new",
+                "tabs.new; rm -rf",
+                "tabs/new",
+                "selftest.run",
+                "proxy",
+                &"a.".repeat(40),
+            ] {
+                assert!(!is_allowed(principal, command), "{principal:?} {command:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn chrome_controls_the_browser_but_not_page_data() {
+        for command in ["chrome.ready", "window.close", "tabs.new", "tabs.close", "nav.go", "find.start"] {
+            assert!(is_allowed(Principal::Chrome, command), "{command}");
+        }
+        for command in ["history.query", "history.clear", "proxy.add", "proxy.export", "profiles.delete", "settings.set"] {
+            assert!(!is_allowed(Principal::Chrome, command), "{command}");
+        }
+    }
+
+    #[test]
+    fn pages_are_confined_to_their_own_namespace() {
+        // (page, allowed, denied)
+        let cases: &[(P, &[&str], &[&str])] = &[
+            (
+                P::History,
+                &["history.query", "history.clear", "tabs.open", "page.init"],
+                &["proxy.list", "settings.set", "bookmarks.tree", "tabs.close", "profiles.delete", "window.close", "history.top_sites"],
+            ),
+            (
+                P::NewTab,
+                &["history.top_sites", "nav.go", "omnibox.query", "settings.get"],
+                &["history.query", "history.clear", "settings.set", "proxy.list", "downloads.open"],
+            ),
+            (
+                P::Proxy,
+                &["proxy.list", "proxy.add", "proxy.export", "proxy.test", "settings.set", "proxy.state"],
+                &["history.query", "bookmarks.tree", "profiles.delete", "privacy.clear_data", "tabs.close"],
+            ),
+            (
+                P::Settings,
+                &["settings.get", "settings.set", "settings.reset", "app.restart", "search.engines"],
+                &["proxy.add", "history.clear", "profiles.delete", "downloads.open"],
+            ),
+            (
+                P::Profiles,
+                &["profiles.list", "profiles.create", "profiles.delete", "profiles.open"],
+                &["settings.set", "proxy.list", "history.query"],
+            ),
+            (
+                P::Error,
+                &["error.info", "nav.retry", "proxy.state", "tabs.open"],
+                &["settings.get", "settings.set", "history.query", "proxy.list", "nav.go", "downloads.list"],
+            ),
+            (
+                P::Downloads,
+                &["downloads.list", "downloads.open", "downloads.clear"],
+                &["history.query", "settings.set", "proxy.list"],
+            ),
+            (
+                P::About,
+                &["app.info", "page.init"],
+                &["settings.get", "settings.set", "proxy.state", "history.query"],
+            ),
+        ];
+        for (page, allowed, denied) in cases {
+            for command in *allowed {
+                assert!(is_allowed(Principal::Page(*page), command), "{page:?} should call {command}");
+            }
+            for command in *denied {
+                assert!(!is_allowed(Principal::Page(*page), command), "{page:?} must not call {command}");
+            }
+        }
+    }
+
+    #[test]
+    fn exact_entries_override_prefixes() {
+        // `tabs.` is UI-only, but `tabs.open` is available to pages.
+        assert!(is_allowed(Principal::Page(P::History), "tabs.open"));
+        assert!(!is_allowed(Principal::Page(P::History), "tabs.close"));
+        // `proxy.` is proxy-page-only, but `proxy.state` is readable more widely.
+        assert!(is_allowed(Principal::Page(P::Error), "proxy.state"));
+        assert!(!is_allowed(Principal::Page(P::Error), "proxy.list"));
+        // A prefix never matches a longer different word.
+        assert!(!is_allowed(Principal::Page(P::History), "tabs.open_extra"));
+        assert!(!is_allowed(Principal::Chrome, "proxy.state_dump"));
+    }
+
+    #[test]
+    fn principal_requires_matching_view_and_document() {
+        let chrome = "https://velocity-ui.localhost/chrome.html";
+        let overlay = "https://velocity-ui.localhost/overlay.html";
+        let settings = "https://velocity-internal.localhost/pages/settings.html#privacy";
+        assert_eq!(principal_for(ViewKind::Chrome, chrome, WIN), Principal::Chrome);
+        assert_eq!(principal_for(ViewKind::Overlay, overlay, WIN), Principal::Overlay);
+        assert_eq!(
+            principal_for(ViewKind::Content, settings, WIN),
+            Principal::Page(P::Settings)
+        );
+        // The right document in the wrong WebView gains nothing.
+        assert_eq!(principal_for(ViewKind::Content, chrome, WIN), Principal::Web);
+        assert_eq!(principal_for(ViewKind::Chrome, overlay, WIN), Principal::Web);
+        assert_eq!(principal_for(ViewKind::Chrome, settings, WIN), Principal::Web);
+        assert_eq!(principal_for(ViewKind::Overlay, chrome, WIN), Principal::Web);
+        // Web pages, look-alikes and other documents are never trusted.
+        for url in [
+            "https://example.com/",
+            "https://velocity-internal.localhost.evil.com/pages/settings.html",
+            "https://velocity-ui.localhost.evil.com/chrome.html",
+            "https://velocity-ui.localhost/chrome.html.evil",
+            "https://velocity-ui.localhost/other.html",
+            "https://velocity-internal.localhost/pages/unknown.html",
+            "https://velocity-internal.localhost/js/bridge.js",
+            "about:blank",
+            "data:text/html,<script>",
+            "",
+        ] {
+            for view in [ViewKind::Chrome, ViewKind::Overlay, ViewKind::Content] {
+                assert_eq!(principal_for(view, url, WIN), Principal::Web, "{view:?} {url}");
+            }
+        }
+        assert_eq!(
+            principal_for(ViewKind::Chrome, "velocity-ui://localhost/chrome.html?x=1", KIT),
+            Principal::Chrome
+        );
+        assert_eq!(
+            principal_for(ViewKind::Content, "velocity-internal://localhost/pages/proxy.html", KIT),
+            Principal::Page(P::Proxy)
+        );
+    }
+
+    #[test]
+    fn table_is_well_formed() {
+        for (pattern, who) in CAPABILITIES {
+            assert!(!who.is_empty(), "{pattern} has no principals");
+            let name = pattern.trim_end_matches('.');
+            assert!(
+                name.split('.').all(|p| !p.is_empty()
+                    && p.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')),
+                "{pattern}"
+            );
+        }
+        let mut patterns: Vec<_> = CAPABILITIES.iter().map(|(p, _)| *p).collect();
+        patterns.sort_unstable();
+        let before = patterns.len();
+        patterns.dedup();
+        assert_eq!(before, patterns.len(), "duplicate capability entries");
+    }
+}
