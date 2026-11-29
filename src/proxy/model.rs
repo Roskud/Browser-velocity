@@ -18,16 +18,26 @@ pub enum ProxyKind {
     Https,
     /// SOCKS version 5 (RFC 1928), names resolved by the proxy.
     Socks5,
+    /// A VLESS server named by a `vless://` link (a "VPN key"). Everything
+    /// about it - the user id, how the connection is protected - is in the
+    /// link, which is what the vault keeps as this profile's secret.
+    Vless,
 }
 
 impl ProxyKind {
-    pub const ALL: [ProxyKind; 3] = [ProxyKind::Http, ProxyKind::Https, ProxyKind::Socks5];
+    pub const ALL: [ProxyKind; 4] = [
+        ProxyKind::Http,
+        ProxyKind::Https,
+        ProxyKind::Socks5,
+        ProxyKind::Vless,
+    ];
 
     pub const fn as_str(self) -> &'static str {
         match self {
             ProxyKind::Http => "http",
             ProxyKind::Https => "https",
             ProxyKind::Socks5 => "socks5",
+            ProxyKind::Vless => "vless",
         }
     }
 
@@ -37,6 +47,7 @@ impl ProxyKind {
             "http" => Some(ProxyKind::Http),
             "https" => Some(ProxyKind::Https),
             "socks5" | "socks5h" | "socks" => Some(ProxyKind::Socks5),
+            "vless" => Some(ProxyKind::Vless),
             _ => None,
         }
     }
@@ -46,7 +57,21 @@ impl ProxyKind {
             ProxyKind::Http => 8080,
             ProxyKind::Https => 443,
             ProxyKind::Socks5 => 1080,
+            ProxyKind::Vless => 443,
         }
+    }
+
+    /// Can a plain-HTTP request be handed to this proxy as it is (in
+    /// absolute form)? The others only carry tunnels.
+    pub const fn forwards_http(self) -> bool {
+        matches!(self, ProxyKind::Http | ProxyKind::Https)
+    }
+
+    /// Is the profile described by an address, a user name and a password
+    /// that can be typed into a form? A VLESS profile is not: it is its
+    /// link.
+    pub const fn has_form(self) -> bool {
+        !matches!(self, ProxyKind::Vless)
     }
 }
 
@@ -178,6 +203,10 @@ pub struct ProxyProfile {
     pub updated_at: i64,
     pub last_check: Option<CheckResult>,
     pub reliability: Reliability,
+    /// What protects the connection of a VLESS profile and how it carries
+    /// data ("REALITY + Vision"), read from its link when the profiles are
+    /// loaded. Empty for other kinds, and nothing secret.
+    pub detail: String,
 }
 
 impl ProxyProfile {
@@ -454,9 +483,34 @@ pub fn security_notes(kind: ProxyKind, has_auth: bool) -> Vec<&'static str> {
             }
         }
         ProxyKind::Https => notes.push("link_encrypted"),
+        // What can be said of a VLESS link depends on the link; see
+        // `vless_notes`.
+        ProxyKind::Vless => {}
     }
     // True of every proxy: its operator sees which hosts are contacted, and
     // the content of anything that is not HTTPS.
+    notes.push("operator_sees_destinations");
+    notes
+}
+
+/// The same for a VLESS profile, from what its link says.
+pub fn vless_notes(config: &super::vless::VlessConfig) -> Vec<&'static str> {
+    use super::vless::Security;
+    let mut notes = Vec::new();
+    match &config.security {
+        // VLESS has no encryption of its own.
+        Security::None => notes.push("vless_unencrypted"),
+        Security::Tls {
+            allow_insecure: true,
+            ..
+        } => notes.push("vless_certificate_unverified"),
+        Security::Tls { .. } | Security::Reality { .. } => notes.push("link_encrypted"),
+    }
+    if !matches!(config.security, Security::None) {
+        // The outer handshake is this browser's TLS library's, not the one
+        // a web browser would send: an observer can tell.
+        notes.push("vless_tls_fingerprint");
+    }
     notes.push("operator_sees_destinations");
     notes
 }

@@ -18,7 +18,7 @@ use tokio::{sync::mpsc, task::JoinHandle};
 use super::{
     config::{ProxyEngine, ProxyMode, RotationSettings},
     gateway::{self, Gateway, GatewayOptions, PeerCheck},
-    model::{security_notes, CheckResult, CheckStatus, ProxyProfile},
+    model::{security_notes, vless_notes, CheckResult, CheckStatus, ProxyKind, ProxyProfile},
     router::{self, Decision, Router, RouterEvent, Scope, SwitchReason, Via, Why},
     rules::{self, SiteRule},
     store::{self, Unusable},
@@ -838,6 +838,45 @@ impl ProxyService {
         });
     }
 
+    /// Fetches the text behind a subscription address and hands it to
+    /// `done`.
+    ///
+    /// The request takes the route a connection to that host would take
+    /// under the current settings: directly, through the proxy in use, or -
+    /// when the settings leave it no route - not at all.
+    pub fn fetch_keys(
+        &mut self,
+        address: url::Url,
+        trusted: Option<[u8; 32]>,
+        done: impl FnOnce(Result<String, super::vless::subscription::FetchError>) + Send + 'static,
+    ) {
+        use super::vless::subscription::{self, FetchError};
+        let unavailable = |detail: &str| {
+            FetchError::Connect(super::upstream::ConnectError::new(
+                super::upstream::FailureKind::Blocked,
+                super::upstream::Stage::Proxy,
+                detail,
+            ))
+        };
+        let host = rules::normalize_destination(address.host_str().unwrap_or_default());
+        let route = match self.shared.router.peek(Scope::Default, &host) {
+            Decision::Direct { .. } => None,
+            Decision::Proxy { upstream, .. } => Some(upstream),
+            Decision::Block { why } => {
+                done(Err(unavailable(why.message())));
+                return;
+            }
+        };
+        let Some(handle) = self.runtime_handle() else {
+            done(Err(unavailable("the network runtime is not available")));
+            return;
+        };
+        let tls = self.shared.tls.clone();
+        handle.spawn(async move {
+            done(subscription::fetch(&address, route.as_deref(), &tls, trusted).await);
+        });
+    }
+
     fn gateway_running(&self) -> bool {
         self.default_gateway_port().is_some()
     }
@@ -1162,10 +1201,18 @@ impl ProxyService {
                         "checking".into(),
                         self.checking.contains(&profile.id).into(),
                     );
-                    object.insert(
-                        "notes".into(),
-                        json!(security_notes(profile.kind, profile.has_auth())),
-                    );
+                    let notes = match self
+                        .upstream(profile.id)
+                        .as_ref()
+                        .and_then(|upstream| upstream.vless.as_ref())
+                    {
+                        Some(config) => vless_notes(config),
+                        None => security_notes(profile.kind, profile.has_auth()),
+                    };
+                    // Under a name of their own: "notes" is the user's
+                    // own note about the proxy.
+                    object.insert("safety".into(), json!(notes));
+                    object.insert("is_key".into(), (profile.kind == ProxyKind::Vless).into());
                     object.insert("traffic".into(), json!(totals));
                     object.insert(
                         "reliability_percent".into(),
@@ -2243,5 +2290,109 @@ mod tests {
             assert!(matches!(read, Ok(0) | Err(_)));
         });
         drop(echo);
+    }
+    #[test]
+    fn a_vpn_key_carries_the_default_route_through_the_gateway() {
+        use crate::proxy::vless::{
+            link,
+            testkit::{Outer, Setup, VlessServer},
+            Flow, Security, VlessConfig,
+        };
+        const ID: [u8; 16] = *b"velocity-test-id";
+        let private = [0x42u8; 32];
+        let public =
+            x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(private)).to_bytes();
+        let mut fx = fixture();
+        fx.service.runtime_handle().unwrap();
+        let (origin, server) = fx.block_on(async {
+            let origin = HttpOrigin::start(OriginBehavior::text("ip=203.0.113.77\n")).await;
+            let server = VlessServer::start(Setup {
+                id: ID,
+                vision: true,
+                outer: Outer::Reality {
+                    private_key: private,
+                    short_id: [1, 2, 3, 4, 0, 0, 0, 0],
+                    name: "www.example.com".into(),
+                    hybrid: true,
+                },
+                map_all_to: origin.port(),
+            })
+            .await;
+            (origin, server)
+        });
+        // The key as a user pastes it.
+        let pasted = link::format(&VlessConfig {
+            id: ID,
+            host: "127.0.0.1".into(),
+            port: server.port(),
+            flow: Flow::Vision,
+            security: Security::Reality {
+                server_name: "www.example.com".into(),
+                public_key: public,
+                short_id: [1, 2, 3, 4, 0, 0, 0, 0],
+            },
+            name: String::new(),
+        }) + "#Test%20VPN";
+        let keys = crate::proxy::vless::keys::read(&pasted, false);
+        let config = keys[0].outcome.clone().unwrap();
+        let vault = fx.vault.clone();
+        let id = fx
+            .db
+            .call(move |conn| Ok(store::save_keys(conn, vault.as_ref(), &[config], "")?.ids[0]))
+            .unwrap();
+        fx.settings.proxy_mode = ProxyMode::Fixed;
+        fx.settings.proxy_active_id = Some(id);
+        fx.settings.proxy_kill_switch = true;
+        fx.start();
+
+        // A page loads through the gateway and the VLESS server.
+        let port = fx.service.default_gateway_port().unwrap();
+        let body = fx
+            .block_on(plain_get(port, "http://site.invalid/"))
+            .unwrap();
+        assert_eq!(body, "ip=203.0.113.77\n");
+        assert_eq!(
+            server.seen().requests,
+            vec![("site.invalid".to_string(), 80)]
+        );
+        assert_eq!(origin.requests().len(), 1);
+
+        // It is listed as what it is, and nothing of the key is.
+        let state = fx.service.state(&fx.settings);
+        let listed = &state["proxies"][0];
+        assert_eq!(listed["kind"], "vless");
+        assert_eq!(listed["name"], "Test VPN");
+        assert_eq!(listed["detail"], "REALITY + Vision");
+        assert_eq!(listed["is_key"], true);
+        assert_eq!(
+            listed["safety"],
+            json!([
+                "link_encrypted",
+                "vless_tls_fingerprint",
+                "operator_sees_destinations"
+            ])
+        );
+        // The user's own note is not replaced by them.
+        assert_eq!(listed["notes"], "");
+        let text = state.to_string();
+        assert!(
+            !text.contains(&link::format_id(&ID)),
+            "the user id is in the state"
+        );
+        let chip = fx.service.chip(&fx.settings, None);
+        assert_eq!(chip["label"], "Test VPN");
+        assert_eq!(chip["proxied"], true);
+
+        // The server goes away: nothing leaves directly.
+        drop(server);
+        let head = fx
+            .block_on(plain_get(port, "http://site.invalid/"))
+            .unwrap_err();
+        assert!(head.starts_with("HTTP/1.1 50"), "{head}");
+        assert_eq!(
+            origin.requests().len(),
+            1,
+            "the site was reached without the VPN"
+        );
     }
 }

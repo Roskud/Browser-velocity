@@ -88,6 +88,69 @@
   background: var(--accent-soft);
   color: var(--accent-hover);
 }
+.kind.vless {
+  background: var(--accent);
+  color: #fff;
+}
+
+/* ---- VPN keys ----------------------------------------------------------- */
+.key-status:empty,
+.key-preview:empty {
+  display: none;
+}
+.key-count {
+  margin-bottom: 6px;
+  color: var(--text-2);
+  font-size: var(--font-size-s);
+}
+.key-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 190px;
+  overflow-y: auto;
+}
+.key-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: var(--radius-s);
+  background: var(--bg-2);
+  font-size: var(--font-size-s);
+}
+.key-row .icon {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin-top: 1px;
+}
+.key-row.ok .icon {
+  color: var(--ok);
+}
+.key-row.bad {
+  color: var(--text-2);
+}
+.key-row.bad .icon {
+  color: var(--warn);
+}
+.key-name {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.key-sub {
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+.fingerprint {
+  margin: 8px 0;
+  padding: 8px 10px;
+  border-radius: var(--radius-s);
+  background: var(--bg-0);
+  font-size: var(--font-size-xs);
+  overflow-wrap: anywhere;
+  user-select: all;
+}
 
 .reliability {
   display: flex;

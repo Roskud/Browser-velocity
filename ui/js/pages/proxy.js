@@ -6,7 +6,7 @@
 
 import { call, on, send } from "../lib/bridge.js";
 import { h, icon, mount, debounce, queryParam } from "../lib/dom.js";
-import { t, tn } from "../lib/i18n.js";
+import { t, tn, has } from "../lib/i18n.js";
 import { formatBytes, formatMs, relativeTime } from "../lib/format.js";
 import {
   initPage,
@@ -261,10 +261,16 @@ function proxyRow(proxy) {
       h("div.cell-main", h("span", { text: proxy.name }), badges),
       h(
         "div.cell-sub",
-        { text: endpoint(proxy) + (proxy.username ? ` · ${proxy.username}` : "") + (proxy.group ? ` · ${proxy.group}` : "") }
+        {
+          text:
+            endpoint(proxy) +
+            (proxy.username ? ` · ${proxy.username}` : "") +
+            (proxy.detail ? ` · ${keyDetail(proxy.detail)}` : "") +
+            (proxy.group ? ` · ${proxy.group}` : ""),
+        }
       )
     ),
-    h("td.tight", h("span.kind", { class: proxy.kind, text: proxy.kind.toUpperCase() })),
+    h("td.tight", h("span.kind", { class: proxy.kind, text: kindLabel(proxy.kind) })),
     h("td", checkCell(proxy)),
     h("td.tight", reliabilityCell(proxy)),
     h(
@@ -386,6 +392,7 @@ function proxiesView() {
           icon("activity"),
           t("pm.test_all")
         ),
+        h("button.btn", { onclick: () => keyDialog() }, icon("shield-check"), t("pm.key.add")),
         h("button.btn.primary", { onclick: () => editProxy(null) }, icon("plus"), t("pm.add"))
       )
     ),
@@ -494,17 +501,47 @@ function groupList() {
   return h("datalist", { id: "pm-groups" }, state.groups.map((group) => h("option", { value: group })));
 }
 
+/** How each thing the host can say about a proxy's safety is shown. */
+const NOTE_CLASS = {
+  link_encrypted: "ok",
+  link_unencrypted: "warn",
+  credentials_cleartext: "warn",
+  vless_unencrypted: "warn",
+  vless_certificate_unverified: "warn",
+  vless_tls_fingerprint: "",
+  operator_sees_destinations: "",
+};
+
+function safetyNotes(codes) {
+  return codes.map((code) => {
+    const kindClass = NOTE_CLASS[code] || "";
+    return h("div.safety-note", { class: kindClass }, icon(kindClass === "ok" ? "lock" : "info"), h("span", { text: t(`pm.note.${code}`) }));
+  });
+}
+
 function noteList(kind, hasAuth) {
   // Mirrors `security_notes` of the host; shown while editing, before the
   // proxy exists.
   const notes = [];
-  if (kind === "https") notes.push(["ok", "pm.note.link_encrypted"]);
+  if (kind === "https") notes.push("link_encrypted");
   else {
-    notes.push(["warn", "pm.note.link_unencrypted"]);
-    if (hasAuth) notes.push(["warn", "pm.note.credentials_cleartext"]);
+    notes.push("link_unencrypted");
+    if (hasAuth) notes.push("credentials_cleartext");
   }
-  notes.push(["", "pm.note.operator_sees_destinations"]);
-  return notes.map(([kindClass, key]) => h("div.safety-note", { class: kindClass }, icon(kindClass === "ok" ? "lock" : "info"), h("span", { text: t(key) })));
+  notes.push("operator_sees_destinations");
+  return safetyNotes(notes);
+}
+
+/** "HTTP", "SOCKS5" - and "VPN" for a key. */
+function kindLabel(kind) {
+  return kind === "vless" ? t("pm.key.kind") : kind.toUpperCase();
+}
+
+/** What protects a key's connection, in the user's language. */
+function keyDetail(detail) {
+  return detail
+    .replace("TLS, certificate not verified", t("pm.key.detail.unverified"))
+    .replace("no encryption", t("pm.key.detail.none"));
 }
 
 function checkSummary(result) {
@@ -527,7 +564,223 @@ function checkSummary(result) {
   );
 }
 
+// ---------------------------------------------------------------- VPN keys --
+
+/** Why a line of pasted keys cannot be used. */
+function keyProblem(key) {
+  const known = `pm.key.error.${key.code}`;
+  return has(known) ? t(known, { what: key.subject || "" }) : key.message || key.code;
+}
+
+/** What a text of keys holds, as the host read it. */
+function keyPreview(preview) {
+  if (!preview || preview.total === 0) return [];
+  const rows = preview.keys.map((key) =>
+    key.ok
+      ? h(
+          "div.key-row.ok",
+          icon("check"),
+          h(
+            "div.grow",
+            h("div.key-name", { text: key.name || `${key.host.includes(":") ? `[${key.host}]` : key.host}:${key.port}` }),
+            h("div.key-sub", { text: `${key.host.includes(":") ? `[${key.host}]` : key.host}:${key.port} · ${keyDetail(key.summary)}` })
+          )
+        )
+      : h("div.key-row.bad", icon("alert"), h("div.grow", { text: t("pm.key.line", { line: key.line, reason: keyProblem(key) }) }))
+  );
+  return [
+    h("div.key-count", { text: t("pm.key.usable", { usable: preview.usable, total: preview.total }) }),
+    h("div.key-list", rows),
+  ];
+}
+
+/**
+ * Adds VPN keys: a `vless://` link, several of them, or a subscription
+ * address the keys are fetched from. `initial` is text to start with.
+ */
+async function keyDialog(initial) {
+  const text = h("textarea.textarea.mono", { rows: 4, spellcheck: false, placeholder: t("pm.key.placeholder") });
+  text.value = initial || "";
+  const group = h("input.input", { type: "text", maxLength: 40, attrs: { list: "pm-groups" } });
+  const consent = h("input.check", { type: "checkbox" });
+  const consentRow = h("label.check-row.hidden", consent, h("span", { text: t("pm.key.consent") }));
+  const status = h("div.key-status");
+  const preview = h("div.key-preview");
+  // Keys fetched from a subscription address, and the address they are
+  // from: what is added is then the fetched text, not the address.
+  let fetched = null;
+  let usable = 0;
+  let addButton = null;
+
+  const source = () => (fetched && fetched.address === text.value.trim() ? fetched.text : text.value);
+  const refresh = async () => {
+    const value = text.value.trim();
+    if (!value) {
+      mount(status, null);
+      mount(preview, null);
+      usable = 0;
+    } else {
+      const result = await call("proxy.key_preview", { text: source(), allow_insecure: consent.checked });
+      if (text.value.trim() !== value) return;
+      usable = result.usable;
+      consentRow.classList.toggle("hidden", result.needs_consent === 0 && !consent.checked);
+      if (result.subscription && !(fetched && fetched.address === value)) {
+        mount(
+          status,
+          notice(
+            "info",
+            t("pm.key.subscription"),
+            h("button.btn.small.primary", { attrs: { "data-action": "fetch" }, onclick: () => fetchKeys(value) }, t("pm.key.fetch"))
+          )
+        );
+        mount(preview, null);
+      } else if (result.total === 0) {
+        mount(status, notice("warn", t("pm.key.none")));
+        mount(preview, null);
+      } else {
+        if (!(fetched && fetched.address === value)) mount(status, null);
+        mount(preview, keyPreview(result));
+      }
+    }
+    if (addButton) addButton.disabled = usable === 0;
+  };
+  const fetchKeys = async (address, trusted) => {
+    mount(status, h("div.probe.pending", h("span.spinner"), h("span", { text: t("pm.key.fetching") })));
+    try {
+      const answer = await call("proxy.key_fetch", trusted ? { url: address, trusted } : { url: address });
+      if (text.value.trim() !== address) return;
+      if (answer.untrusted) {
+        // Not fetched: the user decides about exactly this certificate.
+        mount(
+          status,
+          notice(
+            "warn",
+            h(
+              "div",
+              h("b", { text: t("pm.key.untrusted.title") }),
+              h("div", { text: t("pm.key.untrusted.text") }),
+              h("div.mono.fingerprint", { text: answer.untrusted.fingerprint }),
+              h(
+                "button.btn.small",
+                { attrs: { "data-action": "trust" }, onclick: () => fetchKeys(address, answer.untrusted.fingerprint) },
+                t("pm.key.untrusted.accept")
+              )
+            )
+          )
+        );
+        return;
+      }
+      fetched = { address, text: answer.text };
+      mount(status, answer.unprotected ? notice("warn", t("pm.key.unprotected")) : notice("ok", t("pm.key.fetched")));
+      await refresh();
+    } catch (error) {
+      if (text.value.trim() !== address) return;
+      mount(status, notice("danger", t("pm.key.fetch_failed", { reason: (error && error.message) || String(error) })));
+    }
+  };
+  const later = debounce(() => refresh().catch(showError), 250);
+  text.addEventListener("input", later);
+  consent.addEventListener("change", () => refresh().catch(showError));
+
+  const added = await dialog({
+    title: t("pm.key.title"),
+    iconName: "shield-check",
+    large: true,
+    build: () => {
+      setTimeout(() => {
+        addButton = document.querySelector('.dialog [data-action="add-keys"]');
+        refresh().catch(showError);
+      }, 0);
+      return h(
+        "div.form",
+        h("label.field", h("span.field-label", { text: t("pm.key.field") }), text),
+        h("div.hint", { text: t("pm.key.hint", { vault: state.vault.description }) }),
+        status,
+        preview,
+        consentRow,
+        h("label.field", h("span.field-label", { text: t("pm.field.group") }), group, groupList()),
+        h("div.hint", { text: t("pm.key.supported") })
+      );
+    },
+    buttons: [
+      { label: t("common.cancel"), kind: "ghost", value: false },
+      {
+        label: t("pm.key.add_button"),
+        kind: "primary",
+        action: "add-keys",
+        onclick: async () => {
+          const report = await call("proxy.key_add", { text: source(), allow_insecure: consent.checked, group: group.value });
+          toast(t("pm.key.done", { added: report.added, updated: report.updated, existing: report.existing, rejected: report.rejected }), "ok");
+        },
+      },
+    ],
+  });
+  if (added) await reload();
+}
+
+/** A key is what its link says: only how it is listed can be changed. */
+async function editKey(proxy) {
+  const name = h("input.input", { type: "text", maxLength: 80, value: proxy.name });
+  const group = h("input.input", { type: "text", maxLength: 40, value: proxy.group, attrs: { list: "pm-groups" } });
+  const notes = h("input.input", { type: "text", maxLength: 500, value: proxy.notes || "" });
+  const favorite = h("input.check", { type: "checkbox", checked: proxy.favorite });
+  const result = h("div.test-result");
+  await dialog({
+    title: t("pm.key.edit"),
+    iconName: "shield-check",
+    large: true,
+    build: () =>
+      h(
+        "div.form",
+        notice("info", h("div", h("b", { text: `${endpoint(proxy)} · ${keyDetail(proxy.detail || "")}` }), h("div", { text: t("pm.key.edit_hint") }))),
+        h(
+          "div.form-row",
+          h("label.field", h("span.field-label", { text: t("pm.field.name") }), name),
+          h("label.field", h("span.field-label", { text: t("pm.field.group") }), group, groupList())
+        ),
+        h("label.field", h("span.field-label", { text: t("pm.field.notes") }), notes),
+        h("label.check-row", favorite, h("span", { text: t("pm.field.favorite") })),
+        h("div.safety-notes", safetyNotes(proxy.safety || [])),
+        result
+      ),
+    buttons: [
+      {
+        label: t("pm.test"),
+        kind: "ghost",
+        left: true,
+        onclick: async () => {
+          mount(result, h("div.probe.pending", h("span.spinner"), h("span", { text: t("pm.checking") })));
+          try {
+            const checked = await call("proxy.test_draft", {
+              id: proxy.id,
+              proxy: { name: proxy.name, kind: "vless", host: proxy.host, port: proxy.port },
+            });
+            mount(result, checkSummary(checked));
+          } catch (error) {
+            mount(result, notice("danger", (error && error.message) || String(error)));
+          }
+          return false;
+        },
+      },
+      { label: t("pm.key.replace"), kind: "ghost", value: "replace" },
+      { label: t("common.cancel"), kind: "ghost", value: false },
+      {
+        label: t("common.save"),
+        kind: "primary",
+        onclick: async () => {
+          await call("proxy.update", {
+            id: proxy.id,
+            proxy: { name: name.value, kind: "vless", host: proxy.host, port: proxy.port, group: group.value, favorite: favorite.checked, notes: notes.value },
+          });
+        },
+      },
+    ],
+  }).then((value) => (value === "replace" ? keyDialog() : null));
+  await reload();
+}
+
 async function editProxy(proxy) {
+  if (proxy && proxy.kind === "vless") return editKey(proxy);
   const editing = !!proxy;
   const name = h("input.input", { type: "text", maxLength: 80, value: proxy ? proxy.name : "", placeholder: t("pm.field.name_placeholder") });
   const host = h("input.input", { type: "text", value: proxy ? proxy.host : "", placeholder: "proxy.example.com", spellcheck: false });

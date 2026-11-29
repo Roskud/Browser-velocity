@@ -23,6 +23,9 @@ fn directive(profile: &ProxyProfile) -> String {
         // `SOCKS5` is understood by Chromium and Firefox; `SOCKS` is the
         // portable fallback.
         ProxyKind::Socks5 => format!("SOCKS5 {endpoint}; SOCKS {endpoint}"),
+        // A PAC script has no word for a VLESS server. Refusing is the one
+        // answer that does not send the site some other way.
+        ProxyKind::Vless => REFUSE.to_string(),
     }
 }
 
@@ -154,6 +157,7 @@ mod tests {
             updated_at: 0,
             last_check: None,
             reliability: Reliability::default(),
+            detail: String::new(),
         }
     }
 

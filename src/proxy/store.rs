@@ -4,6 +4,10 @@
 //! only what the OS vault returned (DPAPI on Windows), and nothing in this
 //! module logs or returns a password except [`upstream`], which hands it to
 //! the code that opens connections.
+//!
+//! The secret of a VLESS profile is its whole link - the user id and the
+//! keys are in it - kept the same way. The row itself holds only the
+//! server's address.
 
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
@@ -50,6 +54,7 @@ fn profile_from(row: &Row<'_>) -> rusqlite::Result<ProxyProfile> {
         updated_at: row.get(12)?,
         last_check: last_check.and_then(|text| serde_json::from_str(&text).ok()),
         reliability: Reliability::default(),
+        detail: String::new(),
     })
 }
 
@@ -225,8 +230,9 @@ pub fn update(
     match &draft.password {
         PasswordChange::Keep => {
             // A password without a user name is meaningless; drop it with
-            // the name.
-            if username.is_none() {
+            // the name. (The secret of a VLESS profile is its link, which
+            // has no user name beside it.)
+            if username.is_none() && draft.kind != ProxyKind::Vless {
                 conn.execute("UPDATE proxies SET secret = NULL WHERE id = ?1", [id])?;
             }
         }
@@ -353,6 +359,89 @@ pub fn import(
     Ok(outcome)
 }
 
+/// Result of storing VPN keys.
+#[derive(Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct KeysOutcome {
+    pub added: usize,
+    /// Keys for a server that already had a profile, whose key was replaced.
+    pub updated: usize,
+    /// Keys that were stored already, unchanged.
+    pub existing: usize,
+    /// Ids of the added and updated profiles.
+    pub ids: Vec<i64>,
+}
+
+/// Stores VLESS links as profiles, in one transaction.
+///
+/// A server is one profile: a link for an address that already has a VLESS
+/// profile replaces that profile's link (a subscription fetched again
+/// brings the current keys), and its name if the link carries one.
+pub fn save_keys(
+    conn: &mut Connection,
+    vault: &dyn SecretVault,
+    keys: &[super::vless::VlessConfig],
+    group: &str,
+) -> Result<KeysOutcome> {
+    use super::vless::link;
+    let group: String = group.trim().chars().take(super::model::MAX_GROUP).collect();
+    let tx = conn.transaction()?;
+    let mut outcome = KeysOutcome::default();
+    for key in keys {
+        let text = link::format(key);
+        let secret = Secret::new(text.clone());
+        let name: String = if key.name.is_empty() {
+            super::model::format_endpoint(&key.host, key.port)
+        } else {
+            key.name.chars().take(super::model::MAX_NAME).collect()
+        };
+        match find_identity(&tx, ProxyKind::Vless, &key.host, key.port, "")? {
+            Some(id) => {
+                let stored: Option<Vec<u8>> =
+                    tx.query_row("SELECT secret FROM proxies WHERE id = ?1", [id], |row| {
+                        row.get(0)
+                    })?;
+                let same = stored
+                    .and_then(|blob| vault.unprotect(&blob).ok())
+                    .is_some_and(|stored| stored.expose() == text);
+                if same {
+                    outcome.existing += 1;
+                    continue;
+                }
+                let blob = vault.protect(&secret).map_err(vault_error)?;
+                tx.execute(
+                    "UPDATE proxies SET secret = ?2, updated_at = ?3 WHERE id = ?1",
+                    params![id, blob, now_ms()],
+                )?;
+                if !key.name.is_empty() {
+                    tx.execute(
+                        "UPDATE proxies SET name = ?2 WHERE id = ?1",
+                        params![id, name],
+                    )?;
+                }
+                outcome.updated += 1;
+                outcome.ids.push(id);
+            }
+            None => {
+                let draft = ProxyDraft {
+                    name,
+                    kind: ProxyKind::Vless,
+                    host: key.host.clone(),
+                    port: key.port,
+                    username: String::new(),
+                    password: PasswordChange::Set(secret),
+                    group: group.clone(),
+                    favorite: false,
+                    notes: String::new(),
+                };
+                outcome.ids.push(insert(&tx, vault, &draft)?);
+                outcome.added += 1;
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(outcome)
+}
+
 /// Why a stored proxy cannot be used.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Unusable {
@@ -366,6 +455,26 @@ fn upstream_from(
     profile: &ProxyProfile,
     secret: Option<Vec<u8>>,
 ) -> std::result::Result<Upstream, Unusable> {
+    if profile.kind == ProxyKind::Vless {
+        // The link was read, and anything it asked consent for agreed to,
+        // when it was added. A link that cannot be read any more - by the
+        // vault, or by this version - leaves the profile unusable rather
+        // than usable some other way.
+        let link = secret
+            .and_then(|blob| vault.unprotect(&blob).ok())
+            .ok_or(Unusable::SecretUnavailable)?;
+        let config = super::vless::link::parse(link.expose(), true)
+            .map_err(|_| Unusable::SecretUnavailable)?;
+        return Ok(Upstream {
+            id: profile.id,
+            name: profile.name.clone(),
+            kind: profile.kind,
+            host: config.host.clone(),
+            port: config.port,
+            credentials: None,
+            vless: Some(std::sync::Arc::new(config)),
+        });
+    }
     let credentials = if profile.username.is_empty() {
         None
     } else {
@@ -387,6 +496,7 @@ fn upstream_from(
         host: profile.host.clone(),
         port: profile.port,
         credentials,
+        vless: None,
     })
 }
 
@@ -426,8 +536,15 @@ pub fn upstreams(
     }
     Ok(profiles
         .into_iter()
-        .map(|profile| {
+        .map(|mut profile| {
             let usable = upstream_from(vault, &profile, secrets.remove(&profile.id));
+            if let Ok(Upstream {
+                vless: Some(config),
+                ..
+            }) = &usable
+            {
+                profile.detail = config.summary();
+            }
             (profile, usable)
         })
         .collect())
@@ -1110,5 +1227,140 @@ mod tests {
         // direct connection) because its proxy is gone.
         assert_eq!(rules.len(), 1);
         assert_eq!(rules[0].pattern, "example.org");
+    }
+    const KEY_ID: &str = "b831381d-6324-4d53-ad4f-8cda48b30811";
+    const KEY_PBK: &str = "Z84J2IelR9ch3k8VtlVhhs5ycBUlXA7wHBWcBrjqnAw";
+
+    fn key(host: &str, sid: &str, name: &str) -> crate::proxy::vless::VlessConfig {
+        crate::proxy::vless::link::parse(
+            &format!("vless://{KEY_ID}@{host}:443?security=reality&pbk={KEY_PBK}&sni=www.example.com&sid={sid}&flow=xtls-rprx-vision#{name}"),
+            false,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_vpn_key_is_stored_as_a_profile_whose_secret_is_the_link() {
+        let mut conn = db();
+        let vault = MemoryVault::new();
+        let outcome = save_keys(
+            &mut conn,
+            &vault,
+            &[
+                key("198.51.100.1", "6ba85179", "Frankfurt"),
+                key("198.51.100.2", "", ""),
+            ],
+            " VPN ",
+        )
+        .unwrap();
+        assert_eq!(
+            (outcome.added, outcome.updated, outcome.existing),
+            (2, 0, 0)
+        );
+        let profiles = list(&conn).unwrap();
+        assert_eq!(profiles.len(), 2);
+        assert_eq!(profiles[0].kind, ProxyKind::Vless);
+        assert_eq!(profiles[0].name, "Frankfurt");
+        assert_eq!(profiles[0].host, "198.51.100.1");
+        assert_eq!(profiles[0].port, 443);
+        assert_eq!(profiles[0].group, "VPN");
+        assert!(profiles[0].has_password);
+        assert!(profiles[0].username.is_empty());
+        // A key without a name is listed by its address.
+        assert_eq!(profiles[1].name, "198.51.100.2:443");
+
+        // Nothing of the key is readable in the database: neither the user
+        // id nor the server's key.
+        let row: String = conn
+            .query_row(
+                "SELECT group_concat(name || '|' || host || '|' || COALESCE(username, '') || '|' || notes || '|' || hex(secret), '|') FROM proxies",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let hex = |text: &str| -> String { text.bytes().map(|b| format!("{b:02X}")).collect() };
+        for secret in [KEY_ID, KEY_PBK, "6ba85179"] {
+            assert!(!row.contains(secret), "{secret} is in the row");
+            assert!(
+                !row.contains(&hex(secret)),
+                "{secret} is in the stored secret"
+            );
+        }
+
+        // What connects is read back from the vault.
+        let usable = upstreams(&conn, &vault).unwrap();
+        let (profile, upstream) = &usable[0];
+        let upstream = upstream.as_ref().unwrap();
+        assert_eq!(profile.detail, "REALITY + Vision");
+        assert_eq!(upstream.kind, ProxyKind::Vless);
+        assert!(upstream.credentials.is_none());
+        let config = upstream.vless.as_ref().unwrap();
+        assert_eq!(crate::proxy::vless::link::format_id(&config.id), KEY_ID);
+        assert_eq!(config.host, "198.51.100.1");
+        // Another vault (another Windows user, another machine) cannot.
+        let elsewhere = upstreams(&conn, &MemoryVault::new()).unwrap();
+        assert_eq!(elsewhere[0].1, Err(Unusable::SecretUnavailable));
+    }
+
+    #[test]
+    fn a_key_for_a_known_server_replaces_its_key() {
+        let mut conn = db();
+        let vault = MemoryVault::new();
+        let first = key("198.51.100.1", "6ba85179", "Frankfurt");
+        let id = save_keys(&mut conn, &vault, std::slice::from_ref(&first), "")
+            .unwrap()
+            .ids[0];
+
+        // The same key again changes nothing.
+        let again = save_keys(&mut conn, &vault, &[first], "").unwrap();
+        assert_eq!((again.added, again.updated, again.existing), (0, 0, 1));
+        assert!(again.ids.is_empty());
+
+        // The server's current key (a subscription fetched again).
+        let renewed = key("198.51.100.1", "aabbccdd", "Frankfurt 2");
+        let outcome = save_keys(&mut conn, &vault, &[renewed], "").unwrap();
+        assert_eq!(
+            (outcome.added, outcome.updated, outcome.existing),
+            (0, 1, 0)
+        );
+        assert_eq!(outcome.ids, vec![id]);
+        assert_eq!(count(&conn).unwrap(), 1);
+        assert_eq!(get(&conn, id).unwrap().unwrap().name, "Frankfurt 2");
+        let upstream = upstream(&conn, &vault, id).unwrap().unwrap().unwrap();
+        let crate::proxy::vless::Security::Reality { short_id, .. } =
+            &upstream.vless.as_ref().unwrap().security
+        else {
+            panic!("not REALITY");
+        };
+        assert_eq!(&short_id[..4], &[0xaa, 0xbb, 0xcc, 0xdd]);
+    }
+
+    #[test]
+    fn editing_how_a_key_is_listed_keeps_the_key() {
+        let mut conn = db();
+        let vault = MemoryVault::new();
+        let id = save_keys(&mut conn, &vault, &[key("198.51.100.1", "", "A")], "")
+            .unwrap()
+            .ids[0];
+        // What the edit form sends: a new name and group, no password.
+        let edited = ProxyDraft {
+            name: "Home VPN".into(),
+            kind: ProxyKind::Vless,
+            host: "198.51.100.1".into(),
+            port: 443,
+            username: String::new(),
+            password: PasswordChange::Keep,
+            group: "Private".into(),
+            favorite: true,
+            notes: "mine".into(),
+        };
+        assert!(update(&conn, &vault, id, &edited).unwrap());
+        let profile = get(&conn, id).unwrap().unwrap();
+        assert_eq!(
+            (profile.name.as_str(), profile.group.as_str()),
+            ("Home VPN", "Private")
+        );
+        assert!(profile.has_password, "the key was dropped");
+        assert!(upstream(&conn, &vault, id).unwrap().unwrap().is_ok());
     }
 }

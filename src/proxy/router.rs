@@ -1287,6 +1287,7 @@ mod tests {
             host: format!("p{id}.example"),
             port: 8080,
             credentials: None,
+            vless: None,
         })
     }
 

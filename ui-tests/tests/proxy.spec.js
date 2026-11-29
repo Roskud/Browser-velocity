@@ -339,3 +339,188 @@ test("renders in Russian", async ({ page }) => {
   await expect(page.locator(".facts")).toContainText("не делает вас анонимным");
   expect(errors).toEqual([]);
 });
+
+// ------------------------------------------------------------------ VPN keys --
+
+const KEY = "vless://b831381d-6324-4d53-ad4f-8cda48b30811@198.51.100.7:443?security=reality&pbk=Z84J2IelR9ch3k8VtlVhhs5ycBUlXA7wHBWcBrjqnAw&sni=www.example.com&sid=6ba85179&flow=xtls-rprx-vision#Frankfurt";
+
+test("a VPN key is shown before it is added, and added as pasted", async ({ page }) => {
+  const errors = await open(page);
+  await page.getByRole("button", { name: "VPN key" }).click();
+  const dialog = page.locator(".dialog");
+  await expect(dialog).toContainText("Add a VPN key");
+  const add = dialog.locator('[data-action="add-keys"]');
+  await expect(add).toBeDisabled();
+
+  await dialog.locator("textarea").fill(KEY);
+  await expect(dialog.locator(".key-row.ok")).toHaveCount(1);
+  await expect(dialog.locator(".key-row.ok .key-name")).toHaveText("Frankfurt");
+  await expect(dialog.locator(".key-row.ok .key-sub")).toHaveText("198.51.100.7:443 · REALITY + Vision");
+  await expect(dialog.locator(".key-count")).toHaveText("Can be added: 1 of 1");
+  expect(await last(page, "proxy.key_preview")).toEqual({ text: KEY, allow_insecure: false });
+  await expect(add).toBeEnabled();
+
+  await dialog.locator('input[list="pm-groups"]').fill("VPN");
+  await add.click();
+  expect(await last(page, "proxy.key_add")).toEqual({ text: KEY, allow_insecure: false, group: "VPN" });
+  await expect(page.locator(".page-toast")).toContainText("Added: 1, updated: 0, already there: 0, left out: 0");
+  await expect(dialog).toHaveCount(0);
+  // The key itself is nowhere on the page afterwards.
+  expect(await page.content()).not.toContain("b831381d");
+  expect(errors).toEqual([]);
+});
+
+test("keys that cannot be used are named, and a careless key needs consent", async ({ page }) => {
+  const preview = {
+    subscription: false,
+    total: 4,
+    usable: 1,
+    needs_consent: 1,
+    keys: [
+      { line: 1, ok: true, name: "", host: "2001:db8::1", port: 8443, summary: "TLS", notes: [] },
+      { line: 2, ok: false, code: "unsupported_transport", subject: "ws", message: "the link uses the transport 'ws'" },
+      { line: 3, ok: false, code: "other_protocol", subject: "vmess", message: "the key is for the protocol 'vmess'" },
+      { line: 5, ok: false, code: "insecure_needs_consent", subject: null, message: "the link switches off the verification" },
+    ],
+  };
+  const errors = await open(page, { "proxy.key_preview": preview });
+  await page.getByRole("button", { name: "VPN key" }).click();
+  const dialog = page.locator(".dialog");
+  await dialog.locator("textarea").fill("several\nlines");
+  await expect(dialog.locator(".key-row")).toHaveCount(4);
+  // A key without a name is listed by its address.
+  await expect(dialog.locator(".key-row.ok .key-name")).toHaveText("[2001:db8::1]:8443");
+  const bad = dialog.locator(".key-row.bad");
+  await expect(bad.nth(0)).toHaveText("Line 2: the transport “ws” is not supported (only TCP is)");
+  await expect(bad.nth(1)).toHaveText("Line 3: a key of the protocol “vmess” - only VLESS is supported");
+  await expect(bad.nth(2)).toContainText("Line 5: the key switches off the verification");
+  await expect(dialog.locator(".key-count")).toHaveText("Can be added: 1 of 4");
+
+  // The consent is the user's to give: the box is offered, not ticked.
+  const consent = dialog.locator(".check-row", { hasText: "allowInsecure" });
+  await expect(consent).toBeVisible();
+  await expect(consent.locator("input")).not.toBeChecked();
+  await consent.locator("input").check();
+  await expect.poll(async () => (await last(page, "proxy.key_preview")).allow_insecure).toBe(true);
+  await dialog.locator('[data-action="add-keys"]').click();
+  expect((await last(page, "proxy.key_add")).allow_insecure).toBe(true);
+  expect(errors).toEqual([]);
+});
+
+test("text without a key cannot be added", async ({ page }) => {
+  await open(page, { "proxy.key_preview": { subscription: false, total: 0, usable: 0, needs_consent: 0, keys: [] } });
+  await page.getByRole("button", { name: "VPN key" }).click();
+  const dialog = page.locator(".dialog");
+  await dialog.locator("textarea").fill("hello");
+  await expect(dialog.locator(".notice.warn")).toContainText("There are no keys in this text");
+  await expect(dialog.locator('[data-action="add-keys"]')).toBeDisabled();
+  expect(await count(page, "proxy.key_add")).toBe(0);
+});
+
+test("a subscription address is fetched, and a certificate nobody vouches for is the user's decision", async ({ page }) => {
+  const address = "https://198.51.100.9:2096/sub/abcdef";
+  const fingerprint = Array.from({ length: 32 }, (_, index) => index.toString(16).padStart(2, "0").toUpperCase()).join(":");
+  const errors = await open(page, {
+    "proxy.key_preview": { subscription: true, total: 0, usable: 0, needs_consent: 0, keys: [] },
+    "proxy.key_fetch": { untrusted: { fingerprint, detail: "the certificate was not accepted" } },
+  });
+  await page.getByRole("button", { name: "VPN key" }).click();
+  const dialog = page.locator(".dialog");
+  await dialog.locator("textarea").fill(address);
+  await expect(dialog.locator(".notice")).toContainText("This is a subscription address");
+  await expect(dialog.locator('[data-action="add-keys"]')).toBeDisabled();
+  // Nothing is fetched until the user asks.
+  expect(await count(page, "proxy.key_fetch")).toBe(0);
+
+  await dialog.locator('[data-action="fetch"]').click();
+  expect(await last(page, "proxy.key_fetch")).toEqual({ url: address });
+  // The server's certificate is not trusted: the fingerprint is shown and
+  // nothing has been taken from the server.
+  await expect(dialog.locator(".notice.warn")).toContainText("could not be verified");
+  await expect(dialog.locator(".fingerprint")).toHaveText(fingerprint);
+  await expect(dialog.locator('[data-action="add-keys"]')).toBeDisabled();
+
+  // The user accepts exactly that certificate; the keys arrive.
+  await page.evaluate(() => {
+    window.__mock.fixtures["proxy.key_fetch"] = { text: "FETCHED-KEYS", unprotected: false };
+    window.__mock.fixtures["proxy.key_preview"] = {
+      subscription: false,
+      total: 2,
+      usable: 2,
+      needs_consent: 0,
+      keys: [
+        { line: 1, ok: true, name: "A", host: "198.51.100.9", port: 443, summary: "REALITY + Vision", notes: [] },
+        { line: 2, ok: true, name: "B", host: "198.51.100.9", port: 8443, summary: "TLS, certificate not verified", notes: [] },
+      ],
+    };
+  });
+  await dialog.locator('[data-action="trust"]').click();
+  expect(await last(page, "proxy.key_fetch")).toEqual({ url: address, trusted: fingerprint });
+  await expect(dialog.locator(".notice.ok")).toContainText("The keys were fetched");
+  await expect(dialog.locator(".key-row.ok")).toHaveCount(2);
+  // What is previewed and added is what was fetched, not the address.
+  expect((await last(page, "proxy.key_preview")).text).toBe("FETCHED-KEYS");
+  await dialog.locator('[data-action="add-keys"]').click();
+  expect((await last(page, "proxy.key_add")).text).toBe("FETCHED-KEYS");
+  expect(errors).toEqual([]);
+});
+
+test("a failed fetch says why and adds nothing", async ({ page }) => {
+  await open(page, {
+    "proxy.key_preview": { subscription: true, total: 0, usable: 0, needs_consent: 0, keys: [] },
+    "proxy.key_fetch": { __error: { code: "bad_status", message: "the server answered with status 404" } },
+  });
+  await page.getByRole("button", { name: "VPN key" }).click();
+  const dialog = page.locator(".dialog");
+  await dialog.locator("textarea").fill("https://sub.example/x");
+  await dialog.locator('[data-action="fetch"]').click();
+  await expect(dialog.locator(".notice.danger")).toContainText("The keys could not be fetched: the server answered with status 404");
+  await expect(dialog.locator('[data-action="add-keys"]')).toBeDisabled();
+});
+
+function withKey() {
+  const state = JSON.parse(JSON.stringify(defaults["proxy.state"]));
+  state.proxies.push({
+    id: 12, name: "Frankfurt", kind: "vless", host: "198.51.100.7", port: 443, username: "", has_password: true, favorite: false,
+    group: "VPN", notes: "my own note", position: 4, created_at: 1, updated_at: 1, last_check: null, reliability: { ok: 0, total: 0 },
+    reliability_percent: null, down: false, error: null, password_unreadable: false, checking: false,
+    safety: ["link_encrypted", "vless_tls_fingerprint", "operator_sees_destinations"], is_key: true, detail: "REALITY + Vision",
+    traffic: { connections: 0, failures: 0, bytes_up: 0, bytes_down: 0 },
+  });
+  return state;
+}
+
+test("a key is listed as a VPN, and only how it is listed can be edited", async ({ page }) => {
+  const errors = await open(page, { "proxy.state": withKey(), "proxy.update": { id: 12 } });
+  const row = page.locator(".proxy-table tbody tr", { hasText: "Frankfurt" }).last();
+  await expect(row.locator(".kind.vless")).toHaveText("VPN");
+  await expect(row.locator(".cell-sub")).toHaveText("198.51.100.7:443 · REALITY + Vision · VPN");
+
+  await row.getByTitle("Edit").click();
+  const dialog = page.locator(".dialog");
+  await expect(dialog).toContainText("198.51.100.7:443 · REALITY + Vision");
+  // No address, port, user name or password to type: the key says it all.
+  await expect(dialog.locator('input[type="password"]')).toHaveCount(0);
+  await expect(dialog.locator('input[type="number"]')).toHaveCount(0);
+  await expect(dialog.locator(".safety-note")).toHaveCount(3);
+  await expect(dialog.locator(".safety-note").nth(1)).toContainText("does not look like an ordinary browser");
+  const inputs = dialog.locator('input[type="text"]');
+  await expect(inputs.nth(0)).toHaveValue("Frankfurt");
+  await expect(inputs.nth(2)).toHaveValue("my own note");
+  await inputs.nth(0).fill("Home VPN");
+  await dialog.getByRole("button", { name: "Save" }).click();
+  expect(await last(page, "proxy.update")).toEqual({
+    id: 12,
+    proxy: { name: "Home VPN", kind: "vless", host: "198.51.100.7", port: 443, group: "VPN", favorite: false, notes: "my own note" },
+  });
+  expect(errors).toEqual([]);
+});
+
+test("the note of a proxy is the user's own text", async ({ page }) => {
+  const state = JSON.parse(JSON.stringify(defaults["proxy.state"]));
+  state.proxies[0].notes = "bought in March";
+  await open(page, { "proxy.state": state });
+  await page.locator(".proxy-table tbody tr", { hasText: "Frankfurt 1" }).getByTitle("Edit").click();
+  const dialog = page.locator(".dialog");
+  await expect(dialog.locator('input[maxlength="500"]')).toHaveValue("bought in March");
+});

@@ -44,7 +44,6 @@ use super::{
         MAX_HEAD_BYTES,
     },
 };
-use crate::proxy::model::ProxyKind;
 
 /// Decides whether a connecting client may use the gateway, given the
 /// client's address and the gateway's own, as the listener sees the
@@ -444,7 +443,7 @@ async fn open_route(context: &Context, target: &Target, forward: bool, retry: bo
                     break;
                 }
                 *attempts += 1;
-                let opened = if forward && upstream.kind != ProxyKind::Socks5 {
+                let opened = if forward && upstream.kind.forwards_http() {
                     open_forward(&upstream, &context.tls, &context.options.connect).await
                 } else {
                     open_tunnel(
@@ -459,7 +458,7 @@ async fn open_route(context: &Context, target: &Target, forward: bool, retry: bo
                     Ok((stream, _)) => {
                         // For a forwarded request the proxy has only been
                         // reached, not yet used; its answer is judged later.
-                        if !(forward && upstream.kind != ProxyKind::Socks5) {
+                        if !(forward && upstream.kind.forwards_http()) {
                             router.report(upstream.id, Ok(()));
                         }
                         return Opened::Stream {
@@ -868,7 +867,7 @@ async fn handle_plain(
         // form.
         let via_http_proxy = upstream
             .as_ref()
-            .filter(|u| u.kind != ProxyKind::Socks5)
+            .filter(|u| u.kind.forwards_http())
             .cloned();
         let authorization = via_http_proxy
             .as_ref()
@@ -1116,6 +1115,7 @@ async fn handle_client(mut client: TcpStream, peer: SocketAddr, context: Arc<Con
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proxy::model::ProxyKind;
     use crate::{
         proxy::{
             config::ProxyMode,
@@ -1148,6 +1148,7 @@ mod tests {
                 username: u.into(),
                 password: Secret::new(p),
             }),
+            vless: None,
         })
     }
 

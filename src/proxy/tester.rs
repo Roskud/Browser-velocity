@@ -17,7 +17,7 @@ use std::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::{
-    model::{CheckResult, CheckStatus, ProxyKind},
+    model::{CheckResult, CheckStatus},
     upstream::{
         find_head_end, open_forward, open_tunnel, parse_status_line, BoxIo, ConnectError,
         ConnectOptions, Target, TlsSettings, Upstream,
@@ -103,7 +103,7 @@ pub fn parse_ip_report(body: &str) -> IpReport {
 /// be, a size that is not a number. (The sizes are whatever the server
 /// wrote, up to the largest number there is; nothing is computed with them
 /// before they are known to be small.)
-fn decode_chunked(mut data: &[u8]) -> Option<Vec<u8>> {
+fn decode_chunked(mut data: &[u8], limit: usize) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     loop {
         let line_end = data.windows(2).position(|w| w == b"\r\n")?;
@@ -113,7 +113,7 @@ fn decode_chunked(mut data: &[u8]) -> Option<Vec<u8>> {
         if size == 0 {
             return Some(out);
         }
-        if size > MAX_ANSWER || out.len() + size > MAX_ANSWER {
+        if size > limit || out.len() + size > limit {
             return None;
         }
         // The chunk and the line end after it.
@@ -132,7 +132,7 @@ fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
 }
 
 /// The body of a response, if `data` (head included) holds all of it.
-fn complete_body(data: &[u8]) -> Option<(u16, Vec<u8>)> {
+fn complete_body(data: &[u8], limit: usize) -> Option<(u16, Vec<u8>)> {
     let head_end = find_head_end(data)?;
     let head = String::from_utf8_lossy(&data[..head_end]).into_owned();
     let status = parse_status_line(data)?;
@@ -140,7 +140,7 @@ fn complete_body(data: &[u8]) -> Option<(u16, Vec<u8>)> {
     let chunked = header(&head, "transfer-encoding")
         .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"));
     if chunked {
-        return decode_chunked(body).map(|decoded| (status, decoded));
+        return decode_chunked(body, limit).map(|decoded| (status, decoded));
     }
     match header(&head, "content-length").and_then(|v| v.parse::<usize>().ok()) {
         Some(length) if body.len() >= length => Some((status, body[..length].to_vec())),
@@ -154,15 +154,17 @@ fn body_at_eof(data: &[u8]) -> Option<(u16, Vec<u8>)> {
     Some((parse_status_line(data)?, data[head_end..].to_vec()))
 }
 
-struct Fetched {
-    status: u16,
-    body: Vec<u8>,
+pub(super) struct Fetched {
+    pub(super) status: u16,
+    pub(super) body: Vec<u8>,
+    /// The value of the `Location` header, if the answer has one.
+    pub(super) location: Option<String>,
     connect: Duration,
     ready: Duration,
     latency: Duration,
 }
 
-enum FetchError {
+pub(super) enum FetchError {
     Connect(ConnectError),
     Tls(String),
     /// The exchange broke after the route was established.
@@ -170,11 +172,26 @@ enum FetchError {
     BadUrl(String),
 }
 
-async fn fetch(
+/// What a request says about itself and how much of an answer it takes.
+pub(super) struct Client<'a> {
+    /// The product name of the `User-Agent` header (the version is added).
+    pub(super) agent: &'a str,
+    /// Largest answer read.
+    pub(super) limit: usize,
+}
+
+const CHECK: Client<'static> = Client {
+    agent: "Velocity-ProxyCheck",
+    limit: MAX_ANSWER,
+};
+
+/// One `GET` over a route: through `upstream`, or directly.
+pub(super) async fn fetch(
     upstream: Option<&Upstream>,
     url: &url::Url,
     tls: &TlsSettings,
     options: &ConnectOptions,
+    client: &Client<'_>,
 ) -> Result<Fetched, FetchError> {
     let host = url
         .host_str()
@@ -199,7 +216,7 @@ async fn fetch(
 
     // Plain HTTP through an HTTP(S) proxy is a forwarded request, not a
     // tunnel: many proxies only allow CONNECT to port 443.
-    let forward = !secure && upstream.is_some_and(|u| u.kind != ProxyKind::Socks5);
+    let forward = !secure && upstream.is_some_and(|u| u.kind.forwards_http());
     let (stream, timings) = if forward {
         open_forward(upstream.expect("checked above"), tls, options).await
     } else {
@@ -220,9 +237,10 @@ async fn fetch(
     let ready = timings.ready;
 
     let mut request = format!(
-        "GET {} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: Velocity-ProxyCheck/{}\r\n\
+        "GET {} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: {}/{}\r\n\
          Accept: */*\r\nConnection: close\r\n",
         if forward { url.as_str() } else { origin_form },
+        client.agent,
         crate::VERSION
     )
     .into_bytes();
@@ -256,16 +274,20 @@ async fn fetch(
             })?;
         }
         data.extend_from_slice(&chunk[..n]);
-        if let Some(done) = complete_body(&data) {
+        if let Some(done) = complete_body(&data, client.limit) {
             break done;
         }
-        if data.len() > MAX_ANSWER {
+        if data.len() > client.limit + super::upstream::MAX_HEAD_BYTES {
             return Err(FetchError::Exchange("the answer is too large".into()));
         }
     };
+    let location = find_head_end(&data).and_then(|end| {
+        header(&String::from_utf8_lossy(&data[..end]), "location").map(str::to_string)
+    });
     Ok(Fetched {
         status,
         body,
+        location,
         connect: timings.connect,
         ready,
         latency: latency.unwrap_or_default(),
@@ -300,7 +322,7 @@ pub async fn check(
         connect_timeout: timeout.min(Duration::from_secs(10)),
         handshake_timeout: timeout,
     };
-    let outcome = tokio::time::timeout(timeout, fetch(upstream, &url, tls, &options)).await;
+    let outcome = tokio::time::timeout(timeout, fetch(upstream, &url, tls, &options, &CHECK)).await;
     let total_ms = millis(started.elapsed());
     let failed = |status, error: String| CheckResult::failed(status, error, total_ms);
     let fetched = match outcome {
@@ -383,6 +405,7 @@ pub async fn check(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proxy::model::ProxyKind;
     use crate::{
         proxy::{
             testkit::{self, HttpOrigin, MockProxy, OriginBehavior, ProxyBehavior},
@@ -408,6 +431,7 @@ mod tests {
                 username: u.into(),
                 password: Secret::new(p),
             }),
+            vless: None,
         }
     }
 
@@ -494,11 +518,15 @@ mod tests {
     #[test]
     fn chunked_bodies() {
         assert_eq!(
-            decode_chunked(b"4\r\nip=1\r\n5;ext=1\r\n.2.3.\r\n1\r\n4\r\n0\r\n\r\n").unwrap(),
+            decode_chunked(
+                b"4\r\nip=1\r\n5;ext=1\r\n.2.3.\r\n1\r\n4\r\n0\r\n\r\n",
+                MAX_ANSWER
+            )
+            .unwrap(),
             b"ip=1.2.3.4"
         );
-        assert_eq!(decode_chunked(b"4\r\nip="), None);
-        assert_eq!(decode_chunked(b"zz\r\n"), None);
+        assert_eq!(decode_chunked(b"4\r\nip=", MAX_ANSWER), None);
+        assert_eq!(decode_chunked(b"zz\r\n", MAX_ANSWER), None);
         // Sizes are the server's to choose - up to the largest number there
         // is. None of these may do more than fail to decode.
         for hostile in [
@@ -516,10 +544,13 @@ mod tests {
             b"\r\n",
             b"",
         ] {
-            let _ = decode_chunked(hostile);
+            let _ = decode_chunked(hostile, MAX_ANSWER);
         }
-        assert_eq!(decode_chunked(b"2\r\nab\r\nffffffffffffffff\r\n"), None);
-        assert_eq!(decode_chunked(b"ffffffffffffffff\r\nab"), None);
+        assert_eq!(
+            decode_chunked(b"2\r\nab\r\nffffffffffffffff\r\n", MAX_ANSWER),
+            None
+        );
+        assert_eq!(decode_chunked(b"ffffffffffffffff\r\nab", MAX_ANSWER), None);
         // A whole answer that is too large is not decoded either.
         let mut big = Vec::new();
         for _ in 0..(MAX_ANSWER / 1024 + 1) {
@@ -528,14 +559,26 @@ mod tests {
             big.extend_from_slice(b"\r\n");
         }
         big.extend_from_slice(b"0\r\n\r\n");
-        assert_eq!(decode_chunked(&big), None);
+        assert_eq!(decode_chunked(&big, MAX_ANSWER), None);
         let response =
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
-        assert_eq!(complete_body(response), Some((200, b"hello".to_vec())));
-        assert_eq!(complete_body(&response[..response.len() - 5]), None);
+        assert_eq!(
+            complete_body(response, MAX_ANSWER),
+            Some((200, b"hello".to_vec()))
+        );
+        assert_eq!(
+            complete_body(&response[..response.len() - 5], MAX_ANSWER),
+            None
+        );
         let sized = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhelloEXTRA";
-        assert_eq!(complete_body(sized), Some((200, b"hello".to_vec())));
-        assert_eq!(complete_body(b"HTTP/1.1 200 OK\r\n\r\nstream"), None);
+        assert_eq!(
+            complete_body(sized, MAX_ANSWER),
+            Some((200, b"hello".to_vec()))
+        );
+        assert_eq!(
+            complete_body(b"HTTP/1.1 200 OK\r\n\r\nstream", MAX_ANSWER),
+            None
+        );
         assert_eq!(
             body_at_eof(b"HTTP/1.1 200 OK\r\n\r\nstream"),
             Some((200, b"stream".to_vec()))

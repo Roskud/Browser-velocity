@@ -26,7 +26,10 @@ use tokio::{
     task::JoinSet,
 };
 
-use super::model::{format_endpoint, CheckStatus, ProxyKind};
+use super::{
+    model::{format_endpoint, CheckStatus, ProxyKind},
+    vless::VlessConfig,
+};
 use crate::security::Secret;
 
 /// A bidirectional byte stream.
@@ -57,6 +60,9 @@ pub struct Upstream {
     pub host: String,
     pub port: u16,
     pub credentials: Option<Credentials>,
+    /// What the link of a VLESS profile says ([`ProxyKind::Vless`]); `None`
+    /// for the other kinds.
+    pub vless: Option<Arc<VlessConfig>>,
 }
 
 impl Upstream {
@@ -249,6 +255,43 @@ impl TlsSettings {
         })
     }
 
+    /// Accepts one certificate and no other: the one whose SHA-256 is
+    /// `fingerprint`. For a server whose certificate the system does not
+    /// vouch for and the user chose to trust after seeing this fingerprint.
+    pub fn pinned(fingerprint: [u8; 32]) -> TlsSettings {
+        TlsSettings::with_verifier(Arc::new(OneCertificate {
+            fingerprint: Some(fingerprint),
+            seen: Arc::default(),
+            algorithms: rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        }))
+    }
+
+    /// Accepts nothing, and tells which certificate the server presented:
+    /// its SHA-256 is left in the returned slot. For showing the user what
+    /// they would be trusting.
+    pub fn presenting() -> (TlsSettings, Arc<std::sync::Mutex<Option<[u8; 32]>>>) {
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let settings = TlsSettings::with_verifier(Arc::new(OneCertificate {
+            fingerprint: None,
+            seen: seen.clone(),
+            algorithms: rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        }));
+        (settings, seen)
+    }
+
+    fn with_verifier(verifier: Arc<dyn rustls::client::danger::ServerCertVerifier>) -> TlsSettings {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("the provider supports the default protocol versions")
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_no_client_auth();
+        TlsSettings {
+            config: Arc::new(config),
+        }
+    }
+
     /// The client configuration, for connections that drive TLS themselves.
     pub(super) fn config(&self) -> Arc<rustls::ClientConfig> {
         self.config.clone()
@@ -269,6 +312,69 @@ impl TlsSettings {
             .connect(name, stream)
             .await
             .map_err(|err| describe_tls_error(&err))
+    }
+}
+
+/// SHA-256 of a certificate as it is presented.
+pub fn certificate_fingerprint(certificate: &[u8]) -> [u8; 32] {
+    let digest = ring::digest::digest(&ring::digest::SHA256, certificate);
+    let mut fingerprint = [0u8; 32];
+    fingerprint.copy_from_slice(digest.as_ref());
+    fingerprint
+}
+
+/// A verifier that knows one certificate by its fingerprint (and with no
+/// fingerprint, none), and notes which certificate it was shown.
+#[derive(Debug)]
+struct OneCertificate {
+    fingerprint: Option<[u8; 32]>,
+    seen: Arc<std::sync::Mutex<Option<[u8; 32]>>>,
+    algorithms: rustls::crypto::WebPkiSupportedAlgorithms,
+}
+
+impl rustls::client::danger::ServerCertVerifier for OneCertificate {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        let presented = certificate_fingerprint(end_entity);
+        if let Ok(mut seen) = self.seen.lock() {
+            *seen = Some(presented);
+        }
+        match self.fingerprint {
+            Some(expected) if expected == presented => {
+                Ok(rustls::client::danger::ServerCertVerified::assertion())
+            }
+            _ => Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::ApplicationVerificationFailure,
+            )),
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.algorithms.supported_schemes()
     }
 }
 
@@ -814,6 +920,15 @@ pub async fn open_tunnel(
             },
         ));
     };
+    if upstream.kind == ProxyKind::Vless {
+        let Some(config) = &upstream.vless else {
+            return Err(ConnectError::proxy(
+                FailureKind::Protocol,
+                "the VPN key of this profile is not available",
+            ));
+        };
+        return super::vless::connect(config, target, tls, options).await;
+    }
     let (mut stream, connect) = reach_proxy(upstream, tls, options).await?;
     let negotiate = async {
         match upstream.kind {
@@ -821,7 +936,7 @@ pub async fn open_tunnel(
                 let tunneled = http_connect(stream, upstream, target).await?;
                 Ok::<BoxIo, ConnectError>(Box::new(tunneled))
             }
-            ProxyKind::Socks5 => {
+            ProxyKind::Socks5 | ProxyKind::Vless => {
                 socks5_connect(&mut stream, upstream, target).await?;
                 Ok(stream)
             }
@@ -851,7 +966,7 @@ pub async fn open_forward(
     tls: &TlsSettings,
     options: &ConnectOptions,
 ) -> Result<(BoxIo, Timings), ConnectError> {
-    debug_assert!(upstream.kind != ProxyKind::Socks5);
+    debug_assert!(upstream.kind.forwards_http());
     let started = Instant::now();
     let (stream, connect) = reach_proxy(upstream, tls, options).await?;
     Ok((
@@ -886,6 +1001,7 @@ mod tests {
                 username: u.into(),
                 password: Secret::new(p),
             }),
+            vless: None,
         }
     }
 

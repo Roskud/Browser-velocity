@@ -19,6 +19,7 @@ use super::{
     model::{ProxyInput, ProxyKind},
     pac, service, store,
     upstream::{Credentials, Upstream},
+    vless::{keys, subscription},
 };
 use crate::{
     app::shell::{state::Responder, Core},
@@ -50,11 +51,13 @@ fn export_text(
     format: ExportFormat,
     include_passwords: bool,
 ) -> (String, usize, &'static str) {
+    // A VPN key is not a line of any of these formats: it is left out.
     let upstreams: Vec<_> = core
         .proxy
         .profiles()
         .iter()
         .filter(|p| ids.is_empty() || ids.contains(&p.id))
+        .filter(|p| p.kind.has_form())
         .map(|p| (p, core.proxy.upstream(p.id)))
         .collect();
     let entries: Vec<ExportEntry<'_>> = upstreams
@@ -162,6 +165,55 @@ where
 struct Ids {
     #[serde(default)]
     ids: Vec<i64>,
+}
+
+#[derive(Deserialize)]
+struct KeysArgs {
+    /// VPN keys as pasted, or as a subscription address returned them.
+    text: String,
+    /// The user agreed to keys that switch off certificate verification.
+    #[serde(default)]
+    allow_insecure: bool,
+    #[serde(default)]
+    group: String,
+}
+
+/// What a text of VPN keys holds, for the page to show before anything is
+/// stored. Nothing secret is in it: neither user ids nor keys.
+fn keys_preview(text: &str, allow_insecure: bool) -> Value {
+    let read = keys::read(text, allow_insecure);
+    let list: Vec<Value> = read
+        .iter()
+        .take(100)
+        .map(|key| match &key.outcome {
+            Ok(config) => json!({
+                "line": key.line,
+                "ok": true,
+                "name": config.name,
+                "host": config.host,
+                "port": config.port,
+                "summary": config.summary(),
+                "notes": super::model::vless_notes(config),
+            }),
+            Err(err) => json!({
+                "line": key.line,
+                "ok": false,
+                "code": err.code(),
+                "subject": err.subject(),
+                "message": err.to_string(),
+            }),
+        })
+        .collect();
+    json!({
+        "subscription": keys::subscription_address(text).is_some(),
+        "total": read.len(),
+        "usable": read.iter().filter(|key| key.outcome.is_ok()).count(),
+        "needs_consent": read
+            .iter()
+            .filter(|key| key.outcome.as_ref().is_err_and(|err| err.code() == "insecure_needs_consent"))
+            .count(),
+        "keys": list,
+    })
 }
 
 #[derive(Deserialize)]
@@ -274,12 +326,37 @@ pub fn handle(
                 // A new proxy has no stored password to keep.
                 input.password = Some(String::new());
             }
-            let draft = match input.validate() {
+            let mut draft = match input.validate() {
                 Ok(draft) => draft,
                 Err(err) => return Some(Err(invalid(err.code(), err))),
             };
+            if draft.kind == ProxyKind::Vless && !update {
+                return Some(Err(invalid(
+                    "key_needs_link",
+                    "a VPN key is added by its link",
+                )));
+            }
             mutate(core, responder, move |conn, vault| match id {
                 Some(id) => {
+                    // A VPN key is what its link says: only how it is
+                    // listed can be edited here. And nothing else turns
+                    // into a key.
+                    match store::get(conn, id)? {
+                        Some(stored) if stored.kind == ProxyKind::Vless => {
+                            draft.kind = stored.kind;
+                            draft.host = stored.host;
+                            draft.port = stored.port;
+                            draft.username = String::new();
+                            draft.password = super::model::PasswordChange::Keep;
+                        }
+                        Some(_) if draft.kind == ProxyKind::Vless => {
+                            return Err(invalid(
+                                "key_needs_link",
+                                "a VPN key is added by its link",
+                            ));
+                        }
+                        _ => {}
+                    }
                     if store::update(conn, vault, id, &draft)? {
                         Ok(json!({ "id": id }))
                     } else {
@@ -417,6 +494,79 @@ pub fn handle(
                 Ok(reply)
             })
         }
+        // ---- VPN keys ---------------------------------------------------
+        "proxy.key_preview" => {
+            let request = parse!(KeysArgs);
+            Some(Ok(keys_preview(&request.text, request.allow_insecure)))
+        }
+        "proxy.key_add" => {
+            let request = parse!(KeysArgs);
+            let read = keys::read(&request.text, request.allow_insecure);
+            let accepted: Vec<_> = read
+                .iter()
+                .filter_map(|key| key.outcome.as_ref().ok().cloned())
+                .collect();
+            if accepted.is_empty() {
+                return Some(Err(invalid(
+                    "no_keys",
+                    "the text holds no key that can be used",
+                )));
+            }
+            let rejected = read.len() - accepted.len();
+            mutate(core, responder, move |conn, vault| {
+                let outcome = store::save_keys(conn, vault, &accepted, &request.group)?;
+                Ok(json!({
+                    "added": outcome.added,
+                    "updated": outcome.updated,
+                    "existing": outcome.existing,
+                    "rejected": rejected,
+                    "ids": outcome.ids,
+                }))
+            })
+        }
+        "proxy.key_fetch" => {
+            #[derive(Deserialize)]
+            struct Fetch {
+                url: String,
+                /// The fingerprint of a certificate the user chose to
+                /// accept for this address, as it was shown to them.
+                #[serde(default)]
+                trusted: Option<String>,
+            }
+            let fetch = parse!(Fetch);
+            let Some(address) = keys::subscription_address(&fetch.url) else {
+                return Some(Err(invalid(
+                    "bad_address",
+                    "this is not an http(s) address",
+                )));
+            };
+            let trusted = match fetch.trusted.as_deref() {
+                None => None,
+                Some(text) => match subscription::parse_fingerprint(text) {
+                    Some(fingerprint) => Some(fingerprint),
+                    None => return Some(Err(CmdError::invalid("bad fingerprint"))),
+                },
+            };
+            let plain = address.scheme() == "http";
+            core.proxy.fetch_keys(address, trusted, move |result| {
+                responder.send(match result {
+                    Ok(text) => Ok(json!({ "text": text, "unprotected": plain })),
+                    // Not a failure to report and forget: a question for
+                    // the user, with what they would be trusting.
+                    Err(subscription::FetchError::Untrusted {
+                        fingerprint,
+                        detail,
+                    }) => Ok(json!({
+                        "untrusted": {
+                            "fingerprint": subscription::format_fingerprint(&fingerprint),
+                            "detail": detail,
+                        }
+                    })),
+                    Err(err) => Err(invalid(err.code(), err)),
+                });
+            });
+            None
+        }
         "proxy.export" => {
             #[derive(Deserialize)]
             struct Export {
@@ -525,6 +675,18 @@ pub fn handle(
                 proxy: ProxyInput,
             }
             let draft = parse!(Draft);
+            // A VPN key has no form to test: it is checked as it is stored.
+            if let Some(stored) = draft
+                .id
+                .and_then(|id| core.proxy.upstream(id))
+                .filter(|stored| stored.kind == ProxyKind::Vless)
+            {
+                core.proxy
+                    .check_route(Some((*stored).clone()), move |result| {
+                        responder.send(serde_json::to_value(result).map_err(CmdError::internal));
+                    });
+                return None;
+            }
             let typed = draft.proxy.password.clone();
             let valid = match draft.proxy.validate() {
                 Ok(valid) => valid,
@@ -569,6 +731,7 @@ pub fn handle(
                 host: valid.host,
                 port: valid.port,
                 credentials,
+                vless: None,
             };
             core.proxy.check_route(Some(upstream), move |result| {
                 responder.send(serde_json::to_value(result).map_err(CmdError::internal));

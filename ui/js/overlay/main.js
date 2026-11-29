@@ -458,7 +458,9 @@ const views = {
       ? "proxy.status.paused"
       : { blocked: "proxy.status.blocked", fallback: "proxy.status.fallback", failover: "proxy.status.failover", restart: "proxy.tip.restart" }[state.status];
     const detail = [
-      current ? `${current.kind.toUpperCase()} · ${current.host.includes(":") ? `[${current.host}]` : current.host}:${current.port}` : "",
+      current
+        ? `${current.kind === "vless" ? t("pm.key.kind") : current.kind.toUpperCase()} · ${current.host.includes(":") ? `[${current.host}]` : current.host}:${current.port}`
+        : "",
       statusKey ? t(statusKey) : "",
     ]
       .filter(Boolean)

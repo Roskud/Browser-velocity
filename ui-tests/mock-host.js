@@ -100,7 +100,7 @@ const defaults = {
     vault: { description: "Windows Data Protection API (DPAPI), bound to your Windows account", persistent: true },
     groups: ["EU"],
     proxies: [
-      { id: 7, name: "Frankfurt 1", kind: "http", host: "203.0.113.10", port: 8080, username: "alice", has_password: true, favorite: true, group: "EU", notes: "", position: 1, created_at: 1, updated_at: 1, last_check: { checked_at: Date.now() - 120000, ok: true, status: "ok", connect_ms: 31, tunnel_ms: 62, latency_ms: 84, total_ms: 190, external_ip: "203.0.113.10", country: "DE", source: "www.cloudflare.com", error: null }, reliability: { ok: 19, total: 20 }, reliability_percent: 95, down: false, error: null, password_unreadable: false, checking: false, notes_list: [], traffic: { connections: 12, failures: 0, bytes_up: 10240, bytes_down: 1048576 } },
+      { id: 7, name: "Frankfurt 1", kind: "http", host: "203.0.113.10", port: 8080, username: "alice", has_password: true, favorite: true, group: "EU", notes: "", position: 1, created_at: 1, updated_at: 1, last_check: { checked_at: Date.now() - 120000, ok: true, status: "ok", connect_ms: 31, tunnel_ms: 62, latency_ms: 84, total_ms: 190, external_ip: "203.0.113.10", country: "DE", source: "www.cloudflare.com", error: null }, reliability: { ok: 19, total: 20 }, reliability_percent: 95, down: false, error: null, password_unreadable: false, checking: false, safety: ["link_unencrypted", "credentials_cleartext", "operator_sees_destinations"], is_key: false, detail: "", traffic: { connections: 12, failures: 0, bytes_up: 10240, bytes_down: 1048576 } },
       { id: 8, name: "Amsterdam SOCKS", kind: "socks5", host: "198.51.100.4", port: 1080, username: "", has_password: false, favorite: false, group: "EU", notes: "", position: 2, created_at: 1, updated_at: 1, last_check: { checked_at: Date.now() - 3600000, ok: true, status: "ok", connect_ms: 40, tunnel_ms: 90, latency_ms: 131, total_ms: 260, external_ip: "198.51.100.4", country: "NL", source: "www.cloudflare.com", error: null }, reliability: { ok: 12, total: 20 }, reliability_percent: 60, down: false, error: null, password_unreadable: false, checking: false, traffic: { connections: 0, failures: 0, bytes_up: 0, bytes_down: 0 } },
       { id: 9, name: "Backup", kind: "https", host: "proxy.example", port: 443, username: "bob", has_password: true, favorite: false, group: "", notes: "", position: 3, created_at: 1, updated_at: 1, last_check: { checked_at: Date.now() - 60000, ok: false, status: "auth_failed", connect_ms: null, tunnel_ms: null, latency_ms: null, total_ms: 80, external_ip: null, country: null, source: "www.cloudflare.com", error: "the proxy rejected the user name or password" }, reliability: { ok: 0, total: 4 }, reliability_percent: 0, down: true, error: "the proxy rejected the user name or password", password_unreadable: false, checking: false, traffic: { connections: 0, failures: 3, bytes_up: 0, bytes_down: 0 } },
     ],
@@ -110,6 +110,17 @@ const defaults = {
       { id: 3, position: 3, pattern: "192.168.0.0/16", action: "direct", proxy_id: null, enabled: false, note: "" },
     ],
   },
+  "proxy.key_preview": {
+    subscription: false,
+    total: 1,
+    usable: 1,
+    needs_consent: 0,
+    keys: [
+      { line: 1, ok: true, name: "Frankfurt", host: "198.51.100.7", port: 443, summary: "REALITY + Vision", notes: ["link_encrypted", "vless_tls_fingerprint", "operator_sees_destinations"] },
+    ],
+  },
+  "proxy.key_add": { added: 1, updated: 0, existing: 0, rejected: 0, ids: [12] },
+  "proxy.key_fetch": { text: "dmxlc3M6Ly9h", unprotected: false },
   "downloads.list": [
     { id: 1, url: "https://example.com/setup.exe", path: "C:\\Users\\me\\Downloads\\setup.exe", mime: "", total_bytes: 1048576, received_bytes: 524288, state: "in_progress", danger: "executable", error: null, started_at: 1, ended_at: null },
     { id: 2, url: "https://example.com/report.pdf", path: "C:\\Users\\me\\Downloads\\report.pdf", mime: "application/pdf", total_bytes: 20480, received_bytes: 20480, state: "completed", danger: "safe", error: null, started_at: 1, ended_at: 2 },
