@@ -260,7 +260,12 @@ jobs:
           if (-not $run.WaitForExit(200000)) { $run.Kill(); Fail 'the installed browser did not finish its self-test' }
           Get-Process msedgewebview2 -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
           if (Test-Path $report) { Copy-Item $report 'dist\selftest-report-installed.json' }
-          if ($run.ExitCode -ne 0) { if (Test-Path $report) { Get-Content $report | Out-Host }; Fail "the installed browser failed its self-test (exit code $($run.ExitCode))" }
+          if ($run.ExitCode -ne 0) {
+            if (Test-Path $report) {
+              (Get-Content $report -Raw | ConvertFrom-Json).steps | Where-Object { $_.status -ne 'pass' } | ForEach-Object { Write-Host ("  {0,7} {1} {2}: {3}" -f $_.elapsed_ms, $_.status, $_.name, $_.detail) }
+            }
+            Fail "the installed browser failed its self-test (exit code $($run.ExitCode))"
+          }
           $result = Get-Content $report -Raw | ConvertFrom-Json
           Write-Host "installed copy: self-test ok=$($result.ok) passed=$($result.passed) failed=$($result.failed) skipped=$($result.skipped)"
 
@@ -331,6 +336,7 @@ jobs:
           if (Test-Path $installed) {
             $i = Get-Content $installed -Raw | ConvertFrom-Json
             Write-Host "== installed copy (after the installer ran): self-test ok=$($i.ok) passed=$($i.passed) failed=$($i.failed) skipped=$($i.skipped) =="
+            $i.steps | Where-Object { $_.status -ne 'pass' } | ForEach-Object { Write-Host ("  {0,7} {1} {2}: {3}" -f $_.elapsed_ms, $_.status, $_.name, $_.detail) }
           }
           Write-Host '== files =='
           Get-ChildItem dist\*.exe | ForEach-Object { Write-Host ("  {0,-36} {1,10:N0} bytes" -f $_.Name, $_.Length) }
