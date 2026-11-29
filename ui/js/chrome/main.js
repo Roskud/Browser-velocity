@@ -519,7 +519,13 @@ function reportLayout() {
   if (height === lastHeight && theme === lastTheme) return;
   lastHeight = height;
   lastTheme = theme;
-  send("chrome.layout", { height, theme, rev: (state && state.rev) || 0, visible: document.visibilityState === "visible" });
+  send("chrome.layout", {
+    height,
+    theme,
+    lang: root.lang,
+    rev: (state && state.rev) || 0,
+    visible: document.visibilityState === "visible",
+  });
 }
 
 function render() {

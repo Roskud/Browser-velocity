@@ -446,6 +446,10 @@ pub struct SelfTest {
     popup_clicks: u32,
     /// Progress of the theme step.
     theme_phase: u8,
+    /// Progress of the language step, and the language the toolbar was in
+    /// when it began.
+    language_phase: u8,
+    language_initial: String,
     /// Progress of the step about error answers, and since when the site's
     /// own document has been seen on screen.
     error_phase: u8,
@@ -676,6 +680,11 @@ impl SelfTest {
                     run: step_theme,
                 },
                 Step {
+                    name: "language_change_reloads_the_ui",
+                    timeout: second(30),
+                    run: step_language,
+                },
+                Step {
                     name: "site_error_answer_is_shown",
                     timeout: second(30),
                     run: step_site_errors,
@@ -751,6 +760,8 @@ impl SelfTest {
             popup_clicked: None,
             popup_clicks: 0,
             theme_phase: 0,
+            language_phase: 0,
+            language_initial: String::new(),
             error_phase: 0,
             error_seen: None,
             layout_rev: 0,
@@ -1953,6 +1964,62 @@ fn step_theme(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     match next {
         Ok(()) => {
             test.theme_phase += 1;
+            Poll::Pending
+        }
+        Err(err) => Poll::Fail(err),
+    }
+}
+
+/// Changing the language of the UI takes effect while the browser runs. A
+/// UI document reads its language when it starts, so the toolbar document is
+/// loaded again - and comes back, in the other language.
+fn step_language(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    let core = &mut app.core;
+    let Some(win) = app.windows.values_mut().next() else {
+        return Poll::Fail("no window".into());
+    };
+    if first {
+        test.language_phase = 1;
+        test.language_initial.clear();
+        return Poll::Pending;
+    }
+    let toolbar = win.chrome_language().to_string();
+    let ready = win.chrome_ready();
+    test.progress = Some(format!(
+        "phase {}; language setting: {:?}, in effect: {:?}; the toolbar says: {toolbar:?}; toolbar connected: {ready}",
+        test.language_phase, core.settings.language, core.language
+    ));
+    let other = |language: &str| if language == "ru" { "en" } else { "ru" };
+    let set = |win: &mut BrowserWindow, core: &mut super::Core, language: &str| {
+        crate::browser::handlers::set_setting(win, core, "language", json!(language))
+            .map(|_| ())
+            .map_err(|err| err.to_string())
+    };
+    let next = match test.language_phase {
+        1 if ready && !toolbar.is_empty() => {
+            test.language_initial = toolbar.clone();
+            set(win, core, other(&toolbar))
+        }
+        2 if ready && toolbar == other(&test.language_initial) => {
+            let initial = test.language_initial.clone();
+            set(win, core, &initial)
+        }
+        3 if ready && toolbar == test.language_initial => {
+            // Back to following the system, which is where it began.
+            if let Err(err) = set(win, core, "auto") {
+                return Poll::Fail(err);
+            }
+            return Poll::Pass(format!(
+                "the toolbar was loaded again in the other language and came back ({0} -> {1} -> {0}), with no restart",
+                test.language_initial,
+                other(&test.language_initial)
+            ));
+        }
+        _ => return Poll::Pending,
+    };
+    match next {
+        Ok(()) => {
+            test.language_phase += 1;
             Poll::Pending
         }
         Err(err) => Poll::Fail(err),

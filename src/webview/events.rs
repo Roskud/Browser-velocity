@@ -85,6 +85,10 @@ pub enum ViewEvent {
         /// Another navigation of the view had started by the time this one
         /// ended: the view is busy with that one now.
         superseded: bool,
+        /// What the engine put on screen for this navigation is its own
+        /// error page - which, with those switched off, is a blank one: it
+        /// got no document to show.
+        engine_error_page: bool,
     },
     /// A navigation was refused by the navigation policy.
     NavigationDenied {

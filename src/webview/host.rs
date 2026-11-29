@@ -511,6 +511,16 @@ impl UiView {
         }
     }
 
+    /// Loads a document of the UI bundle (with its query) in place of the
+    /// one shown - the same document again, as a rule, to pick up what a
+    /// document reads once, when it starts: its language.
+    pub fn load_document(&self, flavor: UrlFlavor, document: &str) {
+        let url = format!("{}/{document}", flavor.origin(UI_PROTOCOL));
+        if let Err(err) = self.webview.load_url(&url) {
+            tracing::warn!(%err, "a UI document could not be loaded again");
+        }
+    }
+
     /// Follows a change of the theme: the background painted before a
     /// document renders, and the color scheme the engine offers to pages.
     pub fn set_appearance(&self, appearance: Appearance) {
@@ -588,6 +598,10 @@ pub struct ContentShared {
     /// The engine's number of the navigation that started last (0: unknown).
     #[cfg_attr(not(windows), allow(dead_code))]
     pub(super) latest_navigation: Cell<u64>,
+    /// The navigation whose content the engine began to show last, and
+    /// whether that content is the engine's own error page.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(super) shown_content: Cell<(u64, bool)>,
     /// Is the policy for launching external applications in place? Links to
     /// other programs are let through to the engine only if it is.
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -744,6 +758,7 @@ pub fn create_content_view(
         filter: spec.settings.filter.clone(),
         attribution: Attribution::new(flavor, spec.url.as_deref()),
         latest_navigation: Cell::new(0),
+        shown_content: Cell::new((0, false)),
         external_policy: Cell::new(false),
         focus_requested: Cell::new(None),
         file_urls_enabled: Cell::new(spec.settings.file_urls),

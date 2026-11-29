@@ -274,9 +274,13 @@ impl App {
                 }
                 self.touch_focus(id)
             }
-            // The system switched between its light and dark look. Only a
-            // window that follows the system is told.
-            WindowEvent::ThemeChanged(theme) => {
+            // The look of the window changed. With the "system" theme that
+            // is the system switching between light and dark, and the window
+            // follows. With a theme of the user's choice it is only the echo
+            // of that choice and says nothing about the system.
+            WindowEvent::ThemeChanged(theme)
+                if self.core.settings.theme == crate::settings::Theme::System =>
+            {
                 self.core.system_dark = theme == tao::window::Theme::Dark;
                 let appearance = self.core.appearance();
                 tracing::debug!(dark = appearance.dark, "the system's look changed");
@@ -284,6 +288,7 @@ impl App {
                     win.apply_appearance(appearance);
                 }
             }
+            WindowEvent::ThemeChanged(_) => {}
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                 if let Some(win) = self.windows.get_mut(&id) {
                     win.dismiss_overlay(&mut self.core, "the window was resized");
@@ -519,7 +524,13 @@ impl App {
             .iter()
             .any(|k| matches!(k.as_str(), "theme" | "accent" | "density" | "language"));
         if keys.iter().any(|k| k == "language") {
-            self.core.language = state::resolve_language(&self.core.settings.language);
+            let language = state::resolve_language(&self.core.settings.language);
+            if language != self.core.language {
+                self.core.language = language;
+                for win in self.windows.values_mut() {
+                    win.reload_ui_documents(&mut self.core);
+                }
+            }
         }
         // The content filter and the engine's tracking prevention follow
         // their settings at once; no restart is involved.

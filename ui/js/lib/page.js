@@ -8,7 +8,7 @@ import { applyUi } from "./appearance.js";
 /**
  * Registers the page with the host and returns its context:
  * `{ ui, profile, version, platform, private, section }`.
- * The host reloads the document itself when the UI language changes.
+ * When the UI language changes the host loads the document again.
  */
 export async function initPage(titleKey) {
   if (titleKey) document.title = t(titleKey);

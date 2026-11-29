@@ -103,6 +103,9 @@ pub fn handle(
                 /// The theme the document shows: "dark" or "light".
                 #[serde(default)]
                 theme: String,
+                /// The language the document is in: "en" or "ru".
+                #[serde(default)]
+                lang: String,
             }
             fn yes() -> bool {
                 true
@@ -121,6 +124,7 @@ pub fn handle(
                 win.set_chrome_layout(layout.height, layout.rev);
             }
             win.set_chrome_theme(&layout.theme);
+            win.set_chrome_language(&layout.lang);
             done()
         }
         "chrome.key" | "overlay.key" => {

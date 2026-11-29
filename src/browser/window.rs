@@ -199,8 +199,9 @@ pub struct BrowserWindow {
     /// of the snapshot its last height report was measured for.
     chrome_rev: u64,
     chrome_height_rev: u64,
-    /// The theme the toolbar document last said it shows.
+    /// The theme the toolbar document last said it shows, and its language.
     chrome_theme: String,
+    chrome_language: String,
     pub fullscreen: bool,
     page_fullscreen: bool,
     pub find: FindState,
@@ -388,6 +389,7 @@ impl BrowserWindow {
             chrome_rev: 0,
             chrome_height_rev: 0,
             chrome_theme: String::new(),
+            chrome_language: String::new(),
             fullscreen: false,
             page_fullscreen: false,
             find: FindState::default(),
@@ -543,9 +545,53 @@ impl BrowserWindow {
         }
     }
 
+    /// The language of the UI changed. A UI document reads its language
+    /// once, when it starts, so each one is loaded again: the toolbar, the
+    /// popup document and the browser's own pages in the tabs. (A tab that
+    /// shows the error page keeps it as it is until the page is retried.)
+    pub fn reload_ui_documents(&mut self, core: &mut Core) {
+        self.close_overlay(core, "the language of the UI changed");
+        // Nothing is sent to the old documents any more; the new ones
+        // introduce themselves when they have loaded.
+        self.chrome_token = None;
+        self.overlay_token = None;
+        let query = core.ui_query(self.private);
+        self.chrome
+            .load_document(core.flavor, &format!("chrome.html?{query}"));
+        if let Some(overlay) = &self.overlay {
+            overlay.load_document(core.flavor, &format!("overlay.html?{query}"));
+        }
+        let pages: Vec<(TabId, String)> = self
+            .strip
+            .tabs()
+            .iter()
+            .filter(|tab| tab.error.is_none() && internal::parse_display(&tab.url).is_some())
+            .map(|tab| (tab.id, tab.url.clone()))
+            .collect();
+        for (id, display) in pages {
+            if let Some(view) = self.views.get(&id) {
+                view.navigate_replacing(&core.to_platform_url(&display, self.private));
+            }
+        }
+        self.dirty = true;
+    }
+
     /// The theme the toolbar document last said it shows ("dark", "light").
     pub fn chrome_theme(&self) -> &str {
         &self.chrome_theme
+    }
+
+    /// The language the toolbar document last said it is in ("en", "ru").
+    pub fn chrome_language(&self) -> &str {
+        &self.chrome_language
+    }
+
+    /// The toolbar reported which language it is in.
+    pub fn set_chrome_language(&mut self, language: &str) {
+        if matches!(language, "en" | "ru") && self.chrome_language != language {
+            tracing::debug!(language, "toolbar language reported");
+            self.chrome_language = language.to_string();
+        }
     }
 
     /// The toolbar reported which theme it shows.

@@ -150,6 +150,7 @@ impl BrowserWindow {
                 error_status,
                 http_status,
                 superseded,
+                engine_error_page,
             } => {
                 if !success && superseded {
                     // The end of a navigation that a newer one replaced. The
@@ -196,7 +197,16 @@ impl BrowserWindow {
                     && !internal::is_internal_platform_url(core.flavor, &url)
                     && self.gateway_refusal(core, id, &url, http_status).is_none()
                 {
-                    self.settle_site_answer(core, id, &url, kind, http_status);
+                    if engine_error_page {
+                        // An error status and no document with it: the
+                        // engine has nothing to show, and with its own
+                        // error pages switched off the tab would be blank.
+                        self.show_empty_answer(core, id, &url, kind, http_status);
+                    } else {
+                        // The site's own document is on screen. It stays.
+                        self.apply_url(core, id, &url);
+                        self.finish_navigation(core, id, true);
+                    }
                     return;
                 }
                 if error_status == web_error_status::CONNECTION_ABORTED
@@ -409,13 +419,9 @@ impl BrowserWindow {
         }
     }
 
-    /// The site answered the navigation with an error status. What the tab
-    /// shows is the site's own answer - its "not found" page, or "too many
-    /// requests" with a check to pass - and it stays, as in any browser.
-    ///
-    /// Only an answer without any document is replaced: the engine's own
-    /// error pages are switched off, so the tab would simply be blank.
-    fn settle_site_answer(
+    /// The site answered the navigation with an error status and sent no
+    /// document with it. The browser's error page says what the site said.
+    fn show_empty_answer(
         &mut self,
         core: &mut Core,
         id: TabId,
@@ -423,53 +429,20 @@ impl BrowserWindow {
         kind: navigation::NavErrorKind,
         http_status: i32,
     ) {
-        /// Is there nothing in the document? Evaluated in the page, so the
-        /// answer is only ever taken as a yes or a no.
-        const NOTHING_TO_SHOW: &str = "(function(){var b=document.body;return !b||(b.childElementCount===0&&!(b.textContent||'').trim())})()";
-        self.apply_url(core, id, url);
-        self.finish_navigation(core, id, true);
-        let Some(view) = self.views.get(&id) else {
-            return;
-        };
         let code = match kind {
             navigation::NavErrorKind::Unknown => navigation::errors::HTTP_ERROR_CODE,
             other => other.code(),
         };
-        let events = core.events.clone();
-        let window = self.window.id();
-        let answered = url.to_string();
-        view.eval_with_result(NOTHING_TO_SHOW, move |answer| {
-            if answer.trim() != "true" {
-                return;
-            }
-            let answered = answered.clone();
-            let _ = events.send_event(crate::app::shell::UserEvent::Task(Box::new(move |app| {
-                if let Some(win) = app.windows.get_mut(&window) {
-                    win.replace_empty_answer(&mut app.core, id, &answered, code, http_status);
-                }
-            })));
-        });
-    }
-
-    /// The document a site sent with an error status has nothing in it: the
-    /// browser's error page says what the site answered. Unless the tab has
-    /// moved on in the meantime.
-    pub fn replace_empty_answer(
-        &mut self,
-        core: &mut Core,
-        id: TabId,
-        url: &str,
-        code: &str,
-        http_status: i32,
-    ) {
-        let still_there = self.views.get(&id).is_some_and(|view| view.url() == url)
-            && self.strip.get(id).is_some_and(|tab| !tab.loading);
-        if !still_there {
-            return;
-        }
+        let meta = self.nav.entry(id).or_default();
+        let failed_url = meta
+            .pending_url
+            .take()
+            .filter(|u| !u.is_empty() && !u.starts_with("velocity://"))
+            .unwrap_or_else(|| core.to_display_url(url));
+        meta.https_upgraded = false;
         tracing::debug!(http_status, code, "an error answer without a document");
-        let failed = core.to_display_url(url);
-        self.show_error_page(core, id, &failed, code, &format!("HTTP {http_status}"));
+        self.finish_navigation(core, id, false);
+        self.show_error_page(core, id, &failed_url, code, &format!("HTTP {http_status}"));
     }
 
     /// Handles a failed main-frame navigation: retry over HTTP where that is

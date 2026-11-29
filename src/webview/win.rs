@@ -725,6 +725,26 @@ fn attach_navigation(
             &mut token,
         )?;
 
+        // What the engine shows for a navigation: the answer's document, or
+        // its own error page when there is none to show. (Those pages are
+        // switched off, so "error page" means a blank one; the browser puts
+        // its own in its place.)
+        let content_shared = source_shared.clone();
+        core.add_ContentLoading(
+            &ContentLoadingEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else {
+                    return Ok(());
+                };
+                let mut number = 0u64;
+                if args.NavigationId(&mut number).is_ok() {
+                    let error_page = com_bool(|v| args.IsErrorPage(v));
+                    content_shared.shown_content.set((number, error_page));
+                }
+                Ok(())
+            })),
+            &mut token,
+        )?;
+
         let result_sink = sink.clone();
         let result_shared = source_shared.clone();
         core.add_NavigationCompleted(
@@ -734,8 +754,10 @@ fn attach_navigation(
                 };
                 let mut number = 0u64;
                 let latest = result_shared.latest_navigation.get();
-                let superseded =
-                    args.NavigationId(&mut number).is_ok() && latest != 0 && number != latest;
+                let numbered = args.NavigationId(&mut number).is_ok();
+                let superseded = numbered && latest != 0 && number != latest;
+                let (shown, error_page) = result_shared.shown_content.get();
+                let engine_error_page = numbered && shown == number && error_page;
                 let success = com_bool(|v| args.IsSuccess(v));
                 let mut error = COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN;
                 let _ = args.WebErrorStatus(&mut error);
@@ -749,6 +771,7 @@ fn attach_navigation(
                     error_status: error.0,
                     http_status,
                     superseded,
+                    engine_error_page,
                 });
                 Ok(())
             })),
