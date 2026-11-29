@@ -13,6 +13,11 @@ async function open(page, overrides = {}, query = "theme=dark&lang=en") {
 
 const last = (page, cmd) => page.evaluate((cmd) => window.__mock.last(cmd), cmd);
 const count = (page, cmd) => page.evaluate((cmd) => window.__mock.count(cmd), cmd);
+/** Opens the "More" menu of the page header and picks an item. */
+async function fromMenu(page, action) {
+  await page.locator('.page-header [data-action="more"]').click();
+  await page.locator(`.page-menu [data-action="${action}"]`).click();
+}
 
 test("lists proxies with what the last check measured", async ({ page }) => {
   const errors = await open(page);
@@ -38,15 +43,15 @@ test("lists proxies with what the last check measured", async ({ page }) => {
 test("filters by text, group and favorites", async ({ page }) => {
   await open(page);
   const rows = page.locator(".proxy-table tbody tr");
-  await page.getByPlaceholder("Search by name").fill("socks");
+  await page.getByPlaceholder("Search proxies").fill("socks");
   await expect(rows).toHaveCount(1);
   await expect(rows).toContainText("Amsterdam SOCKS");
-  await page.getByPlaceholder("Search by name").fill("");
+  await page.getByPlaceholder("Search proxies").fill("");
   await page.locator(".tools select").selectOption("EU");
   await expect(rows).toHaveCount(2);
   await page.getByText("Favorites only").click();
   await expect(rows).toHaveCount(1);
-  await page.getByPlaceholder("Search by name").fill("nothing matches this");
+  await page.getByPlaceholder("Search proxies").fill("nothing matches this");
   await expect(page.locator(".empty-state")).toContainText("No proxy matches");
 });
 
@@ -130,7 +135,7 @@ test("import uses exactly the chosen format and previews the result", async ({ p
     "proxy.import_preview": report,
     "proxy.import": { ...report, added: 2, existing: 0, ids: [20, 21] },
   });
-  await page.getByRole("button", { name: "Import" }).first().click();
+  await fromMenu(page, "import");
   const dialog = page.locator(".dialog");
   // Both required formats are offered by name.
   const formats = await dialog.locator("select").first().locator("option").allTextContents();
@@ -138,7 +143,7 @@ test("import uses exactly the chosen format and previews the result", async ({ p
   expect(formats).toContain("host:port:user:password");
   await dialog.locator("select").first().selectOption("host_port_user_pass");
   await dialog.locator("textarea").fill("1.2.3.4:8080:alice:pw\n5.6.7.8:8080:bob:pw\nbroken");
-  await expect(dialog.locator(".import-preview")).toContainText("Ready to import: 2");
+  await expect(dialog.locator(".import-preview")).toContainText("To be added: 2");
   await expect(dialog.locator(".import-preview .rejected")).toContainText("Line 3: expected host:port:user:password");
   // Passwords in the preview are masked.
   await expect(dialog.locator(".import-preview .sample")).toContainText("••••••");
@@ -152,7 +157,7 @@ test("import uses exactly the chosen format and previews the result", async ({ p
 
 test("export includes passwords only after an explicit choice", async ({ page }) => {
   await open(page, { "proxy.export": { text: "203.0.113.10:8080\n", count: 3, extension: "txt" } });
-  await page.getByRole("button", { name: "Export" }).first().click();
+  await fromMenu(page, "export");
   const dialog = page.locator(".dialog");
   await expect(dialog.locator(".export-warning")).toBeHidden();
   await dialog.getByRole("button", { name: "Save to file" }).click();
@@ -162,7 +167,7 @@ test("export includes passwords only after an explicit choice", async ({ page })
 test("an export with passwords is left to the browser: the page gets no text", async ({ page }) => {
   // With passwords the host answers "confirm in my own bar" and nothing else.
   const errors = await open(page, { "proxy.export": { confirm: true, count: 3 } });
-  await page.getByRole("button", { name: "Export" }).first().click();
+  await fromMenu(page, "export");
   const dialog = page.locator(".dialog");
   await expect(dialog.getByRole("button", { name: "Copy" })).toBeEnabled();
   await dialog.getByText("Include passwords").click();
@@ -188,7 +193,7 @@ test("deleting asks first and names the consequences", async ({ page }) => {
   await page.locator(".proxy-table tbody tr", { hasText: "Amsterdam SOCKS" }).getByTitle("Delete").click();
   const dialog = page.locator(".dialog");
   await expect(dialog).toContainText("Amsterdam SOCKS");
-  await expect(dialog).toContainText("1 site rule that uses them will be deleted too");
+  await expect(dialog).toContainText("The site rule that uses it will be deleted too");
   await dialog.getByRole("button", { name: "Cancel" }).click();
   expect(await count(page, "proxy.delete")).toBe(0);
 
@@ -356,7 +361,7 @@ test("diagnostics: a direct check under a mandatory proxy needs confirmation", a
 
 test("renders in Russian", async ({ page }) => {
   const errors = await open(page, {}, "theme=dark&lang=ru");
-  await expect(page.locator(".page-header h1")).toHaveText("Менеджер прокси");
+  await expect(page.locator(".page-header h1")).toHaveText("Прокси");
   await expect(page.locator(".proxy-table tbody tr").first().locator(".badge.accent")).toHaveText("Используется");
   await page.locator(".nav-item", { hasText: "Резерв и защита" }).click();
   await expect(page.locator(".facts")).toContainText("не делает вас анонимным");
@@ -415,7 +420,7 @@ test("keys that cannot be used are named, and a careless key needs consent", asy
   await expect(dialog.locator(".key-row.ok .key-name")).toHaveText("[2001:db8::1]:8443");
   const bad = dialog.locator(".key-row.bad");
   await expect(bad.nth(0)).toHaveText("Line 2: the transport “ws” is not supported (only TCP is)");
-  await expect(bad.nth(1)).toHaveText("Line 3: a key of the protocol “vmess” - only VLESS is supported");
+  await expect(bad.nth(1)).toHaveText("Line 3: a key of the protocol “vmess” — only VLESS is supported");
   await expect(bad.nth(2)).toContainText("Line 5: the key switches off the verification");
   await expect(dialog.locator(".key-count")).toHaveText("Can be added: 1 of 4");
 
@@ -497,7 +502,7 @@ test("a failed fetch says why and adds nothing", async ({ page }) => {
   const dialog = page.locator(".dialog");
   await dialog.locator("textarea").fill("https://sub.example/x");
   await dialog.locator('[data-action="fetch"]').click();
-  await expect(dialog.locator(".notice.danger")).toContainText("The keys could not be fetched: the server answered with status 404");
+  await expect(dialog.locator(".notice.danger")).toHaveText("The keys could not be fetched: the subscription server returned an error.");
   await expect(dialog.locator('[data-action="add-keys"]')).toBeDisabled();
 });
 
@@ -517,7 +522,7 @@ test("a key is listed as a VPN, and only how it is listed can be edited", async 
   const errors = await open(page, { "proxy.state": withKey(), "proxy.update": { id: 12 } });
   const row = page.locator(".proxy-table tbody tr", { hasText: "Frankfurt" }).last();
   await expect(row.locator(".kind.vless")).toHaveText("VPN");
-  await expect(row.locator(".cell-sub")).toHaveText("198.51.100.7:443 · REALITY + Vision · VPN");
+  await expect(row.locator(".cell-sub")).toHaveText("198.51.100.7:443 · REALITY + Vision · VPN", { useInnerText: true });
 
   await row.getByTitle("Edit").click();
   const dialog = page.locator(".dialog");
@@ -546,4 +551,158 @@ test("the note of a proxy is the user's own text", async ({ page }) => {
   await page.locator(".proxy-table tbody tr", { hasText: "Frankfurt 1" }).getByTitle("Edit").click();
   const dialog = page.locator(".dialog");
   await expect(dialog.locator('input[maxlength="500"]')).toHaveValue("bought in March");
+});
+
+// ------------------------------------------------------- words and layout --
+
+test("the header keeps the main actions; the rest are in a menu", async ({ page }) => {
+  await open(page, { "proxy.test": { started: [7, 8, 9] } });
+  const header = page.locator(".page-header");
+  await expect(header.locator("h1")).toHaveText("Proxies");
+  await expect(header.getByRole("button", { name: "Add proxy" })).toBeVisible();
+  await expect(header.getByRole("button", { name: "VPN key" })).toBeVisible();
+  await expect(header.getByRole("button", { name: "Import" })).toHaveCount(0);
+  await page.locator('.page-header [data-action="more"]').click();
+  await expect(page.locator(".page-menu-item")).toHaveText(["Check all", "Import…", "Export…"]);
+  await page.locator('.page-menu [data-action="test-all"]').click();
+  expect(await last(page, "proxy.test")).toEqual({ ids: [] });
+});
+
+test("the selected proxy offers no Use button, and a failing one says so", async ({ page }) => {
+  const state = JSON.parse(JSON.stringify(defaults["proxy.state"]));
+  // The selected proxy (Frankfurt 1) fails; Amsterdam stands in.
+  Object.assign(state, { failed_over: true, current_id: 8 });
+  state.proxies[0].down = true;
+  await open(page, { "proxy.state": state });
+  const selected = page.locator(".proxy-table tbody tr", { hasText: "Frankfurt 1" });
+  await expect(selected.getByRole("button", { name: "Use" })).toHaveCount(0);
+  await expect(selected.locator(".badge.warn")).toHaveText("Selected, not responding");
+  // One badge says it: no second "Not responding".
+  await expect(selected.locator(".badge.danger")).toHaveCount(0);
+  await expect(page.locator(".proxy-table tbody tr", { hasText: "Backup" }).getByRole("button", { name: "Use" })).toHaveCount(1);
+});
+
+test("the host's own error text never reaches the page", async ({ page }) => {
+  const errors = await open(page, {
+    "proxy.test_draft": {
+      checked_at: 1, ok: false, status: "refused", connect_ms: null, tunnel_ms: null, latency_ms: null, total_ms: 10,
+      external_ip: null, country: null, source: "www.cloudflare.com", error: "connection refused (os error 10061)",
+    },
+  });
+  // The failing row and its tooltip say what failed in the page's words.
+  const failing = page.locator(".proxy-table tbody tr", { hasText: "Backup" });
+  await expect(failing.locator(".probe.bad")).toHaveAttribute("title", /^Wrong user name or password/);
+  await expect(failing.locator(".badge.danger")).toHaveAttribute("title", "Wrong user name or password");
+  expect(await page.content()).not.toContain("the proxy rejected");
+
+  await page.getByRole("button", { name: "Add proxy" }).click();
+  const dialog = page.locator(".dialog");
+  // A new HTTP proxy starts with the usual port.
+  await expect(dialog.locator('input[type="number"]')).toHaveValue("8080");
+  // The password hint says how it is kept, not which Windows API does it.
+  await expect(dialog.locator(".form > .hint")).toHaveText("The password is stored encrypted and never shown again. Websites never receive it.");
+  await expect(dialog).not.toContainText("DPAPI");
+  await dialog.getByRole("button", { name: "Check" }).click();
+  await expect(dialog.locator(".test-result")).toHaveText("Connection refused");
+  await expect(dialog).not.toContainText("os error");
+
+  // A failed call is reported by its code.
+  await page.evaluate(() => {
+    window.__mock.fixtures["proxy.test_draft"] = { __error: { code: "empty_host", message: "the host is empty" } };
+  });
+  await dialog.getByRole("button", { name: "Check" }).click();
+  await expect(dialog.locator(".test-result")).toHaveText("Enter the proxy address.");
+  expect(errors).toEqual([]);
+});
+
+test("rejected import lines are explained in the page's words", async ({ page }) => {
+  const report = {
+    accepted: 0, duplicates: 0, truncated: 0, rejected_count: 3,
+    rejected: [
+      { line: 2, code: "bad_port", message: "the port is not a number between 1 and 65535" },
+      { line: 4, code: "unknown_scheme", message: "unknown proxy type 'xyz'" },
+      { line: 6, code: "something_new", message: "a message of the host" },
+    ],
+    sample: [],
+  };
+  await open(page, { "proxy.import_preview": report });
+  await fromMenu(page, "import");
+  const dialog = page.locator(".dialog");
+  await dialog.locator("textarea").fill("a\nb\nc");
+  const lines = dialog.locator(".import-preview .rejected > div");
+  await expect(lines).toHaveText([
+    "Line 2: the port must be between 1 and 65535",
+    "Line 4: unknown proxy type",
+    "Line 6: the line was not recognized",
+  ]);
+});
+
+test("a direct check shows no proxy timings", async ({ page }) => {
+  const state = JSON.parse(JSON.stringify(defaults["proxy.state"]));
+  state.kill_switch = false;
+  await open(page, {
+    "proxy.state": state,
+    "proxy.check_direct": {
+      checked_at: 1, ok: true, status: "ok", connect_ms: 9, tunnel_ms: 9, latency_ms: 40, total_ms: 70,
+      external_ip: "192.0.2.1", country: null, source: "www.cloudflare.com", error: null,
+    },
+  });
+  await page.locator(".nav-item", { hasText: "Diagnostics" }).click();
+  await page.getByRole("button", { name: "Check directly" }).click();
+  const result = page.locator(".test-result");
+  await expect(result).toContainText("Response time");
+  await expect(result).not.toContainText("through the proxy");
+  await expect(result).not.toContainText("Connection to the proxy");
+});
+
+test("a route by a rule of many domains names the first one", async ({ page }) => {
+  const state = JSON.parse(JSON.stringify(defaults["proxy.state"]));
+  state.rules[1].pattern = "youtube.com\nwww.youtube.com\nyoutu.be";
+  await open(page, {
+    "proxy.state": state,
+    "proxy.explain": { host: "youtu.be", route: "block", proxy: null, why: "blocked_by_rule", rule_id: 2, effective: true },
+  });
+  await page.locator(".nav-item", { hasText: "Site rules" }).click();
+  await page.locator('input[placeholder="www.example.com"]').fill("youtu.be");
+  await page.getByRole("button", { name: "Show route" }).click();
+  await expect(page.locator(".explain-output")).toContainText("Blocking rule: youtube.com and 2 more");
+});
+
+test("a proxy is not offered as its own backup", async ({ page }) => {
+  await open(page);
+  await page.locator(".nav-item", { hasText: "Failover & safety" }).click();
+  const backups = page.locator(".row.stack", { hasText: "Backup proxies" }).locator(".check-row");
+  // Frankfurt 1 is the selected proxy.
+  await expect(backups).toHaveCount(2);
+  await expect(backups.first()).toContainText("Amsterdam SOCKS");
+  await expect(backups.first().locator("input")).toBeChecked();
+});
+
+test("with no proxies the empty list offers what to do", async ({ page }) => {
+  const state = JSON.parse(JSON.stringify(defaults["proxy.state"]));
+  Object.assign(state, { proxies: [], rules: [], active_id: null, current_id: null, pool: [], blocked: true, status: "blocked" });
+  await open(page, { "proxy.state": state });
+  const empty = page.locator(".empty-state");
+  await expect(empty.getByRole("button", { name: "Add proxy" })).toBeVisible();
+  await expect(empty.getByRole("button", { name: "Import…" })).toBeVisible();
+  // Nothing to choose, so no "choose a proxy" notice; the blocked one stays.
+  await expect(page.locator(".notice", { hasText: "Choose one in the list" })).toHaveCount(0);
+  await expect(page.locator(".notice.danger")).toContainText("nothing is sent directly");
+});
+
+test("in Russian, numbers carry Russian units and the table fits a narrow window", async ({ page }) => {
+  await page.setViewportSize({ width: 900, height: 700 });
+  const errors = await open(page, {}, "theme=dark&lang=ru");
+  await expect(page.locator(".proxy-table tbody tr").first().locator(".probe.good")).toContainText("84 мс");
+  // Nothing is cut off and nothing scrolls sideways.
+  const overflow = await page.evaluate(() => {
+    const wrap = document.querySelector(".table-wrap");
+    const main = document.querySelector(".main");
+    return { table: wrap.scrollWidth - wrap.clientWidth, page: main.scrollWidth - main.clientWidth };
+  });
+  expect(overflow).toEqual({ table: 0, page: 0 });
+  // The title and its buttons share one line.
+  const header = await page.locator(".page-header").boundingBox();
+  expect(header.height).toBeLessThan(40);
+  expect(errors).toEqual([]);
 });

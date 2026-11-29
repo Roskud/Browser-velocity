@@ -22,6 +22,8 @@ import {
   emptyState,
   toast,
   showError,
+  errorText,
+  menuButton,
   saveTextFile,
   pickTextFile,
 } from "../lib/page.js";
@@ -86,13 +88,32 @@ function restartButton() {
   return h("button.btn.primary", { text: t("common.restart_now"), onclick: () => send("app.restart") });
 }
 
-/** Text for a check status code. */
+/**
+ * Text for a check status code. The host's own error text is English and
+ * can be an OS string, so it is never shown.
+ */
 function statusText(status) {
   const key = `pm.status.${status}`;
-  return t(key) === key ? status : t(key);
+  return has(key) ? t(key) : t("pm.status.failed");
 }
 
-/** The "last check" cell of a proxy. */
+/** A time span, or a dash when it was not measured. */
+function msOrDash(ms) {
+  return ms === null || ms === undefined ? "–" : formatMs(ms);
+}
+
+/**
+ * The words of a host message as part of a sentence: "Line 3: the port
+ * must be…". A leading capital (not of an abbreviation) and the final
+ * full stop go.
+ */
+function clause(text) {
+  const plain = text.replace(/\.$/, "");
+  const second = plain.charAt(1);
+  return second && second === second.toLocaleLowerCase() ? plain.charAt(0).toLocaleLowerCase() + plain.slice(1) : plain;
+}
+
+/** The "last check" cell of a proxy: the verdict, then what was measured and when. */
 function checkCell(proxy) {
   if (proxy.checking) {
     return h("div.probe.pending", h("span.spinner"), h("span", { text: t("pm.checking") }));
@@ -102,32 +123,42 @@ function checkCell(proxy) {
   }
   const check = proxy.last_check;
   if (!check) return h("div.probe.none", { text: t("pm.never_checked") });
-  const when = h("span.when", { text: relativeTime(check.checked_at), title: new Date(check.checked_at).toLocaleString() });
+  const when = relativeTime(check.checked_at);
+  const whenTitle = new Date(check.checked_at).toLocaleString();
+  // The reliability column is left out of a narrow window: its share is
+  // here too.
+  const reliability =
+    proxy.reliability && proxy.reliability.total
+      ? `\n${t("pm.reliability_hint", { ok: proxy.reliability.ok, total: proxy.reliability.total })}`
+      : "";
   if (!check.ok) {
+    const verdict = statusText(check.status);
     return h(
       "div.probe.bad",
-      { title: check.error || "" },
+      { title: verdict + reliability },
       icon("alert"),
-      h("div", h("div", { text: statusText(check.status) }), when)
+      h("div", h("div.verdict", { text: verdict }), h("span.when", { text: when, title: whenTitle }))
     );
   }
-  const facts = [];
-  if (check.latency_ms !== null) facts.push(formatMs(check.latency_ms));
-  if (check.external_ip) facts.push(check.external_ip);
   // The country is quoted from the check service, never derived here.
-  if (check.country) facts.push(check.country);
+  const facts = [check.external_ip, check.country, when].filter(Boolean).join(" · ");
   return h(
     "div.probe.good",
     {
-      title: t("pm.check_detail", {
-        connect: check.connect_ms === null ? "–" : formatMs(check.connect_ms),
-        tunnel: check.tunnel_ms === null ? "–" : formatMs(check.tunnel_ms),
-        latency: check.latency_ms === null ? "–" : formatMs(check.latency_ms),
-        source: check.source || "–",
-      }),
+      title:
+        t("pm.check_detail", {
+          connect: msOrDash(check.connect_ms),
+          tunnel: msOrDash(check.tunnel_ms),
+          latency: msOrDash(check.latency_ms),
+          source: check.source || "–",
+        }) + reliability,
     },
     icon("check"),
-    h("div", h("div", { text: facts.join(" · ") || t("pm.status.ok") }), when)
+    h(
+      "div",
+      h("div.verdict", { text: check.latency_ms === null ? t("pm.status.ok") : formatMs(check.latency_ms) }),
+      h("span.when", { text: facts })
+    )
   );
 }
 
@@ -164,7 +195,9 @@ function statusNotices() {
       notice("warn", t("pm.notice.failed_over", { primary: active ? active.name : "?", backup: now ? now.name : "?" }))
     );
   }
-  if (state.mode === "fixed" && state.active_id === null) {
+  // With no proxy at all there is nothing to choose: the blocked or direct
+  // notice above says what happens to traffic.
+  if (state.mode === "fixed" && state.active_id === null && state.proxies.length) {
     out.push(notice("", t(state.kill_switch ? "pm.notice.choose_proxy_blocked" : "pm.notice.choose_proxy")));
   }
   if (state.mode === "rotation" && state.pool.length === 0) {
@@ -230,10 +263,19 @@ function visibleProxies() {
 function proxyRow(proxy) {
   const isCurrent = state.current_id === proxy.id && (state.mode === "fixed" || state.mode === "rotation");
   const isSelected = state.active_id === proxy.id && state.mode === "fixed";
+  // The selected proxy stood in for by a backup, or nothing at all.
+  const selectedDown = isSelected && !isCurrent && (proxy.down || state.failed_over || state.blocked || state.direct_fallback);
+  const failure = proxy.last_check && !proxy.last_check.ok ? statusText(proxy.last_check.status) : "";
   const badges = [];
   if (isCurrent) badges.push(h("span.badge.accent", { text: t("pm.badge.in_use") }));
-  else if (isSelected) badges.push(h("span.badge.warn", { text: t("pm.badge.selected_down") }));
-  if (proxy.down) badges.push(h("span.badge.danger", { text: t("pm.badge.down"), title: proxy.error || "" }));
+  else if (selectedDown) badges.push(h("span.badge.warn", { text: t("pm.badge.selected_down"), title: failure }));
+  else if (isSelected) badges.push(h("span.badge", { text: t("pm.badge.selected") }));
+  if (proxy.down && !selectedDown) badges.push(h("span.badge.danger", { text: t("pm.badge.down"), title: failure }));
+  const sub =
+    endpoint(proxy) +
+    (proxy.username ? ` · ${proxy.username}` : "") +
+    (proxy.detail ? ` · ${keyDetail(proxy.detail)}` : "") +
+    (proxy.group ? ` · ${proxy.group}` : "");
   const check = h("input.check", { type: "checkbox", checked: selected.has(proxy.id) });
   check.addEventListener("change", () => {
     if (check.checked) selected.add(proxy.id);
@@ -257,31 +299,22 @@ function proxyRow(proxy) {
       )
     ),
     h(
-      "td",
-      h("div.cell-main", h("span", { text: proxy.name }), badges),
-      h(
-        "div.cell-sub",
-        {
-          text:
-            endpoint(proxy) +
-            (proxy.username ? ` · ${proxy.username}` : "") +
-            (proxy.detail ? ` · ${keyDetail(proxy.detail)}` : "") +
-            (proxy.group ? ` · ${proxy.group}` : ""),
-        }
-      )
+      "td.name",
+      h("div.cell-main", h("span.cell-name", { text: proxy.name, title: proxy.name }), badges),
+      // In a narrow window the type column gives way: the type is then
+      // the first thing below the name.
+      h("div.cell-sub", { title: sub }, h("span.sub-kind", { text: `${kindLabel(proxy.kind)} · ` }), sub)
     ),
-    h("td.tight", h("span.kind", { class: proxy.kind, text: kindLabel(proxy.kind) })),
-    h("td", checkCell(proxy)),
-    h("td.tight", reliabilityCell(proxy)),
+    h("td.tight.type", h("span.kind", { class: proxy.kind, text: kindLabel(proxy.kind) })),
+    h("td.probe-cell", checkCell(proxy)),
+    h("td.tight.reliability-cell", reliabilityCell(proxy)),
     h(
       "td.tight.actions",
-      isCurrent && state.mode === "fixed"
-        ? null
-        : h("button.btn.small", {
-            text: t("pm.use"),
-            title: t("pm.use_hint"),
-            onclick: () => activate(proxy),
-          }),
+      // The selected proxy is already chosen, working or not: choosing it
+      // again would change nothing.
+      isSelected || (isCurrent && state.mode === "fixed")
+        ? h("span.icon-btn-space")
+        : h("button.icon-btn.use", { title: t("pm.use_hint"), attrs: { "aria-label": t("pm.use") }, onclick: () => activate(proxy) }, icon("plug")),
       h("button.icon-btn", { title: t("pm.test"), onclick: () => test([proxy.id]) }, icon("activity")),
       h("button.icon-btn", { title: t("common.edit"), onclick: () => editProxy(proxy) }, icon("edit")),
       h("button.icon-btn", { title: t("common.delete"), onclick: () => removeProxies([proxy.id]) }, icon("trash"))
@@ -335,7 +368,15 @@ function proxiesView() {
   const renderTable = () => {
     const rows = visibleProxies();
     if (state.proxies.length === 0) {
-      mount(table, emptyState("proxy", t("pm.empty.title"), t("pm.empty.text")));
+      const empty = emptyState("proxy", t("pm.empty.title"), t("pm.empty.text"));
+      empty.append(
+        h(
+          "div.empty-actions",
+          h("button.btn", { onclick: () => importDialog() }, icon("upload"), t("pm.import.open")),
+          h("button.btn.primary", { onclick: () => editProxy(null) }, icon("plus"), t("pm.add"))
+        )
+      );
+      mount(table, empty);
     } else if (rows.length === 0) {
       mount(table, emptyState("search", t("pm.no_match"), ""));
     } else {
@@ -359,9 +400,9 @@ function proxiesView() {
               h("th.tight", all),
               h("th.tight"),
               h("th", { text: t("pm.col.proxy") }),
-              h("th.tight", { text: t("pm.col.type") }),
+              h("th.tight.type", { text: t("pm.col.type") }),
               h("th", { text: t("pm.col.check") }),
-              h("th.tight", { text: t("pm.col.reliability"), title: t("pm.col.reliability_hint") }),
+              h("th.tight.reliability-cell", { text: t("pm.col.reliability"), title: t("pm.col.reliability_hint") }),
               h("th.tight")
             )
           ),
@@ -373,27 +414,23 @@ function proxiesView() {
   renderTable();
   renderBulkBar();
   const groups = [["", t("pm.all_groups")], ...state.groups.map((group) => [group, group])];
+  // Only the main actions sit beside the title; the rest are in a menu.
+  const more = menuButton(t("common.more"), () => [
+    ...(state.proxies.length ? [{ label: t("pm.test_all"), icon: "activity", action: "test-all", onclick: () => test([]) }] : []),
+    { label: t("pm.import.open"), icon: "upload", action: "import", onclick: () => importDialog() },
+    ...(state.proxies.length
+      ? [{ label: t("pm.export.open"), icon: "download", action: "export", onclick: () => exportDialog([]) }]
+      : []),
+  ]);
   return [
     h(
       "div.page-header",
-      h("h1", { text: t("page.proxy") }),
+      h("h1", { text: t("pm.nav.proxies") }),
       h(
         "div.actions",
-        h("button.btn", { onclick: () => importDialog() }, icon("upload"), t("common.import")),
-        h(
-          "button.btn",
-          { disabled: state.proxies.length === 0, onclick: () => exportDialog([]) },
-          icon("download"),
-          t("common.export")
-        ),
-        h(
-          "button.btn",
-          { disabled: state.proxies.length === 0, onclick: () => test([]) },
-          icon("activity"),
-          t("pm.test_all")
-        ),
         h("button.btn", { onclick: () => keyDialog() }, icon("shield-check"), t("pm.key.add")),
-        h("button.btn.primary", { onclick: () => editProxy(null) }, icon("plus"), t("pm.add"))
+        h("button.btn.primary", { onclick: () => editProxy(null) }, icon("plus"), t("pm.add")),
+        more
       )
     ),
     modeControl(),
@@ -460,13 +497,18 @@ async function test(ids) {
 async function removeProxies(ids) {
   const names = ids.map((id) => proxyById(id)).filter(Boolean);
   if (names.length === 0) return;
+  const one = names.length === 1;
   const usedByRules = state.rules.filter((rule) => ids.includes(rule.proxy_id)).length;
-  const text =
-    (names.length === 1 ? t("pm.delete.one", { name: names[0].name }) : tn("pm.delete.many", names.length)) +
-    (usedByRules ? " " + tn("pm.delete.rules", usedByRules) : "") +
-    (ids.includes(state.active_id) ? " " + t("pm.delete.active") : "") +
-    " " +
-    t("pm.delete.stores");
+  const whom = t(one ? "pm.delete.whom_one" : "pm.delete.whom_many");
+  const parts = [
+    one ? t("pm.delete.one", { name: names[0].name }) : tn("pm.delete.many", names.length),
+    usedByRules === 1 ? t("pm.delete.rule", { whom }) : usedByRules ? tn("pm.delete.rules", usedByRules, { whom }) : "",
+    ids.includes(state.active_id) ? t(one ? "pm.delete.active_one" : "pm.delete.active") : "",
+    // Tabs given one of these proxies lose it, and their separate storage
+    // goes with it.
+    t(one ? "pm.delete.stores_one" : "pm.delete.stores"),
+  ];
+  const text = parts.filter(Boolean).join(" ");
   const ok = await confirmDialog({
     title: t("pm.delete.title"),
     text,
@@ -486,8 +528,13 @@ async function setGroup(ids) {
     build: () =>
       h(
         "div.form",
-        h("label.field", h("span.field-label", { text: t("pm.field.group") }), input, groupList()),
-        h("div.hint", { text: t("pm.group_hint") })
+        h(
+          "label.field",
+          h("span.field-label", { text: t("pm.field.group") }),
+          input,
+          groupList(),
+          h("div.hint", { text: t("pm.group_hint") })
+        )
       ),
     buttons: [
       { label: t("common.cancel"), kind: "ghost", value: false },
@@ -512,10 +559,12 @@ const NOTE_CLASS = {
   operator_sees_destinations: "",
 };
 
-function safetyNotes(codes) {
+function safetyNotes(codes, isKey) {
   return codes.map((code) => {
     const kindClass = NOTE_CLASS[code] || "";
-    return h("div.safety-note", { class: kindClass }, icon(kindClass === "ok" ? "lock" : "info"), h("span", { text: t(`pm.note.${code}`) }));
+    // A key's server is a VPN server, not "the proxy".
+    const text = t(isKey && code === "link_encrypted" ? "pm.note.key_encrypted" : `pm.note.${code}`);
+    return h("div.safety-note", { class: kindClass }, icon(kindClass === "ok" ? "lock" : "info"), h("span", { text }));
   });
 }
 
@@ -544,20 +593,27 @@ function keyDetail(detail) {
     .replace("no encryption", t("pm.key.detail.none"));
 }
 
-function checkSummary(result) {
-  if (!result.ok) {
-    return notice("danger", h("div", h("b", { text: statusText(result.status) }), result.error ? h("div", { text: result.error }) : null));
-  }
-  const lines = [
-    [t("pm.result.connect"), result.connect_ms === null ? "–" : formatMs(result.connect_ms)],
-    [t("pm.result.tunnel"), result.tunnel_ms === null ? "–" : formatMs(result.tunnel_ms)],
-    [t("pm.result.latency"), result.latency_ms === null ? "–" : formatMs(result.latency_ms)],
+/**
+ * What a check found. A `direct` check went around every proxy, so it has
+ * no proxy timings to show.
+ */
+function checkSummary(result, direct) {
+  if (!result.ok) return notice("danger", statusText(result.status));
+  const found = [
     [t("pm.result.ip"), result.external_ip || t("pm.result.not_reported")],
     [
       t("pm.result.country"),
       result.country ? t("pm.result.country_by", { country: result.country, source: result.source || "" }) : t("pm.result.not_reported"),
     ],
   ];
+  const lines = direct
+    ? [...found, [t("pm.result.response"), msOrDash(result.latency_ms)]]
+    : [
+        [t("pm.result.connect"), msOrDash(result.connect_ms)],
+        [t("pm.result.tunnel"), msOrDash(result.tunnel_ms)],
+        [t("pm.result.latency"), msOrDash(result.latency_ms)],
+        ...found,
+      ];
   return notice(
     "ok",
     h("div.result-grid", lines.map(([label, value]) => [h("span.muted", { text: label }), h("span", { text: value })]))
@@ -569,25 +625,29 @@ function checkSummary(result) {
 /** Why a line of pasted keys cannot be used. */
 function keyProblem(key) {
   const known = `pm.key.error.${key.code}`;
-  return has(known) ? t(known, { what: key.subject || "" }) : key.message || key.code;
+  return has(known) ? t(known, { what: key.subject || "" }) : t("pm.key.error.unknown");
 }
 
 /** What a text of keys holds, as the host read it. */
 function keyPreview(preview) {
   if (!preview || preview.total === 0) return [];
-  const rows = preview.keys.map((key) =>
-    key.ok
-      ? h(
-          "div.key-row.ok",
-          icon("check"),
-          h(
-            "div.grow",
-            h("div.key-name", { text: key.name || `${key.host.includes(":") ? `[${key.host}]` : key.host}:${key.port}` }),
-            h("div.key-sub", { text: `${key.host.includes(":") ? `[${key.host}]` : key.host}:${key.port} · ${keyDetail(key.summary)}` })
-          )
-        )
-      : h("div.key-row.bad", icon("alert"), h("div.grow", { text: t("pm.key.line", { line: key.line, reason: keyProblem(key) }) }))
-  );
+  const rows = preview.keys.map((key) => {
+    if (!key.ok) {
+      return h("div.key-row.bad", icon("alert"), h("div.grow", { text: t("pm.key.line", { line: key.line, reason: keyProblem(key) }) }));
+    }
+    const address = endpoint(key);
+    // A key without a name is listed by its address, which then is not
+    // repeated below it.
+    return h(
+      "div.key-row.ok",
+      icon("check"),
+      h(
+        "div.grow",
+        h("div.key-name", { text: key.name || address }),
+        h("div.key-sub", { text: key.name ? `${address} · ${keyDetail(key.summary)}` : keyDetail(key.summary) })
+      )
+    );
+  });
   return [
     h("div.key-count", { text: t("pm.key.usable", { usable: preview.usable, total: preview.total }) }),
     h("div.key-list", rows),
@@ -675,7 +735,9 @@ async function keyDialog(initial) {
       await refresh();
     } catch (error) {
       if (text.value.trim() !== address) return;
-      mount(status, notice("danger", t("pm.key.fetch_failed", { reason: (error && error.message) || String(error) })));
+      const known = `pm.key.fetch_error.${error && error.code}`;
+      if (!has(known)) console.warn("key fetch failed:", (error && error.message) || String(error));
+      mount(status, notice("danger", t("pm.key.fetch_failed", { reason: t(has(known) ? known : "pm.key.fetch_error.unknown") })));
     }
   };
   const later = debounce(() => refresh().catch(showError), 250);
@@ -693,8 +755,12 @@ async function keyDialog(initial) {
       }, 0);
       return h(
         "div.form",
-        h("label.field", h("span.field-label", { text: t("pm.key.field") }), text),
-        h("div.hint", { text: t("pm.key.hint", { vault: state.vault.description }) }),
+        h(
+          "label.field",
+          h("span.field-label", { text: t("pm.key.field") }),
+          text,
+          h("div.hint", { text: t(state.vault.persistent ? "pm.key.hint" : "pm.key.hint_session") })
+        ),
         status,
         preview,
         consentRow,
@@ -740,7 +806,7 @@ async function editKey(proxy) {
         ),
         h("label.field", h("span.field-label", { text: t("pm.field.notes") }), notes),
         h("label.check-row", favorite, h("span", { text: t("pm.field.favorite") })),
-        h("div.safety-notes", safetyNotes(proxy.safety || [])),
+        h("div.safety-notes", safetyNotes(proxy.safety || [], true)),
         result
       ),
     buttons: [
@@ -757,7 +823,7 @@ async function editKey(proxy) {
             });
             mount(result, checkSummary(checked));
           } catch (error) {
-            mount(result, notice("danger", (error && error.message) || String(error)));
+            mount(result, notice("danger", errorText(error)));
           }
           return false;
         },
@@ -784,12 +850,14 @@ async function editProxy(proxy) {
   const editing = !!proxy;
   const name = h("input.input", { type: "text", maxLength: 80, value: proxy ? proxy.name : "", placeholder: t("pm.field.name_placeholder") });
   const host = h("input.input", { type: "text", value: proxy ? proxy.host : "", placeholder: "proxy.example.com", spellcheck: false });
-  const port = h("input.input", { type: "number", min: 1, max: 65535, value: proxy ? proxy.port : "" });
+  // A new proxy starts as HTTP, with the usual port of that type.
+  const port = h("input.input", { type: "number", min: 1, max: 65535, value: proxy ? proxy.port : DEFAULT_PORT.http });
   const username = h("input.input", { type: "text", value: proxy ? proxy.username : "", autocomplete: "off", spellcheck: false });
+  const kept = !!(proxy && proxy.has_password);
   const password = h("input.input", {
     type: "password",
     autocomplete: "new-password",
-    placeholder: proxy && proxy.has_password ? t("pm.field.password_kept") : "",
+    placeholder: kept ? t("pm.field.password_kept") : "",
   });
   const clearPassword = h("input.check", { type: "checkbox" });
   const group = h("input.input", { type: "text", maxLength: 40, value: proxy ? proxy.group : "", attrs: { list: "pm-groups" } });
@@ -839,12 +907,15 @@ async function editProxy(proxy) {
         h(
           "div.form-row",
           h("label.field", h("span.field-label", { text: t("pm.field.username") }), username),
-          h("label.field", h("span.field-label", { text: t("pm.field.password") }), password)
+          h(
+            "label.field",
+            h("span.field-label", { text: t("pm.field.password") }),
+            password,
+            kept ? h("div.hint", { text: t("pm.field.password_keep_hint") }) : null
+          )
         ),
-        editing && proxy.has_password
-          ? h("label.check-row", clearPassword, h("span", { text: t("pm.field.clear_password") }))
-          : null,
-        h("div.hint", { text: t("pm.field.password_hint", { vault: state.vault.description }) }),
+        h("div.hint", { text: t(state.vault.persistent ? "pm.field.password_hint" : "pm.field.password_hint_session") }),
+        kept ? h("label.check-row", clearPassword, h("span", { text: t("pm.field.clear_password") })) : null,
         h(
           "div.form-row",
           h("label.field", h("span.field-label", { text: t("pm.field.name") }), name),
@@ -865,7 +936,7 @@ async function editProxy(proxy) {
           try {
             mount(result, checkSummary(await call("proxy.test_draft", { id: proxy ? proxy.id : null, proxy: collect() })));
           } catch (error) {
-            mount(result, notice("danger", (error && error.message) || String(error)));
+            mount(result, notice("danger", errorText(error)));
           }
           return false;
         },
@@ -908,9 +979,9 @@ async function importDialog() {
         kind: kindValue,
         group: group.value,
       });
-      mount(preview, importReport(report, false));
+      mount(preview, importReport(report, formatValue));
     } catch (error) {
-      mount(preview, notice("danger", (error && error.message) || String(error)));
+      mount(preview, notice("danger", errorText(error)));
     }
   }, 250);
   text.addEventListener("input", refresh);
@@ -987,7 +1058,19 @@ async function importDialog() {
   await reload();
 }
 
-function importReport(report) {
+/** Why a line of an imported list was left out, in the user's language. */
+function lineProblem(line, format) {
+  if (line.code === "wrong_shape") {
+    const shape = LIST_FORMATS.find(([value]) => value === format);
+    return t("pm.import.error.wrong_shape", { format: shape ? shape[1] : format });
+  }
+  if (has(`pm.import.error.${line.code}`)) return t(`pm.import.error.${line.code}`);
+  // The rest are the checks every proxy goes through, worded as sentences.
+  if (has(`error.${line.code}`)) return clause(t(`error.${line.code}`));
+  return t("pm.import.error.other");
+}
+
+function importReport(report, format) {
   const parts = [
     notice(
       report.accepted ? "ok" : "warn",
@@ -1018,7 +1101,7 @@ function importReport(report) {
     parts.push(
       h(
         "div.rejected",
-        report.rejected.map((line) => h("div", { text: t("pm.import.line", { line: line.line, message: line.message }) }))
+        report.rejected.map((line) => h("div", { text: t("pm.import.line", { line: line.line, message: lineProblem(line, format) }) }))
       )
     );
   }
@@ -1098,7 +1181,9 @@ function ruleRow(rule, index, count) {
   const proxy = rule.proxy_id === null ? null : proxyById(rule.proxy_id);
   const target =
     rule.action === "proxy"
-      ? h("span.rule-target.proxy", icon("proxy"), h("span", { text: proxy ? proxy.name : t("pm.rule.proxy_missing") }))
+      ? proxy
+        ? h("span.rule-target.proxy", icon("proxy"), h("span", { text: proxy.name }))
+        : h("span.rule-target.block", icon("alert"), h("span", { text: t("pm.rule.proxy_missing") }))
       : rule.action === "direct"
         ? h("span.rule-target.direct", icon("globe"), h("span", { text: t("pm.rule.action.direct") }))
         : h("span.rule-target.block", icon("close"), h("span", { text: t("pm.rule.action.block") }));
@@ -1168,7 +1253,7 @@ async function editRule(rule) {
   const note = h("input.input", { type: "text", maxLength: 200, value: rule ? rule.note : "" });
   let action = rule ? rule.action : state.proxies.length ? "proxy" : "direct";
   const proxySelect = select(
-    state.proxies.map((proxy) => [proxy.id, `${proxy.name} (${proxy.kind.toUpperCase()})`]),
+    state.proxies.map((proxy) => [proxy.id, `${proxy.name} (${kindLabel(proxy.kind)})`]),
     rule && rule.proxy_id !== null ? rule.proxy_id : state.proxies.length ? state.proxies[0].id : "",
     () => {}
   );
@@ -1181,8 +1266,12 @@ async function editRule(rule) {
     build: () =>
       h(
         "div.form",
-        h("label.field", h("span.field-label", { text: t("pm.rule.pattern") }), pattern),
-        h("div.hint.pre", { text: t("pm.rule.syntax") }),
+        h(
+          "label.field",
+          h("span.field-label", { text: t("pm.rule.pattern") }),
+          pattern,
+          h("div.hint.pre", { text: t("pm.rule.syntax") })
+        ),
         h(
           "div.field",
           h("span.field-label", { text: t("pm.rule.action") }),
@@ -1224,12 +1313,16 @@ function explainLine(result) {
         ? t("pm.explain.direct")
         : t("pm.explain.block");
   const rule = result.rule_id === null ? null : state.rules.find((candidate) => candidate.id === result.rule_id);
+  // A rule may list many domains: the first one names it.
+  const domains = rule ? rule.pattern.split("\n").filter(Boolean) : [];
+  const pattern =
+    domains.length > 1 ? t("pm.explain.rule_many", { first: domains[0], n: domains.length - 1 }) : domains[0] || "";
   return notice(
     result.route === "block" ? "danger" : result.route === "proxy" ? "ok" : "",
     h(
       "div",
       h("div", h("b.mono", { text: result.host }), " → ", h("b", { text: route })),
-      h("div.muted", { text: rule ? t("pm.explain.by_rule", { why, pattern: rule.pattern }) : why }),
+      h("div.muted", { text: rule ? t("pm.explain.by_rule", { why, pattern }) : why }),
       result.effective ? null : h("div.muted", { text: t("pm.explain.not_effective") })
     )
   );
@@ -1293,12 +1386,17 @@ function numberInput(value, min, max, onChange) {
   return input;
 }
 
-function proxyChecklist(ids, onChange) {
-  if (state.proxies.length === 0) return h("div.muted", { text: t("pm.empty.title") });
+/**
+ * Proxies to tick, in the order of the list. `except` is left out of the
+ * list (a proxy is no backup of itself); whether it was ticked is kept.
+ */
+function proxyChecklist(ids, onChange, except) {
+  const shown = state.proxies.filter((proxy) => proxy.id !== except);
+  if (shown.length === 0) return h("div.muted", { text: t("pm.empty.title") });
   const chosen = new Set(ids);
   return h(
     "div.checklist",
-    state.proxies.map((proxy) => {
+    shown.map((proxy) => {
       const input = h("input.check", { type: "checkbox", checked: chosen.has(proxy.id) });
       input.addEventListener("change", () => {
         if (input.checked) chosen.add(proxy.id);
@@ -1306,7 +1404,12 @@ function proxyChecklist(ids, onChange) {
         // Keep the list in display order.
         onChange(state.proxies.map((candidate) => candidate.id).filter((id) => chosen.has(id)));
       });
-      return h("label.check-row", input, h("span", { text: proxy.name }), h("span.muted", { text: endpoint(proxy) }));
+      return h(
+        "label.check-row",
+        input,
+        h("span.check-name", { text: proxy.name, title: proxy.name }),
+        h("span.muted", { text: endpoint(proxy), title: endpoint(proxy) })
+      );
     })
   );
 }
@@ -1389,7 +1492,7 @@ function rotationView() {
         "div.group",
         row(
           t("pm.rot.pool.label"),
-          t("pm.rot.pool.desc"),
+          "",
           select(poolKinds, pool.kind, (kind) => {
             if (kind === "group") update({ pool: { kind, group: state.groups[0] || "" } });
             else if (kind === "list") update({ pool: { kind, ids: state.proxies.map((proxy) => proxy.id) } });
@@ -1458,12 +1561,12 @@ function rotationView() {
         row(
           t("pm.rot.connections"),
           t("pm.rot.connections.desc"),
-          numberInput(rotation.every_connections, 0, 100000, (every_connections) => update({ every_connections }))
+          // An empty unit keeps the field in line with those that have one.
+          [numberInput(rotation.every_connections, 0, 100000, (every_connections) => update({ every_connections })), h("span.unit")]
         ),
         row(t("pm.rot.per_site"), t("pm.rot.per_site.desc"), toggle(rotation.sticky_per_site, (sticky_per_site) => update({ sticky_per_site })))
       )
     ),
-    notice("", t("pm.rot.transfers")),
   ];
 }
 
@@ -1503,13 +1606,13 @@ function safetyView() {
         h(
           "div.row.stack",
           h("div.text", h("div.label", { text: t("pm.safe.backups") }), h("div.desc", { text: t("pm.safe.backups.desc") })),
-          proxyChecklist(failover.backups, (backups) => updateFailover({ backups }))
+          proxyChecklist(failover.backups, (backups) => updateFailover({ backups }), state.active_id)
         ),
         row(t("pm.safe.use_group"), t("pm.safe.use_group.desc"), toggle(failover.use_group, (use_group) => updateFailover({ use_group }))),
         row(
           t("pm.safe.threshold"),
           t("pm.safe.threshold.desc"),
-          numberInput(failover.failure_threshold, 1, 10, (failure_threshold) => updateFailover({ failure_threshold }))
+          [numberInput(failover.failure_threshold, 1, 10, (failure_threshold) => updateFailover({ failure_threshold })), h("span.unit")]
         ),
         row(
           t("pm.safe.retest"),
@@ -1555,8 +1658,16 @@ function safetyView() {
       t("pm.safe.facts"),
       h(
         "div.facts",
-        ["credentials", "gateway", "tabs", "limits", "anonymity"].map((key) =>
-          h("div.fact", icon(key === "anonymity" || key === "limits" ? "info" : "shield"), h("div", { text: t(`pm.safe.fact.${key}`) }))
+        // What a proxy does not do comes first; then what Velocity does to
+        // keep traffic on it. (What site rules cover is said on their page.)
+        notice("", t("pm.safe.fact.anonymity")),
+        h(
+          "ul.fact-list",
+          // Without a lasting store the notice on the proxy list says how
+          // passwords are kept.
+          (state.vault.persistent ? ["credentials", "gateway", "tabs"] : ["gateway", "tabs"]).map((key) =>
+            h("li", { text: t(`pm.safe.fact.${key}`) })
+          )
         )
       )
     ),
@@ -1604,19 +1715,22 @@ function toolsView() {
       }),
       rows.length
         ? h(
-            "table.table",
+            "div.table-wrap",
             h(
-              "thead",
+              "table.table",
               h(
-                "tr",
-                h("th", { text: t("pm.tools.route") }),
-                h("th.num", { text: t("pm.tools.connections") }),
-                h("th.num", { text: t("pm.tools.failures") }),
-                h("th.num", { text: t("pm.tools.sent") }),
-                h("th.num", { text: t("pm.tools.received") })
-              )
-            ),
-            h("tbody", rows)
+                "thead",
+                h(
+                  "tr",
+                  h("th", { text: t("pm.tools.route") }),
+                  h("th.num", { text: t("pm.tools.connections") }),
+                  h("th.num", { text: t("pm.tools.failures") }),
+                  h("th.num", { text: t("pm.tools.sent") }),
+                  h("th.num", { text: t("pm.tools.received") })
+                )
+              ),
+              h("tbody", rows)
+            )
           )
         : null
     ),
@@ -1640,9 +1754,9 @@ function toolsView() {
             }
             mount(directResult, h("div.probe.pending", h("span.spinner"), h("span", { text: t("pm.checking") })));
             try {
-              mount(directResult, checkSummary(await call("proxy.check_direct")));
+              mount(directResult, checkSummary(await call("proxy.check_direct"), true));
             } catch (error) {
-              mount(directResult, notice("danger", (error && error.message) || String(error)));
+              mount(directResult, notice("danger", errorText(error)));
             }
           },
         })

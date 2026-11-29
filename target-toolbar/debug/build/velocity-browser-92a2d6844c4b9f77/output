@@ -1,0 +1,4 @@
+cargo:rustc-check-cfg=cfg(shell)
+cargo:rerun-if-changed=build.rs
+cargo:rerun-if-changed=ui
+cargo:rerun-if-changed=assets

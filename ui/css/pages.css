@@ -300,6 +300,12 @@ body.page {
   background: var(--bg-3);
   color: var(--text-1);
 }
+/* In the light theme the track and --bg-3 are nearly the same grey: the
+ * chosen button is white and lifted instead. */
+:root[data-theme="light"] .segmented button.active {
+  background: var(--bg-2);
+  box-shadow: 0 1px 2px rgba(16, 24, 40, 0.14), 0 0 0 1px var(--line);
+}
 
 /* Color swatches */
 .swatches {

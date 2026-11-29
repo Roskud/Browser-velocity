@@ -31,33 +31,139 @@
   margin: 0;
 }
 
+/* A table never hides a column: when it cannot fit, it scrolls. */
 .table-wrap {
   border: 1px solid var(--line);
   border-radius: var(--radius-l);
   background: var(--bg-1);
-  overflow: hidden;
+  overflow-x: auto;
+}
+.table-wrap:has(> .empty-state) {
+  border-color: transparent;
+  background: none;
+}
+.empty-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 6px;
 }
 .proxy-table tr.current {
   background: var(--accent-softer);
 }
+/* The checkbox and the star need little room. */
+.proxy-table td.tight:first-child,
+.proxy-table th.tight:first-child {
+  padding-right: 4px;
+}
+.proxy-table td.tight:nth-child(2),
+.proxy-table th.tight:nth-child(2) {
+  padding-right: 4px;
+  padding-left: 4px;
+}
+/* The name takes the room that is left; what does not fit ends in "…"
+ * (the full text is in the tooltip). */
+.proxy-table td.name {
+  width: 100%;
+  max-width: 0;
+  overflow: hidden;
+}
+/* A badge that does not fit beside the name goes under it (only in a
+ * narrow window); the name itself is never cut down to a letter. */
 .proxy-table .cell-main {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
+  gap: 2px 6px;
+  min-width: 0;
+}
+.proxy-table .cell-name {
+  flex: 0 1 auto;
+  max-width: 100%;
+}
+.proxy-table .cell-main .badge {
+  flex: none;
+}
+.proxy-table .sub-kind {
+  display: none;
+}
+.proxy-table .cell-name,
+.proxy-table .cell-sub {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.proxy-table .probe {
+  min-width: 140px;
+  max-width: 230px;
+}
+.proxy-table .probe > div {
+  min-width: 0;
+}
+.proxy-table .probe .verdict,
+.proxy-table .probe .when {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .proxy-table td.actions {
+  padding-left: 4px;
   text-align: right;
+  white-space: nowrap;
 }
 .proxy-table td.actions > * {
   vertical-align: middle;
 }
+.proxy-table td.actions .icon-btn,
+.proxy-table td.actions .icon-btn-space {
+  width: 28px;
+  height: 28px;
+}
+.icon-btn-space {
+  display: inline-block;
+}
 .proxy-table td.actions .icon-btn {
   opacity: 0.55;
+}
+.proxy-table td.actions .icon-btn.use {
+  opacity: 0.8;
 }
 .proxy-table tr:hover td.actions .icon-btn,
 .proxy-table td.actions .icon-btn:focus-visible {
   opacity: 1;
+}
+.proxy-table td.actions .icon-btn.use:hover {
+  color: var(--accent);
+}
+/* In a narrower window the reliability column goes (its share is also in
+ * the tooltip of each check). */
+@media (max-width: 1150px) {
+  .proxy-table th.reliability-cell,
+  .proxy-table td.reliability-cell {
+    display: none;
+  }
+  .proxy-table .probe {
+    max-width: 200px;
+  }
+}
+/* Narrower still, the type moves from its column to the line below the
+ * name. (Below 760 px the sidebar shrinks to icons and the room is back.) */
+@media (max-width: 980px) and (min-width: 761px) {
+  .proxy-table th.type,
+  .proxy-table td.type {
+    display: none;
+  }
+  .proxy-table .sub-kind {
+    display: inline;
+  }
+}
+/* The search field gives up some width before the filters wrap. */
+.page-proxy .tools > .search-box:not(.grow) {
+  flex: 0 1 280px;
+  width: auto;
+  min-width: 180px;
 }
 
 .icon-btn.star {
@@ -298,15 +404,31 @@
   transform: rotate(90deg);
 }
 
+/* One proxy per line, in the order of the list: name, then address. */
 .checklist {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
-  gap: 2px 18px;
-  max-height: 220px;
+  grid-template-columns: 1fr;
+  gap: 0;
+  max-height: 260px;
   overflow: auto;
 }
+.checklist .check-row {
+  min-height: 32px;
+}
+.checklist .check-row .check-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .checklist .check-row .muted {
-  margin-left: auto;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: var(--font-size-s);
 }
 
@@ -335,17 +457,25 @@
   height: 22px;
 }
 .input.number {
-  width: 92px;
+  width: 88px;
   text-align: right;
 }
 .input.time {
   width: 118px;
 }
+/* Short values get short fields, not the 200 px of a settings control. */
+.row .control .input.number,
+.row .control .input.time {
+  min-width: 0;
+}
 .input.wide {
   flex: 1;
   min-width: 260px;
 }
+/* Every number field of a group ends at the same place, with a unit or
+ * without one. */
 .unit {
+  min-width: 26px;
   color: var(--text-3);
 }
 .search-box.grow {
@@ -370,15 +500,89 @@ pre.pac {
 }
 
 /* A rule's domain list, with a collapsed/expanded control */
-.rule-patterns { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; }
+.rule-patterns {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  min-width: 0;
+  max-width: 100%;
+}
+.rule-pattern {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .rule-more {
   margin-top: 2px;
   padding: 0;
-  background: none;
   border: none;
-  color: var(--accent, #7c5cff);
-  font: inherit;
-  font-size: 12px;
+  background: none;
+  color: var(--accent);
+  font-family: var(--font-ui);
+  font-size: var(--font-size-s);
   cursor: pointer;
 }
-.rule-more:hover { text-decoration: underline; }
+.rule-more:hover {
+  text-decoration: underline;
+}
+/* The rules list is followed by a section of its own. */
+.page-proxy .list {
+  margin-bottom: 28px;
+}
+
+/* ---- Dialogs ------------------------------------------------------------ */
+/* Help text that belongs to the fields above it: smaller and quieter than
+ * what the user types, and close to it. */
+.page-proxy .form > .hint {
+  margin-top: -6px;
+  color: var(--text-3);
+  font-size: var(--font-size-s);
+  line-height: 1.5;
+}
+/* Inside a form or a result box the container's gap spaces the notices. */
+.import-preview .notice,
+.key-status .notice,
+.test-result .notice,
+.export-warning .notice,
+.explain-output .notice,
+.facts .notice {
+  margin-bottom: 0;
+}
+.form > .tools {
+  margin-bottom: 0;
+}
+/* A checkbox stays beside the first line of a long label. */
+.form .check-row {
+  align-items: flex-start;
+}
+.form .check-row .check {
+  margin-top: 2px;
+}
+/* A segmented control is as wide as its buttons. */
+.field > .segmented {
+  align-self: flex-start;
+}
+/* The suggestions of a group field open as the user types; the engine's
+ * own arrow does not match the other fields. */
+.page-proxy input[list]::-webkit-calendar-picker-indicator {
+  display: none !important;
+}
+
+/* ---- Safety: what to expect --------------------------------------------- */
+.facts {
+  gap: 12px;
+}
+.fact-list {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0 4px 0 22px;
+  color: var(--text-2);
+  font-size: var(--font-size-s);
+  line-height: 1.5;
+}
+.fact-list li::marker {
+  color: var(--text-3);
+}
