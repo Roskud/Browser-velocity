@@ -72,7 +72,13 @@ pub fn handle(
                 "blocked": tab.map(|t| t.blocked).unwrap_or(0),
                 "tracking_level": core.settings.tracking_prevention,
                 "adblock_enabled": core.settings.adblock_enabled,
-                "route": core.route_for_host(&host, tab).label,
+                // Codes and the proxy's name, put into words by the popup;
+                // none for a page that is not loaded from the network.
+                "route": if host.is_empty() {
+                    Value::Null
+                } else {
+                    core.route_for_host(&host, tab).route_value()
+                },
             })))
         }
         "privacy.state" => {

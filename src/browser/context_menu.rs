@@ -265,8 +265,9 @@ pub fn engine_item_icon(name: &str) -> &'static str {
         "copy" | "cut" | "paste" | "pasteAndMatchStyle" | "copyImage" | "copyVideoFrame" => "copy",
         "copyLinkLocation" | "copyImageLocation" | "copyMediaLocation" => "link",
         "inspectElement" => "code",
-        "selectAll" => "check",
-        _ => "dot",
+        // No icon: the column stays empty, as in other browsers' menus (a
+        // check mark would read as a checked item).
+        _ => "",
     }
 }
 
@@ -463,6 +464,10 @@ mod tests {
         // A toggle reports its state; a command has none.
         assert_eq!(menu.rows[3].checked, Some(false));
         assert_eq!(menu.rows[0].checked, None);
+        // An entry without an icon of its own gets none: no bullet, and no
+        // check mark that would read as a checked item.
+        assert_eq!(menu.rows[3].icon, "");
+        assert_eq!(engine_item_icon("selectAll"), "");
     }
 
     #[test]

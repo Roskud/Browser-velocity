@@ -44,7 +44,7 @@ body.overlay {
   display: flex;
   align-items: center;
   gap: 10px;
-  height: 32px;
+  height: 30px;
   padding: 0 10px;
   border: 0;
   border-radius: 7px;
@@ -109,22 +109,21 @@ body.overlay {
 }
 .menu-sep {
   height: 1px;
-  margin: 5px 4px;
+  margin: 4px;
   background: var(--line);
 }
+/* A group heading inside a menu: quiet, in sentence case. */
 .menu-title {
-  padding: 6px 10px 4px;
+  padding: 6px 10px 3px;
   color: var(--text-3);
-  font-size: var(--font-size-xs);
-  font-weight: 600;
-  letter-spacing: 0.05em;
-  text-transform: uppercase;
+  font-size: var(--font-size-s);
+  font-weight: 500;
 }
 .menu-zoom {
   display: flex;
   align-items: center;
   gap: 4px;
-  height: 32px;
+  height: 30px;
   padding: 0 4px 0 10px;
 }
 .menu-zoom .label {
@@ -280,6 +279,19 @@ body.overlay {
 .bubble-title .icon {
   color: var(--accent);
 }
+.bubble-title.warn .icon {
+  color: var(--warn);
+}
+.bubble-title.danger .icon {
+  color: var(--danger);
+}
+/* A long host name ends in an ellipsis; the whole of it is the tooltip. */
+.bubble-title .title-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .bubble-row {
   display: flex;
   align-items: center;
@@ -332,13 +344,25 @@ body.overlay {
 }
 
 /* Proxy switcher */
+/* The current route: its dot next to its name, the lines below as wide as
+   the card. */
 .proxy-current {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 10px;
   padding: 10px 12px;
   border-radius: var(--radius-m);
   background: var(--bg-0);
+}
+.proxy-current .dot {
+  margin-top: 6px;
+}
+.proxy-current .grow {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1 1 auto;
+  min-width: 0;
 }
 .proxy-current .name {
   font-weight: 600;
@@ -463,9 +487,23 @@ body.overlay {
 .dl-item:hover {
   background: var(--bg-3);
 }
+/* The text takes what the buttons leave; the buttons keep their size, so
+   they line up from row to row. */
 .dl-item .info {
-  flex: 1 1 auto;
+  flex: 1 1 0;
   min-width: 0;
+}
+.dl-item > .icon {
+  color: var(--text-2);
+}
+.dl-item > .icon.risky {
+  color: var(--warn);
+}
+.dl-item .icon-btn {
+  flex: none;
+}
+.dl-item .icon-btn + .icon-btn {
+  margin-left: -8px;
 }
 .dl-item .name {
   overflow: hidden;
@@ -473,8 +511,14 @@ body.overlay {
   white-space: nowrap;
 }
 .dl-item .sub {
+  overflow: hidden;
   color: var(--text-3);
   font-size: var(--font-size-xs);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dl-item .sub.failed {
+  color: var(--danger);
 }
 .dl-bar {
   height: 3px;
@@ -488,6 +532,32 @@ body.overlay {
   height: 100%;
   border-radius: 3px;
   background: var(--accent-gradient);
+}
+.dl-item.paused .dl-bar > span {
+  background: var(--text-3);
+}
+/* Of unknown size: a stripe that keeps moving. */
+.dl-bar.indeterminate > span {
+  width: 35% !important;
+  animation: dl-slide 1.2s var(--ease) infinite;
+}
+@keyframes dl-slide {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(300%);
+  }
+}
+/* Opening a file that can run programs is confirmed under its row. */
+.dl-confirm {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0 0 4px 36px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-m);
 }
 .empty {
   padding: 18px 8px;

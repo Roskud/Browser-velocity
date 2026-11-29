@@ -467,7 +467,7 @@ impl App {
                     let route = win
                         .downloads
                         .iter()
-                        .find(|(_, candidate)| **candidate == row)
+                        .find(|(_, (candidate, _))| *candidate == row)
                         .map(|(key, _)| *key);
                     if let Some((view, key)) = route {
                         if let Some(view) = win.view_by_id(view) {

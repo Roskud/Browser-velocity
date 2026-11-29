@@ -712,11 +712,11 @@ impl BrowserWindow {
                 });
                 match row {
                     Ok(row) => {
-                        self.downloads.insert((view, key), row);
                         core.downloads_live.insert(row, (0, total_bytes));
                         if core.settings.notify_on_download_start {
                             self.toast("info", "toast.download_started", json!({ "name": name }));
                         }
+                        self.downloads.insert((view, key), (row, name));
                     }
                     Err(err) => tracing::error!(%err, "cannot record download"),
                 }
@@ -741,7 +741,7 @@ impl BrowserWindow {
                 total_bytes,
                 paused,
             } => {
-                let Some(row) = self.downloads.get(&(view, key)).copied() else {
+                let Some(row) = self.downloads.get(&(view, key)).map(|(row, _)| *row) else {
                     return;
                 };
                 core.downloads_live
@@ -763,7 +763,7 @@ impl BrowserWindow {
                 cancelled,
                 error,
             } => {
-                let Some(row) = self.downloads.remove(&(view, key)) else {
+                let Some((row, name)) = self.downloads.remove(&(view, key)) else {
                     return;
                 };
                 core.downloads_live.remove(&row);
@@ -781,7 +781,13 @@ impl BrowserWindow {
                         json!({ "name": file_name(path) }),
                     );
                 } else if !cancelled {
-                    self.toast("danger", "toast.download_failed", json!({ "name": "" }));
+                    // The name the download started with: a failed one
+                    // reports no path.
+                    if name.is_empty() {
+                        self.toast("danger", "toast.download_failed_unnamed", json!({}));
+                    } else {
+                        self.toast("danger", "toast.download_failed", json!({ "name": name }));
+                    }
                 }
                 core.db.execute("finish download", move |conn| {
                     downloads::finish(conn, row, state, path.as_deref(), error.as_deref())

@@ -33,7 +33,7 @@ const snapshot = {
     { id: 11, title: "Work", url: null, is_folder: true, favicon: null },
   ],
   bookmarks_other: false,
-  proxy: { label: "Frankfurt 1", mode: "fixed", proxied: true, status: "ok", kill_switch: true, country: "DE", tooltip: null },
+  proxy: { label: "Frankfurt 1", label_kind: "proxy", pool_size: 0, mode: "fixed", proxied: true, status: "ok", kill_switch: true, country: "DE", tooltip: null },
   privacy: { protection: true },
   downloads: { active: 0, progress: null },
   profile: { name: "Personal", color: "#7c5cff" },
@@ -117,6 +117,8 @@ const defaults = {
     rotation: { pool: { kind: "all" }, strategy: "round_robin", interval_secs: 600, schedule: ["08:30"], on_failure: true, every_connections: 0, sticky_per_site: false, skip_unhealthy: true },
     failover: { enabled: true, backups: [8], use_group: true, failure_threshold: 2, retest_secs: 60, return_to_primary: true },
     label: "Frankfurt 1",
+    label_kind: "proxy",
+    pool_size: 0,
     status: "ok",
     failed_over: false,
     blocked: false,
@@ -171,7 +173,7 @@ const defaults = {
       { origin: "https://maps.example", kind: "geolocation", allow: false, updated_at: 2 },
     ],
   },
-  "privacy.site_state": { host: "www.rust-lang.org", security: "secure", protection: true, blocked: 3, tracking_level: "balanced", adblock_enabled: true, route: "Frankfurt 1" },
+  "privacy.site_state": { host: "www.rust-lang.org", security: "secure", protection: true, blocked: 3, tracking_level: "balanced", adblock_enabled: true, route: { kind: "proxy", why: null, name: "Frankfurt 1" } },
   "profiles.list": {
     profiles: [
       { id: "default", name: "Personal", color: "#7c5cff", running: true },

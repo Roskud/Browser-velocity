@@ -138,7 +138,7 @@ test("proxy switcher says when a site rule decides the route of the open page", 
     page: { label: "Amsterdam SOCKS", proxied: true, status: "ok", via: "rule" },
   });
   const errors = await openPopup(page, "proxy", {}, { "proxy.state": state });
-  await expect(page.locator(".proxy-page")).toHaveText(/through the proxy “Amsterdam SOCKS” - a site rule says so/);
+  await expect(page.locator(".proxy-page")).toHaveText(/opens through the proxy “Amsterdam SOCKS” by a site rule/);
   // The list still shows and switches the default route.
   await expect(page.locator(".proxy-option.active")).toContainText("Frankfurt 1");
   expect(errors).toEqual([]);
@@ -317,11 +317,83 @@ test("bookmark bubble edits and removes the bookmark", async ({ page }) => {
 });
 
 test("downloads popup lists transfers with progress", async ({ page }) => {
-  await openPopup(page, "downloads");
+  const errors = await openPopup(page, "downloads");
   await expect(page.locator(".dl-item")).toHaveCount(2);
-  await expect(page.locator(".dl-item").first().locator(".dl-bar span")).toHaveAttribute("style", /width: 50%/);
-  await page.locator(".dl-item").first().locator("button").click();
+  const running = page.locator(".dl-item").first();
+  await expect(running.locator(".dl-bar span")).toHaveAttribute("style", /width: 50%/);
+  // The state in words, as on the downloads page.
+  await expect(running.locator(".sub")).toHaveText("512\u00a0KB of 1\u00a0MB");
+  // A program that is still downloading is not flagged yet.
+  await expect(running.locator(".icon.risky")).toHaveCount(0);
+  await running.getByRole("button", { name: "Pause" }).click();
+  expect(await page.evaluate(() => window.__mock.last("downloads.pause"))).toEqual({ id: 1 });
+  await running.getByRole("button", { name: "Cancel" }).click();
   expect(await page.evaluate(() => window.__mock.last("downloads.cancel"))).toEqual({ id: 1 });
+  expect(errors).toEqual([]);
+});
+
+const DOWNLOADS = [
+  { id: 1, url: "https://example.com/VirtualBox.exe", path: "C:\\Users\\me\\Downloads\\VirtualBox.exe", mime: "", total_bytes: -1, received_bytes: 0, state: "in_progress", danger: "executable", error: null, started_at: 1, ended_at: null },
+  { id: 2, url: "https://example.com/archive.zip", path: "C:\\Users\\me\\Downloads\\archive.zip", mime: "application/zip", total_bytes: 1048576, received_bytes: 524288, state: "paused", danger: "safe", error: null, started_at: 1, ended_at: null },
+  { id: 3, url: "https://example.com/setup.msi", path: "C:\\Users\\me\\Downloads\\setup.msi", mime: "", total_bytes: 3048576, received_bytes: 1000, state: "interrupted", danger: "executable", error: "browser_closed", started_at: 1, ended_at: 2 },
+  { id: 4, url: "https://example.com/data.bin", path: "C:\\Users\\me\\Downloads\\data.bin", mime: "", total_bytes: -1, received_bytes: 4096, state: "interrupted", danger: "safe", error: "interrupt_reason_12", started_at: 1, ended_at: 2 },
+  { id: 5, url: "https://example.com/tool.exe", path: "C:\\Users\\me\\Downloads\\tool.exe", mime: "", total_bytes: 904800, received_bytes: 904800, state: "completed", danger: "executable", error: null, started_at: 1, ended_at: 2 },
+  { id: 6, url: "https://example.com/photo.jpg", path: "C:\\Users\\me\\Downloads\\photo.jpg", mime: "image/jpeg", total_bytes: 204800, received_bytes: 204800, state: "completed", danger: "safe", error: null, started_at: 1, ended_at: 2 },
+];
+
+test("downloads popup says in words what each download is doing", async ({ page }) => {
+  const errors = await openPopup(page, "downloads", {}, { "downloads.list": DOWNLOADS });
+  const rows = page.locator(".dl-item");
+  await expect(rows).toHaveCount(6);
+  // Nothing received yet, size unknown: starting, with a moving stripe and
+  // no warning sign.
+  await expect(rows.nth(0).locator(".sub")).toHaveText("Starting…");
+  await expect(rows.nth(0).locator(".dl-bar")).toHaveClass(/indeterminate/);
+  await expect(rows.nth(0).locator(".icon.risky")).toHaveCount(0);
+  // Paused: said so, and it can be resumed.
+  await expect(rows.nth(1).locator(".sub")).toHaveText("Paused · 512\u00a0KB of 1\u00a0MB");
+  await rows.nth(1).getByRole("button", { name: "Resume" }).click();
+  expect(await page.evaluate(() => window.__mock.last("downloads.resume"))).toEqual({ id: 2 });
+  // Failed: why, in words, not the engine's code.
+  await expect(rows.nth(2).locator(".sub")).toHaveText("Failed: browser closed");
+  await expect(rows.nth(2).locator(".sub")).toHaveClass(/failed/);
+  await expect(rows.nth(3).locator(".sub")).toHaveText("Failed: network error");
+  await expect(rows.nth(2).locator(".icon.risky")).toHaveCount(0);
+  // Only a finished program carries the warning sign, and says why.
+  await expect(rows.nth(4).locator(".icon.risky")).toHaveCount(1);
+  await expect(rows.nth(4).locator(".sub")).toHaveText(/^Can run programs · 884 KB · /);
+  await expect(rows.nth(5).locator(".icon.risky")).toHaveCount(0);
+  // Every row's buttons line up with the others'.
+  const rights = await page.locator(".dl-item .icon-btn:last-child").evaluateAll((nodes) => nodes.map((node) => Math.round(node.getBoundingClientRect().right)));
+  expect(new Set(rights).size).toBe(1);
+  expect(errors).toEqual([]);
+});
+
+test("downloads popup asks before opening a file that can run programs", async ({ page }) => {
+  const errors = await openPopup(page, "downloads", {}, {
+    "downloads.list": DOWNLOADS,
+    "downloads.open": { __error: { code: "confirm_required", message: "this file type can run programs; confirm before opening" } },
+  });
+  const program = page.locator(".dl-item").nth(4);
+  await program.getByRole("button", { name: "Open" }).click();
+  const confirm = page.locator(".dl-confirm");
+  await expect(confirm).toContainText("This file can run programs. Open it only if you trust its source.");
+  expect(await page.evaluate(() => window.__mock.last("downloads.open"))).toEqual({ id: 5 });
+  expect(await page.evaluate(() => window.__mock.count("overlay.close"))).toBe(0);
+  // The yes is sent as such; a moved file is reported in the row.
+  await page.evaluate(() => (window.__mock.fixtures["downloads.open"] = { __error: { code: "file_missing", message: "the file is no longer there" } }));
+  await confirm.locator('[data-action="open-anyway"]').click();
+  expect(await page.evaluate(() => window.__mock.last("downloads.open"))).toEqual({ id: 5, confirmed: true });
+  await expect(page.locator(".dl-confirm")).toHaveCount(0);
+  await expect(program.locator(".sub")).toHaveText("The file was moved or deleted");
+  expect(errors).toEqual([]);
+});
+
+test("downloads popup closes once a file is opened", async ({ page }) => {
+  await openPopup(page, "downloads", {}, { "downloads.list": DOWNLOADS });
+  await page.locator(".dl-item").nth(5).getByRole("button", { name: "Open" }).click();
+  expect(await page.evaluate(() => window.__mock.last("downloads.open"))).toEqual({ id: 6 });
+  await expect.poll(() => page.evaluate(() => window.__mock.count("overlay.close"))).toBe(1);
 });
 
 test("shield popup toggles protection for the site", async ({ page }) => {
@@ -431,7 +503,10 @@ const SIZED_POPUPS = [
   ["downloads", {}],
   ["downloads", {}, { "downloads.list": [] }, "empty"],
   ["shield", {}],
-  ["shield", {}, { "privacy.site_state": { host: "", security: "internal", protection: false, blocked: 0, tracking_level: "balanced", adblock_enabled: true, route: "Direct" } }, "browser page"],
+  ["shield", {}, { "privacy.site_state": { host: "", security: "internal", protection: false, blocked: 0, tracking_level: "balanced", adblock_enabled: true, route: null } }, "browser page"],
+  ["downloads", {}, { "downloads.list": DOWNLOADS }, "every state"],
+  ["proxy", {}, { "proxy.state": Object.assign({}, defaults["proxy.state"], { label: "", label_kind: "", status: "restart", paused: true }) }, "paused"],
+  ["site_info", {}, { "privacy.site_state": { host: "", security: "internal", protection: false, blocked: 0, tracking_level: "balanced", adblock_enabled: true, route: null } }, "browser page"],
   ["site_info", {}],
   ["profile", {}],
   ["omnibox", { text: "" }],
@@ -542,18 +617,117 @@ test("popups repaint at once when the theme is changed", async ({ page }) => {
   expect(errors).toEqual([]);
 });
 
-test("the main menu switches the theme and stays open", async ({ page }) => {
-  const errors = await openPopup(page, "main_menu", { zoom: 1, theme: "dark" }, { "ui.set_theme": { theme: "light" } });
-  const buttons = page.locator(".menu-theme .icon-btn");
-  await expect(buttons).toHaveCount(3);
-  await expect(page.locator('.menu-theme .icon-btn[aria-pressed="true"]')).toHaveAttribute("data-mode", "dark");
-
-  await page.locator('.menu-theme .icon-btn[data-mode="light"]').click();
-  expect(await page.evaluate(() => window.__mock.last("ui.set_theme"))).toEqual({ theme: "light" });
-  await expect(page.locator('.menu-theme .icon-btn[aria-pressed="true"]')).toHaveAttribute("data-mode", "light");
-  // The host answers a change of theme with the new look for every document.
-  await page.evaluate(() => window.__mock.emit("ui.config", { theme: "light", accent: "violet", density: "comfortable", lang: "en" }));
-  await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
-  expect(await page.evaluate(() => window.__mock.count("overlay.close"))).toBe(0);
+test("the whole main menu fits under its button in a maximized window on a 1366x768 screen", async ({ page }) => {
+  // 720 px of window, less the button's bottom (78), the gap and the margin.
+  const errors = collectErrors(page);
+  await installMockHost(page);
+  await page.goto("/overlay.html?theme=dark&lang=ru");
+  await expect.poll(() => page.evaluate(() => window.__mock.count("overlay.ready"))).toBe(1);
+  await page.evaluate(() =>
+    window.__mock.emit("overlay.show", {
+      kind: "main_menu",
+      data: { zoom: 1, show_bookmarks_bar: true, devtools: true, web_page: true },
+      generation: 5,
+      max_width: 1354,
+      max_height: 632,
+      anchor_width: 0,
+    })
+  );
+  await expect.poll(() => page.evaluate(() => window.__mock.count("overlay.resize"))).toBeGreaterThan(0);
+  const size = await page.evaluate(() => window.__mock.last("overlay.resize"));
+  expect(size.height).toBeLessThanOrEqual(632);
+  // Nothing to scroll to: Settings and About are in view.
+  expect(await page.locator(".menu").evaluate((menu) => menu.scrollHeight <= menu.clientHeight + 1)).toBe(true);
+  await expect(page.locator(".menu-item", { hasText: "О браузере Velocity" })).toBeInViewport();
+  // The zoom row keeps its buttons, with a glyph of its own for full screen.
+  await expect(page.locator(".menu-zoom .icon-btn")).toHaveCount(3);
   expect(errors).toEqual([]);
+});
+
+// ------------------------------------------------------------ plain words --
+
+test("the route card names the route in the user's language, with its state on a line of its own", async ({ page }) => {
+  const show = async (changes) => {
+    await openPopup(page, "proxy", {}, { "proxy.state": Object.assign({}, defaults["proxy.state"], changes) });
+    return page.locator(".proxy-current");
+  };
+  let card = await show({ mode: "system", label: "", label_kind: "system", kill_switch: false });
+  await expect(card.locator(".name")).toHaveText("System proxy");
+  card = await show({ label: "", label_kind: "blocked", status: "blocked" });
+  await expect(card.locator(".name")).toHaveText("Blocked");
+  await expect(card.locator(".proxy-status")).toHaveText("No proxy available — connections are blocked");
+  await expect(card.locator(".proxy-flag")).toBeVisible();
+  // The text takes the width of the card: the address stays on one line.
+  const widths = await card.evaluate((node) => ({
+    card: node.getBoundingClientRect().width,
+    text: node.querySelector(".grow").getBoundingClientRect().width,
+    lines: Math.round(node.querySelector(".bubble-note").getBoundingClientRect().height / parseFloat(getComputedStyle(node.querySelector(".bubble-note")).lineHeight)),
+  }));
+  expect(widths.text).toBeGreaterThan(widths.card - 60);
+  expect(widths.lines).toBe(1);
+  // A pending restart says so, instead of repeating the popup's title.
+  card = await show({ label: "", label_kind: "", status: "restart" });
+  await expect(card.locator(".name")).toHaveText("Restart needed");
+  await expect(card.locator(".proxy-status")).toContainText("takes effect after Velocity restarts");
+  await expect(card.locator(".proxy-flag")).toHaveCount(0);
+  // With a proxy per site: the rotation and its size.
+  card = await show({ mode: "rotation", label: "", label_kind: "pool", pool_size: 3 });
+  await expect(card.locator(".name")).toHaveText("Rotation");
+  await expect(card.locator(".bubble-note").first()).toHaveText("3 proxies");
+  // Direct: no kill switch is claimed, whatever the setting.
+  card = await show({ mode: "direct", label: "", label_kind: "direct", kill_switch: true, current_id: null });
+  await expect(card.locator(".name")).toHaveText("Direct");
+  await expect(card.locator(".proxy-flag")).toHaveCount(0);
+});
+
+test("site information: the route in words, and nothing about a route on the browser's own pages", async ({ page }) => {
+  const site = (changes) => ({ "privacy.site_state": Object.assign({}, defaults["privacy.site_state"], changes) });
+  await installMockHost(page, site({ route: { kind: "proxy", why: "rule", name: "Frankfurt 1" } }));
+  await page.goto("/overlay.html?theme=dark&lang=ru");
+  await expect.poll(() => page.evaluate(() => window.__mock.count("overlay.ready"))).toBe(1);
+  await page.evaluate(() => window.__mock.emit("overlay.show", { kind: "site_info", data: {}, generation: 1, max_width: 900, max_height: 600, anchor_width: 0 }));
+  await expect(page.locator(".kv dd")).toHaveText("Frankfurt 1, по правилу для сайта");
+  await expect(page.locator(".bubble-actions .btn")).toHaveText("Разрешения сайтов");
+
+  await openPopup(page, "site_info", {}, site({ host: "neverssl.com", security: "insecure", route: { kind: "paused", why: null, name: null } }));
+  await expect(page.locator(".bubble-title")).toHaveClass(/warn/);
+  await expect(page.locator(".kv dd")).toHaveText("Not loaded until the restart");
+
+  await openPopup(page, "site_info", {}, site({ host: "", security: "internal", route: null }));
+  await expect(page.locator(".bubble-title")).toHaveText("Velocity page");
+  await expect(page.locator(".kv")).toHaveCount(0);
+  await expect(page.locator(".bubble-actions")).toHaveCount(0);
+});
+
+test("the shield on a browser page has nothing to switch or count", async ({ page }) => {
+  await openPopup(page, "shield", {}, { "privacy.site_state": { host: "", security: "internal", protection: false, blocked: 0, tracking_level: "balanced", adblock_enabled: true, route: null } });
+  await expect(page.locator(".bubble-note")).toHaveText("There is nothing to block on browser pages");
+  await expect(page.locator(".switch")).toHaveCount(0);
+  await expect(page.locator(".kv")).toHaveCount(0);
+  await expect(page.locator(".bubble-actions .btn")).toHaveText("Privacy settings");
+});
+
+test("the bookmark editor names the two root folders and indents the folders inside them", async ({ page }) => {
+  await installMockHost(page, {
+    "bookmarks.folders": [
+      { id: 1, title: "Bookmarks bar", depth: 0 },
+      { id: 11, title: "Работа", depth: 1 },
+      { id: 12, title: "Проекты", depth: 2 },
+      { id: 2, title: "Other bookmarks", depth: 0 },
+    ],
+  });
+  await page.goto("/overlay.html?theme=dark&lang=ru");
+  await expect.poll(() => page.evaluate(() => window.__mock.count("overlay.ready"))).toBe(1);
+  await page.evaluate(() => window.__mock.emit("overlay.show", { kind: "bookmark", data: {}, generation: 1, max_width: 900, max_height: 600, anchor_width: 0 }));
+  const options = await page.locator(".bubble select option").evaluateAll((nodes) => nodes.map((node) => node.text));
+  expect(options).toEqual(["Панель закладок", "   Работа", "      Проекты", "Другие закладки"]);
+});
+
+test("menu rows without an icon keep the column empty instead of a bullet", async ({ page }) => {
+  await openPopup(page, "tab_menu", { id: 2 });
+  const row = page.locator(".menu-item", { hasText: "Close other tabs" });
+  await expect(row.locator("span.icon")).toHaveCount(1);
+  await expect(row.locator("svg")).toHaveCount(0);
+  // The heading of the group reads as words, not as a shouted label.
+  await expect(page.locator(".menu-title")).toHaveCSS("text-transform", "none");
 });

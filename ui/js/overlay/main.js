@@ -6,9 +6,11 @@
 
 import { call, send, on } from "../lib/bridge.js";
 import { h, icon, mount, favicon, debounce } from "../lib/dom.js";
-import { t, tn, localize } from "../lib/i18n.js";
-import { formatBytes, formatMs } from "../lib/format.js";
-import { applyUi, themeMode } from "../lib/appearance.js";
+import { t, tn, localize, lang } from "../lib/i18n.js";
+import { formatBytes, formatMs, relativeTime } from "../lib/format.js";
+import { applyUi } from "../lib/appearance.js";
+import { routeName, routeText } from "../lib/route.js";
+import { stateLine } from "../lib/download-state.js";
 
 const popup = document.getElementById("popup");
 let current = null; // { kind, data, limits, cleanup[] }
@@ -59,11 +61,14 @@ function menuItem(spec) {
   const button = h(
     "button.menu-item",
     { class: spec.danger ? "danger" : "", disabled: !!spec.disabled },
+    // Rows without an icon of their own keep the column empty.
     spec.checked !== undefined
       ? spec.checked
         ? icon("check", "check-mark")
         : h("span.icon")
-      : icon(spec.icon || "dot"),
+      : spec.icon
+        ? icon(spec.icon)
+        : h("span.icon"),
     h("span.label", { text: spec.label }),
     spec.hint ? h("span.hint", { text: spec.hint }) : null
   );
@@ -108,10 +113,18 @@ function enableRowKeys(container, selector) {
 /** The bubble that renames a bookmark, moves it to a folder or removes it. */
 function bookmarkEditor(bookmark, folders, created) {
   const name = h("input.input", { type: "text", value: bookmark.title || "", spellcheck: false });
+  // The two folders every profile has are named in the language of the
+  // interface; nested folders are indented with no-break spaces, which an
+  // option keeps (ordinary ones collapse).
+  const folderName = (f) => (f.id === 1 ? t("bm.root.bar") : f.id === 2 ? t("bm.root.other") : f.title);
   const folder = h(
     "select.select",
     folders.map((f) =>
-      h("option", { value: String(f.id), selected: f.id === bookmark.parent_id, text: " ".repeat(f.depth * 2) + f.title })
+      h("option", {
+        value: String(f.id),
+        selected: f.id === bookmark.parent_id,
+        text: "\u00a0\u00a0\u00a0".repeat(Math.max(0, f.depth || 0)) + folderName(f),
+      })
     )
   );
   const save = () => {
@@ -162,7 +175,7 @@ const views = {
       h("button.icon-btn", { title: t("menu.zoom_out"), onclick: () => zoomBy("out") }, icon("minus")),
       zoom,
       h("button.icon-btn", { title: t("menu.zoom_in"), onclick: () => zoomBy("in") }, icon("plus")),
-      h("button.icon-btn", { title: t("menu.fullscreen"), onclick: () => runCommand("toggle_fullscreen") }, icon("win-maximize"))
+      h("button.icon-btn", { title: t("menu.fullscreen"), onclick: () => runCommand("toggle_fullscreen") }, icon("fullscreen"))
     );
     const node = menu([
       { icon: "plus", label: t("menu.new_tab"), hint: mod + "T", command: "new_tab" },
@@ -193,34 +206,11 @@ const views = {
       { icon: "settings", label: t("menu.settings"), command: "open_settings" },
       { icon: "info", label: t("menu.about"), command: "open_about" },
     ]);
-    // The theme, switched on the spot: the menu stays open and repaints
-    // with everything else.
-    const themeButtons = [
-      ["dark", "moon"],
-      ["light", "sun"],
-      ["system", "monitor"],
-    ].map(([mode, glyph]) => {
-      const label = t("set.theme." + mode);
-      const button = h("button.icon-btn", { title: label, dataset: { mode }, attrs: { "aria-label": label } }, icon(glyph));
-      button.addEventListener("click", async () => {
-        const result = await call("ui.set_theme", { theme: mode }).catch(() => null);
-        if (result) markTheme(result.theme);
-      });
-      return button;
-    });
-    const markTheme = (mode) => {
-      for (const button of themeButtons) {
-        const on = button.dataset.mode === mode;
-        button.classList.toggle("active", on);
-        button.setAttribute("aria-pressed", on ? "true" : "false");
-      }
-    };
-    markTheme(data.theme || themeMode());
-    const themeRow = h("div.menu-zoom.menu-theme", h("span.label", icon("moon"), t("set.theme")), themeButtons);
-    // Zoom and theme form a group of their own, ahead of the page tools.
+    // Zoom is a group of its own, ahead of the page tools. (The theme is
+    // chosen in Settings, as in other browsers: the menu stays short
+    // enough for a 1366x768 screen.)
     const tools = node.children[14];
     node.insertBefore(zoomRow, tools);
-    node.insertBefore(themeRow, tools);
     node.insertBefore(h("div.menu-sep"), tools);
     return node;
   },
@@ -264,8 +254,8 @@ const views = {
       ...proxyItems,
       "-",
       { icon: "close", label: t("tab.close"), hint: mod + "W", action: act("tabs.close") },
-      { label: t("tab.close_others"), icon: "dot", action: act("tabs.close_others"), disabled: tabs.length < 2 },
-      { label: t("tab.close_right"), icon: "dot", action: act("tabs.close_right") },
+      { label: t("tab.close_others"), action: act("tabs.close_others"), disabled: tabs.length < 2 },
+      { label: t("tab.close_right"), action: act("tabs.close_right") },
       "-",
       {
         icon: "history",
@@ -292,7 +282,7 @@ const views = {
       return {
         label: item.label,
         hint: item.hint || "",
-        icon: item.icon || "dot",
+        icon: item.icon || null,
         checked: item.checked === null || item.checked === undefined ? undefined : !!item.checked,
         disabled: item.enabled === false,
         action: choose(item),
@@ -405,9 +395,9 @@ const views = {
       h(
         "div.menu-zoom",
         h("span.label", icon("zoom-in"), t("menu.zoom")),
-        h("button.icon-btn", { onclick: () => step("out") }, icon("minus")),
+        h("button.icon-btn", { title: t("menu.zoom_out"), onclick: () => step("out") }, icon("minus")),
         value,
-        h("button.icon-btn", { onclick: () => step("in") }, icon("plus")),
+        h("button.icon-btn", { title: t("menu.zoom_in"), onclick: () => step("in") }, icon("plus")),
         h("button.btn.small", { text: t("zoom.reset"), onclick: () => step("reset") })
       )
     );
@@ -456,16 +446,25 @@ const views = {
     const proxies = all.slice(0, 12);
     const current = all.find((proxy) => proxy.id === state.current_id) || null;
     const statusKey = state.paused
-      ? "proxy.status.paused"
+      ? "proxy.tip.paused"
       : { blocked: "proxy.status.blocked", fallback: "proxy.status.fallback", failover: "proxy.status.failover", restart: "proxy.tip.restart" }[state.status];
-    const detail = [
-      current
+    // The card names what happens: while a restart is pending, that; with a
+    // proxy per site, the rotation and its size; else the route.
+    const pool = state.label_kind === "pool";
+    const headline =
+      state.status === "restart"
+        ? t(state.paused ? "proxy.chip.paused" : "proxy.chip.restart")
+        : pool
+          ? t("proxy.rotation")
+          : routeName(state) || t("proxy.direct");
+    const detail = pool
+      ? tn("proxy.pool", Number(state.pool_size) || 0)
+      : current
         ? `${current.kind === "vless" ? t("pm.key.kind") : current.kind.toUpperCase()} · ${current.host.includes(":") ? `[${current.host}]` : current.host}:${current.port}`
-        : "",
-      statusKey ? t(statusKey) : "",
-    ]
-      .filter(Boolean)
-      .join(" — ");
+        : "";
+    // "No direct connections" only where it is what happens: a proxy that
+    // is in force, with the kill switch on.
+    const killSwitch = !!state.kill_switch && (state.mode === "fixed" || state.mode === "rotation") && state.status !== "restart" && state.status !== "fallback";
     // The list below chooses the route of every site without a rule of its
     // own; the page in the active tab may have one, and then it is said.
     const page = state.page || {};
@@ -577,9 +576,10 @@ const views = {
         h("span.dot", { class: state.status === "blocked" ? "danger" : state.status === "ok" ? "ok" : "warn" }),
         h(
           "div.grow",
-          h("div.name", { text: state.label || t(state.mode === "direct" ? "proxy.direct" : "proxy.title") }),
+          h("div.name", { text: headline }),
           detail ? h("div.bubble-note", { text: detail }) : null,
-          state.kill_switch ? h("div.proxy-flag", { title: t("proxy.kill_switch_tip") }, icon("lock"), h("span", { text: t("proxy.kill_switch_short") })) : null
+          statusKey ? h("div.bubble-note.proxy-status", { text: t(statusKey) }) : null,
+          killSwitch ? h("div.proxy-flag", { title: t("proxy.kill_switch_tip") }, icon("lock"), h("span", { text: t("proxy.kill_switch_short") })) : null
         )
       ),
       pageNote ? h("div.bubble-note.proxy-page", { text: pageNote }) : null,
@@ -601,47 +601,118 @@ const views = {
 
   async downloads() {
     const list = h("div.dl-list");
-    const render = (items) => {
-      if (items.length === 0) {
-        mount(list, h("div.empty", { text: t("downloads.empty") }));
-        return;
-      }
-      mount(
-        list,
-        items.map((item) => {
-          const name = item.path.split(/[\\/]/).pop();
-          const active = item.state === "in_progress" || item.state === "paused";
-          const fraction = item.total_bytes > 0 ? item.received_bytes / item.total_bytes : 0;
-          const sub = active
-            ? `${formatBytes(item.received_bytes)}${item.total_bytes > 0 ? " / " + formatBytes(item.total_bytes) : ""}`
-            : t("downloads.state." + item.state);
-          return h(
-            "div.dl-item",
-            icon(item.danger === "executable" ? "alert" : "file"),
-            h(
-              "div.info",
-              h("div.name", { text: name, title: item.path }),
-              h("div.sub", { text: sub }),
-              active ? h("div.dl-bar", h("span", { style: { width: Math.round(fraction * 100) + "%" } })) : null
-            ),
-            active
-              ? h("button.icon-btn", { title: t("downloads.cancel"), onclick: () => send("downloads.cancel", { id: item.id }) }, icon("close"))
-              : item.state === "completed"
-                ? [
-                    h("button.icon-btn", { title: t("downloads.open"), onclick: () => send("downloads.open", { id: item.id }) }, icon("external")),
-                    h("button.icon-btn", { title: t("downloads.show"), onclick: () => send("downloads.show", { id: item.id }) }, icon("folder")),
-                  ]
-                : null
-          );
-        })
-      );
-    };
-    const refresh = async () => {
-      render(await call("downloads.list", { limit: 8 }));
+    let items = [];
+    // The question for a file that can run programs, and what a row says
+    // when its file cannot be opened: kept while progress redraws the list.
+    let asking = null;
+    const notes = new Map();
+    const redraw = () => {
+      draw();
       reportSize();
     };
+    const failed = (item) => (error) => {
+      notes.set(item.id, t(error && error.code === "file_missing" ? "downloads.file_missing" : "downloads.open_failed"));
+      redraw();
+    };
+    const open = async (item, confirmed) => {
+      try {
+        if (confirmed) await call("downloads.open", { id: item.id, confirmed: true });
+        else await call("downloads.open", { id: item.id });
+        close();
+      } catch (error) {
+        if (error && error.code === "confirm_required") {
+          asking = item.id;
+          redraw();
+        } else {
+          failed(item)(error);
+        }
+      }
+    };
+    const button = (glyph, title, onclick) => h("button.icon-btn", { title, attrs: { "aria-label": title }, onclick }, icon(glyph));
+    const row = (item) => {
+      const name = item.path.split(/[\\/]/).pop() || item.path;
+      const running = item.state === "in_progress";
+      const paused = item.state === "paused";
+      const done = item.state === "completed";
+      const known = item.total_bytes > 0;
+      const note = notes.get(item.id);
+      // Only a finished file that can run programs carries a warning sign,
+      // and says so.
+      const risky = done && item.danger === "executable";
+      // The warning comes first, so a narrow popup cuts the size and the
+      // time rather than the warning.
+      const warning = t("dl.executable");
+      const line = risky
+        ? [
+            warning.charAt(0).toLocaleUpperCase(lang) + warning.slice(1),
+            item.total_bytes > 0 ? formatBytes(item.total_bytes) : "",
+            relativeTime(item.ended_at || item.started_at),
+          ]
+            .filter(Boolean)
+            .join(" · ")
+        : stateLine(item);
+      const percent = known ? Math.min(100, Math.round((Math.max(0, item.received_bytes) / item.total_bytes) * 100)) : 0;
+      const node = h(
+        "div.dl-item",
+        { class: item.state, dataset: { id: item.id } },
+        risky ? icon("alert", "risky") : icon("file"),
+        h(
+          "div.info",
+          h("div.name", { text: name, title: item.path }),
+          h("div.sub", { class: note || item.state === "interrupted" ? "failed" : "", text: note || line, title: note || line }),
+          // Of unknown size, or before the first bytes: a moving stripe.
+          running || (paused && known)
+            ? h(
+                "div.dl-bar",
+                { class: running && (!known || !(item.received_bytes > 0)) ? "indeterminate" : "" },
+                h("span", { style: { width: percent + "%" } })
+              )
+            : null
+        ),
+        running ? button("pause", t("dl.pause"), () => send("downloads.pause", { id: item.id })) : null,
+        paused ? button("play", t("dl.resume"), () => send("downloads.resume", { id: item.id })) : null,
+        running || paused ? button("close", t("downloads.cancel"), () => send("downloads.cancel", { id: item.id })) : null,
+        done ? button("external", t("downloads.open"), () => open(item, false)) : null,
+        done ? button("folder", t("downloads.show"), () => call("downloads.show", { id: item.id }).catch(failed(item))) : null
+      );
+      if (asking !== item.id) return node;
+      // Programs and scripts are opened only after an explicit yes.
+      return [
+        node,
+        h(
+          "div.dl-confirm",
+          h("div.bubble-note", { text: t("downloads.confirm_open") }),
+          h(
+            "div.bubble-actions",
+            h("button.btn.small", {
+              text: t("common.cancel"),
+              onclick: () => {
+                asking = null;
+                redraw();
+              },
+            }),
+            h("button.btn.small.danger", {
+              attrs: { "data-action": "open-anyway" },
+              text: t("dl.confirm.open"),
+              onclick: () => {
+                asking = null;
+                open(item, true);
+              },
+            })
+          )
+        ),
+      ];
+    };
+    const draw = () => {
+      mount(list, items.length ? items.map(row) : h("div.empty", { text: t("downloads.empty") }));
+    };
+    const refresh = async () => {
+      items = await call("downloads.list", { limit: 8 });
+      redraw();
+    };
     current.cleanup.push(on("downloads.changed", debounce(refresh, 150)));
-    render(await call("downloads.list", { limit: 8 }));
+    items = await call("downloads.list", { limit: 8 });
+    draw();
     return h(
       "div.bubble.wide",
       h("div.bubble-title", icon("download"), t("downloads.title")),
@@ -652,14 +723,20 @@ const views = {
 
   async shield() {
     const site = await call("privacy.site_state");
-    const toggle = h("input", { type: "checkbox", checked: !!site.protection, disabled: !site.host });
+    const title = h("div.bubble-title", icon("shield-check"), t("shield.title"));
+    const privacy = h("button.btn.small", { text: t("shield.open_privacy"), onclick: () => openPage("velocity://privacy") });
+    if (!site.host) {
+      // One of the browser's own pages: nothing to protect here.
+      return h("div.bubble", title, h("div.bubble-note", { text: t("shield.no_site") }), h("div.bubble-actions", privacy));
+    }
+    const toggle = h("input", { type: "checkbox", checked: !!site.protection });
     toggle.addEventListener("change", () => {
       send("privacy.set_site_protection", { host: site.host, protect: toggle.checked });
     });
     return h(
       "div.bubble",
-      h("div.bubble-title", icon("shield-check"), t("shield.title")),
-      site.host ? h("div.bubble-note.selectable", { text: site.host }) : h("div.bubble-note", { text: t("shield.no_site") }),
+      title,
+      h("div.bubble-note.selectable", { text: site.host }),
       h(
         "div.bubble-row",
         h("div.grow", t("shield.protection")),
@@ -676,32 +753,42 @@ const views = {
       ),
       h(
         "div.bubble-actions",
-        site.host
-          ? h("button.btn.small", {
-              text: t("shield.clear_site"),
-              onclick: () => {
-                send("privacy.clear_site", { host: site.host });
-                close();
-              },
-            })
-          : null,
-        h("button.btn.small", { text: t("shield.open_privacy"), onclick: () => openPage("velocity://privacy") })
+        h("button.btn.small", {
+          text: t("shield.clear_site"),
+          onclick: () => {
+            send("privacy.clear_site", { host: site.host });
+            close();
+          },
+        }),
+        privacy
       )
     );
   },
 
   async site_info() {
     const site = await call("privacy.site_state");
-    const key = "security." + (site.security || "neutral") + "_long";
+    const security = site.security || "neutral";
+    // A page without a host (one of the browser's own, a local file) has
+    // no route and no permissions of its own.
+    const tone = security === "insecure" ? "warn" : security === "certificate_error" ? "danger" : "";
+    const title = site.host || t({ internal: "security.internal", local: "security.local" }[security] || "site.page_info");
+    const route = site.host ? routeText(site.route) : "";
     return h(
       "div.bubble",
-      h("div.bubble-title", icon(site.security === "secure" ? "lock" : "info"), site.host || t("security.neutral")),
-      h("div.bubble-note", { text: t(key) }),
-      site.route ? h("dl.kv", h("dt", { text: t("site.route") }), h("dd", { text: site.route })) : null,
       h(
-        "div.bubble-actions",
-        h("button.btn.small", { text: t("shield.open_privacy"), onclick: () => openPage("velocity://privacy/permissions") })
-      )
+        "div.bubble-title",
+        { class: tone },
+        icon(security === "secure" ? "lock" : tone ? "alert" : "info"),
+        h("span.title-text", { text: title, title })
+      ),
+      h("div.bubble-note", { text: t(`security.${security}_long`) }),
+      route ? h("dl.kv", h("dt", { text: t("site.route") }), h("dd", { text: route, title: route })) : null,
+      site.host
+        ? h(
+            "div.bubble-actions",
+            h("button.btn.small", { text: t("site.permissions"), onclick: () => openPage("velocity://privacy/permissions") })
+          )
+        : null
     );
   },
 

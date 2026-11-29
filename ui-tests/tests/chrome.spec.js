@@ -185,7 +185,7 @@ test("the route chip says what happens, not what is selected", async ({ page }) 
   const chip = page.locator("#proxy-chip");
   const show = async (proxy) => {
     const next = JSON.parse(JSON.stringify(snapshot));
-    next.proxy = Object.assign({ label: "", mode: "fixed", proxied: false, status: "ok", kill_switch: false, paused: false, country: null, tooltip: null }, proxy);
+    next.proxy = Object.assign({ label: "", label_kind: "proxy", pool_size: 0, mode: "fixed", proxied: false, status: "ok", kill_switch: false, paused: false, country: null, tooltip: null }, proxy);
     await page.evaluate((state) => window.__mock.emit("state", state), next);
   };
 
@@ -195,28 +195,28 @@ test("the route chip says what happens, not what is selected", async ({ page }) 
 
   // Chosen during this run, not in force before a restart: no name, no
   // country, no "proxied" look.
-  await show({ status: "restart" });
+  await show({ status: "restart", label_kind: "" });
   await expect(chip).toHaveAttribute("data-status", "restart");
   await expect(chip).toHaveClass(/warn/);
   await expect(chip).not.toHaveClass(/proxied/);
   await expect(chip.locator(".label")).toHaveText("Restart needed");
   await expect(chip.locator(".cc")).toHaveCount(0);
-  await expect(chip).toHaveAttribute("title", /not in use yet/);
+  await expect(chip).toHaveAttribute("title", /takes effect after Velocity restarts/);
 
   // The same with direct connections forbidden: ordinary tabs are held back.
-  await show({ status: "restart", paused: true });
+  await show({ status: "restart", label_kind: "", paused: true });
   await expect(chip.locator(".label")).toHaveText("Paused until restart");
-  await expect(chip).toHaveAttribute("title", /ordinary tabs are not loaded/);
+  await expect(chip).toHaveAttribute("title", /ordinary tabs don't load, so nothing goes out directly/);
 
   // No proxy available and the kill switch on.
-  await show({ status: "blocked", label: "Blocked", proxied: true, kill_switch: true });
+  await show({ status: "blocked", label_kind: "blocked", proxied: true, kill_switch: true });
   await expect(chip).toHaveClass(/error/);
   await expect(chip.locator(".label")).toHaveText("Blocked");
   await expect(chip).toHaveAttribute("title", /connections are blocked/);
 
   // No proxy available and the kill switch off: traffic goes out directly,
   // and the chip must not look like a proxy.
-  await show({ status: "fallback", label: "Direct", proxied: true });
+  await show({ status: "fallback", label_kind: "direct", proxied: true });
   await expect(chip).toHaveClass(/error/);
   await expect(chip).not.toHaveClass(/proxied/);
   await expect(chip.locator(".label")).toHaveText("Direct");
@@ -233,6 +233,32 @@ test("the route chip says what happens, not what is selected", async ({ page }) 
   await expect(chip).toHaveClass(/error/);
   await expect(chip.locator(".label")).toHaveText("Tab proxy");
   await expect(chip).toHaveAttribute("title", /does not connect any other way/);
+
+  // The host names the route by a code; the words are the interface's.
+  await show({ mode: "system", label_kind: "system" });
+  await expect(chip.locator(".label")).toHaveText("System proxy");
+  await show({ mode: "pac", label_kind: "pac", proxied: true });
+  await expect(chip.locator(".label")).toHaveText("PAC script");
+  await show({ mode: "rotation", label_kind: "pool", pool_size: 3, proxied: true });
+  await expect(chip.locator(".label")).toHaveText("3 proxies");
+  expect(errors).toEqual([]);
+});
+
+test("the route chip speaks Russian whatever the host's mode", async ({ page }) => {
+  const errors = await open(page, {}, "theme=dark&accent=violet&lang=ru&frame=custom&platform=windows");
+  const chip = page.locator("#proxy-chip");
+  for (const [proxy, label] of [
+    [{ mode: "system", label_kind: "system", proxied: false }, "Системный прокси"],
+    [{ mode: "pac", label_kind: "pac", proxied: true }, "PAC-скрипт"],
+    [{ mode: "rotation", label_kind: "pool", pool_size: 3, proxied: true }, "3 прокси"],
+    [{ mode: "fixed", label_kind: "blocked", status: "blocked", proxied: true, kill_switch: true }, "Заблокировано"],
+    [{ mode: "direct", label_kind: "direct" }, "Напрямую"],
+  ]) {
+    const next = JSON.parse(JSON.stringify(snapshot));
+    next.proxy = Object.assign({ label: "", pool_size: 0, status: "ok", kill_switch: false, paused: false, country: null, via: null }, proxy);
+    await page.evaluate((state) => window.__mock.emit("state", state), next);
+    await expect(chip.locator(".label")).toHaveText(label);
+  }
   expect(errors).toEqual([]);
 });
 
@@ -241,7 +267,7 @@ test("the route chip follows the rule for the site of the open page", async ({ p
   const chip = page.locator("#proxy-chip");
   const show = async (proxy) => {
     const next = JSON.parse(JSON.stringify(snapshot));
-    next.proxy = Object.assign({ label: "", mode: "direct", proxied: false, status: "ok", kill_switch: false, paused: false, country: null, via: null }, proxy);
+    next.proxy = Object.assign({ label: "", label_kind: "direct", pool_size: 0, mode: "direct", proxied: false, status: "ok", kill_switch: false, paused: false, country: null, via: null }, proxy);
     await page.evaluate((state) => window.__mock.emit("state", state), next);
   };
 
@@ -254,36 +280,36 @@ test("the route chip follows the rule for the site of the open page", async ({ p
 
   // The same default, but a rule sends this site through a proxy: the chip
   // names the proxy and says why.
-  await show({ label: "dc01.example:3071", proxied: true, country: "DE", via: "rule" });
+  await show({ label: "dc01.example:3071", label_kind: "proxy", proxied: true, country: "DE", via: "rule" });
   await expect(chip).toHaveClass(/proxied/);
   await expect(chip.locator(".label")).toHaveText("dc01.example:3071");
   await expect(chip.locator(".cc")).toHaveText("DE");
   await expect(chip).toHaveAttribute("data-via", "rule");
-  await expect(chip).toHaveAttribute("title", /through the proxy “dc01.example:3071” - a site rule says so/);
+  await expect(chip).toHaveAttribute("title", /opens through the proxy “dc01.example:3071” by a site rule/);
 
   // A proxy by default, and a rule that opens this site directly.
   await show({ mode: "fixed", via: "rule" });
   await expect(chip).not.toHaveClass(/proxied/);
   await expect(chip.locator(".label")).toHaveText("Direct");
-  await expect(chip).toHaveAttribute("title", /reached directly - a site rule says so/);
+  await expect(chip).toHaveAttribute("title", /opens directly by a site rule/);
 
   // A rule that blocks the site, a rule whose proxy is gone or down.
-  await show({ status: "blocked", via: "rule" });
+  await show({ status: "blocked", label_kind: "blocked", via: "rule" });
   await expect(chip).toHaveClass(/error/);
   await expect(chip.locator(".label")).toHaveText("Blocked");
   await expect(chip).toHaveAttribute("title", /blocked by a site rule/);
-  await show({ status: "blocked", via: "rule_proxy_missing" });
-  await expect(chip).toHaveAttribute("title", /proxy from the rule for this site is not available/);
-  await show({ status: "down", label: "Rule proxy", proxied: true, via: "rule" });
+  await show({ status: "blocked", label_kind: "blocked", via: "rule_proxy_missing" });
+  await expect(chip).toHaveAttribute("title", /proxy from the site rule is unavailable/);
+  await show({ status: "down", label: "Rule proxy", label_kind: "proxy", proxied: true, via: "rule" });
   await expect(chip).toHaveClass(/error/);
   await expect(chip.locator(".label")).toHaveText("Rule proxy");
-  await expect(chip).toHaveAttribute("title", /“Rule proxy” from the rule for this site is not responding/);
+  await expect(chip).toHaveAttribute("title", /“Rule proxy” from the site rule is not responding/);
 
   // A local address next to a proxy, and the proxy of one site in a rotation.
   await show({ mode: "fixed", via: "local" });
   await expect(chip.locator(".label")).toHaveText("Direct");
   await expect(chip).toHaveAttribute("title", /Local addresses are reached directly/);
-  await show({ mode: "rotation", label: "Pool 2", proxied: true, via: "site" });
+  await show({ mode: "rotation", label: "Pool 2", label_kind: "proxy", proxied: true, via: "site" });
   await expect(chip.locator(".label")).toHaveText("Pool 2");
   await expect(chip).toHaveAttribute("title", /every site has a proxy of its own/);
   expect(errors).toEqual([]);
@@ -303,7 +329,7 @@ test("notices the host raises by itself: a blocked pop-up, an export with passwo
   await expect(bars).toHaveCount(3);
 
   // The site's name is the page's own choice: shown as text.
-  await expect(bars.nth(0)).toContainText(`Pop-up windows blocked on ${hostile}: 3.`);
+  await expect(bars.nth(0)).toContainText(`Pop-ups blocked on ${hostile} (3)`);
   expect(await page.evaluate(() => window.__pwned)).toBeUndefined();
   await bars.nth(0).getByRole("button", { name: "Open the last one" }).click();
   expect(await page.evaluate(() => window.__mock.last("infobar.action"))).toEqual({ id: 11, action: "open" });
@@ -311,14 +337,14 @@ test("notices the host raises by itself: a blocked pop-up, an export with passwo
   // The export is confirmed here, in the browser's own bar - with the
   // number of proxies and the folder named - and dismissing is a "no".
   await expect(bars.nth(1)).toHaveClass(/danger/);
-  await expect(bars.nth(1)).toContainText("Save 7 proxies together with their passwords");
+  await expect(bars.nth(1)).toContainText("Save 7 proxies with passwords in plain text?");
   await expect(bars.nth(1)).toContainText("C:\\Users\\me\\Downloads");
   await bars.nth(1).locator(".icon-btn").click();
   expect(await page.evaluate(() => window.__mock.last("infobar.action"))).toEqual({ id: 12, action: "dismiss" });
   await bars.nth(1).getByRole("button", { name: "Save with passwords" }).click();
   expect(await page.evaluate(() => window.__mock.last("infobar.action"))).toEqual({ id: 12, action: "export" });
 
-  await expect(bars.nth(2)).toContainText("Ordinary tabs stay empty until Velocity is restarted");
+  await expect(bars.nth(2)).toContainText("ordinary tabs don't load, so nothing goes out directly");
   await bars.nth(2).getByRole("button", { name: "Restart now" }).click();
   expect(await page.evaluate(() => window.__mock.last("infobar.action"))).toEqual({ id: 13, action: "restart" });
   expect(errors).toEqual([]);
@@ -345,7 +371,7 @@ test("state pushed by the host updates the view", async ({ page }) => {
   await expect(page.locator("#btn-star")).toHaveClass(/on/);
   await expect(page.locator("#findbar")).toBeVisible();
   await expect(page.locator("#find-count")).toHaveText("3/12");
-  await expect(page.locator(".infobar")).toContainText("Restore the previous tabs?");
+  await expect(page.locator(".infobar")).toContainText("Restore tabs?");
 
   await page.locator(".infobar .btn.primary").click();
   expect(await page.evaluate(() => window.__mock.last("infobar.action"))).toEqual({ id: 5, action: "restore" });
@@ -465,4 +491,87 @@ test("a page in another language: the bar offers a translation, naming the langu
     await expect(page.locator(".infobar")).toContainText(done);
     expect(errors).toEqual([]);
   }
+});
+
+// ------------------------------------------------------------ crowding --
+
+test("many tabs never cover the new-tab button or the window buttons, and the active one stays in view", async ({ page }) => {
+  const errors = await open(page);
+  for (const [width, count] of [[1280, 24], [1280, 48], [640, 16]]) {
+    await page.setViewportSize({ width, height: 400 });
+    const next = JSON.parse(JSON.stringify(snapshot));
+    next.tabs = Array.from({ length: count }, (_, i) => ({
+      id: 100 + i, title: `Tab with a long title ${i}`, url: `https://s${i}.example/`, loading: false,
+      pinned: i < 2, audible: i % 5 === 0, muted: false, state: "live", context: "default",
+    }));
+    next.active = 100 + count - 3;
+    await page.evaluate((state) => window.__mock.emit("state", state), next);
+    await expect(page.locator(".tab")).toHaveCount(count);
+    const layout = await page.evaluate(() => {
+      const box = (node) => node.getBoundingClientRect();
+      const strip = box(document.getElementById("tabs"));
+      const parts = [];
+      for (const tab of document.querySelectorAll(".tab")) {
+        const t = box(tab);
+        for (const part of tab.querySelectorAll(".tab-icon, .tab-audio, .tab-close")) {
+          if (getComputedStyle(part).display === "none") continue;
+          const p = box(part);
+          if (p.left < t.left - 0.5 || p.right > t.right + 0.5) parts.push(part.className);
+        }
+      }
+      return {
+        strip: [strip.left, strip.right],
+        plus: box(document.getElementById("new-tab")).left,
+        controls: box(document.getElementById("window-controls")).left,
+        active: [box(document.querySelector(".tab.active")).left, box(document.querySelector(".tab.active")).right],
+        parts,
+      };
+    });
+    // Nothing reaches the new-tab button; there is room to drag the window.
+    expect(layout.strip[1]).toBeLessThanOrEqual(layout.plus);
+    expect(layout.controls - layout.plus).toBeGreaterThanOrEqual(28 + 24);
+    // The active tab is in view, and no tab's icon or buttons spill over.
+    expect(layout.active[0]).toBeGreaterThanOrEqual(layout.strip[0] - 0.5);
+    expect(layout.active[1]).toBeLessThanOrEqual(layout.strip[1] + 0.5);
+    expect(layout.parts).toEqual([]);
+  }
+  expect(errors).toEqual([]);
+});
+
+test("toolbar details: grey close buttons on bars, a ring for downloads, one-line toasts, a compact private badge", async ({ page }) => {
+  const errors = await open(page, {}, "theme=dark&accent=violet&lang=ru&frame=custom&platform=windows");
+  const next = JSON.parse(JSON.stringify(snapshot));
+  next.infobars = [{ id: 1, kind: "danger", text_key: "infobar.proxy_down", params: { name: "Frankfurt 1" }, actions: [] }];
+  next.downloads = { active: 1, progress: 0.25 };
+  next.window.private = true;
+  await page.evaluate((state) => window.__mock.emit("state", state), next);
+
+  // Only the leading icon takes the colour of the bar.
+  const colors = await page.locator(".infobar").evaluate((bar) => ({
+    lead: getComputedStyle(bar.querySelector(":scope > .icon")).color,
+    close: getComputedStyle(bar.querySelector(":scope > .icon-btn")).color,
+  }));
+  expect(colors.close).not.toBe(colors.lead);
+
+  // Progress is a variable for the ring, not a painted button.
+  const downloads = page.locator("#btn-downloads");
+  await expect(downloads).toHaveClass(/busy/);
+  expect(await downloads.evaluate((node) => [node.style.getPropertyValue("--dl"), node.style.background])).toEqual(["0.25", ""]);
+
+  // A long toast stays on one line and ends in an ellipsis; a failed
+  // download names its file.
+  await page.evaluate(() => window.__mock.emit("toast", { kind: "danger", text_key: "toast.download_failed", params: { name: "VirtualBox-7.1.4-165100-Win.exe" } }));
+  await expect(page.locator("#toast")).toHaveText("Не удалось скачать «VirtualBox-7.1.4-165100-Win.exe»");
+  await page.evaluate(() => window.__mock.emit("toast", { kind: "ok", text_key: "toast.export_saved", params: { count: 3, file: "velocity-proxies-2026-11-29-with-a-very-long-name-that-does-not-fit-anywhere-at-all.json" } }));
+  const toast = await page.locator("#toast > span").evaluate((node) => ({ height: node.getBoundingClientRect().height, wraps: node.scrollWidth > node.clientWidth }));
+  expect(toast.height).toBeLessThan(24);
+  expect(toast.wraps).toBe(true);
+
+  // The private badge never wraps; in a narrow window it is its icon.
+  const badge = page.locator("#private-badge");
+  await expect(badge).toHaveAttribute("title", "Приватное окно");
+  expect(await badge.evaluate((node) => node.getBoundingClientRect().height)).toBeLessThanOrEqual(34);
+  await page.setViewportSize({ width: 800, height: 400 });
+  await expect(badge.locator("span")).toBeHidden();
+  expect(errors).toEqual([]);
 });
