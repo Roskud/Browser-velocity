@@ -75,7 +75,18 @@ const PAGE3: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>V
 /// has a link that opens one when the user clicks it.
 const POPUP_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Velocity Popup Page</title></head>
 <body><a href="/page3" target="_blank" style="position:fixed;left:0;top:0;right:0;height:40%;display:block">opens a new tab when clicked</a>
-<script>window.open("/page2");</script></body></html>"#;
+<script>window.open("/page2");</script>
+<script>requestAnimationFrame(function () { requestAnimationFrame(function () { setTimeout(function () { document.title += " (painted)"; }, 50); }); });</script></body></html>"#;
+
+/// What a page the self-test clicks into appends to its title once it has
+/// been on screen for a frame. The engine drops mouse input sent to a
+/// document that has not painted yet (so that nobody clicks on what they
+/// cannot see), and "the page has loaded" comes before its first paint: a
+/// click sent then is simply lost. So the test clicks only into a page whose
+/// title says this - and repeats a click that still got no answer.
+const PAINTED: &str = " (painted)";
+/// How long a click may go unanswered before it is repeated.
+const CLICK_PATIENCE: Duration = Duration::from_millis(2000);
 
 fn hostile_page(internal_url: &str) -> String {
     format!(
@@ -174,7 +185,7 @@ const MENU_PAGE_TITLE: &str = "Velocity Menu Page ";
 /// document is on screen" can be told from "the reload has not begun yet".
 fn menu_page(load: usize) -> String {
     format!(
-        "<!doctype html><html><head><title>{MENU_PAGE_TITLE}{load}</title></head><body><a href=\"/page2\" style=\"position:fixed;left:0;top:0;right:0;height:40%;display:block\">a link across the top</a></body></html>"
+        "<!doctype html><html><head><title>{MENU_PAGE_TITLE}{load}</title></head><body><a href=\"/page2\" style=\"position:fixed;left:0;top:0;right:0;height:40%;display:block\">a link across the top</a><script>requestAnimationFrame(function () {{ requestAnimationFrame(function () {{ setTimeout(function () {{ document.title += \"{PAINTED}\"; }}, 50); }}); }});</script></body></html>"
     )
 }
 const BLOCKED_HOST: &str = "tracker.localhost";
@@ -363,6 +374,12 @@ pub struct SelfTest {
     menu_phase: u8,
     menu_shape: (usize, usize),
     menu_load: usize,
+    /// Right clicks the page-menu step has sent, and when the last one went.
+    menu_clicks: u32,
+    menu_clicked: Option<Instant>,
+    /// When the popup step clicked the link, and how often.
+    popup_clicked: Option<Instant>,
+    popup_clicks: u32,
     /// Number of the last toolbar state sent before the layout step changed
     /// a setting.
     layout_rev: u64,
@@ -649,6 +666,10 @@ impl SelfTest {
             menu_phase: 0,
             menu_shape: (0, 0),
             menu_load: 0,
+            menu_clicks: 0,
+            menu_clicked: None,
+            popup_clicked: None,
+            popup_clicks: 0,
             layout_rev: 0,
             blocking_phase: 0,
             blocking_under_catch_all: false,
@@ -1342,11 +1363,14 @@ fn step_page_menu(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     };
     if first {
         test.menu_phase = 1;
+        test.menu_clicks = 0;
+        test.menu_clicked = None;
         test.tab_count = win.strip.len();
         win.navigate_display(core, tab_id, &url, true, false);
         return Poll::Pending;
     }
-    // Which load of the page the tab shows, once it has finished loading.
+    // Which load of the page the tab shows, once it has finished loading
+    // and has painted.
     let shown = win
         .strip
         .get(tab_id)
@@ -1354,6 +1378,7 @@ fn step_page_menu(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         .and_then(|tab| {
             tab.title
                 .strip_prefix(MENU_PAGE_TITLE)?
+                .strip_suffix(PAINTED)?
                 .parse::<usize>()
                 .ok()
         });
@@ -1377,8 +1402,9 @@ fn step_page_menu(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             .unwrap_or_default()
     };
     test.progress = Some(format!(
-        "phase {}; load on screen: {shown:?}; tab: {:?}; popup: {:?}; menu: {:?}; requests for the page: {}; tabs: {}",
+        "phase {}; clicks sent: {}; load on screen: {shown:?}; tab: {:?}; popup: {:?}; menu: {:?}; requests for the page: {}; tabs: {}",
         test.menu_phase,
+        test.menu_clicks,
         win.strip
             .get(tab_id)
             .map(|tab| (tab.url.clone(), tab.title.clone(), tab.loading)),
@@ -1396,6 +1422,8 @@ fn step_page_menu(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             if !click(win, false) {
                 return Poll::Fail("the right click could not be sent".into());
             }
+            test.menu_clicks += 1;
+            test.menu_clicked = Some(Instant::now());
             test.menu_phase = 2;
             Poll::Pending
         }
@@ -1403,6 +1431,19 @@ fn step_page_menu(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         // there, and the engine's "refresh" among its entries. Use it.
         2 => {
             let Some((own, rows)) = menu_open(win) else {
+                // No menu yet. A click the engine dropped gets no answer at
+                // all, so after a while the click is repeated.
+                if test
+                    .menu_clicked
+                    .is_some_and(|at| at.elapsed() > CLICK_PATIENCE)
+                    && shown.is_some()
+                {
+                    if !click(win, false) {
+                        return Poll::Fail("the right click could not be repeated".into());
+                    }
+                    test.menu_clicks += 1;
+                    test.menu_clicked = Some(Instant::now());
+                }
                 return Poll::Pending;
             };
             let reload = win.page_menu().and_then(|menu| {
@@ -1441,12 +1482,25 @@ fn step_page_menu(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             if !click(win, true) {
                 return Poll::Fail("the second right click could not be sent".into());
             }
+            test.menu_clicks += 1;
+            test.menu_clicked = Some(Instant::now());
             test.menu_phase = 4;
             Poll::Pending
         }
         // The menu of the link: the browser's own entries come first.
         4 => {
             let Some((own, _)) = menu_open(win) else {
+                if test
+                    .menu_clicked
+                    .is_some_and(|at| at.elapsed() > CLICK_PATIENCE)
+                    && shown.is_some()
+                {
+                    if !click(win, true) {
+                        return Poll::Fail("the second right click could not be repeated".into());
+                    }
+                    test.menu_clicks += 1;
+                    test.menu_clicked = Some(Instant::now());
+                }
                 return Poll::Pending;
             };
             let offers_new_tab = win.page_menu().is_some_and(|menu| {
@@ -1485,8 +1539,14 @@ fn step_page_menu(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             }
             win.close_tab(core, opened.0);
             let (own, rows) = test.menu_shape;
+            let repeated = match test.menu_clicks {
+                0..=2 => String::new(),
+                clicks => format!(
+                    " ({clicks} clicks were sent for the two menus: the engine left the others unanswered)"
+                ),
+            };
             Poll::Pass(format!(
-                "a right click opened the browser's own menu: on the page, {rows} rows of the engine's, and its refresh reloaded the page; on a link, {own} entries of the browser's first, and \"open link in new tab\" opened it in a background tab"
+                "a right click opened the browser's own menu: on the page, {rows} rows of the engine's, and its refresh reloaded the page; on a link, {own} entries of the browser's first, and \"open link in new tab\" opened it in a background tab{repeated}"
             ))
         }
     }
@@ -1512,14 +1572,22 @@ fn step_popups(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     };
     if first {
         test.popup_phase = 1;
+        test.popup_clicks = 0;
+        test.popup_clicked = None;
         test.tab_count = win.strip.len();
         win.navigate_display(core, tab_id, &url, true, false);
         return Poll::Pending;
     }
-    let loaded = win
-        .strip
-        .get(tab_id)
-        .is_some_and(|tab| !tab.loading && tab.title == "Velocity Popup Page");
+    // Loaded, and painted: only then does the engine take a click.
+    let loaded = win.strip.get(tab_id).is_some_and(|tab| {
+        !tab.loading && tab.title.strip_suffix(PAINTED) == Some("Velocity Popup Page")
+    });
+    // A click on the link, as the user would.
+    let click = |win: &BrowserWindow| {
+        let page_height = (win.logical_size().1 - win.chrome_height()).max(100.0);
+        win.view(tab_id)
+            .is_some_and(|view| view.synthetic_left_click(80.0, page_height * 0.2))
+    };
     let notice = win
         .infobars
         .iter()
@@ -1527,8 +1595,8 @@ fn step_popups(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         .map(|bar| bar.params.clone());
     let urls: Vec<String> = win.strip.tabs().iter().map(|tab| tab.url.clone()).collect();
     test.progress = Some(format!(
-        "phase {}; page loaded: {loaded}; notice: {notice:?}; tabs: {urls:?}",
-        test.popup_phase
+        "phase {}; clicks sent: {}; page loaded and painted: {loaded}; notice: {notice:?}; tabs: {urls:?}",
+        test.popup_phase, test.popup_clicks
     ));
     if urls.contains(&unasked) {
         return Poll::Fail("the window the page opened by itself became a tab".into());
@@ -1548,14 +1616,11 @@ fn step_popups(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             if notice["count"] != 1 || notice["site"] != "127.0.0.1" {
                 return Poll::Fail(format!("the notice says {notice}"));
             }
-            // Now a click on the link, as the user would.
-            let page_height = (win.logical_size().1 - win.chrome_height()).max(100.0);
-            let sent = win
-                .view(tab_id)
-                .is_some_and(|view| view.synthetic_left_click(80.0, page_height * 0.2));
-            if !sent {
+            if !click(win) {
                 return Poll::Fail("the click could not be sent".into());
             }
+            test.popup_clicks += 1;
+            test.popup_clicked = Some(Instant::now());
             test.popup_phase = 2;
             Poll::Pending
         }
@@ -1568,6 +1633,18 @@ fn step_popups(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                 .find(|tab| tab.id != tab_id && tab.url == clicked)
                 .map(|tab| (tab.id, tab.loading, tab.title.clone()))
             else {
+                // A click the engine dropped gets no answer; repeat it.
+                if test
+                    .popup_clicked
+                    .is_some_and(|at| at.elapsed() > CLICK_PATIENCE)
+                    && loaded
+                {
+                    if !click(win) {
+                        return Poll::Fail("the click could not be repeated".into());
+                    }
+                    test.popup_clicks += 1;
+                    test.popup_clicked = Some(Instant::now());
+                }
                 return Poll::Pending;
             };
             if opened.1 || opened.2 != "Velocity Test Page 3" {
@@ -1587,10 +1664,15 @@ fn step_popups(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             if win.strip.len() != test.tab_count || notice.is_some() {
                 return Poll::Pending;
             }
-            Poll::Pass(
-                "a window the page opened by itself was not opened and the user was told; a link the user clicked opened in a new tab"
-                    .into(),
-            )
+            let repeated = match test.popup_clicks {
+                0 | 1 => String::new(),
+                clicks => {
+                    format!(" (after {clicks} clicks: the engine left the others unanswered)")
+                }
+            };
+            Poll::Pass(format!(
+                "a window the page opened by itself was not opened and the user was told; a link the user clicked opened in a new tab{repeated}"
+            ))
         }
     }
 }
