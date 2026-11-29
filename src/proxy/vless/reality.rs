@@ -367,6 +367,12 @@ impl SecureRandom for Scripted {
 pub(super) struct Hybrid;
 pub(super) static HYBRID: Hybrid = Hybrid;
 
+/// The hybrid key exchange, for a TLS endpoint that wants to offer or
+/// accept it (the interoperability test's stand-in website does).
+pub fn hybrid_key_exchange() -> &'static dyn SupportedKxGroup {
+    &HYBRID
+}
+
 impl SupportedKxGroup for Hybrid {
     fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, rustls::Error> {
         let scripted = SCRIPT.with(|slot| slot.borrow_mut().as_mut()?.key_share.take());
@@ -897,5 +903,94 @@ mod tests {
         // Garbage.
         assert!(verify(&CertificateDer::from(vec![0x30, 0x03, 0x01, 0x02, 0x03])).is_err());
         assert!(verify(&CertificateDer::from(Vec::new())).is_err());
+    }
+    /// The throw-away certificate exactly as the reference server builds
+    /// it (a bare template: serial number zero, no names, the year 1 for
+    /// both dates), for the Ed25519 key with the seed `0x21 * 32` and with
+    /// the proof for the auth key `0x11 * 32` in place of the signature.
+    const REFERENCE_CERTIFICATE: &str = "3081af3063a003020102020100300506032b657030003022180f30303031303130313030303030305a180f30303031303130313030303030305a3000302a300506032b6570032100884b8857f4eaa1613c61504db34d4beaf346517a0e31de3cddd4d9b4201d9d0b300506032b65700341005d001bf4f403f51f8f33aeb0144a0a35aab9b811594fe96d4d7543acb451f4a32a8c94c4878d16638f686ec9197384f03aaaf3e5509ce446c7fc4a6e7be66754";
+
+    fn unhex(text: &str) -> Vec<u8> {
+        (0..text.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&text[at..at + 2], 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn the_certificate_of_the_reference_server_is_accepted() {
+        let certificate = CertificateDer::from(unhex(REFERENCE_CERTIFICATE));
+        let name = ServerName::try_from("www.example.com").unwrap();
+        let verifier = |auth_key: [u8; 32]| Verifier {
+            auth_key,
+            algorithms: provider().signature_verification_algorithms,
+        };
+        assert!(verifier([0x11; 32])
+            .verify_server_cert(&certificate, &[], &name, &[], UnixTime::now())
+            .is_ok());
+        assert!(verifier([0x12; 32])
+            .verify_server_cert(&certificate, &[], &name, &[], UnixTime::now())
+            .is_err());
+
+        // And a whole handshake with a server that presents it and signs
+        // with its key: the TLS library has to read this certificate to
+        // check the handshake's signature.
+        let mut key = unhex("302e020100300506032b657004220420");
+        key.extend_from_slice(&[0x21; 32]);
+        let key = rustls::pki_types::PrivateKeyDer::try_from(key).unwrap();
+        let server_config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![certificate.clone()], key)
+        .expect("the server's library reads the certificate");
+        for (auth_key, accepted) in [([0x11u8; 32], true), ([0x12u8; 32], false)] {
+            let mut client =
+                ClientConnection::new(Arc::new(client_config(auth_key)), name.clone()).unwrap();
+            let mut server =
+                rustls::ServerConnection::new(Arc::new(server_config.clone())).unwrap();
+            let mut outcome = Ok(());
+            for _ in 0..10 {
+                let mut wire = Vec::new();
+                while client.wants_write() {
+                    client.write_tls(&mut wire).unwrap();
+                }
+                if !wire.is_empty() {
+                    server.read_tls(&mut &wire[..]).unwrap();
+                    if server.process_new_packets().is_err() {
+                        break;
+                    }
+                }
+                let mut wire = Vec::new();
+                while server.wants_write() {
+                    server.write_tls(&mut wire).unwrap();
+                }
+                if !wire.is_empty() {
+                    let mut rest = &wire[..];
+                    while !rest.is_empty() {
+                        client.read_tls(&mut rest).unwrap();
+                        if let Err(err) = client.process_new_packets() {
+                            outcome = Err(err);
+                            break;
+                        }
+                    }
+                }
+                if outcome.is_err() || !(client.is_handshaking() || server.is_handshaking()) {
+                    break;
+                }
+            }
+            if accepted {
+                assert_eq!(outcome, Ok(()), "the handshake failed");
+                assert!(!client.is_handshaking(), "the handshake did not complete");
+                assert_eq!(client.protocol_version(), Some(ProtocolVersion::TLSv1_3));
+            } else {
+                assert!(
+                    outcome.is_err(),
+                    "a proof for another connection was accepted"
+                );
+            }
+        }
     }
 }

@@ -59,6 +59,21 @@ use crate::proxy::upstream::{
     TlsSettings,
 };
 
+/// How many directions of connections have left their outer connection
+/// since the browser started: the browser's and the servers'.
+static SENDING_LEFT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static RECEIVING_LEFT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How often the Vision flow has passed inner TLS outside the outer
+/// connection so far: `(directions of the browser, directions of servers)`.
+/// A diagnostic figure; the interoperability test reads it.
+pub fn direct_switches() -> (u64, u64) {
+    (
+        SENDING_LEFT.load(Ordering::Relaxed),
+        RECEIVING_LEFT.load(Ordering::Relaxed),
+    )
+}
+
 /// How long the request waits for the browser's first bytes, so that the
 /// two travel together.
 const FIRST_BYTES_WAIT: Duration = Duration::from_millis(500);
@@ -358,10 +373,21 @@ impl Link {
                 socket.write_all(&records).await
             }
             (_, Via::Socket) => {
-                self.sending_direct.store(true, Ordering::Relaxed);
+                if !self.sending_direct.swap(true, Ordering::Relaxed) {
+                    SENDING_LEFT.fetch_add(1, Ordering::Relaxed);
+                    tracing::debug!("the sending direction left the outer connection");
+                }
                 socket.write_all(bytes).await
             }
             (None, Via::Outer) => socket.write_all(bytes).await,
+        }
+    }
+
+    /// The peer said that its bytes now come outside the outer connection.
+    fn note_receiving_direct(&self) {
+        if !self.receiving_direct.swap(true, Ordering::Relaxed) {
+            RECEIVING_LEFT.fetch_add(1, Ordering::Relaxed);
+            tracing::debug!("the receiving direction left the outer connection");
         }
     }
 
@@ -541,7 +567,7 @@ pub(super) async fn downlink(
     if !first.is_empty() && absorb(link, &mut header, &mut unpadder, &first, &mut out)? {
         out.append(&mut inbound);
         direct = true;
-        link.receiving_direct.store(true, Ordering::Relaxed);
+        link.note_receiving_direct();
     }
     if !out.is_empty() {
         app.write_all(&out).await?;
@@ -564,7 +590,7 @@ pub(super) async fn downlink(
                     // else was read is content already.
                     out.append(&mut inbound);
                     direct = true;
-                    link.receiving_direct.store(true, Ordering::Relaxed);
+                    link.note_receiving_direct();
                     break;
                 }
                 if closed {
