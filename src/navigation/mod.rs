@@ -262,9 +262,9 @@ mod tests {
         for pair in tld_data::TLDS.windows(2) {
             assert!(pair[0] < pair[1], "{} !< {}", pair[0], pair[1]);
         }
-        assert!(tld_data::TLDS
-            .iter()
-            .all(|t| t.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')));
+        assert!(tld_data::TLDS.iter().all(|t| t
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')));
     }
 
     #[test]
@@ -332,7 +332,10 @@ mod tests {
             origin_of("https://example.com:8443/x").as_deref(),
             Some("https://example.com:8443")
         );
-        assert_eq!(origin_of("https://example.com/").as_deref(), Some("https://example.com"));
+        assert_eq!(
+            origin_of("https://example.com/").as_deref(),
+            Some("https://example.com")
+        );
         assert_eq!(origin_of("file:///x"), None);
     }
 

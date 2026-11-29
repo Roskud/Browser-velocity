@@ -99,18 +99,36 @@ mod tests {
 
     #[test]
     fn fresh_tabs_are_kept() {
-        assert_eq!(decide(POLICY, &live_tab(), idle(), 5 * MIN), LifecycleAction::Keep);
+        assert_eq!(
+            decide(POLICY, &live_tab(), idle(), 5 * MIN),
+            LifecycleAction::Keep
+        );
     }
 
     #[test]
     fn idle_tabs_sleep_then_discard() {
-        assert_eq!(decide(POLICY, &live_tab(), idle(), 15 * MIN), LifecycleAction::Sleep);
-        assert_eq!(decide(POLICY, &live_tab(), idle(), 119 * MIN), LifecycleAction::Sleep);
-        assert_eq!(decide(POLICY, &live_tab(), idle(), 120 * MIN), LifecycleAction::Discard);
+        assert_eq!(
+            decide(POLICY, &live_tab(), idle(), 15 * MIN),
+            LifecycleAction::Sleep
+        );
+        assert_eq!(
+            decide(POLICY, &live_tab(), idle(), 119 * MIN),
+            LifecycleAction::Sleep
+        );
+        assert_eq!(
+            decide(POLICY, &live_tab(), idle(), 120 * MIN),
+            LifecycleAction::Discard
+        );
         let mut sleeping = live_tab();
         sleeping.state = TabState::Sleeping;
-        assert_eq!(decide(POLICY, &sleeping, idle(), 60 * MIN), LifecycleAction::Keep);
-        assert_eq!(decide(POLICY, &sleeping, idle(), 121 * MIN), LifecycleAction::Discard);
+        assert_eq!(
+            decide(POLICY, &sleeping, idle(), 60 * MIN),
+            LifecycleAction::Keep
+        );
+        assert_eq!(
+            decide(POLICY, &sleeping, idle(), 121 * MIN),
+            LifecycleAction::Discard
+        );
     }
 
     #[test]
@@ -120,40 +138,64 @@ mod tests {
             is_active: true,
             ..Default::default()
         };
-        assert_eq!(decide(POLICY, &live_tab(), active, far_future), LifecycleAction::Keep);
+        assert_eq!(
+            decide(POLICY, &live_tab(), active, far_future),
+            LifecycleAction::Keep
+        );
 
         let downloading = TabActivity {
             has_active_download: true,
             ..Default::default()
         };
-        assert_eq!(decide(POLICY, &live_tab(), downloading, far_future), LifecycleAction::Keep);
+        assert_eq!(
+            decide(POLICY, &live_tab(), downloading, far_future),
+            LifecycleAction::Keep
+        );
 
         let capturing = TabActivity {
             is_capturing: true,
             ..Default::default()
         };
-        assert_eq!(decide(POLICY, &live_tab(), capturing, far_future), LifecycleAction::Keep);
+        assert_eq!(
+            decide(POLICY, &live_tab(), capturing, far_future),
+            LifecycleAction::Keep
+        );
 
         let mut audible = live_tab();
         audible.audible = true;
-        assert_eq!(decide(POLICY, &audible, idle(), far_future), LifecycleAction::Keep);
+        assert_eq!(
+            decide(POLICY, &audible, idle(), far_future),
+            LifecycleAction::Keep
+        );
 
         let mut pinned = live_tab();
         pinned.pinned = true;
-        assert_eq!(decide(POLICY, &pinned, idle(), far_future), LifecycleAction::Keep);
+        assert_eq!(
+            decide(POLICY, &pinned, idle(), far_future),
+            LifecycleAction::Keep
+        );
 
         let mut loading = live_tab();
         loading.loading = true;
-        assert_eq!(decide(POLICY, &loading, idle(), far_future), LifecycleAction::Keep);
+        assert_eq!(
+            decide(POLICY, &loading, idle(), far_future),
+            LifecycleAction::Keep
+        );
     }
 
     #[test]
     fn unloaded_and_crashed_tabs_have_nothing_to_free() {
         let mut tab = live_tab();
         tab.state = TabState::Unloaded;
-        assert_eq!(decide(POLICY, &tab, idle(), 10_000 * MIN), LifecycleAction::Keep);
+        assert_eq!(
+            decide(POLICY, &tab, idle(), 10_000 * MIN),
+            LifecycleAction::Keep
+        );
         tab.state = TabState::Crashed;
-        assert_eq!(decide(POLICY, &tab, idle(), 10_000 * MIN), LifecycleAction::Keep);
+        assert_eq!(
+            decide(POLICY, &tab, idle(), 10_000 * MIN),
+            LifecycleAction::Keep
+        );
     }
 
     #[test]
@@ -162,18 +204,30 @@ mod tests {
             sleep_minutes: 0,
             discard_minutes: 0,
         };
-        assert_eq!(decide(never, &live_tab(), idle(), 10_000 * MIN), LifecycleAction::Keep);
+        assert_eq!(
+            decide(never, &live_tab(), idle(), 10_000 * MIN),
+            LifecycleAction::Keep
+        );
         let sleep_only = LifecyclePolicy {
             sleep_minutes: 5,
             discard_minutes: 0,
         };
-        assert_eq!(decide(sleep_only, &live_tab(), idle(), 10_000 * MIN), LifecycleAction::Sleep);
+        assert_eq!(
+            decide(sleep_only, &live_tab(), idle(), 10_000 * MIN),
+            LifecycleAction::Sleep
+        );
         let discard_only = LifecyclePolicy {
             sleep_minutes: 0,
             discard_minutes: 30,
         };
-        assert_eq!(decide(discard_only, &live_tab(), idle(), 29 * MIN), LifecycleAction::Keep);
-        assert_eq!(decide(discard_only, &live_tab(), idle(), 30 * MIN), LifecycleAction::Discard);
+        assert_eq!(
+            decide(discard_only, &live_tab(), idle(), 29 * MIN),
+            LifecycleAction::Keep
+        );
+        assert_eq!(
+            decide(discard_only, &live_tab(), idle(), 30 * MIN),
+            LifecycleAction::Discard
+        );
     }
 
     #[test]

@@ -290,7 +290,10 @@ mod tests {
     fn memory_vault_roundtrip() {
         let vault = MemoryVault::new();
         let blob = vault.protect(&Secret::new("pässword ✓")).unwrap();
-        assert!(!blob.windows(4).any(|w| w == b"p\xc3\xa4s"), "blob must not contain the secret");
+        assert!(
+            !blob.windows(4).any(|w| w == b"p\xc3\xa4s"),
+            "blob must not contain the secret"
+        );
         assert_eq!(vault.unprotect(&blob).unwrap().expose(), "pässword ✓");
         assert!(!vault.is_persistent());
     }
@@ -301,7 +304,10 @@ mod tests {
         let b = MemoryVault::new();
         let blob = a.protect(&Secret::new("x")).unwrap();
         assert_eq!(b.unprotect(&blob), Err(VaultError::Unavailable));
-        assert_eq!(a.unprotect(b"VDP1\x01\x02\x03"), Err(VaultError::Unavailable));
+        assert_eq!(
+            a.unprotect(b"VDP1\x01\x02\x03"),
+            Err(VaultError::Unavailable)
+        );
         assert_eq!(a.unprotect(b""), Err(VaultError::Unavailable));
         let mut tampered = blob.clone();
         tampered[15] ^= 0xff;

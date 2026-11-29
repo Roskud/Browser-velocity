@@ -87,14 +87,96 @@ pub struct Download {
 /// File extensions that execute code (or configure the system) when opened
 /// on Windows.
 const EXECUTABLE_EXTENSIONS: &[&str] = &[
-    "exe", "msi", "msp", "mst", "msix", "msixbundle", "appx", "appxbundle", "appinstaller", "com",
-    "scr", "pif", "cpl", "bat", "cmd", "ps1", "psm1", "psd1", "ps1xml", "vbs", "vbe", "vb", "js",
-    "jse", "ws", "wsf", "wsc", "wsh", "hta", "jar", "jnlp", "lnk", "url", "scf", "inf", "ins",
-    "isp", "reg", "msc", "msh", "msh1", "msh2", "mshxml", "application", "gadget", "dll", "ocx",
-    "sys", "drv", "chm", "hlp", "iso", "img", "vhd", "vhdx", "settingcontent-ms", "website",
-    "docm", "dotm", "xlsm", "xltm", "xlam", "pptm", "potm", "ppam", "ppsm", "sldm", "py", "pyw",
-    "rb", "pl", "sh", "apk", "deb", "rpm", "action", "workflow", "library-ms", "search-ms",
-    "diagcab", "diagcfg", "diagpkg", "cab", "xll", "wll", "xbap", "ade", "adp", "mde", "accde",
+    "exe",
+    "msi",
+    "msp",
+    "mst",
+    "msix",
+    "msixbundle",
+    "appx",
+    "appxbundle",
+    "appinstaller",
+    "com",
+    "scr",
+    "pif",
+    "cpl",
+    "bat",
+    "cmd",
+    "ps1",
+    "psm1",
+    "psd1",
+    "ps1xml",
+    "vbs",
+    "vbe",
+    "vb",
+    "js",
+    "jse",
+    "ws",
+    "wsf",
+    "wsc",
+    "wsh",
+    "hta",
+    "jar",
+    "jnlp",
+    "lnk",
+    "url",
+    "scf",
+    "inf",
+    "ins",
+    "isp",
+    "reg",
+    "msc",
+    "msh",
+    "msh1",
+    "msh2",
+    "mshxml",
+    "application",
+    "gadget",
+    "dll",
+    "ocx",
+    "sys",
+    "drv",
+    "chm",
+    "hlp",
+    "iso",
+    "img",
+    "vhd",
+    "vhdx",
+    "settingcontent-ms",
+    "website",
+    "docm",
+    "dotm",
+    "xlsm",
+    "xltm",
+    "xlam",
+    "pptm",
+    "potm",
+    "ppam",
+    "ppsm",
+    "sldm",
+    "py",
+    "pyw",
+    "rb",
+    "pl",
+    "sh",
+    "apk",
+    "deb",
+    "rpm",
+    "action",
+    "workflow",
+    "library-ms",
+    "search-ms",
+    "diagcab",
+    "diagcfg",
+    "diagpkg",
+    "cab",
+    "xll",
+    "wll",
+    "xbap",
+    "ade",
+    "adp",
+    "mde",
+    "accde",
 ];
 
 /// Classifies a file by its (final) extension.
@@ -293,14 +375,18 @@ pub fn get(conn: &Connection, id: i64) -> Result<Option<Download>> {
 
 /// Downloads, newest first, optionally filtered by URL/path substring.
 pub fn list(conn: &Connection, text: &str, limit: u32, offset: u32) -> Result<Vec<Download>> {
-    let pattern = format!("%{}%", crate::history::escape_like(&text.trim().to_lowercase()));
+    let pattern = format!(
+        "%{}%",
+        crate::history::escape_like(&text.trim().to_lowercase())
+    );
     let mut stmt = conn.prepare_cached(&format!(
         "SELECT {COLUMNS} FROM downloads
          WHERE lower(url) LIKE ?1 ESCAPE '\\' OR lower(path) LIKE ?1 ESCAPE '\\'
          ORDER BY started_at DESC, id DESC LIMIT ?2 OFFSET ?3"
     ))?;
     let rows = stmt.query_map(params![pattern, limit.min(1000), offset], row_to_download)?;
-    rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(Into::into)
 }
 
 /// Removes an entry from the list (the file on disk is left alone).
@@ -392,9 +478,15 @@ mod tests {
     fn filename_sanitizing() {
         assert_eq!(sanitize_filename("report.pdf"), "report.pdf");
         assert_eq!(sanitize_filename("../../etc/passwd"), "passwd");
-        assert_eq!(sanitize_filename("..\\..\\Windows\\system32\\evil.dll"), "evil.dll");
+        assert_eq!(
+            sanitize_filename("..\\..\\Windows\\system32\\evil.dll"),
+            "evil.dll"
+        );
         assert_eq!(sanitize_filename("C:\\autoexec.bat"), "autoexec.bat");
-        assert_eq!(sanitize_filename("a<b>c:d\"e|f?g*h.txt"), "a_b_c_d_e_f_g_h.txt");
+        assert_eq!(
+            sanitize_filename("a<b>c:d\"e|f?g*h.txt"),
+            "a_b_c_d_e_f_g_h.txt"
+        );
         assert_eq!(sanitize_filename("name.txt. . ."), "name.txt");
         assert_eq!(sanitize_filename("   "), "download");
         assert_eq!(sanitize_filename(""), "download");
@@ -424,25 +516,49 @@ mod tests {
     #[test]
     fn unique_paths() {
         let dir = Path::new("/downloads");
-        let taken = ["/downloads/a.txt", "/downloads/a (1).txt", "/downloads/noext"];
+        let taken = [
+            "/downloads/a.txt",
+            "/downloads/a (1).txt",
+            "/downloads/noext",
+        ];
         let exists = |p: &Path| taken.contains(&p.to_string_lossy().replace('\\', "/").as_str());
         assert_eq!(unique_path(dir, "b.txt", exists), dir.join("b.txt"));
         assert_eq!(unique_path(dir, "a.txt", exists), dir.join("a (2).txt"));
         assert_eq!(unique_path(dir, "noext", exists), dir.join("noext (1)"));
-        assert_eq!(unique_path(dir, "../../a.txt", exists), dir.join("a (2).txt"));
+        assert_eq!(
+            unique_path(dir, "../../a.txt", exists),
+            dir.join("a (2).txt")
+        );
     }
 
     #[test]
     fn lifecycle_in_database() {
         let conn = conn();
-        let id = insert(&conn, "https://example.com/file.zip", "/d/file.zip", "application/zip", 1000).unwrap();
+        let id = insert(
+            &conn,
+            "https://example.com/file.zip",
+            "/d/file.zip",
+            "application/zip",
+            1000,
+        )
+        .unwrap();
         assert_eq!(active_count(&conn).unwrap(), 1);
         update_progress(&conn, id, 400, 1000, DownloadState::InProgress).unwrap();
         let d = get(&conn, id).unwrap().unwrap();
-        assert_eq!((d.received_bytes, d.state), (400, DownloadState::InProgress));
+        assert_eq!(
+            (d.received_bytes, d.state),
+            (400, DownloadState::InProgress)
+        );
         assert_eq!(open_decision(&d), OpenDecision::Refuse);
 
-        finish(&conn, id, DownloadState::Completed, Some("/d/file (1).zip"), None).unwrap();
+        finish(
+            &conn,
+            id,
+            DownloadState::Completed,
+            Some("/d/file (1).zip"),
+            None,
+        )
+        .unwrap();
         let d = get(&conn, id).unwrap().unwrap();
         assert_eq!(d.state, DownloadState::Completed);
         assert_eq!(d.received_bytes, 1000);
@@ -455,14 +571,25 @@ mod tests {
     #[test]
     fn executables_need_confirmation() {
         let conn = conn();
-        let id = insert(&conn, "https://example.com/setup.exe", "/d/setup.exe", "", -1).unwrap();
+        let id = insert(
+            &conn,
+            "https://example.com/setup.exe",
+            "/d/setup.exe",
+            "",
+            -1,
+        )
+        .unwrap();
         finish(&conn, id, DownloadState::Completed, None, None).unwrap();
         let d = get(&conn, id).unwrap().unwrap();
         assert_eq!(d.danger, Danger::Executable);
         assert_eq!(open_decision(&d), OpenDecision::Confirm);
         // Even if the stored danger column were tampered with, the path decides.
-        conn.execute("UPDATE downloads SET danger = 'safe'", []).unwrap();
-        assert_eq!(open_decision(&get(&conn, id).unwrap().unwrap()), OpenDecision::Confirm);
+        conn.execute("UPDATE downloads SET danger = 'safe'", [])
+            .unwrap();
+        assert_eq!(
+            open_decision(&get(&conn, id).unwrap().unwrap()),
+            OpenDecision::Confirm
+        );
     }
 
     #[test]
@@ -473,9 +600,15 @@ mod tests {
         let b = insert(&conn, "https://example.com/b.txt", "/d/b.txt", "", -1).unwrap();
         finish(&conn, b, DownloadState::Cancelled, None, None).unwrap();
         for id in [a, b] {
-            assert_eq!(open_decision(&get(&conn, id).unwrap().unwrap()), OpenDecision::Refuse);
+            assert_eq!(
+                open_decision(&get(&conn, id).unwrap().unwrap()),
+                OpenDecision::Refuse
+            );
         }
-        assert_eq!(get(&conn, a).unwrap().unwrap().error.as_deref(), Some("network"));
+        assert_eq!(
+            get(&conn, a).unwrap().unwrap().error.as_deref(),
+            Some("network")
+        );
     }
 
     #[test]
@@ -486,20 +619,41 @@ mod tests {
         finish(&conn, done, DownloadState::Completed, None, None).unwrap();
         assert_eq!(mark_stale_interrupted(&conn).unwrap(), 1);
         let all = list(&conn, "", 10, 0).unwrap();
-        assert_eq!(all.iter().filter(|d| d.state == DownloadState::Interrupted).count(), 1);
-        assert_eq!(all.iter().filter(|d| d.state == DownloadState::Completed).count(), 1);
+        assert_eq!(
+            all.iter()
+                .filter(|d| d.state == DownloadState::Interrupted)
+                .count(),
+            1
+        );
+        assert_eq!(
+            all.iter()
+                .filter(|d| d.state == DownloadState::Completed)
+                .count(),
+            1
+        );
     }
 
     #[test]
     fn list_filter_remove_clear() {
         let conn = conn();
-        let a = insert(&conn, "https://example.com/Report.PDF", "/d/Report.PDF", "", -1).unwrap();
+        let a = insert(
+            &conn,
+            "https://example.com/Report.PDF",
+            "/d/Report.PDF",
+            "",
+            -1,
+        )
+        .unwrap();
         let b = insert(&conn, "https://other.example/x.zip", "/d/x.zip", "", -1).unwrap();
         finish(&conn, a, DownloadState::Completed, None, None).unwrap();
         assert_eq!(list(&conn, "report", 10, 0).unwrap().len(), 1);
         assert_eq!(list(&conn, "", 10, 0).unwrap().len(), 2);
         assert_eq!(list(&conn, "", 1, 1).unwrap().len(), 1);
-        assert_eq!(clear_finished(&conn).unwrap(), 1, "running downloads stay listed");
+        assert_eq!(
+            clear_finished(&conn).unwrap(),
+            1,
+            "running downloads stay listed"
+        );
         assert_eq!(list(&conn, "", 10, 0).unwrap()[0].id, b);
         remove(&conn, b).unwrap();
         assert!(list(&conn, "", 10, 0).unwrap().is_empty());

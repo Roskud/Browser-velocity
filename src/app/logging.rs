@@ -78,7 +78,10 @@ impl<'a> MakeWriter<'a> for TeeMaker {
 fn open_log_file(dir: &Path) -> io::Result<(File, PathBuf)> {
     fs::create_dir_all(dir)?;
     let path = dir.join("velocity.log");
-    if fs::metadata(&path).map(|m| m.len() > MAX_LOG_BYTES).unwrap_or(false) {
+    if fs::metadata(&path)
+        .map(|m| m.len() > MAX_LOG_BYTES)
+        .unwrap_or(false)
+    {
         let old = dir.join("velocity.log.old");
         let _ = fs::remove_file(&old);
         let _ = fs::rename(&path, &old);

@@ -1,0 +1,961 @@
+//! Creation and control of WebViews (through wry).
+//!
+//! Two kinds of WebView exist:
+//!
+//! * **UI views** show the trusted browser UI (`velocity-ui` bundle). They can
+//!   never navigate anywhere else.
+//! * **Content views** show tabs: web pages and the `velocity://` pages. Their
+//!   navigations are checked against the navigation policy, and messages from
+//!   documents that are not internal pages are dropped before they reach the
+//!   browser.
+//!
+//! Everything WebView2-specific that wry does not expose lives in `win.rs`.
+
+use std::{
+    borrow::Cow,
+    cell::{Cell, RefCell},
+    path::PathBuf,
+    rc::Rc,
+};
+
+use wry::{
+    dpi::{LogicalPosition, LogicalSize},
+    http::{Request, Response},
+    NewWindowResponse, PageLoadEvent, WebView, WebViewBuilder,
+};
+
+use super::events::{ViewEvent, ViewId};
+use crate::{
+    browser::layout::Rect,
+    navigation::{
+        internal::{classify_origin, OriginKind, UrlFlavor},
+        UI_PROTOCOL,
+    },
+    security::{
+        ipc::MAX_MESSAGE_BYTES,
+        url_policy::{decide_navigation, NavContext, NavDecision},
+    },
+    ui::{self, Bundle},
+};
+
+/// Graphite background painted before a document renders (no white flash).
+pub const BACKGROUND: (u8, u8, u8, u8) = (12, 13, 17, 255);
+
+#[derive(Debug, thiserror::Error)]
+pub enum HostError {
+    #[error("WebView error: {0}")]
+    Wry(#[from] wry::Error),
+    #[error("{0}")]
+    Platform(String),
+}
+
+pub type Result<T> = std::result::Result<T, HostError>;
+
+/// Where WebViews are embedded.
+pub struct Parent<'a> {
+    pub window: &'a tao::window::Window,
+    #[cfg(not(windows))]
+    pub fixed: &'a gtk::Fixed,
+}
+
+/// Delivers a WebView's events to the browser.
+#[derive(Clone)]
+pub struct ViewSink(Rc<dyn Fn(ViewEvent)>);
+
+impl ViewSink {
+    pub fn new(deliver: impl Fn(ViewEvent) + 'static) -> ViewSink {
+        ViewSink(Rc::new(deliver))
+    }
+
+    pub fn send(&self, event: ViewEvent) {
+        (self.0)(event)
+    }
+}
+
+/// A network context: one WebView2 environment (browser process group) with
+/// its own user data folder and browser arguments. Tabs with different proxy
+/// settings live in different contexts.
+pub struct NetContext {
+    pub name: String,
+    pub data_dir: PathBuf,
+    pub browser_args: String,
+    /// Loopback port of the Velocity gateway serving this context, if any.
+    pub gateway_port: Option<u16>,
+    #[cfg(windows)]
+    pub(super) environment:
+        Option<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment>,
+    #[cfg(not(windows))]
+    web_context: wry::WebContext,
+}
+
+impl NetContext {
+    pub fn new(
+        name: &str,
+        data_dir: PathBuf,
+        browser_args: String,
+        gateway_port: Option<u16>,
+    ) -> NetContext {
+        NetContext {
+            name: name.to_string(),
+            #[cfg(not(windows))]
+            web_context: wry::WebContext::new(Some(data_dir.clone())),
+            data_dir,
+            browser_args,
+            gateway_port,
+            #[cfg(windows)]
+            environment: None,
+        }
+    }
+
+    /// Roles of this context's engine processes, when the engine reports them.
+    pub fn process_kinds(&self) -> Vec<(u32, String)> {
+        #[cfg(windows)]
+        {
+            self.environment
+                .as_ref()
+                .map(super::win::process_kinds)
+                .unwrap_or_default()
+        }
+        #[cfg(not(windows))]
+        {
+            Vec::new()
+        }
+    }
+
+    /// Has a WebView been created in this context yet?
+    pub fn is_started(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.environment.is_some()
+        }
+        #[cfg(not(windows))]
+        {
+            true
+        }
+    }
+}
+
+fn to_wry_rect(rect: Rect) -> wry::Rect {
+    wry::Rect {
+        position: LogicalPosition::new(rect.x, rect.y).into(),
+        size: LogicalSize::new(rect.width.max(0.0), rect.height.max(0.0)).into(),
+    }
+}
+
+fn protocol_response(bundle: Bundle, request: &Request<Vec<u8>>) -> Response<Cow<'static, [u8]>> {
+    let fetch_dest = request
+        .headers()
+        .get("sec-fetch-dest")
+        .and_then(|value| value.to_str().ok());
+    let asset = ui::serve(
+        bundle,
+        &request.uri().to_string(),
+        request.method().as_str(),
+        fetch_dest,
+    );
+    let mut builder = Response::builder()
+        .status(asset.status)
+        .header("Content-Type", asset.content_type);
+    for (name, value) in &asset.headers {
+        builder = builder.header(*name, value.as_str());
+    }
+    builder.body(asset.body).unwrap_or_else(|_| {
+        Response::builder()
+            .status(500)
+            .body(Cow::Borrowed(&b""[..]))
+            .expect("static response")
+    })
+}
+
+/// Which protocols a view serves (Windows registers them per WebView).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ViewClass {
+    Ui,
+    Content,
+}
+
+fn with_protocol(builder: WebViewBuilder<'_>, bundle: Bundle) -> WebViewBuilder<'_> {
+    builder.with_custom_protocol(bundle.protocol().to_string(), move |_id, request| {
+        protocol_response(bundle, &request)
+    })
+}
+
+/// Creates a WebView in `context`, applying `configure` to the builder.
+fn create_view(
+    parent: &Parent<'_>,
+    context: &mut NetContext,
+    class: ViewClass,
+    private: bool,
+    configure: impl for<'a> Fn(WebViewBuilder<'a>) -> WebViewBuilder<'a>,
+) -> Result<WebView> {
+    #[cfg(windows)]
+    {
+        use wry::{WebViewBuilderExtWindows, WebViewExtWindows};
+        fn common<'a>(
+            builder: WebViewBuilder<'a>,
+            class: ViewClass,
+            private: bool,
+            configure: &impl for<'b> Fn(WebViewBuilder<'b>) -> WebViewBuilder<'b>,
+        ) -> WebViewBuilder<'a> {
+            let builder = builder.with_https_scheme(true);
+            let builder = match class {
+                ViewClass::Ui => with_protocol(builder, Bundle::Ui),
+                ViewClass::Content => with_protocol(builder, Bundle::Internal),
+            };
+            configure(builder).with_incognito(private)
+        }
+        if let Some(environment) = context.environment.clone() {
+            let builder = common(
+                WebViewBuilder::new().with_environment(environment),
+                class,
+                private,
+                &configure,
+            );
+            return Ok(builder.build_as_child(parent.window)?);
+        }
+        std::fs::create_dir_all(&context.data_dir)
+            .map_err(|e| HostError::Platform(e.to_string()))?;
+        // First WebView of the context: this creates the environment. If a
+        // browser process from a previous run (started with different
+        // arguments) is still shutting down, creation fails until it is gone,
+        // so retry briefly.
+        let mut last_error = None;
+        for attempt in 0..12 {
+            let mut web_context = wry::WebContext::new(Some(context.data_dir.clone()));
+            let builder = common(
+                WebViewBuilder::new_with_web_context(&mut web_context)
+                    .with_additional_browser_args(context.browser_args.clone()),
+                class,
+                private,
+                &configure,
+            );
+            match builder.build_as_child(parent.window) {
+                Ok(webview) => {
+                    context.environment = Some(webview.environment());
+                    return Ok(webview);
+                }
+                Err(err) => {
+                    tracing::warn!(attempt, %err, context = %context.name, "WebView2 environment not ready");
+                    last_error = Some(err);
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                }
+            }
+        }
+        Err(last_error
+            .map(HostError::Wry)
+            .unwrap_or_else(|| HostError::Platform("WebView2 unavailable".into())))
+    }
+    #[cfg(not(windows))]
+    {
+        use wry::WebViewBuilderExtUnix;
+        let _ = class;
+        if private {
+            // wry gives incognito views their own ephemeral context, so the
+            // protocols have to be registered on the view itself.
+            let builder = WebViewBuilder::new().with_incognito(true);
+            let builder = with_protocol(with_protocol(builder, Bundle::Ui), Bundle::Internal);
+            return Ok(configure(builder).build_gtk(parent.fixed)?);
+        }
+        // WebKit registers custom protocols per context, once.
+        let need_ui = !context
+            .web_context
+            .is_custom_protocol_registered(UI_PROTOCOL);
+        let need_internal = !context
+            .web_context
+            .is_custom_protocol_registered(crate::navigation::INTERNAL_PROTOCOL);
+        let gateway_port = context.gateway_port;
+        let mut builder = WebViewBuilder::new_with_web_context(&mut context.web_context);
+        if need_ui {
+            builder = with_protocol(builder, Bundle::Ui);
+        }
+        if need_internal {
+            builder = with_protocol(builder, Bundle::Internal);
+        }
+        if let Some(port) = gateway_port {
+            builder = builder.with_proxy_config(wry::ProxyConfig::Http(wry::ProxyEndpoint {
+                host: "127.0.0.1".into(),
+                port: port.to_string(),
+            }));
+        }
+        Ok(configure(builder).build_gtk(parent.fixed)?)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// UI views
+// ---------------------------------------------------------------------------
+
+pub struct UiSpec {
+    pub id: ViewId,
+    /// Document inside the UI bundle with its query, e.g. `chrome.html?theme=dark`.
+    pub document: String,
+    pub bounds: Rect,
+    pub visible: bool,
+    pub flavor: UrlFlavor,
+    pub devtools: bool,
+}
+
+/// A WebView showing the trusted browser UI.
+pub struct UiView {
+    pub id: ViewId,
+    webview: WebView,
+}
+
+pub fn create_ui_view(
+    parent: &Parent<'_>,
+    context: &mut NetContext,
+    spec: UiSpec,
+    sink: ViewSink,
+) -> Result<UiView> {
+    let origin = spec.flavor.origin(UI_PROTOCOL);
+    let url = format!("{origin}/{}", spec.document);
+    let flavor = spec.flavor;
+    let webview = create_view(parent, context, ViewClass::Ui, false, |builder| {
+        let ipc_sink = sink.clone();
+        let builder = builder
+            .with_url(url.clone())
+            .with_bounds(to_wry_rect(spec.bounds))
+            .with_visible(spec.visible)
+            .with_focused(false)
+            .with_background_color(BACKGROUND)
+            .with_devtools(spec.devtools)
+            .with_hotkeys_zoom(false)
+            .with_back_forward_navigation_gestures(false)
+            .with_ipc_handler(move |request: Request<String>| {
+                let source_url = request.uri().to_string();
+                let body = request.into_body();
+                if body.len() <= MAX_MESSAGE_BYTES {
+                    ipc_sink.send(ViewEvent::Ipc { source_url, body });
+                }
+            })
+            // The UI documents stay on their own origin, always.
+            .with_navigation_handler(move |target: String| {
+                classify_origin(flavor, &target) == OriginKind::Ui
+            })
+            .with_new_window_req_handler(|_url, _features| NewWindowResponse::Deny);
+        #[cfg(windows)]
+        let builder = {
+            use wry::WebViewBuilderExtWindows;
+            builder
+                .with_browser_accelerator_keys(false)
+                .with_default_context_menus(false)
+        };
+        builder
+    })?;
+    let view = UiView {
+        id: spec.id,
+        webview,
+    };
+    #[cfg(windows)]
+    super::win::attach_ui(&view.webview, sink);
+    Ok(view)
+}
+
+impl UiView {
+    pub fn eval(&self, script: &str) {
+        if let Err(err) = self.webview.evaluate_script(script) {
+            tracing::debug!(%err, "UI script evaluation failed");
+        }
+    }
+
+    pub fn set_bounds(&self, bounds: Rect) {
+        let _ = self.webview.set_bounds(to_wry_rect(bounds));
+    }
+
+    pub fn set_visible(&self, visible: bool) {
+        let _ = self.webview.set_visible(visible);
+    }
+
+    pub fn focus(&self) {
+        let _ = self.webview.focus();
+    }
+
+    /// Moves the view above its sibling WebViews.
+    pub fn raise(&self) {
+        raise(&self.webview);
+    }
+
+    pub fn open_devtools(&self) {
+        self.webview.open_devtools();
+    }
+
+    pub fn url(&self) -> String {
+        self.webview.url().unwrap_or_default()
+    }
+
+    /// Outer rectangle of the view (x, y, width, height) and the parent's
+    /// client size, in physical pixels.
+    #[cfg(windows)]
+    pub fn geometry(
+        &self,
+        parent: windows::Win32::Foundation::HWND,
+    ) -> Option<super::win::Geometry> {
+        super::win::geometry(&self.webview, parent)
+    }
+}
+
+fn raise(webview: &WebView) {
+    #[cfg(windows)]
+    super::win::raise(webview);
+    #[cfg(not(windows))]
+    {
+        use gtk::prelude::WidgetExt;
+        use wry::WebViewExtUnix;
+        if let Some(window) = webview.webview().window() {
+            window.raise();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Content views
+// ---------------------------------------------------------------------------
+
+/// State shared between a content view's callbacks and its owner. Callbacks
+/// run inside the message loop and must not touch browser state directly, so
+/// everything they need to decide synchronously lives here.
+pub struct ContentShared {
+    /// Platform URL of the document currently committed in the view.
+    pub current_url: RefCell<String>,
+    /// URL of a navigation the browser itself is about to start.
+    expected_navigation: RefCell<Option<String>>,
+    /// Internal pages the browser has opened in this view. Going back or
+    /// forward to one of them (a navigation the engine reports like any
+    /// other) is allowed; arbitrary internal URLs chosen by a page are not.
+    internal_history: RefCell<Vec<String>>,
+    pub file_urls_enabled: Cell<bool>,
+    /// Messages dropped because they came from a document that is not an
+    /// internal page.
+    pub rejected_messages: Cell<u64>,
+    /// Navigations refused by the policy.
+    pub denied_navigations: Cell<u64>,
+    /// Folder new downloads are saved to.
+    pub download_dir: RefCell<PathBuf>,
+    /// Downloads in progress (development shell bookkeeping).
+    pub active_downloads: Cell<u32>,
+    pub flavor: UrlFlavor,
+}
+
+fn normalized(url: &str) -> String {
+    url::Url::parse(url)
+        .map(|u| u.to_string())
+        .unwrap_or_else(|_| url.to_string())
+}
+
+impl ContentShared {
+    /// Is `target` a navigation the browser itself started (or a return to an
+    /// internal page it opened earlier in this view)?
+    fn take_expected(&self, target: &str) -> bool {
+        let target_normalized = normalized(target);
+        let is_internal = matches!(
+            classify_origin(self.flavor, target),
+            OriginKind::Internal(_)
+        );
+        let mut expected = self.expected_navigation.borrow_mut();
+        let matches = match expected.as_deref() {
+            Some(url) => url == target || normalized(url) == target_normalized,
+            None => false,
+        };
+        if matches {
+            *expected = None;
+            if is_internal {
+                let mut history = self.internal_history.borrow_mut();
+                if !history.contains(&target_normalized) {
+                    if history.len() >= 64 {
+                        history.remove(0);
+                    }
+                    history.push(target_normalized);
+                }
+            }
+            return true;
+        }
+        is_internal && self.internal_history.borrow().contains(&target_normalized)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ContentSettings {
+    pub devtools: bool,
+    pub file_urls: bool,
+    pub general_autofill: bool,
+    pub password_autosave: bool,
+    pub dark: bool,
+    pub download_dir: PathBuf,
+    pub block_notification_requests: bool,
+}
+
+pub struct ContentSpec {
+    pub id: ViewId,
+    /// Platform URL to load first (a browser-initiated navigation).
+    pub url: Option<String>,
+    pub bounds: Rect,
+    pub visible: bool,
+    pub private: bool,
+    pub flavor: UrlFlavor,
+    pub settings: ContentSettings,
+}
+
+/// A WebView showing a tab.
+pub struct ContentView {
+    pub id: ViewId,
+    webview: WebView,
+    pub shared: Rc<ContentShared>,
+    #[cfg(windows)]
+    pub(super) win: super::win::ContentExtras,
+}
+
+pub fn create_content_view(
+    parent: &Parent<'_>,
+    context: &mut NetContext,
+    spec: ContentSpec,
+    sink: ViewSink,
+) -> Result<ContentView> {
+    let flavor = spec.flavor;
+    let shared = Rc::new(ContentShared {
+        current_url: RefCell::new(String::new()),
+        expected_navigation: RefCell::new(spec.url.clone()),
+        internal_history: RefCell::new(Vec::new()),
+        file_urls_enabled: Cell::new(spec.settings.file_urls),
+        rejected_messages: Cell::new(0),
+        denied_navigations: Cell::new(0),
+        download_dir: RefCell::new(spec.settings.download_dir.clone()),
+        active_downloads: Cell::new(0),
+        flavor,
+    });
+
+    let webview = create_view(
+        parent,
+        context,
+        ViewClass::Content,
+        spec.private,
+        |builder| {
+            let mut builder = builder
+                .with_bounds(to_wry_rect(spec.bounds))
+                .with_visible(spec.visible)
+                .with_focused(false)
+                .with_background_color(BACKGROUND)
+                .with_devtools(spec.settings.devtools)
+                .with_hotkeys_zoom(true)
+                .with_back_forward_navigation_gestures(true)
+                .with_general_autofill_enabled(spec.settings.general_autofill);
+            if let Some(url) = &spec.url {
+                builder = builder.with_url(url.clone());
+            }
+
+            // Messages: only internal pages may talk to the host. Anything else
+            // is counted and dropped right here.
+            let ipc_shared = shared.clone();
+            let ipc_sink = sink.clone();
+            builder = builder.with_ipc_handler(move |request: Request<String>| {
+                let source_url = request.uri().to_string();
+                let trusted = matches!(
+                    classify_origin(ipc_shared.flavor, &source_url),
+                    OriginKind::Internal(Some(_))
+                );
+                let body = request.into_body();
+                if !trusted || body.len() > MAX_MESSAGE_BYTES {
+                    ipc_shared
+                        .rejected_messages
+                        .set(ipc_shared.rejected_messages.get() + 1);
+                    return;
+                }
+                ipc_sink.send(ViewEvent::Ipc { source_url, body });
+            });
+
+            // Navigation policy.
+            let nav_shared = shared.clone();
+            let nav_sink = sink.clone();
+            builder = builder.with_navigation_handler(move |target: String| {
+                let browser_initiated = nav_shared.take_expected(&target);
+                let current = nav_shared.current_url.borrow().clone();
+                let decision = decide_navigation(
+                    &target,
+                    &NavContext {
+                        current_url: &current,
+                        browser_initiated,
+                        file_urls_enabled: nav_shared.file_urls_enabled.get(),
+                        flavor: nav_shared.flavor,
+                    },
+                );
+                match decision {
+                    NavDecision::Allow => {
+                        nav_sink.send(ViewEvent::NavStarting { url: target });
+                        true
+                    }
+                    // WebView2 runs its external-protocol flow next, where the
+                    // launch policy (and the engine's own confirmation) applies.
+                    NavDecision::External => cfg!(windows),
+                    NavDecision::Deny(_) => {
+                        nav_shared
+                            .denied_navigations
+                            .set(nav_shared.denied_navigations.get() + 1);
+                        nav_sink.send(ViewEvent::NavigationDenied { url: target });
+                        false
+                    }
+                }
+            });
+
+            let new_window_sink = sink.clone();
+            builder = builder.with_new_window_req_handler(move |url, _features| {
+                new_window_sink.send(ViewEvent::NewWindow {
+                    url,
+                    user_gesture: true,
+                });
+                NewWindowResponse::Deny
+            });
+
+            let title_sink = sink.clone();
+            builder = builder.with_document_title_changed_handler(move |title| {
+                title_sink.send(ViewEvent::TitleChanged(title));
+            });
+
+            let load_shared = shared.clone();
+            let load_sink = sink.clone();
+            builder = builder.with_on_page_load_handler(move |event, url| {
+                *load_shared.current_url.borrow_mut() = url.clone();
+                load_sink.send(match event {
+                    PageLoadEvent::Started => ViewEvent::LoadStarted { url },
+                    PageLoadEvent::Finished => ViewEvent::LoadFinished { url },
+                });
+            });
+
+            #[cfg(windows)]
+            {
+                use wry::WebViewBuilderExtWindows;
+                builder = builder
+                    .with_browser_accelerator_keys(true)
+                    .with_default_context_menus(true)
+                    .with_theme(if spec.settings.dark {
+                        wry::Theme::Dark
+                    } else {
+                        wry::Theme::Light
+                    });
+            }
+            #[cfg(not(windows))]
+            {
+                builder = attach_basic_downloads(builder, shared.clone(), sink.clone());
+            }
+            builder
+        },
+    )?;
+
+    #[cfg(windows)]
+    let win = super::win::attach_content(&webview, shared.clone(), sink, &spec.settings);
+
+    Ok(ContentView {
+        id: spec.id,
+        webview,
+        shared,
+        #[cfg(windows)]
+        win,
+    })
+}
+
+/// Download handling for the development shell (no progress reporting).
+#[cfg(not(windows))]
+fn attach_basic_downloads<'a>(
+    builder: WebViewBuilder<'a>,
+    shared: Rc<ContentShared>,
+    sink: ViewSink,
+) -> WebViewBuilder<'a> {
+    use super::events::DownloadEvent;
+    let keys: Rc<RefCell<Vec<(u64, String)>>> = Rc::new(RefCell::new(Vec::new()));
+    let next_key = Rc::new(Cell::new(1u64));
+    let started_keys = keys.clone();
+    let started_sink = sink.clone();
+    let finished_shared = shared.clone();
+    builder
+        .with_download_started_handler(move |url, path| {
+            let suggested = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "download".into());
+            let dir = shared.download_dir.borrow().clone();
+            let _ = std::fs::create_dir_all(&dir);
+            *path = crate::downloads::unique_path(&dir, &suggested, |candidate| candidate.exists());
+            let key = next_key.get();
+            next_key.set(key + 1);
+            shared
+                .active_downloads
+                .set(shared.active_downloads.get() + 1);
+            started_keys.borrow_mut().push((key, url.clone()));
+            started_sink.send(ViewEvent::Download(DownloadEvent::Started {
+                key,
+                url,
+                path: path.to_string_lossy().into_owned(),
+                mime: String::new(),
+                total_bytes: -1,
+            }));
+            true
+        })
+        .with_download_completed_handler(move |url, path, success| {
+            let key = {
+                let mut keys = keys.borrow_mut();
+                match keys.iter().position(|(_, u)| *u == url) {
+                    Some(index) => keys.remove(index).0,
+                    None => return,
+                }
+            };
+            finished_shared
+                .active_downloads
+                .set(finished_shared.active_downloads.get().saturating_sub(1));
+            sink.send(ViewEvent::Download(DownloadEvent::Finished {
+                key,
+                path: path.map(|p| p.to_string_lossy().into_owned()),
+                success,
+                cancelled: false,
+                error: (!success).then(|| "failed".to_string()),
+            }));
+        })
+}
+
+impl ContentView {
+    /// Navigates as the browser (address bar, bookmark, restore...). The
+    /// navigation policy lets such navigations reach internal pages and files.
+    pub fn navigate(&self, platform_url: &str) {
+        *self.shared.expected_navigation.borrow_mut() = Some(platform_url.to_string());
+        if let Err(err) = self.webview.load_url(platform_url) {
+            tracing::warn!(%err, "navigation failed to start");
+        }
+    }
+
+    /// Navigates by replacing the current history entry (used for the error
+    /// page, so that Back leaves the error instead of retrying it).
+    pub fn navigate_replacing(&self, platform_url: &str) {
+        *self.shared.expected_navigation.borrow_mut() = Some(platform_url.to_string());
+        match serde_json::to_string(platform_url) {
+            Ok(literal) => self.eval(&format!("location.replace({literal})")),
+            Err(_) => self.navigate(platform_url),
+        }
+    }
+
+    /// Does this view own downloads that are still running?
+    pub fn has_active_downloads(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.win.has_active_downloads()
+        }
+        #[cfg(not(windows))]
+        {
+            self.shared.active_downloads.get() > 0
+        }
+    }
+
+    pub fn reload(&self, bypass_cache: bool) {
+        let url = self.shared.current_url.borrow().clone();
+        *self.shared.expected_navigation.borrow_mut() = Some(url);
+        #[cfg(windows)]
+        if bypass_cache && super::win::hard_reload(&self.webview) {
+            return;
+        }
+        let _ = bypass_cache;
+        let _ = self.webview.reload();
+    }
+
+    pub fn stop(&self) {
+        #[cfg(windows)]
+        super::win::stop(&self.webview);
+        #[cfg(not(windows))]
+        let _ = self.webview.evaluate_script("window.stop()");
+    }
+
+    pub fn go_back(&self) {
+        let _ = self.webview.go_back();
+    }
+
+    pub fn go_forward(&self) {
+        let _ = self.webview.go_forward();
+    }
+
+    pub fn can_go_back(&self) -> bool {
+        self.webview.can_go_back().unwrap_or(false)
+    }
+
+    pub fn can_go_forward(&self) -> bool {
+        self.webview.can_go_forward().unwrap_or(false)
+    }
+
+    pub fn url(&self) -> String {
+        self.webview.url().unwrap_or_default()
+    }
+
+    pub fn eval(&self, script: &str) {
+        if let Err(err) = self.webview.evaluate_script(script) {
+            tracing::debug!(%err, "script evaluation failed");
+        }
+    }
+
+    /// Evaluates script and passes the JSON result to `done`.
+    pub fn eval_with_result(&self, script: &str, done: impl Fn(String) + Send + 'static) {
+        if let Err(err) = self.webview.evaluate_script_with_callback(script, done) {
+            tracing::debug!(%err, "script evaluation failed");
+        }
+    }
+
+    pub fn set_bounds(&self, bounds: Rect) {
+        let _ = self.webview.set_bounds(to_wry_rect(bounds));
+    }
+
+    pub fn set_visible(&self, visible: bool) {
+        let _ = self.webview.set_visible(visible);
+    }
+
+    pub fn focus(&self) {
+        let _ = self.webview.focus();
+    }
+
+    pub fn zoom(&self, factor: f64) {
+        let _ = self.webview.zoom(factor.clamp(0.25, 5.0));
+    }
+
+    pub fn print(&self) {
+        let _ = self.webview.print();
+    }
+
+    pub fn open_devtools(&self) {
+        self.webview.open_devtools();
+    }
+
+    pub fn set_file_urls_enabled(&self, enabled: bool) {
+        self.shared.file_urls_enabled.set(enabled);
+    }
+
+    pub fn set_download_dir(&self, dir: PathBuf) {
+        *self.shared.download_dir.borrow_mut() = dir;
+    }
+
+    pub fn rejected_messages(&self) -> u64 {
+        self.shared.rejected_messages.get()
+    }
+
+    pub fn denied_navigations(&self) -> u64 {
+        self.shared.denied_navigations.get()
+    }
+
+    /// Mutes or unmutes audio. Returns false when unsupported.
+    pub fn set_muted(&self, muted: bool) -> bool {
+        #[cfg(windows)]
+        {
+            super::win::set_muted(&self.webview, muted)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = muted;
+            false
+        }
+    }
+
+    /// Suspends the page (scripts paused, memory trimmed). The view must be
+    /// hidden. Returns false when unsupported or refused.
+    pub fn suspend(&self) -> bool {
+        #[cfg(windows)]
+        {
+            super::win::suspend(&self.webview)
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
+    pub fn resume(&self) {
+        #[cfg(windows)]
+        super::win::resume(&self.webview);
+    }
+
+    /// Lowers or restores the page's memory target.
+    pub fn set_low_memory(&self, low: bool) {
+        #[cfg(windows)]
+        super::win::set_low_memory(&self.webview, low);
+        #[cfg(not(windows))]
+        let _ = low;
+    }
+
+    /// All cookies visible to this view's profile.
+    pub fn cookies(&self) -> Vec<wry::cookie::Cookie<'static>> {
+        self.webview.cookies().unwrap_or_default()
+    }
+
+    pub fn delete_cookie(&self, cookie: &wry::cookie::Cookie<'_>) {
+        let _ = self.webview.delete_cookie(cookie);
+    }
+
+    /// Clears every kind of browsing data of this view's profile.
+    pub fn clear_all_browsing_data(&self) {
+        let _ = self.webview.clear_all_browsing_data();
+    }
+
+    /// Outer rectangle of the view (x, y, width, height) and the parent's
+    /// client size, in physical pixels.
+    #[cfg(windows)]
+    pub fn geometry(
+        &self,
+        parent: windows::Win32::Foundation::HWND,
+    ) -> Option<super::win::Geometry> {
+        super::win::geometry(&self.webview, parent)
+    }
+
+    /// Searches the page for `text`, selecting the next (or previous) match.
+    pub fn find(&self, text: &str, backwards: bool) {
+        let Ok(literal) = serde_json::to_string(text) else {
+            return;
+        };
+        // window.find(text, caseSensitive, backwards, wrap, wholeWord, inFrames, dialog)
+        self.eval(&format!(
+            "(function(){{try{{window.find({literal},false,{backwards},true,false,true,false)}}catch(e){{}}}})()"
+        ));
+    }
+
+    /// Clears the selection left by `find`.
+    pub fn find_stop(&self) {
+        self.eval("(function(){try{window.getSelection().removeAllRanges()}catch(e){}})()");
+    }
+
+    /// Answers a pending site permission request.
+    pub fn resolve_permission(&self, request: u64, allow: Option<bool>) {
+        #[cfg(windows)]
+        self.win.resolve_permission(request, allow);
+        #[cfg(not(windows))]
+        let _ = (request, allow);
+    }
+
+    /// Completes a page context menu: `item` is the chosen engine command, or
+    /// `None` when the menu was dismissed.
+    pub fn select_context_menu_item(&self, request: u64, item: Option<i32>) {
+        let _ = (request, item);
+    }
+
+    /// Pauses, resumes or cancels one of this view's downloads.
+    pub fn control_download(&self, key: u64, action: DownloadAction) -> bool {
+        #[cfg(windows)]
+        {
+            use super::win::DownloadControl;
+            self.win.control_download(
+                key,
+                match action {
+                    DownloadAction::Pause => DownloadControl::Pause,
+                    DownloadAction::Resume => DownloadControl::Resume,
+                    DownloadAction::Cancel => DownloadControl::Cancel,
+                },
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (key, action);
+            false
+        }
+    }
+
+    /// The underlying wry WebView (platform integration and diagnostics).
+    #[allow(dead_code)]
+    pub(super) fn raw(&self) -> &WebView {
+        &self.webview
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DownloadAction {
+    Pause,
+    Resume,
+    Cancel,
+}

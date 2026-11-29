@@ -1,0 +1,354 @@
+//! Commands from the browser UI itself: toolbar, window frame, popups.
+
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use super::{done, unknown, Caller, Handled};
+use crate::{
+    app::shell::{state::AppAction, Core},
+    browser::{
+        layout::{PopupAlign, Rect},
+        shortcuts::{self, KeyStroke},
+        window::{BrowserWindow, ViewRole},
+        Command,
+    },
+    ui::ipc::{args, CmdError},
+};
+
+/// Popup kinds the toolbar may request.
+const POPUP_KINDS: &[&str] = &[
+    "omnibox",
+    "main_menu",
+    "tab_menu",
+    "bookmark_folder",
+    "bookmark",
+    "proxy",
+    "shield",
+    "downloads",
+    "profile",
+    "zoom",
+    "site_info",
+];
+
+#[derive(Deserialize)]
+struct KeyArgs {
+    vk: u32,
+    #[serde(default)]
+    ctrl: bool,
+    #[serde(default)]
+    shift: bool,
+    #[serde(default)]
+    alt: bool,
+}
+
+#[derive(Deserialize)]
+struct OverlayOpenArgs {
+    kind: String,
+    anchor: Rect,
+    #[serde(default)]
+    align: PopupAlign,
+    #[serde(default)]
+    data: Value,
+}
+
+#[derive(Deserialize)]
+struct OverlayResizeArgs {
+    width: f64,
+    height: f64,
+    #[serde(default)]
+    generation: u64,
+}
+
+#[derive(Deserialize)]
+struct InfobarArgs {
+    id: u64,
+    action: String,
+}
+
+pub fn handle(
+    win: &mut BrowserWindow,
+    core: &mut Core,
+    caller: &Caller,
+    command: &str,
+    raw: &Value,
+) -> Handled {
+    match command {
+        // ---- toolbar -----------------------------------------------------
+        "chrome.ready" => {
+            core.metrics.mark("chrome_ready");
+            let mut snapshot = win.snapshot(core);
+            let favicons: serde_json::Map<String, Value> = win
+                .strip
+                .tabs()
+                .iter()
+                .filter_map(|tab| {
+                    tab.favicon
+                        .clone()
+                        .map(|data| (tab.id.to_string(), Value::String(data)))
+                })
+                .collect();
+            snapshot["favicons"] = Value::Object(favicons);
+            Some(Ok(snapshot))
+        }
+        "chrome.layout" => {
+            #[derive(Deserialize)]
+            struct Layout {
+                height: f64,
+            }
+            let layout: Layout = match args(raw) {
+                Ok(v) => v,
+                Err(err) => return Some(Err(err)),
+            };
+            if layout.height.is_finite() {
+                win.set_chrome_height(layout.height);
+            }
+            done()
+        }
+        "chrome.key" | "overlay.key" => {
+            let key: KeyArgs = match args(raw) {
+                Ok(v) => v,
+                Err(err) => return Some(Err(err)),
+            };
+            if let Some(command) = KeyStroke::from_vk(key.vk, key.ctrl, key.shift, key.alt)
+                .and_then(shortcuts::resolve)
+            {
+                win.run_command(core, command);
+            }
+            done()
+        }
+
+        // ---- window frame ------------------------------------------------
+        "window.minimize" => {
+            win.window.set_minimized(true);
+            done()
+        }
+        "window.maximize" => {
+            let maximized = win.window.is_maximized();
+            win.window.set_maximized(!maximized);
+            win.mark_dirty();
+            done()
+        }
+        "window.close" => {
+            core.queue(AppAction::CloseWindow(win.id()));
+            done()
+        }
+        "window.drag" => {
+            let _ = win.window.drag_window();
+            done()
+        }
+        "window.resize" => {
+            #[derive(Deserialize)]
+            struct Resize {
+                edge: String,
+            }
+            let resize: Resize = match args(raw) {
+                Ok(v) => v,
+                Err(err) => return Some(Err(err)),
+            };
+            use tao::window::ResizeDirection as D;
+            let direction = match resize.edge.as_str() {
+                "n" => D::North,
+                "nw" => D::NorthWest,
+                "ne" => D::NorthEast,
+                _ => return Some(Err(CmdError::invalid("unknown edge"))),
+            };
+            let _ = win.window.drag_resize_window(direction);
+            done()
+        }
+
+        // ---- popups ------------------------------------------------------
+        "overlay.open" => {
+            let open: OverlayOpenArgs = match args(raw) {
+                Ok(v) => v,
+                Err(err) => return Some(Err(err)),
+            };
+            if !POPUP_KINDS.contains(&open.kind.as_str()) {
+                return Some(Err(CmdError::invalid("unknown popup")));
+            }
+            win.open_overlay(
+                core,
+                &open.kind,
+                open.anchor,
+                open.align,
+                popup_data(win, core, &open.kind, open.data),
+                None,
+            );
+            done()
+        }
+        "overlay.ready" => {
+            win.overlay_ready();
+            done()
+        }
+        "overlay.resize" => {
+            // Only the popup document reports its own size.
+            if caller.role != ViewRole::Overlay {
+                return Some(Err(CmdError::forbidden()));
+            }
+            let size: OverlayResizeArgs = match args(raw) {
+                Ok(v) => v,
+                Err(err) => return Some(Err(err)),
+            };
+            win.overlay_resized(size.width, size.height, size.generation);
+            done()
+        }
+        "overlay.close" => {
+            win.dismiss_overlay(core);
+            done()
+        }
+
+        // ---- commands ----------------------------------------------------
+        "command.run" => {
+            #[derive(Deserialize)]
+            struct Run {
+                name: String,
+            }
+            let run: Run = match args(raw) {
+                Ok(v) => v,
+                Err(err) => return Some(Err(err)),
+            };
+            match Command::from_name(&run.name) {
+                Some(command) => {
+                    if caller.role == ViewRole::Overlay {
+                        win.dismiss_overlay(core);
+                    }
+                    win.run_command(core, command);
+                    done()
+                }
+                None => Some(Err(CmdError::invalid("unknown command"))),
+            }
+        }
+
+        // ---- find in page ------------------------------------------------
+        "find.start" | "find.next" | "find.prev" => {
+            #[derive(Deserialize, Default)]
+            #[serde(default)]
+            struct Find {
+                text: String,
+            }
+            let find: Find = match args(raw) {
+                Ok(v) => v,
+                Err(err) => return Some(Err(err)),
+            };
+            let text: String = find.text.chars().take(512).collect();
+            win.find_in_page(&text, command == "find.prev");
+            done()
+        }
+        "find.stop" => {
+            win.close_find();
+            done()
+        }
+
+        // ---- info bars ---------------------------------------------------
+        "infobar.action" => {
+            let action: InfobarArgs = match args(raw) {
+                Ok(v) => v,
+                Err(err) => return Some(Err(err)),
+            };
+            infobar_action(win, core, action.id, &action.action);
+            done()
+        }
+
+        // ---- page context menu -------------------------------------------
+        "contextmenu.select" => {
+            #[derive(Deserialize)]
+            struct Select {
+                request_id: u64,
+                #[serde(default)]
+                id: Option<i32>,
+            }
+            let select: Select = match args(raw) {
+                Ok(v) => v,
+                Err(err) => return Some(Err(err)),
+            };
+            // Only the request the open popup was created for can be answered.
+            if win.overlay_request() == Some(select.request_id) {
+                if let Some(view) = win.active_view() {
+                    view.select_context_menu_item(select.request_id, select.id);
+                }
+                win.close_overlay(core);
+            }
+            done()
+        }
+        _ => unknown(command),
+    }
+}
+
+/// Data the host adds to a popup request (the popup document fetches the
+/// rest itself through its own commands).
+fn popup_data(win: &BrowserWindow, core: &Core, kind: &str, data: Value) -> Value {
+    match kind {
+        "main_menu" => json!({
+            "zoom": win.strip.active().map(|t| t.zoom).unwrap_or(1.0),
+            "show_bookmarks_bar": core.settings.show_bookmarks_bar,
+            "devtools": core.settings.devtools_enabled,
+            "private": win.private,
+        }),
+        "omnibox" => {
+            // Never trust text supplied for the address bar beyond its size.
+            let text: String = data
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .chars()
+                .take(4096)
+                .collect();
+            json!({ "text": text })
+        }
+        "tab_menu" | "bookmark_folder" => {
+            json!({ "id": data.get("id").and_then(Value::as_u64).unwrap_or(0) })
+        }
+        _ => json!({}),
+    }
+}
+
+fn infobar_action(win: &mut BrowserWindow, core: &mut Core, id: u64, action: &str) {
+    let Some(bar) = win.remove_infobar(id) else {
+        return;
+    };
+    let tag = bar.tag.as_str();
+    if let Some(rest) = tag.strip_prefix("permission:") {
+        let mut parts = rest.split(':');
+        let tab = parts.next().and_then(|v| v.parse().ok());
+        let request = parts.next().and_then(|v| v.parse().ok());
+        if let (Some(tab), Some(request)) = (tab, request) {
+            let allow = match action {
+                "allow" => Some(true),
+                "block" => Some(false),
+                // Dismissed: deny this time, remember nothing.
+                _ => None,
+            };
+            win.resolve_permission(tab, request, Some(allow.unwrap_or(false)));
+            if let Some(allow) = allow {
+                let site = bar
+                    .params
+                    .get("site")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let kind = bar
+                    .params
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if !win.private && !site.is_empty() {
+                    core.remember_permission(&site, &kind, allow);
+                }
+            }
+        }
+        return;
+    }
+    match (tag, action) {
+        ("restore-session", "restore") => core.queue(AppAction::RestorePreviousSession(win.id())),
+        ("restart-required", "restart") | ("runtime-updated", "restart") => {
+            core.queue(AppAction::Restart)
+        }
+        ("proxy-down", "open_proxy") => {
+            win.open_internal(core, crate::navigation::InternalPage::Proxy)
+        }
+        ("close-with-downloads", "close_anyway") => {
+            core.queue(AppAction::ForceCloseWindow(win.id()))
+        }
+        _ => {}
+    }
+}

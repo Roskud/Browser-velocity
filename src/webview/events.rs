@@ -1,0 +1,149 @@
+//! Events a WebView reports to the browser. Plain data, so they can be posted
+//! through the event loop.
+
+use crate::browser::Command;
+
+/// Identifier of a WebView, unique within the process.
+pub type ViewId = u64;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum DownloadEvent {
+    Started {
+        /// Identifier chosen by the WebView layer, unique per WebView.
+        key: u64,
+        url: String,
+        path: String,
+        mime: String,
+        total_bytes: i64,
+    },
+    Progress {
+        key: u64,
+        received_bytes: i64,
+        total_bytes: i64,
+        paused: bool,
+    },
+    Finished {
+        key: u64,
+        /// Final path when the download completed.
+        path: Option<String>,
+        success: bool,
+        cancelled: bool,
+        error: Option<String>,
+    },
+}
+
+/// One entry of a page context menu offered by the engine.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct ContextMenuItem {
+    pub id: i32,
+    pub label: String,
+    /// "command", "check", "radio", "separator" or "submenu".
+    pub kind: String,
+    pub enabled: bool,
+    pub checked: bool,
+    pub shortcut: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ViewEvent {
+    /// A message posted through `window.ipc` by a document the WebView layer
+    /// already established to be on a trusted origin.
+    Ipc {
+        source_url: String,
+        body: String,
+    },
+    TitleChanged(String),
+    /// A top-level navigation was allowed to start.
+    NavStarting {
+        url: String,
+    },
+    /// A new document started loading (the previous one is gone).
+    LoadStarted {
+        url: String,
+    },
+    LoadFinished {
+        url: String,
+    },
+    /// The document URL changed (including same-document navigations).
+    UrlChanged {
+        url: String,
+    },
+    HistoryChanged {
+        can_go_back: bool,
+        can_go_forward: bool,
+    },
+    /// Outcome of a top-level navigation (Windows only; carries the engine's
+    /// error status when it failed).
+    NavResult {
+        url: String,
+        success: bool,
+        error_status: i32,
+        http_status: i32,
+    },
+    /// A navigation was refused by the navigation policy.
+    NavigationDenied {
+        url: String,
+    },
+    /// The page asked for a new window (link with a target, `window.open`).
+    NewWindow {
+        url: String,
+        user_gesture: bool,
+    },
+    Favicon {
+        data_url: Option<String>,
+    },
+    Audio {
+        audible: bool,
+    },
+    Muted {
+        muted: bool,
+    },
+    Zoom {
+        factor: f64,
+    },
+    /// The page entered or left HTML fullscreen.
+    Fullscreen {
+        on: bool,
+    },
+    /// The renderer process died.
+    ProcessFailed {
+        kind: String,
+    },
+    /// A keyboard shortcut was pressed while this WebView had focus.
+    Command(Command),
+    /// The WebView received keyboard focus.
+    Focused,
+    /// Script asked to close the window (`window.close()`).
+    CloseRequested,
+    Download(DownloadEvent),
+    /// A site asked for a permission; answered with `resolve_permission`.
+    Permission {
+        request: u64,
+        origin: String,
+        kind: String,
+        user_initiated: bool,
+    },
+    /// The user opened the context menu on the page.
+    ContextMenu {
+        request: u64,
+        x: f64,
+        y: f64,
+        items: Vec<ContextMenuItem>,
+        link_url: String,
+        selection: String,
+    },
+    /// The content blocker stopped a request.
+    Blocked {
+        url: String,
+    },
+    /// An external-application launch was refused.
+    ExternalBlocked {
+        url: String,
+    },
+    /// The engine reported a certificate error for the main document.
+    CertificateError {
+        url: String,
+    },
+    /// A newer WebView2 Runtime is installed and will be used after restart.
+    RuntimeUpdated,
+}

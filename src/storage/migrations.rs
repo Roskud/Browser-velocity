@@ -39,11 +39,10 @@ pub const GLOBAL_SCHEMA: Schema = Schema {
 };
 
 /// Schema of the per-profile database (`profiles/<id>/velocity.db`).
-pub const PROFILE_MIGRATIONS: &[Migration] = &[
-    Migration {
-        version: 1,
-        name: "initial profile schema",
-        sql: r#"
+pub const PROFILE_MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    name: "initial profile schema",
+    sql: r#"
 CREATE TABLE settings (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -184,8 +183,7 @@ CREATE TABLE filter_lists (
     license    TEXT NOT NULL DEFAULT ''
 );
 "#,
-    },
-];
+}];
 
 /// Schema of the installation-wide database (`global.db`).
 pub const GLOBAL_MIGRATIONS: &[Migration] = &[Migration {

@@ -1,0 +1,349 @@
+//! Performance measurement.
+//!
+//! Everything shown on the Performance page is measured by this module on
+//! the machine it runs on; nothing is estimated or hard-coded:
+//!
+//! * the start-up timeline (elapsed time at named milestones),
+//! * navigation timings of recent page loads,
+//! * memory and CPU of the browser process and of the WebView2 processes,
+//! * database worker statistics.
+
+#[cfg(shell)]
+pub mod commands;
+pub mod engine;
+
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+    time::Instant,
+};
+
+use serde::Serialize;
+
+/// A named point on the start-up timeline.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct Mark {
+    pub name: String,
+    /// Milliseconds since the process started measuring.
+    pub at_ms: f64,
+}
+
+/// Timing of one top-level page load.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct NavTiming {
+    pub host: String,
+    pub duration_ms: f64,
+    pub success: bool,
+    /// Unix time (ms) when the navigation finished.
+    pub finished_at: i64,
+}
+
+/// Number of recent navigations kept for the dashboard (in memory only: this
+/// is not a second browsing history).
+const NAV_HISTORY: usize = 50;
+
+#[derive(Debug)]
+struct Inner {
+    origin: Instant,
+    marks: Vec<Mark>,
+    navigations: VecDeque<NavTiming>,
+    tabs_created: u64,
+    tabs_slept: u64,
+    tabs_discarded: u64,
+    blocked_requests: u64,
+    /// Time spent creating WebViews (count, total ms, max ms).
+    webview_creations: (u64, f64, f64),
+}
+
+/// Cheap, clonable handle to the process-wide metrics.
+#[derive(Clone, Debug)]
+pub struct Metrics {
+    inner: Arc<Mutex<Inner>>,
+}
+
+impl Default for Metrics {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Metrics {
+    /// Starts measuring; call as early in `main` as possible.
+    pub fn new() -> Metrics {
+        Metrics {
+            inner: Arc::new(Mutex::new(Inner {
+                origin: Instant::now(),
+                marks: Vec::new(),
+                navigations: VecDeque::new(),
+                tabs_created: 0,
+                tabs_slept: 0,
+                tabs_discarded: 0,
+                blocked_requests: 0,
+                webview_creations: (0, 0.0, 0.0),
+            })),
+        }
+    }
+
+    fn with<T>(&self, f: impl FnOnce(&mut Inner) -> T) -> Option<T> {
+        self.inner.lock().ok().map(|mut inner| f(&mut inner))
+    }
+
+    /// Records a start-up milestone (the first call per name wins).
+    pub fn mark(&self, name: &str) {
+        self.with(|inner| {
+            if inner.marks.iter().any(|m| m.name == name) {
+                return;
+            }
+            let at_ms = inner.origin.elapsed().as_secs_f64() * 1000.0;
+            inner.marks.push(Mark {
+                name: name.to_string(),
+                at_ms,
+            });
+        });
+    }
+
+    pub fn marks(&self) -> Vec<Mark> {
+        self.with(|inner| inner.marks.clone()).unwrap_or_default()
+    }
+
+    pub fn mark_ms(&self, name: &str) -> Option<f64> {
+        self.marks()
+            .into_iter()
+            .find(|m| m.name == name)
+            .map(|m| m.at_ms)
+    }
+
+    pub fn uptime_ms(&self) -> f64 {
+        self.with(|inner| inner.origin.elapsed().as_secs_f64() * 1000.0)
+            .unwrap_or(0.0)
+    }
+
+    pub fn record_navigation(&self, host: &str, duration_ms: f64, success: bool) {
+        self.with(|inner| {
+            if inner.navigations.len() >= NAV_HISTORY {
+                inner.navigations.pop_front();
+            }
+            inner.navigations.push_back(NavTiming {
+                host: host.to_string(),
+                duration_ms,
+                success,
+                finished_at: crate::storage::now_ms(),
+            });
+        });
+    }
+
+    pub fn navigations(&self) -> Vec<NavTiming> {
+        self.with(|inner| inner.navigations.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Forgets recorded navigations (when history is cleared).
+    pub fn clear_navigations(&self) {
+        self.with(|inner| inner.navigations.clear());
+    }
+
+    pub fn record_webview_creation(&self, elapsed_ms: f64) {
+        self.with(|inner| {
+            inner.webview_creations.0 += 1;
+            inner.webview_creations.1 += elapsed_ms;
+            inner.webview_creations.2 = inner.webview_creations.2.max(elapsed_ms);
+        });
+    }
+
+    pub fn count_tab_created(&self) {
+        self.with(|inner| inner.tabs_created += 1);
+    }
+
+    pub fn count_tab_slept(&self) {
+        self.with(|inner| inner.tabs_slept += 1);
+    }
+
+    pub fn count_tab_discarded(&self) {
+        self.with(|inner| inner.tabs_discarded += 1);
+    }
+
+    pub fn count_blocked(&self, n: u64) {
+        self.with(|inner| inner.blocked_requests += n);
+    }
+
+    pub fn counters(&self) -> Counters {
+        self.with(|inner| Counters {
+            tabs_created: inner.tabs_created,
+            tabs_slept: inner.tabs_slept,
+            tabs_discarded: inner.tabs_discarded,
+            blocked_requests: inner.blocked_requests,
+            webviews_created: inner.webview_creations.0,
+            webview_create_avg_ms: if inner.webview_creations.0 > 0 {
+                inner.webview_creations.1 / inner.webview_creations.0 as f64
+            } else {
+                0.0
+            },
+            webview_create_max_ms: inner.webview_creations.2,
+        })
+        .unwrap_or_default()
+    }
+}
+
+#[derive(Serialize, Clone, Debug, Default, PartialEq)]
+pub struct Counters {
+    pub tabs_created: u64,
+    pub tabs_slept: u64,
+    pub tabs_discarded: u64,
+    pub blocked_requests: u64,
+    pub webviews_created: u64,
+    pub webview_create_avg_ms: f64,
+    pub webview_create_max_ms: f64,
+}
+
+/// Memory and CPU of one process, as reported by the operating system.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct ProcessUsage {
+    pub pid: u32,
+    /// Physical memory in use (working set / resident set), bytes.
+    pub working_set: u64,
+    /// Memory private to the process (commit charge), bytes. 0 if unknown.
+    pub private_bytes: u64,
+    /// Total CPU time consumed (user + kernel), milliseconds.
+    pub cpu_ms: u64,
+}
+
+/// Usage of the current process.
+pub fn current_process_usage() -> Option<ProcessUsage> {
+    process_usage(std::process::id())
+}
+
+/// Usage of a process by id (`None` if it cannot be queried).
+#[cfg(windows)]
+pub fn process_usage(pid: u32) -> Option<ProcessUsage> {
+    use windows::Win32::{
+        Foundation::{CloseHandle, FILETIME},
+        System::{
+            ProcessStatus::{
+                GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+            },
+            Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+        },
+    };
+    // SAFETY: the handle is opened, used and closed within this function, and
+    // the out-structures are sized as declared.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut counters = PROCESS_MEMORY_COUNTERS_EX::default();
+        let size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+        let memory_ok = GetProcessMemoryInfo(
+            handle,
+            &mut counters as *mut PROCESS_MEMORY_COUNTERS_EX as *mut PROCESS_MEMORY_COUNTERS,
+            size,
+        )
+        .is_ok();
+        let (mut creation, mut exit, mut kernel, mut user) = (
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+        );
+        let times_ok =
+            GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user).is_ok();
+        let _ = CloseHandle(handle);
+        if !memory_ok {
+            return None;
+        }
+        let ticks = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+        Some(ProcessUsage {
+            pid,
+            working_set: counters.WorkingSetSize as u64,
+            private_bytes: counters.PrivateUsage as u64,
+            // FILETIME counts 100 ns intervals.
+            cpu_ms: if times_ok {
+                (ticks(kernel) + ticks(user)) / 10_000
+            } else {
+                0
+            },
+        })
+    }
+}
+
+#[cfg(not(windows))]
+pub fn process_usage(pid: u32) -> Option<ProcessUsage> {
+    // Linux development builds: /proc gives resident pages and CPU ticks.
+    let statm = std::fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
+    let resident_pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // Fields after the parenthesized command name; utime and stime are the
+    // 12th and 13th of those.
+    let after = stat.rsplit_once(')')?.1;
+    let fields: Vec<&str> = after.split_whitespace().collect();
+    let utime: u64 = fields.get(11)?.parse().ok()?;
+    let stime: u64 = fields.get(12)?.parse().ok()?;
+    // Page size and clock tick rate are 4096 and 100 on the platforms this
+    // development path targets.
+    Some(ProcessUsage {
+        pid,
+        working_set: resident_pages * 4096,
+        private_bytes: 0,
+        cpu_ms: (utime + stime) * 10,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn marks_are_monotonic_and_first_wins() {
+        let metrics = Metrics::new();
+        metrics.mark("a");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        metrics.mark("b");
+        metrics.mark("a");
+        let marks = metrics.marks();
+        assert_eq!(marks.len(), 2);
+        assert!(marks[0].at_ms <= marks[1].at_ms);
+        assert_eq!(metrics.mark_ms("a"), Some(marks[0].at_ms));
+        assert_eq!(metrics.mark_ms("missing"), None);
+        assert!(metrics.uptime_ms() >= marks[1].at_ms);
+    }
+
+    #[test]
+    fn navigation_history_is_bounded() {
+        let metrics = Metrics::new();
+        for i in 0..(NAV_HISTORY + 20) {
+            metrics.record_navigation(&format!("host{i}"), i as f64, true);
+        }
+        let navs = metrics.navigations();
+        assert_eq!(navs.len(), NAV_HISTORY);
+        assert_eq!(navs[0].host, "host20");
+        metrics.clear_navigations();
+        assert!(metrics.navigations().is_empty());
+    }
+
+    #[test]
+    fn counters_accumulate() {
+        let metrics = Metrics::new();
+        metrics.count_tab_created();
+        metrics.count_tab_created();
+        metrics.count_tab_slept();
+        metrics.count_blocked(5);
+        metrics.record_webview_creation(10.0);
+        metrics.record_webview_creation(30.0);
+        let counters = metrics.counters();
+        assert_eq!(counters.tabs_created, 2);
+        assert_eq!(counters.tabs_slept, 1);
+        assert_eq!(counters.blocked_requests, 5);
+        assert_eq!(counters.webviews_created, 2);
+        assert_eq!(counters.webview_create_avg_ms, 20.0);
+        assert_eq!(counters.webview_create_max_ms, 30.0);
+    }
+
+    #[test]
+    fn own_process_usage_is_measurable() {
+        let usage = current_process_usage().expect("the current process can be measured");
+        assert_eq!(usage.pid, std::process::id());
+        assert!(usage.working_set > 1024 * 1024, "{usage:?}");
+    }
+
+    #[test]
+    fn unknown_process_yields_none() {
+        assert!(process_usage(u32::MAX - 7).is_none());
+    }
+}

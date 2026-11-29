@@ -81,8 +81,9 @@ fn clean_name(name: &str) -> Result<String> {
 }
 
 pub fn list(conn: &Connection) -> Result<Vec<Profile>> {
-    let mut stmt =
-        conn.prepare_cached(&format!("SELECT {COLUMNS} FROM profiles ORDER BY position, created_at"))?;
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {COLUMNS} FROM profiles ORDER BY position, created_at"
+    ))?;
     let rows = stmt.query_map([], row_to_profile)?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
@@ -143,8 +144,11 @@ pub fn create(conn: &Connection, name: &str, color: &str) -> Result<Profile> {
     if !PROFILE_COLORS.contains(&color) {
         return Err(ProfileError::InvalidColor);
     }
-    let position: i64 =
-        conn.query_row("SELECT COALESCE(MAX(position), -1) + 1 FROM profiles", [], |r| r.get(0))?;
+    let position: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(position), -1) + 1 FROM profiles",
+        [],
+        |r| r.get(0),
+    )?;
     for _ in 0..8 {
         let id = format!("{}-{}", slug(&name), random_suffix());
         debug_assert!(is_valid_profile_id(&id));
@@ -164,7 +168,10 @@ pub fn create(conn: &Connection, name: &str, color: &str) -> Result<Profile> {
 
 pub fn rename(conn: &Connection, id: &str, name: &str) -> Result<()> {
     let name = clean_name(name)?;
-    match conn.execute("UPDATE profiles SET name = ?2 WHERE id = ?1", params![id, name])? {
+    match conn.execute(
+        "UPDATE profiles SET name = ?2 WHERE id = ?1",
+        params![id, name],
+    )? {
         0 => Err(ProfileError::NotFound),
         _ => Ok(()),
     }
@@ -174,7 +181,10 @@ pub fn set_color(conn: &Connection, id: &str, color: &str) -> Result<()> {
     if !PROFILE_COLORS.contains(&color) {
         return Err(ProfileError::InvalidColor);
     }
-    match conn.execute("UPDATE profiles SET color = ?2 WHERE id = ?1", params![id, color])? {
+    match conn.execute(
+        "UPDATE profiles SET color = ?2 WHERE id = ?1",
+        params![id, color],
+    )? {
         0 => Err(ProfileError::NotFound),
         _ => Ok(()),
     }
@@ -182,7 +192,10 @@ pub fn set_color(conn: &Connection, id: &str, color: &str) -> Result<()> {
 
 /// Records that a profile was just used.
 pub fn touch(conn: &Connection, id: &str) -> Result<()> {
-    conn.execute("UPDATE profiles SET last_used = ?2 WHERE id = ?1", params![id, now_ms()])?;
+    conn.execute(
+        "UPDATE profiles SET last_used = ?2 WHERE id = ?1",
+        params![id, now_ms()],
+    )?;
     Ok(())
 }
 
@@ -260,30 +273,48 @@ mod tests {
         assert!(work.id.starts_with("work-stuff-"));
         assert!(is_valid_profile_id(&work.id));
         let cyr = create(&conn, "Работа", PROFILE_COLORS[2]).unwrap();
-        assert!(cyr.id.starts_with("profile-"), "non-ASCII names get a generic slug");
-        assert_ne!(create(&conn, "Work Stuff", PROFILE_COLORS[1]).unwrap().id, work.id);
+        assert!(
+            cyr.id.starts_with("profile-"),
+            "non-ASCII names get a generic slug"
+        );
+        assert_ne!(
+            create(&conn, "Work Stuff", PROFILE_COLORS[1]).unwrap().id,
+            work.id
+        );
 
         rename(&conn, &work.id, "Job").unwrap();
         set_color(&conn, &work.id, PROFILE_COLORS[3]).unwrap();
         let updated = get(&conn, &work.id).unwrap();
-        assert_eq!((updated.name.as_str(), updated.color.as_str()), ("Job", PROFILE_COLORS[3]));
+        assert_eq!(
+            (updated.name.as_str(), updated.color.as_str()),
+            ("Job", PROFILE_COLORS[3])
+        );
         assert_eq!(list(&conn).unwrap().len(), 4);
     }
 
     #[test]
     fn validation() {
         let conn = conn();
-        assert!(matches!(create(&conn, "   ", PROFILE_COLORS[0]), Err(ProfileError::InvalidName)));
+        assert!(matches!(
+            create(&conn, "   ", PROFILE_COLORS[0]),
+            Err(ProfileError::InvalidName)
+        ));
         assert!(matches!(
             create(&conn, &"x".repeat(41), PROFILE_COLORS[0]),
             Err(ProfileError::InvalidName)
         ));
-        assert!(matches!(create(&conn, "ok", "red"), Err(ProfileError::InvalidColor)));
+        assert!(matches!(
+            create(&conn, "ok", "red"),
+            Err(ProfileError::InvalidColor)
+        ));
         assert!(matches!(
             create(&conn, "ok", "javascript:alert(1)"),
             Err(ProfileError::InvalidColor)
         ));
-        assert!(matches!(rename(&conn, "missing", "x"), Err(ProfileError::NotFound)));
+        assert!(matches!(
+            rename(&conn, "missing", "x"),
+            Err(ProfileError::NotFound)
+        ));
     }
 
     #[test]
@@ -314,13 +345,19 @@ mod tests {
 
         // A running profile cannot be deleted.
         let guard = crate::app::instance::acquire(&work_paths, |_| {}).unwrap();
-        assert!(matches!(delete(&conn, &paths, &work.id), Err(ProfileError::InUse)));
+        assert!(matches!(
+            delete(&conn, &paths, &work.id),
+            Err(ProfileError::InUse)
+        ));
         drop(guard);
 
         delete(&conn, &paths, &work.id).unwrap();
         assert!(!work_paths.dir().exists());
         assert!(matches!(get(&conn, &work.id), Err(ProfileError::NotFound)));
-        assert!(matches!(delete(&conn, &paths, "missing"), Err(ProfileError::NotFound)));
+        assert!(matches!(
+            delete(&conn, &paths, "missing"),
+            Err(ProfileError::NotFound)
+        ));
     }
 
     #[test]

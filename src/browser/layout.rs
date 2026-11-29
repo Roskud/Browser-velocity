@@ -30,7 +30,10 @@ impl Rect {
     }
 
     pub fn is_finite(&self) -> bool {
-        self.x.is_finite() && self.y.is_finite() && self.width.is_finite() && self.height.is_finite()
+        self.x.is_finite()
+            && self.y.is_finite()
+            && self.width.is_finite()
+            && self.height.is_finite()
     }
 }
 
@@ -67,7 +70,12 @@ impl WindowLayout {
 
     /// Bounds of the toolbar WebView.
     pub fn chrome(&self) -> Rect {
-        Rect::new(0.0, 0.0, self.width.max(0.0), self.effective_chrome_height())
+        Rect::new(
+            0.0,
+            0.0,
+            self.width.max(0.0),
+            self.effective_chrome_height(),
+        )
     }
 
     /// Bounds of the active tab's WebView.
@@ -107,7 +115,10 @@ pub fn popup_rect(window: (f64, f64), anchor: Rect, size: (f64, f64), align: Pop
         PopupAlign::Cover => anchor.y,
         _ => anchor.bottom() + GAP,
     };
-    x = x.clamp(MARGIN.min(window_width), (window_width - width - MARGIN).max(MARGIN.min(window_width)));
+    x = x.clamp(
+        MARGIN.min(window_width),
+        (window_width - width - MARGIN).max(MARGIN.min(window_width)),
+    );
     let max_height = (window_height - y - MARGIN).max(0.0);
     let mut height = size.1.max(1.0);
     if height > max_height {
@@ -193,16 +204,36 @@ mod tests {
     fn popup_is_kept_inside_window() {
         let window = (800.0, 600.0);
         // Too far right.
-        let rect = popup_rect(window, Rect::new(780.0, 40.0, 20.0, 20.0), (300.0, 200.0), PopupAlign::Start);
+        let rect = popup_rect(
+            window,
+            Rect::new(780.0, 40.0, 20.0, 20.0),
+            (300.0, 200.0),
+            PopupAlign::Start,
+        );
         assert!(rect.right() <= 800.0 - 6.0);
         // Too far left.
-        let rect = popup_rect(window, Rect::new(0.0, 40.0, 20.0, 20.0), (300.0, 200.0), PopupAlign::End);
+        let rect = popup_rect(
+            window,
+            Rect::new(0.0, 40.0, 20.0, 20.0),
+            (300.0, 200.0),
+            PopupAlign::End,
+        );
         assert!(rect.x >= 6.0);
         // Taller than the window: shrinks.
-        let rect = popup_rect(window, Rect::new(100.0, 40.0, 20.0, 20.0), (300.0, 2000.0), PopupAlign::Start);
+        let rect = popup_rect(
+            window,
+            Rect::new(100.0, 40.0, 20.0, 20.0),
+            (300.0, 2000.0),
+            PopupAlign::Start,
+        );
         assert!(rect.bottom() <= 600.0 - 6.0 + 0.5);
         // Wider than the window: shrinks.
-        let rect = popup_rect(window, Rect::new(100.0, 40.0, 20.0, 20.0), (5000.0, 100.0), PopupAlign::Start);
+        let rect = popup_rect(
+            window,
+            Rect::new(100.0, 40.0, 20.0, 20.0),
+            (5000.0, 100.0),
+            PopupAlign::Start,
+        );
         assert!(rect.width <= 800.0 - 12.0);
         assert!(rect.x >= 6.0);
     }

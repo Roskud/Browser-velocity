@@ -47,7 +47,10 @@ pub enum IpcParseError {
 /// A bridge token is exactly 32 lowercase hex characters. The strict format
 /// is what makes it safe to splice into evaluated script.
 pub fn is_valid_token(token: &str) -> bool {
-    token.len() == 32 && token.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    token.len() == 32
+        && token
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 pub fn parse_request(body: &str) -> Result<IpcRequest, IpcParseError> {
@@ -124,7 +127,11 @@ pub type CmdResult = Result<Value, CmdError>;
 /// Deserializes command arguments into a typed struct.
 pub fn args<T: serde::de::DeserializeOwned>(value: &Value) -> Result<T, CmdError> {
     // Commands without arguments may send `null`; treat it as `{}`.
-    let value = if value.is_null() { json!({}) } else { value.clone() };
+    let value = if value.is_null() {
+        json!({})
+    } else {
+        value.clone()
+    };
     serde_json::from_value(value).map_err(|err| CmdError::invalid(err.to_string()))
 }
 
@@ -143,7 +150,9 @@ fn call_script(token: &str, payload: &Value) -> Option<String> {
 pub fn reply_script(token: &str, id: u64, result: &CmdResult) -> Option<String> {
     let payload = match result {
         Ok(data) => json!({ "id": id, "ok": true, "data": data }),
-        Err(err) => json!({ "id": id, "ok": false, "error": { "code": err.code, "message": err.message } }),
+        Err(err) => {
+            json!({ "id": id, "ok": false, "error": { "code": err.code, "message": err.message } })
+        }
     };
     call_script(token, &payload)
 }
@@ -161,7 +170,8 @@ mod tests {
 
     #[test]
     fn parses_valid_request() {
-        let body = format!(r#"{{"id":7,"cmd":"history.query","args":{{"text":"x"}},"t":"{TOKEN}"}}"#);
+        let body =
+            format!(r#"{{"id":7,"cmd":"history.query","args":{{"text":"x"}},"t":"{TOKEN}"}}"#);
         let request = parse_request(&body).unwrap();
         assert_eq!(request.id, 7);
         assert_eq!(request.cmd, "history.query");
@@ -174,16 +184,34 @@ mod tests {
         let with = |cmd: &str, token: &str| format!(r#"{{"id":1,"cmd":"{cmd}","t":"{token}"}}"#);
         assert_eq!(parse_request("not json"), Err(IpcParseError::Malformed));
         assert_eq!(parse_request("{}"), Err(IpcParseError::Malformed));
-        assert_eq!(parse_request(r#"{"id":"x","cmd":"a.b"}"#), Err(IpcParseError::Malformed));
-        assert_eq!(parse_request(&with("nodot", TOKEN)), Err(IpcParseError::BadCommand));
-        assert_eq!(parse_request(&with("A.B", TOKEN)), Err(IpcParseError::BadCommand));
-        assert_eq!(parse_request(&with("a.b", "")), Err(IpcParseError::BadToken));
-        assert_eq!(parse_request(&with("a.b", "xyz")), Err(IpcParseError::BadToken));
+        assert_eq!(
+            parse_request(r#"{"id":"x","cmd":"a.b"}"#),
+            Err(IpcParseError::Malformed)
+        );
+        assert_eq!(
+            parse_request(&with("nodot", TOKEN)),
+            Err(IpcParseError::BadCommand)
+        );
+        assert_eq!(
+            parse_request(&with("A.B", TOKEN)),
+            Err(IpcParseError::BadCommand)
+        );
+        assert_eq!(
+            parse_request(&with("a.b", "")),
+            Err(IpcParseError::BadToken)
+        );
+        assert_eq!(
+            parse_request(&with("a.b", "xyz")),
+            Err(IpcParseError::BadToken)
+        );
         assert_eq!(
             parse_request(&with("a.b", "0123456789ABCDEF0123456789ABCDEF")),
             Err(IpcParseError::BadToken)
         );
-        let huge = format!(r#"{{"id":1,"cmd":"a.b","t":"{TOKEN}","args":"{}"}}"#, "x".repeat(MAX_MESSAGE_BYTES));
+        let huge = format!(
+            r#"{{"id":1,"cmd":"a.b","t":"{TOKEN}","args":"{}"}}"#,
+            "x".repeat(MAX_MESSAGE_BYTES)
+        );
         assert_eq!(parse_request(&huge), Err(IpcParseError::TooLarge));
     }
 
@@ -234,7 +262,10 @@ mod tests {
             #[serde(default)]
             flag: bool,
         }
-        assert_eq!(args::<A>(&json!({"id": 5})).unwrap(), A { id: 5, flag: false });
+        assert_eq!(
+            args::<A>(&json!({"id": 5})).unwrap(),
+            A { id: 5, flag: false }
+        );
         assert!(args::<A>(&json!({"id": "five"})).is_err());
         assert!(args::<A>(&Value::Null).is_err());
         #[derive(Deserialize, Debug, PartialEq, Default)]

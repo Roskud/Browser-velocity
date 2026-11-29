@@ -13,6 +13,8 @@ pub mod browser;
 pub mod downloads;
 pub mod history;
 pub mod navigation;
+pub mod performance;
+pub mod privacy;
 pub mod profiles;
 pub mod proxy;
 pub mod security;

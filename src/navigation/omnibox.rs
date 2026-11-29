@@ -22,11 +22,19 @@ pub enum NavTarget {
     /// Navigate to `url`. `https_upgraded` is true when the user did not type
     /// a scheme and `https://` was assumed; the caller may retry over HTTP if
     /// the HTTPS connection cannot be established.
-    Url { url: String, https_upgraded: bool },
+    Url {
+        url: String,
+        https_upgraded: bool,
+    },
     /// Run a web search.
-    Search { url: String, query: String },
+    Search {
+        url: String,
+        query: String,
+    },
     /// Open an internal page (display URL).
-    Internal { display: String },
+    Internal {
+        display: String,
+    },
     Blocked(BlockReason),
 }
 
@@ -110,9 +118,9 @@ fn valid_label(label: &str) -> bool {
         && label.chars().count() <= 63
         && !label.starts_with('-')
         && !label.ends_with('-')
-        && label
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || (!c.is_ascii() && c.is_alphanumeric()))
+        && label.chars().all(|c| {
+            c.is_ascii_alphanumeric() || c == '-' || (!c.is_ascii() && c.is_alphanumeric())
+        })
 }
 
 /// How schemeless input that looks like a host should be opened.
@@ -140,7 +148,8 @@ fn classify_host_input(text: &str) -> Option<HostKind> {
                 .strip_prefix(':')
                 .map(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
                 .unwrap_or(false);
-        return (addr.parse::<std::net::Ipv6Addr>().is_ok() && port_ok).then_some(HostKind::PlainHttp);
+        return (addr.parse::<std::net::Ipv6Addr>().is_ok() && port_ok)
+            .then_some(HostKind::PlainHttp);
     }
     let (host, port) = match authority.rsplit_once(':') {
         Some((host, port)) => {
@@ -175,10 +184,7 @@ fn classify_host_input(text: &str) -> Option<HostKind> {
         return (has_path || port.is_some()).then_some(HostKind::PlainHttp);
     }
     // Purely numeric dotted input that is not an IPv4 address ("3.14", "1.2.3").
-    if labels
-        .iter()
-        .all(|l| l.chars().all(|c| c.is_ascii_digit()))
-    {
+    if labels.iter().all(|l| l.chars().all(|c| c.is_ascii_digit())) {
         return None;
     }
     let ascii = idna::domain_to_ascii(host).ok()?;
@@ -341,7 +347,10 @@ mod tests {
 
     #[test]
     fn explicit_http_urls() {
-        assert_eq!(resolve("https://example.com"), url("https://example.com/", false));
+        assert_eq!(
+            resolve("https://example.com"),
+            url("https://example.com/", false)
+        );
         assert_eq!(
             resolve("  HTTP://Example.COM/Path?q=1#f  "),
             url("http://example.com/Path?q=1#f", false)
@@ -355,28 +364,52 @@ mod tests {
     #[test]
     fn schemeless_domains_upgrade_to_https() {
         assert_eq!(resolve("example.com"), url("https://example.com/", true));
-        assert_eq!(resolve("example.com/path?x=1"), url("https://example.com/path?x=1", true));
-        assert_eq!(resolve("sub.example.co.uk"), url("https://sub.example.co.uk/", true));
+        assert_eq!(
+            resolve("example.com/path?x=1"),
+            url("https://example.com/path?x=1", true)
+        );
+        assert_eq!(
+            resolve("sub.example.co.uk"),
+            url("https://sub.example.co.uk/", true)
+        );
         assert_eq!(resolve("example.com."), url("https://example.com./", true));
-        assert_eq!(resolve("example.com:443"), url("https://example.com/", true));
+        assert_eq!(
+            resolve("example.com:443"),
+            url("https://example.com/", true)
+        );
     }
 
     #[test]
     fn local_targets_use_http() {
         assert_eq!(resolve("localhost"), url("http://localhost/", false));
-        assert_eq!(resolve("localhost:3000/app"), url("http://localhost:3000/app", false));
+        assert_eq!(
+            resolve("localhost:3000/app"),
+            url("http://localhost:3000/app", false)
+        );
         assert_eq!(resolve("192.168.1.1"), url("http://192.168.1.1/", false));
-        assert_eq!(resolve("10.0.0.5:8080"), url("http://10.0.0.5:8080/", false));
+        assert_eq!(
+            resolve("10.0.0.5:8080"),
+            url("http://10.0.0.5:8080/", false)
+        );
         assert_eq!(resolve("[::1]:8080"), url("http://[::1]:8080/", false));
-        assert_eq!(resolve("example.com:8080"), url("http://example.com:8080/", false));
+        assert_eq!(
+            resolve("example.com:8080"),
+            url("http://example.com:8080/", false)
+        );
         assert_eq!(resolve("intranet/"), url("http://intranet/", false));
         assert_eq!(resolve("nas:5000"), url("http://nas:5000/", false));
     }
 
     #[test]
     fn idn_hosts() {
-        assert_eq!(resolve("пример.рф"), url("https://xn--e1afmkfd.xn--p1ai/", true));
-        assert_eq!(resolve("münchen.de/x"), url("https://xn--mnchen-3ya.de/x", true));
+        assert_eq!(
+            resolve("пример.рф"),
+            url("https://xn--e1afmkfd.xn--p1ai/", true)
+        );
+        assert_eq!(
+            resolve("münchen.de/x"),
+            url("https://xn--mnchen-3ya.de/x", true)
+        );
     }
 
     #[test]
@@ -481,7 +514,10 @@ mod tests {
 
     #[test]
     fn file_urls_respect_setting() {
-        assert_eq!(resolve("file:///C:/a.html"), url("file:///C:/a.html", false));
+        assert_eq!(
+            resolve("file:///C:/a.html"),
+            url("file:///C:/a.html", false)
+        );
         let engine = SearchEngine::builtin("duckduckgo").unwrap();
         let blocked = resolve_input(
             "file:///C:/a.html",

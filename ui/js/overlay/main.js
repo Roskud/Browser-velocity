@@ -574,6 +574,9 @@ const views = {
       if (event.key === "ArrowDown" || event.key === "ArrowUp") {
         event.preventDefault();
         if (items.length === 0) return;
+        // The user is now navigating this list: results still in flight for
+        // earlier keystrokes must not replace it under the cursor.
+        querySeq++;
         selected = (selected + (event.key === "ArrowDown" ? 1 : -1) + items.length) % items.length;
         const item = items[selected];
         input.value = item.type === "search" ? item.query || typed : item.url || typed;

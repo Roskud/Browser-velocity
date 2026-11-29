@@ -145,7 +145,10 @@ mod tests {
         let engine = SearchEngine::from_settings(&settings);
         assert_eq!(engine.id, "custom");
         assert_eq!(engine.name, "search.example");
-        assert_eq!(engine.search_url("x y"), "https://search.example/?query=x+y");
+        assert_eq!(
+            engine.search_url("x y"),
+            "https://search.example/?query=x+y"
+        );
         settings.search_engine = "does-not-exist".into();
         assert_eq!(SearchEngine::from_settings(&settings).id, "duckduckgo");
     }

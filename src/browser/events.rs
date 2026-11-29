@@ -1,0 +1,940 @@
+//! Reactions of a window to WebView events and browser commands.
+
+use std::time::Instant;
+
+use serde_json::json;
+
+use super::{
+    commands::{next_zoom, Command},
+    handlers,
+    layout::{PopupAlign, Rect},
+    window::{BrowserWindow, Disposition, InfobarAction, ViewRole},
+};
+use crate::{
+    app::shell::{state::AppAction, Core},
+    downloads::{self, DownloadState},
+    history::{self, Transition},
+    navigation::{self, classify_web_error, internal, omnibox::http_fallback, InternalPage},
+    storage::now_ms,
+    tabs::{InsertAt, TabId, TabState, DEFAULT_CONTEXT},
+    webview::events::{DownloadEvent, ViewEvent, ViewId},
+};
+
+impl BrowserWindow {
+    /// Entry point for everything a WebView of this window reports.
+    pub fn on_view_event(&mut self, core: &mut Core, view: ViewId, event: ViewEvent) {
+        let Some(role) = self.role_of(view) else {
+            return;
+        };
+        match event {
+            ViewEvent::Ipc { source_url, body } => {
+                handlers::handle_ipc(self, core, view, role, &source_url, &body)
+            }
+            ViewEvent::Command(command) => self.run_command(core, command),
+            ViewEvent::RuntimeUpdated => {
+                self.add_infobar(
+                    "info",
+                    "runtime-updated",
+                    "infobar.runtime_updated",
+                    json!({}),
+                    vec![InfobarAction {
+                        id: "restart".into(),
+                        label_key: "common.restart_now".into(),
+                        primary: true,
+                    }],
+                );
+            }
+            ViewEvent::Download(event) => self.on_download_event(core, view, event),
+            other => {
+                if let ViewRole::Tab(tab) = role {
+                    self.on_tab_event(core, tab, other);
+                }
+            }
+        }
+    }
+
+    fn on_tab_event(&mut self, core: &mut Core, id: TabId, event: ViewEvent) {
+        let is_active = self.strip.active_id() == Some(id);
+        match event {
+            ViewEvent::TitleChanged(title) => {
+                let Some(tab) = self.strip.get_mut(id) else {
+                    return;
+                };
+                // The error page reports the failed host as its title; keep
+                // the browser's own fallback for it.
+                let title = if title.is_empty()
+                    || title.starts_with("https://")
+                    || title.starts_with("http://")
+                {
+                    navigation::fallback_title(&tab.url)
+                } else {
+                    title
+                };
+                if tab.title != title {
+                    tab.title = title.clone();
+                    let url = tab.url.clone();
+                    let is_error = tab.error.is_some();
+                    if !self.private && !is_error && history::should_record(&url) {
+                        core.db.execute("update history title", move |conn| {
+                            history::update_title(conn, &url, &title)
+                        });
+                    }
+                    self.mark_dirty();
+                    self.session_dirty = true;
+                    if is_active {
+                        self.set_title_for_active();
+                    }
+                }
+            }
+            ViewEvent::NavStarting { url } => {
+                let display = core.to_display_url(&url);
+                let meta = self.nav.entry(id).or_default();
+                meta.started = Some(Instant::now());
+                if meta.pending_url.is_none() {
+                    meta.pending_url = Some(display);
+                }
+                if let Some(tab) = self.strip.get_mut(id) {
+                    if !tab.loading {
+                        tab.loading = true;
+                        self.mark_dirty();
+                    }
+                }
+            }
+            ViewEvent::LoadStarted { url } => {
+                // A new document: the previous page's bridge token is void.
+                self.forget_page_token(id);
+                self.apply_url(core, id, &url);
+                if let Some(tab) = self.strip.get_mut(id) {
+                    tab.loading = true;
+                    tab.blocked = 0;
+                }
+                self.mark_dirty();
+            }
+            ViewEvent::UrlChanged { url } => {
+                self.apply_url(core, id, &url);
+            }
+            ViewEvent::LoadFinished { url } => {
+                self.apply_url(core, id, &url);
+                if let Some(tab) = self.strip.get_mut(id) {
+                    tab.loading = false;
+                }
+                self.refresh_history_buttons(id);
+                // WebView2 reports the outcome separately (`NavResult`);
+                // other engines only tell us that loading ended.
+                if !cfg!(windows) {
+                    self.finish_navigation(core, id, true);
+                }
+                self.mark_dirty();
+            }
+            ViewEvent::HistoryChanged {
+                can_go_back,
+                can_go_forward,
+            } => {
+                if let Some(tab) = self.strip.get_mut(id) {
+                    tab.can_go_back = can_go_back;
+                    tab.can_go_forward = can_go_forward;
+                    self.mark_dirty();
+                }
+            }
+            ViewEvent::NavResult {
+                url,
+                success,
+                error_status,
+                http_status,
+            } => {
+                if let Some(tab) = self.strip.get_mut(id) {
+                    tab.loading = false;
+                }
+                self.mark_dirty();
+                if success {
+                    self.apply_url(core, id, &url);
+                    self.finish_navigation(core, id, true);
+                    return;
+                }
+                let kind = classify_web_error(error_status);
+                tracing::debug!(error_status, http_status, ?kind, "navigation failed");
+                if !kind.shows_error_page() || internal::is_internal_platform_url(core.flavor, &url)
+                {
+                    // Cancelled navigations and failures of our own pages are
+                    // not replaced by an error page.
+                    self.nav.entry(id).or_default().pending_url = None;
+                    return;
+                }
+                let meta = self.nav.entry(id).or_default();
+                let failed_url = meta
+                    .pending_url
+                    .take()
+                    .filter(|u| !u.is_empty() && !u.starts_with("velocity://"))
+                    .unwrap_or_else(|| core.to_display_url(&url));
+                let upgraded = std::mem::take(&mut meta.https_upgraded);
+                let typed = meta.typed;
+                self.finish_navigation(core, id, false);
+                if upgraded && kind.allows_http_fallback() {
+                    if let Some(fallback) = http_fallback(&failed_url) {
+                        tracing::info!(
+                            "HTTPS upgrade failed; retrying the typed address over HTTP"
+                        );
+                        self.navigate_display(core, id, &fallback, typed, false);
+                        return;
+                    }
+                }
+                self.show_error_page(
+                    core,
+                    id,
+                    &failed_url,
+                    kind.code(),
+                    &format!("status {error_status}"),
+                );
+            }
+            ViewEvent::NavigationDenied { url } => {
+                tracing::debug!(len = url.len(), "navigation denied by policy");
+            }
+            ViewEvent::NewWindow { url, .. } => {
+                // Popups open as tabs next to their opener, in its context.
+                let scheme_ok = url.starts_with("http://")
+                    || url.starts_with("https://")
+                    || url == "about:blank";
+                if scheme_ok
+                    && internal::classify_origin(core.flavor, &url) == internal::OriginKind::Web
+                {
+                    self.open_url(core, &url, Disposition::Foreground, Some(id));
+                }
+            }
+            ViewEvent::Favicon { data_url } => {
+                let Some(tab) = self.strip.get_mut(id) else {
+                    return;
+                };
+                tab.favicon = data_url.clone();
+                let host = navigation::host_of(&tab.url);
+                if let Some(data) = &data_url {
+                    core.remember_favicon(&host, data, !self.private);
+                }
+                self.chrome_event("favicon", &json!({ "id": id, "data": data_url }));
+            }
+            ViewEvent::Audio { audible } => {
+                if let Some(tab) = self.strip.get_mut(id) {
+                    tab.audible = audible;
+                    self.mark_dirty();
+                }
+            }
+            ViewEvent::Muted { muted } => {
+                if let Some(tab) = self.strip.get_mut(id) {
+                    tab.muted = muted;
+                    self.mark_dirty();
+                }
+            }
+            ViewEvent::Zoom { factor } => {
+                if let Some(tab) = self.strip.get_mut(id) {
+                    if (tab.zoom - factor).abs() > 0.001 {
+                        tab.zoom = factor;
+                        self.mark_dirty();
+                        self.session_dirty = true;
+                    }
+                }
+            }
+            ViewEvent::Fullscreen { on } => {
+                if is_active {
+                    self.set_page_fullscreen(on);
+                }
+            }
+            ViewEvent::ProcessFailed { kind } => {
+                tracing::warn!(kind, "WebView process failed");
+                if kind == "renderer" || kind == "browser" {
+                    if let Some(tab) = self.strip.get_mut(id) {
+                        tab.state = TabState::Crashed;
+                        tab.loading = false;
+                        tab.audible = false;
+                    }
+                    if is_active {
+                        self.toast("danger", "toast.tab_crashed", json!({}));
+                    }
+                    self.mark_dirty();
+                }
+            }
+            ViewEvent::Focused => {
+                // The user clicked into the page: dismiss any popup.
+                if self.overlay_kind().is_some() {
+                    self.dismiss_overlay(core);
+                }
+            }
+            ViewEvent::CloseRequested => self.close_tab(core, id),
+            ViewEvent::Permission {
+                request,
+                origin,
+                kind,
+                user_initiated,
+            } => self.on_permission_request(core, id, request, origin, kind, user_initiated),
+            ViewEvent::ContextMenu {
+                request,
+                x,
+                y,
+                items,
+                ..
+            } => {
+                let top = self.chrome_height();
+                self.open_overlay(
+                    core,
+                    "page_menu",
+                    Rect::new(x, y + top, 0.0, 0.0),
+                    PopupAlign::Start,
+                    json!({ "request_id": request, "items": items }),
+                    Some(request),
+                );
+            }
+            ViewEvent::Blocked { .. } => {
+                if let Some(tab) = self.strip.get_mut(id) {
+                    tab.blocked = tab.blocked.saturating_add(1);
+                    core.metrics.count_blocked(1);
+                    self.mark_dirty();
+                }
+            }
+            ViewEvent::ExternalBlocked { .. } => {
+                if is_active {
+                    self.toast("warn", "toast.blocked_scheme", json!({}));
+                }
+            }
+            ViewEvent::CertificateError { url } => {
+                self.nav.entry(id).or_default().cert_error_host = Some(navigation::host_of(&url));
+                self.mark_dirty();
+            }
+            ViewEvent::Ipc { .. }
+            | ViewEvent::Command(_)
+            | ViewEvent::Download(_)
+            | ViewEvent::RuntimeUpdated => {}
+        }
+    }
+
+    /// Updates a tab's URL from a platform URL reported by its WebView.
+    fn apply_url(&mut self, core: &mut Core, id: TabId, platform_url: &str) {
+        if platform_url.is_empty() {
+            return;
+        }
+        let display = core.to_display_url(platform_url);
+        let is_error_page = internal::parse_error_page_url(core.flavor, platform_url).is_some();
+        let Some(tab) = self.strip.get_mut(id) else {
+            return;
+        };
+        if !is_error_page {
+            tab.error = None;
+        }
+        if tab.url == display {
+            return;
+        }
+        let host_changed = navigation::host_of(&tab.url) != navigation::host_of(&display);
+        tab.url = display.clone();
+        tab.security = navigation::display_url(&display).security;
+        if host_changed {
+            tab.favicon = core.favicon_for_url(&display).cloned();
+            self.chrome_event(
+                "favicon",
+                &json!({ "id": id, "data": tab_favicon(self, id) }),
+            );
+        }
+        self.mark_dirty();
+        self.session_dirty = true;
+        self.refresh_bookmarked(core, id);
+    }
+
+    /// Asynchronously refreshes the "is this page bookmarked" flag of a tab.
+    pub fn refresh_bookmarked(&mut self, core: &mut Core, id: TabId) {
+        let Some(tab) = self.strip.get(id) else {
+            return;
+        };
+        let url = tab.url.clone();
+        let window = self.id();
+        let lookup_url = url.clone();
+        core.db_then(
+            move |conn| Ok(crate::bookmarks::is_bookmarked(conn, &lookup_url).unwrap_or(false)),
+            move |app, result| {
+                let Some(win) = app.windows.get_mut(&window) else {
+                    return;
+                };
+                // Only apply if the tab is still on the URL we asked about.
+                if win.strip.get(id).map(|t| t.url.as_str()) != Some(url.as_str()) {
+                    return;
+                }
+                let bookmarked = result.unwrap_or(false);
+                let meta = win.nav.entry(id).or_default();
+                if meta.bookmarked != bookmarked {
+                    meta.bookmarked = bookmarked;
+                    win.mark_dirty();
+                }
+            },
+        );
+    }
+
+    fn refresh_history_buttons(&mut self, id: TabId) {
+        // Engines without a history-changed event are polled when a load ends.
+        if cfg!(windows) {
+            return;
+        }
+        let Some(view) = self.view(id) else { return };
+        let (back, forward) = (view.can_go_back(), view.can_go_forward());
+        if let Some(tab) = self.strip.get_mut(id) {
+            tab.can_go_back = back;
+            tab.can_go_forward = forward;
+        }
+    }
+
+    /// Bookkeeping when a top-level navigation ends: timing and history.
+    fn finish_navigation(&mut self, core: &mut Core, id: TabId, success: bool) {
+        let Some(tab) = self.strip.get(id) else {
+            return;
+        };
+        let url = tab.url.clone();
+        let title = tab.title.clone();
+        let is_error = tab.error.is_some();
+        let meta = self.nav.entry(id).or_default();
+        let typed = std::mem::take(&mut meta.typed);
+        if success {
+            meta.pending_url = None;
+            meta.https_upgraded = false;
+        }
+        let Some(started) = meta.started.take() else {
+            // No navigation was in flight (e.g. a same-document change).
+            return;
+        };
+        if !history::should_record(&url) || is_error {
+            return;
+        }
+        core.metrics.record_navigation(
+            &navigation::host_of(&url),
+            started.elapsed().as_secs_f64() * 1000.0,
+            success,
+        );
+        if success && !self.private {
+            let transition = if typed {
+                Transition::Typed
+            } else {
+                Transition::Link
+            };
+            core.db.execute("record history visit", move |conn| {
+                history::record_visit(conn, &url, &title, now_ms(), transition).map(|_| ())
+            });
+        }
+    }
+
+    // ------------------------------------------------------------- downloads --
+
+    fn on_download_event(&mut self, core: &mut Core, view: ViewId, event: DownloadEvent) {
+        match event {
+            DownloadEvent::Started {
+                key,
+                url,
+                path,
+                mime,
+                total_bytes,
+            } => {
+                let name = file_name(&path);
+                let (insert_url, insert_path) = (url.clone(), path.clone());
+                // Synchronous on purpose: the row id is needed to route the
+                // progress events that follow immediately.
+                let row = core.db.call(move |conn| {
+                    downloads::insert(conn, &insert_url, &insert_path, &mime, total_bytes)
+                });
+                match row {
+                    Ok(row) => {
+                        self.downloads.insert((view, key), row);
+                        core.downloads_live.insert(row, (0, total_bytes));
+                        self.toast("info", "toast.download_started", json!({ "name": name }));
+                    }
+                    Err(err) => tracing::error!(%err, "cannot record download"),
+                }
+                core.queue(AppAction::DownloadsChanged);
+            }
+            DownloadEvent::Progress {
+                key,
+                received_bytes,
+                total_bytes,
+                paused,
+            } => {
+                let Some(row) = self.downloads.get(&(view, key)).copied() else {
+                    return;
+                };
+                core.downloads_live
+                    .insert(row, (received_bytes, total_bytes));
+                let state = if paused {
+                    DownloadState::Paused
+                } else {
+                    DownloadState::InProgress
+                };
+                core.db.execute("download progress", move |conn| {
+                    downloads::update_progress(conn, row, received_bytes, total_bytes, state)
+                });
+                core.queue(AppAction::DownloadsChanged);
+            }
+            DownloadEvent::Finished {
+                key,
+                path,
+                success,
+                cancelled,
+                error,
+            } => {
+                let Some(row) = self.downloads.remove(&(view, key)) else {
+                    return;
+                };
+                core.downloads_live.remove(&row);
+                let state = if success {
+                    DownloadState::Completed
+                } else if cancelled {
+                    DownloadState::Cancelled
+                } else {
+                    DownloadState::Interrupted
+                };
+                if let Some(path) = &path {
+                    self.toast(
+                        "ok",
+                        "toast.download_complete",
+                        json!({ "name": file_name(path) }),
+                    );
+                } else if !cancelled {
+                    self.toast("danger", "toast.download_failed", json!({ "name": "" }));
+                }
+                core.db.execute("finish download", move |conn| {
+                    downloads::finish(conn, row, state, path.as_deref(), error.as_deref())
+                });
+                self.release_detached(view);
+                core.queue(AppAction::DownloadsChanged);
+            }
+        }
+    }
+
+    // ----------------------------------------------------------- permissions --
+
+    fn on_permission_request(
+        &mut self,
+        core: &mut Core,
+        id: TabId,
+        request: u64,
+        origin: String,
+        kind: String,
+        user_initiated: bool,
+    ) {
+        let site = navigation::origin_of(&origin).unwrap_or_default();
+        // Internal pages are never asked through this path, and requests from
+        // origins we cannot name are denied.
+        if site.is_empty() {
+            self.resolve_permission(id, request, Some(false));
+            return;
+        }
+        let stored = core.permission_for(&site, &kind);
+        if let Some(allow) = stored {
+            self.resolve_permission(id, request, Some(allow));
+            return;
+        }
+        if !user_initiated && kind == "notifications" {
+            // Notification prompts without a user gesture are spam.
+            self.resolve_permission(id, request, Some(false));
+            return;
+        }
+        if self.private && kind != "clipboard_read" && kind != "automatic_downloads" {
+            // Private windows never persist a decision; ask each time.
+        }
+        self.add_infobar(
+            "info",
+            &format!("permission:{id}:{request}"),
+            &format!("permission.ask.{kind}"),
+            json!({ "site": site, "tab": id, "request": request, "kind": kind }),
+            vec![
+                InfobarAction {
+                    id: "allow".into(),
+                    label_key: "permission.allow".into(),
+                    primary: true,
+                },
+                InfobarAction {
+                    id: "block".into(),
+                    label_key: "permission.block".into(),
+                    primary: false,
+                },
+            ],
+        );
+    }
+
+    /// Answers a pending permission request of a tab.
+    pub fn resolve_permission(&mut self, id: TabId, request: u64, allow: Option<bool>) {
+        if let Some(view) = self.view(id) {
+            view.resolve_permission(request, allow);
+        }
+    }
+
+    // --------------------------------------------------------------- overlay --
+
+    /// Closes the popup and settles whatever request it was answering.
+    pub fn dismiss_overlay(&mut self, core: &mut Core) {
+        if let Some((kind, request)) = self.close_overlay(core) {
+            if kind == "page_menu" {
+                if let (Some(request), Some(view)) = (request, self.active_view()) {
+                    view.select_context_menu_item(request, None);
+                }
+            }
+        }
+    }
+
+    // -------------------------------------------------------------- commands --
+
+    /// Executes a browser command in this window.
+    pub fn run_command(&mut self, core: &mut Core, command: Command) {
+        let active = self.strip.active_id();
+        match command {
+            Command::NewTab => {
+                let at = if core.settings.new_tab_next_to_current {
+                    InsertAt::AfterActive
+                } else {
+                    InsertAt::End
+                };
+                self.open_tab(core, "velocity://newtab", at, true, None, DEFAULT_CONTEXT);
+            }
+            Command::CloseTab => {
+                if let Some(id) = active {
+                    self.close_tab(core, id);
+                }
+            }
+            Command::ReopenClosedTab => self.reopen_closed_tab(core),
+            Command::DuplicateTab => {
+                if let Some(id) = active {
+                    self.duplicate_tab(core, id);
+                }
+            }
+            Command::TogglePinTab => {
+                if let Some(tab) = self.strip.active() {
+                    let (id, pinned) = (tab.id, tab.pinned);
+                    self.strip.set_pinned(id, !pinned);
+                    self.mark_dirty();
+                    self.session_dirty = true;
+                }
+            }
+            Command::ToggleMuteTab => {
+                if let Some(tab) = self.strip.active() {
+                    let (id, muted) = (tab.id, tab.muted);
+                    self.set_tab_muted(id, !muted);
+                }
+            }
+            Command::NextTab | Command::PrevTab => {
+                if let Some(id) = self.strip.neighbor(command == Command::NextTab) {
+                    self.activate_tab(core, id);
+                }
+            }
+            Command::SelectTab(n) => {
+                if let Some(id) = self.strip.by_number(n) {
+                    self.activate_tab(core, id);
+                }
+            }
+            Command::MoveTabLeft | Command::MoveTabRight => {
+                if let Some(id) = active {
+                    if let Some(index) = self.strip.index_of(id) {
+                        let to = if command == Command::MoveTabLeft {
+                            index.saturating_sub(1)
+                        } else {
+                            index + 1
+                        };
+                        self.strip.move_tab(id, to);
+                        self.mark_dirty();
+                        self.session_dirty = true;
+                    }
+                }
+            }
+            Command::NewWindow => core.queue(AppAction::NewWindow {
+                private: false,
+                urls: Vec::new(),
+            }),
+            Command::NewPrivateWindow => core.queue(AppAction::NewWindow {
+                private: true,
+                urls: Vec::new(),
+            }),
+            Command::CloseWindow => core.queue(AppAction::CloseWindow(self.id())),
+            Command::ToggleFullscreen => {
+                let on = !self.fullscreen;
+                self.set_fullscreen(on);
+            }
+            Command::Back => {
+                if let Some(view) = self.active_view() {
+                    view.go_back();
+                }
+            }
+            Command::Forward => {
+                if let Some(view) = self.active_view() {
+                    view.go_forward();
+                }
+            }
+            Command::Reload | Command::HardReload => {
+                if let Some(id) = active {
+                    self.reload_tab(core, id, command == Command::HardReload);
+                }
+            }
+            Command::Stop => {
+                if let Some(view) = self.active_view() {
+                    view.stop();
+                }
+                if let Some(tab) = self.strip.active_mut() {
+                    tab.loading = false;
+                }
+                self.mark_dirty();
+            }
+            Command::Home => {
+                if let Some(id) = active {
+                    let home = if core.settings.homepage.is_empty() {
+                        crate::settings::DEFAULT_HOMEPAGE.to_string()
+                    } else {
+                        core.settings.homepage.clone()
+                    };
+                    self.navigate_input(core, id, &home, false);
+                }
+            }
+            Command::FocusAddressBar => {
+                if self.fullscreen {
+                    self.set_fullscreen(false);
+                }
+                self.request_popup("omnibox");
+            }
+            Command::Find => self.open_find(),
+            Command::FindNext | Command::FindPrev => {
+                if !self.find.open {
+                    self.open_find();
+                } else {
+                    let text = self.find.text.clone();
+                    self.find_in_page(&text, command == Command::FindPrev);
+                }
+            }
+            Command::ZoomIn | Command::ZoomOut | Command::ZoomReset => {
+                let direction = match command {
+                    Command::ZoomIn => "in",
+                    Command::ZoomOut => "out",
+                    _ => "reset",
+                };
+                let zoom = self.zoom_active(direction);
+                self.toast(
+                    "info",
+                    "toast.zoom",
+                    json!({ "percent": (zoom * 100.0).round() as i64 }),
+                );
+            }
+            Command::Print => {
+                if let Some(view) = self.active_view() {
+                    view.print();
+                }
+            }
+            Command::ViewSource => {
+                if let Some(tab) = self.strip.active() {
+                    if tab.url.starts_with("http") {
+                        let url = format!("view-source:{}", tab.url);
+                        let id = tab.id;
+                        let context = tab.context.clone();
+                        self.open_tab(
+                            core,
+                            &url,
+                            InsertAt::AfterOpener(id),
+                            true,
+                            Some(id),
+                            &context,
+                        );
+                    }
+                }
+            }
+            Command::DevTools => {
+                if core.settings.devtools_enabled {
+                    if let Some(view) = self.active_view() {
+                        view.open_devtools();
+                    }
+                }
+            }
+            Command::MainMenu => self.request_popup("main_menu"),
+            Command::ToggleBookmarksBar => {
+                let show = !core.settings.show_bookmarks_bar;
+                if let Err(err) =
+                    handlers::set_setting(self, core, "show_bookmarks_bar", json!(show))
+                {
+                    tracing::warn!(%err, "cannot toggle the bookmarks bar");
+                }
+            }
+            Command::BookmarkPage => self.request_popup("bookmark"),
+            Command::OpenBookmarks => self.open_internal(core, InternalPage::Bookmarks),
+            Command::OpenHistory => self.open_internal(core, InternalPage::History),
+            Command::OpenDownloads => self.open_internal(core, InternalPage::Downloads),
+            Command::OpenSettings => self.open_internal(core, InternalPage::Settings),
+            Command::OpenProxyManager => self.open_internal(core, InternalPage::Proxy),
+            Command::OpenPrivacy => self.open_internal(core, InternalPage::Privacy),
+            Command::OpenPerformance => self.open_internal(core, InternalPage::Performance),
+            Command::OpenProfiles => self.open_internal(core, InternalPage::Profiles),
+            Command::OpenAbout => self.open_internal(core, InternalPage::About),
+            Command::ClearBrowsingData => {
+                self.open_display_or_focus(core, "velocity://privacy/clear");
+            }
+            Command::ProxySwitcher => self.request_popup("proxy"),
+            Command::RotateProxy => handlers::rotate_proxy_now(self, core),
+            Command::Escape => {
+                if self.overlay_kind().is_some() {
+                    self.dismiss_overlay(core);
+                } else if self.find.open {
+                    self.close_find();
+                } else if self.fullscreen {
+                    self.set_fullscreen(false);
+                } else if self.strip.active().map(|t| t.loading).unwrap_or(false) {
+                    self.run_command(core, Command::Stop);
+                }
+            }
+        }
+    }
+
+    /// Opens an internal page, switching to an existing tab that already
+    /// shows it.
+    pub fn open_internal(&mut self, core: &mut Core, page: InternalPage) {
+        self.open_display_or_focus(core, &page.display_url());
+    }
+
+    pub fn open_display_or_focus(&mut self, core: &mut Core, display_url: &str) {
+        let page = display_url.split(['/', '?', '#']).nth(2).unwrap_or("");
+        let existing = self.strip.tabs().iter().find(|tab| {
+            tab.url.starts_with("velocity://")
+                && tab.url.split(['/', '?', '#']).nth(2) == Some(page)
+        });
+        match existing.map(|tab| tab.id) {
+            Some(id) => {
+                self.activate_tab(core, id);
+                if self.strip.get(id).map(|t| t.url.as_str()) != Some(display_url) {
+                    self.navigate_display(core, id, display_url, false, false);
+                }
+            }
+            None => {
+                // Reuse a blank new tab instead of opening another one.
+                let reuse = self
+                    .strip
+                    .active()
+                    .filter(|tab| tab.url == "velocity://newtab" && !tab.loading)
+                    .map(|tab| tab.id);
+                match reuse {
+                    Some(id) => self.navigate_display(core, id, display_url, false, false),
+                    None => {
+                        self.open_tab(
+                            core,
+                            display_url,
+                            InsertAt::End,
+                            true,
+                            None,
+                            DEFAULT_CONTEXT,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Reloads a tab. On the error page this retries the failed address.
+    pub fn reload_tab(&mut self, core: &mut Core, id: TabId, bypass_cache: bool) {
+        let Some(tab) = self.strip.get(id) else {
+            return;
+        };
+        let (url, is_error, state) = (tab.url.clone(), tab.error.is_some(), tab.state);
+        if is_error || state == TabState::Crashed {
+            if state == TabState::Crashed {
+                self.discard_view(id);
+            }
+            self.navigate_display(core, id, &url, false, false);
+            return;
+        }
+        if let Some(view) = self.view(id) {
+            view.reload(bypass_cache);
+            let meta = self.nav.entry(id).or_default();
+            meta.started = Some(Instant::now());
+            if let Some(tab) = self.strip.get_mut(id) {
+                tab.loading = true;
+            }
+            self.mark_dirty();
+        } else {
+            self.navigate_display(core, id, &url, false, false);
+        }
+    }
+
+    pub fn set_tab_muted(&mut self, id: TabId, muted: bool) {
+        let supported = self
+            .view(id)
+            .map(|view| view.set_muted(muted))
+            .unwrap_or(false);
+        if supported {
+            if let Some(tab) = self.strip.get_mut(id) {
+                tab.muted = muted;
+            }
+            self.mark_dirty();
+        }
+    }
+
+    /// Changes the zoom of the active tab: "in", "out", "reset" or "none".
+    /// Returns the resulting factor.
+    pub fn zoom_active(&mut self, direction: &str) -> f64 {
+        let Some(tab) = self.strip.active_mut() else {
+            return 1.0;
+        };
+        let zoom = match direction {
+            "in" => next_zoom(tab.zoom, true),
+            "out" => next_zoom(tab.zoom, false),
+            "reset" => 1.0,
+            _ => tab.zoom,
+        };
+        if (zoom - tab.zoom).abs() > 0.001 {
+            tab.zoom = zoom;
+            let id = tab.id;
+            if let Some(view) = self.view(id) {
+                view.zoom(zoom);
+            }
+            self.mark_dirty();
+            self.session_dirty = true;
+        }
+        zoom
+    }
+
+    // ------------------------------------------------------------------ find --
+
+    pub fn open_find(&mut self) {
+        if !self.find.open {
+            self.find.open = true;
+            self.mark_dirty();
+        }
+        self.focus_chrome();
+        self.chrome_event("find.focus", &json!({}));
+    }
+
+    pub fn close_find(&mut self) {
+        if !self.find.open {
+            return;
+        }
+        self.find = Default::default();
+        if let Some(view) = self.active_view() {
+            view.find_stop();
+            view.focus();
+        }
+        self.mark_dirty();
+    }
+
+    /// Searches the active page for the next (or previous) match.
+    pub fn find_in_page(&mut self, text: &str, backwards: bool) {
+        self.find.text = text.to_string();
+        let Some(view) = self.active_view() else {
+            return;
+        };
+        if text.is_empty() {
+            view.find_stop();
+            self.find.matches = 0;
+            self.find.active = 0;
+            self.find.counted = false;
+            self.mark_dirty();
+            return;
+        }
+        view.find(text, backwards);
+    }
+
+    /// Drops a tab's WebView without touching the tab (crash recovery).
+    fn discard_view(&mut self, id: TabId) {
+        self.forget_page_token(id);
+        self.remove_view(id);
+        if let Some(tab) = self.strip.get_mut(id) {
+            tab.state = TabState::Unloaded;
+        }
+    }
+}
+
+fn tab_favicon(window: &BrowserWindow, id: TabId) -> Option<String> {
+    window.strip.get(id).and_then(|tab| tab.favicon.clone())
+}
+
+fn file_name(path: &str) -> String {
+    path.rsplit(['/', '\\']).next().unwrap_or(path).to_string()
+}

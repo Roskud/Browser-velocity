@@ -36,7 +36,7 @@ def main() -> None:
         "//! Regenerate with `scripts/update-tlds.py`.",
         "",
         "#[rustfmt::skip]",
-        f"pub const TLDS: [&str; {len(tlds)}] = [",
+        f"pub static TLDS: [&str; {len(tlds)}] = [",
     ]
     row = "   "
     for tld in tlds:

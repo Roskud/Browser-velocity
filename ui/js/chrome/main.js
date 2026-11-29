@@ -195,7 +195,7 @@ let drag = null;
 function beginTabPointer(event, node, id) {
   if (event.button !== 0 || event.target.closest(".tab-close, .tab-audio")) return;
   send("tabs.activate", { id });
-  const siblings = Array.from(els.tabs.children).filter(
+  const siblings = Array.from(els.tabs.querySelectorAll(".tab")).filter(
     (other) => other.classList.contains("pinned") === node.classList.contains("pinned")
   );
   drag = {
@@ -574,13 +574,10 @@ function wire() {
   const strip = $("#tabstrip");
   strip.addEventListener("mousedown", (event) => {
     if (event.button !== 0 || root.dataset.frame === "native") return;
-    if (event.target === strip || event.target.id === "drag-region") {
+    if (event.target === strip || event.target === els.tabs) {
       if (event.detail === 2) send("window.maximize");
       else send("window.drag");
     }
-  });
-  strip.addEventListener("dblclick", (event) => {
-    if (event.target === els.tabs) run("new_tab");
   });
   // Mouse wheel over the tab strip switches tabs.
   els.tabs.addEventListener(

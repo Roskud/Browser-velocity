@@ -197,10 +197,7 @@ const CAPABILITIES: &[(&str, &[Who])] = &[
         "profiles.list",
         &[Who::Chrome, Who::Overlay, Who::Page(P::Profiles)],
     ),
-    (
-        "profiles.open",
-        &[Who::Overlay, Who::Page(P::Profiles)],
-    ),
+    ("profiles.open", &[Who::Overlay, Who::Page(P::Profiles)]),
     ("profiles.", &[Who::Page(P::Profiles)]),
     // --- error page ----------------------------------------------------------
     ("error.", &[Who::Page(P::Error)]),
@@ -341,10 +338,24 @@ mod tests {
 
     #[test]
     fn chrome_controls_the_browser_but_not_page_data() {
-        for command in ["chrome.ready", "window.close", "tabs.new", "tabs.close", "nav.go", "find.start"] {
+        for command in [
+            "chrome.ready",
+            "window.close",
+            "tabs.new",
+            "tabs.close",
+            "nav.go",
+            "find.start",
+        ] {
             assert!(is_allowed(Principal::Chrome, command), "{command}");
         }
-        for command in ["history.query", "history.clear", "proxy.add", "proxy.export", "profiles.delete", "settings.set"] {
+        for command in [
+            "history.query",
+            "history.clear",
+            "proxy.add",
+            "proxy.export",
+            "profiles.delete",
+            "settings.set",
+        ] {
             assert!(!is_allowed(Principal::Chrome, command), "{command}");
         }
     }
@@ -356,32 +367,87 @@ mod tests {
             (
                 P::History,
                 &["history.query", "history.clear", "tabs.open", "page.init"],
-                &["proxy.list", "settings.set", "bookmarks.tree", "tabs.close", "profiles.delete", "window.close", "history.top_sites"],
+                &[
+                    "proxy.list",
+                    "settings.set",
+                    "bookmarks.tree",
+                    "tabs.close",
+                    "profiles.delete",
+                    "window.close",
+                    "history.top_sites",
+                ],
             ),
             (
                 P::NewTab,
-                &["history.top_sites", "nav.go", "omnibox.query", "settings.get"],
-                &["history.query", "history.clear", "settings.set", "proxy.list", "downloads.open"],
+                &[
+                    "history.top_sites",
+                    "nav.go",
+                    "omnibox.query",
+                    "settings.get",
+                ],
+                &[
+                    "history.query",
+                    "history.clear",
+                    "settings.set",
+                    "proxy.list",
+                    "downloads.open",
+                ],
             ),
             (
                 P::Proxy,
-                &["proxy.list", "proxy.add", "proxy.export", "proxy.test", "settings.set", "proxy.state"],
-                &["history.query", "bookmarks.tree", "profiles.delete", "privacy.clear_data", "tabs.close"],
+                &[
+                    "proxy.list",
+                    "proxy.add",
+                    "proxy.export",
+                    "proxy.test",
+                    "settings.set",
+                    "proxy.state",
+                ],
+                &[
+                    "history.query",
+                    "bookmarks.tree",
+                    "profiles.delete",
+                    "privacy.clear_data",
+                    "tabs.close",
+                ],
             ),
             (
                 P::Settings,
-                &["settings.get", "settings.set", "settings.reset", "app.restart", "search.engines"],
-                &["proxy.add", "history.clear", "profiles.delete", "downloads.open"],
+                &[
+                    "settings.get",
+                    "settings.set",
+                    "settings.reset",
+                    "app.restart",
+                    "search.engines",
+                ],
+                &[
+                    "proxy.add",
+                    "history.clear",
+                    "profiles.delete",
+                    "downloads.open",
+                ],
             ),
             (
                 P::Profiles,
-                &["profiles.list", "profiles.create", "profiles.delete", "profiles.open"],
+                &[
+                    "profiles.list",
+                    "profiles.create",
+                    "profiles.delete",
+                    "profiles.open",
+                ],
                 &["settings.set", "proxy.list", "history.query"],
             ),
             (
                 P::Error,
                 &["error.info", "nav.retry", "proxy.state", "tabs.open"],
-                &["settings.get", "settings.set", "history.query", "proxy.list", "nav.go", "downloads.list"],
+                &[
+                    "settings.get",
+                    "settings.set",
+                    "history.query",
+                    "proxy.list",
+                    "nav.go",
+                    "downloads.list",
+                ],
             ),
             (
                 P::Downloads,
@@ -391,15 +457,26 @@ mod tests {
             (
                 P::About,
                 &["app.info", "page.init"],
-                &["settings.get", "settings.set", "proxy.state", "history.query"],
+                &[
+                    "settings.get",
+                    "settings.set",
+                    "proxy.state",
+                    "history.query",
+                ],
             ),
         ];
         for (page, allowed, denied) in cases {
             for command in *allowed {
-                assert!(is_allowed(Principal::Page(*page), command), "{page:?} should call {command}");
+                assert!(
+                    is_allowed(Principal::Page(*page), command),
+                    "{page:?} should call {command}"
+                );
             }
             for command in *denied {
-                assert!(!is_allowed(Principal::Page(*page), command), "{page:?} must not call {command}");
+                assert!(
+                    !is_allowed(Principal::Page(*page), command),
+                    "{page:?} must not call {command}"
+                );
             }
         }
     }
@@ -422,17 +499,35 @@ mod tests {
         let chrome = "https://velocity-ui.localhost/chrome.html";
         let overlay = "https://velocity-ui.localhost/overlay.html";
         let settings = "https://velocity-internal.localhost/pages/settings.html#privacy";
-        assert_eq!(principal_for(ViewKind::Chrome, chrome, WIN), Principal::Chrome);
-        assert_eq!(principal_for(ViewKind::Overlay, overlay, WIN), Principal::Overlay);
+        assert_eq!(
+            principal_for(ViewKind::Chrome, chrome, WIN),
+            Principal::Chrome
+        );
+        assert_eq!(
+            principal_for(ViewKind::Overlay, overlay, WIN),
+            Principal::Overlay
+        );
         assert_eq!(
             principal_for(ViewKind::Content, settings, WIN),
             Principal::Page(P::Settings)
         );
         // The right document in the wrong WebView gains nothing.
-        assert_eq!(principal_for(ViewKind::Content, chrome, WIN), Principal::Web);
-        assert_eq!(principal_for(ViewKind::Chrome, overlay, WIN), Principal::Web);
-        assert_eq!(principal_for(ViewKind::Chrome, settings, WIN), Principal::Web);
-        assert_eq!(principal_for(ViewKind::Overlay, chrome, WIN), Principal::Web);
+        assert_eq!(
+            principal_for(ViewKind::Content, chrome, WIN),
+            Principal::Web
+        );
+        assert_eq!(
+            principal_for(ViewKind::Chrome, overlay, WIN),
+            Principal::Web
+        );
+        assert_eq!(
+            principal_for(ViewKind::Chrome, settings, WIN),
+            Principal::Web
+        );
+        assert_eq!(
+            principal_for(ViewKind::Overlay, chrome, WIN),
+            Principal::Web
+        );
         // Web pages, look-alikes and other documents are never trusted.
         for url in [
             "https://example.com/",
@@ -447,15 +542,27 @@ mod tests {
             "",
         ] {
             for view in [ViewKind::Chrome, ViewKind::Overlay, ViewKind::Content] {
-                assert_eq!(principal_for(view, url, WIN), Principal::Web, "{view:?} {url}");
+                assert_eq!(
+                    principal_for(view, url, WIN),
+                    Principal::Web,
+                    "{view:?} {url}"
+                );
             }
         }
         assert_eq!(
-            principal_for(ViewKind::Chrome, "velocity-ui://localhost/chrome.html?x=1", KIT),
+            principal_for(
+                ViewKind::Chrome,
+                "velocity-ui://localhost/chrome.html?x=1",
+                KIT
+            ),
             Principal::Chrome
         );
         assert_eq!(
-            principal_for(ViewKind::Content, "velocity-internal://localhost/pages/proxy.html", KIT),
+            principal_for(
+                ViewKind::Content,
+                "velocity-internal://localhost/pages/proxy.html",
+                KIT
+            ),
             Principal::Page(P::Proxy)
         );
     }
@@ -467,7 +574,8 @@ mod tests {
             let name = pattern.trim_end_matches('.');
             assert!(
                 name.split('.').all(|p| !p.is_empty()
-                    && p.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')),
+                    && p.chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')),
                 "{pattern}"
             );
         }

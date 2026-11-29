@@ -206,9 +206,18 @@ mod tests {
         let cases = [
             (stroke(b'T' as u32, true, false, false), Command::NewTab),
             (stroke(b'W' as u32, true, false, false), Command::CloseTab),
-            (stroke(b'T' as u32, true, true, false), Command::ReopenClosedTab),
-            (stroke(b'N' as u32, true, true, false), Command::NewPrivateWindow),
-            (stroke(b'L' as u32, true, false, false), Command::FocusAddressBar),
+            (
+                stroke(b'T' as u32, true, true, false),
+                Command::ReopenClosedTab,
+            ),
+            (
+                stroke(b'N' as u32, true, true, false),
+                Command::NewPrivateWindow,
+            ),
+            (
+                stroke(b'L' as u32, true, false, false),
+                Command::FocusAddressBar,
+            ),
             (stroke(0x09, true, false, false), Command::NextTab),
             (stroke(0x09, true, true, false), Command::PrevTab),
             (stroke(0x74, false, false, false), Command::Reload),
@@ -225,7 +234,10 @@ mod tests {
             (stroke(0x39, true, false, false), Command::SelectTab(9)),
             (stroke(0x1B, false, false, false), Command::Escape),
             (stroke(0x2E, true, true, false), Command::ClearBrowsingData),
-            (stroke(b'P' as u32, false, false, true), Command::ProxySwitcher),
+            (
+                stroke(b'P' as u32, false, false, true),
+                Command::ProxySwitcher,
+            ),
             (stroke(b'F' as u32, true, false, false), Command::Find),
         ];
         for (key, command) in cases {
@@ -235,8 +247,13 @@ mod tests {
 
     #[test]
     fn editing_keys_are_left_to_the_page() {
-        for letter in [b'C', b'V', b'X', b'A', b'Z', b'Y', b'S'] {
-            assert_eq!(resolve(stroke(letter as u32, true, false, false)), None, "Ctrl+{}", letter as char);
+        for letter in *b"CVXAZYS" {
+            assert_eq!(
+                resolve(stroke(letter as u32, true, false, false)),
+                None,
+                "Ctrl+{}",
+                letter as char
+            );
         }
         // Plain typing never triggers commands.
         for vk in (0x30..=0x39).chain(0x41..=0x5A) {
@@ -296,16 +313,39 @@ mod tests {
             Command::ProxySwitcher,
             Command::RotateProxy,
         ] {
-            assert!(reachable.contains_key(&command), "{command:?} has no shortcut");
+            assert!(
+                reachable.contains_key(&command),
+                "{command:?} has no shortcut"
+            );
         }
     }
 
     #[test]
     fn engine_accelerators() {
         assert!(is_engine_accelerator(stroke(0x74, false, false, false)));
-        assert!(is_engine_accelerator(stroke(b'R' as u32, true, false, false)));
-        assert!(is_engine_accelerator(stroke(b'P' as u32, true, false, false)));
-        assert!(!is_engine_accelerator(stroke(b'C' as u32, true, false, false)));
-        assert!(!is_engine_accelerator(stroke(b'A' as u32, false, false, false)));
+        assert!(is_engine_accelerator(stroke(
+            b'R' as u32,
+            true,
+            false,
+            false
+        )));
+        assert!(is_engine_accelerator(stroke(
+            b'P' as u32,
+            true,
+            false,
+            false
+        )));
+        assert!(!is_engine_accelerator(stroke(
+            b'C' as u32,
+            true,
+            false,
+            false
+        )));
+        assert!(!is_engine_accelerator(stroke(
+            b'A' as u32,
+            false,
+            false,
+            false
+        )));
     }
 }

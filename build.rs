@@ -94,7 +94,10 @@ fn compile_windows_resources() {
     res.set("ProductName", "Velocity Browser");
     res.set("FileDescription", "Velocity Browser");
     res.set("CompanyName", "Velocity Browser contributors");
-    res.set("LegalCopyright", "Copyright (c) Velocity Browser contributors");
+    res.set(
+        "LegalCopyright",
+        "Copyright (c) Velocity Browser contributors",
+    );
     res.set("OriginalFilename", "velocity.exe");
     res.set("InternalName", "velocity");
     res.set("ProductVersion", &version);

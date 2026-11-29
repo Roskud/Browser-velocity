@@ -1,0 +1,190 @@
+//! Services of the running profile that windows and command handlers use:
+//! proxy status, downloads summary, site permissions, application info.
+
+use std::{collections::HashMap, time::Instant};
+
+use serde_json::{json, Value};
+use tao::window::WindowId;
+
+use super::Core;
+use crate::{browser::window::BrowserWindow, privacy::permissions, settings::Settings, tabs::Tab};
+
+pub use crate::proxy::service::RouteSummary;
+
+impl Core {
+    /// Starts background services (called once, before the first window).
+    pub fn start_services(&mut self) {
+        let events = self.events.clone();
+        let notifier: crate::proxy::service::Notifier = std::sync::Arc::new(move |event| {
+            let _ = events.send_event(super::UserEvent::Task(Box::new(move |app| {
+                app.on_proxy_event(event)
+            })));
+        });
+        self.proxy
+            .start(&self.db, &self.settings, self.vault.clone(), notifier);
+        self.default_network = self.proxy.default_network(&self.settings);
+        let permissions = self
+            .db
+            .call(|conn| permissions::list(conn))
+            .unwrap_or_default();
+        self.permissions = permissions
+            .into_iter()
+            .map(|p| ((p.origin, p.kind), p.allow))
+            .collect();
+    }
+
+    /// Loads caches that are not needed for the first paint.
+    pub fn load_startup_caches(&mut self) {
+        self.db_then(
+            |conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT host, data FROM favicons ORDER BY updated_at DESC LIMIT 400",
+                )?;
+                let rows = stmt.query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(Into::into)
+            },
+            |app, result| {
+                if let Ok(rows) = result {
+                    for (host, data) in rows {
+                        app.core.favicons.entry(host).or_insert(data);
+                    }
+                    for win in app.windows.values_mut() {
+                        win.mark_dirty();
+                    }
+                }
+            },
+        );
+    }
+
+    /// Periodic work (every housekeeping interval).
+    pub fn tick(&mut self) {}
+
+    /// Next time the application must wake up for a service.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.proxy.next_deadline()
+    }
+
+    /// Called right before the windows are destroyed at exit.
+    pub fn before_exit(&mut self, windows: &HashMap<WindowId, BrowserWindow>) {
+        let clear = self.settings.clear_on_exit.clone();
+        if clear.cookies || clear.cache {
+            crate::privacy::commands::clear_at_exit(self, windows, clear.cookies, clear.cache);
+        }
+        self.proxy.shutdown();
+    }
+
+    /// Re-reads proxy configuration after proxy settings changed.
+    pub fn apply_proxy_settings(&mut self) {
+        self.proxy.apply_settings(&self.settings);
+    }
+
+    pub fn proxy_exists(&self, id: i64) -> bool {
+        self.proxy.exists(id)
+    }
+
+    /// Switches to the next proxy in the rotation pool. Returns its name.
+    pub fn rotate_proxy(&mut self) -> Option<String> {
+        self.proxy.rotate_now()
+    }
+
+    /// The route chip of the toolbar for the active tab.
+    pub fn proxy_summary(&self, active: Option<&Tab>) -> Value {
+        self.proxy.chip(&self.settings, active)
+    }
+
+    pub fn route_for_host(&self, host: &str, tab: Option<&Tab>) -> RouteSummary {
+        self.proxy.route_summary(&self.settings, host, tab)
+    }
+
+    /// Does changing `key` only take effect after a restart, given the
+    /// previous settings?
+    pub fn setting_needs_restart(&self, key: &str, previous: &Settings) -> bool {
+        match key {
+            // Switching between a native mode and the gateway changes the
+            // browser arguments of the default environment.
+            "proxy_mode" | "proxy_engine" | "proxy_pac_url" | "proxy_kill_switch" => {
+                self.proxy.default_network(&self.settings) != self.default_network
+                    || (key == "proxy_kill_switch"
+                        && previous.proxy_is_mandatory() != self.settings.proxy_is_mandatory()
+                        && self.settings.webrtc_policy == crate::settings::WebRtcPolicy::Auto)
+            }
+            _ => false,
+        }
+    }
+
+    /// Download indicator of the toolbar.
+    pub fn downloads_summary(&self) -> Value {
+        let active = self.downloads_live.len();
+        let (received, total) = self
+            .downloads_live
+            .values()
+            .filter(|(_, total)| *total > 0)
+            .fold((0i64, 0i64), |acc, (r, t)| (acc.0 + r, acc.1 + t));
+        json!({
+            "active": active,
+            "progress": if total > 0 { Some(received as f64 / total as f64) } else { None },
+        })
+    }
+
+    /// Stored decision for a site permission, if any.
+    pub fn permission_for(&self, origin: &str, kind: &str) -> Option<bool> {
+        self.permissions
+            .get(&(origin.to_string(), kind.to_string()))
+            .copied()
+    }
+
+    pub fn remember_permission(&mut self, origin: &str, kind: &str, allow: bool) {
+        if !permissions::is_known_kind(kind) {
+            return;
+        }
+        self.permissions
+            .insert((origin.to_string(), kind.to_string()), allow);
+        let (origin, kind) = (origin.to_string(), kind.to_string());
+        self.db.execute("store permission", move |conn| {
+            permissions::set(conn, &origin, &kind, allow).map(|_| ())
+        });
+    }
+
+    pub fn forget_permission(&mut self, origin: &str, kind: Option<&str>) {
+        match kind {
+            Some(kind) => {
+                self.permissions
+                    .remove(&(origin.to_string(), kind.to_string()));
+            }
+            None => self.permissions.retain(|(o, _), _| o != origin),
+        }
+    }
+
+    /// The web engine's processes with their roles and resource usage.
+    pub fn engine_processes(&self) -> Vec<crate::performance::engine::EngineProcess> {
+        let kinds: Vec<(u32, String)> = self
+            .contexts
+            .values()
+            .flat_map(|context| context.process_kinds())
+            .collect();
+        crate::performance::engine::engine_processes_with(&kinds)
+    }
+
+    /// Facts for the About page and diagnostics.
+    pub fn app_info(&self) -> Value {
+        json!({
+            "name": crate::PRODUCT_NAME,
+            "version": crate::VERSION,
+            "engine": crate::webview::engine_description(),
+            "engine_version": crate::webview::engine_version(),
+            "os": super::platform::os_description(),
+            "profile": { "id": self.profile.id, "name": self.profile.name },
+            "data_dir": self.paths.root().to_string_lossy(),
+            "profile_dir": self.profile_paths.dir().to_string_lossy(),
+            "vault": self.vault.description(),
+            "vault_persistent": self.vault.is_persistent(),
+            "network": format!("{:?}", self.default_network),
+            "restart_pending": self.restart_pending,
+            "build": if cfg!(debug_assertions) { "debug" } else { "release" },
+            "target": std::env::consts::ARCH,
+        })
+    }
+}

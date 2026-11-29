@@ -181,7 +181,10 @@ impl Db {
                     let elapsed = started.elapsed();
                     worker_stats.record(elapsed);
                     if elapsed >= SLOW_JOB {
-                        tracing::warn!(elapsed_ms = elapsed.as_millis() as u64, "slow database job");
+                        tracing::warn!(
+                            elapsed_ms = elapsed.as_millis() as u64,
+                            "slow database job"
+                        );
                     }
                 }
                 // All handles are gone: fold the WAL back into the main file so
@@ -284,7 +287,11 @@ mod tests {
         }
         let value: String = db
             .call(|conn| {
-                Ok(conn.query_row("SELECT value FROM settings WHERE key = 'k'", [], |r| r.get(0))?)
+                Ok(
+                    conn.query_row("SELECT value FROM settings WHERE key = 'k'", [], |r| {
+                        r.get(0)
+                    })?,
+                )
             })
             .unwrap();
         assert_eq!(value, "49");
@@ -309,7 +316,11 @@ mod tests {
         let db = Db::open(&path, &PROFILE_SCHEMA).unwrap();
         let value: String = db
             .call(|conn| {
-                Ok(conn.query_row("SELECT value FROM settings WHERE key = 'a'", [], |r| r.get(0))?)
+                Ok(
+                    conn.query_row("SELECT value FROM settings WHERE key = 'a'", [], |r| {
+                        r.get(0)
+                    })?,
+                )
             })
             .unwrap();
         assert_eq!(value, "1");

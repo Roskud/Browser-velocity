@@ -1,0 +1,993 @@
+//! The GUI application: event loop, windows, session handling, timers.
+
+pub mod platform;
+mod selftest;
+pub mod services;
+pub mod state;
+
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
+
+use serde_json::{json, Value};
+use tao::{
+    event::{Event, WindowEvent},
+    event_loop::{ControlFlow, EventLoopBuilder, EventLoopWindowTarget},
+    window::WindowId,
+};
+
+use state::AppAction;
+pub use state::Core;
+
+use crate::{
+    app::{
+        args::Args,
+        instance::{self, Acquired, InstanceGuard, InstanceRequest},
+        logging,
+        paths::AppPaths,
+    },
+    bookmarks,
+    browser::window::{BrowserWindow, InfobarAction, InitialTabs, ViewRole, WindowOptions},
+    downloads,
+    performance::Metrics,
+    profiles::{self, Profile},
+    settings::{Settings, StartupMode},
+    storage::{now_ms, Db, GLOBAL_SCHEMA, PROFILE_SCHEMA},
+    tabs::{
+        lifecycle::{self, LifecycleAction, LifecyclePolicy, TabActivity},
+        session::{self, Session},
+        InsertAt, TabState, DEFAULT_CONTEXT,
+    },
+    ui::ipc::{reply_script, CmdResult},
+    webview::events::{ViewEvent, ViewId},
+};
+
+/// Events posted to the UI thread.
+pub enum UserEvent {
+    /// Something a WebView reported.
+    View {
+        window: WindowId,
+        view: ViewId,
+        event: ViewEvent,
+    },
+    /// The (possibly deferred) answer to an IPC request.
+    Reply {
+        window: WindowId,
+        view: ViewId,
+        token: String,
+        id: u64,
+        result: CmdResult,
+    },
+    /// Work to run on the UI thread (continuations of background work).
+    Task(Box<dyn FnOnce(&mut App) + Send>),
+    /// A later launch of the browser handed us its request.
+    Instance(InstanceRequest),
+}
+
+/// How long tab changes are batched before the session file is rewritten.
+const SESSION_SAVE_DELAY: Duration = Duration::from_millis(1500);
+/// How often background tabs are checked against the sleep/discard policy.
+const HOUSEKEEPING_INTERVAL: Duration = Duration::from_secs(30);
+/// Delay before the popup WebView is created in the background.
+const WARMUP_DELAY: Duration = Duration::from_millis(350);
+
+pub struct App {
+    pub core: Core,
+    pub windows: HashMap<WindowId, BrowserWindow>,
+    /// Windows in focus order, most recent last.
+    focus_order: Vec<WindowId>,
+    _instance: Option<InstanceGuard>,
+    exit_code: Option<i32>,
+    session_save_due: Option<Instant>,
+    next_housekeeping: Instant,
+    warmup_due: Option<Instant>,
+    /// Session of the previous run, offered for restore after a crash.
+    previous_session: Option<Session>,
+    self_test: Option<selftest::SelfTest>,
+}
+
+impl App {
+    fn new(core: Core, instance: InstanceGuard, previous_session: Option<Session>) -> App {
+        App {
+            core,
+            windows: HashMap::new(),
+            focus_order: Vec::new(),
+            _instance: Some(instance),
+            exit_code: None,
+            session_save_due: None,
+            next_housekeeping: Instant::now() + HOUSEKEEPING_INTERVAL,
+            warmup_due: Some(Instant::now() + WARMUP_DELAY),
+            previous_session,
+            self_test: None,
+        }
+    }
+
+    pub fn current_window_id(&self) -> Option<WindowId> {
+        self.focus_order
+            .iter()
+            .rev()
+            .find(|id| self.windows.contains_key(id))
+            .copied()
+            .or_else(|| self.windows.keys().next().copied())
+    }
+
+    fn touch_focus(&mut self, id: WindowId) {
+        if self.focus_order.last() != Some(&id) {
+            self.focus_order.retain(|other| *other != id);
+            self.focus_order.push(id);
+        }
+    }
+
+    pub fn open_window(
+        &mut self,
+        target: &EventLoopWindowTarget<UserEvent>,
+        options: WindowOptions,
+    ) -> Option<WindowId> {
+        match BrowserWindow::open(&mut self.core, target, options) {
+            Ok(window) => {
+                let id = window.id();
+                self.windows.insert(id, window);
+                self.touch_focus(id);
+                Some(id)
+            }
+            Err(err) => {
+                tracing::error!(%err, "failed to open a browser window");
+                None
+            }
+        }
+    }
+
+    /// Opens the windows the browser starts with.
+    fn open_startup_windows(&mut self, target: &EventLoopWindowTarget<UserEvent>) {
+        let args = self.core.args.clone();
+        let restore_requested = args.restart_of.is_some()
+            || self.core.settings.startup_mode == StartupMode::RestoreSession;
+        let last = self.previous_session.clone();
+        let crashed = last
+            .as_ref()
+            .map(|s| !s.clean_exit && !s.is_empty())
+            .unwrap_or(false);
+        let placement = last
+            .as_ref()
+            .and_then(|s| s.windows.first())
+            .and_then(|w| w.placement);
+
+        let mut opened = Vec::new();
+        if restore_requested && !args.private {
+            if let Some(session) = &last {
+                for window in session.windows.iter().filter(|w| !w.tabs.is_empty()) {
+                    let id = self.open_window(
+                        target,
+                        WindowOptions {
+                            private: false,
+                            placement: window.placement,
+                            tabs: InitialTabs::Restore(window.clone()),
+                        },
+                    );
+                    opened.extend(id);
+                }
+            }
+        }
+        if opened.is_empty() {
+            let tabs = if !args.urls.is_empty() {
+                InitialTabs::Urls(args.urls.clone())
+            } else if self.core.settings.startup_mode == StartupMode::Homepage && !args.private {
+                InitialTabs::Urls(vec![self.core.settings.homepage.clone()])
+            } else {
+                InitialTabs::NewTab
+            };
+            let id = self.open_window(
+                target,
+                WindowOptions {
+                    private: args.private,
+                    placement,
+                    tabs,
+                },
+            );
+            opened.extend(id);
+            if crashed && !args.private {
+                if let Some(win) = id.and_then(|id| self.windows.get_mut(&id)) {
+                    win.add_infobar(
+                        "info",
+                        "restore-session",
+                        "infobar.restore_session",
+                        json!({}),
+                        vec![InfobarAction {
+                            id: "restore".into(),
+                            label_key: "infobar.restore".into(),
+                            primary: true,
+                        }],
+                    );
+                }
+            }
+        } else if !args.urls.is_empty() {
+            if let Some(win) = opened.first().and_then(|id| self.windows.get_mut(id)) {
+                for url in &args.urls {
+                    if let Some(display) = win.resolve_to_display(&mut self.core, url) {
+                        win.open_tab(
+                            &mut self.core,
+                            &display,
+                            InsertAt::End,
+                            true,
+                            None,
+                            DEFAULT_CONTEXT,
+                        );
+                    }
+                }
+            }
+        }
+        if opened.is_empty() {
+            tracing::error!("no window could be opened; exiting");
+            self.exit_code = Some(4);
+        }
+    }
+
+    // ---------------------------------------------------------------- events --
+
+    fn on_window_event(&mut self, id: WindowId, event: WindowEvent<'_>) {
+        match event {
+            WindowEvent::CloseRequested => self.close_window(id, false),
+            WindowEvent::Focused(true) => self.touch_focus(id),
+            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                if let Some(win) = self.windows.get_mut(&id) {
+                    win.dismiss_overlay(&mut self.core);
+                    win.layout();
+                    win.mark_dirty();
+                    win.session_dirty = true;
+                }
+            }
+            WindowEvent::Moved(_) => {
+                if let Some(win) = self.windows.get_mut(&id) {
+                    win.session_dirty = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_user_event(&mut self, event: UserEvent) {
+        match event {
+            UserEvent::View {
+                window,
+                view,
+                event,
+            } => {
+                if matches!(
+                    event,
+                    ViewEvent::Ipc { .. } | ViewEvent::Focused | ViewEvent::Command(_)
+                ) {
+                    self.touch_focus(window);
+                }
+                if let Some(win) = self.windows.get_mut(&window) {
+                    win.on_view_event(&mut self.core, view, event);
+                }
+            }
+            UserEvent::Reply {
+                window,
+                view,
+                token,
+                id,
+                result,
+            } => {
+                let Some(win) = self.windows.get(&window) else {
+                    return;
+                };
+                let Some(role) = win.role_of(view) else {
+                    return;
+                };
+                // A tab's document may have changed since the request; the
+                // token-addressed reply is then a no-op in the new document.
+                if matches!(role, ViewRole::Tab(_)) && win.token_of(role) != Some(token.as_str()) {
+                    return;
+                }
+                if let Some(script) = reply_script(&token, id, &result) {
+                    win.eval_in(role, &script);
+                }
+            }
+            UserEvent::Task(task) => task(self),
+            UserEvent::Instance(request) => self.on_instance_request(request),
+        }
+    }
+
+    fn on_instance_request(&mut self, request: InstanceRequest) {
+        if request.new_window || request.private || self.windows.is_empty() {
+            self.core.queue(AppAction::NewWindow {
+                private: request.private,
+                urls: request.urls,
+            });
+            return;
+        }
+        let Some(id) = self.current_window_id() else {
+            return;
+        };
+        if let Some(win) = self.windows.get_mut(&id) {
+            if request.urls.is_empty() {
+                win.open_tab(
+                    &mut self.core,
+                    "velocity://newtab",
+                    InsertAt::End,
+                    true,
+                    None,
+                    DEFAULT_CONTEXT,
+                );
+            }
+            for url in &request.urls {
+                if let Some(display) = win.resolve_to_display(&mut self.core, url) {
+                    win.open_tab(
+                        &mut self.core,
+                        &display,
+                        InsertAt::End,
+                        true,
+                        None,
+                        DEFAULT_CONTEXT,
+                    );
+                }
+            }
+            win.window.set_minimized(false);
+            win.window.set_focus();
+        }
+    }
+
+    // --------------------------------------------------------------- actions --
+
+    fn process_actions(&mut self, target: &EventLoopWindowTarget<UserEvent>) {
+        // Handling an action can queue more; bound the rounds defensively.
+        for _ in 0..8 {
+            let actions = std::mem::take(&mut self.core.actions);
+            if actions.is_empty() {
+                break;
+            }
+            for action in actions {
+                self.apply_action(target, action);
+            }
+        }
+    }
+
+    fn apply_action(&mut self, target: &EventLoopWindowTarget<UserEvent>, action: AppAction) {
+        match action {
+            AppAction::NewWindow { private, urls } => {
+                let tabs = if urls.is_empty() {
+                    InitialTabs::NewTab
+                } else {
+                    InitialTabs::Urls(urls)
+                };
+                self.open_window(
+                    target,
+                    WindowOptions {
+                        private,
+                        placement: None,
+                        tabs,
+                    },
+                );
+            }
+            AppAction::CloseWindow(id) => self.close_window(id, false),
+            AppAction::ForceCloseWindow(id) => self.close_window(id, true),
+            AppAction::OpenProfile(profile) => {
+                let mut args = vec!["--profile".to_string(), profile];
+                if let Some(dir) = &self.core.args.user_data_dir {
+                    args.push("--user-data-dir".into());
+                    args.push(dir.to_string_lossy().into_owned());
+                }
+                if let Err(err) = platform::spawn_self(&args) {
+                    tracing::error!(%err, "cannot start another profile");
+                }
+            }
+            AppAction::Restart => self.restart(),
+            AppAction::Quit => self.begin_exit(0),
+            AppAction::SettingsChanged { keys } => self.on_settings_changed(&keys),
+            AppAction::BookmarksChanged => self.refresh_bookmarks(),
+            AppAction::DownloadsChanged => {
+                for win in self.windows.values_mut() {
+                    win.mark_dirty();
+                    if win.overlay_kind() == Some("downloads") {
+                        win.overlay_event("downloads.changed", &json!({}));
+                    }
+                    win.broadcast_page_event("downloads.changed", &json!({}));
+                }
+            }
+            AppAction::ControlDownload { row, action } => {
+                for win in self.windows.values() {
+                    let route = win
+                        .downloads
+                        .iter()
+                        .find(|(_, candidate)| **candidate == row)
+                        .map(|(key, _)| *key);
+                    if let Some((view, key)) = route {
+                        if let Some(view) = win.view_by_id(view) {
+                            view.control_download(key, action);
+                        }
+                        break;
+                    }
+                }
+            }
+            AppAction::RestorePreviousSession(id) => self.restore_previous_session(id),
+        }
+    }
+
+    fn restore_previous_session(&mut self, id: WindowId) {
+        let Some(session) = self.previous_session.take() else {
+            return;
+        };
+        let Some(win) = self.windows.get_mut(&id) else {
+            return;
+        };
+        let mut first = true;
+        for window in &session.windows {
+            for (index, tab) in window.tabs.iter().enumerate() {
+                let activate = first && index == window.active;
+                let id = win.open_tab(
+                    &mut self.core,
+                    &tab.url,
+                    InsertAt::End,
+                    activate,
+                    None,
+                    &tab.context,
+                );
+                if tab.pinned {
+                    win.strip.set_pinned(id, true);
+                }
+                if !activate {
+                    // Restored tabs load when they are first shown.
+                    win.discard_tab(&mut self.core, id);
+                    if let Some(restored) = win.strip.get_mut(id) {
+                        if !tab.title.is_empty() {
+                            restored.title = tab.title.clone();
+                        }
+                    }
+                }
+            }
+            first = false;
+        }
+        win.mark_dirty();
+    }
+
+    fn on_settings_changed(&mut self, keys: &[String]) {
+        let appearance = keys
+            .iter()
+            .any(|k| matches!(k.as_str(), "theme" | "accent" | "density" | "language"));
+        if keys.iter().any(|k| k == "language") {
+            self.core.language = state::resolve_language(&self.core.settings.language);
+        }
+        let config = self.core.ui_config();
+        let dir = self.core.download_dir();
+        for win in self.windows.values_mut() {
+            win.mark_dirty();
+            if appearance {
+                win.chrome_event("ui.config", &config);
+                win.overlay_event("ui.config", &config);
+                win.broadcast_page_event("ui.config", &config);
+            }
+            win.broadcast_page_event("settings.changed", &json!({ "keys": keys }));
+            for (_, view) in win.views() {
+                view.set_file_urls_enabled(self.core.settings.file_urls_enabled);
+                view.set_download_dir(dir.clone());
+            }
+            if self.core.restart_pending {
+                win.add_infobar(
+                    "info",
+                    "restart-required",
+                    "infobar.restart_required",
+                    json!({}),
+                    vec![InfobarAction {
+                        id: "restart".into(),
+                        label_key: "common.restart_now".into(),
+                        primary: true,
+                    }],
+                );
+            }
+        }
+        if keys.iter().any(|k| k.starts_with("proxy_")) {
+            self.core.apply_proxy_settings();
+        }
+    }
+
+    /// Reloads the bookmarks bar and the "bookmarked" state of active tabs.
+    pub fn refresh_bookmarks(&mut self) {
+        self.core.db_then(
+            |conn| {
+                bookmarks::children(conn, bookmarks::BAR_ID)
+                    .map_err(|e| crate::storage::Error::Invalid(e.to_string()))
+            },
+            |app, result| {
+                let Ok(items) = result else { return };
+                app.core.bookmarks_bar = items
+                    .into_iter()
+                    .map(|item| {
+                        let favicon = item
+                            .url
+                            .as_deref()
+                            .and_then(|u| app.core.favicon_for_url(u))
+                            .cloned();
+                        json!({
+                            "id": item.id, "title": item.title, "url": item.url,
+                            "is_folder": item.is_folder, "favicon": favicon,
+                        })
+                    })
+                    .collect();
+                let ids: Vec<WindowId> = app.windows.keys().copied().collect();
+                for id in ids {
+                    if let Some(win) = app.windows.get_mut(&id) {
+                        win.mark_dirty();
+                        if let Some(tab) = win.strip.active_id() {
+                            win.refresh_bookmarked(&mut app.core, tab);
+                        }
+                        win.broadcast_page_event("bookmarks.changed", &Value::Null);
+                    }
+                }
+            },
+        );
+    }
+
+    /// The proxy machinery changed route or lost its proxy.
+    pub fn on_proxy_event(&mut self, event: crate::proxy::service::ProxyEvent) {
+        use crate::proxy::service::ProxyEvent;
+        let current = self.current_window_id();
+        for (id, win) in self.windows.iter_mut() {
+            win.mark_dirty();
+            win.broadcast_page_event("proxy.changed", &Value::Null);
+            match &event {
+                ProxyEvent::RouteChanged { reason, from, to } => {
+                    win.remove_infobars_tagged("proxy-down");
+                    if Some(*id) == current {
+                        let (key, params) = match (reason.as_str(), from, to) {
+                            ("failover", Some(from), Some(to)) => {
+                                ("toast.proxy_failover", json!({ "from": from, "to": to }))
+                            }
+                            ("recovered", _, Some(to)) => {
+                                ("toast.proxy_restored", json!({ "name": to }))
+                            }
+                            ("rotation", _, Some(to)) => {
+                                ("toast.proxy_rotated", json!({ "name": to }))
+                            }
+                            (_, _, Some(to)) => ("toast.proxy_switched", json!({ "name": to })),
+                            _ => continue,
+                        };
+                        win.toast("info", key, params);
+                    }
+                }
+                ProxyEvent::Down { name } => {
+                    let key = if self.core.settings.proxy_is_mandatory() {
+                        "infobar.proxy_down"
+                    } else {
+                        "infobar.proxy_down_direct"
+                    };
+                    win.add_infobar(
+                        "danger",
+                        "proxy-down",
+                        key,
+                        json!({ "name": name }),
+                        vec![InfobarAction {
+                            id: "open_proxy".into(),
+                            label_key: "infobar.open_proxy".into(),
+                            primary: true,
+                        }],
+                    );
+                }
+                ProxyEvent::Checked { .. } => {}
+            }
+        }
+    }
+
+    // ------------------------------------------------------------- lifecycle --
+
+    fn close_window(&mut self, id: WindowId, force: bool) {
+        let last = self.windows.len() == 1;
+        let Some(win) = self.windows.get_mut(&id) else {
+            return;
+        };
+        if last && !force && win.has_active_downloads() {
+            // Closing the last window would cancel running transfers.
+            win.closing = false;
+            win.add_infobar(
+                "warn",
+                "close-with-downloads",
+                "infobar.downloads_running",
+                json!({}),
+                vec![InfobarAction {
+                    id: "close_anyway".into(),
+                    label_key: "infobar.close_anyway".into(),
+                    primary: false,
+                }],
+            );
+            if win.strip.is_empty() {
+                win.open_tab(
+                    &mut self.core,
+                    "velocity://downloads",
+                    InsertAt::End,
+                    true,
+                    None,
+                    DEFAULT_CONTEXT,
+                );
+            }
+            return;
+        }
+        if last {
+            self.begin_exit(0);
+            return;
+        }
+        self.windows.remove(&id);
+        self.focus_order.retain(|other| *other != id);
+        self.save_session(false);
+    }
+
+    fn session_snapshot(&self, clean_exit: bool) -> Session {
+        // Private windows are never written to disk.
+        let mut windows: Vec<_> = self
+            .focus_order
+            .iter()
+            .filter_map(|id| self.windows.get(id))
+            .filter(|win| !win.private)
+            .map(|win| win.session_snapshot())
+            .filter(|window| !window.tabs.is_empty())
+            .collect();
+        windows.reverse();
+        Session {
+            version: session::SESSION_VERSION,
+            windows,
+            saved_at_ms: now_ms(),
+            clean_exit,
+        }
+    }
+
+    pub(super) fn save_session(&mut self, clean_exit: bool) {
+        self.session_save_due = None;
+        for win in self.windows.values_mut() {
+            win.session_dirty = false;
+        }
+        let snapshot = self.session_snapshot(clean_exit);
+        // Closed tabs of the most recent normal window are kept across runs.
+        let closed: Vec<_> = self
+            .current_window_id()
+            .and_then(|id| self.windows.get(&id))
+            .filter(|win| !win.private)
+            .map(|win| win.strip.closed().cloned().collect())
+            .unwrap_or_default();
+        self.core.db.execute("save session", move |conn| {
+            session::save(conn, "current", &snapshot)?;
+            let mut strip = crate::tabs::TabStrip::new();
+            for tab in closed.into_iter().rev() {
+                strip.push_closed(tab);
+            }
+            session::save_closed_tabs(conn, &strip)
+        });
+    }
+
+    /// Orderly shutdown: persist, then leave the event loop.
+    fn begin_exit(&mut self, code: i32) {
+        if self.exit_code.is_some() {
+            return;
+        }
+        self.save_session(true);
+        let clear = self.core.settings.clear_on_exit.clone();
+        if clear.history || clear.downloads {
+            self.core.db.execute("clear on exit", move |conn| {
+                if clear.history {
+                    crate::history::clear(conn)?;
+                }
+                if clear.downloads {
+                    downloads::clear_finished(conn)?;
+                }
+                Ok(())
+            });
+        }
+        self.core.before_exit(&self.windows);
+        self.core.db.flush();
+        // Dropping the windows closes their WebViews.
+        self.windows.clear();
+        self.exit_code = Some(code);
+    }
+
+    fn restart(&mut self) {
+        let mut args = vec![
+            "--restart-of".to_string(),
+            std::process::id().to_string(),
+            "--profile".to_string(),
+            self.core.profile.id.clone(),
+        ];
+        if let Some(dir) = &self.core.args.user_data_dir {
+            args.push("--user-data-dir".into());
+            args.push(dir.to_string_lossy().into_owned());
+        }
+        if self.core.args.native_frame {
+            args.push("--native-frame".into());
+        }
+        self.begin_exit(0);
+        // The instance lock is released when this process exits; the new
+        // process waits for that before it starts.
+        if let Err(err) = platform::spawn_self(&args) {
+            tracing::error!(%err, "cannot relaunch");
+        }
+    }
+
+    /// Applies the sleep/discard policy to background tabs.
+    fn housekeeping(&mut self) {
+        let policy = LifecyclePolicy {
+            sleep_minutes: self.core.settings.tab_sleep_minutes,
+            discard_minutes: self.core.settings.tab_discard_minutes,
+        };
+        let now = now_ms();
+        let ids: Vec<WindowId> = self.windows.keys().copied().collect();
+        for window_id in ids {
+            let Some(win) = self.windows.get_mut(&window_id) else {
+                continue;
+            };
+            let active = win.strip.active_id();
+            let decisions: Vec<_> = win
+                .strip
+                .tabs()
+                .iter()
+                .filter(|tab| matches!(tab.state, TabState::Live | TabState::Sleeping))
+                .map(|tab| {
+                    let downloading = win
+                        .view(tab.id)
+                        .map(|v| v.has_active_downloads())
+                        .unwrap_or(false);
+                    let activity = TabActivity {
+                        is_active: active == Some(tab.id),
+                        has_active_download: downloading,
+                        is_capturing: false,
+                    };
+                    (tab.id, lifecycle::decide(policy, tab, activity, now))
+                })
+                .collect();
+            for (tab, decision) in decisions {
+                match decision {
+                    LifecycleAction::Keep => {}
+                    LifecycleAction::Sleep => {
+                        win.sleep_tab(&mut self.core, tab);
+                    }
+                    LifecycleAction::Discard => {
+                        win.discard_tab(&mut self.core, tab);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Runs after each batch of events.
+    fn after_events(&mut self, target: &EventLoopWindowTarget<UserEvent>) {
+        self.process_actions(target);
+        let now = Instant::now();
+
+        if self.warmup_due.map(|due| now >= due).unwrap_or(false) {
+            self.warmup_due = None;
+            self.core.metrics.mark("warmup_started");
+            let ids: Vec<WindowId> = self.windows.keys().copied().collect();
+            for id in ids {
+                if let Some(win) = self.windows.get_mut(&id) {
+                    win.ensure_overlay(&mut self.core);
+                }
+            }
+            self.refresh_bookmarks();
+            self.core.load_startup_caches();
+            self.core.metrics.mark("warmup_done");
+        }
+
+        if now >= self.next_housekeeping {
+            self.next_housekeeping = now + HOUSEKEEPING_INTERVAL;
+            self.housekeeping();
+            self.core.tick();
+        }
+
+        if self.windows.values().any(|win| win.session_dirty) && self.session_save_due.is_none() {
+            self.session_save_due = Some(now + SESSION_SAVE_DELAY);
+        }
+        if self.session_save_due.map(|due| now >= due).unwrap_or(false) {
+            self.save_session(false);
+        }
+
+        if let Some(mut test) = self.self_test.take() {
+            let code = test.poll(self);
+            self.self_test = Some(test);
+            if let Some(code) = code {
+                self.begin_exit(code);
+            }
+        }
+
+        self.process_actions(target);
+        for win in self.windows.values_mut() {
+            win.flush(&self.core);
+        }
+    }
+
+    fn control_flow(&self) -> ControlFlow {
+        if let Some(code) = self.exit_code {
+            return ControlFlow::ExitWithCode(code);
+        }
+        let mut next = self.next_housekeeping;
+        let test_due = self
+            .self_test
+            .as_ref()
+            .filter(|test| !test.is_finished())
+            .map(|_| Instant::now() + selftest::POLL_INTERVAL);
+        for due in [
+            self.session_save_due,
+            self.warmup_due,
+            self.core.next_deadline(),
+            test_due,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            next = next.min(due);
+        }
+        ControlFlow::WaitUntil(next)
+    }
+}
+
+fn resolve_profile(global: &Db, requested: Option<String>) -> Result<Profile, String> {
+    global
+        .call(move |conn| {
+            let all = profiles::ensure_default(conn)
+                .map_err(|e| crate::storage::Error::Invalid(e.to_string()))?;
+            let profile = match requested {
+                Some(id) => all.into_iter().find(|p| p.id == id).ok_or_else(|| {
+                    crate::storage::Error::Invalid(format!("profile '{id}' does not exist"))
+                })?,
+                None => profiles::last_used(conn)
+                    .map_err(|e| crate::storage::Error::Invalid(e.to_string()))?,
+            };
+            profiles::touch(conn, &profile.id)
+                .map_err(|e| crate::storage::Error::Invalid(e.to_string()))?;
+            Ok(profile)
+        })
+        .map_err(|err| err.to_string())
+}
+
+fn fatal(message: &str) -> i32 {
+    tracing::error!("{message}");
+    platform::message_box(crate::PRODUCT_NAME, message, false);
+    1
+}
+
+/// Runs the browser. Returns only when start-up fails or another instance
+/// took over; otherwise the event loop ends the process.
+pub fn run(args: Args, metrics: Metrics) -> i32 {
+    let paths = match AppPaths::resolve(args.user_data_dir.as_deref()) {
+        Ok(paths) => paths,
+        Err(err) => return fatal(&format!("Cannot determine the data folder: {err}")),
+    };
+    if args.self_test.is_some() && args.user_data_dir.is_none() {
+        eprintln!("--self-test requires --user-data-dir (it must not run on a real profile)");
+        return 2;
+    }
+    let level = args
+        .log_level
+        .clone()
+        .or_else(|| std::env::var("VELOCITY_LOG").ok())
+        .and_then(|value| logging::parse_level(&value))
+        .unwrap_or(tracing::Level::INFO);
+    let log_to_stderr = cfg!(debug_assertions)
+        || args.self_test.is_some()
+        || std::env::var_os("VELOCITY_LOG").is_some();
+    logging::init(Some(&paths.logs_dir()), level, log_to_stderr);
+    tracing::info!(version = crate::VERSION, "starting");
+
+    if let Some(pid) = args.restart_of {
+        platform::wait_for_process_exit(pid, Duration::from_secs(10));
+    }
+
+    #[cfg(windows)]
+    {
+        match crate::webview::win::runtime_version() {
+            Some(version) => tracing::info!(%version, "WebView2 Runtime found"),
+            None => {
+                let open = platform::message_box(
+                    crate::PRODUCT_NAME,
+                    "Velocity Browser needs the Microsoft Edge WebView2 Runtime, which is not installed \
+                     on this computer.\n\nOpen the download page now?",
+                    true,
+                );
+                if open {
+                    let _ = platform::open_external_url(
+                        "https://developer.microsoft.com/microsoft-edge/webview2/#download-section",
+                    );
+                }
+                return 3;
+            }
+        }
+    }
+
+    let global_db = match Db::open(&paths.global_db(), &GLOBAL_SCHEMA) {
+        Ok(db) => db,
+        Err(err) => return fatal(&format!("Cannot open the browser database: {err}")),
+    };
+    let profile = match resolve_profile(&global_db, args.profile.clone()) {
+        Ok(profile) => profile,
+        Err(err) => return fatal(&format!("Cannot open the profile: {err}")),
+    };
+    let Some(profile_paths) = paths.profile(&profile.id) else {
+        return fatal("The profile has an invalid identifier.");
+    };
+
+    let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
+    let proxy = event_loop.create_proxy();
+
+    let instance = {
+        let instance_proxy = proxy.clone();
+        match instance::acquire(&profile_paths, move |request| {
+            let _ = instance_proxy.send_event(UserEvent::Instance(request));
+        }) {
+            Ok(Acquired::Primary(guard)) => guard,
+            Ok(Acquired::AlreadyRunning) => {
+                let request = InstanceRequest {
+                    urls: args.urls.clone(),
+                    new_window: args.new_window,
+                    private: args.private,
+                };
+                return match instance::forward(&profile_paths, &request) {
+                    Ok(()) => 0,
+                    Err(err) => fatal(&format!(
+                        "Velocity is already running with this profile but did not respond ({err})."
+                    )),
+                };
+            }
+            Err(err) => return fatal(&format!("Cannot lock the profile: {err}")),
+        }
+    };
+
+    let db = match Db::open(&profile_paths.db(), &PROFILE_SCHEMA) {
+        Ok(db) => db,
+        Err(err) => return fatal(&format!("Cannot open the profile database: {err}")),
+    };
+    let startup = db.call(|conn| {
+        let settings = Settings::load(conn)?;
+        let last_session = session::rotate_at_startup(conn)?;
+        downloads::mark_stale_interrupted(conn)?;
+        let closed = session::load_closed_tabs(conn)?;
+        Ok((settings, last_session, closed))
+    });
+    let (settings, last_session, closed_tabs) = match startup {
+        Ok(values) => values,
+        Err(err) => return fatal(&format!("Cannot read the profile: {err}")),
+    };
+    metrics.mark("storage_ready");
+
+    let mut core = Core::new(
+        proxy,
+        args,
+        paths,
+        profile,
+        profile_paths,
+        db,
+        global_db,
+        settings,
+        metrics,
+    );
+    core.start_services();
+    let mut app = App::new(core, instance, last_session);
+    app.open_startup_windows(&event_loop);
+    if let Some(win) = app
+        .current_window_id()
+        .and_then(|id| app.windows.get_mut(&id))
+    {
+        if !win.private {
+            for tab in closed_tabs {
+                win.strip.push_closed(tab);
+            }
+        }
+    }
+    app.core.metrics.mark("startup_windows_open");
+    if let Some(report) = app.core.args.self_test.clone() {
+        match selftest::SelfTest::new(&app, report) {
+            Ok(test) => app.self_test = Some(test),
+            Err(err) => return fatal(&format!("Cannot start the self-test: {err}")),
+        }
+    }
+
+    event_loop.run(move |event, target, control_flow| {
+        match event {
+            Event::WindowEvent {
+                window_id, event, ..
+            } => app.on_window_event(window_id, event),
+            Event::UserEvent(event) => app.on_user_event(event),
+            Event::MainEventsCleared => app.after_events(target),
+            Event::LoopDestroyed => {
+                tracing::info!("exiting");
+            }
+            _ => {}
+        }
+        *control_flow = app.control_flow();
+    })
+}

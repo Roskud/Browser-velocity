@@ -5,3 +5,5 @@ pub mod args;
 pub mod instance;
 pub mod logging;
 pub mod paths;
+#[cfg(shell)]
+pub mod shell;

@@ -168,7 +168,8 @@ pub fn query_visits(
             visit_time: row.get(5)?,
         })
     })?;
-    rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(Into::into)
 }
 
 /// Strips the scheme and a leading `www.` for prefix matching.
@@ -192,7 +193,12 @@ fn recency_weight(age_ms: i64) -> f64 {
 }
 
 /// Address-bar suggestions for `text`, best first.
-pub fn suggest(conn: &Connection, text: &str, now_ms: i64, limit: usize) -> Result<Vec<Suggestion>> {
+pub fn suggest(
+    conn: &Connection,
+    text: &str,
+    now_ms: i64,
+    limit: usize,
+) -> Result<Vec<Suggestion>> {
     let needle = text.trim().to_lowercase();
     if needle.is_empty() {
         return Ok(Vec::new());
@@ -244,7 +250,11 @@ pub fn suggest(conn: &Connection, text: &str, now_ms: i64, limit: usize) -> Resu
             host_prefix_match,
         });
     }
-    suggestions.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+    suggestions.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
     suggestions.truncate(limit);
     Ok(suggestions)
 }
@@ -282,7 +292,8 @@ pub fn top_sites(conn: &Connection, limit: u32) -> Result<Vec<HistoryUrl>> {
             last_visit: row.get(6)?,
         })
     })?;
-    rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(Into::into)
 }
 
 /// Recomputes the aggregate counters of URLs after visits were deleted and
@@ -382,9 +393,14 @@ mod tests {
         assert!(!should_record("velocity://settings"));
         assert!(!should_record("about:blank"));
         assert!(!should_record("file:///C:/secret.txt"));
-        assert!(!should_record("https://velocity-internal.localhost/pages/x.html"));
+        assert!(!should_record(
+            "https://velocity-internal.localhost/pages/x.html"
+        ));
         assert!(!should_record("https://velocity-ui.localhost/chrome.html"));
-        assert!(!should_record(&format!("https://example.com/{}", "a".repeat(3000))));
+        assert!(!should_record(&format!(
+            "https://example.com/{}",
+            "a".repeat(3000)
+        )));
     }
 
     #[test]
@@ -392,7 +408,10 @@ mod tests {
         let conn = conn();
         let url = "https://example.com/";
         let id = record_visit(&conn, url, "Example", 1000, Transition::Typed).unwrap();
-        assert_eq!(record_visit(&conn, url, "", 2000, Transition::Link).unwrap(), id);
+        assert_eq!(
+            record_visit(&conn, url, "", 2000, Transition::Link).unwrap(),
+            id
+        );
         record_visit(&conn, url, "Example Domain", 3000, Transition::Reload).unwrap();
         let row = find_url(&conn, url).unwrap().unwrap();
         assert_eq!(row.visit_count, 2, "reloads do not count as visits");
@@ -409,9 +428,21 @@ mod tests {
         record_visit(&conn, "https://a.example/", "Title", 1, Transition::Link).unwrap();
         record_visit(&conn, "https://a.example/", "", 2, Transition::Link).unwrap();
         update_title(&conn, "https://a.example/", "").unwrap();
-        assert_eq!(find_url(&conn, "https://a.example/").unwrap().unwrap().title, "Title");
+        assert_eq!(
+            find_url(&conn, "https://a.example/")
+                .unwrap()
+                .unwrap()
+                .title,
+            "Title"
+        );
         update_title(&conn, "https://a.example/", "New").unwrap();
-        assert_eq!(find_url(&conn, "https://a.example/").unwrap().unwrap().title, "New");
+        assert_eq!(
+            find_url(&conn, "https://a.example/")
+                .unwrap()
+                .unwrap()
+                .title,
+            "New"
+        );
     }
 
     #[test]
@@ -427,7 +458,14 @@ mod tests {
             )
             .unwrap();
         }
-        record_visit(&conn, "https://other.example/", "Привет МИР", 5000, Transition::Link).unwrap();
+        record_visit(
+            &conn,
+            "https://other.example/",
+            "Привет МИР",
+            5000,
+            Transition::Link,
+        )
+        .unwrap();
 
         let first = query_visits(&conn, "", None, 10).unwrap();
         assert_eq!(first.len(), 10);
@@ -436,7 +474,10 @@ mod tests {
         assert_eq!(next[0].url, "https://site.example/page20");
 
         // Case-insensitive for non-ASCII too.
-        assert_eq!(query_visits(&conn, "привет мир", None, 10).unwrap().len(), 1);
+        assert_eq!(
+            query_visits(&conn, "привет мир", None, 10).unwrap().len(),
+            1
+        );
         assert_eq!(query_visits(&conn, "PAGE 29", None, 10).unwrap().len(), 1);
         // Every word must match, in any order.
         assert_eq!(query_visits(&conn, "7 page", None, 10).unwrap().len(), 3);
@@ -446,7 +487,14 @@ mod tests {
     #[test]
     fn like_wildcards_are_literal() {
         let conn = conn();
-        record_visit(&conn, "https://a.example/100%", "100% legit", 1, Transition::Link).unwrap();
+        record_visit(
+            &conn,
+            "https://a.example/100%",
+            "100% legit",
+            1,
+            Transition::Link,
+        )
+        .unwrap();
         record_visit(&conn, "https://b.example/", "nothing", 2, Transition::Link).unwrap();
         assert_eq!(query_visits(&conn, "%", None, 10).unwrap().len(), 1);
         assert_eq!(query_visits(&conn, "_", None, 10).unwrap().len(), 0);
@@ -469,21 +517,52 @@ mod tests {
         let conn = conn();
         let now = 100 * DAY;
         for _ in 0..20 {
-            record_visit(&conn, "https://github.com/", "GitHub", now - DAY, Transition::Typed).unwrap();
+            record_visit(
+                &conn,
+                "https://github.com/",
+                "GitHub",
+                now - DAY,
+                Transition::Typed,
+            )
+            .unwrap();
         }
-        record_visit(&conn, "https://github.com/rust-lang/rust", "rust-lang/rust", now - DAY, Transition::Link)
-            .unwrap();
-        record_visit(&conn, "https://example.com/about-github", "About GitHub", now - DAY, Transition::Link)
-            .unwrap();
-        record_visit(&conn, "https://www.gitlab.com/", "GitLab", now - 200 * DAY, Transition::Link).unwrap();
+        record_visit(
+            &conn,
+            "https://github.com/rust-lang/rust",
+            "rust-lang/rust",
+            now - DAY,
+            Transition::Link,
+        )
+        .unwrap();
+        record_visit(
+            &conn,
+            "https://example.com/about-github",
+            "About GitHub",
+            now - DAY,
+            Transition::Link,
+        )
+        .unwrap();
+        record_visit(
+            &conn,
+            "https://www.gitlab.com/",
+            "GitLab",
+            now - 200 * DAY,
+            Transition::Link,
+        )
+        .unwrap();
 
         let results = suggest(&conn, "git", now, 5).unwrap();
         assert_eq!(results[0].url, "https://github.com/");
         assert!(results[0].host_prefix_match);
         // `www.` and the scheme are ignored for prefix matching.
-        assert!(results.iter().any(|s| s.url == "https://www.gitlab.com/" && s.host_prefix_match));
+        assert!(results
+            .iter()
+            .any(|s| s.url == "https://www.gitlab.com/" && s.host_prefix_match));
         // A substring match elsewhere in the URL is found but ranks lower.
-        let about = results.iter().position(|s| s.url.contains("about-github")).unwrap();
+        let about = results
+            .iter()
+            .position(|s| s.url.contains("about-github"))
+            .unwrap();
         assert!(about > 0);
         assert!(!results[about].host_prefix_match);
 
@@ -497,9 +576,23 @@ mod tests {
     fn top_sites_group_by_host() {
         let conn = conn();
         for i in 0..5 {
-            record_visit(&conn, "https://a.example/home", "A home", i, Transition::Link).unwrap();
+            record_visit(
+                &conn,
+                "https://a.example/home",
+                "A home",
+                i,
+                Transition::Link,
+            )
+            .unwrap();
         }
-        record_visit(&conn, "https://a.example/other", "A other", 10, Transition::Link).unwrap();
+        record_visit(
+            &conn,
+            "https://a.example/other",
+            "A other",
+            10,
+            Transition::Link,
+        )
+        .unwrap();
         for i in 0..3 {
             record_visit(&conn, "https://b.example/", "B", 20 + i, Transition::Link).unwrap();
         }
@@ -530,9 +623,19 @@ mod tests {
         record_visit(&conn, "https://a.example/", "A", 200, Transition::Link).unwrap();
         let visits = query_visits(&conn, "", None, 10).unwrap();
         delete_visit(&mut conn, visits[0].visit_id).unwrap();
-        assert_eq!(find_url(&conn, "https://a.example/").unwrap().unwrap().visit_count, 1);
+        assert_eq!(
+            find_url(&conn, "https://a.example/")
+                .unwrap()
+                .unwrap()
+                .visit_count,
+            1
+        );
         delete_url(&conn, id).unwrap();
-        assert_eq!(counts(&conn).unwrap(), (0, 0), "visits cascade with their URL");
+        assert_eq!(
+            counts(&conn).unwrap(),
+            (0, 0),
+            "visits cascade with their URL"
+        );
     }
 
     #[test]

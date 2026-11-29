@@ -5,7 +5,7 @@
 //! Regenerate with `scripts/update-tlds.py`.
 
 #[rustfmt::skip]
-pub const TLDS: [&str; 1435] = [
+pub static TLDS: [&str; 1435] = [
     "aaa", "aarp", "abb", "abbott", "abbvie", "abc", "able", "abogado", "abudhabi", "ac",
     "academy", "accenture", "accountant", "accountants", "aco", "actor", "ad", "ads", "adult",
     "ae", "aeg", "aero", "aetna", "af", "afl", "africa", "ag", "agakhan", "agency", "ai", "aig",

@@ -87,6 +87,9 @@ body.page-newtab {
   font-size: 15px;
   user-select: text;
 }
+.nt-input:focus-visible {
+  outline: none;
+}
 .nt-input::placeholder {
   color: var(--text-3);
 }

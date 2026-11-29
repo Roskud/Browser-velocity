@@ -1,0 +1,262 @@
+//! Page plumbing, application info, profiles, error page and the read-only
+//! status commands of the proxy / privacy / performance features.
+
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use super::{unknown, Caller, Handled};
+use crate::{
+    app::shell::{
+        state::{AppAction, Responder},
+        Core,
+    },
+    browser::window::BrowserWindow,
+    navigation::{self, omnibox::http_fallback},
+    profiles,
+    ui::ipc::{args, CmdError},
+};
+
+macro_rules! parse {
+    ($raw:expr) => {
+        match args($raw) {
+            Ok(value) => value,
+            Err(err) => return Some(Err(err)),
+        }
+    };
+}
+
+fn profile_error(err: profiles::ProfileError) -> CmdError {
+    use profiles::ProfileError as E;
+    match err {
+        E::NotFound => CmdError::not_found("profile not found"),
+        E::InvalidName | E::InvalidColor => CmdError::invalid(err.to_string()),
+        E::LastProfile => CmdError::new("last_profile", err.to_string()),
+        E::InUse => CmdError::new("profile_in_use", err.to_string()),
+        E::Storage(err) => err.into(),
+        E::Io(err) => CmdError::internal(err),
+    }
+}
+
+/// Switches to the next proxy of the rotation pool right now.
+pub fn rotate_proxy_now(win: &mut BrowserWindow, core: &mut Core) {
+    match core.rotate_proxy() {
+        Some(name) => win.toast("info", "toast.proxy_rotated", json!({ "name": name })),
+        None => win.request_popup("proxy"),
+    }
+}
+
+pub fn handle(
+    win: &mut BrowserWindow,
+    core: &mut Core,
+    caller: &Caller,
+    command: &str,
+    raw: &Value,
+    responder: Responder,
+) -> Handled {
+    let namespace = command.split('.').next().unwrap_or("");
+    match namespace {
+        "proxy" => {
+            return crate::proxy::commands::handle(win, core, caller, command, raw, responder)
+        }
+        "privacy" => {
+            return crate::privacy::commands::handle(win, core, caller, command, raw, responder)
+        }
+        "perf" => return crate::performance::commands::handle(win, core, command, raw, responder),
+        _ => {}
+    }
+    match command {
+        "page.init" | "page.subscribe" => {
+            let section = caller
+                .tab
+                .and_then(|tab| win.strip.get(tab))
+                .and_then(|tab| navigation::internal::parse_display(&tab.url))
+                .map(|(_, section)| section)
+                .unwrap_or_default();
+            Some(Ok(json!({
+                "ui": core.ui_config(),
+                "profile": { "id": core.profile.id, "name": core.profile.name, "color": core.profile.color },
+                "version": crate::VERSION,
+                "platform": if cfg!(windows) { "windows" } else { "other" },
+                "private": win.private,
+                "section": section,
+                "tab": caller.tab,
+            })))
+        }
+        "app.info" => Some(Ok(core.app_info())),
+        "app.restart" => {
+            core.queue(AppAction::Restart);
+            Some(Ok(Value::Null))
+        }
+
+        // ---- profiles ----------------------------------------------------
+        "profiles.list" => {
+            let current = core.profile.id.clone();
+            let paths = core.paths.clone();
+            let global = core.global_db.clone();
+            std::thread::spawn(move || {
+                let result = global.call(move |conn| {
+                    profiles::list(conn).map_err(|e| crate::storage::Error::Invalid(e.to_string()))
+                });
+                responder.send(result.map_err(CmdError::from).map(|list| {
+                    let profiles: Vec<Value> = list
+                        .into_iter()
+                        .map(|profile| {
+                            let running = paths
+                                .profile(&profile.id)
+                                .map(|p| crate::app::instance::is_running(&p))
+                                .unwrap_or(false);
+                            let mut value = serde_json::to_value(&profile).unwrap_or(Value::Null);
+                            value["running"] = json!(running);
+                            value
+                        })
+                        .collect();
+                    json!({ "profiles": profiles, "current": current, "colors": profiles::PROFILE_COLORS })
+                }));
+            });
+            None
+        }
+        "profiles.open" => {
+            #[derive(Deserialize)]
+            struct Id {
+                id: String,
+            }
+            let id: Id = parse!(raw);
+            if !crate::app::paths::is_valid_profile_id(&id.id) {
+                return Some(Err(CmdError::invalid("invalid profile id")));
+            }
+            if id.id != core.profile.id {
+                core.queue(AppAction::OpenProfile(id.id));
+            }
+            Some(Ok(Value::Null))
+        }
+        "profiles.create" => {
+            #[derive(Deserialize)]
+            struct Create {
+                name: String,
+                color: String,
+            }
+            let create: Create = parse!(raw);
+            global_db(core, responder, move |conn| {
+                let profile =
+                    profiles::create(conn, &create.name, &create.color).map_err(profile_error)?;
+                serde_json::to_value(profile).map_err(CmdError::internal)
+            })
+        }
+        "profiles.rename" => {
+            #[derive(Deserialize)]
+            struct Rename {
+                id: String,
+                name: String,
+            }
+            let rename: Rename = parse!(raw);
+            if rename.id == core.profile.id {
+                if let Ok(name) = clean(&rename.name) {
+                    core.profile.name = name;
+                    win.mark_dirty();
+                }
+            }
+            global_db(core, responder, move |conn| {
+                profiles::rename(conn, &rename.id, &rename.name).map_err(profile_error)?;
+                Ok(Value::Null)
+            })
+        }
+        "profiles.set_color" => {
+            #[derive(Deserialize)]
+            struct Color {
+                id: String,
+                color: String,
+            }
+            let color: Color = parse!(raw);
+            if color.id == core.profile.id
+                && profiles::PROFILE_COLORS.contains(&color.color.as_str())
+            {
+                core.profile.color = color.color.clone();
+                win.mark_dirty();
+            }
+            global_db(core, responder, move |conn| {
+                profiles::set_color(conn, &color.id, &color.color).map_err(profile_error)?;
+                Ok(Value::Null)
+            })
+        }
+        "profiles.delete" => {
+            #[derive(Deserialize)]
+            struct Delete {
+                id: String,
+                /// The UI must send the profile's exact name back, proving
+                /// the user confirmed deleting this particular profile.
+                confirm_name: String,
+            }
+            let delete: Delete = parse!(raw);
+            if delete.id == core.profile.id {
+                return Some(Err(CmdError::new(
+                    "profile_in_use",
+                    "the profile that is currently open cannot be deleted",
+                )));
+            }
+            let paths = core.paths.clone();
+            global_db(core, responder, move |conn| {
+                let profile = profiles::get(conn, &delete.id).map_err(profile_error)?;
+                if profile.name != delete.confirm_name {
+                    return Err(CmdError::new(
+                        "confirmation_mismatch",
+                        "the profile name does not match",
+                    ));
+                }
+                profiles::delete(conn, &paths, &delete.id).map_err(profile_error)?;
+                Ok(Value::Null)
+            })
+        }
+
+        // ---- error page --------------------------------------------------
+        "error.info" => {
+            #[derive(Deserialize, Default)]
+            #[serde(default)]
+            struct Info {
+                url: String,
+                code: String,
+            }
+            let info: Info = parse!(raw);
+            let host = navigation::host_of(&info.url);
+            let summary = core.route_for_host(&host, caller.tab.and_then(|tab| win.strip.get(tab)));
+            let offer_http = info.url.starts_with("https://")
+                && matches!(
+                    info.code.as_str(),
+                    "unreachable" | "connection_lost" | "timeout" | "bad_response"
+                );
+            Some(Ok(json!({
+                "route": summary.label,
+                "via_proxy": summary.via_proxy,
+                "proxy_error": summary.last_error,
+                "kill_switch_active": core.settings.proxy_is_mandatory(),
+                "http_fallback": if offer_http { http_fallback(&info.url) } else { None },
+            })))
+        }
+        _ => unknown(command),
+    }
+}
+
+fn clean(name: &str) -> Result<String, ()> {
+    let name: String = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    if name.is_empty() || name.chars().count() > 40 {
+        Err(())
+    } else {
+        Ok(name)
+    }
+}
+
+/// Runs work on the global database (profile registry) off the UI thread.
+fn global_db<F>(core: &Core, responder: Responder, work: F) -> Handled
+where
+    F: FnOnce(&mut rusqlite::Connection) -> crate::ui::ipc::CmdResult + Send + 'static,
+{
+    core.global_db.spawn(
+        move |conn| Ok(work(conn)),
+        move |result| {
+            responder.send(match result {
+                Ok(reply) => reply,
+                Err(err) => Err(err.into()),
+            })
+        },
+    );
+    None
+}

@@ -62,13 +62,12 @@ pub fn content_security_policy(bundle: Bundle, path: &str) -> String {
     } else {
         "'none'"
     };
-    format!(
-        "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; \
-         font-src 'self'; connect-src {connect}; frame-src 'none'; object-src 'none'; \
-         media-src 'none'; worker-src 'none'; base-uri 'none'; form-action 'none'; \
-         frame-ancestors 'none'; require-trusted-types-for 'script'; trusted-types velocity"
-    )
+    CSP_TEMPLATE.trim().replace("{connect}", connect)
 }
+
+/// The policy text lives in `ui/csp.txt` so that the interface tests serve
+/// the documents with exactly the policy the browser uses.
+const CSP_TEMPLATE: &str = include_str!("../../ui/csp.txt");
 
 fn response(status: u16, content_type: &'static str, body: Cow<'static, [u8]>) -> AssetResponse {
     AssetResponse {
@@ -96,7 +95,12 @@ fn error(status: u16) -> AssetResponse {
 /// * `request_uri` - the URI as wry reports it (`<protocol>://localhost/path`).
 /// * `method` - the request method; only `GET` is served.
 /// * `fetch_dest` - value of the `Sec-Fetch-Dest` request header, if present.
-pub fn serve(bundle: Bundle, request_uri: &str, method: &str, fetch_dest: Option<&str>) -> AssetResponse {
+pub fn serve(
+    bundle: Bundle,
+    request_uri: &str,
+    method: &str,
+    fetch_dest: Option<&str>,
+) -> AssetResponse {
     if !method.eq_ignore_ascii_case("GET") {
         return error(405);
     }
@@ -112,7 +116,12 @@ pub fn serve(bundle: Bundle, request_uri: &str, method: &str, fetch_dest: Option
     // messages from frames are attributed to the top document).
     if is_document
         && fetch_dest
-            .map(|dest| matches!(dest, "iframe" | "frame" | "embed" | "object" | "fencedframe"))
+            .map(|dest| {
+                matches!(
+                    dest,
+                    "iframe" | "frame" | "embed" | "object" | "fencedframe"
+                )
+            })
             .unwrap_or(false)
     {
         return error(403);
@@ -128,7 +137,8 @@ pub fn serve(bundle: Bundle, request_uri: &str, method: &str, fetch_dest: Option
         ));
         out.headers.push(("X-Frame-Options", "DENY".into()));
         out.headers.push(("Referrer-Policy", "no-referrer".into()));
-        out.headers.push(("Cross-Origin-Opener-Policy", "same-origin".into()));
+        out.headers
+            .push(("Cross-Origin-Opener-Policy", "same-origin".into()));
     }
     out
 }
@@ -175,23 +185,67 @@ mod tests {
     #[test]
     fn bundles_are_separated() {
         // A tab can never load the toolbar UI...
-        assert_eq!(get(Bundle::Internal, "velocity-internal://localhost/chrome.html").status, 404);
-        assert_eq!(get(Bundle::Internal, "velocity-internal://localhost/overlay.html").status, 404);
+        assert_eq!(
+            get(
+                Bundle::Internal,
+                "velocity-internal://localhost/chrome.html"
+            )
+            .status,
+            404
+        );
+        assert_eq!(
+            get(
+                Bundle::Internal,
+                "velocity-internal://localhost/overlay.html"
+            )
+            .status,
+            404
+        );
         // ...and the UI WebViews never load pages.
-        assert_eq!(get(Bundle::Ui, "velocity-ui://localhost/pages/settings.html").status, 404);
+        assert_eq!(
+            get(Bundle::Ui, "velocity-ui://localhost/pages/settings.html").status,
+            404
+        );
         // Each serves its own documents and the shared code.
-        assert_eq!(get(Bundle::Internal, "velocity-internal://localhost/pages/newtab.html").status, 200);
-        assert_eq!(get(Bundle::Internal, "velocity-internal://localhost/js/lib/bridge.js").status, 200);
-        assert_eq!(get(Bundle::Ui, "velocity-ui://localhost/js/lib/bridge.js").status, 200);
+        assert_eq!(
+            get(
+                Bundle::Internal,
+                "velocity-internal://localhost/pages/newtab.html"
+            )
+            .status,
+            200
+        );
+        assert_eq!(
+            get(
+                Bundle::Internal,
+                "velocity-internal://localhost/js/lib/bridge.js"
+            )
+            .status,
+            200
+        );
+        assert_eq!(
+            get(Bundle::Ui, "velocity-ui://localhost/js/lib/bridge.js").status,
+            200
+        );
         // Protocol names are not interchangeable.
-        assert_eq!(get(Bundle::Ui, "velocity-internal://localhost/chrome.html").status, 404);
+        assert_eq!(
+            get(Bundle::Ui, "velocity-internal://localhost/chrome.html").status,
+            404
+        );
     }
 
     #[test]
     fn only_localhost_host_is_served() {
         // wry intercepts https://velocity-internal.<anything> on Windows;
         // other hosts must get nothing from the bundle.
-        assert_eq!(get(Bundle::Internal, "velocity-internal://evil.example/pages/newtab.html").status, 404);
+        assert_eq!(
+            get(
+                Bundle::Internal,
+                "velocity-internal://evil.example/pages/newtab.html"
+            )
+            .status,
+            404
+        );
         assert_eq!(get(Bundle::Ui, "velocity-ui://com/chrome.html").status, 404);
     }
 
@@ -239,11 +293,23 @@ mod tests {
 
     #[test]
     fn only_privacy_page_may_connect() {
-        assert!(content_security_policy(Bundle::Internal, "pages/privacy.html").contains("connect-src https:"));
-        for path in ["pages/settings.html", "pages/proxy.html", "pages/newtab.html", "pages/error.html"] {
-            assert!(content_security_policy(Bundle::Internal, path).contains("connect-src 'none'"), "{path}");
+        assert!(
+            content_security_policy(Bundle::Internal, "pages/privacy.html")
+                .contains("connect-src https:")
+        );
+        for path in [
+            "pages/settings.html",
+            "pages/proxy.html",
+            "pages/newtab.html",
+            "pages/error.html",
+        ] {
+            assert!(
+                content_security_policy(Bundle::Internal, path).contains("connect-src 'none'"),
+                "{path}"
+            );
         }
-        assert!(content_security_policy(Bundle::Ui, "pages/privacy.html").contains("connect-src 'none'"));
+        assert!(content_security_policy(Bundle::Ui, "pages/privacy.html")
+            .contains("connect-src 'none'"));
     }
 
     #[test]

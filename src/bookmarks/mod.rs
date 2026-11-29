@@ -68,7 +68,11 @@ pub fn is_allowed_url(url: &str) -> bool {
 }
 
 fn search_text(title: &str, url: Option<&str>) -> String {
-    format!("{} {}", title.to_lowercase(), url.unwrap_or("").to_lowercase())
+    format!(
+        "{} {}",
+        title.to_lowercase(),
+        url.unwrap_or("").to_lowercase()
+    )
 }
 
 fn row_to_bookmark(row: &rusqlite::Row<'_>) -> rusqlite::Result<Bookmark> {
@@ -136,8 +140,10 @@ pub fn add(
     }
     let count = child_count(conn, parent_id)?;
     let position = position.map_or(count, |p| p.clamp(0, count));
-    conn.prepare_cached("UPDATE bookmarks SET position = position + 1 WHERE parent_id = ?1 AND position >= ?2")?
-        .execute(params![parent_id, position])?;
+    conn.prepare_cached(
+        "UPDATE bookmarks SET position = position + 1 WHERE parent_id = ?1 AND position >= ?2",
+    )?
+    .execute(params![parent_id, position])?;
     let title: String = title.chars().take(512).collect();
     conn.prepare_cached(
         "INSERT INTO bookmarks (parent_id, position, is_folder, title, url, search_text, created_at)
@@ -174,8 +180,10 @@ pub fn update(conn: &Connection, id: i64, title: Option<&str>, url: Option<&str>
         }
         (false, None) => existing.url,
     };
-    conn.prepare_cached("UPDATE bookmarks SET title = ?2, url = ?3, search_text = ?4 WHERE id = ?1")?
-        .execute(params![id, title, url, search_text(&title, url.as_deref())])?;
+    conn.prepare_cached(
+        "UPDATE bookmarks SET title = ?2, url = ?3, search_text = ?4 WHERE id = ?1",
+    )?
+    .execute(params![id, title, url, search_text(&title, url.as_deref())])?;
     Ok(())
 }
 
@@ -221,7 +229,10 @@ pub fn move_to(conn: &Connection, id: i64, new_parent: i64, position: Option<i64
         return Err(BookmarkError::Cycle);
     }
     // Detach, close the gap, then insert at the requested slot.
-    conn.execute("UPDATE bookmarks SET parent_id = NULL, position = -1 WHERE id = ?1", [id])?;
+    conn.execute(
+        "UPDATE bookmarks SET parent_id = NULL, position = -1 WHERE id = ?1",
+        [id],
+    )?;
     renumber(conn, old_parent)?;
     let count = child_count(conn, new_parent)?;
     let position = position.map_or(count, |p| p.clamp(0, count));
@@ -304,7 +315,11 @@ pub fn search(conn: &Connection, text: &str, limit: u32) -> Result<Vec<Bookmark>
 }
 
 pub fn count(conn: &Connection) -> Result<i64> {
-    Ok(conn.query_row("SELECT COUNT(*) FROM bookmarks WHERE is_folder = 0", [], |r| r.get(0))?)
+    Ok(conn.query_row(
+        "SELECT COUNT(*) FROM bookmarks WHERE is_folder = 0",
+        [],
+        |r| r.get(0),
+    )?)
 }
 
 #[cfg(test)]
@@ -317,7 +332,11 @@ mod tests {
     }
 
     fn titles(conn: &Connection, parent: i64) -> Vec<String> {
-        children(conn, parent).unwrap().into_iter().map(|b| b.title).collect()
+        children(conn, parent)
+            .unwrap()
+            .into_iter()
+            .map(|b| b.title)
+            .collect()
     }
 
     #[test]
@@ -328,14 +347,23 @@ mod tests {
         add(&conn, BAR_ID, "B", Some("https://b.example/"), Some(1)).unwrap();
         add(&conn, BAR_ID, "First", Some("https://f.example/"), Some(-5)).unwrap();
         assert_eq!(titles(&conn, BAR_ID), ["First", "A", "B", "C"]);
-        let positions: Vec<i64> = children(&conn, BAR_ID).unwrap().iter().map(|b| b.position).collect();
+        let positions: Vec<i64> = children(&conn, BAR_ID)
+            .unwrap()
+            .iter()
+            .map(|b| b.position)
+            .collect();
         assert_eq!(positions, [0, 1, 2, 3]);
     }
 
     #[test]
     fn rejects_script_urls_and_bad_parents() {
         let conn = conn();
-        for url in ["javascript:alert(1)", " JavaScript:alert(1)", "data:text/html,x", "vbscript:x"] {
+        for url in [
+            "javascript:alert(1)",
+            " JavaScript:alert(1)",
+            "data:text/html,x",
+            "vbscript:x",
+        ] {
             assert!(matches!(
                 add(&conn, BAR_ID, "x", Some(url), None),
                 Err(BookmarkError::UrlNotAllowed)
@@ -359,9 +387,18 @@ mod tests {
     #[test]
     fn roots_are_protected() {
         let conn = conn();
-        assert!(matches!(remove(&conn, BAR_ID), Err(BookmarkError::RootIsFixed)));
-        assert!(matches!(update(&conn, OTHER_ID, Some("x"), None), Err(BookmarkError::RootIsFixed)));
-        assert!(matches!(move_to(&conn, BAR_ID, OTHER_ID, None), Err(BookmarkError::RootIsFixed)));
+        assert!(matches!(
+            remove(&conn, BAR_ID),
+            Err(BookmarkError::RootIsFixed)
+        ));
+        assert!(matches!(
+            update(&conn, OTHER_ID, Some("x"), None),
+            Err(BookmarkError::RootIsFixed)
+        ));
+        assert!(matches!(
+            move_to(&conn, BAR_ID, OTHER_ID, None),
+            Err(BookmarkError::RootIsFixed)
+        ));
     }
 
     #[test]
@@ -377,7 +414,11 @@ mod tests {
         remove(&conn, folder).unwrap();
         assert_eq!(count(&conn).unwrap(), 2);
         assert_eq!(titles(&conn, BAR_ID), ["A", "Z"]);
-        let positions: Vec<i64> = children(&conn, BAR_ID).unwrap().iter().map(|b| b.position).collect();
+        let positions: Vec<i64> = children(&conn, BAR_ID)
+            .unwrap()
+            .iter()
+            .map(|b| b.position)
+            .collect();
         assert_eq!(positions, [0, 1]);
     }
 
@@ -402,8 +443,14 @@ mod tests {
         let conn = conn();
         let outer = add(&conn, BAR_ID, "Outer", None, None).unwrap();
         let inner = add(&conn, outer, "Inner", None, None).unwrap();
-        assert!(matches!(move_to(&conn, outer, inner, None), Err(BookmarkError::Cycle)));
-        assert!(matches!(move_to(&conn, outer, outer, None), Err(BookmarkError::Cycle)));
+        assert!(matches!(
+            move_to(&conn, outer, inner, None),
+            Err(BookmarkError::Cycle)
+        ));
+        assert!(matches!(
+            move_to(&conn, outer, outer, None),
+            Err(BookmarkError::Cycle)
+        ));
         move_to(&conn, inner, BAR_ID, None).unwrap();
     }
 
@@ -426,11 +473,28 @@ mod tests {
     #[test]
     fn lookup_and_search() {
         let conn = conn();
-        add(&conn, BAR_ID, "Rust Язык", Some("https://rust-lang.org/"), None).unwrap();
-        add(&conn, OTHER_ID, "Rust again", Some("https://rust-lang.org/"), None).unwrap();
+        add(
+            &conn,
+            BAR_ID,
+            "Rust Язык",
+            Some("https://rust-lang.org/"),
+            None,
+        )
+        .unwrap();
+        add(
+            &conn,
+            OTHER_ID,
+            "Rust again",
+            Some("https://rust-lang.org/"),
+            None,
+        )
+        .unwrap();
         assert!(is_bookmarked(&conn, "https://rust-lang.org/").unwrap());
         assert!(!is_bookmarked(&conn, "https://other.example/").unwrap());
-        assert_eq!(find_by_url(&conn, "https://rust-lang.org/").unwrap().len(), 2);
+        assert_eq!(
+            find_by_url(&conn, "https://rust-lang.org/").unwrap().len(),
+            2
+        );
         assert_eq!(search(&conn, "язык", 10).unwrap().len(), 1);
         assert_eq!(search(&conn, "RUST-LANG", 10).unwrap().len(), 2);
         assert!(search(&conn, " ", 10).unwrap().is_empty());
@@ -443,7 +507,10 @@ mod tests {
         update(&conn, id, Some("New"), None).unwrap();
         update(&conn, id, None, Some("https://new.example/")).unwrap();
         let b = get(&conn, id).unwrap();
-        assert_eq!((b.title.as_str(), b.url.as_deref()), ("New", Some("https://new.example/")));
+        assert_eq!(
+            (b.title.as_str(), b.url.as_deref()),
+            ("New", Some("https://new.example/"))
+        );
         assert_eq!(search(&conn, "new.example", 10).unwrap().len(), 1);
         assert_eq!(search(&conn, "old", 10).unwrap().len(), 0);
     }

@@ -151,6 +151,9 @@ body.overlay {
   color: var(--text-1);
   user-select: text;
 }
+.palette-input:focus-visible {
+  outline: none;
+}
 .palette-input::placeholder {
   color: var(--text-3);
 }

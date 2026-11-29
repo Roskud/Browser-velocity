@@ -255,12 +255,7 @@ impl TabStrip {
     pub fn close(&mut self, id: TabId, now_ms: i64) -> Option<CloseOutcome> {
         let index = self.index_of(id)?;
         let was_active = self.active == Some(id);
-        let previous_active = self
-            .mru
-            .iter()
-            .rev()
-            .find(|t| **t != id)
-            .copied();
+        let previous_active = self.mru.iter().rev().find(|t| **t != id).copied();
         let closed = self.tabs.remove(index);
         self.mru.retain(|t| *t != id);
         for tab in &mut self.tabs {
@@ -272,7 +267,9 @@ impl TabStrip {
         if was_active {
             self.active = None;
             let next = match closed.opener {
-                Some(opener) if previous_active == Some(opener) && self.index_of(opener).is_some() => {
+                Some(opener)
+                    if previous_active == Some(opener) && self.index_of(opener).is_some() =>
+                {
                     Some(opener)
                 }
                 _ => self
@@ -432,7 +429,11 @@ mod tests {
         let (mut strip, ids) = strip_with(3);
         strip.activate(ids[0]);
         let a = strip.allocate_id();
-        strip.insert(Tab::new(a, "https://a.example/"), InsertAt::AfterActive, false);
+        strip.insert(
+            Tab::new(a, "https://a.example/"),
+            InsertAt::AfterActive,
+            false,
+        );
         assert_eq!(strip.ids(), vec![ids[0], a, ids[1], ids[2]]);
         let b = strip.allocate_id();
         strip.insert(Tab::new(b, "https://b.example/"), InsertAt::Index(99), true);
@@ -453,7 +454,14 @@ mod tests {
         }
         assert_eq!(
             strip.ids(),
-            vec![ids[0], children[0], children[1], children[2], ids[1], ids[2]]
+            vec![
+                ids[0],
+                children[0],
+                children[1],
+                children[2],
+                ids[1],
+                ids[2]
+            ]
         );
     }
 

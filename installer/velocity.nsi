@@ -1,0 +1,199 @@
+; Velocity Browser installer (NSIS 3).
+;
+; Build (from the repository root, after `cargo build --release`):
+;
+;   makensis /DVERSION=0.1.0 /DBIN_DIR=target\release installer\velocity.nsi
+;
+; BIN_DIR is the folder that contains velocity.exe. If WebView2Loader.dll is
+; present there (GNU toolchain builds) it is installed next to the executable;
+; MSVC builds link the loader statically and do not need it.
+;
+; The installer is per-user (no administrator rights), checks for the
+; Microsoft Edge WebView2 Runtime and, if it is missing, downloads Microsoft's
+; Evergreen bootstrapper from Microsoft and runs it. No Microsoft binaries are
+; bundled with this installer.
+
+Unicode true
+SetCompressor /SOLID lzma
+RequestExecutionLevel user
+
+!ifndef VERSION
+  !define VERSION "0.1.0"
+!endif
+!ifndef BIN_DIR
+  !define BIN_DIR "..\target\release"
+!endif
+!ifndef OUT_FILE
+  !define OUT_FILE "VelocityBrowser-${VERSION}-setup.exe"
+!endif
+
+!define PRODUCT "Velocity Browser"
+!define PUBLISHER "Velocity Browser contributors"
+!define EXE "velocity.exe"
+!define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\VelocityBrowser"
+; Client id of the WebView2 Runtime in Microsoft's EdgeUpdate registry.
+!define WV2_CLIENT "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+!define WV2_BOOTSTRAPPER_URL "https://go.microsoft.com/fwlink/p/?LinkId=2124703"
+
+Name "${PRODUCT}"
+OutFile "${OUT_FILE}"
+InstallDir "$LOCALAPPDATA\Programs\Velocity Browser"
+InstallDirRegKey HKCU "${UNINST_KEY}" "InstallLocation"
+ShowInstDetails show
+ShowUnInstDetails show
+BrandingText "${PRODUCT} ${VERSION}"
+
+VIProductVersion "${VERSION}.0"
+VIAddVersionKey "ProductName" "${PRODUCT}"
+VIAddVersionKey "CompanyName" "${PUBLISHER}"
+VIAddVersionKey "FileDescription" "${PRODUCT} Setup"
+VIAddVersionKey "FileVersion" "${VERSION}"
+VIAddVersionKey "ProductVersion" "${VERSION}"
+VIAddVersionKey "LegalCopyright" "Copyright (c) ${PUBLISHER}"
+
+!include "MUI2.nsh"
+!include "LogicLib.nsh"
+!include "FileFunc.nsh"
+
+!define MUI_ICON "..\assets\icons\velocity.ico"
+!define MUI_UNICON "..\assets\icons\velocity.ico"
+!define MUI_ABORTWARNING
+!define MUI_FINISHPAGE_RUN "$INSTDIR\${EXE}"
+!define MUI_FINISHPAGE_RUN_TEXT "Launch ${PRODUCT}"
+
+!insertmacro MUI_PAGE_WELCOME
+!insertmacro MUI_PAGE_DIRECTORY
+!insertmacro MUI_PAGE_INSTFILES
+!insertmacro MUI_PAGE_FINISH
+!insertmacro MUI_UNPAGE_CONFIRM
+!insertmacro MUI_UNPAGE_INSTFILES
+
+!insertmacro MUI_LANGUAGE "English"
+!insertmacro MUI_LANGUAGE "Russian"
+
+LangString MsgRunning ${LANG_ENGLISH} "${PRODUCT} is running. Close it and click Retry, or click Cancel to abort."
+LangString MsgRunning ${LANG_RUSSIAN} "${PRODUCT} запущен. Закройте его и нажмите «Повтор» либо «Отмена» для выхода."
+LangString MsgWv2Missing ${LANG_ENGLISH} "The Microsoft Edge WebView2 Runtime is required and is not installed.$\r$\n$\r$\nDownload and install it from Microsoft now?"
+LangString MsgWv2Missing ${LANG_RUSSIAN} "Для работы необходим Microsoft Edge WebView2 Runtime, он не установлен.$\r$\n$\r$\nСкачать и установить его с сайта Microsoft сейчас?"
+LangString MsgWv2Failed ${LANG_ENGLISH} "The WebView2 Runtime could not be installed automatically.$\r$\nInstall it from https://developer.microsoft.com/microsoft-edge/webview2/ and start ${PRODUCT} again."
+LangString MsgWv2Failed ${LANG_RUSSIAN} "Не удалось автоматически установить WebView2 Runtime.$\r$\nУстановите его с https://developer.microsoft.com/microsoft-edge/webview2/ и запустите ${PRODUCT} снова."
+LangString MsgKeepData ${LANG_ENGLISH} "Also delete your browsing data (profiles, history, bookmarks, saved proxies)?$\r$\n$\r$\nChoose No to keep it for a later installation."
+LangString MsgKeepData ${LANG_RUSSIAN} "Удалить также данные браузера (профили, историю, закладки, сохранённые прокси)?$\r$\n$\r$\nВыберите «Нет», чтобы сохранить их для последующей установки."
+
+; Sets $0 to the installed WebView2 Runtime version, or "" if absent.
+; The runtime registers itself per machine (64- or 32-bit hive) or per user.
+!macro DetectWebView2
+  StrCpy $0 ""
+  SetRegView 64
+  ReadRegStr $0 HKLM "SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\${WV2_CLIENT}" "pv"
+  ${If} $0 == ""
+    ReadRegStr $0 HKLM "SOFTWARE\Microsoft\EdgeUpdate\Clients\${WV2_CLIENT}" "pv"
+  ${EndIf}
+  ${If} $0 == ""
+    ReadRegStr $0 HKCU "Software\Microsoft\EdgeUpdate\Clients\${WV2_CLIENT}" "pv"
+  ${EndIf}
+  ${If} $0 == "0.0.0.0"
+    StrCpy $0 ""
+  ${EndIf}
+!macroend
+
+; Waits until velocity.exe can be replaced (i.e. the browser is not running).
+!macro WaitForBrowserExit
+  retry_open:
+    ${If} ${FileExists} "$INSTDIR\${EXE}"
+      ClearErrors
+      FileOpen $1 "$INSTDIR\${EXE}" a
+      ${If} ${Errors}
+        MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "$(MsgRunning)" IDRETRY retry_open
+        Abort
+      ${EndIf}
+      FileClose $1
+    ${EndIf}
+!macroend
+
+Section "Install"
+  SetOutPath "$INSTDIR"
+  !insertmacro WaitForBrowserExit
+
+  File "${BIN_DIR}\${EXE}"
+  File /nonfatal "${BIN_DIR}\WebView2Loader.dll"
+  File /oname=LICENSES-THIRD-PARTY.txt "..\THIRD-PARTY-NOTICES.md"
+  WriteUninstaller "$INSTDIR\uninstall.exe"
+
+  CreateDirectory "$SMPROGRAMS\${PRODUCT}"
+  CreateShortcut "$SMPROGRAMS\${PRODUCT}\${PRODUCT}.lnk" "$INSTDIR\${EXE}"
+  CreateShortcut "$SMPROGRAMS\${PRODUCT}\Uninstall ${PRODUCT}.lnk" "$INSTDIR\uninstall.exe"
+  CreateShortcut "$DESKTOP\${PRODUCT}.lnk" "$INSTDIR\${EXE}"
+
+  WriteRegStr HKCU "${UNINST_KEY}" "DisplayName" "${PRODUCT}"
+  WriteRegStr HKCU "${UNINST_KEY}" "DisplayVersion" "${VERSION}"
+  WriteRegStr HKCU "${UNINST_KEY}" "Publisher" "${PUBLISHER}"
+  WriteRegStr HKCU "${UNINST_KEY}" "DisplayIcon" "$INSTDIR\${EXE}"
+  WriteRegStr HKCU "${UNINST_KEY}" "InstallLocation" "$INSTDIR"
+  WriteRegStr HKCU "${UNINST_KEY}" "UninstallString" '"$INSTDIR\uninstall.exe"'
+  WriteRegStr HKCU "${UNINST_KEY}" "QuietUninstallString" '"$INSTDIR\uninstall.exe" /S'
+  WriteRegDWORD HKCU "${UNINST_KEY}" "NoModify" 1
+  WriteRegDWORD HKCU "${UNINST_KEY}" "NoRepair" 1
+  ${GetSize} "$INSTDIR" "/S=0K" $2 $3 $4
+  IntFmt $2 "0x%08X" $2
+  WriteRegDWORD HKCU "${UNINST_KEY}" "EstimatedSize" "$2"
+SectionEnd
+
+Section "WebView2 Runtime"
+  !insertmacro DetectWebView2
+  ${If} $0 != ""
+    DetailPrint "WebView2 Runtime $0 is installed."
+  ${Else}
+    DetailPrint "WebView2 Runtime not found."
+    ${IfNot} ${Silent}
+      MessageBox MB_YESNO|MB_ICONQUESTION "$(MsgWv2Missing)" IDYES download_runtime
+      Goto runtime_done
+    ${EndIf}
+    download_runtime:
+      DetailPrint "Downloading the WebView2 Runtime bootstrapper from Microsoft..."
+      ; PowerShell ships with every supported Windows version; it is used here
+      ; because NSIS has no built-in HTTPS download.
+      nsExec::ExecToLog `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$ProgressPreference='SilentlyContinue'; [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -UseBasicParsing -Uri '${WV2_BOOTSTRAPPER_URL}' -OutFile '$PLUGINSDIR\MicrosoftEdgeWebview2Setup.exe'"`
+      Pop $1
+      ${If} $1 == "0"
+      ${AndIf} ${FileExists} "$PLUGINSDIR\MicrosoftEdgeWebview2Setup.exe"
+        DetailPrint "Installing the WebView2 Runtime..."
+        ExecWait '"$PLUGINSDIR\MicrosoftEdgeWebview2Setup.exe" /silent /install' $1
+        !insertmacro DetectWebView2
+      ${EndIf}
+      ${If} $0 == ""
+        ${IfNot} ${Silent}
+          MessageBox MB_OK|MB_ICONEXCLAMATION "$(MsgWv2Failed)"
+        ${EndIf}
+      ${Else}
+        DetailPrint "WebView2 Runtime $0 installed."
+      ${EndIf}
+    runtime_done:
+  ${EndIf}
+SectionEnd
+
+Function .onInit
+  InitPluginsDir
+FunctionEnd
+
+Section "Uninstall"
+  !insertmacro WaitForBrowserExit
+  Delete "$INSTDIR\${EXE}"
+  Delete "$INSTDIR\WebView2Loader.dll"
+  Delete "$INSTDIR\LICENSES-THIRD-PARTY.txt"
+  Delete "$INSTDIR\uninstall.exe"
+  RMDir "$INSTDIR"
+
+  Delete "$SMPROGRAMS\${PRODUCT}\${PRODUCT}.lnk"
+  Delete "$SMPROGRAMS\${PRODUCT}\Uninstall ${PRODUCT}.lnk"
+  RMDir "$SMPROGRAMS\${PRODUCT}"
+  Delete "$DESKTOP\${PRODUCT}.lnk"
+  DeleteRegKey HKCU "${UNINST_KEY}"
+
+  ; Browsing data is only removed when the user explicitly asks for it.
+  ${IfNot} ${Silent}
+    MessageBox MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2 "$(MsgKeepData)" IDNO keep_data
+    RMDir /r "$LOCALAPPDATA\Velocity Browser"
+    keep_data:
+  ${EndIf}
+SectionEnd

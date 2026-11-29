@@ -1,0 +1,449 @@
+//! Tab, navigation and address-bar commands.
+
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use super::{done, unknown, Caller, Handled};
+use crate::{
+    app::shell::{state::Responder, Core},
+    bookmarks,
+    browser::window::{BrowserWindow, Disposition, ViewRole},
+    history,
+    navigation::{self, resolve_input, InternalPage, NavTarget, ResolveOptions},
+    security::Principal,
+    storage::now_ms,
+    tabs::{InsertAt, TabId, DEFAULT_CONTEXT},
+    ui::ipc::{args, CmdError},
+};
+
+#[derive(Deserialize)]
+struct TabArg {
+    id: TabId,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct OpenArgs {
+    url: String,
+    disposition: Disposition,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct GoArgs {
+    input: String,
+    disposition: Disposition,
+    typed: bool,
+}
+
+macro_rules! parse {
+    ($raw:expr) => {
+        match args($raw) {
+            Ok(value) => value,
+            Err(err) => return Some(Err(err)),
+        }
+    };
+}
+
+pub fn handle(
+    win: &mut BrowserWindow,
+    core: &mut Core,
+    caller: &Caller,
+    command: &str,
+    raw: &Value,
+    responder: Responder,
+) -> Handled {
+    match command {
+        "tabs.new" => {
+            let open: OpenArgs = parse!(raw);
+            let display = if open.url.is_empty() {
+                "velocity://newtab".to_string()
+            } else {
+                match win.resolve_to_display(core, &open.url) {
+                    Some(display) => display,
+                    None => return Some(Err(CmdError::invalid("address cannot be opened"))),
+                }
+            };
+            let id = win.open_tab(
+                core,
+                &display,
+                InsertAt::End,
+                open.disposition != Disposition::Background,
+                None,
+                DEFAULT_CONTEXT,
+            );
+            Some(Ok(json!({ "id": id })))
+        }
+        "tabs.open" => {
+            let open: OpenArgs = parse!(raw);
+            let Some(display) = win.resolve_to_display(core, &open.url) else {
+                return Some(Err(CmdError::invalid("address cannot be opened")));
+            };
+            // A page navigates itself with "current"; the UI navigates the
+            // active tab.
+            match (open.disposition, caller.tab) {
+                (Disposition::Current, Some(tab)) => {
+                    win.navigate_display(core, tab, &display, false, false)
+                }
+                (disposition, opener) => win.open_url(core, &display, disposition, opener),
+            }
+            if caller.role == ViewRole::Overlay {
+                win.dismiss_overlay(core);
+            }
+            done()
+        }
+        "tabs.close" => {
+            let tab: TabArg = parse!(raw);
+            win.close_tab(core, tab.id);
+            done()
+        }
+        "tabs.activate" => {
+            let tab: TabArg = parse!(raw);
+            win.activate_tab(core, tab.id);
+            done()
+        }
+        "tabs.move" => {
+            #[derive(Deserialize)]
+            struct Move {
+                id: TabId,
+                index: usize,
+            }
+            let mv: Move = parse!(raw);
+            win.strip.move_tab(mv.id, mv.index);
+            win.mark_dirty();
+            win.session_dirty = true;
+            done()
+        }
+        "tabs.pin" => {
+            #[derive(Deserialize)]
+            struct Pin {
+                id: TabId,
+                pinned: bool,
+            }
+            let pin: Pin = parse!(raw);
+            win.strip.set_pinned(pin.id, pin.pinned);
+            win.mark_dirty();
+            win.session_dirty = true;
+            done()
+        }
+        "tabs.mute" => {
+            #[derive(Deserialize)]
+            struct Mute {
+                id: TabId,
+                muted: bool,
+            }
+            let mute: Mute = parse!(raw);
+            win.set_tab_muted(mute.id, mute.muted);
+            done()
+        }
+        "tabs.duplicate" => {
+            let tab: TabArg = parse!(raw);
+            win.duplicate_tab(core, tab.id);
+            done()
+        }
+        "tabs.reload" => {
+            let tab: TabArg = parse!(raw);
+            win.reload_tab(core, tab.id, false);
+            done()
+        }
+        "tabs.close_others" => {
+            let tab: TabArg = parse!(raw);
+            for id in win.strip.others(tab.id) {
+                win.close_tab(core, id);
+            }
+            done()
+        }
+        "tabs.close_right" => {
+            let tab: TabArg = parse!(raw);
+            for id in win.strip.right_of(tab.id) {
+                win.close_tab(core, id);
+            }
+            done()
+        }
+        "tabs.discard" => {
+            let tab: TabArg = parse!(raw);
+            Some(Ok(json!({ "discarded": win.discard_tab(core, tab.id) })))
+        }
+        "tabs.set_proxy" => {
+            #[derive(Deserialize)]
+            struct SetProxy {
+                id: TabId,
+                proxy_id: Option<i64>,
+            }
+            let set: SetProxy = parse!(raw);
+            let context = match set.proxy_id {
+                Some(proxy) => {
+                    if !core.proxy_exists(proxy) {
+                        return Some(Err(CmdError::not_found("proxy not found")));
+                    }
+                    format!("proxy:{proxy}")
+                }
+                None => DEFAULT_CONTEXT.to_string(),
+            };
+            win.set_tab_context(core, set.id, &context);
+            done()
+        }
+        "tabs.zoom" => {
+            #[derive(Deserialize, Default)]
+            #[serde(default)]
+            struct Zoom {
+                dir: String,
+            }
+            let zoom: Zoom = parse!(raw);
+            Some(Ok(json!({ "zoom": win.zoom_active(&zoom.dir) })))
+        }
+        "tabs.list" => Some(Ok(json!({
+            "tabs": win.strip.tabs(),
+            "active": win.strip.active_id(),
+            "closed_count": win.strip.closed().count(),
+            "views": win.views().count(),
+        }))),
+        "tabs.bookmark" => bookmark_active(win, core, responder),
+
+        "nav.go" => {
+            let go: GoArgs = parse!(raw);
+            let input: String = go.input.chars().take(8192).collect();
+            let target = match (go.disposition, caller.tab.or(win.strip.active_id())) {
+                (Disposition::Current, Some(tab)) => tab,
+                _ => win.open_tab(core, "", InsertAt::AfterActive, true, None, DEFAULT_CONTEXT),
+            };
+            win.navigate_input(core, target, &input, go.typed);
+            if caller.role == ViewRole::Overlay {
+                win.dismiss_overlay(core);
+            }
+            win.focus_content();
+            done()
+        }
+        "nav.retry" => {
+            #[derive(Deserialize)]
+            struct Retry {
+                url: String,
+            }
+            let retry: Retry = parse!(raw);
+            let Some(tab) = caller.tab else {
+                return Some(Err(CmdError::forbidden()));
+            };
+            // The error page may only retry web addresses.
+            if !(retry.url.starts_with("http://") || retry.url.starts_with("https://"))
+                || retry.url.len() > 8192
+            {
+                return Some(Err(CmdError::invalid("not a web address")));
+            }
+            win.navigate_display(core, tab, &retry.url, false, false);
+            done()
+        }
+
+        "omnibox.query" => omnibox_query(win, core, caller, raw, responder),
+        _ => unknown(command),
+    }
+}
+
+/// Bookmarks the active page if it is not bookmarked yet, and returns the
+/// bookmark for the edit bubble.
+fn bookmark_active(win: &mut BrowserWindow, core: &mut Core, responder: Responder) -> Handled {
+    let Some(tab) = win.strip.active() else {
+        return Some(Err(CmdError::not_found("no active tab")));
+    };
+    let (url, title) = (tab.url.clone(), tab.title.clone());
+    if !bookmarks::is_allowed_url(&url) || url == "velocity://newtab" {
+        return Some(Err(CmdError::invalid("this page cannot be bookmarked")));
+    }
+    let window = win.id();
+    let tab_id = tab.id;
+    core.db_then(
+        move |conn| {
+            let existing = bookmarks::find_by_url(conn, &url).unwrap_or_default();
+            let (bookmark, created) = match existing.into_iter().next() {
+                Some(bookmark) => (bookmark, false),
+                None => {
+                    let id = bookmarks::add(conn, bookmarks::BAR_ID, &title, Some(&url), None)
+                        .map_err(|e| crate::storage::Error::Invalid(e.to_string()))?;
+                    let bookmark = bookmarks::get(conn, id)
+                        .map_err(|e| crate::storage::Error::Invalid(e.to_string()))?;
+                    (bookmark, true)
+                }
+            };
+            Ok((bookmark, created))
+        },
+        move |app, result| match result {
+            Ok((bookmark, created)) => {
+                if let Some(win) = app.windows.get_mut(&window) {
+                    win.nav.entry(tab_id).or_default().bookmarked = true;
+                    win.mark_dirty();
+                }
+                if created {
+                    app.core
+                        .queue(crate::app::shell::state::AppAction::BookmarksChanged);
+                }
+                let mut value = serde_json::to_value(&bookmark).unwrap_or(Value::Null);
+                value["created"] = json!(created);
+                responder.send(Ok(value));
+            }
+            Err(err) => responder.send(Err(err.into())),
+        },
+    );
+    None
+}
+
+const INTERNAL_SUGGESTIONS: &[(InternalPage, &[&str])] = &[
+    (InternalPage::Settings, &["settings", "настройки"]),
+    (InternalPage::History, &["history", "история"]),
+    (InternalPage::Bookmarks, &["bookmarks", "закладки"]),
+    (InternalPage::Downloads, &["downloads", "загрузки"]),
+    (InternalPage::Proxy, &["proxy", "прокси"]),
+    (
+        InternalPage::Privacy,
+        &["privacy", "приватность", "security", "безопасность"],
+    ),
+    (
+        InternalPage::Performance,
+        &["performance", "производительность"],
+    ),
+    (InternalPage::Profiles, &["profiles", "профили"]),
+    (InternalPage::About, &["about", "о браузере"]),
+];
+
+/// Address-bar suggestions: what Enter would do, open tabs, internal pages,
+/// bookmarks and history. Nothing is sent to any search provider while
+/// typing.
+fn omnibox_query(
+    win: &mut BrowserWindow,
+    core: &mut Core,
+    caller: &Caller,
+    raw: &Value,
+    responder: Responder,
+) -> Handled {
+    #[derive(Deserialize, Default)]
+    #[serde(default)]
+    struct Query {
+        text: String,
+    }
+    let query: Query = parse!(raw);
+    let text: String = query.text.trim().chars().take(512).collect();
+    if text.is_empty() {
+        return Some(Ok(json!({ "items": [], "autocomplete": null })));
+    }
+    let lower = text.to_lowercase();
+    let mut items: Vec<Value> = Vec::new();
+
+    // 1. What the input itself means.
+    let engine = core.search_engine();
+    let options = ResolveOptions {
+        allow_file_urls: core.settings.file_urls_enabled,
+    };
+    match resolve_input(&text, &engine, &options) {
+        NavTarget::Url { url, .. } => items.push(json!({
+            "type": "nav", "title": navigation::display_url(&url).short, "url": url, "detail": "",
+        })),
+        NavTarget::Search { query, .. } => items.push(json!({
+            "type": "search", "title": query, "query": query, "engine": engine.name, "detail": "",
+        })),
+        NavTarget::Internal { display } => items.push(json!({
+            "type": "page", "title": display, "url": display, "detail": "",
+        })),
+        NavTarget::Blocked(_) => {}
+    }
+
+    // 2. Open tabs (switch instead of opening a duplicate).
+    let own_tab = caller.tab.or(win.strip.active_id());
+    for tab in win.strip.tabs() {
+        if Some(tab.id) == own_tab || tab.url == "velocity://newtab" {
+            continue;
+        }
+        if tab.title.to_lowercase().contains(&lower) || tab.url.to_lowercase().contains(&lower) {
+            items.push(json!({
+                "type": "tab", "title": tab.title, "detail": navigation::display_url(&tab.url).short,
+                "tab_id": tab.id, "favicon": tab.favicon,
+            }));
+            if items.len() >= 4 {
+                break;
+            }
+        }
+    }
+
+    // 3. Internal pages by name.
+    if lower.chars().count() >= 3 {
+        for (page, names) in INTERNAL_SUGGESTIONS {
+            if names.iter().any(|name| name.starts_with(&lower)) {
+                items.push(json!({
+                    "type": "page", "title": page.default_title(), "url": page.display_url(),
+                    "detail": page.display_url(),
+                }));
+            }
+        }
+    }
+
+    // 4. Bookmarks and history (database). Private windows still read them:
+    // the user's own data is not hidden from the user.
+    let search_text = text.clone();
+    let primary_is_search = items.first().and_then(|i| i["type"].as_str()) == Some("search");
+    let _ = caller.principal == Principal::Chrome;
+    core.db_then(
+        move |conn| {
+            let marks = bookmarks::search(conn, &search_text, 3).unwrap_or_default();
+            let suggestions = history::suggest(conn, &search_text, now_ms(), 6)?;
+            Ok((marks, suggestions))
+        },
+        move |app, result| {
+            let (marks, suggestions) = match result {
+                Ok(value) => value,
+                Err(err) => {
+                    responder.send(Err(err.into()));
+                    return;
+                }
+            };
+            let mut items = items;
+            let mut seen: Vec<String> = items
+                .iter()
+                .filter_map(|i| i["url"].as_str().map(str::to_string))
+                .collect();
+            let mut autocomplete: Option<String> = None;
+            for suggestion in &suggestions {
+                if autocomplete.is_none() && suggestion.host_prefix_match {
+                    // Offer the host (and path) for inline completion in the
+                    // form the user is typing it: without scheme and "www.".
+                    let short = navigation::display_url(&suggestion.url).short;
+                    let short = short.strip_prefix("www.").unwrap_or(&short).to_string();
+                    if short.to_lowercase().starts_with(&lower) {
+                        autocomplete = Some(short);
+                    }
+                }
+            }
+            for mark in marks {
+                let Some(url) = mark.url else { continue };
+                if seen.contains(&url) {
+                    continue;
+                }
+                seen.push(url.clone());
+                items.push(json!({
+                    "type": "bookmark", "title": mark.title, "url": url,
+                    "detail": navigation::display_url(&url).short,
+                    "favicon": app.core.favicon_for_url(&url),
+                }));
+            }
+            for suggestion in suggestions {
+                if seen.contains(&suggestion.url) {
+                    continue;
+                }
+                seen.push(suggestion.url.clone());
+                items.push(json!({
+                    "type": "history",
+                    "title": if suggestion.title.is_empty() { navigation::display_url(&suggestion.url).short } else { suggestion.title.clone() },
+                    "url": suggestion.url,
+                    "detail": navigation::display_url(&suggestion.url).short,
+                    "favicon": app.core.favicon_for_url(&suggestion.url),
+                }));
+            }
+            // A strong history match outranks "search for <text>".
+            if primary_is_search && autocomplete.is_some() && items.len() > 1 {
+                if let Some(index) = items.iter().position(|i| i["type"] == "history") {
+                    let item = items.remove(index);
+                    items.insert(0, item);
+                }
+            }
+            items.truncate(9);
+            responder.send(Ok(json!({ "items": items, "autocomplete": autocomplete })));
+        },
+    );
+    None
+}

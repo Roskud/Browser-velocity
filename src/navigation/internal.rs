@@ -216,7 +216,8 @@ fn split_protocol_url<'a>(
     }
     let rest = &url[origin.len()..];
     // The origin must end exactly here: next char starts the path (or nothing).
-    if !(rest.is_empty() || rest.starts_with('/') || rest.starts_with('?') || rest.starts_with('#')) {
+    if !(rest.is_empty() || rest.starts_with('/') || rest.starts_with('?') || rest.starts_with('#'))
+    {
         return None;
     }
     let (before_fragment, fragment) = match rest.split_once('#') {
@@ -404,7 +405,10 @@ mod tests {
                 assert_eq!(platform_to_display(flavor, &platform), page.display_url());
             }
             let platform = platform_url(flavor, InternalPage::Settings, "proxy", "");
-            assert_eq!(platform_to_display(flavor, &platform), "velocity://settings/proxy");
+            assert_eq!(
+                platform_to_display(flavor, &platform),
+                "velocity://settings/proxy"
+            );
         }
         assert_eq!(
             platform_to_display(WIN, "https://example.com/a?b#c"),
@@ -419,7 +423,10 @@ mod tests {
             OriginKind::Ui
         );
         assert_eq!(
-            classify_origin(WIN, "https://velocity-internal.localhost/pages/history.html?x=1"),
+            classify_origin(
+                WIN,
+                "https://velocity-internal.localhost/pages/history.html?x=1"
+            ),
             OriginKind::Internal(Some(InternalPage::History))
         );
         assert_eq!(
@@ -447,11 +454,17 @@ mod tests {
             OriginKind::Internal(Some(InternalPage::Settings))
         );
         assert_eq!(
-            classify_origin(KIT, "velocity-internal://localhost.evil/pages/settings.html"),
+            classify_origin(
+                KIT,
+                "velocity-internal://localhost.evil/pages/settings.html"
+            ),
             OriginKind::Web
         );
         assert_eq!(
-            classify_origin(KIT, "https://velocity-internal.localhost/pages/settings.html"),
+            classify_origin(
+                KIT,
+                "https://velocity-internal.localhost/pages/settings.html"
+            ),
             OriginKind::Web
         );
     }
@@ -459,7 +472,10 @@ mod tests {
     #[test]
     fn request_asset_paths() {
         assert_eq!(
-            asset_path_of_request(INTERNAL_PROTOCOL, "velocity-internal://localhost/pages/newtab.html?x#y"),
+            asset_path_of_request(
+                INTERNAL_PROTOCOL,
+                "velocity-internal://localhost/pages/newtab.html?x#y"
+            ),
             Some("pages/newtab.html".into())
         );
         assert_eq!(
@@ -469,7 +485,10 @@ mod tests {
         // Hosts other than localhost (real sites whose first label collides
         // with the protocol name) are never served.
         assert_eq!(
-            asset_path_of_request(INTERNAL_PROTOCOL, "velocity-internal://evil.com/pages/newtab.html"),
+            asset_path_of_request(
+                INTERNAL_PROTOCOL,
+                "velocity-internal://evil.com/pages/newtab.html"
+            ),
             None
         );
         for hostile in [
@@ -482,7 +501,11 @@ mod tests {
             "velocity-internal://localhost/C:\\windows",
             "other://localhost/pages/newtab.html",
         ] {
-            assert_eq!(asset_path_of_request(INTERNAL_PROTOCOL, hostile), None, "{hostile}");
+            assert_eq!(
+                asset_path_of_request(INTERNAL_PROTOCOL, hostile),
+                None,
+                "{hostile}"
+            );
         }
     }
 
@@ -495,7 +518,10 @@ mod tests {
         assert_eq!(info.failed_url, failed);
         assert_eq!(info.code, "dns");
         assert_eq!(platform_to_display(WIN, &url), failed);
-        assert_eq!(parse_error_page_url(WIN, "https://example.com/pages/error.html?url=x"), None);
+        assert_eq!(
+            parse_error_page_url(WIN, "https://example.com/pages/error.html?url=x"),
+            None
+        );
         assert!(!InternalPage::Error.user_navigable());
     }
 }

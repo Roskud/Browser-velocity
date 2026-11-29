@@ -71,11 +71,16 @@ body.chrome {
   align-self: center;
 }
 
+/* The tab container fills the strip; its empty part is the window drag area. */
 .tabs {
   display: flex;
   align-items: flex-end;
+  flex: 1 1 auto;
   min-width: 0;
   height: 100%;
+  padding-right: 24px;
+}
+.tabs > * {
   app-region: no-drag;
 }
 
@@ -84,7 +89,7 @@ body.chrome {
   display: flex;
   align-items: center;
   gap: 8px;
-  flex: 1 1 220px;
+  flex: 0 1 220px;
   min-width: 44px;
   max-width: 240px;
   height: calc(var(--tabstrip-height) - 6px);
@@ -252,12 +257,6 @@ body.chrome {
   height: 28px;
   margin: 0 4px 4px 6px;
   flex: none;
-  app-region: no-drag;
-}
-.drag-region {
-  flex: 1 1 auto;
-  min-width: 40px;
-  align-self: stretch;
 }
 
 /* Window controls */
@@ -635,6 +634,9 @@ body.chrome {
   border: 0;
   background: transparent;
   user-select: text;
+}
+.find-input:focus-visible {
+  outline: none;
 }
 .find-count {
   flex: none;

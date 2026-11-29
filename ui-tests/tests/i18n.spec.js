@@ -1,0 +1,93 @@
+// Dictionary consistency: every string exists in every language, and every
+// key used by the UI code is defined.
+const { test, expect } = require("@playwright/test");
+const fs = require("fs");
+const path = require("path");
+
+const ui = path.resolve(__dirname, "..", "..", "ui");
+
+function loadDictionary(lang) {
+  const source = fs.readFileSync(path.join(ui, "i18n", `${lang}.js`), "utf8");
+  const body = source.slice(source.indexOf("export default") + "export default".length).trim().replace(/;\s*$/, "");
+  // The dictionaries are plain object literals.
+  return Function(`"use strict"; return (${body});`)();
+}
+
+function walk(dir) {
+  return fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+    const full = path.join(dir, entry.name);
+    return entry.isDirectory() ? walk(full) : [full];
+  });
+}
+
+const en = loadDictionary("en");
+const ru = loadDictionary("ru");
+const plural = (key) => key.replace(/#(one|few|many|other)$/, "");
+
+test("English and Russian dictionaries define the same strings", () => {
+  const enKeys = new Set(Object.keys(en).map(plural));
+  const ruKeys = new Set(Object.keys(ru).map(plural));
+  expect([...enKeys].filter((key) => !ruKeys.has(key))).toEqual([]);
+  expect([...ruKeys].filter((key) => !enKeys.has(key))).toEqual([]);
+});
+
+test("placeholders match between languages", () => {
+  const placeholders = (text) => (text.match(/\{\w+\}/g) || []).sort().join(",");
+  const mismatched = Object.keys(en).filter((key) => ru[key] !== undefined && placeholders(en[key]) !== placeholders(ru[key]));
+  expect(mismatched).toEqual([]);
+});
+
+test("no string is empty", () => {
+  for (const dict of [en, ru]) {
+    expect(Object.entries(dict).filter(([, value]) => typeof value !== "string" || value.trim() === "")).toEqual([]);
+  }
+});
+
+test("Russian plural forms cover every category", () => {
+  const bases = new Set(Object.keys(ru).filter((key) => key.includes("#")).map(plural));
+  for (const base of bases) {
+    for (const category of ["one", "few", "many", "other"]) {
+      expect(ru[`${base}#${category}`], `${base}#${category}`).toBeDefined();
+    }
+  }
+});
+
+test("every literal key used by the UI is defined", () => {
+  const keys = new Set(Object.keys(en).map(plural));
+  const missing = [];
+  const sources = [...walk(path.join(ui, "js")), ...walk(ui).filter((file) => file.endsWith(".html"))];
+  for (const file of sources) {
+    const text = fs.readFileSync(file, "utf8");
+    const patterns = [
+      /\bt\(\s*"([a-z0-9_.#]+)"/g,
+      /\btn\(\s*"([a-z0-9_.]+)"/g,
+      /data-i18n(?:-title|-placeholder|-aria)?="([a-z0-9_.]+)"/g,
+      /(?:text_key|label_key|title_key)\s*:\s*"([a-z0-9_.]+)"/g,
+      /initPage\(\s*"([a-z0-9_.]+)"/g,
+    ];
+    for (const pattern of patterns) {
+      for (const match of text.matchAll(pattern)) {
+        const key = match[1];
+        if (key.endsWith(".")) continue; // dynamic prefix: "downloads.state." + state
+        if (!keys.has(key)) missing.push(`${path.relative(ui, file)}: ${key}`);
+      }
+    }
+  }
+  expect(missing).toEqual([]);
+});
+
+test("keys the Rust host sends to the UI are defined", () => {
+  const keys = new Set(Object.keys(en).map(plural));
+  const src = path.resolve(ui, "..", "src");
+  const missing = [];
+  for (const file of walk(src).filter((f) => f.endsWith(".rs"))) {
+    const text = fs.readFileSync(file, "utf8");
+    for (const match of text.matchAll(/"((?:toast|infobar|permission|common)\.[a-z0-9_.]+)"/g)) {
+      const key = match[1];
+      // Command names ("infobar.action") share prefixes with string keys.
+      if (key.endsWith(".") || key === "infobar.action") continue;
+      if (!keys.has(key)) missing.push(`${path.relative(src, file)}: ${key}`);
+    }
+  }
+  expect(missing).toEqual([]);
+});

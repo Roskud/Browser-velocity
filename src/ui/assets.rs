@@ -88,7 +88,10 @@ mod tests {
     #[test]
     fn content_types() {
         assert_eq!(content_type("chrome.html"), "text/html; charset=utf-8");
-        assert_eq!(content_type("js/lib/bridge.js"), "text/javascript; charset=utf-8");
+        assert_eq!(
+            content_type("js/lib/bridge.js"),
+            "text/javascript; charset=utf-8"
+        );
         assert_eq!(content_type("css/tokens.css"), "text/css; charset=utf-8");
         assert_eq!(content_type("unknown.bin"), "application/octet-stream");
     }

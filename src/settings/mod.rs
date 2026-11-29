@@ -240,7 +240,9 @@ impl Settings {
     pub fn load(conn: &Connection) -> storage::Result<Settings> {
         let mut map = Settings::default().to_map();
         let mut stmt = conn.prepare_cached("SELECT key, value FROM settings")?;
-        let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
         for row in rows {
             let (key, raw) = row?;
             if !map.contains_key(&key) {
@@ -275,15 +277,18 @@ impl Settings {
             return Err(SettingsError::UnknownKey(key.to_string()));
         }
         map.insert(key.to_string(), value);
-        let updated: Settings =
-            serde_json::from_value(Value::Object(map)).map_err(|err| SettingsError::InvalidValue {
+        let updated: Settings = serde_json::from_value(Value::Object(map)).map_err(|err| {
+            SettingsError::InvalidValue {
                 key: key.to_string(),
                 reason: err.to_string(),
-            })?;
-        updated.validate().map_err(|reason| SettingsError::InvalidValue {
-            key: key.to_string(),
-            reason,
+            }
         })?;
+        updated
+            .validate()
+            .map_err(|reason| SettingsError::InvalidValue {
+                key: key.to_string(),
+                reason,
+            })?;
         Ok(updated)
     }
 
@@ -473,13 +478,17 @@ mod tests {
         assert!(s.with("homepage", json!("javascript:alert(1)")).is_err());
         assert!(s.with("homepage", json!("https://example.com/")).is_ok());
         assert!(s.with("homepage", json!("velocity://newtab")).is_ok());
-        assert!(s.with("custom_search_url", json!("https://x.test/?q=")).is_err());
+        assert!(s
+            .with("custom_search_url", json!("https://x.test/?q="))
+            .is_err());
         assert!(s
             .with("custom_search_url", json!("https://x.test/?q=%s"))
             .is_ok());
         assert!(s.with("search_engine", json!("custom")).is_err());
         assert!(s.with("proxy_mode", json!("pac")).is_err());
-        assert!(s.with("proxy_check_url", json!("http://insecure.test/")).is_err());
+        assert!(s
+            .with("proxy_check_url", json!("http://insecure.test/"))
+            .is_err());
         assert!(s.with("accent", json!("#ff0000")).is_err());
         let rot = json!({"interval_secs": 5});
         assert!(s.with("proxy_rotation", rot).is_err());
@@ -511,11 +520,19 @@ mod tests {
 
     #[test]
     fn kill_switch_semantics() {
-        let mut s = Settings::default();
-        s.proxy_kill_switch = true;
-        assert!(!s.proxy_is_mandatory(), "direct mode is never 'mandatory proxy'");
-        s.proxy_mode = ProxyMode::Fixed;
-        assert!(s.proxy_is_mandatory());
+        let direct = Settings {
+            proxy_kill_switch: true,
+            ..Settings::default()
+        };
+        assert!(
+            !direct.proxy_is_mandatory(),
+            "direct mode is never 'mandatory proxy'"
+        );
+        let fixed = Settings {
+            proxy_mode: ProxyMode::Fixed,
+            ..direct
+        };
+        assert!(fixed.proxy_is_mandatory());
     }
 
     #[test]

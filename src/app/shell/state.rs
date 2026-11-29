@@ -1,0 +1,426 @@
+//! Application state shared by every window of the running profile.
+
+use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Instant};
+
+use serde_json::{json, Value};
+use tao::{event_loop::EventLoopProxy, window::WindowId};
+
+use super::UserEvent;
+use crate::{
+    app::{
+        args::Args,
+        paths::{default_download_dir, AppPaths, ProfilePaths},
+    },
+    navigation::{
+        internal::{self, UrlFlavor},
+        InternalPage, SearchEngine,
+    },
+    performance::Metrics,
+    profiles::Profile,
+    security::SecretVault,
+    settings::{Settings, Theme},
+    storage::Db,
+    tabs::DEFAULT_CONTEXT,
+    ui::ipc::CmdResult,
+    webview::{
+        args::{build_browser_args, BrowserArgsConfig, NetworkMode},
+        events::{ViewEvent, ViewId},
+        host::{ContentSettings, NetContext, ViewSink},
+    },
+};
+
+/// Sends the reply to an IPC request from any thread.
+#[derive(Clone)]
+pub struct Responder {
+    proxy: EventLoopProxy<UserEvent>,
+    window: WindowId,
+    view: ViewId,
+    token: String,
+    id: u64,
+}
+
+impl Responder {
+    pub fn send(self, result: CmdResult) {
+        let _ = self.proxy.send_event(UserEvent::Reply {
+            window: self.window,
+            view: self.view,
+            token: self.token,
+            id: self.id,
+            result,
+        });
+    }
+}
+
+/// Things a window asks the application to do on its behalf.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AppAction {
+    NewWindow {
+        private: bool,
+        urls: Vec<String>,
+    },
+    CloseWindow(WindowId),
+    /// Start another process for a different profile.
+    OpenProfile(String),
+    /// Relaunch the browser (restoring the session).
+    Restart,
+    /// A setting changed: refresh every window.
+    SettingsChanged {
+        keys: Vec<String>,
+    },
+    /// Bookmarks changed: refresh bookmark state in every window.
+    BookmarksChanged,
+    /// Downloads changed: refresh download indicators.
+    DownloadsChanged,
+    /// Pause, resume or cancel a running download (by database row).
+    ControlDownload {
+        row: i64,
+        action: crate::webview::host::DownloadAction,
+    },
+    /// Close a window even though it has running downloads.
+    ForceCloseWindow(WindowId),
+    /// Reopen the tabs of the previous run in this window.
+    RestorePreviousSession(WindowId),
+    Quit,
+}
+
+pub struct Core {
+    /// Posts events to the UI thread.
+    pub events: EventLoopProxy<UserEvent>,
+    /// Velocity Proxy Manager.
+    pub proxy: crate::proxy::service::ProxyService,
+    pub args: Args,
+    pub paths: AppPaths,
+    pub profile: Profile,
+    pub profile_paths: ProfilePaths,
+    pub db: Db,
+    pub global_db: Db,
+    pub settings: Settings,
+    pub flavor: UrlFlavor,
+    pub vault: Arc<dyn SecretVault>,
+    pub metrics: Metrics,
+    /// Network contexts (WebView2 environments) by name.
+    pub contexts: HashMap<String, NetContext>,
+    next_view_id: ViewId,
+    /// Effective UI language ("en" / "ru").
+    pub language: String,
+    /// Favicons by host (data URLs), a bounded in-memory cache backed by the
+    /// profile database.
+    pub favicons: HashMap<String, String>,
+    /// Cached children of the bookmarks bar.
+    pub bookmarks_bar: Vec<Value>,
+    /// Network mode of the default context for this run.
+    pub default_network: NetworkMode,
+    pub started: Instant,
+    /// Actions queued by windows, drained by the application.
+    pub actions: Vec<AppAction>,
+    /// Settings changed in a way that needs a restart to apply.
+    pub restart_pending: bool,
+    /// Running downloads: row id -> (received, total) bytes.
+    pub downloads_live: HashMap<i64, (i64, i64)>,
+    /// Stored site permission decisions: (origin, kind) -> allow.
+    pub permissions: HashMap<(String, String), bool>,
+}
+
+/// Maximum number of favicons kept in memory.
+const FAVICON_CACHE_LIMIT: usize = 512;
+
+impl Core {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        events: EventLoopProxy<UserEvent>,
+        args: Args,
+        paths: AppPaths,
+        profile: Profile,
+        profile_paths: ProfilePaths,
+        db: Db,
+        global_db: Db,
+        settings: Settings,
+        metrics: Metrics,
+    ) -> Core {
+        let language = resolve_language(&settings.language);
+        let default_network = match settings.proxy_mode {
+            crate::proxy::config::ProxyMode::System => NetworkMode::System,
+            _ => NetworkMode::Direct,
+        };
+        Core {
+            events,
+            proxy: crate::proxy::service::ProxyService::new(),
+            args,
+            paths,
+            profile,
+            profile_paths,
+            db,
+            global_db,
+            settings,
+            flavor: UrlFlavor::current(),
+            vault: crate::security::platform_vault(),
+            metrics,
+            contexts: HashMap::new(),
+            next_view_id: 1,
+            language,
+            favicons: HashMap::new(),
+            bookmarks_bar: Vec::new(),
+            default_network,
+            started: Instant::now(),
+            actions: Vec::new(),
+            restart_pending: false,
+            downloads_live: HashMap::new(),
+            permissions: HashMap::new(),
+        }
+    }
+
+    pub fn allocate_view_id(&mut self) -> ViewId {
+        let id = self.next_view_id;
+        self.next_view_id += 1;
+        id
+    }
+
+    /// Event sink for a WebView: posts its events to the event loop.
+    pub fn sink(&self, window: WindowId, view: ViewId) -> ViewSink {
+        let events = self.events.clone();
+        ViewSink::new(move |event: ViewEvent| {
+            let _ = events.send_event(UserEvent::View {
+                window,
+                view,
+                event,
+            });
+        })
+    }
+
+    pub fn responder(&self, window: WindowId, view: ViewId, token: &str, id: u64) -> Responder {
+        Responder {
+            proxy: self.events.clone(),
+            window,
+            view,
+            token: token.to_string(),
+            id,
+        }
+    }
+
+    /// Runs `work` on the database worker and replies with its result.
+    pub fn db_reply<F>(&self, responder: Responder, work: F)
+    where
+        F: FnOnce(&mut rusqlite::Connection) -> CmdResult + Send + 'static,
+    {
+        self.db.spawn(
+            move |conn| Ok(work(conn)),
+            move |result| {
+                responder.send(match result {
+                    Ok(reply) => reply,
+                    Err(err) => Err(err.into()),
+                })
+            },
+        );
+    }
+
+    /// Runs `work` on the database worker, then `then` on the UI thread.
+    pub fn db_then<T, F, G>(&self, work: F, then: G)
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut rusqlite::Connection) -> crate::storage::Result<T> + Send + 'static,
+        G: FnOnce(&mut super::App, crate::storage::Result<T>) + Send + 'static,
+    {
+        let events = self.events.clone();
+        self.db.spawn(work, move |result| {
+            let _ = events.send_event(UserEvent::Task(Box::new(move |app| then(app, result))));
+        });
+    }
+
+    pub fn is_dark(&self) -> bool {
+        // "System" is resolved by the UI documents themselves; web content
+        // follows dark unless the user explicitly chose light.
+        self.settings.theme != Theme::Light
+    }
+
+    /// Query string that carries the UI configuration to a UI document.
+    pub fn ui_query(&self, private: bool) -> String {
+        let theme = match self.settings.theme {
+            Theme::Dark => "dark",
+            Theme::Light => "light",
+            Theme::System => "system",
+        };
+        let density = match self.settings.density {
+            crate::settings::Density::Comfortable => "comfortable",
+            crate::settings::Density::Compact => "compact",
+        };
+        format!(
+            "theme={theme}&accent={}&lang={}&density={density}&frame={}&platform={}{}",
+            self.settings.accent,
+            self.language,
+            if self.native_frame() {
+                "native"
+            } else {
+                "custom"
+            },
+            if cfg!(windows) { "windows" } else { "other" },
+            if private { "&private=1" } else { "" },
+        )
+    }
+
+    /// UI configuration pushed to documents when appearance settings change.
+    pub fn ui_config(&self) -> Value {
+        json!({
+            "theme": self.settings.theme,
+            "accent": self.settings.accent,
+            "density": self.settings.density,
+            "lang": self.language,
+        })
+    }
+
+    pub fn native_frame(&self) -> bool {
+        // The development shell always uses the system frame.
+        self.args.native_frame || self.settings.native_window_frame || !cfg!(windows)
+    }
+
+    /// Platform URL to load for a display URL (`velocity://...` or a web URL).
+    pub fn to_platform_url(&self, display: &str, private: bool) -> String {
+        match internal::parse_display(display) {
+            Some((page, section)) => {
+                internal::platform_url(self.flavor, page, &section, &self.ui_query(private))
+            }
+            None => display.to_string(),
+        }
+    }
+
+    /// Display URL for a platform URL reported by a WebView.
+    pub fn to_display_url(&self, platform: &str) -> String {
+        internal::platform_to_display(self.flavor, platform)
+    }
+
+    pub fn internal_page_url(&self, page: InternalPage, private: bool) -> String {
+        internal::platform_url(self.flavor, page, "", &self.ui_query(private))
+    }
+
+    pub fn search_engine(&self) -> SearchEngine {
+        SearchEngine::from_settings(&self.settings)
+    }
+
+    pub fn download_dir(&self) -> PathBuf {
+        if !self.settings.download_dir.is_empty() {
+            return PathBuf::from(&self.settings.download_dir);
+        }
+        default_download_dir().unwrap_or_else(|| self.profile_paths.dir().join("downloads"))
+    }
+
+    pub fn content_settings(&self) -> ContentSettings {
+        ContentSettings {
+            devtools: self.settings.devtools_enabled,
+            file_urls: self.settings.file_urls_enabled,
+            general_autofill: self.settings.general_autofill,
+            password_autosave: self.settings.password_autosave,
+            dark: self.is_dark(),
+            download_dir: self.download_dir(),
+            block_notification_requests: self.settings.block_notification_requests,
+        }
+    }
+
+    /// Network mode a context uses.
+    pub fn network_mode(&self, context: &str) -> NetworkMode {
+        if context == DEFAULT_CONTEXT {
+            self.default_network.clone()
+        } else {
+            self.proxy.context_network(context)
+        }
+    }
+
+    /// Makes sure the named network context exists.
+    pub fn ensure_context(&mut self, name: &str) -> Result<(), String> {
+        if self.contexts.contains_key(name) {
+            return Ok(());
+        }
+        let network = self.network_mode(name);
+        let browser_args = build_browser_args(&BrowserArgsConfig {
+            network: network.clone(),
+            webrtc: self.settings.webrtc_policy,
+            kill_switch: self.settings.proxy_kill_switch,
+            hardware_acceleration: self.settings.hardware_acceleration,
+        })
+        .map_err(|err| err.to_string())?;
+        let gateway_port = match network {
+            NetworkMode::Gateway { port } => Some(port),
+            _ => None,
+        };
+        let data_dir = self.profile_paths.webview_dir(name);
+        tracing::info!(context = name, args = %browser_args, "creating network context");
+        self.contexts.insert(
+            name.to_string(),
+            NetContext::new(name, data_dir, browser_args, gateway_port),
+        );
+        Ok(())
+    }
+
+    pub fn default_context(&mut self) -> Result<&mut NetContext, String> {
+        self.ensure_context(DEFAULT_CONTEXT)?;
+        self.contexts
+            .get_mut(DEFAULT_CONTEXT)
+            .ok_or_else(|| "default context missing".to_string())
+    }
+
+    pub fn remember_favicon(&mut self, host: &str, data_url: &str, persist: bool) {
+        if host.is_empty() || data_url.len() > 200_000 {
+            return;
+        }
+        if self.favicons.len() >= FAVICON_CACHE_LIMIT && !self.favicons.contains_key(host) {
+            if let Some(evict) = self.favicons.keys().next().cloned() {
+                self.favicons.remove(&evict);
+            }
+        }
+        self.favicons.insert(host.to_string(), data_url.to_string());
+        if persist {
+            let (host, data) = (host.to_string(), data_url.to_string());
+            self.db.execute("store favicon", move |conn| {
+                conn.execute(
+                    "INSERT INTO favicons (host, data, updated_at) VALUES (?1, ?2, ?3)
+                     ON CONFLICT(host) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at",
+                    rusqlite::params![host, data, crate::storage::now_ms()],
+                )?;
+                Ok(())
+            });
+        }
+    }
+
+    pub fn favicon_for_url(&self, url: &str) -> Option<&String> {
+        self.favicons.get(&crate::navigation::host_of(url))
+    }
+
+    pub fn queue(&mut self, action: AppAction) {
+        self.actions.push(action);
+    }
+}
+
+/// Resolves the "auto" language setting from the system locale.
+pub fn resolve_language(setting: &str) -> String {
+    match setting {
+        "ru" => "ru".into(),
+        "en" => "en".into(),
+        _ => {
+            if system_language().to_ascii_lowercase().starts_with("ru") {
+                "ru".into()
+            } else {
+                "en".into()
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn system_language() -> String {
+    use windows::Win32::Globalization::GetUserDefaultLocaleName;
+    // LOCALE_NAME_MAX_LENGTH
+    let mut buffer = [0u16; 85];
+    // SAFETY: the buffer is valid for the declared length.
+    let len = unsafe { GetUserDefaultLocaleName(&mut buffer) };
+    if len > 1 {
+        String::from_utf16_lossy(&buffer[..(len as usize - 1)])
+    } else {
+        String::new()
+    }
+}
+
+#[cfg(not(windows))]
+fn system_language() -> String {
+    std::env::var("LC_ALL")
+        .or_else(|_| std::env::var("LC_MESSAGES"))
+        .or_else(|_| std::env::var("LANG"))
+        .unwrap_or_default()
+}

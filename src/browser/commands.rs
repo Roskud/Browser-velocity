@@ -190,7 +190,14 @@ mod tests {
 
     #[test]
     fn unknown_names() {
-        for name in ["", "nope", "select_tab_0", "select_tab_10", "select_tab_x", "NEW_TAB"] {
+        for name in [
+            "",
+            "nope",
+            "select_tab_0",
+            "select_tab_10",
+            "select_tab_x",
+            "NEW_TAB",
+        ] {
             assert_eq!(Command::from_name(name), None, "{name}");
         }
     }

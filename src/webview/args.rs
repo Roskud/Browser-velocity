@@ -103,7 +103,11 @@ pub const FORBIDDEN_DISABLED_FEATURES: &[&str] = &[
 /// Verifies that a browser-argument string contains nothing forbidden.
 pub fn check_args_are_safe(args: &str) -> Result<(), ArgsError> {
     for token in args.split_whitespace() {
-        let name = token.split('=').next().unwrap_or(token).to_ascii_lowercase();
+        let name = token
+            .split('=')
+            .next()
+            .unwrap_or(token)
+            .to_ascii_lowercase();
         if FORBIDDEN_SWITCHES.contains(&name.as_str()) {
             return Err(ArgsError::Forbidden(name));
         }
@@ -114,7 +118,9 @@ pub fn check_args_are_safe(args: &str) -> Result<(), ArgsError> {
                     .iter()
                     .any(|f| f.eq_ignore_ascii_case(feature.trim()))
                 {
-                    return Err(ArgsError::Forbidden(format!("--disable-features={feature}")));
+                    return Err(ArgsError::Forbidden(format!(
+                        "--disable-features={feature}"
+                    )));
                 }
             }
         }
@@ -231,7 +237,10 @@ mod tests {
     fn webrtc_policy_matrix() {
         let flag = "--force-webrtc-ip-handling-policy=";
         let mut c = config(NetworkMode::Gateway { port: 1 });
-        assert!(!build_browser_args(&c).unwrap().contains(flag), "auto without kill switch");
+        assert!(
+            !build_browser_args(&c).unwrap().contains(flag),
+            "auto without kill switch"
+        );
         c.kill_switch = true;
         assert!(build_browser_args(&c)
             .unwrap()
@@ -246,9 +255,14 @@ mod tests {
             .unwrap()
             .contains("=default_public_interface_only"));
         direct.webrtc = WebRtcPolicy::DisableNonProxiedUdp;
-        assert!(build_browser_args(&direct).unwrap().contains("=disable_non_proxied_udp"));
+        assert!(build_browser_args(&direct)
+            .unwrap()
+            .contains("=disable_non_proxied_udp"));
         c.webrtc = WebRtcPolicy::Default;
-        assert!(!build_browser_args(&c).unwrap().contains(flag), "explicit default wins");
+        assert!(
+            !build_browser_args(&c).unwrap().contains(flag),
+            "explicit default wins"
+        );
     }
 
     #[test]
@@ -261,7 +275,9 @@ mod tests {
 
     #[test]
     fn pac_url_cannot_inject_switches() {
-        let ok = build_browser_args(&config(NetworkMode::PacUrl("https://pac.example/proxy.pac".into())));
+        let ok = build_browser_args(&config(NetworkMode::PacUrl(
+            "https://pac.example/proxy.pac".into(),
+        )));
         assert_eq!(
             ok.unwrap(),
             "--disable-features=msWebOOUI,msPdfOOUI --proxy-pac-url=https://pac.example/proxy.pac"

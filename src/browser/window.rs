@@ -1,0 +1,1408 @@
+//! One browser window: the tao window, its toolbar and popup WebViews, its
+//! tab strip and the content WebViews attached to tabs.
+//!
+//! The window owns the model ([`TabStrip`]) and keeps the WebViews and the
+//! toolbar document in sync with it. Anything that concerns other windows or
+//! the whole application is queued on [`Core::actions`].
+
+use std::{collections::HashMap, time::Instant};
+
+use serde::Serialize;
+use serde_json::{json, Value};
+use tao::{
+    dpi::{LogicalSize, PhysicalPosition, PhysicalSize},
+    event_loop::EventLoopWindowTarget,
+    window::{Window, WindowBuilder, WindowId},
+};
+
+use super::layout::{
+    popup_rect, PopupAlign, Rect, WindowLayout, BOOKMARKS_BAR_HEIGHT, CHROME_BASE_HEIGHT,
+};
+use crate::{
+    app::shell::{state::AppAction, Core, UserEvent},
+    navigation::{self, internal, resolve_input, BlockReason, NavTarget, ResolveOptions},
+    storage::now_ms,
+    tabs::{
+        session::{SessionWindow, WindowPlacement},
+        InsertAt, Tab, TabId, TabState, TabStrip, DEFAULT_CONTEXT,
+    },
+    ui::ipc::event_script,
+    webview::{
+        events::ViewId,
+        host::{
+            create_content_view, create_ui_view, ContentSpec, ContentView, Parent, UiSpec, UiView,
+        },
+    },
+};
+
+/// What to open in a new window.
+pub enum InitialTabs {
+    /// One new tab page.
+    NewTab,
+    /// These addresses (anything the address bar accepts).
+    Urls(Vec<String>),
+    /// A saved window; tabs other than the active one stay unloaded.
+    Restore(SessionWindow),
+}
+
+pub struct WindowOptions {
+    pub private: bool,
+    pub placement: Option<WindowPlacement>,
+    pub tabs: InitialTabs,
+}
+
+/// How a URL opened from the UI is placed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Disposition {
+    /// Navigate the current tab.
+    #[default]
+    Current,
+    /// New tab, switch to it.
+    Foreground,
+    /// New tab, stay on the current one.
+    Background,
+}
+
+/// Per-tab navigation bookkeeping that is not part of the tab model.
+#[derive(Default)]
+pub struct NavMeta {
+    /// When the current navigation started.
+    pub started: Option<Instant>,
+    /// The navigation came from the address bar.
+    pub typed: bool,
+    /// `https://` was assumed for a schemeless address; on a connection
+    /// failure the browser may retry once over HTTP.
+    pub https_upgraded: bool,
+    pub bookmarked: bool,
+    /// Host for which the user continued past a certificate warning.
+    pub cert_error_host: Option<String>,
+    /// Display URL the current navigation is heading to.
+    pub pending_url: Option<String>,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct InfobarAction {
+    pub id: String,
+    pub label_key: String,
+    pub primary: bool,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct Infobar {
+    pub id: u64,
+    /// "info", "warn" or "danger".
+    pub kind: String,
+    pub text_key: String,
+    pub params: Value,
+    pub actions: Vec<InfobarAction>,
+    /// What the bar is about, so the same notice is not shown twice.
+    #[serde(skip)]
+    pub tag: String,
+}
+
+#[derive(Default, Clone, Debug)]
+pub struct FindState {
+    pub open: bool,
+    pub text: String,
+    pub matches: u32,
+    pub active: u32,
+    /// Whether `matches` / `active` are real numbers (the engine reported
+    /// them) or unknown.
+    pub counted: bool,
+}
+
+struct OverlayOpen {
+    kind: String,
+    anchor: Rect,
+    align: PopupAlign,
+    generation: u64,
+    data: Value,
+    shown: bool,
+    /// Pending permission / context-menu request answered through the popup.
+    request: Option<u64>,
+}
+
+pub struct BrowserWindow {
+    pub window: Window,
+    #[cfg(not(windows))]
+    fixed: gtk::Fixed,
+    pub private: bool,
+    chrome: UiView,
+    chrome_token: Option<String>,
+    overlay: Option<UiView>,
+    overlay_token: Option<String>,
+    overlay_open: Option<OverlayOpen>,
+    overlay_generation: u64,
+    pub strip: TabStrip,
+    views: HashMap<TabId, ContentView>,
+    view_tabs: HashMap<ViewId, TabId>,
+    /// Closed tabs whose WebView is kept until its downloads finish.
+    detached: HashMap<ViewId, ContentView>,
+    /// Bridge tokens of internal pages, per tab.
+    page_tokens: HashMap<TabId, String>,
+    pub nav: HashMap<TabId, NavMeta>,
+    chrome_height: f64,
+    pub fullscreen: bool,
+    page_fullscreen: bool,
+    pub find: FindState,
+    pub infobars: Vec<Infobar>,
+    next_infobar: u64,
+    /// The toolbar needs a fresh state snapshot.
+    dirty: bool,
+    /// Tabs changed in a way the session file should record.
+    pub session_dirty: bool,
+    /// Download rows by (view, engine key).
+    pub downloads: HashMap<(ViewId, u64), i64>,
+    pub closing: bool,
+}
+
+/// Role of a WebView inside a window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewRole {
+    Chrome,
+    Overlay,
+    Tab(TabId),
+    /// A closed tab kept alive for its downloads.
+    Detached,
+}
+
+impl BrowserWindow {
+    pub fn id(&self) -> WindowId {
+        self.window.id()
+    }
+
+    fn parent(&self) -> Parent<'_> {
+        Parent {
+            window: &self.window,
+            #[cfg(not(windows))]
+            fixed: &self.fixed,
+        }
+    }
+
+    /// Creates a window with its toolbar and initial tabs.
+    pub fn open(
+        core: &mut Core,
+        target: &EventLoopWindowTarget<UserEvent>,
+        options: WindowOptions,
+    ) -> Result<BrowserWindow, String> {
+        let native_frame = core.native_frame();
+        let mut builder = WindowBuilder::new()
+            .with_title(crate::PRODUCT_NAME)
+            .with_min_inner_size(LogicalSize::new(
+                super::layout::MIN_WINDOW_WIDTH,
+                super::layout::MIN_WINDOW_HEIGHT,
+            ))
+            .with_decorations(native_frame)
+            .with_background_color(crate::webview::host::BACKGROUND)
+            .with_visible(false);
+        match options.placement.filter(WindowPlacement::is_sane) {
+            Some(placement) => {
+                builder = builder
+                    .with_inner_size(PhysicalSize::new(placement.width, placement.height))
+                    .with_position(PhysicalPosition::new(placement.x, placement.y))
+                    .with_maximized(placement.maximized);
+            }
+            None => {
+                builder = builder.with_inner_size(LogicalSize::new(1280.0, 820.0));
+            }
+        }
+        #[cfg(windows)]
+        {
+            use tao::platform::windows::{IconExtWindows, WindowBuilderExtWindows};
+            builder = builder
+                .with_undecorated_shadow(!native_frame)
+                .with_theme(Some(if core.is_dark() {
+                    tao::window::Theme::Dark
+                } else {
+                    tao::window::Theme::Light
+                }));
+            // Icon resource 1 is embedded by build.rs.
+            if let Ok(icon) = tao::window::Icon::from_resource(1, None) {
+                builder = builder.with_window_icon(Some(icon));
+            }
+        }
+        let window = builder.build(target).map_err(|err| err.to_string())?;
+
+        // A saved position may be on a monitor that is gone.
+        if options.placement.is_some() && !position_is_visible(&window) {
+            if let Some(monitor) = window
+                .primary_monitor()
+                .or_else(|| window.current_monitor())
+            {
+                window.set_outer_position(monitor.position());
+            }
+        }
+
+        #[cfg(not(windows))]
+        let fixed = {
+            use gtk::prelude::*;
+            use tao::platform::unix::WindowExtUnix;
+            let fixed = gtk::Fixed::new();
+            let vbox = window.default_vbox().ok_or("window has no content box")?;
+            vbox.pack_start(&fixed, true, true, 0);
+            fixed.show_all();
+            fixed
+        };
+
+        // Show the (graphite) window before the WebViews exist so the user
+        // sees something immediately.
+        window.set_visible(true);
+        core.metrics.mark("window_visible");
+
+        let chrome_height = CHROME_BASE_HEIGHT
+            + if core.settings.show_bookmarks_bar {
+                BOOKMARKS_BAR_HEIGHT
+            } else {
+                0.0
+            };
+        let size = logical_size(&window);
+        let layout = WindowLayout {
+            width: size.0,
+            height: size.1,
+            chrome_height,
+            fullscreen: false,
+        };
+
+        let chrome_id = core.allocate_view_id();
+        let sink = core.sink(window.id(), chrome_id);
+        let document = format!("chrome.html?{}", core.ui_query(options.private));
+        let flavor = core.flavor;
+        let devtools = core.settings.devtools_enabled;
+        let started = Instant::now();
+        let chrome = {
+            let parent = Parent {
+                window: &window,
+                #[cfg(not(windows))]
+                fixed: &fixed,
+            };
+            let context = core.default_context()?;
+            create_ui_view(
+                &parent,
+                context,
+                UiSpec {
+                    id: chrome_id,
+                    document,
+                    bounds: layout.chrome(),
+                    visible: true,
+                    flavor,
+                    devtools,
+                },
+                sink,
+            )
+            .map_err(|err| err.to_string())?
+        };
+        core.metrics
+            .record_webview_creation(started.elapsed().as_secs_f64() * 1000.0);
+        core.metrics.mark("chrome_view_created");
+
+        let mut this = BrowserWindow {
+            window,
+            #[cfg(not(windows))]
+            fixed,
+            private: options.private,
+            chrome,
+            chrome_token: None,
+            overlay: None,
+            overlay_token: None,
+            overlay_open: None,
+            overlay_generation: 0,
+            strip: TabStrip::new(),
+            views: HashMap::new(),
+            view_tabs: HashMap::new(),
+            detached: HashMap::new(),
+            page_tokens: HashMap::new(),
+            nav: HashMap::new(),
+            chrome_height,
+            fullscreen: false,
+            page_fullscreen: false,
+            find: FindState::default(),
+            infobars: Vec::new(),
+            next_infobar: 1,
+            dirty: true,
+            session_dirty: false,
+            downloads: HashMap::new(),
+            closing: false,
+        };
+
+        match options.tabs {
+            InitialTabs::NewTab => {
+                this.open_tab(
+                    core,
+                    "velocity://newtab",
+                    InsertAt::End,
+                    true,
+                    None,
+                    DEFAULT_CONTEXT,
+                );
+            }
+            InitialTabs::Urls(urls) => {
+                let mut first = true;
+                for input in urls {
+                    let display = this
+                        .resolve_to_display(core, &input)
+                        .unwrap_or_else(|| "velocity://newtab".into());
+                    this.open_tab(core, &display, InsertAt::End, first, None, DEFAULT_CONTEXT);
+                    first = false;
+                }
+                if this.strip.is_empty() {
+                    this.open_tab(
+                        core,
+                        "velocity://newtab",
+                        InsertAt::End,
+                        true,
+                        None,
+                        DEFAULT_CONTEXT,
+                    );
+                }
+            }
+            InitialTabs::Restore(saved) => {
+                this.strip = crate::tabs::session::restore_window(&saved);
+                match this.strip.active_id() {
+                    Some(active) => this.activate_tab(core, active),
+                    None => {
+                        this.open_tab(
+                            core,
+                            "velocity://newtab",
+                            InsertAt::End,
+                            true,
+                            None,
+                            DEFAULT_CONTEXT,
+                        );
+                    }
+                }
+            }
+        }
+        core.metrics.mark("first_tab_created");
+        Ok(this)
+    }
+
+    // ---------------------------------------------------------------- views --
+
+    pub fn role_of(&self, view: ViewId) -> Option<ViewRole> {
+        if view == self.chrome.id {
+            Some(ViewRole::Chrome)
+        } else if self.overlay.as_ref().map(|o| o.id) == Some(view) {
+            Some(ViewRole::Overlay)
+        } else if let Some(tab) = self.view_tabs.get(&view) {
+            Some(ViewRole::Tab(*tab))
+        } else if self.detached.contains_key(&view) {
+            Some(ViewRole::Detached)
+        } else {
+            None
+        }
+    }
+
+    pub fn view(&self, tab: TabId) -> Option<&ContentView> {
+        self.views.get(&tab)
+    }
+
+    pub fn active_view(&self) -> Option<&ContentView> {
+        self.strip.active_id().and_then(|id| self.views.get(&id))
+    }
+
+    pub fn views(&self) -> impl Iterator<Item = (&TabId, &ContentView)> {
+        self.views.iter()
+    }
+
+    fn layout_now(&self) -> WindowLayout {
+        let size = logical_size(&self.window);
+        WindowLayout {
+            width: size.0,
+            height: size.1,
+            chrome_height: self.chrome_height,
+            fullscreen: self.fullscreen || self.page_fullscreen,
+        }
+    }
+
+    /// Applies the layout to the toolbar and the active tab.
+    pub fn layout(&mut self) {
+        let layout = self.layout_now();
+        let chrome = layout.chrome();
+        self.chrome.set_visible(chrome.height > 0.0);
+        self.chrome.set_bounds(chrome);
+        if let Some(view) = self.active_view() {
+            view.set_bounds(layout.content());
+        }
+    }
+
+    /// The toolbar reported its height (find bar, info bars...).
+    pub fn set_chrome_height(&mut self, height: f64) {
+        let height = height.clamp(0.0, super::layout::CHROME_MAX_HEIGHT);
+        if (height - self.chrome_height).abs() > 0.5 {
+            self.chrome_height = height;
+            self.layout();
+        }
+    }
+
+    pub fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    fn tab_changed(&mut self) {
+        self.dirty = true;
+        self.session_dirty = true;
+    }
+
+    /// Creates the WebView of a tab if it does not exist yet.
+    fn ensure_view(&mut self, core: &mut Core, id: TabId) -> bool {
+        if self.views.contains_key(&id) {
+            return true;
+        }
+        let Some(tab) = self.strip.get(id) else {
+            return false;
+        };
+        let context_name = tab.context.clone();
+        let display_url = tab.url.clone();
+        let zoom = tab.zoom;
+        if let Err(err) = core.ensure_context(&context_name) {
+            tracing::error!(%err, context = %context_name, "cannot create network context");
+            return false;
+        }
+        let view_id = core.allocate_view_id();
+        let sink = core.sink(self.window.id(), view_id);
+        let platform_url =
+            (!display_url.is_empty()).then(|| core.to_platform_url(&display_url, self.private));
+        let spec = ContentSpec {
+            id: view_id,
+            url: platform_url,
+            bounds: self.layout_now().content(),
+            visible: false,
+            private: self.private,
+            flavor: core.flavor,
+            settings: core.content_settings(),
+        };
+        let started = Instant::now();
+        let created = {
+            let parent = self.parent();
+            let Some(context) = core.contexts.get_mut(&context_name) else {
+                return false;
+            };
+            create_content_view(&parent, context, spec, sink)
+        };
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        match created {
+            Ok(view) => {
+                core.metrics.record_webview_creation(elapsed_ms);
+                if (zoom - 1.0).abs() > 0.005 {
+                    view.zoom(zoom);
+                }
+                self.views.insert(id, view);
+                self.view_tabs.insert(view_id, id);
+                let meta = self.nav.entry(id).or_default();
+                meta.started = Some(Instant::now());
+                meta.pending_url = Some(display_url.clone());
+                if let Some(tab) = self.strip.get_mut(id) {
+                    tab.state = TabState::Live;
+                    tab.loading = !display_url.is_empty();
+                }
+                // A popup opened earlier must stay above the new WebView.
+                if let (Some(overlay), Some(open)) = (&self.overlay, &self.overlay_open) {
+                    if open.shown {
+                        overlay.raise();
+                    }
+                }
+                true
+            }
+            Err(err) => {
+                tracing::error!(%err, "failed to create a tab WebView");
+                if let Some(tab) = self.strip.get_mut(id) {
+                    tab.state = TabState::Crashed;
+                    tab.loading = false;
+                }
+                false
+            }
+        }
+    }
+
+    /// Destroys a tab's WebView (keeping it alive only if it is downloading).
+    pub(super) fn remove_view(&mut self, id: TabId) {
+        if let Some(view) = self.views.remove(&id) {
+            self.view_tabs.remove(&view.id);
+            view.set_visible(false);
+            if view_has_downloads(&view) {
+                self.detached.insert(view.id, view);
+            }
+        }
+    }
+
+    // ----------------------------------------------------------------- tabs --
+
+    /// Adds a tab showing `display_url`. Foreground tabs are activated;
+    /// background tabs start loading right away.
+    pub fn open_tab(
+        &mut self,
+        core: &mut Core,
+        display_url: &str,
+        at: InsertAt,
+        activate: bool,
+        opener: Option<TabId>,
+        context: &str,
+    ) -> TabId {
+        let id = self.strip.allocate_id();
+        let mut tab = Tab::new(id, display_url);
+        tab.opener = opener;
+        tab.context = context.to_string();
+        tab.last_active_ms = now_ms();
+        if let Some(icon) = core.favicon_for_url(display_url) {
+            tab.favicon = Some(icon.clone());
+        }
+        self.strip.insert(tab, at, false);
+        core.metrics.count_tab_created();
+        if activate {
+            self.activate_tab(core, id);
+        } else {
+            self.ensure_view(core, id);
+        }
+        self.tab_changed();
+        id
+    }
+
+    pub fn activate_tab(&mut self, core: &mut Core, id: TabId) {
+        if self.strip.get(id).is_none() {
+            return;
+        }
+        let previous = self.strip.active_id();
+        if previous != Some(id) {
+            if let Some(view) = previous.and_then(|p| self.views.get(&p)) {
+                view.set_visible(false);
+            }
+            self.close_overlay(core);
+            if self.find.open {
+                self.find = FindState::default();
+            }
+        }
+        self.strip.activate(id);
+        if let Some(tab) = self.strip.get_mut(id) {
+            tab.last_active_ms = now_ms();
+        }
+        if self.ensure_view(core, id) {
+            let content = self.layout_now().content();
+            let was_sleeping = self.strip.get(id).map(|t| t.state) == Some(TabState::Sleeping);
+            if let Some(view) = self.views.get(&id) {
+                if was_sleeping {
+                    view.resume();
+                }
+                view.set_low_memory(false);
+                view.set_bounds(content);
+                view.set_visible(true);
+                view.focus();
+            }
+            if was_sleeping {
+                if let Some(tab) = self.strip.get_mut(id) {
+                    tab.state = TabState::Live;
+                }
+            }
+        }
+        self.update_title();
+        self.tab_changed();
+    }
+
+    /// Closes a tab. Queues closing the window when it was the last one.
+    pub fn close_tab(&mut self, core: &mut Core, id: TabId) {
+        let Some(outcome) = self.strip.close(id, now_ms()) else {
+            return;
+        };
+        if self.private {
+            // Private windows do not remember closed tabs.
+            self.strip.clear_closed();
+        }
+        if let Some(view) = self.views.remove(&id) {
+            self.view_tabs.remove(&view.id);
+            view.set_visible(false);
+            if view_has_downloads(&view) {
+                // Keep the WebView alive so the transfer can finish.
+                self.detached.insert(view.id, view);
+            }
+        }
+        self.page_tokens.remove(&id);
+        self.nav.remove(&id);
+        if let Some(next) = outcome.activated {
+            self.activate_tab(core, next);
+        }
+        if self.strip.is_empty() {
+            self.closing = true;
+            core.queue(AppAction::CloseWindow(self.id()));
+        }
+        self.tab_changed();
+    }
+
+    /// Reopens the most recently closed tab.
+    pub fn reopen_closed_tab(&mut self, core: &mut Core) {
+        let Some(closed) = self.strip.pop_closed() else {
+            return;
+        };
+        let id = self.open_tab(
+            core,
+            &closed.url,
+            InsertAt::Index(closed.index),
+            true,
+            None,
+            &closed.context,
+        );
+        if closed.pinned {
+            self.strip.set_pinned(id, true);
+        }
+        if let Some(tab) = self.strip.get_mut(id) {
+            if !closed.title.is_empty() {
+                tab.title = closed.title;
+            }
+        }
+        self.tab_changed();
+    }
+
+    pub fn duplicate_tab(&mut self, core: &mut Core, id: TabId) {
+        let Some(tab) = self.strip.get(id) else {
+            return;
+        };
+        let (url, context, pinned) = (tab.url.clone(), tab.context.clone(), tab.pinned);
+        let new_id = self.open_tab(
+            core,
+            &url,
+            InsertAt::AfterOpener(id),
+            true,
+            Some(id),
+            &context,
+        );
+        if pinned {
+            self.strip.set_pinned(new_id, true);
+        }
+    }
+
+    /// Moves a tab into another network context (proxy container). The tab's
+    /// WebView is recreated there and the page reloads; cookies and storage
+    /// belong to the container.
+    pub fn set_tab_context(&mut self, core: &mut Core, id: TabId, context: &str) {
+        let Some(tab) = self.strip.get_mut(id) else {
+            return;
+        };
+        if tab.context == context {
+            return;
+        }
+        tab.context = context.to_string();
+        tab.state = TabState::Unloaded;
+        tab.loading = false;
+        let was_active = self.strip.active_id() == Some(id);
+        if let Some(view) = self.views.remove(&id) {
+            self.view_tabs.remove(&view.id);
+            view.set_visible(false);
+            if view_has_downloads(&view) {
+                self.detached.insert(view.id, view);
+            }
+        }
+        self.page_tokens.remove(&id);
+        if was_active {
+            self.activate_tab(core, id);
+        } else {
+            self.ensure_view(core, id);
+        }
+        self.tab_changed();
+    }
+
+    /// Unloads a background tab's WebView; it reloads when activated.
+    pub fn discard_tab(&mut self, core: &mut Core, id: TabId) -> bool {
+        if self.strip.active_id() == Some(id) {
+            return false;
+        }
+        let Some(view) = self.views.get(&id) else {
+            return false;
+        };
+        if view_has_downloads(view) {
+            return false;
+        }
+        if let Some(view) = self.views.remove(&id) {
+            self.view_tabs.remove(&view.id);
+        }
+        self.page_tokens.remove(&id);
+        if let Some(tab) = self.strip.get_mut(id) {
+            tab.state = TabState::Unloaded;
+            tab.loading = false;
+            tab.audible = false;
+            tab.can_go_back = false;
+            tab.can_go_forward = false;
+        }
+        core.metrics.count_tab_discarded();
+        self.dirty = true;
+        true
+    }
+
+    /// Suspends a background tab's page.
+    pub fn sleep_tab(&mut self, core: &mut Core, id: TabId) -> bool {
+        if self.strip.active_id() == Some(id) {
+            return false;
+        }
+        let Some(view) = self.views.get(&id) else {
+            return false;
+        };
+        view.set_low_memory(true);
+        if !view.suspend() {
+            return false;
+        }
+        if let Some(tab) = self.strip.get_mut(id) {
+            tab.state = TabState::Sleeping;
+        }
+        core.metrics.count_tab_slept();
+        self.dirty = true;
+        true
+    }
+
+    // ------------------------------------------------------------ navigation --
+
+    /// Turns address-bar input into a display URL, without navigating.
+    pub fn resolve_to_display(&mut self, core: &mut Core, input: &str) -> Option<String> {
+        let options = ResolveOptions {
+            allow_file_urls: core.settings.file_urls_enabled,
+        };
+        match resolve_input(input, &core.search_engine(), &options) {
+            NavTarget::Url { url, .. } | NavTarget::Search { url, .. } => Some(url),
+            NavTarget::Internal { display } => Some(display),
+            NavTarget::Blocked(_) => None,
+        }
+    }
+
+    /// Navigates a tab to whatever `input` means (URL, search, internal page).
+    pub fn navigate_input(&mut self, core: &mut Core, id: TabId, input: &str, typed: bool) {
+        let options = ResolveOptions {
+            allow_file_urls: core.settings.file_urls_enabled,
+        };
+        match resolve_input(input, &core.search_engine(), &options) {
+            NavTarget::Url {
+                url,
+                https_upgraded,
+            } => self.navigate_display(core, id, &url, typed, https_upgraded),
+            NavTarget::Search { url, .. } => self.navigate_display(core, id, &url, typed, false),
+            NavTarget::Internal { display } => {
+                self.navigate_display(core, id, &display, typed, false)
+            }
+            NavTarget::Blocked(BlockReason::Empty) => {}
+            NavTarget::Blocked(reason) => {
+                tracing::info!(?reason, "address bar input was not navigated");
+                self.toast("warn", "toast.blocked_scheme", json!({}));
+            }
+        }
+    }
+
+    /// Navigates a tab to a display URL as a browser-initiated navigation.
+    pub fn navigate_display(
+        &mut self,
+        core: &mut Core,
+        id: TabId,
+        display_url: &str,
+        typed: bool,
+        https_upgraded: bool,
+    ) {
+        let Some(tab) = self.strip.get_mut(id) else {
+            return;
+        };
+        tab.url = display_url.to_string();
+        tab.loading = true;
+        tab.error = None;
+        tab.security = navigation::display_url(display_url).security;
+        let meta = self.nav.entry(id).or_default();
+        meta.started = Some(Instant::now());
+        meta.typed = typed;
+        meta.https_upgraded = https_upgraded;
+        meta.pending_url = Some(display_url.to_string());
+        meta.cert_error_host = None;
+        let platform = core.to_platform_url(display_url, self.private);
+        if self.views.contains_key(&id) {
+            if let Some(view) = self.views.get(&id) {
+                view.navigate(&platform);
+            }
+        } else if self.strip.active_id() == Some(id) {
+            self.activate_tab(core, id);
+        } else {
+            self.ensure_view(core, id);
+        }
+        self.tab_changed();
+    }
+
+    /// Opens a display URL according to a disposition.
+    pub fn open_url(
+        &mut self,
+        core: &mut Core,
+        display_url: &str,
+        disposition: Disposition,
+        opener: Option<TabId>,
+    ) {
+        match (disposition, self.strip.active_id()) {
+            (Disposition::Current, Some(active)) => {
+                self.navigate_display(core, active, display_url, false, false)
+            }
+            (Disposition::Background, _) => {
+                let at = opener.map(InsertAt::AfterOpener).unwrap_or(InsertAt::End);
+                let context = self.context_of(opener);
+                self.open_tab(core, display_url, at, false, opener, &context);
+            }
+            _ => {
+                let at = opener.map(InsertAt::AfterOpener).unwrap_or(InsertAt::End);
+                let context = self.context_of(opener);
+                self.open_tab(core, display_url, at, true, opener, &context);
+            }
+        }
+    }
+
+    fn context_of(&self, tab: Option<TabId>) -> String {
+        tab.and_then(|id| self.strip.get(id))
+            .map(|t| t.context.clone())
+            .unwrap_or_else(|| DEFAULT_CONTEXT.to_string())
+    }
+
+    /// Shows the error page in place of a failed navigation.
+    pub fn show_error_page(
+        &mut self,
+        core: &mut Core,
+        id: TabId,
+        failed_url: &str,
+        code: &str,
+        detail: &str,
+    ) {
+        let url = internal::error_page_url(core.flavor, failed_url, code, detail);
+        let url = format!("{url}&{}", core.ui_query(self.private));
+        if let Some(tab) = self.strip.get_mut(id) {
+            tab.error = Some(code.to_string());
+            tab.url = failed_url.to_string();
+            tab.loading = false;
+            tab.title = navigation::fallback_title(failed_url);
+        }
+        if let Some(view) = self.views.get(&id) {
+            // Replace the failed entry instead of adding one, so that Back
+            // leaves the error instead of retrying it.
+            view.navigate_replacing(&url);
+        }
+        self.dirty = true;
+    }
+
+    // ------------------------------------------------------------- UI state --
+
+    fn update_title(&mut self) {
+        let title = match self.strip.active() {
+            Some(tab) if !tab.title.is_empty() => {
+                format!("{} - {}", tab.title, crate::PRODUCT_NAME)
+            }
+            _ => crate::PRODUCT_NAME.to_string(),
+        };
+        self.window.set_title(&title);
+    }
+
+    pub fn set_title_for_active(&mut self) {
+        self.update_title();
+    }
+
+    /// The state snapshot the toolbar renders.
+    pub fn snapshot(&self, core: &Core) -> Value {
+        let tabs: Vec<Value> = self
+            .strip
+            .tabs()
+            .iter()
+            .map(|tab| {
+                json!({
+                    "id": tab.id,
+                    "title": tab.title,
+                    "url": tab.url,
+                    "loading": tab.loading,
+                    "pinned": tab.pinned,
+                    "audible": tab.audible,
+                    "muted": tab.muted,
+                    "state": tab.state,
+                    "context": tab.context,
+                })
+            })
+            .collect();
+        let active = self.strip.active();
+        let meta = active.and_then(|tab| self.nav.get(&tab.id));
+        let nav = match active {
+            Some(tab) => {
+                let mut display = navigation::display_url(&tab.url);
+                if meta.and_then(|m| m.cert_error_host.as_deref())
+                    == Some(navigation::host_of(&tab.url).as_str())
+                    && !navigation::host_of(&tab.url).is_empty()
+                {
+                    display.security = navigation::Security::CertificateError;
+                }
+                json!({
+                    "can_back": tab.can_go_back,
+                    "can_forward": tab.can_go_forward,
+                    "loading": tab.loading,
+                    "display": display,
+                    "zoom": tab.zoom,
+                    "bookmarked": meta.map(|m| m.bookmarked).unwrap_or(false),
+                    "can_bookmark": crate::bookmarks::is_allowed_url(&tab.url) && tab.url != "velocity://newtab",
+                    "blocked": tab.blocked,
+                    "error": tab.error,
+                })
+            }
+            None => json!({
+                "can_back": false, "can_forward": false, "loading": false,
+                "display": navigation::display_url(""), "zoom": 1.0,
+                "bookmarked": false, "can_bookmark": false, "blocked": 0, "error": null,
+            }),
+        };
+        json!({
+            "tabs": tabs,
+            "active": self.strip.active_id(),
+            "nav": nav,
+            "window": {
+                "maximized": self.window.is_maximized(),
+                "fullscreen": self.fullscreen || self.page_fullscreen,
+                "private": self.private,
+            },
+            "settings": {
+                "show_bookmarks_bar": core.settings.show_bookmarks_bar,
+                "show_home_button": core.settings.show_home_button,
+            },
+            "bookmarks_bar": core.bookmarks_bar,
+            "proxy": core.proxy_summary(active),
+            "privacy": { "protection": core.settings.adblock_enabled },
+            "downloads": core.downloads_summary(),
+            "profile": { "name": core.profile.name, "color": core.profile.color },
+            "infobars": self.infobars,
+            "find": {
+                "open": self.find.open,
+                "text": self.find.text,
+                "matches": self.find.matches,
+                "active": self.find.active,
+                "counted": self.find.counted,
+            },
+            "overlay": self.overlay_open.as_ref().map(|o| o.kind.clone()),
+        })
+    }
+
+    /// Sends an event to the toolbar document.
+    pub fn chrome_event(&self, event: &str, data: &Value) {
+        if let Some(script) = self
+            .chrome_token
+            .as_deref()
+            .and_then(|token| event_script(token, event, data))
+        {
+            self.chrome.eval(&script);
+        }
+    }
+
+    /// Sends an event to the internal page shown in a tab (if any).
+    pub fn page_event(&self, tab: TabId, event: &str, data: &Value) {
+        if let (Some(token), Some(view)) = (self.page_tokens.get(&tab), self.views.get(&tab)) {
+            if let Some(script) = event_script(token, event, data) {
+                view.eval(&script);
+            }
+        }
+    }
+
+    /// Sends an event to every internal page of this window.
+    pub fn broadcast_page_event(&self, event: &str, data: &Value) {
+        for tab in self.page_tokens.keys() {
+            self.page_event(*tab, event, data);
+        }
+    }
+
+    pub fn overlay_event(&self, event: &str, data: &Value) {
+        if let (Some(overlay), Some(token)) = (&self.overlay, self.overlay_token.as_deref()) {
+            if let Some(script) = event_script(token, event, data) {
+                overlay.eval(&script);
+            }
+        }
+    }
+
+    /// Pushes the state snapshot to the toolbar if anything changed.
+    pub fn flush(&mut self, core: &Core) {
+        if !self.dirty || self.chrome_token.is_none() {
+            return;
+        }
+        self.dirty = false;
+        let snapshot = self.snapshot(core);
+        self.chrome_event("state", &snapshot);
+    }
+
+    pub fn toast(&self, kind: &str, text_key: &str, params: Value) {
+        self.chrome_event(
+            "toast",
+            &json!({ "kind": kind, "text_key": text_key, "params": params }),
+        );
+    }
+
+    /// Adds an info bar unless one with the same tag is already shown.
+    pub fn add_infobar(
+        &mut self,
+        kind: &str,
+        tag: &str,
+        text_key: &str,
+        params: Value,
+        actions: Vec<InfobarAction>,
+    ) -> u64 {
+        if let Some(existing) = self.infobars.iter().find(|bar| bar.tag == tag) {
+            return existing.id;
+        }
+        let id = self.next_infobar;
+        self.next_infobar += 1;
+        self.infobars.push(Infobar {
+            id,
+            kind: kind.to_string(),
+            text_key: text_key.to_string(),
+            params,
+            actions,
+            tag: tag.to_string(),
+        });
+        self.dirty = true;
+        id
+    }
+
+    pub fn remove_infobar(&mut self, id: u64) -> Option<Infobar> {
+        let index = self.infobars.iter().position(|bar| bar.id == id)?;
+        self.dirty = true;
+        Some(self.infobars.remove(index))
+    }
+
+    pub fn remove_infobars_tagged(&mut self, tag: &str) {
+        let before = self.infobars.len();
+        self.infobars.retain(|bar| bar.tag != tag);
+        if self.infobars.len() != before {
+            self.dirty = true;
+        }
+    }
+
+    /// Records the bridge token of a document after a validated message.
+    pub fn remember_token(&mut self, role: ViewRole, token: &str) {
+        match role {
+            ViewRole::Chrome => {
+                if self.chrome_token.as_deref() != Some(token) {
+                    self.chrome_token = Some(token.to_string());
+                    self.dirty = true;
+                }
+            }
+            ViewRole::Overlay => self.overlay_token = Some(token.to_string()),
+            ViewRole::Tab(tab) => {
+                self.page_tokens.insert(tab, token.to_string());
+            }
+            ViewRole::Detached => {}
+        }
+    }
+
+    /// Forgets the page token of a tab (its document is being replaced).
+    pub fn forget_page_token(&mut self, tab: TabId) {
+        self.page_tokens.remove(&tab);
+    }
+
+    pub fn token_of(&self, role: ViewRole) -> Option<&str> {
+        match role {
+            ViewRole::Chrome => self.chrome_token.as_deref(),
+            ViewRole::Overlay => self.overlay_token.as_deref(),
+            ViewRole::Tab(tab) => self.page_tokens.get(&tab).map(String::as_str),
+            ViewRole::Detached => None,
+        }
+    }
+
+    /// Evaluates a reply/event script in the document of a view.
+    pub fn eval_in(&self, role: ViewRole, script: &str) {
+        match role {
+            ViewRole::Chrome => self.chrome.eval(script),
+            ViewRole::Overlay => {
+                if let Some(overlay) = &self.overlay {
+                    overlay.eval(script);
+                }
+            }
+            ViewRole::Tab(tab) => {
+                if let Some(view) = self.views.get(&tab) {
+                    view.eval(script);
+                }
+            }
+            ViewRole::Detached => {}
+        }
+    }
+
+    // --------------------------------------------------------------- overlay --
+
+    /// Creates the (hidden) popup WebView so the first popup opens instantly.
+    pub fn ensure_overlay(&mut self, core: &mut Core) {
+        if self.overlay.is_some() {
+            return;
+        }
+        let id = core.allocate_view_id();
+        let sink = core.sink(self.window.id(), id);
+        let document = format!("overlay.html?{}", core.ui_query(self.private));
+        let flavor = core.flavor;
+        let devtools = core.settings.devtools_enabled;
+        let created = {
+            let parent = self.parent();
+            match core.default_context() {
+                Ok(context) => create_ui_view(
+                    &parent,
+                    context,
+                    UiSpec {
+                        id,
+                        document,
+                        bounds: Rect::new(0.0, 0.0, 320.0, 200.0),
+                        visible: false,
+                        flavor,
+                        devtools,
+                    },
+                    sink,
+                )
+                .map_err(|err| err.to_string()),
+                Err(err) => Err(err),
+            }
+        };
+        match created {
+            Ok(view) => self.overlay = Some(view),
+            Err(err) => tracing::error!(%err, "failed to create the popup WebView"),
+        }
+    }
+
+    /// Opens a popup of `kind` anchored at `anchor` (toolbar coordinates).
+    pub fn open_overlay(
+        &mut self,
+        core: &mut Core,
+        kind: &str,
+        anchor: Rect,
+        align: PopupAlign,
+        data: Value,
+        request: Option<u64>,
+    ) {
+        if !anchor.is_finite() {
+            return;
+        }
+        // Clicking the button of the popup that is already open closes it.
+        if self.overlay_open.as_ref().map(|o| o.kind.as_str()) == Some(kind) && request.is_none() {
+            self.close_overlay(core);
+            return;
+        }
+        self.close_overlay(core);
+        self.ensure_overlay(core);
+        self.overlay_generation += 1;
+        self.overlay_open = Some(OverlayOpen {
+            kind: kind.to_string(),
+            anchor,
+            align,
+            generation: self.overlay_generation,
+            data,
+            shown: false,
+            request,
+        });
+        self.send_overlay_show();
+        self.dirty = true;
+    }
+
+    fn send_overlay_show(&self) {
+        let Some(open) = &self.overlay_open else {
+            return;
+        };
+        let size = logical_size(&self.window);
+        let anchor_width = match open.align {
+            PopupAlign::Cover => open.anchor.width.max(420.0),
+            _ => 0.0,
+        };
+        self.overlay_event(
+            "overlay.show",
+            &json!({
+                "kind": open.kind,
+                "data": open.data,
+                "generation": open.generation,
+                "max_width": (size.0 - 12.0).max(200.0),
+                "max_height": (size.1 - open.anchor.y - 12.0).clamp(160.0, 640.0),
+                "anchor_width": anchor_width,
+            }),
+        );
+    }
+
+    /// The popup document finished loading: deliver a popup that was
+    /// requested before it was ready.
+    pub fn overlay_ready(&mut self) {
+        if self
+            .overlay_open
+            .as_ref()
+            .map(|o| !o.shown)
+            .unwrap_or(false)
+        {
+            self.send_overlay_show();
+        }
+    }
+
+    /// The popup reported the size it needs: place and reveal it.
+    pub fn overlay_resized(&mut self, width: f64, height: f64, generation: u64) {
+        let size = logical_size(&self.window);
+        let Some(open) = self.overlay_open.as_mut() else {
+            return;
+        };
+        if open.generation != generation || !width.is_finite() || !height.is_finite() {
+            return;
+        }
+        let rect = popup_rect(
+            size,
+            open.anchor,
+            (width.max(1.0), height.max(1.0)),
+            open.align,
+        );
+        let first = !open.shown;
+        open.shown = true;
+        if let Some(overlay) = &self.overlay {
+            overlay.set_bounds(rect);
+            if first {
+                overlay.raise();
+                overlay.set_visible(true);
+                overlay.focus();
+            }
+        }
+    }
+
+    /// Has the open popup been placed and revealed?
+    pub fn overlay_is_shown(&self) -> bool {
+        self.overlay_open.as_ref().map(|o| o.shown).unwrap_or(false)
+    }
+
+    pub fn overlay_kind(&self) -> Option<&str> {
+        self.overlay_open.as_ref().map(|o| o.kind.as_str())
+    }
+
+    /// Request (permission / context menu) the open popup is answering.
+    pub fn overlay_request(&self) -> Option<u64> {
+        self.overlay_open.as_ref().and_then(|o| o.request)
+    }
+
+    /// Hides the popup. Returns what was open.
+    pub fn close_overlay(&mut self, _core: &mut Core) -> Option<(String, Option<u64>)> {
+        let open = self.overlay_open.take()?;
+        if let Some(overlay) = &self.overlay {
+            overlay.set_visible(false);
+        }
+        self.overlay_event("overlay.hide", &json!({}));
+        if open.shown {
+            if let Some(view) = self.active_view() {
+                view.focus();
+            }
+        }
+        self.dirty = true;
+        Some((open.kind, open.request))
+    }
+
+    /// Asks the toolbar to open one of its popups (keyboard shortcuts).
+    pub fn request_popup(&self, kind: &str) {
+        self.chrome_event("ui.popup", &json!({ "kind": kind }));
+    }
+
+    // ------------------------------------------------------------ fullscreen --
+
+    pub fn set_fullscreen(&mut self, on: bool) {
+        if self.fullscreen == on {
+            return;
+        }
+        self.fullscreen = on;
+        self.apply_fullscreen();
+    }
+
+    pub fn set_page_fullscreen(&mut self, on: bool) {
+        if self.page_fullscreen == on {
+            return;
+        }
+        self.page_fullscreen = on;
+        self.apply_fullscreen();
+    }
+
+    fn apply_fullscreen(&mut self) {
+        let on = self.fullscreen || self.page_fullscreen;
+        let is_on = self.window.fullscreen().is_some();
+        if on != is_on {
+            self.window
+                .set_fullscreen(on.then_some(tao::window::Fullscreen::Borderless(None)));
+        }
+        self.layout();
+        self.dirty = true;
+    }
+
+    // ----------------------------------------------------------------- misc --
+
+    /// Current placement for the session file.
+    pub fn placement(&self) -> Option<WindowPlacement> {
+        let position = self.window.outer_position().ok()?;
+        let size = self.window.inner_size();
+        Some(WindowPlacement {
+            x: position.x,
+            y: position.y,
+            width: size.width,
+            height: size.height,
+            maximized: self.window.is_maximized(),
+        })
+    }
+
+    pub fn session_snapshot(&self) -> SessionWindow {
+        crate::tabs::session::snapshot_window(&self.strip, self.placement())
+    }
+
+    /// Removes a detached WebView once its downloads are done.
+    pub fn release_detached(&mut self, view: ViewId) {
+        if let Some(detached) = self.detached.get(&view) {
+            if !view_has_downloads(detached) {
+                self.detached.remove(&view);
+            }
+        }
+    }
+
+    pub fn detached_view(&self, view: ViewId) -> Option<&ContentView> {
+        self.detached.get(&view)
+    }
+
+    /// Finds the view that owns a download.
+    pub fn view_by_id(&self, view: ViewId) -> Option<&ContentView> {
+        self.view_tabs
+            .get(&view)
+            .and_then(|tab| self.views.get(tab))
+            .or_else(|| self.detached.get(&view))
+    }
+
+    pub fn has_active_downloads(&self) -> bool {
+        self.views.values().any(view_has_downloads)
+            || self.detached.values().any(view_has_downloads)
+    }
+
+    pub fn focus_content(&self) {
+        if let Some(view) = self.active_view() {
+            view.focus();
+        }
+    }
+
+    pub fn focus_chrome(&self) {
+        self.chrome.focus();
+    }
+
+    pub fn chrome_view(&self) -> &UiView {
+        &self.chrome
+    }
+
+    pub fn overlay_view(&self) -> Option<&UiView> {
+        self.overlay.as_ref()
+    }
+
+    pub fn chrome_ready(&self) -> bool {
+        self.chrome_token.is_some()
+    }
+
+    pub fn logical_size(&self) -> (f64, f64) {
+        logical_size(&self.window)
+    }
+
+    pub fn chrome_height(&self) -> f64 {
+        self.chrome_height
+    }
+}
+
+fn view_has_downloads(view: &ContentView) -> bool {
+    view.has_active_downloads()
+}
+
+fn logical_size(window: &Window) -> (f64, f64) {
+    let size = window.inner_size().to_logical::<f64>(window.scale_factor());
+    (size.width, size.height)
+}
+
+/// Is the window's top-left area on some monitor?
+fn position_is_visible(window: &Window) -> bool {
+    let Ok(position) = window.outer_position() else {
+        return true;
+    };
+    window.available_monitors().any(|monitor| {
+        let origin = monitor.position();
+        let size = monitor.size();
+        position.x + 100 > origin.x
+            && position.x < origin.x + size.width as i32 - 100
+            && position.y + 20 > origin.y
+            && position.y < origin.y + size.height as i32 - 100
+    })
+}

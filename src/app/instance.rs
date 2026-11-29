@@ -87,10 +87,17 @@ pub fn constant_time_eq(a: &str, b: &str) -> bool {
     if a.len() != b.len() {
         return false;
     }
-    a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    a.bytes()
+        .zip(b.bytes())
+        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+        == 0
 }
 
-fn handle_connection(stream: TcpStream, token: &str, on_request: &(dyn Fn(InstanceRequest) + Send)) {
+fn handle_connection(
+    stream: TcpStream,
+    token: &str,
+    on_request: &(dyn Fn(InstanceRequest) + Send),
+) {
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
     let mut reader = BufReader::new(match stream.try_clone() {
@@ -153,7 +160,12 @@ pub fn acquire(
             for stream in listener.incoming() {
                 match stream {
                     // Only loopback peers are ever served.
-                    Ok(stream) if stream.peer_addr().map(|a| a.ip().is_loopback()).unwrap_or(false) => {
+                    Ok(stream)
+                        if stream
+                            .peer_addr()
+                            .map(|a| a.ip().is_loopback())
+                            .unwrap_or(false) =>
+                    {
                         handle_connection(stream, &token, &on_request);
                     }
                     Ok(_) => {}
@@ -215,7 +227,11 @@ pub fn forward(paths: &ProfilePaths, request: &InstanceRequest) -> io::Result<()
 
 /// Is some process currently running with this profile?
 pub fn is_running(paths: &ProfilePaths) -> bool {
-    let Ok(lock) = OpenOptions::new().read(true).write(true).open(paths.lock_file()) else {
+    let Ok(lock) = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(paths.lock_file())
+    else {
         return false; // never started
     };
     matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock))
@@ -246,7 +262,10 @@ mod tests {
             Acquired::AlreadyRunning => panic!("first launch must be primary"),
         };
         assert!(is_running(&paths));
-        assert!(matches!(acquire(&paths, |_| {}).unwrap(), Acquired::AlreadyRunning));
+        assert!(matches!(
+            acquire(&paths, |_| {}).unwrap(),
+            Acquired::AlreadyRunning
+        ));
 
         let request = InstanceRequest {
             urls: vec!["https://example.com/".into()],
@@ -260,7 +279,10 @@ mod tests {
         assert!(!is_running(&paths));
         assert!(!paths.instance_file().exists());
         // After the primary is gone a new launch becomes primary again.
-        assert!(matches!(acquire(&paths, |_| {}).unwrap(), Acquired::Primary(_)));
+        assert!(matches!(
+            acquire(&paths, |_| {}).unwrap(),
+            Acquired::Primary(_)
+        ));
     }
 
     #[test]
@@ -284,7 +306,9 @@ mod tests {
             "x".repeat(MAX_MESSAGE_BYTES * 2),
         ] {
             let mut stream = TcpStream::connect(addr).unwrap();
-            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
             let _ = stream.write_all(payload.as_bytes());
             let _ = stream.write_all(b"\n");
             let mut reply = String::new();

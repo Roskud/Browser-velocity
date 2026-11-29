@@ -130,7 +130,12 @@ fn attribute(tag: &str, name: &str) -> Option<String> {
                     let inner = &value[1..];
                     unescape(&inner[..inner.find(quote).unwrap_or(inner.len())])
                 }
-                _ => unescape(value.split(|c: char| c.is_ascii_whitespace() || c == '>').next().unwrap_or("")),
+                _ => unescape(
+                    value
+                        .split(|c: char| c.is_ascii_whitespace() || c == '>')
+                        .next()
+                        .unwrap_or(""),
+                ),
             });
         }
         search_from = start + name.len();
@@ -177,7 +182,11 @@ pub fn import_html(conn: &Connection, html: &str, parent_id: i64) -> Result<Impo
                 continue;
             }
             "dl" => {
-                stack.push(pending.take().unwrap_or(*stack.last().unwrap_or(&parent_id)));
+                stack.push(
+                    pending
+                        .take()
+                        .unwrap_or(*stack.last().unwrap_or(&parent_id)),
+                );
             }
             "/dl" => {
                 if stack.len() > 1 {
@@ -297,8 +306,10 @@ mod tests {
         assert_eq!(stats.bookmarks, 3);
         assert_eq!(stats.skipped, 0);
         assert_eq!(
-            serde_json::to_value(tree(&source).unwrap()).unwrap()[0]["children"][1]["children"][0]["url"],
-            serde_json::to_value(tree(&target).unwrap()).unwrap()[0]["children"][1]["children"][0]["url"]
+            serde_json::to_value(tree(&source).unwrap()).unwrap()[0]["children"][1]["children"][0]
+                ["url"],
+            serde_json::to_value(tree(&target).unwrap()).unwrap()[0]["children"][1]["children"][0]
+                ["url"]
         );
         assert_eq!(count(&source).unwrap(), count(&target).unwrap());
     }
@@ -330,9 +341,14 @@ mod tests {
 
     #[test]
     fn entity_decoding() {
-        assert_eq!(unescape("a &amp; b &lt;c&gt; &quot;d&quot; &#39;e&#39; &#x41; &unknown; & x"),
-                   "a & b <c> \"d\" 'e' A &unknown; & x");
-        assert_eq!(escape("<a href=\"x\">&'"), "&lt;a href=&quot;x&quot;&gt;&amp;&#39;");
+        assert_eq!(
+            unescape("a &amp; b &lt;c&gt; &quot;d&quot; &#39;e&#39; &#x41; &unknown; & x"),
+            "a & b <c> \"d\" 'e' A &unknown; & x"
+        );
+        assert_eq!(
+            escape("<a href=\"x\">&'"),
+            "&lt;a href=&quot;x&quot;&gt;&amp;&#39;"
+        );
         // Multi-byte text right after an ampersand must not split a character.
         assert_eq!(unescape("&привет мир и ещё"), "&привет мир и ещё");
         assert_eq!(unescape("&日本語日本語日本語;"), "&日本語日本語日本語;");

@@ -1,9 +1,16 @@
-//! Browser-level logic that is independent of the GUI toolkit: commands,
-//! keyboard shortcuts and window layout. The window controller that drives
-//! WebViews lives in the shell (`cfg(shell)`).
+//! Browser-level logic. Commands, keyboard shortcuts and window layout are
+//! independent of the GUI toolkit; the window controller and the IPC command
+//! handlers exist with the GUI shell (`cfg(shell)`).
 
 pub mod commands;
 pub mod layout;
 pub mod shortcuts;
+
+#[cfg(shell)]
+mod events;
+#[cfg(shell)]
+pub mod handlers;
+#[cfg(shell)]
+pub mod window;
 
 pub use commands::Command;

@@ -197,8 +197,17 @@ mod tests {
 
     #[test]
     fn ordinary_web_navigation() {
-        for target in ["https://other.example/", "http://plain.example/", "about:blank", "blob:https://example.com/uuid"] {
-            assert_eq!(decide_navigation(target, &ctx(WEB, false)), NavDecision::Allow, "{target}");
+        for target in [
+            "https://other.example/",
+            "http://plain.example/",
+            "about:blank",
+            "blob:https://example.com/uuid",
+        ] {
+            assert_eq!(
+                decide_navigation(target, &ctx(WEB, false)),
+                NavDecision::Allow,
+                "{target}"
+            );
         }
     }
 
@@ -216,8 +225,14 @@ mod tests {
                 "{target}"
             );
             // ...but the browser itself can, and internal pages can link to each other.
-            assert_eq!(decide_navigation(target, &ctx(WEB, true)), NavDecision::Allow);
-            assert_eq!(decide_navigation(target, &ctx(INTERNAL, false)), NavDecision::Allow);
+            assert_eq!(
+                decide_navigation(target, &ctx(WEB, true)),
+                NavDecision::Allow
+            );
+            assert_eq!(
+                decide_navigation(target, &ctx(INTERNAL, false)),
+                NavDecision::Allow
+            );
         }
         assert_eq!(
             decide_navigation("velocity://settings", &ctx(WEB, false)),
@@ -229,7 +244,10 @@ mod tests {
     fn ui_bundle_never_loads_in_a_tab() {
         for initiated in [false, true] {
             assert_eq!(
-                decide_navigation("https://velocity-ui.localhost/chrome.html", &ctx(INTERNAL, initiated)),
+                decide_navigation(
+                    "https://velocity-ui.localhost/chrome.html",
+                    &ctx(INTERNAL, initiated)
+                ),
                 NavDecision::Deny(DenyReason::UiOrigin)
             );
         }
@@ -264,7 +282,10 @@ mod tests {
             decide_navigation("data:text/html,<h1>x</h1>", &ctx(WEB, false)),
             NavDecision::Deny(DenyReason::DataUrl)
         );
-        assert_eq!(decide_navigation("data:text/html,x", &ctx(WEB, true)), NavDecision::Allow);
+        assert_eq!(
+            decide_navigation("data:text/html,x", &ctx(WEB, true)),
+            NavDecision::Allow
+        );
     }
 
     #[test]
@@ -274,7 +295,10 @@ mod tests {
             decide_navigation(target, &ctx(WEB, false)),
             NavDecision::Deny(DenyReason::LocalFile)
         );
-        assert_eq!(decide_navigation(target, &ctx(WEB, true)), NavDecision::Allow);
+        assert_eq!(
+            decide_navigation(target, &ctx(WEB, true)),
+            NavDecision::Allow
+        );
         assert_eq!(
             decide_navigation(target, &ctx("file:///C:/index.html", false)),
             NavDecision::Allow
@@ -291,25 +315,51 @@ mod tests {
 
     #[test]
     fn engine_pages_only_by_hand() {
-        for target in ["edge://gpu", "chrome://version", "view-source:https://example.com/", "devtools://x"] {
+        for target in [
+            "edge://gpu",
+            "chrome://version",
+            "view-source:https://example.com/",
+            "devtools://x",
+        ] {
             assert_eq!(
                 decide_navigation(target, &ctx(WEB, false)),
                 NavDecision::Deny(DenyReason::EnginePage),
                 "{target}"
             );
-            assert_eq!(decide_navigation(target, &ctx(WEB, true)), NavDecision::Allow);
+            assert_eq!(
+                decide_navigation(target, &ctx(WEB, true)),
+                NavDecision::Allow
+            );
         }
     }
 
     #[test]
     fn external_protocols() {
-        for target in ["mailto:someone@example.com", "tel:+1234567", "zoommtg://zoom.us/join?x=1", "ms-msdt:/id x"] {
-            assert_eq!(decide_navigation(target, &ctx(WEB, false)), NavDecision::External, "{target}");
+        for target in [
+            "mailto:someone@example.com",
+            "tel:+1234567",
+            "zoommtg://zoom.us/join?x=1",
+            "ms-msdt:/id x",
+        ] {
+            assert_eq!(
+                decide_navigation(target, &ctx(WEB, false)),
+                NavDecision::External,
+                "{target}"
+            );
         }
-        assert_eq!(decide_external("mailto:someone@example.com", true), ExternalDecision::Prompt);
-        assert_eq!(decide_external("zoommtg://zoom.us/join", true), ExternalDecision::Prompt);
+        assert_eq!(
+            decide_external("mailto:someone@example.com", true),
+            ExternalDecision::Prompt
+        );
+        assert_eq!(
+            decide_external("zoommtg://zoom.us/join", true),
+            ExternalDecision::Prompt
+        );
         // No user gesture: never.
-        assert_eq!(decide_external("mailto:someone@example.com", false), ExternalDecision::Block);
+        assert_eq!(
+            decide_external("mailto:someone@example.com", false),
+            ExternalDecision::Block
+        );
         // Known-dangerous handlers: never, in any case.
         for target in [
             "ms-msdt:/id PCWDiagnostic /skip force /param \"IT_RebrowseForFile=x\"",
@@ -321,9 +371,19 @@ mod tests {
             "file:///C:/Windows/System32/calc.exe",
             "javascript:alert(1)",
         ] {
-            assert_eq!(decide_external(target, true), ExternalDecision::Block, "{target}");
+            assert_eq!(
+                decide_external(target, true),
+                ExternalDecision::Block,
+                "{target}"
+            );
         }
-        assert_eq!(decide_external("no scheme here", true), ExternalDecision::Block);
-        assert_eq!(decide_external(&format!("tel:{}", "1".repeat(5000)), true), ExternalDecision::Block);
+        assert_eq!(
+            decide_external("no scheme here", true),
+            ExternalDecision::Block
+        );
+        assert_eq!(
+            decide_external(&format!("tel:{}", "1".repeat(5000)), true),
+            ExternalDecision::Block
+        );
     }
 }

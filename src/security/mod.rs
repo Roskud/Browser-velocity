@@ -7,5 +7,7 @@ pub mod url_policy;
 pub mod vault;
 
 pub use ipc::{is_allowed, principal_for, Principal, ViewKind};
-pub use url_policy::{decide_external, decide_navigation, ExternalDecision, NavContext, NavDecision};
+pub use url_policy::{
+    decide_external, decide_navigation, ExternalDecision, NavContext, NavDecision,
+};
 pub use vault::{platform_vault, Secret, SecretVault, VaultError};

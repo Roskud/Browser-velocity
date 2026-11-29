@@ -162,7 +162,10 @@ mod tests {
             "--proxy-server=evil:1",
             "--ignore-certificate-errors",
         ] {
-            assert!(matches!(Args::parse([switch]), Err(ArgsError::UnknownOption(_))), "{switch}");
+            assert!(
+                matches!(Args::parse([switch]), Err(ArgsError::UnknownOption(_))),
+                "{switch}"
+            );
         }
     }
 

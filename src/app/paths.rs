@@ -132,7 +132,11 @@ impl ProfilePaths {
             })
             .take(48)
             .collect();
-        let safe = if safe.is_empty() { "default".to_string() } else { safe };
+        let safe = if safe.is_empty() {
+            "default".to_string()
+        } else {
+            safe
+        };
         self.dir.join("webview").join(safe)
     }
 }
@@ -197,7 +201,10 @@ mod tests {
         let paths = AppPaths::at("/data");
         assert_eq!(paths.global_db(), PathBuf::from("/data/global.db"));
         let profile = paths.profile("work").unwrap();
-        assert_eq!(profile.db(), PathBuf::from("/data/profiles/work/velocity.db"));
+        assert_eq!(
+            profile.db(),
+            PathBuf::from("/data/profiles/work/velocity.db")
+        );
         assert_eq!(
             profile.webview_dir("default"),
             PathBuf::from("/data/profiles/work/webview/default")
@@ -214,7 +221,11 @@ mod tests {
         let profile = AppPaths::at("/data").profile("p").unwrap();
         for context in ["../../x", "a/b\\c", "..", "", "C:\\Windows", "con text"] {
             let dir = profile.webview_dir(context);
-            assert_eq!(dir.parent().unwrap(), Path::new("/data/profiles/p/webview"), "{context}");
+            assert_eq!(
+                dir.parent().unwrap(),
+                Path::new("/data/profiles/p/webview"),
+                "{context}"
+            );
             let name = dir.file_name().unwrap().to_string_lossy().into_owned();
             assert!(!name.contains('.') && !name.is_empty());
         }

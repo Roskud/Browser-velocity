@@ -28,7 +28,10 @@ impl ProxyMode {
 
     /// Modes in which traffic is expected to leave through a proxy.
     pub fn is_proxied(self) -> bool {
-        matches!(self, ProxyMode::Fixed | ProxyMode::Rotation | ProxyMode::Pac)
+        matches!(
+            self,
+            ProxyMode::Fixed | ProxyMode::Rotation | ProxyMode::Pac
+        )
     }
 }
 

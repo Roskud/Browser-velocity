@@ -1,0 +1,145 @@
+name: CI
+
+# Builds and tests Velocity Browser. The Windows job is the authoritative one:
+# it builds the release executable with MSVC, runs the unit tests and then the
+# built-in end-to-end self-test against the real WebView2 Runtime, and packages
+# the installer.
+
+on:
+  push:
+    branches: ["**"]
+    paths-ignore:
+      - "docs/**"
+      - "**.md"
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  core:
+    name: Core (Linux) - fmt, clippy, tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Toolchain
+        run: rustup show && rustup component add rustfmt clippy
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test --all-targets
+
+  ui:
+    name: UI (Chromium) - interface tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ui-tests
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install
+        run: npm ci && npx playwright install --with-deps chromium
+      - name: Tests
+        run: npx playwright test --trace off
+
+  windows:
+    name: Windows - build, tests, WebView2 self-test, installer
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Toolchain
+        run: rustup show; rustup component add clippy
+
+      - name: Clippy (full Windows build, warnings are errors)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Unit and integration tests
+        run: cargo test --all-targets
+
+      - name: Release build
+        run: cargo build --release
+
+      - name: WebView2 Runtime
+        shell: pwsh
+        run: |
+          $client = '{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+          $keys = @(
+            "HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\$client",
+            "HKLM:\SOFTWARE\Microsoft\EdgeUpdate\Clients\$client",
+            "HKCU:\Software\Microsoft\EdgeUpdate\Clients\$client"
+          )
+          $version = $null
+          foreach ($key in $keys) {
+            $pv = (Get-ItemProperty -Path $key -Name pv -ErrorAction SilentlyContinue).pv
+            if ($pv -and $pv -ne '0.0.0.0') { $version = $pv; break }
+          }
+          if (-not $version) {
+            Write-Host "WebView2 Runtime not found; installing the Evergreen bootstrapper from Microsoft"
+            $setup = Join-Path $env:RUNNER_TEMP 'MicrosoftEdgeWebview2Setup.exe'
+            Invoke-WebRequest -UseBasicParsing -Uri 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile $setup
+            Start-Process -FilePath $setup -ArgumentList '/silent','/install' -Wait
+            foreach ($key in $keys) {
+              $pv = (Get-ItemProperty -Path $key -Name pv -ErrorAction SilentlyContinue).pv
+              if ($pv -and $pv -ne '0.0.0.0') { $version = $pv; break }
+            }
+          }
+          if (-not $version) { throw "WebView2 Runtime is not available on this runner" }
+          Write-Host "WebView2 Runtime $version"
+
+      - name: End-to-end self-test (real WebView2)
+        shell: pwsh
+        run: |
+          $data = Join-Path $env:RUNNER_TEMP 'velocity-selftest-data'
+          $report = Join-Path $env:RUNNER_TEMP 'selftest.json'
+          $process = Start-Process -FilePath .\target\release\velocity.exe `
+            -ArgumentList '--user-data-dir', $data, '--self-test', $report, '--log-level', 'debug' `
+            -PassThru
+          if (-not $process.WaitForExit(300000)) {
+            Write-Host "::error::self-test did not finish within 5 minutes"
+            $process.Kill()
+          }
+          Write-Host "exit code: $($process.ExitCode)"
+          Write-Host "===== self-test report ====="
+          if (Test-Path $report) { Get-Content $report } else { Write-Host "(no report written)" }
+          Write-Host "===== browser log (tail) ====="
+          $log = Join-Path $data 'logs\velocity.log'
+          if (Test-Path $log) { Get-Content $log -Tail 200 }
+          if ($process.ExitCode -ne 0) { exit 1 }
+
+      - name: Installer
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          $makensis = (Get-Command makensis.exe -ErrorAction SilentlyContinue).Source
+          if (-not $makensis) { $makensis = 'C:\Program Files (x86)\NSIS\makensis.exe' }
+          if (-not (Test-Path $makensis)) { choco install nsis -y --no-progress; $makensis = 'C:\Program Files (x86)\NSIS\makensis.exe' }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          & $makensis "/DVERSION=$version" "/DBIN_DIR=$PWD\target\release" "/DOUT_FILE=$PWD\dist\VelocityBrowser-$version-setup.exe" installer\velocity.nsi
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item target\release\velocity.exe dist\velocity.exe
+          Copy-Item (Join-Path $env:RUNNER_TEMP 'selftest.json') dist\selftest-report.json -ErrorAction SilentlyContinue
+          Get-ChildItem dist | Format-Table Name, Length
+          Get-FileHash dist\*.exe -Algorithm SHA256 | Format-Table Hash, Path
+
+      - name: Upload build
+        uses: actions/upload-artifact@v4
+        with:
+          name: velocity-browser-windows-x64
+          path: dist/
+          if-no-files-found: error

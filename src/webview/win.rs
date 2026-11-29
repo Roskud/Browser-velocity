@@ -1,0 +1,948 @@
+//! WebView2-specific integration (Windows only).
+//!
+//! wry covers WebView creation, navigation and the message bridge. A browser
+//! needs more from WebView2: keyboard accelerators while a page has focus,
+//! navigation results, favicons, audio state, downloads with progress, site
+//! permissions, external-protocol policy, tab suspension. Those are wired here
+//! against the COM interfaces wry exposes.
+//!
+//! Every handler only converts the event to a [`ViewEvent`] (or answers from
+//! state shared with the view); none of them touches browser state, because
+//! they run re-entrantly inside the message loop.
+
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    path::Path,
+    rc::Rc,
+    time::{Duration, Instant},
+};
+
+use base64::Engine as _;
+use webview2_com::{Microsoft::Web::WebView2::Win32::*, *};
+use windows::{
+    core::{Interface, BOOL, HSTRING, PWSTR},
+    Win32::{
+        Foundation::{HWND, RECT},
+        System::Com::IStream,
+        UI::{
+            Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT},
+            WindowsAndMessaging::{
+                GetClientRect, GetWindowRect, SetWindowPos, HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE,
+                SWP_NOSIZE,
+            },
+        },
+    },
+};
+use wry::{WebView, WebViewExtWindows};
+
+use super::{
+    events::{DownloadEvent, ViewEvent},
+    host::{ContentSettings, ContentShared, ViewSink},
+};
+use crate::{
+    browser::shortcuts::{self, KeyStroke},
+    navigation::errors::web_error_status as status,
+    security::url_policy::{decide_external, ExternalDecision},
+};
+
+// The navigation module classifies errors by numeric status so that it can be
+// tested on any platform; make sure its numbers are WebView2's.
+const _: () = {
+    assert!(COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN.0 == status::UNKNOWN);
+    assert!(COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_EXPIRED.0 == status::CERTIFICATE_EXPIRED);
+    assert!(
+        COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_IS_INVALID.0 == status::CERTIFICATE_IS_INVALID
+    );
+    assert!(COREWEBVIEW2_WEB_ERROR_STATUS_SERVER_UNREACHABLE.0 == status::SERVER_UNREACHABLE);
+    assert!(COREWEBVIEW2_WEB_ERROR_STATUS_TIMEOUT.0 == status::TIMEOUT);
+    assert!(COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED.0 == status::CONNECTION_ABORTED);
+    assert!(COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_RESET.0 == status::CONNECTION_RESET);
+    assert!(COREWEBVIEW2_WEB_ERROR_STATUS_DISCONNECTED.0 == status::DISCONNECTED);
+    assert!(COREWEBVIEW2_WEB_ERROR_STATUS_CANNOT_CONNECT.0 == status::CANNOT_CONNECT);
+    assert!(
+        COREWEBVIEW2_WEB_ERROR_STATUS_HOST_NAME_NOT_RESOLVED.0 == status::HOST_NAME_NOT_RESOLVED
+    );
+    assert!(COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED.0 == status::OPERATION_CANCELED);
+    assert!(COREWEBVIEW2_WEB_ERROR_STATUS_REDIRECT_FAILED.0 == status::REDIRECT_FAILED);
+    assert!(
+        COREWEBVIEW2_WEB_ERROR_STATUS_VALID_PROXY_AUTHENTICATION_REQUIRED.0
+            == status::VALID_PROXY_AUTHENTICATION_REQUIRED
+    );
+};
+
+type WinResult<T> = windows::core::Result<T>;
+
+/// Reads a COM out-string through `get` and frees it.
+fn com_string(get: impl FnOnce(&mut PWSTR) -> WinResult<()>) -> String {
+    let mut value = PWSTR::null();
+    match get(&mut value) {
+        Ok(()) => take_pwstr(value),
+        Err(_) => String::new(),
+    }
+}
+
+fn com_bool(get: impl FnOnce(&mut BOOL) -> WinResult<()>) -> bool {
+    let mut value = BOOL::default();
+    get(&mut value).is_ok() && value.as_bool()
+}
+
+fn log_failure(what: &str, result: WinResult<()>) {
+    if let Err(err) = result {
+        tracing::debug!(%err, what, "WebView2 call failed");
+    }
+}
+
+fn key_down(vk: u16) -> bool {
+    // SAFETY: GetKeyState has no preconditions.
+    (unsafe { GetKeyState(i32::from(vk)) } as u16 & 0x8000) != 0
+}
+
+/// Routes browser keyboard shortcuts pressed while a WebView has focus.
+///
+/// `swallow_engine_keys` additionally suppresses the engine's own
+/// accelerators (reload, print...) for which the browser has no command; used
+/// by the UI WebViews.
+fn attach_accelerators(
+    webview: &WebView,
+    sink: ViewSink,
+    swallow_engine_keys: bool,
+) -> WinResult<()> {
+    let controller = webview.controller();
+    let mut token = 0i64;
+    // SAFETY: registering an event handler on a live controller.
+    unsafe {
+        controller.add_AcceleratorKeyPressed(
+            &AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else { return Ok(()) };
+                let mut kind = COREWEBVIEW2_KEY_EVENT_KIND::default();
+                args.KeyEventKind(&mut kind)?;
+                if kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
+                    && kind != COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN
+                {
+                    return Ok(());
+                }
+                let mut vk = 0u32;
+                args.VirtualKey(&mut vk)?;
+                let Some(stroke) = KeyStroke::from_vk(
+                    vk,
+                    key_down(VK_CONTROL.0),
+                    key_down(VK_SHIFT.0),
+                    key_down(VK_MENU.0),
+                ) else {
+                    return Ok(());
+                };
+                if let Some(command) = shortcuts::resolve(stroke) {
+                    args.SetHandled(true)?;
+                    sink.send(ViewEvent::Command(command));
+                } else if swallow_engine_keys && shortcuts::is_engine_accelerator(stroke) {
+                    args.SetHandled(true)?;
+                }
+                Ok(())
+            })),
+            &mut token,
+        )
+    }
+}
+
+/// Brings a WebView's container window above its siblings.
+pub fn raise(webview: &WebView) {
+    // SAFETY: the HWND belongs to the live WebView.
+    unsafe {
+        let _ = SetWindowPos(
+            webview.hwnd(),
+            Some(HWND_TOP),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+pub fn attach_ui(webview: &WebView, sink: ViewSink) {
+    log_failure("ui accelerators", attach_accelerators(webview, sink, true));
+}
+
+pub fn stop(webview: &WebView) {
+    // SAFETY: plain method call on a live WebView.
+    log_failure("stop", unsafe { webview.webview().Stop() });
+}
+
+/// Reloads ignoring the HTTP cache. Returns false if the request could not
+/// be issued (the caller then does a normal reload).
+pub fn hard_reload(webview: &WebView) -> bool {
+    // SAFETY: plain method call on a live WebView.
+    unsafe {
+        webview
+            .webview()
+            .CallDevToolsProtocolMethod(
+                &HSTRING::from("Page.reload"),
+                &HSTRING::from(r#"{"ignoreCache":true}"#),
+                &CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(()))),
+            )
+            .is_ok()
+    }
+}
+
+pub fn set_muted(webview: &WebView, muted: bool) -> bool {
+    // SAFETY: plain method calls on a live WebView.
+    unsafe {
+        webview
+            .webview()
+            .cast::<ICoreWebView2_8>()
+            .and_then(|w| w.SetIsMuted(muted))
+            .is_ok()
+    }
+}
+
+/// Asks WebView2 to suspend the page. The request is refused by the engine
+/// when the page must keep running (e.g. it is visible).
+pub fn suspend(webview: &WebView) -> bool {
+    // SAFETY: plain method calls on a live WebView.
+    unsafe {
+        webview
+            .webview()
+            .cast::<ICoreWebView2_3>()
+            .and_then(|w| {
+                w.TrySuspend(&TrySuspendCompletedHandler::create(Box::new(|_, _| Ok(()))))
+            })
+            .is_ok()
+    }
+}
+
+pub fn resume(webview: &WebView) {
+    // SAFETY: plain method calls on a live WebView.
+    unsafe {
+        if let Ok(w) = webview.webview().cast::<ICoreWebView2_3>() {
+            if com_bool(|v| w.IsSuspended(v)) {
+                log_failure("resume", w.Resume());
+            }
+        }
+    }
+}
+
+pub fn set_low_memory(webview: &WebView, low: bool) {
+    let level = if low {
+        wry::MemoryUsageLevel::Low
+    } else {
+        wry::MemoryUsageLevel::Normal
+    };
+    let _ = webview.set_memory_usage_level(level);
+}
+
+/// A view's outer rectangle `(x, y, width, height)` and its parent's client
+/// size `(width, height)`, in physical pixels.
+pub type Geometry = ((i32, i32, i32, i32), (i32, i32));
+
+/// Outer rectangle of a WebView's container and the parent's client size, in
+/// physical pixels (diagnostics and the self-test).
+pub fn geometry(webview: &WebView, parent: HWND) -> Option<Geometry> {
+    let mut rect = RECT::default();
+    let mut client = RECT::default();
+    // SAFETY: both handles are live windows of this process.
+    unsafe {
+        GetWindowRect(webview.hwnd(), &mut rect).ok()?;
+        GetClientRect(parent, &mut client).ok()?;
+    }
+    Some((
+        (
+            rect.left,
+            rect.top,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+        ),
+        (client.right - client.left, client.bottom - client.top),
+    ))
+}
+
+/// Largest favicon accepted from a page.
+const MAX_FAVICON_BYTES: usize = 96 * 1024;
+
+fn read_stream(stream: &IStream, limit: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut buffer = [0u8; 4096];
+    loop {
+        let mut read = 0u32;
+        // SAFETY: the buffer outlives the call and its length is passed.
+        unsafe {
+            stream
+                .Read(
+                    buffer.as_mut_ptr() as *mut _,
+                    buffer.len() as u32,
+                    Some(&mut read),
+                )
+                .ok()
+                .ok()?;
+        }
+        if read == 0 {
+            break;
+        }
+        out.extend_from_slice(&buffer[..read as usize]);
+        if out.len() > limit {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+/// WebView2 state owned by a content view.
+pub struct ContentExtras {
+    downloads: Rc<RefCell<HashMap<u64, ICoreWebView2DownloadOperation>>>,
+    permissions: Rc<RefCell<HashMap<u64, PendingPermission>>>,
+}
+
+struct PendingPermission {
+    args: ICoreWebView2PermissionRequestedEventArgs,
+    deferral: ICoreWebView2Deferral,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DownloadControl {
+    Pause,
+    Resume,
+    Cancel,
+}
+
+impl ContentExtras {
+    pub fn control_download(&self, key: u64, action: DownloadControl) -> bool {
+        let Some(operation) = self.downloads.borrow().get(&key).cloned() else {
+            return false;
+        };
+        // SAFETY: plain method calls on a live download operation.
+        unsafe {
+            match action {
+                DownloadControl::Pause => operation.Pause(),
+                DownloadControl::Resume => operation.Resume(),
+                DownloadControl::Cancel => operation.Cancel(),
+            }
+            .is_ok()
+        }
+    }
+
+    pub fn has_active_downloads(&self) -> bool {
+        !self.downloads.borrow().is_empty()
+    }
+
+    /// Answers a pending permission request. `None` leaves the decision to
+    /// the engine's default (deny for most kinds without a prompt).
+    pub fn resolve_permission(&self, request: u64, allow: Option<bool>) {
+        let Some(pending) = self.permissions.borrow_mut().remove(&request) else {
+            return;
+        };
+        // SAFETY: the args and deferral are kept alive by `pending`.
+        unsafe {
+            let state = match allow {
+                Some(true) => COREWEBVIEW2_PERMISSION_STATE_ALLOW,
+                Some(false) => COREWEBVIEW2_PERMISSION_STATE_DENY,
+                None => COREWEBVIEW2_PERMISSION_STATE_DEFAULT,
+            };
+            log_failure("permission state", pending.args.SetState(state));
+            log_failure("permission deferral", pending.deferral.Complete());
+        }
+    }
+}
+
+impl Drop for ContentExtras {
+    fn drop(&mut self) {
+        // Never leave the engine waiting on a deferral.
+        let pending: Vec<u64> = self.permissions.borrow().keys().copied().collect();
+        for request in pending {
+            self.resolve_permission(request, Some(false));
+        }
+    }
+}
+
+fn permission_kind_name(kind: COREWEBVIEW2_PERMISSION_KIND) -> &'static str {
+    match kind {
+        COREWEBVIEW2_PERMISSION_KIND_MICROPHONE => "microphone",
+        COREWEBVIEW2_PERMISSION_KIND_CAMERA => "camera",
+        COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION => "geolocation",
+        COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS => "notifications",
+        COREWEBVIEW2_PERMISSION_KIND_OTHER_SENSORS => "sensors",
+        COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ => "clipboard_read",
+        COREWEBVIEW2_PERMISSION_KIND_MULTIPLE_AUTOMATIC_DOWNLOADS => "automatic_downloads",
+        COREWEBVIEW2_PERMISSION_KIND_FILE_READ_WRITE => "file_access",
+        COREWEBVIEW2_PERMISSION_KIND_AUTOPLAY => "autoplay",
+        COREWEBVIEW2_PERMISSION_KIND_LOCAL_FONTS => "local_fonts",
+        COREWEBVIEW2_PERMISSION_KIND_MIDI_SYSTEM_EXCLUSIVE_MESSAGES => "midi",
+        COREWEBVIEW2_PERMISSION_KIND_WINDOW_MANAGEMENT => "window_management",
+        _ => "other",
+    }
+}
+
+fn process_failed_kind_name(kind: COREWEBVIEW2_PROCESS_FAILED_KIND) -> &'static str {
+    match kind {
+        COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED => "browser",
+        COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED => "renderer",
+        COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE => "renderer_unresponsive",
+        COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED => "frame_renderer",
+        COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED => "gpu",
+        COREWEBVIEW2_PROCESS_FAILED_KIND_UTILITY_PROCESS_EXITED => "utility",
+        _ => "other",
+    }
+}
+
+/// Wires the WebView2 events of a content view.
+pub fn attach_content(
+    webview: &WebView,
+    shared: Rc<ContentShared>,
+    sink: ViewSink,
+    settings: &ContentSettings,
+) -> ContentExtras {
+    let extras = ContentExtras {
+        downloads: Rc::new(RefCell::new(HashMap::new())),
+        permissions: Rc::new(RefCell::new(HashMap::new())),
+    };
+    // Individual features degrade independently: an older runtime that lacks
+    // one interface must not cost the others.
+    log_failure("settings", apply_settings(webview, settings));
+    log_failure(
+        "accelerators",
+        attach_accelerators(webview, sink.clone(), false),
+    );
+    log_failure(
+        "navigation events",
+        attach_navigation(webview, shared.clone(), sink.clone()),
+    );
+    log_failure(
+        "page state events",
+        attach_page_state(webview, sink.clone()),
+    );
+    log_failure("favicon", attach_favicon(webview, sink.clone()));
+    log_failure(
+        "downloads",
+        attach_downloads(webview, shared, sink.clone(), extras.downloads.clone()),
+    );
+    log_failure(
+        "permissions",
+        attach_permissions(
+            webview,
+            sink.clone(),
+            extras.permissions.clone(),
+            settings.block_notification_requests,
+        ),
+    );
+    log_failure("external protocols", attach_external(webview, sink.clone()));
+    log_failure("runtime updates", attach_runtime_updates(webview, sink));
+    extras
+}
+
+fn apply_settings(webview: &WebView, settings: &ContentSettings) -> WinResult<()> {
+    let core = webview.webview();
+    // SAFETY: plain property setters on a live WebView.
+    unsafe {
+        let s = core.Settings()?;
+        // Show link targets on hover, like every browser.
+        s.SetIsStatusBarEnabled(true)?;
+        // The browser shows its own error page (see `NavResult`).
+        s.SetIsBuiltInErrorPageEnabled(false)?;
+        if let Ok(s4) = s.cast::<ICoreWebView2Settings4>() {
+            s4.SetIsPasswordAutosaveEnabled(settings.password_autosave)?;
+            s4.SetIsGeneralAutofillEnabled(settings.general_autofill)?;
+        }
+        if let Ok(s8) = s.cast::<ICoreWebView2Settings8>() {
+            // SmartScreen reputation checks for sites and downloads stay on.
+            s8.SetIsReputationCheckingRequired(true)?;
+        }
+        if let Ok(s9) = s.cast::<ICoreWebView2Settings9>() {
+            // Web pages must not be able to declare parts of themselves as
+            // window drag regions (wry enables this for every WebView).
+            s9.SetIsNonClientRegionSupportEnabled(false)?;
+        }
+    }
+    Ok(())
+}
+
+fn attach_navigation(
+    webview: &WebView,
+    shared: Rc<ContentShared>,
+    sink: ViewSink,
+) -> WinResult<()> {
+    let core = webview.webview();
+    let mut token = 0i64;
+    // SAFETY: registering event handlers on a live WebView.
+    unsafe {
+        let source_sink = sink.clone();
+        let source_shared = shared;
+        core.add_SourceChanged(
+            &SourceChangedEventHandler::create(Box::new(move |webview, _| {
+                let Some(webview) = webview else {
+                    return Ok(());
+                };
+                let url = com_string(|v| webview.Source(v));
+                *source_shared.current_url.borrow_mut() = url.clone();
+                source_sink.send(ViewEvent::UrlChanged { url });
+                Ok(())
+            })),
+            &mut token,
+        )?;
+
+        let history_sink = sink.clone();
+        core.add_HistoryChanged(
+            &HistoryChangedEventHandler::create(Box::new(move |webview, _| {
+                let Some(webview) = webview else {
+                    return Ok(());
+                };
+                history_sink.send(ViewEvent::HistoryChanged {
+                    can_go_back: com_bool(|v| webview.CanGoBack(v)),
+                    can_go_forward: com_bool(|v| webview.CanGoForward(v)),
+                });
+                Ok(())
+            })),
+            &mut token,
+        )?;
+
+        let result_sink = sink.clone();
+        core.add_NavigationCompleted(
+            &NavigationCompletedEventHandler::create(Box::new(move |webview, args| {
+                let (Some(webview), Some(args)) = (webview, args) else {
+                    return Ok(());
+                };
+                let success = com_bool(|v| args.IsSuccess(v));
+                let mut error = COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN;
+                let _ = args.WebErrorStatus(&mut error);
+                let mut http_status = 0i32;
+                if let Ok(args2) = args.cast::<ICoreWebView2NavigationCompletedEventArgs2>() {
+                    let _ = args2.HttpStatusCode(&mut http_status);
+                }
+                result_sink.send(ViewEvent::NavResult {
+                    url: com_string(|v| webview.Source(v)),
+                    success,
+                    error_status: error.0,
+                    http_status,
+                });
+                Ok(())
+            })),
+            &mut token,
+        )?;
+
+        let close_sink = sink.clone();
+        core.add_WindowCloseRequested(
+            &WindowCloseRequestedEventHandler::create(Box::new(move |_, _| {
+                close_sink.send(ViewEvent::CloseRequested);
+                Ok(())
+            })),
+            &mut token,
+        )?;
+
+        if let Ok(core14) = core.cast::<ICoreWebView2_14>() {
+            let cert_sink = sink;
+            core14.add_ServerCertificateErrorDetected(
+                &ServerCertificateErrorDetectedEventHandler::create(Box::new(move |_, args| {
+                    let Some(args) = args else { return Ok(()) };
+                    // The action is left at its default: WebView2 shows the
+                    // standard certificate warning. The browser only records
+                    // that the page's identity was not verified.
+                    cert_sink.send(ViewEvent::CertificateError {
+                        url: com_string(|v| args.RequestUri(v)),
+                    });
+                    Ok(())
+                })),
+                &mut token,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn attach_page_state(webview: &WebView, sink: ViewSink) -> WinResult<()> {
+    let core = webview.webview();
+    let controller = webview.controller();
+    let mut token = 0i64;
+    // SAFETY: registering event handlers on a live WebView.
+    unsafe {
+        let focus_sink = sink.clone();
+        controller.add_GotFocus(
+            &FocusChangedEventHandler::create(Box::new(move |_, _| {
+                focus_sink.send(ViewEvent::Focused);
+                Ok(())
+            })),
+            &mut token,
+        )?;
+
+        let zoom_sink = sink.clone();
+        controller.add_ZoomFactorChanged(
+            &ZoomFactorChangedEventHandler::create(Box::new(move |controller, _| {
+                let Some(controller) = controller else {
+                    return Ok(());
+                };
+                let mut factor = 1.0f64;
+                controller.ZoomFactor(&mut factor)?;
+                zoom_sink.send(ViewEvent::Zoom { factor });
+                Ok(())
+            })),
+            &mut token,
+        )?;
+
+        let fullscreen_sink = sink.clone();
+        core.add_ContainsFullScreenElementChanged(
+            &ContainsFullScreenElementChangedEventHandler::create(Box::new(move |webview, _| {
+                let Some(webview) = webview else {
+                    return Ok(());
+                };
+                fullscreen_sink.send(ViewEvent::Fullscreen {
+                    on: com_bool(|v| webview.ContainsFullScreenElement(v)),
+                });
+                Ok(())
+            })),
+            &mut token,
+        )?;
+
+        let failed_sink = sink.clone();
+        core.add_ProcessFailed(
+            &ProcessFailedEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else { return Ok(()) };
+                let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
+                args.ProcessFailedKind(&mut kind)?;
+                failed_sink.send(ViewEvent::ProcessFailed {
+                    kind: process_failed_kind_name(kind).to_string(),
+                });
+                Ok(())
+            })),
+            &mut token,
+        )?;
+
+        if let Ok(core8) = core.cast::<ICoreWebView2_8>() {
+            let audio_sink = sink.clone();
+            core8.add_IsDocumentPlayingAudioChanged(
+                &IsDocumentPlayingAudioChangedEventHandler::create(Box::new(move |webview, _| {
+                    let Some(webview) = webview else {
+                        return Ok(());
+                    };
+                    if let Ok(webview) = webview.cast::<ICoreWebView2_8>() {
+                        audio_sink.send(ViewEvent::Audio {
+                            audible: com_bool(|v| webview.IsDocumentPlayingAudio(v)),
+                        });
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )?;
+            let muted_sink = sink;
+            core8.add_IsMutedChanged(
+                &IsMutedChangedEventHandler::create(Box::new(move |webview, _| {
+                    let Some(webview) = webview else {
+                        return Ok(());
+                    };
+                    if let Ok(webview) = webview.cast::<ICoreWebView2_8>() {
+                        muted_sink.send(ViewEvent::Muted {
+                            muted: com_bool(|v| webview.IsMuted(v)),
+                        });
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Favicons are fetched *by the tab's own WebView* (through its network
+/// context and proxy) and handed to the UI as image bytes. The toolbar never
+/// requests a favicon URL itself - that would be a request outside the tab's
+/// route.
+fn attach_favicon(webview: &WebView, sink: ViewSink) -> WinResult<()> {
+    let core15 = webview.webview().cast::<ICoreWebView2_15>()?;
+    let mut token = 0i64;
+    // SAFETY: registering an event handler on a live WebView.
+    unsafe {
+        core15.add_FaviconChanged(
+            &FaviconChangedEventHandler::create(Box::new(move |webview, _| {
+                let Some(webview) = webview else {
+                    return Ok(());
+                };
+                let Ok(webview) = webview.cast::<ICoreWebView2_15>() else {
+                    return Ok(());
+                };
+                if com_string(|v| webview.FaviconUri(v)).is_empty() {
+                    sink.send(ViewEvent::Favicon { data_url: None });
+                    return Ok(());
+                }
+                let favicon_sink = sink.clone();
+                webview.GetFavicon(
+                    COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG,
+                    &GetFaviconCompletedHandler::create(Box::new(move |result, stream| {
+                        let data_url = match (result, stream) {
+                            (Ok(()), Some(stream)) => read_stream(&stream, MAX_FAVICON_BYTES)
+                                .filter(|bytes| !bytes.is_empty())
+                                .map(|bytes| {
+                                    format!(
+                                        "data:image/png;base64,{}",
+                                        base64::engine::general_purpose::STANDARD.encode(bytes)
+                                    )
+                                }),
+                            _ => None,
+                        };
+                        favicon_sink.send(ViewEvent::Favicon { data_url });
+                        Ok(())
+                    })),
+                )
+            })),
+            &mut token,
+        )
+    }
+}
+
+fn attach_downloads(
+    webview: &WebView,
+    shared: Rc<ContentShared>,
+    sink: ViewSink,
+    operations: Rc<RefCell<HashMap<u64, ICoreWebView2DownloadOperation>>>,
+) -> WinResult<()> {
+    let core4 = webview.webview().cast::<ICoreWebView2_4>()?;
+    let next_key = Rc::new(Cell::new(1u64));
+    let mut token = 0i64;
+    // SAFETY: registering event handlers on a live WebView / download.
+    unsafe {
+        core4.add_DownloadStarting(
+            &DownloadStartingEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else { return Ok(()) };
+                let operation = args.DownloadOperation()?;
+                let url = com_string(|v| operation.Uri(v));
+                let mime = com_string(|v| operation.MimeType(v));
+                let mut total = -1i64;
+                let _ = operation.TotalBytesToReceive(&mut total);
+
+                // The engine suggests a path in its default folder; keep only
+                // the file name, sanitize it and place it in our folder.
+                let suggested = com_string(|v| args.ResultFilePath(v));
+                let file_name = Path::new(&suggested)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "download".to_string());
+                let dir = shared.download_dir.borrow().clone();
+                let _ = std::fs::create_dir_all(&dir);
+                let path = crate::downloads::unique_path(&dir, &file_name, |p| p.exists());
+                args.SetResultFilePath(&HSTRING::from(path.as_os_str()))?;
+                // The browser has its own downloads UI.
+                args.SetHandled(true)?;
+
+                let key = next_key.get();
+                next_key.set(key + 1);
+                operations.borrow_mut().insert(key, operation.clone());
+                sink.send(ViewEvent::Download(DownloadEvent::Started {
+                    key,
+                    url,
+                    path: path.to_string_lossy().into_owned(),
+                    mime,
+                    total_bytes: total,
+                }));
+
+                let mut inner_token = 0i64;
+                let progress_sink = sink.clone();
+                let last_report = Cell::new(Instant::now() - Duration::from_secs(1));
+                operation.add_BytesReceivedChanged(
+                    &BytesReceivedChangedEventHandler::create(Box::new(move |operation, _| {
+                        let Some(operation) = operation else {
+                            return Ok(());
+                        };
+                        // Progress events arrive per network chunk; a few
+                        // updates per second are plenty for the UI.
+                        if last_report.get().elapsed() < Duration::from_millis(250) {
+                            return Ok(());
+                        }
+                        last_report.set(Instant::now());
+                        let (mut received, mut total) = (0i64, -1i64);
+                        let _ = operation.BytesReceived(&mut received);
+                        let _ = operation.TotalBytesToReceive(&mut total);
+                        progress_sink.send(ViewEvent::Download(DownloadEvent::Progress {
+                            key,
+                            received_bytes: received,
+                            total_bytes: total,
+                            paused: false,
+                        }));
+                        Ok(())
+                    })),
+                    &mut inner_token,
+                )?;
+
+                let state_sink = sink.clone();
+                let state_operations = operations.clone();
+                operation.add_StateChanged(
+                    &StateChangedEventHandler::create(Box::new(move |operation, _| {
+                        let Some(operation) = operation else {
+                            return Ok(());
+                        };
+                        let mut state = COREWEBVIEW2_DOWNLOAD_STATE::default();
+                        operation.State(&mut state)?;
+                        let (mut received, mut total) = (0i64, -1i64);
+                        let _ = operation.BytesReceived(&mut received);
+                        let _ = operation.TotalBytesToReceive(&mut total);
+                        if state == COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS {
+                            state_sink.send(ViewEvent::Download(DownloadEvent::Progress {
+                                key,
+                                received_bytes: received,
+                                total_bytes: total,
+                                paused: false,
+                            }));
+                            return Ok(());
+                        }
+                        if state == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED
+                            && com_bool(|v| operation.CanResume(v))
+                        {
+                            // Paused by the user: still an active download.
+                            state_sink.send(ViewEvent::Download(DownloadEvent::Progress {
+                                key,
+                                received_bytes: received,
+                                total_bytes: total,
+                                paused: true,
+                            }));
+                            return Ok(());
+                        }
+                        state_operations.borrow_mut().remove(&key);
+                        let success = state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED;
+                        let mut reason = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON::default();
+                        let _ = operation.InterruptReason(&mut reason);
+                        state_sink.send(ViewEvent::Download(DownloadEvent::Finished {
+                            key,
+                            path: success.then(|| com_string(|v| operation.ResultFilePath(v))),
+                            success,
+                            cancelled: reason
+                                == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED,
+                            error: (!success).then(|| format!("interrupt_reason_{}", reason.0)),
+                        }));
+                        Ok(())
+                    })),
+                    &mut inner_token,
+                )?;
+                Ok(())
+            })),
+            &mut token,
+        )
+    }
+}
+
+fn attach_permissions(
+    webview: &WebView,
+    sink: ViewSink,
+    pending: Rc<RefCell<HashMap<u64, PendingPermission>>>,
+    block_notifications: bool,
+) -> WinResult<()> {
+    let next_request = Rc::new(Cell::new(1u64));
+    let mut token = 0i64;
+    // SAFETY: registering an event handler on a live WebView.
+    unsafe {
+        webview.webview().add_PermissionRequested(
+            &PermissionRequestedEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else { return Ok(()) };
+                let mut kind = COREWEBVIEW2_PERMISSION_KIND::default();
+                args.PermissionKind(&mut kind)?;
+                // The browser keeps its own per-site permission store; do not
+                // let the engine persist a second copy in the profile.
+                if let Ok(args3) = args.cast::<ICoreWebView2PermissionRequestedEventArgs3>() {
+                    let _ = args3.SetSavesInProfile(false);
+                }
+                if block_notifications && kind == COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS {
+                    return args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY);
+                }
+                let origin = com_string(|v| args.Uri(v));
+                let user_initiated = com_bool(|v| args.IsUserInitiated(v));
+                let deferral = args.GetDeferral()?;
+                let request = next_request.get();
+                next_request.set(request + 1);
+                pending.borrow_mut().insert(
+                    request,
+                    PendingPermission {
+                        args: args.clone(),
+                        deferral,
+                    },
+                );
+                sink.send(ViewEvent::Permission {
+                    request,
+                    origin,
+                    kind: permission_kind_name(kind).to_string(),
+                    user_initiated,
+                });
+                Ok(())
+            })),
+            &mut token,
+        )
+    }
+}
+
+/// Applies the external-application policy. Launches that pass the policy
+/// still go through WebView2's own confirmation dialog; nothing is ever
+/// launched silently.
+fn attach_external(webview: &WebView, sink: ViewSink) -> WinResult<()> {
+    let core18 = webview.webview().cast::<ICoreWebView2_18>()?;
+    let mut token = 0i64;
+    // SAFETY: registering an event handler on a live WebView.
+    unsafe {
+        core18.add_LaunchingExternalUriScheme(
+            &LaunchingExternalUriSchemeEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else { return Ok(()) };
+                let url = com_string(|v| args.Uri(v));
+                let user_initiated = com_bool(|v| args.IsUserInitiated(v));
+                if decide_external(&url, user_initiated) == ExternalDecision::Block {
+                    args.SetCancel(true)?;
+                    sink.send(ViewEvent::ExternalBlocked { url });
+                }
+                Ok(())
+            })),
+            &mut token,
+        )
+    }
+}
+
+/// The Evergreen runtime updates itself in the background; a running
+/// environment keeps using the version it started with. Tell the browser so
+/// it can suggest a restart.
+fn attach_runtime_updates(webview: &WebView, sink: ViewSink) -> WinResult<()> {
+    let mut token = 0i64;
+    // SAFETY: registering an event handler on a live environment.
+    unsafe {
+        webview.environment().add_NewBrowserVersionAvailable(
+            &NewBrowserVersionAvailableEventHandler::create(Box::new(move |_, _| {
+                sink.send(ViewEvent::RuntimeUpdated);
+                Ok(())
+            })),
+            &mut token,
+        )
+    }
+}
+
+/// Version of the installed WebView2 Runtime, if any.
+pub fn runtime_version() -> Option<String> {
+    wry::webview_version().ok().filter(|v| !v.is_empty())
+}
+
+/// Roles of the engine's processes as WebView2 reports them: `(pid, kind)`.
+pub fn process_kinds(environment: &ICoreWebView2Environment) -> Vec<(u32, String)> {
+    let mut kinds = Vec::new();
+    // SAFETY: plain method calls on a live environment.
+    unsafe {
+        let Ok(environment) = environment.cast::<ICoreWebView2Environment8>() else {
+            return kinds;
+        };
+        let Ok(collection) = environment.GetProcessInfos() else {
+            return kinds;
+        };
+        let mut count = 0u32;
+        if collection.Count(&mut count).is_err() {
+            return kinds;
+        }
+        for index in 0..count {
+            let Ok(info) = collection.GetValueAtIndex(index) else {
+                continue;
+            };
+            let mut pid = 0i32;
+            let mut kind = COREWEBVIEW2_PROCESS_KIND::default();
+            if info.ProcessId(&mut pid).is_err() || info.Kind(&mut kind).is_err() {
+                continue;
+            }
+            let name = match kind {
+                COREWEBVIEW2_PROCESS_KIND_BROWSER => "browser",
+                COREWEBVIEW2_PROCESS_KIND_RENDERER => "renderer",
+                COREWEBVIEW2_PROCESS_KIND_GPU => "gpu",
+                COREWEBVIEW2_PROCESS_KIND_UTILITY => "utility",
+                COREWEBVIEW2_PROCESS_KIND_SANDBOX_HELPER => "sandbox_helper",
+                _ => "other",
+            };
+            kinds.push((pid as u32, name.to_string()));
+        }
+    }
+    kinds
+}

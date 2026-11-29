@@ -172,7 +172,8 @@ pub fn restore_window(window: &SessionWindow) -> TabStrip {
 }
 
 pub fn save(conn: &Connection, kind: &str, session: &Session) -> storage::Result<()> {
-    let data = serde_json::to_string(session).map_err(|e| storage::Error::Invalid(e.to_string()))?;
+    let data =
+        serde_json::to_string(session).map_err(|e| storage::Error::Invalid(e.to_string()))?;
     conn.prepare_cached(
         "INSERT INTO sessions (kind, data, updated_at) VALUES (?1, ?2, ?3)
          ON CONFLICT(kind) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at",
@@ -214,7 +215,8 @@ pub fn save_closed_tabs(conn: &mut Connection, strip: &TabStrip) -> storage::Res
     let tx = conn.transaction()?;
     tx.execute("DELETE FROM closed_tabs", [])?;
     {
-        let mut stmt = tx.prepare_cached("INSERT INTO closed_tabs (data, closed_at) VALUES (?1, ?2)")?;
+        let mut stmt =
+            tx.prepare_cached("INSERT INTO closed_tabs (data, closed_at) VALUES (?1, ?2)")?;
         // Oldest first so ids ascend with recency.
         let closed: Vec<&ClosedTab> = strip.closed().collect();
         for tab in closed.into_iter().rev() {
