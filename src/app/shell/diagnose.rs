@@ -180,6 +180,7 @@ fn probe(mode: &str, root: &Path, facts: Value) -> i32 {
             let environment = crate::webview::win::create_environment(
                 &data_dir,
                 "--disable-features=msWebOOUI,msPdfOOUI",
+                false,
                 Duration::from_secs(40),
             )?;
             self.environment_ms = started.elapsed().as_millis() as u64;

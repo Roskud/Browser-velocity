@@ -223,6 +223,34 @@ END;
 ALTER TABLE downloads ADD COLUMN private INTEGER NOT NULL DEFAULT 0;
 "#,
     },
+    Migration {
+        version: 4,
+        name: "installed extensions",
+        // What the user agreed to when an extension was installed is kept
+        // with it (`assessment`), so that the list can say what each one may
+        // do without reading its files again. The files are in
+        // `extensions/<id>/<directory>` of the profile.
+        sql: r#"
+CREATE TABLE extensions (
+    id               TEXT PRIMARY KEY,
+    name             TEXT NOT NULL,
+    version          TEXT NOT NULL,
+    description      TEXT NOT NULL DEFAULT '',
+    enabled          INTEGER NOT NULL DEFAULT 1,
+    directory        TEXT NOT NULL,
+    origin           TEXT NOT NULL,
+    source           TEXT NOT NULL DEFAULT '',
+    verified         INTEGER NOT NULL DEFAULT 0,
+    manifest_version INTEGER NOT NULL,
+    assessment       TEXT NOT NULL,
+    options_page     TEXT,
+    popup_page       TEXT,
+    icon             TEXT,
+    installed_at     INTEGER NOT NULL,
+    updated_at       INTEGER NOT NULL
+) WITHOUT ROWID;
+"#,
+    },
 ];
 
 /// Schema of the installation-wide database (`global.db`).

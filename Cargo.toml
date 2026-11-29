@@ -43,6 +43,8 @@ thiserror = "2"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 ml-kem = "0.3.4"
 ring = "0.17"
+# Unpacking extension packages (the deflate of ZIP archives).
+miniz_oxide = "0.9"
 
 [target.'cfg(windows)'.dependencies]
 wry = { version = "0.58", default-features = false, features = ["os-webview", "devtools"] }

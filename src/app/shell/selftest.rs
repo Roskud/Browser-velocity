@@ -475,6 +475,17 @@ pub struct SelfTest {
     import_outcome: Arc<std::sync::Mutex<Option<Result<crate::migration::Report, String>>>>,
     import_before: Vec<(PathBuf, Vec<u8>)>,
     import_other: Option<rusqlite::Connection>,
+    /// The extension step: its progress, the identifier of its extension,
+    /// what the engine last reported, when the current wait began, the
+    /// title of the toolbar document as that document tells it, and whether
+    /// the extension got a script into a web page by asking the engine to.
+    extension_phase: u8,
+    extension_id: String,
+    extension_report:
+        Arc<std::sync::Mutex<Option<Result<crate::extensions::EngineReport, String>>>>,
+    extension_since: Option<Instant>,
+    extension_toolbar: Arc<std::sync::Mutex<Option<String>>>,
+    extension_injected: bool,
     /// Progress of the content-filter step.
     blocking_phase: u8,
     /// Whether the first check of that step ran before the per-host
@@ -753,6 +764,11 @@ impl SelfTest {
                     run: step_idle,
                 },
                 Step {
+                    name: "extension_runs_on_websites_only",
+                    timeout: second(45),
+                    run: step_extension,
+                },
+                Step {
                     name: "private_window_leaves_no_history",
                     timeout: second(40),
                     run: step_private,
@@ -803,6 +819,12 @@ impl SelfTest {
             import_outcome: Arc::new(std::sync::Mutex::new(None)),
             import_before: Vec::new(),
             import_other: None,
+            extension_phase: 0,
+            extension_id: String::new(),
+            extension_report: Arc::new(std::sync::Mutex::new(None)),
+            extension_since: None,
+            extension_toolbar: Arc::new(std::sync::Mutex::new(None)),
+            extension_injected: false,
             blocking_phase: 0,
             blocking_under_catch_all: false,
             clear_phase: 0,
@@ -2281,6 +2303,297 @@ fn step_import(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                 Poll::Pending
             }
         }
+    }
+}
+
+/// The manifest of the extension the self-test installs: it asks for every
+/// website, and tries to get into pages both ways an extension can - a
+/// content script, and a script it asks the engine to run in a tab.
+const EXTENSION_MANIFEST: &str = r#"{
+  "manifest_version": 3,
+  "name": "Velocity self-test extension",
+  "version": "1.0",
+  "description": "Marks the title of every page it can reach.",
+  "permissions": ["scripting", "tabs"],
+  "host_permissions": ["<all_urls>"],
+  "content_scripts": [
+    { "matches": ["<all_urls>"], "js": ["mark.js"], "run_at": "document_end", "all_frames": false }
+  ],
+  "background": { "service_worker": "worker.js" }
+}"#;
+const EXTENSION_CONTENT_SCRIPT: &str = "document.title = document.title + ' [extension]';\n";
+const EXTENSION_WORKER: &str = r#"chrome.tabs.onUpdated.addListener((tabId, info) => {
+  if (info.status !== "complete") return;
+  chrome.scripting
+    .executeScript({ target: { tabId }, world: "MAIN", func: () => { document.title = document.title + " [injected]"; } })
+    .catch(() => {});
+});
+"#;
+const EXTENSION_MARK: &str = "[extension]";
+const EXTENSION_INJECTED_MARK: &str = "[injected]";
+
+/// An extension that is given every website runs on websites - and not in
+/// the browser's own documents, which is what keeps it away from the bridge
+/// to the host. It is installed while the browser runs, disabled, and
+/// removed.
+fn step_extension(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    use crate::extensions::{package::Package, store};
+    if !cfg!(windows) {
+        return Poll::Skip("extensions are run by WebView2 only".into());
+    }
+    if !app.core.extensions_allowed {
+        return Poll::Skip(
+            "the engine was started without extensions (none is installed, and --allow-extensions was not given)"
+                .into(),
+        );
+    }
+    let folder = app.core.paths.root().join("selftest-extension");
+    let web_page = test.server.url("/page3");
+    let plain_page = test.server.url("/page2");
+    let Some(id) = test.first_tab else {
+        return Poll::Fail("no tab".into());
+    };
+    let root = store::root_of(app.core.profile_paths.dir());
+    // Asks the engines to follow the installed extensions and keeps what
+    // the engine of ordinary tabs answered.
+    fn sync(
+        app: &mut App,
+        slot: Arc<std::sync::Mutex<Option<Result<crate::extensions::EngineReport, String>>>>,
+    ) {
+        app.sync_extensions(Box::new(move |_, report| {
+            if let Ok(mut slot) = slot.lock() {
+                *slot = Some(Ok(report.clone()));
+            }
+        }));
+    }
+    if first {
+        let written = std::fs::create_dir_all(&folder)
+            .and_then(|()| std::fs::write(folder.join("manifest.json"), EXTENSION_MANIFEST))
+            .and_then(|()| std::fs::write(folder.join("mark.js"), EXTENSION_CONTENT_SCRIPT))
+            .and_then(|()| std::fs::write(folder.join("worker.js"), EXTENSION_WORKER));
+        if let Err(err) = written {
+            return Poll::Fail(format!("cannot write the extension: {err}"));
+        }
+        let package = match Package::from_folder(&folder, &["en"]) {
+            Ok(package) => package,
+            Err(err) => return Poll::Fail(format!("the extension was not accepted: {err}")),
+        };
+        if package.assessment.sites != crate::extensions::permissions::SiteAccess::All
+            || !package.assessment.blockers.is_empty()
+        {
+            return Poll::Fail(format!("unexpected judgement: {:?}", package.assessment));
+        }
+        test.extension_id = package.id.clone();
+        test.extension_phase = 1;
+        let slot = test.extension_report.clone();
+        let failed = slot.clone();
+        app.core.db_then(
+            move |conn| {
+                store::install(conn, &root, &package, "")
+                    .map(|_| ())
+                    .map_err(|err| crate::storage::Error::Invalid(err.to_string()))
+            },
+            move |app, installed| match installed {
+                Ok(()) => sync(app, slot),
+                Err(err) => {
+                    if let Ok(mut slot) = failed.lock() {
+                        *slot = Some(Err(err.to_string()));
+                    }
+                }
+            },
+        );
+        return Poll::Pending;
+    }
+    let extension = test.extension_id.clone();
+    let report = test
+        .extension_report
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take());
+    let (url, title, loading) = {
+        let Some(win) = app.windows.values().next() else {
+            return Poll::Fail("no window".into());
+        };
+        match win.strip.get(id) {
+            Some(tab) => (tab.url.clone(), tab.title.clone(), tab.loading),
+            None => return Poll::Fail("tab disappeared".into()),
+        }
+    };
+    test.progress = Some(format!(
+        "phase {}; the tab shows {url:?} titled {title:?} (loading: {loading}); the engine's last word on the extension: {:?}",
+        test.extension_phase,
+        app.core.extension_problems.get(&extension)
+    ));
+    let waited = |since: Option<Instant>, ms: u64| {
+        since.is_some_and(|since| since.elapsed() >= Duration::from_millis(ms))
+    };
+    // What the engine said about this extension, if it has spoken.
+    let verdict = |report: Option<Result<crate::extensions::EngineReport, String>>| -> Result<Option<Option<bool>>, String> {
+        match report {
+            None => Ok(None),
+            Some(Err(err)) => Err(err),
+            Some(Ok(report)) => {
+                if let Some(why) = report.unavailable {
+                    return Err(format!("the engine could not be told: {why}"));
+                }
+                if let Some((_, why)) = report.refused.iter().find(|(id, _)| *id == extension) {
+                    return Err(format!("the engine did not take the extension: {why}"));
+                }
+                Ok(Some(
+                    report
+                        .present
+                        .iter()
+                        .find(|(id, _)| *id == extension)
+                        .map(|(_, enabled)| *enabled),
+                ))
+            }
+        }
+    };
+    match test.extension_phase {
+        // Installed and told to the engine: a web page next.
+        1 => match verdict(report) {
+            Err(err) => Poll::Fail(err),
+            Ok(None) => Poll::Pending,
+            Ok(Some(Some(true))) => {
+                let core = &mut app.core;
+                let Some(win) = app.windows.values_mut().next() else {
+                    return Poll::Fail("no window".into());
+                };
+                win.navigate_display(core, id, &web_page, true, false);
+                test.extension_since = None;
+                test.extension_phase = 2;
+                Poll::Pending
+            }
+            Ok(Some(state)) => Poll::Fail(format!(
+                "after installing, the engine has the extension as {state:?} (expected: running)"
+            )),
+        },
+        // The extension marks the page - and may get a second script in by
+        // asking the engine, which is given a moment to happen.
+        2 => {
+            if url != web_page || loading || !title.contains(EXTENSION_MARK) {
+                return Poll::Pending;
+            }
+            if title.contains(EXTENSION_INJECTED_MARK) {
+                test.extension_injected = true;
+            } else if !waited(test.extension_since, 1500) {
+                test.extension_since.get_or_insert_with(Instant::now);
+                return Poll::Pending;
+            }
+            let core = &mut app.core;
+            let Some(win) = app.windows.values_mut().next() else {
+                return Poll::Fail("no window".into());
+            };
+            win.navigate_display(core, id, "velocity://settings", true, false);
+            test.extension_since = None;
+            test.extension_phase = 3;
+            Poll::Pending
+        }
+        // An internal page, loaded and talking to the host - and the
+        // toolbar, which has been there all along. Neither is marked.
+        3 => {
+            let Some(win) = app.windows.values().next() else {
+                return Poll::Fail("no window".into());
+            };
+            let connected = win
+                .token_of(crate::browser::window::ViewRole::Tab(id))
+                .is_some();
+            if url != "velocity://settings" || loading || !connected {
+                return Poll::Pending;
+            }
+            if test.extension_since.is_none() {
+                test.extension_since = Some(Instant::now());
+                let slot = test.extension_toolbar.clone();
+                win.chrome_view().eval_with_result("document.title", move |title| {
+                    if let Ok(mut slot) = slot.lock() {
+                        *slot = Some(title);
+                    }
+                });
+            }
+            // Longer than it took the extension to mark the web page.
+            if !waited(test.extension_since, 2500) {
+                return Poll::Pending;
+            }
+            let Some(toolbar) = test.extension_toolbar.lock().ok().and_then(|slot| slot.clone())
+            else {
+                return Poll::Pending;
+            };
+            for (what, text) in [("the internal page", &title), ("the toolbar", &toolbar)] {
+                if text.contains(EXTENSION_MARK) || text.contains(EXTENSION_INJECTED_MARK) {
+                    return Poll::Fail(format!(
+                        "the extension reached {what}: its title is {text:?}"
+                    ));
+                }
+            }
+            if title.is_empty() {
+                return Poll::Fail("the internal page has no title to judge by".into());
+            }
+            let slot = test.extension_report.clone();
+            let disabled = extension.clone();
+            app.core.db_then(
+                move |conn| store::set_enabled(conn, &disabled, false),
+                move |app, _| sync(app, slot),
+            );
+            test.extension_phase = 4;
+            Poll::Pending
+        }
+        // Disabled: a web page stays as its site sent it.
+        4 => match verdict(report) {
+            Err(err) => Poll::Fail(err),
+            Ok(None) => Poll::Pending,
+            Ok(Some(Some(false))) => {
+                let core = &mut app.core;
+                let Some(win) = app.windows.values_mut().next() else {
+                    return Poll::Fail("no window".into());
+                };
+                win.navigate_display(core, id, &plain_page, true, false);
+                test.extension_since = None;
+                test.extension_phase = 5;
+                Poll::Pending
+            }
+            Ok(Some(state)) => Poll::Fail(format!(
+                "after disabling, the engine has the extension as {state:?} (expected: there, not running)"
+            )),
+        },
+        5 => {
+            if url != plain_page || loading || !title.starts_with("Velocity Test Page 2") {
+                return Poll::Pending;
+            }
+            if !waited(test.extension_since, 2000) {
+                test.extension_since.get_or_insert_with(Instant::now);
+                return Poll::Pending;
+            }
+            if title != "Velocity Test Page 2" {
+                return Poll::Fail(format!(
+                    "a disabled extension still marked a page: its title is {title:?}"
+                ));
+            }
+            let slot = test.extension_report.clone();
+            let removed = extension.clone();
+            app.core.db_then(
+                move |conn| store::remove(conn, &root, &removed),
+                move |app, _| sync(app, slot),
+            );
+            test.extension_phase = 6;
+            Poll::Pending
+        }
+        // Removed: the engine has it no more.
+        _ => match verdict(report) {
+            Err(err) => Poll::Fail(err),
+            Ok(None) => Poll::Pending,
+            Ok(Some(None)) => {
+                let _ = std::fs::remove_dir_all(&folder);
+                let asked = if test.extension_injected {
+                    "a script it asked the engine to run in the tab ran there too"
+                } else {
+                    "a script it asked the engine to run in the tab did not run (this engine does not offer that to extensions here)"
+                };
+                Poll::Pass(format!(
+                    "an extension given every website was installed while the browser ran and marked a web page with its content script; {asked}; neither reached an internal page or the toolbar; disabled, it left pages alone; removed, the engine had it no more"
+                ))
+            }
+            Ok(Some(Some(_))) => Poll::Fail("the engine still has the removed extension".into()),
+        },
     }
 }
 

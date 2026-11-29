@@ -191,8 +191,11 @@ jobs:
             $report = Join-Path $env:RUNNER_TEMP "selftest-$label.json"
             if ($hidden) { $env:VELOCITY_STARTUP_HIDDEN = '1' }
             else { Remove-Item Env:VELOCITY_STARTUP_HIDDEN -ErrorAction SilentlyContinue }
+            # With extensions allowed in the engine, so that the step about
+            # them runs. The installed copy below is tested without: that is
+            # how the browser starts when no extension is installed.
             $process = Start-Process -FilePath .\target\release\velocity.exe `
-              -ArgumentList '--user-data-dir', $data, '--self-test', $report, '--log-level', 'debug' `
+              -ArgumentList '--user-data-dir', $data, '--self-test', $report, '--log-level', 'debug', '--allow-extensions' `
               -PassThru
             # The browser's own watchdog ends a stuck run after 150 s.
             $finished = $process.WaitForExit(200000)

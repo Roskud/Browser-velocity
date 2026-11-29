@@ -158,6 +158,15 @@ pub struct Core {
     pub migration: crate::migration::SourceRegistry,
     /// An import from another browser is under way.
     pub migration_running: bool,
+    /// The web engine runs with extensions allowed: an extension was
+    /// enabled when the browser started, or the command line asked. It
+    /// cannot be changed while the engine runs.
+    pub extensions_allowed: bool,
+    /// What the engine would not do with an extension at the last time it
+    /// was told what to run, by identifier, in its own words.
+    pub extension_problems: HashMap<String, String>,
+    /// The installed extensions as the engines should have them.
+    pub extensions_wanted: Vec<crate::extensions::store::Wanted>,
 }
 
 /// Maximum number of favicons kept in memory.
@@ -218,6 +227,9 @@ impl Core {
             migration_roots: crate::migration::Roots::of_this_user(),
             migration: crate::migration::SourceRegistry::default(),
             migration_running: false,
+            extensions_allowed: false,
+            extension_problems: HashMap::new(),
+            extensions_wanted: Vec::new(),
         }
     }
 
@@ -449,8 +461,18 @@ impl Core {
         );
         self.contexts.insert(
             name.to_string(),
-            NetContext::new(name, data_dir, browser_args, gateway_port),
+            NetContext::new(
+                name,
+                data_dir,
+                browser_args,
+                gateway_port,
+                self.extensions_allowed,
+            ),
         );
+        if self.extensions_allowed {
+            // Carried out when the first view of the context is created.
+            self.plan_extensions(name, None);
+        }
         Ok(())
     }
 

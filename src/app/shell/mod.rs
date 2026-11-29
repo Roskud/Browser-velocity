@@ -1285,7 +1285,8 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
     // A copy of another browser's database that an import did not get to
     // remove (a crash, the power) does not stay.
     crate::migration::remove_leftover_copies(profile_paths.dir());
-    let startup = db.call(|conn| {
+    let extensions_root = crate::extensions::store::root_of(profile_paths.dir());
+    let startup = db.call(move |conn| {
         let settings = Settings::load(conn)?;
         let last_session = session::rotate_at_startup(conn)?;
         downloads::mark_stale_interrupted(conn)?;
@@ -1293,9 +1294,13 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
         // what was downloaded in them (the files stay).
         downloads::forget_private(conn, true)?;
         let closed = session::load_closed_tabs(conn)?;
-        Ok((settings, last_session, closed))
+        // Versions of extensions that were replaced, and extensions that
+        // were removed while the engine still held their files.
+        crate::extensions::store::collect_garbage(conn, &extensions_root)?;
+        let extensions = crate::extensions::store::wanted(conn, &extensions_root)?;
+        Ok((settings, last_session, closed, extensions))
     });
-    let (settings, last_session, closed_tabs) = match startup {
+    let (settings, last_session, closed_tabs, extensions) = match startup {
         Ok(values) => values,
         Err(err) => return fatal(&format!("Cannot read the profile: {err}")),
     };
@@ -1312,6 +1317,11 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
         settings,
         metrics,
     );
+    // Decided once: the engine cannot be told later. Without an extension
+    // that should run, the engine does not accept or load any.
+    core.extensions_allowed =
+        extensions.iter().any(|extension| extension.enabled) || core.args.allow_extensions;
+    core.extensions_wanted = extensions;
     core.start_services();
     core.sweep_proxy_stores();
     let mut app = App::new(core, instance, last_session);

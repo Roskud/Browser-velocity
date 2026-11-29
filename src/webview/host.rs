@@ -136,6 +136,11 @@ pub struct NetContext {
     pub gateway_port: Option<u16>,
     /// Number of tab views that currently live in this context.
     live: Rc<Cell<usize>>,
+    /// The engine of this context is started with extensions allowed.
+    pub extensions: bool,
+    /// What the engine should run for extensions, waiting for a view of
+    /// this context through which it can be told.
+    extension_plan: Option<ExtensionPlan>,
     #[cfg(windows)]
     pub(super) environment:
         Option<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment>,
@@ -149,8 +154,11 @@ impl NetContext {
         data_dir: PathBuf,
         browser_args: String,
         gateway_port: Option<u16>,
+        extensions: bool,
     ) -> NetContext {
         NetContext {
+            extensions,
+            extension_plan: None,
             name: name.to_string(),
             #[cfg(not(windows))]
             web_context: wry::WebContext::new(Some(data_dir.clone())),
@@ -230,6 +238,55 @@ fn protocol_response(bundle: Bundle, request: &Request<Vec<u8>>) -> Response<Cow
     })
 }
 
+/// The extensions the engine of a context should have (see
+/// `crate::extensions`), and who to tell what it made of them.
+pub struct ExtensionPlan {
+    pub wanted: Vec<crate::extensions::store::Wanted>,
+    /// Identifiers to install again although the engine has them: their
+    /// files are new.
+    pub renew: Vec<String>,
+    /// Called once, from inside the engine's message handling: it must only
+    /// pass the report on.
+    pub done: Box<dyn FnOnce(crate::extensions::EngineReport)>,
+}
+
+impl NetContext {
+    /// Leaves a plan for the engine of this context. It is carried out
+    /// through the next view created in the context, or through one that is
+    /// there ([`ContentView::apply_extension_plan`]); a plan left before
+    /// that replaces the one before it, which is told so.
+    pub fn plan_extensions(&mut self, plan: ExtensionPlan) {
+        if let Some(previous) = self.extension_plan.replace(plan) {
+            (previous.done)(crate::extensions::EngineReport {
+                unavailable: Some("replaced by a newer plan".into()),
+                ..Default::default()
+            });
+        }
+    }
+
+    /// Carries out the waiting plan through `webview`, if there is one.
+    fn apply_extension_plan(&mut self, webview: &WebView) {
+        let Some(plan) = self.extension_plan.take() else {
+            return;
+        };
+        #[cfg(windows)]
+        {
+            if self.extensions {
+                return super::win::sync_extensions(webview, plan);
+            }
+        }
+        let _ = webview;
+        (plan.done)(crate::extensions::EngineReport {
+            unavailable: Some(if cfg!(windows) {
+                "extensions are not allowed in this run of the engine".into()
+            } else {
+                "extensions need the WebView2 engine".into()
+            }),
+            ..Default::default()
+        });
+    }
+}
+
 /// Which protocols a view serves (Windows registers them per WebView).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ViewClass {
@@ -279,7 +336,13 @@ fn create_view(
             Ok(webview)
         };
         if let Some(environment) = context.environment.clone() {
-            return build(environment);
+            let webview = build(environment)?;
+            // A private view has a profile of its own, in which extensions
+            // do not run: the plan is for the context's ordinary profile.
+            if !private {
+                context.apply_extension_plan(&webview);
+            }
+            return Ok(webview);
         }
         std::fs::create_dir_all(&context.data_dir)
             .map_err(|e| HostError::Platform(e.to_string()))?;
@@ -296,11 +359,16 @@ fn create_view(
             match super::win::create_environment(
                 &context.data_dir,
                 &context.browser_args,
+                context.extensions,
                 remaining,
             ) {
                 Ok(environment) => {
                     context.environment = Some(environment.clone());
-                    return build(environment);
+                    let webview = build(environment)?;
+                    if !private {
+                        context.apply_extension_plan(&webview);
+                    }
+                    return Ok(webview);
                 }
                 Err(err) => {
                     tracing::warn!(attempt, %err, context = %context.name, "WebView2 environment not ready");
@@ -515,6 +583,19 @@ impl UiView {
         if let Err(err) = self.webview.evaluate_script(script) {
             tracing::debug!(%err, "UI script evaluation failed");
         }
+    }
+
+    /// Evaluates script and passes the JSON result to `done`.
+    pub fn eval_with_result(&self, script: &str, done: impl Fn(String) + Send + 'static) {
+        if let Err(err) = self.webview.evaluate_script_with_callback(script, done) {
+            tracing::debug!(%err, "UI script evaluation failed");
+        }
+    }
+
+    /// Tells the engine of `context` (which this view lives in) the plan
+    /// that waits there.
+    pub fn apply_extension_plan(&self, context: &mut NetContext) {
+        context.apply_extension_plan(&self.webview);
     }
 
     /// Loads a document of the UI bundle (with its query) in place of the
@@ -962,6 +1043,12 @@ fn attach_basic_downloads<'a>(
 }
 
 impl ContentView {
+    /// Tells the engine of `context` (which this view lives in) the plan
+    /// that waits there.
+    pub fn apply_extension_plan(&self, context: &mut NetContext) {
+        context.apply_extension_plan(&self.webview);
+    }
+
     /// Navigates as the browser (address bar, bookmark, restore...). The
     /// navigation policy lets such navigations reach internal pages and files.
     pub fn navigate(&self, platform_url: &str) {

@@ -11,6 +11,7 @@ pub mod app;
 pub mod bookmarks;
 pub mod browser;
 pub mod downloads;
+pub mod extensions;
 pub mod history;
 pub mod migration;
 pub mod navigation;

@@ -1,0 +1,417 @@
+//! What an extension asks to be allowed, weighed before it is installed.
+//!
+//! The user is told what the extension could do - in their own words, by
+//! the page that asks them - and a few things are not on offer at all:
+//! above all, an extension that asks to manage the proxy settings is not
+//! installed, because the route of the traffic is what this browser answers
+//! for, and the engine lets an extension's proxy settings take precedence
+//! over the browser's.
+
+use serde::Serialize;
+
+use super::manifest::{Kind, Manifest};
+
+/// Which sites an extension can read and change.
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
+#[serde(tag = "kind", content = "hosts", rename_all = "snake_case")]
+pub enum SiteAccess {
+    None,
+    /// The hosts named by its patterns (`*.example.com`, `mail.example`).
+    Listed(Vec<String>),
+    All,
+}
+
+/// Why an extension is not installed. The page has the words.
+#[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum Blocker {
+    /// Asks to manage the proxy settings.
+    ProxyPermission,
+    /// A packaged or hosted app, not an extension.
+    App,
+    /// A theme for another browser.
+    Theme,
+    /// A manifest version the engine never ran, or does not know yet.
+    ManifestVersion,
+}
+
+/// The judgement of a manifest.
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct Assessment {
+    /// Not empty: the extension is not installed.
+    pub blockers: Vec<Blocker>,
+    pub sites: SiteAccess,
+    /// It can also read local files opened in the browser.
+    pub files: bool,
+    /// What else it could do: codes the page explains, the gravest first.
+    pub warnings: Vec<&'static str>,
+    /// Permissions that need no warning, or that are not known here.
+    pub other: Vec<String>,
+    /// What it may ask for while running, as the manifest lists it.
+    pub optional: Vec<String>,
+    /// A manifest of version 2: current engines may refuse to run it.
+    pub old_manifest: bool,
+    /// It wants to replace pages of the browser, which this browser does
+    /// not let it.
+    pub overrides_pages: bool,
+}
+
+/// Permissions that are worth a warning, the gravest first, and the code of
+/// the warning. Several permissions can share a warning.
+const WARNINGS: &[(&str, &str)] = &[
+    ("debugger", "debugger"),
+    ("nativeMessaging", "native_messaging"),
+    ("desktopCapture", "capture"),
+    ("tabCapture", "capture"),
+    ("pageCapture", "capture"),
+    ("contentSettings", "content_settings"),
+    ("privacy", "privacy"),
+    ("management", "management"),
+    ("webRequest", "web_request"),
+    ("webRequestBlocking", "web_request"),
+    ("declarativeNetRequest", "web_request"),
+    ("declarativeNetRequestWithHostAccess", "web_request"),
+    ("declarativeNetRequestFeedback", "web_request"),
+    ("declarativeWebRequest", "web_request"),
+    ("cookies", "cookies"),
+    ("history", "history"),
+    ("browsingData", "browsing_data"),
+    ("tabs", "tabs"),
+    ("webNavigation", "tabs"),
+    ("activeTab", "active_tab"),
+    ("scripting", "scripting"),
+    ("userScripts", "scripting"),
+    ("downloads", "downloads"),
+    ("downloads.open", "downloads"),
+    ("clipboardRead", "clipboard"),
+    ("bookmarks", "bookmarks"),
+    ("topSites", "history"),
+    ("sessions", "history"),
+    ("geolocation", "geolocation"),
+    ("identity", "identity"),
+    ("identity.email", "identity"),
+];
+
+/// Permissions that are refused outright.
+const REFUSED: &[&str] = &["proxy"];
+
+/// The host of a match pattern as it is shown, or what the pattern stands
+/// for if it is not about one host.
+enum Pattern {
+    AllSites,
+    Files,
+    Host(String),
+    /// Not a pattern of sites at all (a `chrome://` page, something
+    /// unreadable): nothing to warn about.
+    Other,
+}
+
+fn read_pattern(pattern: &str) -> Pattern {
+    if pattern == "<all_urls>" {
+        return Pattern::AllSites;
+    }
+    let Some((scheme, rest)) = pattern.split_once("://") else {
+        return Pattern::Other;
+    };
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme == "file" {
+        return Pattern::Files;
+    }
+    if !matches!(
+        scheme.as_str(),
+        "*" | "http" | "https" | "ws" | "wss" | "ftp"
+    ) {
+        return Pattern::Other;
+    }
+    let host = rest.split('/').next().unwrap_or("").to_ascii_lowercase();
+    // A port does not narrow down whose site it is.
+    let host = match host.rsplit_once(':') {
+        Some((name, port)) if port.bytes().all(|b| b.is_ascii_digit() || b == b'*') => name,
+        _ => &host,
+    };
+    match host {
+        "" => Pattern::Other,
+        "*" => Pattern::AllSites,
+        // Every site under a top-level domain is as good as every site.
+        _ if host
+            .strip_prefix("*.")
+            .is_some_and(|tld| !tld.contains('.')) =>
+        {
+            Pattern::AllSites
+        }
+        _ if host.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '*' | '_' | '[' | ']' | ':')
+        }) =>
+        {
+            Pattern::Host(host.to_string())
+        }
+        _ => Pattern::Other,
+    }
+}
+
+/// Most hosts listed by name; an extension that names more is told to have
+/// access to many sites, which the count says.
+pub const MAX_LISTED_HOSTS: usize = 200;
+
+/// Weighs a manifest.
+pub fn assess(manifest: &Manifest) -> Assessment {
+    let mut blockers = Vec::new();
+    match manifest.kind {
+        Kind::App => blockers.push(Blocker::App),
+        Kind::Theme => blockers.push(Blocker::Theme),
+        Kind::Extension => {}
+    }
+    if !(2..=3).contains(&manifest.manifest_version) {
+        blockers.push(Blocker::ManifestVersion);
+    }
+    // What it may ask for later counts like what it asks for now: there is
+    // nobody to ask the user then.
+    let asked = manifest
+        .permissions
+        .iter()
+        .chain(&manifest.optional_permissions);
+    if asked
+        .clone()
+        .any(|permission| REFUSED.contains(&permission.as_str()))
+    {
+        blockers.push(Blocker::ProxyPermission);
+    }
+    blockers.sort();
+    blockers.dedup();
+
+    let mut all_sites = false;
+    let mut files = false;
+    let mut hosts: Vec<String> = Vec::new();
+    for pattern in &manifest.hosts {
+        match read_pattern(pattern) {
+            Pattern::AllSites => all_sites = true,
+            Pattern::Files => files = true,
+            Pattern::Host(host) => hosts.push(host),
+            Pattern::Other => {}
+        }
+    }
+    hosts.sort();
+    hosts.dedup();
+    hosts.truncate(MAX_LISTED_HOSTS);
+    let sites = if all_sites {
+        SiteAccess::All
+    } else if hosts.is_empty() {
+        SiteAccess::None
+    } else {
+        SiteAccess::Listed(hosts)
+    };
+
+    let mut warnings: Vec<&'static str> = Vec::new();
+    let mut other = Vec::new();
+    for permission in &manifest.permissions {
+        if REFUSED.contains(&permission.as_str()) {
+            continue;
+        }
+        match WARNINGS.iter().find(|(name, _)| name == permission) {
+            Some((_, code)) => warnings.push(code),
+            None => other.push(permission.clone()),
+        }
+    }
+    // In the order of the table: the gravest first.
+    let rank = |code: &&'static str| WARNINGS.iter().position(|(_, known)| known == code);
+    warnings.sort_by_key(rank);
+    warnings.dedup();
+
+    let mut optional: Vec<String> = manifest
+        .optional_permissions
+        .iter()
+        .chain(&manifest.optional_hosts)
+        .cloned()
+        .collect();
+    optional.sort();
+    optional.dedup();
+    optional.truncate(MAX_LISTED_HOSTS);
+
+    Assessment {
+        blockers,
+        sites,
+        files,
+        warnings,
+        other,
+        optional,
+        old_manifest: manifest.manifest_version == 2,
+        overrides_pages: manifest.overrides_pages,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn manifest(json: serde_json::Value) -> Manifest {
+        let mut document = serde_json::json!({
+            "manifest_version": 3, "name": "x", "version": "1",
+        });
+        for (key, value) in json.as_object().unwrap() {
+            document[key] = value.clone();
+        }
+        Manifest::parse(document.to_string().as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn an_extension_that_asks_for_little() {
+        let assessment = assess(&manifest(serde_json::json!({
+            "permissions": ["storage", "alarms", "contextMenus"],
+        })));
+        assert_eq!(
+            assessment,
+            Assessment {
+                blockers: vec![],
+                sites: SiteAccess::None,
+                files: false,
+                warnings: vec![],
+                other: vec!["alarms".into(), "contextMenus".into(), "storage".into()],
+                optional: vec![],
+                old_manifest: false,
+                overrides_pages: false,
+            }
+        );
+    }
+
+    #[test]
+    fn sites_are_named_or_counted_as_all() {
+        let sites = |hosts: &[&str]| {
+            assess(&manifest(serde_json::json!({ "host_permissions": hosts }))).sites
+        };
+        for all in [
+            &["<all_urls>"][..],
+            &["*://*/*"],
+            &["https://*/*"],
+            &["http://*/*", "https://mail.example/*"],
+            &["https://*:8443/*"],
+            &["*://*.com/*"],
+            &["wss://*/*"],
+        ] {
+            assert_eq!(sites(all), SiteAccess::All, "{all:?}");
+        }
+        assert_eq!(
+            sites(&[
+                "https://*.Example.com/*",
+                "https://mail.example:8443/inbox/*",
+                "*://mail.example/*",
+                "chrome://favicon/*",
+                "nonsense",
+                "https:///path",
+            ]),
+            SiteAccess::Listed(vec!["*.example.com".into(), "mail.example".into()])
+        );
+        assert_eq!(sites(&[]), SiteAccess::None);
+        assert_eq!(sites(&["chrome://extensions/*"]), SiteAccess::None);
+        // Content scripts name sites as well; local files are told apart.
+        let assessment = assess(&manifest(serde_json::json!({
+            "content_scripts": [{ "matches": ["https://docs.example/*", "file:///*"] }],
+        })));
+        assert_eq!(
+            assessment.sites,
+            SiteAccess::Listed(vec!["docs.example".into()])
+        );
+        assert!(assessment.files);
+        // More sites than are worth naming.
+        let many: Vec<String> = (0..MAX_LISTED_HOSTS + 50)
+            .map(|index| format!("https://site{index}.example/*"))
+            .collect();
+        let SiteAccess::Listed(listed) =
+            assess(&manifest(serde_json::json!({ "host_permissions": many }))).sites
+        else {
+            panic!("listed");
+        };
+        assert_eq!(listed.len(), MAX_LISTED_HOSTS);
+    }
+
+    #[test]
+    fn warnings_come_the_gravest_first_and_once() {
+        let assessment = assess(&manifest(serde_json::json!({
+            "permissions": [
+                "tabs", "cookies", "webNavigation", "storage", "declarativeNetRequest",
+                "webRequest", "debugger", "somethingNew", "nativeMessaging", "privacy",
+            ],
+            "optional_permissions": ["history", "bookmarks"],
+            "optional_host_permissions": ["https://*/*"],
+        })));
+        assert_eq!(
+            assessment.warnings,
+            [
+                "debugger",
+                "native_messaging",
+                "privacy",
+                "web_request",
+                "cookies",
+                "tabs"
+            ]
+        );
+        assert_eq!(assessment.other, ["somethingNew", "storage"]);
+        assert_eq!(assessment.optional, ["bookmarks", "history", "https://*/*"]);
+        assert!(assessment.blockers.is_empty());
+    }
+
+    #[test]
+    fn an_extension_that_would_manage_the_proxy_is_not_installed() {
+        for placement in ["permissions", "optional_permissions"] {
+            let assessment = assess(&manifest(serde_json::json!({
+                placement: ["storage", "proxy"],
+            })));
+            assert_eq!(
+                assessment.blockers,
+                [Blocker::ProxyPermission],
+                "{placement}"
+            );
+            // Refused, not merely warned about.
+            assert!(!assessment.other.contains(&"proxy".to_string()));
+        }
+        // In a manifest of version 2, among the sites.
+        let assessment = assess(&manifest(serde_json::json!({
+            "manifest_version": 2,
+            "permissions": ["proxy", "<all_urls>"],
+        })));
+        assert_eq!(assessment.blockers, [Blocker::ProxyPermission]);
+        assert!(assessment.old_manifest);
+        assert_eq!(assessment.sites, SiteAccess::All);
+    }
+
+    #[test]
+    fn what_is_not_an_extension_is_not_installed() {
+        let blockers = |json: serde_json::Value| assess(&manifest(json)).blockers;
+        assert_eq!(
+            blockers(serde_json::json!({ "theme": {} })),
+            [Blocker::Theme]
+        );
+        assert_eq!(
+            blockers(serde_json::json!({ "manifest_version": 2, "app": { "launch": {} } })),
+            [Blocker::App]
+        );
+        assert_eq!(
+            blockers(serde_json::json!({ "manifest_version": 1 })),
+            [Blocker::ManifestVersion]
+        );
+        assert_eq!(
+            blockers(serde_json::json!({ "manifest_version": 4, "permissions": ["proxy"] })),
+            [Blocker::ProxyPermission, Blocker::ManifestVersion]
+        );
+        let assessment = assess(&manifest(serde_json::json!({
+            "chrome_url_overrides": { "newtab": "x.html" },
+        })));
+        assert!(assessment.overrides_pages && assessment.blockers.is_empty());
+    }
+
+    #[test]
+    fn the_judgement_is_told_to_the_page_in_words_it_knows() {
+        let assessment = assess(&manifest(serde_json::json!({
+            "permissions": ["tabs", "proxy"],
+            "host_permissions": ["https://mail.example/*"],
+        })));
+        let value = serde_json::to_value(&assessment).unwrap();
+        assert_eq!(value["blockers"], serde_json::json!(["proxy_permission"]));
+        assert_eq!(
+            value["sites"],
+            serde_json::json!({ "kind": "listed", "hosts": ["mail.example"] })
+        );
+        assert_eq!(value["warnings"], serde_json::json!(["tabs"]));
+        let all = serde_json::to_value(SiteAccess::All).unwrap();
+        assert_eq!(all, serde_json::json!({ "kind": "all" }));
+    }
+}

@@ -18,6 +18,8 @@ OPTIONS:
     --diagnose              Print environment diagnostics and exit
     --self-test <FILE>      Run the built-in end-to-end checks, write a JSON
                             report to FILE and exit (non-zero on failure)
+    --allow-extensions      Start the web engine with extensions allowed even
+                            if none is installed yet
     --version               Print the version and exit
     --help                  Print this help and exit
 ";
@@ -33,6 +35,9 @@ pub struct Args {
     pub log_level: Option<String>,
     pub diagnose: bool,
     pub self_test: Option<PathBuf>,
+    /// Start the web engine with extensions allowed although none is
+    /// installed (so that one can be installed without a restart).
+    pub allow_extensions: bool,
     pub version: bool,
     pub help: bool,
     /// Set by the browser when it relaunches itself: wait for this process id
@@ -95,6 +100,7 @@ impl Args {
                 "--new-window" => out.new_window = true,
                 "--native-frame" => out.native_frame = true,
                 "--diagnose" => out.diagnose = true,
+                "--allow-extensions" => out.allow_extensions = true,
                 "--version" => out.version = true,
                 "--help" => out.help = true,
                 _ => return Err(ArgsError::UnknownOption(key)),
@@ -111,6 +117,16 @@ mod tests {
     #[test]
     fn empty() {
         assert_eq!(Args::parse(Vec::<String>::new()).unwrap(), Args::default());
+    }
+
+    #[test]
+    fn extensions_can_be_allowed_from_the_command_line() {
+        assert!(!Args::parse(["--private"]).unwrap().allow_extensions);
+        assert!(
+            Args::parse(["--allow-extensions"])
+                .unwrap()
+                .allow_extensions
+        );
     }
 
     #[test]

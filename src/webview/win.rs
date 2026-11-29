@@ -154,6 +154,7 @@ pub(crate) fn pump_until<T>(rx: &std::sync::mpsc::Receiver<T>, timeout: Duration
 pub fn create_environment(
     data_dir: &Path,
     browser_args: &str,
+    extensions: bool,
     timeout: Duration,
 ) -> std::result::Result<ICoreWebView2Environment, String> {
     let started = Instant::now();
@@ -186,7 +187,9 @@ pub fn create_environment(
     // SAFETY: setters on an options object owned by this function.
     unsafe {
         options.set_additional_browser_arguments(browser_args.to_string());
-        options.set_are_browser_extensions_enabled(false);
+        // Off unless the profile has an extension to run: the engine then
+        // neither loads nor accepts any.
+        options.set_are_browser_extensions_enabled(extensions);
         options.set_scheme_registrations(schemes);
     }
     let handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
@@ -1591,6 +1594,229 @@ fn attach_blocking(webview: &WebView, shared: Rc<ContentShared>, sink: ViewSink)
             })),
             &mut token,
         )
+    }
+}
+
+/// Counts the engine's answers still awaited by [`sync_extensions`] and
+/// hands the report over when the last one is in.
+struct ExtensionSync {
+    pending: Cell<usize>,
+    report: RefCell<crate::extensions::EngineReport>,
+    done: RefCell<Option<ExtensionsDone>>,
+}
+
+type ExtensionsDone = Box<dyn FnOnce(crate::extensions::EngineReport)>;
+
+impl ExtensionSync {
+    fn begin(&self) {
+        self.pending.set(self.pending.get() + 1);
+    }
+
+    fn end(&self) {
+        let left = self.pending.get().saturating_sub(1);
+        self.pending.set(left);
+        if left == 0 {
+            if let Some(done) = self.done.borrow_mut().take() {
+                done(std::mem::take(&mut *self.report.borrow_mut()));
+            }
+        }
+    }
+
+    fn present(&self, id: &str, enabled: bool) {
+        self.report
+            .borrow_mut()
+            .present
+            .push((id.to_string(), enabled));
+    }
+
+    fn refused(&self, id: &str, err: &windows::core::Error) {
+        self.report.borrow_mut().refused.push((
+            id.to_string(),
+            format!("{} ({:#010x})", err.message(), err.code().0),
+        ));
+    }
+}
+
+/// Brings the extensions of the profile behind `webview` in line with the
+/// plan: installs what is wanted and missing (or named in `renew`), removes
+/// what is there and not wanted, and enables or disables the rest. The
+/// plan's `done` is called once, with what the engine made of it.
+pub fn sync_extensions(webview: &WebView, plan: super::host::ExtensionPlan) {
+    let super::host::ExtensionPlan {
+        wanted,
+        renew,
+        done,
+    } = plan;
+    let sync = Rc::new(ExtensionSync {
+        pending: Cell::new(1),
+        report: RefCell::new(crate::extensions::EngineReport::default()),
+        done: RefCell::new(Some(done)),
+    });
+    let unavailable = |sync: &ExtensionSync, why: String| {
+        sync.report.borrow_mut().unavailable = Some(why);
+        sync.end();
+    };
+    // SAFETY: interface queries on a live WebView.
+    let profile = unsafe {
+        webview
+            .webview()
+            .cast::<ICoreWebView2_13>()
+            .and_then(|core| core.Profile())
+            .and_then(|profile| profile.cast::<ICoreWebView2Profile7>())
+    };
+    let profile = match profile {
+        Ok(profile) => profile,
+        Err(err) => {
+            return unavailable(
+                &sync,
+                format!("this version of the engine has no extensions ({err})"),
+            )
+        }
+    };
+    let listed = sync.clone();
+    let adder = profile.clone();
+    let handler =
+        ProfileGetBrowserExtensionsCompletedHandler::create(Box::new(move |result, list| {
+            let sync = listed;
+            let list = match (result, list) {
+                (Ok(()), Some(list)) => list,
+                (Err(err), _) => {
+                    sync.report.borrow_mut().unavailable = Some(err.message());
+                    sync.end();
+                    return Ok(());
+                }
+                (Ok(()), None) => {
+                    sync.report.borrow_mut().unavailable = Some("the engine listed nothing".into());
+                    sync.end();
+                    return Ok(());
+                }
+            };
+            let mut have: Vec<(String, bool, ICoreWebView2BrowserExtension)> = Vec::new();
+            let mut count = 0u32;
+            // SAFETY: reading a list the engine handed to this callback.
+            unsafe {
+                list.Count(&mut count)?;
+                for index in 0..count {
+                    let extension = list.GetValueAtIndex(index)?;
+                    let id = com_string(|v| extension.Id(v));
+                    let enabled = com_bool(|v| extension.IsEnabled(v));
+                    have.push((id, enabled, extension));
+                }
+            }
+            // What is there and not wanted goes.
+            for (id, _, extension) in &have {
+                if wanted.iter().any(|wanted| wanted.id == *id) {
+                    continue;
+                }
+                let (removing, id) = (sync.clone(), id.clone());
+                sync.begin();
+                let on_removed = BrowserExtensionRemoveCompletedHandler::create(Box::new({
+                    let id = id.clone();
+                    move |result| {
+                        match result {
+                            Ok(()) => removing.report.borrow_mut().removed.push(id),
+                            Err(err) => removing.refused(&id, &err),
+                        }
+                        removing.end();
+                        Ok(())
+                    }
+                }));
+                // SAFETY: a call on an extension object of the list.
+                if let Err(err) = unsafe { extension.Remove(&on_removed) } {
+                    sync.refused(&id, &err);
+                    sync.end();
+                }
+            }
+            for wanted in wanted {
+                let existing = have
+                    .iter()
+                    .find(|(id, ..)| *id == wanted.id)
+                    .filter(|_| !renew.contains(&wanted.id));
+                if let Some((id, enabled, extension)) = existing {
+                    if *enabled == wanted.enabled {
+                        sync.present(id, *enabled);
+                        continue;
+                    }
+                    set_extension_enabled(&sync, extension, id, wanted.enabled);
+                    continue;
+                }
+                let adding = sync.clone();
+                sync.begin();
+                let (id, enabled) = (wanted.id.clone(), wanted.enabled);
+                let on_added = ProfileAddBrowserExtensionCompletedHandler::create(Box::new(
+                    move |result, extension| {
+                        match (result, extension) {
+                            (Ok(()), Some(extension)) => {
+                                let actual = com_string(|v| unsafe { extension.Id(v) });
+                                if actual != id {
+                                    // Not the extension that was asked for,
+                                    // whatever it is: it does not stay.
+                                    adding.report.borrow_mut().refused.push((
+                                        id.clone(),
+                                        format!("the engine gave it the identifier {actual}"),
+                                    ));
+                                    let nothing = BrowserExtensionRemoveCompletedHandler::create(
+                                        Box::new(|_| Ok(())),
+                                    );
+                                    // SAFETY: a call on the extension just added.
+                                    let _ = unsafe { extension.Remove(&nothing) };
+                                } else if enabled {
+                                    adding.present(&id, true);
+                                } else {
+                                    set_extension_enabled(&adding, &extension, &id, false);
+                                }
+                            }
+                            (Err(err), _) => adding.refused(&id, &err),
+                            (Ok(()), None) => adding
+                                .report
+                                .borrow_mut()
+                                .refused
+                                .push((id.clone(), "the engine returned no extension".into())),
+                        }
+                        adding.end();
+                        Ok(())
+                    },
+                ));
+                // SAFETY: a call on the profile of a live WebView; the path
+                // is a string owned for the duration of the call.
+                let asked = unsafe {
+                    adder.AddBrowserExtension(&HSTRING::from(wanted.path.as_os_str()), &on_added)
+                };
+                if let Err(err) = asked {
+                    sync.refused(&wanted.id, &err);
+                    sync.end();
+                }
+            }
+            sync.end();
+            Ok(())
+        }));
+    // SAFETY: a call on the profile of a live WebView.
+    if let Err(err) = unsafe { profile.GetBrowserExtensions(&handler) } {
+        unavailable(&sync, err.message());
+    }
+}
+
+/// Enables or disables an extension the engine has, and notes the outcome.
+fn set_extension_enabled(
+    sync: &Rc<ExtensionSync>,
+    extension: &ICoreWebView2BrowserExtension,
+    id: &str,
+    enabled: bool,
+) {
+    let (setting, owned) = (sync.clone(), id.to_string());
+    sync.begin();
+    let on_set = BrowserExtensionEnableCompletedHandler::create(Box::new(move |result| {
+        match result {
+            Ok(()) => setting.present(&owned, enabled),
+            Err(err) => setting.refused(&owned, &err),
+        }
+        setting.end();
+        Ok(())
+    }));
+    // SAFETY: a call on an extension object the engine handed out.
+    if let Err(err) = unsafe { extension.Enable(enabled, &on_set) } {
+        sync.refused(id, &err);
+        sync.end();
     }
 }
 

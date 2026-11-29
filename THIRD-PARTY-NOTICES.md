@@ -15,7 +15,7 @@ dependencies change.
 
 ## Rust crates
 
-162 crates. License expressions as declared by each crate:
+164 crates. License expressions as declared by each crate:
 
 - `MIT OR Apache-2.0`: 85
 - `Apache-2.0 OR MIT`: 21
@@ -25,17 +25,20 @@ dependencies change.
 - `BSD-3-Clause`: 3
 - `ISC`: 2
 - `(MIT OR Apache-2.0) AND Unicode-3.0`: 1
+- `0BSD OR MIT OR Apache-2.0`: 1
 - `Apache-2.0`: 1
 - `Apache-2.0 AND ISC`: 1
 - `Apache-2.0 AND MIT`: 1
 - `Apache-2.0 OR ISC OR MIT`: 1
 - `CC0-1.0 OR MIT-0 OR Apache-2.0`: 1
 - `MIT OR Apache-2.0 OR Zlib`: 1
+- `MIT OR Zlib OR Apache-2.0`: 1
 - `Unlicense OR MIT`: 1
 - `Zlib`: 1
 
 | Crate | Version | License | Source |
 | --- | --- | --- | --- |
+| adler2 | 2.0.1 | 0BSD OR MIT OR Apache-2.0 | https://github.com/oyvindln/adler2 |
 | autocfg | 1.5.1 | Apache-2.0 OR MIT | https://github.com/cuviper/autocfg |
 | base64 | 0.22.1 | MIT OR Apache-2.0 | https://github.com/marshallpierce/rust-base64 |
 | base64ct | 1.8.3 | Apache-2.0 OR MIT | https://github.com/RustCrypto/formats |
@@ -92,6 +95,7 @@ dependencies change.
 | lock_api | 0.4.14 | MIT OR Apache-2.0 | https://github.com/Amanieu/parking_lot |
 | log | 0.4.35 | MIT OR Apache-2.0 | https://github.com/rust-lang/log |
 | memchr | 2.8.3 | Unlicense OR MIT | https://github.com/BurntSushi/memchr |
+| miniz_oxide | 0.9.1 | MIT OR Zlib OR Apache-2.0 | https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide |
 | mio | 1.2.5 | MIT | https://github.com/tokio-rs/mio |
 | ml-kem | 0.3.4 | Apache-2.0 OR MIT | https://github.com/RustCrypto/KEMs |
 | module-lattice | 0.2.4 | Apache-2.0 OR MIT | https://github.com/RustCrypto/KEMs |

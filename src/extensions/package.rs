@@ -1,0 +1,812 @@
+//! An extension as it arrives: a `.crx` package, a ZIP archive or a folder.
+//!
+//! Whatever the form, the outcome is the same: the files of the extension
+//! held in memory under names that are safe to create, its manifest read
+//! and weighed, and its identifier known - proven by the package's
+//! signature where there is one. Nothing is written until the user has
+//! agreed to what the extension asks for ([`Package::write_to`]).
+
+use std::{
+    collections::HashSet,
+    fs,
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+};
+
+use base64::Engine;
+
+use super::{
+    crx::{self, CrxError},
+    id::id_of_key,
+    manifest::{message_from, Manifest, ManifestError},
+    permissions::{assess, Assessment},
+    zip::{Archive, Limits, ZipError},
+};
+
+/// The largest package file read.
+pub const MAX_PACKAGE_BYTES: u64 = 128 * 1024 * 1024;
+/// What an extension may unpack to.
+pub const LIMITS: Limits = Limits {
+    max_entries: 20_000,
+    max_total_bytes: 256 * 1024 * 1024,
+    max_file_bytes: 128 * 1024 * 1024,
+};
+/// Longest path of a file inside an extension, in characters. The
+/// directory an extension is installed into is deep already, and paths on
+/// Windows are not endless.
+const MAX_PATH_CHARS: usize = 180;
+/// Deepest nesting of folders read from a folder on disk.
+const MAX_FOLDER_DEPTH: usize = 24;
+/// The largest icon shown in the list of extensions.
+const MAX_ICON_BYTES: usize = 256 * 1024;
+
+#[derive(Debug, thiserror::Error)]
+pub enum PackageError {
+    #[error("the file is larger than a package may be")]
+    TooLarge,
+    #[error("the file could not be read ({0})")]
+    Unreadable(io::ErrorKind),
+    #[error(transparent)]
+    Crx(#[from] CrxError),
+    #[error(transparent)]
+    Zip(#[from] ZipError),
+    #[error(transparent)]
+    Manifest(#[from] ManifestError),
+    #[error("the package holds a file whose name cannot be used: {0}")]
+    BadName(String),
+    #[error("the package holds two files whose names differ only in case: {0}")]
+    DuplicateName(String),
+    #[error("the public key in the manifest is not valid base64")]
+    BadKey,
+}
+
+impl PackageError {
+    /// A stable name of the failure for the page, which has the words.
+    pub fn code(&self) -> &'static str {
+        match self {
+            PackageError::TooLarge | PackageError::Zip(ZipError::TooLarge(_)) => {
+                "extension_too_large"
+            }
+            PackageError::Zip(ZipError::TooManyEntries(_)) => "extension_too_large",
+            PackageError::Unreadable(_) => "extension_unreadable",
+            PackageError::Crx(CrxError::OldFormat) => "extension_old_package",
+            PackageError::Crx(CrxError::BadSignature | CrxError::NoDeveloperProof) => {
+                "extension_bad_signature"
+            }
+            PackageError::Crx(_) | PackageError::Zip(_) => "extension_damaged",
+            PackageError::Manifest(err) => err.code(),
+            PackageError::BadName(_) | PackageError::DuplicateName(_) => "extension_bad_name",
+            PackageError::BadKey => "extension_bad_manifest",
+        }
+    }
+}
+
+impl From<io::Error> for PackageError {
+    fn from(err: io::Error) -> Self {
+        PackageError::Unreadable(err.kind())
+    }
+}
+
+/// The form an extension arrived in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Origin {
+    Crx,
+    Zip,
+    Folder,
+}
+
+impl Origin {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Origin::Crx => "crx",
+            Origin::Zip => "zip",
+            Origin::Folder => "folder",
+        }
+    }
+}
+
+/// An extension read into memory, ready to be judged and installed.
+#[derive(Debug)]
+pub struct Package {
+    pub id: String,
+    pub origin: Origin,
+    /// The identifier is proven by the package's signature. Otherwise it is
+    /// what the manifest's own key gives, or one made up for a package
+    /// without a key.
+    pub verified: bool,
+    pub manifest: Manifest,
+    /// Name and description as text (messages of the extension resolved).
+    pub name: String,
+    pub description: String,
+    pub assessment: Assessment,
+    /// The icon for the list of extensions: a media type and the image.
+    pub icon: Option<(&'static str, Vec<u8>)>,
+    /// Files left out: the store's own bookkeeping, what operating systems
+    /// leave in folders, links.
+    pub left_out: usize,
+    pub total_bytes: u64,
+    /// The files as they will be written, `manifest.json` among them with
+    /// the key that fixes the identifier.
+    files: Vec<(String, Vec<u8>)>,
+}
+
+/// Names Windows reserves for devices, whatever follows a dot.
+fn is_reserved_device(component: &str) -> bool {
+    let stem = component
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || (stem.len() == 4
+        && (stem.starts_with("COM") || stem.starts_with("LPT"))
+        && stem.as_bytes()[3].is_ascii_digit())
+}
+
+/// A name from a package as a path that may be created under the directory
+/// of the extension, or `None` if it may not: nothing absolute, nothing
+/// that leads out, nothing Windows reads differently from how it is
+/// written.
+pub fn safe_path(name: &str) -> Option<String> {
+    if name.is_empty() || name.chars().count() > MAX_PATH_CHARS {
+        return None;
+    }
+    let mut components = Vec::new();
+    for component in name.split('/') {
+        if component.is_empty()
+            || component == "."
+            || component == ".."
+            || component.ends_with('.')
+            || component.ends_with(' ')
+            || component.starts_with(' ')
+            || is_reserved_device(component)
+            || component.chars().any(|c| {
+                c.is_control() || matches!(c, '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+            })
+        {
+            return None;
+        }
+        components.push(component);
+    }
+    Some(components.join("/"))
+}
+
+/// Files that are not part of an extension, wherever they lie: left by
+/// operating systems and version control.
+fn is_litter(path: &str) -> bool {
+    path.split('/').any(|component| {
+        matches!(
+            component,
+            "__MACOSX" | ".DS_Store" | "Thumbs.db" | "desktop.ini" | ".git" | ".svn" | ".hg"
+        )
+    })
+}
+
+/// Top-level names beginning with an underscore are the engine's. Two of
+/// them belong to an extension; the store's bookkeeping (`_metadata`) makes
+/// the engine refuse an unpacked extension, and anything else it refuses
+/// too.
+fn is_reserved_top_level(path: &str) -> bool {
+    let top = path.split('/').next().unwrap_or("");
+    top.starts_with('_') && !matches!(top, "_locales" | "_platform_specific")
+}
+
+fn icon_type(path: &str) -> Option<&'static str> {
+    let extension = path.rsplit_once('.')?.1.to_ascii_lowercase();
+    match extension.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        _ => None,
+    }
+}
+
+impl Package {
+    /// Reads a package file: a `.crx` (its signature is verified) or a ZIP
+    /// archive. `languages` are the languages its name is wanted in, best
+    /// first.
+    pub fn from_bytes(bytes: &[u8], languages: &[&str]) -> Result<Package, PackageError> {
+        if bytes.len() as u64 > MAX_PACKAGE_BYTES {
+            return Err(PackageError::TooLarge);
+        }
+        let (archive_bytes, proven) = if crx::looks_like_crx(bytes) {
+            let package = crx::open(bytes)?;
+            (package.archive, Some(package.public_key))
+        } else {
+            (bytes, None)
+        };
+        let archive = Archive::open(archive_bytes, LIMITS)?;
+        // An archive made by packing a folder rather than its content has
+        // everything one level down.
+        let has_manifest = |prefix: &str| {
+            archive
+                .entries()
+                .iter()
+                .any(|entry| entry.name.strip_prefix(prefix) == Some("manifest.json"))
+        };
+        let prefix = if has_manifest("") {
+            String::new()
+        } else {
+            let mut tops = archive
+                .entries()
+                .iter()
+                .filter(|entry| !is_litter(&entry.name))
+                .filter_map(|entry| entry.name.split_once('/').map(|(top, _)| top));
+            match tops.next() {
+                Some(top) if tops.all(|other| other == top) && has_manifest(&format!("{top}/")) => {
+                    format!("{top}/")
+                }
+                _ => return Err(ManifestError::Missing.into()),
+            }
+        };
+        let mut files = Vec::new();
+        let mut left_out = 0;
+        for entry in archive.entries() {
+            if entry.is_directory {
+                continue;
+            }
+            let Some(name) = entry.name.strip_prefix(&prefix) else {
+                left_out += 1;
+                continue;
+            };
+            if is_litter(name) || is_reserved_top_level(name) {
+                left_out += 1;
+                continue;
+            }
+            let path = safe_path(name).ok_or_else(|| PackageError::BadName(clip(name)))?;
+            files.push((path, archive.read(entry)?));
+        }
+        let origin = if proven.is_some() {
+            Origin::Crx
+        } else {
+            Origin::Zip
+        };
+        Package::assemble(files, left_out, origin, proven, languages)
+    }
+
+    /// Reads an unpacked extension from a folder. Links are not followed.
+    pub fn from_folder(folder: &Path, languages: &[&str]) -> Result<Package, PackageError> {
+        if !folder.join("manifest.json").is_file() {
+            return Err(ManifestError::Missing.into());
+        }
+        let mut files = Vec::new();
+        let mut left_out = 0;
+        let mut total = 0u64;
+        let mut pending: Vec<(PathBuf, String, usize)> =
+            vec![(folder.to_path_buf(), String::new(), 0)];
+        while let Some((dir, prefix, depth)) = pending.pop() {
+            let mut entries: Vec<_> = fs::read_dir(&dir)?.collect::<Result<_, _>>()?;
+            entries.sort_by_key(|entry| entry.file_name());
+            for entry in entries {
+                let kind = entry.file_type()?;
+                let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                    return Err(PackageError::BadName(clip(
+                        &entry.file_name().to_string_lossy(),
+                    )));
+                };
+                let relative = format!("{prefix}{name}");
+                if kind.is_symlink() || is_litter(&relative) || is_reserved_top_level(&relative) {
+                    left_out += 1;
+                    continue;
+                }
+                if kind.is_dir() {
+                    if depth + 1 > MAX_FOLDER_DEPTH {
+                        return Err(PackageError::BadName(clip(&relative)));
+                    }
+                    pending.push((entry.path(), format!("{relative}/"), depth + 1));
+                    continue;
+                }
+                if !kind.is_file() {
+                    left_out += 1;
+                    continue;
+                }
+                let path =
+                    safe_path(&relative).ok_or_else(|| PackageError::BadName(clip(&relative)))?;
+                if files.len() >= LIMITS.max_entries {
+                    return Err(ZipError::TooManyEntries(LIMITS.max_entries).into());
+                }
+                let content = read_limited(&entry.path(), LIMITS.max_file_bytes)?;
+                total += content.len() as u64;
+                if total > LIMITS.max_total_bytes {
+                    return Err(ZipError::TooLarge(LIMITS.max_total_bytes).into());
+                }
+                files.push((path, content));
+            }
+        }
+        Package::assemble(files, left_out, Origin::Folder, None, languages)
+    }
+
+    fn assemble(
+        mut files: Vec<(String, Vec<u8>)>,
+        left_out: usize,
+        origin: Origin,
+        proven_key: Option<Vec<u8>>,
+        languages: &[&str],
+    ) -> Result<Package, PackageError> {
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        // Windows would make one file of two names that differ in case.
+        let mut seen = HashSet::new();
+        for (path, _) in &files {
+            if !seen.insert(path.to_lowercase()) {
+                return Err(PackageError::DuplicateName(clip(path)));
+            }
+        }
+        let file = |path: &str| {
+            files
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(path))
+                .map(|(_, content)| content.as_slice())
+        };
+        let manifest = Manifest::parse(file("manifest.json").ok_or(ManifestError::Missing)?)?;
+
+        // The key that fixes the identifier: the one the signature proves,
+        // else the manifest's own, else one derived from the name - so that
+        // installing the same unsigned extension again replaces it.
+        let standard = base64::engine::general_purpose::STANDARD;
+        let (key_bytes, verified) = match (&proven_key, &manifest.key) {
+            (Some(key), _) => (key.clone(), true),
+            (None, Some(key)) => (
+                standard
+                    .decode(key.trim_end_matches('='))
+                    .or_else(|_| standard.decode(key))
+                    .or_else(|_| {
+                        base64::engine::general_purpose::STANDARD_NO_PAD
+                            .decode(key.trim_end_matches('='))
+                    })
+                    .map_err(|_| PackageError::BadKey)?,
+                false,
+            ),
+            (None, None) => {
+                let mut seed = b"velocity: an extension without a key\0".to_vec();
+                seed.extend_from_slice(manifest.name.as_bytes());
+                (
+                    ring::digest::digest(&ring::digest::SHA256, &seed)
+                        .as_ref()
+                        .to_vec(),
+                    false,
+                )
+            }
+        };
+        if key_bytes.is_empty() {
+            return Err(PackageError::BadKey);
+        }
+        let id = id_of_key(&key_bytes);
+        let key = standard.encode(&key_bytes);
+
+        let text = |raw: &str| match Manifest::message_key(raw) {
+            Some(message) => manifest
+                .locale_files(languages)
+                .iter()
+                .filter_map(|path| file(path))
+                .find_map(|messages| message_from(messages, message))
+                .unwrap_or_else(|| raw.to_string()),
+            None => raw.to_string(),
+        };
+        let name = text(&manifest.name);
+        let description = text(&manifest.description);
+        let icon = manifest.icon.as_deref().and_then(|path| {
+            let kind = icon_type(path)?;
+            let image = file(path)?;
+            (image.len() <= MAX_ICON_BYTES).then(|| (kind, image.to_vec()))
+        });
+        let assessment = assess(&manifest);
+
+        let rewritten = manifest.with_key(&key);
+        for (path, content) in &mut files {
+            if path.eq_ignore_ascii_case("manifest.json") {
+                *content = rewritten.clone();
+            }
+        }
+        let total_bytes = files.iter().map(|(_, content)| content.len() as u64).sum();
+        Ok(Package {
+            id,
+            origin,
+            verified,
+            manifest,
+            name,
+            description,
+            assessment,
+            icon,
+            left_out,
+            total_bytes,
+            files,
+        })
+    }
+
+    pub fn file_count(&self) -> usize {
+        self.files.len()
+    }
+
+    /// The names of the files, as they will be written.
+    pub fn file_names(&self) -> impl Iterator<Item = &str> {
+        self.files.iter().map(|(name, _)| name.as_str())
+    }
+
+    /// Writes the extension into `dir`, which must not exist yet. If
+    /// anything fails, what was written is removed again.
+    pub fn write_to(&self, dir: &Path) -> io::Result<()> {
+        fs::create_dir_all(dir.parent().unwrap_or(dir))?;
+        fs::create_dir(dir)?;
+        let written = self.files.iter().try_for_each(|(name, content)| {
+            // Names were checked when the package was read; a name that
+            // would lead out of the directory is not among them.
+            let path = name
+                .split('/')
+                .fold(dir.to_path_buf(), |path, part| path.join(part));
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)?;
+            file.write_all(content)
+        });
+        if written.is_err() {
+            let _ = fs::remove_dir_all(dir);
+        }
+        written
+    }
+}
+
+fn clip(name: &str) -> String {
+    name.chars().filter(|c| !c.is_control()).take(80).collect()
+}
+
+/// Reads a whole file of at most `limit` bytes.
+pub fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>, PackageError> {
+    let mut file = fs::File::open(path)?;
+    if file.metadata()?.len() > limit {
+        return Err(PackageError::TooLarge);
+    }
+    let mut bytes = Vec::new();
+    Read::by_ref(&mut file)
+        .take(limit + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(PackageError::TooLarge);
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+pub(crate) mod testkit {
+    use crate::extensions::{crx, zip::testkit::File};
+
+    pub const MANIFEST: &str = r#"{
+        "manifest_version": 3,
+        "name": "__MSG_name__",
+        "description": "__MSG_description__",
+        "version": "1.2.3",
+        "default_locale": "en",
+        "permissions": ["storage", "tabs"],
+        "host_permissions": ["https://*.example.com/*"],
+        "content_scripts": [{ "matches": ["https://*.example.com/*"], "js": ["content.js"] }],
+        "background": { "service_worker": "worker.js" },
+        "action": { "default_popup": "popup.html" },
+        "options_page": "options.html",
+        "icons": { "48": "icons/48.png" }
+    }"#;
+
+    /// The files of a small extension.
+    pub fn files(manifest: &str) -> Vec<File> {
+        vec![
+            File::new("manifest.json", manifest.as_bytes()),
+            File::new("content.js", b"document.title += ' [ext]';"),
+            File::new("worker.js", b"// nothing"),
+            File::new("popup.html", b"<!doctype html><title>popup</title>"),
+            File::new("options.html", b"<!doctype html><title>options</title>"),
+            File::stored("icons/48.png", &[0x89, b'P', b'N', b'G', 1, 2, 3]),
+            File::new(
+                "_locales/en/messages.json",
+                br#"{"name": {"message": "Sample extension"}, "description": {"message": "Does little."}}"#,
+            ),
+            File::new(
+                "_locales/ru/messages.json",
+                "{\"name\": {\"message\": \"Пример расширения\"}}".as_bytes(),
+            ),
+        ]
+    }
+
+    /// A signed package of [`files`].
+    pub fn signed(manifest: &str, developer: &crx::testkit::Signer) -> Vec<u8> {
+        let archive = crate::extensions::zip::testkit::archive(&files(manifest));
+        crx::testkit::package(&archive, developer, &[&crx::testkit::Signer::ecdsa()])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        testkit::{files, signed, MANIFEST},
+        *,
+    };
+    use crate::extensions::{
+        crx::testkit::Signer,
+        id::is_valid_id,
+        permissions::SiteAccess,
+        zip::testkit::{archive, File},
+    };
+
+    fn names(package: &Package) -> Vec<&str> {
+        package.file_names().collect()
+    }
+
+    #[test]
+    fn a_signed_package_is_its_developers_extension() {
+        let developer = Signer::rsa();
+        let package = Package::from_bytes(&signed(MANIFEST, &developer), &["ru", "en"]).unwrap();
+        assert_eq!(package.id, developer.id());
+        assert!(package.verified);
+        assert_eq!(package.origin, Origin::Crx);
+        // The name in the language asked for; what that language lacks, in
+        // the extension's own default.
+        assert_eq!(package.name, "Пример расширения");
+        assert_eq!(package.description, "Does little.");
+        assert_eq!(package.manifest.version, "1.2.3");
+        assert_eq!(
+            package.assessment.sites,
+            SiteAccess::Listed(vec!["*.example.com".into()])
+        );
+        assert_eq!(package.assessment.warnings, ["tabs"]);
+        assert_eq!(
+            package.icon.as_ref().map(|(kind, _)| *kind),
+            Some("image/png")
+        );
+        assert_eq!(package.file_count(), 8);
+        assert_eq!(package.left_out, 0);
+        let english = Package::from_bytes(&signed(MANIFEST, &developer), &["en"]).unwrap();
+        assert_eq!(english.name, "Sample extension");
+    }
+
+    #[test]
+    fn the_manifest_is_written_with_the_key_of_the_identifier() {
+        let developer = Signer::rsa();
+        // A manifest that carries another key: the proven one replaces it.
+        let manifest = MANIFEST.replacen('{', "{ \"key\": \"c29tZWJvZHkgZWxzZQ==\",", 1);
+        let package = Package::from_bytes(&signed(&manifest, &developer), &["en"]).unwrap();
+        assert_eq!(package.id, developer.id());
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("ext").join("v1");
+        package.write_to(&target).unwrap();
+        let written = Manifest::parse(&fs::read(target.join("manifest.json")).unwrap()).unwrap();
+        let key = base64::engine::general_purpose::STANDARD
+            .decode(written.key.unwrap())
+            .unwrap();
+        assert_eq!(key, developer.public_key());
+        assert_eq!(id_of_key(&key), package.id);
+        // Everything else is there as it was.
+        assert_eq!(
+            fs::read(target.join("content.js")).unwrap(),
+            b"document.title += ' [ext]';"
+        );
+        assert!(target
+            .join("_locales")
+            .join("ru")
+            .join("messages.json")
+            .is_file());
+        assert_eq!(written.version, "1.2.3");
+        // The directory must be new.
+        assert!(package.write_to(&target).is_err());
+        assert!(
+            target.join("manifest.json").is_file(),
+            "the first copy is untouched"
+        );
+    }
+
+    #[test]
+    fn a_plain_archive_gets_the_identifier_of_its_key_or_of_its_name() {
+        // With a key of its own.
+        let manifest = MANIFEST.replacen('{', "{ \"key\": \"QSBrZXkgb2YgaXRzIG93bg==\",", 1);
+        let with_key = Package::from_bytes(&archive(&files(&manifest)), &["en"]).unwrap();
+        assert_eq!(with_key.id, id_of_key(b"A key of its own"));
+        assert!(!with_key.verified);
+        assert_eq!(with_key.origin, Origin::Zip);
+        // Without: the same name gives the same identifier, another name
+        // another.
+        let plain = Package::from_bytes(&archive(&files(MANIFEST)), &["en"]).unwrap();
+        let again = Package::from_bytes(&archive(&files(MANIFEST)), &["ru"]).unwrap();
+        let other = Package::from_bytes(
+            &archive(&files(&MANIFEST.replace("__MSG_name__", "Another"))),
+            &["en"],
+        )
+        .unwrap();
+        assert!(is_valid_id(&plain.id));
+        assert_eq!(plain.id, again.id);
+        assert_ne!(plain.id, other.id);
+        assert_ne!(plain.id, with_key.id);
+        assert!(!plain.verified);
+        // A key that is not base64 is not guessed at.
+        let manifest = MANIFEST.replacen('{', "{ \"key\": \"not base64 !!\",", 1);
+        assert!(matches!(
+            Package::from_bytes(&archive(&files(&manifest)), &["en"]),
+            Err(PackageError::BadKey)
+        ));
+    }
+
+    #[test]
+    fn an_archive_of_a_folder_is_read_from_inside_the_folder() {
+        let nested: Vec<File> = files(MANIFEST)
+            .into_iter()
+            .map(|file| File {
+                name: format!("sample-1.2.3/{}", file.name),
+                ..file
+            })
+            .chain([File::new("__MACOSX/._sample", b"junk")])
+            .collect();
+        let package = Package::from_bytes(&archive(&nested), &["en"]).unwrap();
+        assert!(names(&package).contains(&"manifest.json"));
+        assert!(names(&package).contains(&"_locales/en/messages.json"));
+        assert_eq!(package.left_out, 1);
+        // Two folders, or a manifest nowhere: not an extension.
+        let mut two = nested.clone();
+        two.push(File::new("other/readme.txt", b"x"));
+        assert!(matches!(
+            Package::from_bytes(&archive(&two), &["en"]),
+            Err(PackageError::Manifest(ManifestError::Missing))
+        ));
+        assert!(matches!(
+            Package::from_bytes(&archive(&[File::new("readme.txt", b"x")]), &["en"]),
+            Err(PackageError::Manifest(ManifestError::Missing))
+        ));
+    }
+
+    #[test]
+    fn what_does_not_belong_to_an_extension_is_left_out() {
+        let mut all = files(MANIFEST);
+        all.extend([
+            File::new("_metadata/verified_contents.json", b"{}"),
+            File::new("_metadata/computed_hashes.json", b"{}"),
+            File::new("_something/else.js", b"x"),
+            File::new(".DS_Store", b"x"),
+            File::new("img/Thumbs.db", b"x"),
+            File::new("_platform_specific/x86-64/helper.dll", b"x"),
+            File::new(
+                "lib/_private.js",
+                b"kept: only top-level names are the engine's",
+            ),
+        ]);
+        let package = Package::from_bytes(&archive(&all), &["en"]).unwrap();
+        assert_eq!(package.left_out, 5);
+        let kept = names(&package);
+        assert!(!kept.iter().any(|name| name.starts_with("_metadata")));
+        assert!(kept.contains(&"_platform_specific/x86-64/helper.dll"));
+        assert!(kept.contains(&"lib/_private.js"));
+        assert!(kept.contains(&"_locales/ru/messages.json"));
+    }
+
+    #[test]
+    fn names_that_cannot_be_files_refuse_the_package() {
+        for name in [
+            "../outside.js",
+            "a/../../outside.js",
+            "/absolute.js",
+            "C:/Windows/x.js",
+            "a\\b.js",
+            "a//b.js",
+            "stream.js:hidden",
+            "trailing./x.js",
+            "trailing /x.js",
+            "con.js",
+            "lib/NUL",
+            "lib/com7.txt",
+            "wild*.js",
+            "q?.js",
+            "tab\tname.js",
+        ] {
+            let mut all = files(MANIFEST);
+            all.push(File::new(name, b"x"));
+            let outcome = Package::from_bytes(&archive(&all), &["en"]);
+            assert!(
+                matches!(outcome, Err(PackageError::BadName(_))),
+                "{name}: {:?}",
+                outcome.map(|package| package.id)
+            );
+        }
+        let long = format!("{}/x.js", "d".repeat(MAX_PATH_CHARS));
+        let mut all = files(MANIFEST);
+        all.push(File::new(&long, b"x"));
+        assert!(matches!(
+            Package::from_bytes(&archive(&all), &["en"]),
+            Err(PackageError::BadName(_))
+        ));
+        // Two names that are one file on Windows.
+        let mut all = files(MANIFEST);
+        all.push(File::new("Content.JS", b"x"));
+        assert!(matches!(
+            Package::from_bytes(&archive(&all), &["en"]),
+            Err(PackageError::DuplicateName(_))
+        ));
+        // Names that only look odd are fine.
+        for name in [
+            "lib/console.js",
+            "nul_/x.js",
+            "com.js",
+            "a b/c d.js",
+            "файл.js",
+            ".hidden",
+        ] {
+            assert!(safe_path(name).is_some(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_package_that_was_changed_or_is_not_one() {
+        let developer = Signer::rsa();
+        let mut bytes = signed(MANIFEST, &developer);
+        let last = bytes.len() - 30;
+        bytes[last] ^= 1;
+        let failure = Package::from_bytes(&bytes, &["en"]).unwrap_err();
+        assert_eq!(failure.code(), "extension_bad_signature");
+        let failure =
+            Package::from_bytes(b"neither a package nor an archive", &["en"]).unwrap_err();
+        assert_eq!(failure.code(), "extension_damaged");
+        let failure = Package::from_bytes(
+            &archive(&[File::new("manifest.json", b"{ not json")]),
+            &["en"],
+        )
+        .unwrap_err();
+        assert_eq!(failure.code(), "extension_bad_manifest");
+        let mut old = b"Cr24".to_vec();
+        old.extend_from_slice(&2u32.to_le_bytes());
+        old.extend_from_slice(&[0u8; 32]);
+        assert_eq!(
+            Package::from_bytes(&old, &["en"]).unwrap_err().code(),
+            "extension_old_package"
+        );
+    }
+
+    #[test]
+    fn a_folder_is_read_like_a_package() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("my extension");
+        // Written by a package, read back as a folder.
+        Package::from_bytes(&archive(&files(MANIFEST)), &["en"])
+            .unwrap()
+            .write_to(&folder)
+            .unwrap();
+        fs::create_dir_all(folder.join(".git")).unwrap();
+        fs::write(folder.join(".git").join("config"), b"x").unwrap();
+        fs::write(folder.join("Thumbs.db"), b"x").unwrap();
+        let package = Package::from_folder(&folder, &["ru"]).unwrap();
+        assert_eq!(package.origin, Origin::Folder);
+        assert_eq!(package.name, "Пример расширения");
+        assert_eq!(package.file_count(), 8);
+        assert_eq!(package.left_out, 2);
+        // It kept the key it was written with, and so its identifier.
+        let original = Package::from_bytes(&archive(&files(MANIFEST)), &["en"]).unwrap();
+        assert_eq!(package.id, original.id);
+        // A folder without a manifest is not an extension.
+        assert!(matches!(
+            Package::from_folder(dir.path(), &["en"]),
+            Err(PackageError::Manifest(ManifestError::Missing))
+        ));
+        assert!(matches!(
+            Package::from_folder(&dir.path().join("missing"), &["en"]),
+            Err(PackageError::Manifest(ManifestError::Missing))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_in_a_folder_are_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("ext");
+        Package::from_bytes(&archive(&files(MANIFEST)), &["en"])
+            .unwrap()
+            .write_to(&folder)
+            .unwrap();
+        let secret = dir.path().join("secret.txt");
+        fs::write(&secret, b"not part of the extension").unwrap();
+        std::os::unix::fs::symlink(&secret, folder.join("link.txt")).unwrap();
+        std::os::unix::fs::symlink(dir.path(), folder.join("up")).unwrap();
+        let package = Package::from_folder(&folder, &["en"]).unwrap();
+        assert_eq!(package.left_out, 2);
+        assert!(!names(&package)
+            .iter()
+            .any(|name| name.starts_with("link") || name.starts_with("up")));
+    }
+}

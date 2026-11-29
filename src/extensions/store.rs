@@ -1,0 +1,536 @@
+//! The extensions of a profile: a row each in the profile database, and a
+//! directory of files each under `extensions/` of the profile.
+//!
+//! The directory of an installed version is written once and never changed:
+//! the engine drops an extension whose files change under it. A new version
+//! gets a new directory, and what nothing refers to any more is removed
+//! ([`collect_garbage`]).
+
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
+
+use base64::Engine;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::Serialize;
+
+use super::{id::is_valid_id, package::Package, permissions::Blocker};
+use crate::storage::{self, now_ms};
+
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    #[error("this extension cannot be installed")]
+    Blocked(Vec<Blocker>),
+    #[error("the files of the extension could not be written ({0})")]
+    Io(io::ErrorKind),
+    #[error(transparent)]
+    Storage(#[from] storage::Error),
+}
+
+impl From<rusqlite::Error> for StoreError {
+    fn from(err: rusqlite::Error) -> Self {
+        StoreError::Storage(err.into())
+    }
+}
+
+/// An installed extension, as the page that lists them is told.
+#[derive(Serialize, Debug, Clone, PartialEq)]
+pub struct Installed {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub description: String,
+    pub enabled: bool,
+    /// Name of the directory of the installed version, under the
+    /// extension's own. Not told to pages.
+    #[serde(skip)]
+    pub directory: String,
+    /// "crx", "zip" or "folder".
+    pub origin: String,
+    /// Where it was fetched from ("chrome_web_store"), if it was fetched.
+    pub source: String,
+    /// Its identifier was proven by its package's signature.
+    pub verified: bool,
+    pub manifest_version: u8,
+    /// What it may do, as judged when it was installed.
+    pub assessment: serde_json::Value,
+    pub options_page: Option<String>,
+    pub popup_page: Option<String>,
+    /// Its icon as a `data:` address.
+    pub icon: Option<String>,
+    pub installed_at: i64,
+    pub updated_at: i64,
+}
+
+/// An extension as the engine should have it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Wanted {
+    pub id: String,
+    pub directory: String,
+    /// Where its files are.
+    pub path: PathBuf,
+    pub enabled: bool,
+}
+
+/// Where the extensions of a profile are kept.
+pub fn root_of(profile_dir: &Path) -> PathBuf {
+    profile_dir.join("extensions")
+}
+
+const COLUMNS: &str =
+    "id, name, version, description, enabled, directory, origin, source, verified,
+    manifest_version, assessment, options_page, popup_page, icon, installed_at, updated_at";
+
+fn row_to_installed(row: &rusqlite::Row<'_>) -> rusqlite::Result<Installed> {
+    Ok(Installed {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        version: row.get(2)?,
+        description: row.get(3)?,
+        enabled: row.get::<_, i64>(4)? != 0,
+        directory: row.get(5)?,
+        origin: row.get(6)?,
+        source: row.get(7)?,
+        verified: row.get::<_, i64>(8)? != 0,
+        manifest_version: row.get::<_, i64>(9)?.clamp(0, 255) as u8,
+        assessment: serde_json::from_str(&row.get::<_, String>(10)?)
+            .unwrap_or(serde_json::Value::Null),
+        options_page: row.get(11)?,
+        popup_page: row.get(12)?,
+        icon: row.get(13)?,
+        installed_at: row.get(14)?,
+        updated_at: row.get(15)?,
+    })
+}
+
+/// The installed extensions, by name.
+pub fn list(conn: &Connection) -> storage::Result<Vec<Installed>> {
+    let mut statement = conn.prepare_cached(&format!(
+        "SELECT {COLUMNS} FROM extensions ORDER BY name COLLATE NOCASE, id"
+    ))?;
+    let rows = statement
+        .query_map([], row_to_installed)?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(rows)
+}
+
+pub fn get(conn: &Connection, id: &str) -> storage::Result<Option<Installed>> {
+    Ok(conn
+        .prepare_cached(&format!("SELECT {COLUMNS} FROM extensions WHERE id = ?1"))?
+        .query_row([id], row_to_installed)
+        .optional()?)
+}
+
+/// Is there an extension that should run? The engine is started with
+/// extensions allowed only then.
+pub fn any_enabled(conn: &Connection) -> storage::Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM extensions WHERE enabled = 1)",
+        [],
+        |row| row.get::<_, i64>(0),
+    )? != 0)
+}
+
+/// What the engine should have: every installed extension whose files are
+/// where they should be.
+pub fn wanted(conn: &Connection, root: &Path) -> storage::Result<Vec<Wanted>> {
+    Ok(list(conn)?
+        .into_iter()
+        .filter(|extension| is_valid_id(&extension.id) && is_directory_name(&extension.directory))
+        .map(|extension| Wanted {
+            path: root.join(&extension.id).join(&extension.directory),
+            id: extension.id,
+            directory: extension.directory,
+            enabled: extension.enabled,
+        })
+        .filter(|wanted| wanted.path.join("manifest.json").is_file())
+        .collect())
+}
+
+/// Names this module gives the directory of an installed version.
+fn is_directory_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+        && !name.starts_with('.')
+}
+
+fn new_directory_name(version: &str) -> String {
+    let mut random = [0u8; 4];
+    let _ = getrandom::fill(&mut random);
+    let random: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+    let version: String = version
+        .chars()
+        .filter(|c| c.is_ascii_digit() || *c == '.')
+        .take(24)
+        .collect();
+    format!("{version}-{random}{:x}", now_ms() & 0xFFFF)
+}
+
+/// Installs a package: writes its files and records it. An extension of the
+/// same identifier is replaced, and stays enabled or disabled as it was.
+///
+/// `source` says where the package was fetched from, if it was.
+pub fn install(
+    conn: &mut Connection,
+    root: &Path,
+    package: &Package,
+    source: &str,
+) -> Result<Installed, StoreError> {
+    if !package.assessment.blockers.is_empty() {
+        return Err(StoreError::Blocked(package.assessment.blockers.clone()));
+    }
+    debug_assert!(is_valid_id(&package.id));
+    let directory = new_directory_name(&package.manifest.version);
+    let target = root.join(&package.id).join(&directory);
+    package
+        .write_to(&target)
+        .map_err(|err| StoreError::Io(err.kind()))?;
+    let icon = package.icon.as_ref().map(|(kind, image)| {
+        format!(
+            "data:{kind};base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(image)
+        )
+    });
+    let assessment = serde_json::to_string(&package.assessment).unwrap_or_else(|_| "null".into());
+    let now = now_ms();
+    let recorded = (|| -> Result<Option<String>, StoreError> {
+        let tx = conn.transaction()?;
+        let previous: Option<String> = tx
+            .query_row(
+                "SELECT directory FROM extensions WHERE id = ?1",
+                [&package.id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        tx.execute(
+            "INSERT INTO extensions (id, name, version, description, enabled, directory, origin,
+                 source, verified, manifest_version, assessment, options_page, popup_page, icon,
+                 installed_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14)
+             ON CONFLICT (id) DO UPDATE SET
+                 name = excluded.name, version = excluded.version,
+                 description = excluded.description, directory = excluded.directory,
+                 origin = excluded.origin, source = excluded.source,
+                 verified = excluded.verified, manifest_version = excluded.manifest_version,
+                 assessment = excluded.assessment, options_page = excluded.options_page,
+                 popup_page = excluded.popup_page, icon = excluded.icon,
+                 updated_at = excluded.updated_at",
+            params![
+                package.id,
+                package.name,
+                package.manifest.version,
+                package.description,
+                directory,
+                package.origin.as_str(),
+                source,
+                package.verified as i64,
+                i64::from(package.manifest.manifest_version),
+                assessment,
+                package.manifest.options_page,
+                package.manifest.popup_page,
+                icon,
+                now
+            ],
+        )?;
+        tx.commit()?;
+        Ok(previous)
+    })();
+    let previous = match recorded {
+        Ok(previous) => previous,
+        Err(err) => {
+            let _ = fs::remove_dir_all(&target);
+            return Err(err);
+        }
+    };
+    // The version it replaces. If the engine still holds files of it open,
+    // this fails now and the directory goes at the next start.
+    if let Some(previous) = previous.filter(|previous| is_directory_name(previous)) {
+        let _ = fs::remove_dir_all(root.join(&package.id).join(previous));
+    }
+    get(conn, &package.id)?
+        .ok_or_else(|| StoreError::Storage(storage::Error::Invalid("the extension is gone".into())))
+}
+
+/// Enables or disables an extension. False if there is none of that
+/// identifier.
+pub fn set_enabled(conn: &Connection, id: &str, enabled: bool) -> storage::Result<bool> {
+    Ok(conn.execute(
+        "UPDATE extensions SET enabled = ?2, updated_at = ?3 WHERE id = ?1",
+        params![id, enabled as i64, now_ms()],
+    )? > 0)
+}
+
+/// Removes an extension: its row and its files. False if there was none.
+pub fn remove(conn: &Connection, root: &Path, id: &str) -> storage::Result<bool> {
+    let removed = conn.execute("DELETE FROM extensions WHERE id = ?1", [id])? > 0;
+    if removed && is_valid_id(id) {
+        // If the engine holds files open, they go at the next start.
+        let _ = fs::remove_dir_all(root.join(id));
+    }
+    Ok(removed)
+}
+
+/// The file in the data directory of a web engine that says which version
+/// of each extension that engine was last given.
+const SYNCED_FILE: &str = "velocity-extensions.json";
+
+/// Which directory of each extension the engine with the data directory
+/// `engine_dir` was last given, by identifier. Empty if nothing is known.
+pub fn read_synced(engine_dir: &Path) -> std::collections::HashMap<String, String> {
+    fs::read(engine_dir.join(SYNCED_FILE))
+        .ok()
+        .filter(|bytes| bytes.len() <= 1024 * 1024)
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+/// Records what an engine has been given.
+pub fn write_synced(engine_dir: &Path, synced: &std::collections::HashMap<String, String>) {
+    if let Ok(text) = serde_json::to_vec(synced) {
+        let _ = fs::write(engine_dir.join(SYNCED_FILE), text);
+    }
+}
+
+/// Removes directories under `root` that no installed extension refers to:
+/// replaced versions and removed extensions whose files were in use. Only
+/// directories of the two shapes this module creates are touched. Returns
+/// how many were removed.
+pub fn collect_garbage(conn: &Connection, root: &Path) -> storage::Result<usize> {
+    let installed = list(conn)?;
+    let mut removed = 0;
+    let children = |dir: &Path| -> Vec<(String, PathBuf)> {
+        fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+                    .filter_map(|entry| {
+                        Some((entry.file_name().to_str()?.to_string(), entry.path()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    for (id, path) in children(root) {
+        if !is_valid_id(&id) {
+            continue;
+        }
+        match installed.iter().find(|extension| extension.id == id) {
+            None => {
+                if fs::remove_dir_all(&path).is_ok() {
+                    removed += 1;
+                }
+            }
+            Some(extension) => {
+                for (directory, path) in children(&path) {
+                    if directory != extension.directory
+                        && is_directory_name(&directory)
+                        && fs::remove_dir_all(&path).is_ok()
+                    {
+                        removed += 1;
+                    }
+                }
+            }
+        }
+    }
+    Ok(removed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        extensions::{
+            crx::testkit::Signer,
+            package::testkit::{files, signed, MANIFEST},
+            zip::testkit::archive,
+        },
+        storage::{open_memory_connection, PROFILE_SCHEMA},
+    };
+
+    fn conn() -> Connection {
+        open_memory_connection(&PROFILE_SCHEMA).unwrap()
+    }
+
+    fn package(manifest: &str) -> Package {
+        Package::from_bytes(&signed(manifest, &Signer::rsa()), &["en"]).unwrap()
+    }
+
+    #[test]
+    fn an_installed_extension_is_recorded_with_its_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = root_of(dir.path());
+        let mut conn = conn();
+        assert!(list(&conn).unwrap().is_empty());
+        assert!(!any_enabled(&conn).unwrap());
+        assert!(wanted(&conn, &root).unwrap().is_empty());
+
+        let package = package(MANIFEST);
+        let installed = install(&mut conn, &root, &package, "chrome_web_store").unwrap();
+        assert_eq!(installed.id, Signer::rsa().id());
+        assert_eq!(installed.name, "Sample extension");
+        assert_eq!(installed.version, "1.2.3");
+        assert!(installed.enabled && installed.verified);
+        assert_eq!(
+            (installed.origin.as_str(), installed.source.as_str()),
+            ("crx", "chrome_web_store")
+        );
+        assert_eq!(installed.manifest_version, 3);
+        assert_eq!(installed.options_page.as_deref(), Some("options.html"));
+        assert_eq!(installed.popup_page.as_deref(), Some("popup.html"));
+        assert!(installed
+            .icon
+            .as_deref()
+            .unwrap()
+            .starts_with("data:image/png;base64,"));
+        assert_eq!(
+            installed.assessment["warnings"],
+            serde_json::json!(["tabs"])
+        );
+        assert_eq!(list(&conn).unwrap(), std::slice::from_ref(&installed));
+        assert!(any_enabled(&conn).unwrap());
+
+        let wanted_now = wanted(&conn, &root).unwrap();
+        assert_eq!(wanted_now.len(), 1);
+        assert_eq!(
+            wanted_now[0].path,
+            root.join(&installed.id).join(&installed.directory)
+        );
+        assert!(wanted_now[0].path.join("content.js").is_file());
+        assert!(wanted_now[0].enabled);
+
+        // What a page is told has no directory in it.
+        let told = serde_json::to_value(&installed).unwrap();
+        assert!(told.get("directory").is_none());
+        assert!(!told.to_string().contains(&installed.directory));
+    }
+
+    #[test]
+    fn a_new_version_replaces_the_old_one_and_keeps_its_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = root_of(dir.path());
+        let mut conn = conn();
+        let first = install(&mut conn, &root, &package(MANIFEST), "").unwrap();
+        assert!(set_enabled(&conn, &first.id, false).unwrap());
+        assert!(!any_enabled(&conn).unwrap());
+
+        let newer = MANIFEST.replace("1.2.3", "1.3.0");
+        let second = install(&mut conn, &root, &package(&newer), "").unwrap();
+        assert_eq!(second.id, first.id);
+        assert_eq!(second.version, "1.3.0");
+        assert_ne!(second.directory, first.directory);
+        // Disabled before, disabled still; installed when it first was.
+        assert!(!second.enabled);
+        assert_eq!(second.installed_at, first.installed_at);
+        assert_eq!(list(&conn).unwrap().len(), 1);
+        // The old version's files are gone, the new one's are there.
+        assert!(!root.join(&first.id).join(&first.directory).exists());
+        assert!(root
+            .join(&second.id)
+            .join(&second.directory)
+            .join("manifest.json")
+            .is_file());
+        // Disabled extensions are still the engine's to know about.
+        let wanted_now = wanted(&conn, &root).unwrap();
+        assert_eq!(wanted_now.len(), 1);
+        assert!(!wanted_now[0].enabled);
+    }
+
+    #[test]
+    fn an_extension_that_is_refused_leaves_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = root_of(dir.path());
+        let mut conn = conn();
+        let refused = MANIFEST.replace("\"tabs\"", "\"proxy\"");
+        let failure = install(&mut conn, &root, &package(&refused), "").unwrap_err();
+        assert!(
+            matches!(failure, StoreError::Blocked(ref blockers) if blockers == &[Blocker::ProxyPermission])
+        );
+        assert!(list(&conn).unwrap().is_empty());
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn removing_takes_the_row_and_the_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = root_of(dir.path());
+        let mut conn = conn();
+        let installed = install(&mut conn, &root, &package(MANIFEST), "").unwrap();
+        let other = Package::from_bytes(&archive(&files(MANIFEST)), &["en"]).unwrap();
+        let other = install(&mut conn, &root, &other, "").unwrap();
+        assert_ne!(installed.id, other.id);
+        assert_eq!((other.origin.as_str(), other.verified), ("zip", false));
+
+        assert!(remove(&conn, &root, &installed.id).unwrap());
+        assert!(!remove(&conn, &root, &installed.id).unwrap());
+        assert!(!remove(&conn, &root, "../../somewhere").unwrap());
+        assert!(!root.join(&installed.id).exists());
+        assert_eq!(list(&conn).unwrap(), std::slice::from_ref(&other));
+        assert!(root.join(&other.id).join(&other.directory).is_dir());
+        assert!(!set_enabled(&conn, &installed.id, true).unwrap());
+        assert!(get(&conn, &installed.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn what_nothing_refers_to_is_collected_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = root_of(dir.path());
+        let mut conn = conn();
+        let installed = install(&mut conn, &root, &package(MANIFEST), "").unwrap();
+        // A replaced version that could not be removed at the time, an
+        // extension whose row is gone, and things that are not this
+        // module's.
+        let stale_version = root.join(&installed.id).join("1.0.0-00000000");
+        let stale_extension = root.join("a".repeat(32)).join("1.0-11111111");
+        let foreign = root.join("not-an-extension");
+        let odd = root.join(&installed.id).join("user's notes");
+        for path in [&stale_version, &stale_extension, &foreign, &odd] {
+            fs::create_dir_all(path).unwrap();
+            fs::write(path.join("file.txt"), b"x").unwrap();
+        }
+        fs::write(root.join("readme.txt"), b"x").unwrap();
+        assert_eq!(collect_garbage(&conn, &root).unwrap(), 2);
+        assert!(!stale_version.exists());
+        assert!(!root.join("a".repeat(32)).exists());
+        assert!(foreign.is_dir() && odd.is_dir());
+        assert!(root.join("readme.txt").is_file());
+        assert!(root
+            .join(&installed.id)
+            .join(&installed.directory)
+            .join("manifest.json")
+            .is_file());
+        assert_eq!(collect_garbage(&conn, &root).unwrap(), 0);
+        // A root that is not there is nothing to collect.
+        assert_eq!(collect_garbage(&conn, &dir.path().join("none")).unwrap(), 0);
+    }
+
+    #[test]
+    fn what_an_engine_was_given_is_remembered_beside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(read_synced(dir.path()).is_empty());
+        let given: std::collections::HashMap<String, String> =
+            [("a".repeat(32), "1.0-abcd".to_string())].into();
+        write_synced(dir.path(), &given);
+        assert_eq!(read_synced(dir.path()), given);
+        // A file that makes no sense is nothing known.
+        fs::write(dir.path().join(SYNCED_FILE), b"[1, 2").unwrap();
+        assert!(read_synced(dir.path()).is_empty());
+        assert!(read_synced(&dir.path().join("missing")).is_empty());
+    }
+
+    #[test]
+    fn an_extension_whose_files_are_gone_is_not_given_to_the_engine() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = root_of(dir.path());
+        let mut conn = conn();
+        let installed = install(&mut conn, &root, &package(MANIFEST), "").unwrap();
+        fs::remove_dir_all(root.join(&installed.id)).unwrap();
+        assert!(wanted(&conn, &root).unwrap().is_empty());
+        // It is still listed, so that the user can remove or reinstall it.
+        assert_eq!(list(&conn).unwrap().len(), 1);
+    }
+}
