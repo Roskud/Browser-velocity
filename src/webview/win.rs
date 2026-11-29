@@ -21,15 +21,16 @@ use std::{
 use base64::Engine as _;
 use webview2_com::{Microsoft::Web::WebView2::Win32::*, *};
 use windows::{
-    core::{Interface, BOOL, HSTRING, PWSTR},
+    core::{Interface, BOOL, HSTRING, PCWSTR, PWSTR},
     Win32::{
         Foundation::{HWND, RECT},
-        System::Com::IStream,
+        System::Com::{CoInitializeEx, IStream, COINIT_APARTMENTTHREADED},
         UI::{
             Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT},
             WindowsAndMessaging::{
-                GetClientRect, GetWindowRect, SetWindowPos, HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE,
-                SWP_NOSIZE,
+                DispatchMessageW, GetClientRect, GetWindowRect, MsgWaitForMultipleObjects,
+                PeekMessageW, PostQuitMessage, SetWindowPos, TranslateMessage, HWND_TOP, MSG,
+                PM_REMOVE, QS_ALLINPUT, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WM_QUIT, WM_TIMER,
             },
         },
     },
@@ -96,6 +97,108 @@ fn log_failure(what: &str, result: WinResult<()>) {
 fn key_down(vk: u16) -> bool {
     // SAFETY: GetKeyState has no preconditions.
     (unsafe { GetKeyState(i32::from(vk)) } as u16 & 0x8000) != 0
+}
+
+/// Runs this thread's message loop until `rx` yields a value or `timeout`
+/// passes.
+///
+/// Timer messages are fetched explicitly on every round: `WM_TIMER` has the
+/// lowest priority of all messages, and while a visible window keeps asking
+/// to be painted (which the windowing library does while it is buffering
+/// events) a plain `GetMessage` loop would never deliver one. The web engine
+/// runs its delayed work off timers.
+fn pump_until<T>(rx: &std::sync::mpsc::Receiver<T>, timeout: Duration) -> Option<T> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Ok(value) = rx.try_recv() {
+            return Some(value);
+        }
+        let remaining = deadline.checked_duration_since(Instant::now())?;
+        let wait_ms = remaining.as_millis().min(50) as u32;
+        // SAFETY: ordinary message-loop calls on the current thread; `msg` is
+        // a valid out-parameter.
+        unsafe {
+            let _ = MsgWaitForMultipleObjects(None, false, wait_ms, QS_ALLINPUT);
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, None, WM_TIMER, WM_TIMER, PM_REMOVE).as_bool() {
+                DispatchMessageW(&msg);
+            }
+            // A bounded batch, so a stream of paint requests cannot keep the
+            // loop from re-checking the result and the deadline.
+            for _ in 0..64 {
+                if !PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    break;
+                }
+                if msg.message == WM_QUIT {
+                    // Not ours to consume: hand it back to the main loop.
+                    PostQuitMessage(msg.wParam.0 as i32);
+                    return None;
+                }
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+}
+
+/// Creates the WebView2 environment for a user data folder.
+///
+/// wry can create the environment itself, but it waits for the web engine
+/// without a limit. Creating it here bounds the wait, so a runtime that does
+/// not start becomes an error message instead of a frozen window.
+pub fn create_environment(
+    data_dir: &Path,
+    browser_args: &str,
+    timeout: Duration,
+) -> std::result::Result<ICoreWebView2Environment, String> {
+    let started = Instant::now();
+    // SAFETY: WebView2 needs a single-threaded apartment on the UI thread;
+    // initializing it again is harmless.
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let (tx, rx) =
+        std::sync::mpsc::channel::<std::result::Result<ICoreWebView2Environment, String>>();
+    let options = CoreWebView2EnvironmentOptions::default();
+    // SAFETY: setters on an options object owned by this function.
+    unsafe {
+        options.set_additional_browser_arguments(browser_args.to_string());
+        options.set_are_browser_extensions_enabled(false);
+    }
+    let handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
+        move |error_code, environment| {
+            let result = match (error_code, environment) {
+                (Ok(()), Some(environment)) => Ok(environment),
+                (Ok(()), None) => Err("the runtime returned no environment".to_string()),
+                (Err(err), _) => Err(err.to_string()),
+            };
+            let _ = tx.send(result);
+            Ok(())
+        },
+    ));
+    // SAFETY: all arguments are valid for the duration of the call; the
+    // handler keeps itself alive until it has run.
+    unsafe {
+        CreateCoreWebView2EnvironmentWithOptions(
+            PCWSTR::null(),
+            &HSTRING::from(data_dir.as_os_str()),
+            &ICoreWebView2EnvironmentOptions::from(options),
+            &handler,
+        )
+    }
+    .map_err(|err| format!("the WebView2 Runtime refused to start: {err}"))?;
+    match pump_until(&rx, timeout) {
+        Some(Ok(environment)) => {
+            tracing::debug!(
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "WebView2 environment created"
+            );
+            Ok(environment)
+        }
+        Some(Err(err)) => Err(format!("the WebView2 Runtime failed to start: {err}")),
+        None => Err(format!(
+            "the WebView2 Runtime did not start within {} s",
+            timeout.as_secs()
+        )),
+    }
 }
 
 /// Routes browser keyboard shortcuts pressed while a WebView has focus.

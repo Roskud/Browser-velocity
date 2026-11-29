@@ -95,6 +95,7 @@ impl Metrics {
                 return;
             }
             let at_ms = inner.origin.elapsed().as_secs_f64() * 1000.0;
+            tracing::debug!(mark = name, at_ms = at_ms.round() as u64, "milestone");
             inner.marks.push(Mark {
                 name: name.to_string(),
                 at_ms,

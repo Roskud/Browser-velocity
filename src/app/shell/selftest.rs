@@ -183,6 +183,42 @@ pub struct SelfTest {
 /// How often the scenario is polled.
 pub const POLL_INTERVAL: Duration = Duration::from_millis(40);
 
+/// Upper bound for the whole run, enforced by the watchdog thread. The
+/// scenario's own step timeouts add up to less.
+pub const WATCHDOG_LIMIT: Duration = Duration::from_secs(150);
+
+/// Written by the watchdog when the run did not finish: the scenario could
+/// not report for itself because the UI thread is stuck.
+pub fn write_stuck_report(
+    report_path: &std::path::Path,
+    stage: &str,
+    running: Duration,
+    metrics: &crate::performance::Metrics,
+) {
+    let report = json!({
+        "ok": false,
+        "stuck_at": stage,
+        "stuck_for_ms": running.as_millis() as u64,
+        "stages": super::watchdog::history()
+            .into_iter()
+            .map(|(name, at_ms)| json!({ "stage": name, "at_ms": at_ms }))
+            .collect::<Vec<_>>(),
+        "startup": metrics.marks(),
+        "environment": {
+            "version": crate::VERSION,
+            "os": super::platform::os_description(),
+            "session": super::platform::session_facts(),
+            "engine": crate::webview::engine_description(),
+            "engine_version": crate::webview::engine_version(),
+        },
+    });
+    let text = serde_json::to_string_pretty(&report).unwrap_or_default();
+    eprintln!("{text}");
+    if let Err(err) = std::fs::write(report_path, text) {
+        tracing::error!(%err, "cannot write the self-test report");
+    }
+}
+
 fn window(app: &mut App) -> Option<&mut BrowserWindow> {
     let id = app.current_window_id()?;
     app.windows.get_mut(&id)
@@ -315,6 +351,9 @@ impl SelfTest {
             let step = &self.steps[self.index];
             (step.name, step.timeout, step.run)
         };
+        if first {
+            super::watchdog::stage(name);
+        }
         let outcome = run(self, app, first);
         let elapsed = self.step_started.elapsed();
         let (status, detail) = match outcome {
@@ -341,6 +380,7 @@ impl SelfTest {
 
     fn finish(&mut self, app: &mut App) -> i32 {
         self.finished = true;
+        super::watchdog::disarm();
         let failed = self
             .results
             .iter()

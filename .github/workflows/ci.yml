@@ -113,36 +113,77 @@ jobs:
           if (-not $version) { throw "WebView2 Runtime is not available on this runner" }
           Write-Host "WebView2 Runtime $version"
 
+      # A plain window with a plain WebView, in a few variants. When the
+      # self-test fails to start, this tells whether the WebView2 Runtime
+      # works in this session at all and which way of creating it does.
+      - name: Engine probe (velocity --diagnose)
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          foreach ($mode in @('plain', 'child', 'child-inloop', 'hidden-child')) {
+            $data = Join-Path $env:RUNNER_TEMP "velocity-diagnose-$mode"
+            $env:VELOCITY_DIAGNOSE_MODE = $mode
+            $process = Start-Process -FilePath .\target\release\velocity.exe `
+              -ArgumentList '--diagnose', '--user-data-dir', $data -PassThru
+            $finished = $process.WaitForExit(90000)
+            if (-not $finished) { $process.Kill(); $process.WaitForExit() }
+            Write-Host "===== diagnose mode=$mode finished=$finished exit=$($process.ExitCode) ====="
+            $report = Join-Path $data 'diagnose.json'
+            if (Test-Path $report) {
+              Get-Content $report | Out-Host
+              Copy-Item $report "dist\diagnose-$mode.json"
+            } else {
+              Write-Host '(no report)'
+              $log = Join-Path $data 'logs\velocity.log'
+              if (Test-Path $log) { Get-Content $log -Tail 40 | Out-Host }
+            }
+            Get-Process msedgewebview2 -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          }
+
       - name: End-to-end self-test (real WebView2)
         shell: pwsh
         run: |
-          $data = Join-Path $env:RUNNER_TEMP 'velocity-selftest-data'
-          $report = Join-Path $env:RUNNER_TEMP 'selftest.json'
           New-Item -ItemType Directory -Force dist | Out-Null
-          $process = Start-Process -FilePath .\target\release\velocity.exe `
-            -ArgumentList '--user-data-dir', $data, '--self-test', $report, '--log-level', 'debug' `
-            -PassThru
-          $finished = $process.WaitForExit(300000)
-          if (-not $finished) {
-            Write-Host "::error::self-test did not finish within 5 minutes"
-            $process.Kill()
-            $process.WaitForExit()
+          function Invoke-SelfTest([string]$label, [bool]$hidden) {
+            $data = Join-Path $env:RUNNER_TEMP "velocity-selftest-$label"
+            $report = Join-Path $env:RUNNER_TEMP "selftest-$label.json"
+            if ($hidden) { $env:VELOCITY_STARTUP_HIDDEN = '1' }
+            else { Remove-Item Env:VELOCITY_STARTUP_HIDDEN -ErrorAction SilentlyContinue }
+            $process = Start-Process -FilePath .\target\release\velocity.exe `
+              -ArgumentList '--user-data-dir', $data, '--self-test', $report, '--log-level', 'debug' `
+              -PassThru
+            # The browser's own watchdog ends a stuck run after 150 s.
+            $finished = $process.WaitForExit(200000)
+            if (-not $finished) {
+              Write-Host "::warning::self-test ($label) did not finish in time"
+              Get-Process | Where-Object { $_.Name -like 'msedgewebview2*' -or $_.Name -eq 'velocity' } |
+                Format-Table Id, Name, SessionId, StartTime | Out-Host
+              $process.Kill()
+              $process.WaitForExit()
+            }
+            Write-Host "===== self-test ($label): exit code $($process.ExitCode) ====="
+            if (Test-Path $report) {
+              Get-Content $report | Out-Host
+              Copy-Item $report "dist\selftest-report-$label.json"
+            } else {
+              Write-Host '(no report written)'
+            }
+            Write-Host "===== browser log ($label, tail) ====="
+            $log = Join-Path $data 'logs\velocity.log'
+            if (Test-Path $log) {
+              Get-Content $log -Tail 250 | Out-Host
+              Copy-Item $log "dist\selftest-browser-$label.log"
+            }
+            Get-Process msedgewebview2 -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+            return ($finished -and $process.ExitCode -eq 0)
           }
-          Write-Host "exit code: $($process.ExitCode)"
-          Write-Host "===== self-test report ====="
-          if (Test-Path $report) {
-            Get-Content $report
-            Copy-Item $report dist\selftest-report.json
-          } else {
-            Write-Host "(no report written)"
+          $ok = Invoke-SelfTest 'default' $false
+          if (-not $ok) {
+            Write-Host "::warning::self-test failed; repeating with the window hidden during start-up for comparison"
+            $null = Invoke-SelfTest 'hidden-startup' $true
+            exit 1
           }
-          Write-Host "===== browser log (tail) ====="
-          $log = Join-Path $data 'logs\velocity.log'
-          if (Test-Path $log) {
-            Get-Content $log -Tail 300
-            Copy-Item $log dist\selftest-browser.log
-          }
-          if (-not $finished -or $process.ExitCode -ne 0) { exit 1 }
 
       - name: Installer
         shell: pwsh

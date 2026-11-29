@@ -190,3 +190,77 @@ pub fn os_description() -> String {
         format!("{} (development shell)", std::env::consts::OS)
     }
 }
+
+/// Facts about the session the process runs in, for diagnostics: whether
+/// there is an interactive desktop at all decides whether a web engine can
+/// show anything.
+pub fn session_facts() -> serde_json::Value {
+    #[cfg(windows)]
+    {
+        use windows::Win32::{
+            Foundation::{CloseHandle, HANDLE},
+            Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY},
+            System::{
+                RemoteDesktop::ProcessIdToSessionId,
+                StationsAndDesktops::{
+                    GetProcessWindowStation, GetUserObjectInformationW, UOI_FLAGS, USEROBJECTFLAGS,
+                },
+                Threading::{GetCurrentProcess, GetCurrentProcessId, OpenProcessToken},
+            },
+        };
+        let mut session = u32::MAX;
+        // SAFETY: out-parameter is a valid u32.
+        let has_session =
+            unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) }.is_ok();
+        // WSF_VISIBLE: the window station has visible display surfaces.
+        let mut flags = USEROBJECTFLAGS::default();
+        // SAFETY: the buffer is a correctly sized USEROBJECTFLAGS.
+        let interactive = unsafe {
+            GetProcessWindowStation().ok().and_then(|station| {
+                GetUserObjectInformationW(
+                    HANDLE(station.0),
+                    UOI_FLAGS,
+                    Some(&mut flags as *mut _ as *mut _),
+                    std::mem::size_of::<USEROBJECTFLAGS>() as u32,
+                    None,
+                )
+                .ok()
+            })
+        }
+        .map(|()| flags.dwFlags & 0x0001 != 0);
+        let mut elevated = None;
+        // SAFETY: the token handle is closed after use; the buffer is a
+        // correctly sized TOKEN_ELEVATION.
+        unsafe {
+            let mut token = HANDLE::default();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_ok() {
+                let mut elevation = TOKEN_ELEVATION::default();
+                let mut returned = 0u32;
+                if GetTokenInformation(
+                    token,
+                    TokenElevation,
+                    Some(&mut elevation as *mut _ as *mut _),
+                    std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                    &mut returned,
+                )
+                .is_ok()
+                {
+                    elevated = Some(elevation.TokenIsElevated != 0);
+                }
+                let _ = CloseHandle(token);
+            }
+        }
+        serde_json::json!({
+            "session_id": has_session.then_some(session),
+            "interactive_window_station": interactive,
+            "elevated": elevated,
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        serde_json::json!({
+            "display": std::env::var("DISPLAY").ok(),
+            "wayland_display": std::env::var("WAYLAND_DISPLAY").ok(),
+        })
+    }
+}

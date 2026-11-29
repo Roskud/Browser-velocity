@@ -180,6 +180,10 @@ fn with_protocol(builder: WebViewBuilder<'_>, bundle: Bundle) -> WebViewBuilder<
     })
 }
 
+/// How long the web engine gets to start before it is reported as broken.
+#[cfg(windows)]
+const ENVIRONMENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
+
 /// Creates a WebView in `context`, applying `configure` to the builder.
 fn create_view(
     parent: &Parent<'_>,
@@ -190,7 +194,7 @@ fn create_view(
 ) -> Result<WebView> {
     #[cfg(windows)]
     {
-        use wry::{WebViewBuilderExtWindows, WebViewExtWindows};
+        use wry::WebViewBuilderExtWindows;
         fn common<'a>(
             builder: WebViewBuilder<'a>,
             class: ViewClass,
@@ -215,35 +219,39 @@ fn create_view(
         }
         std::fs::create_dir_all(&context.data_dir)
             .map_err(|e| HostError::Platform(e.to_string()))?;
-        // First WebView of the context: this creates the environment. If a
-        // browser process from a previous run (started with different
-        // arguments) is still shutting down, creation fails until it is gone,
-        // so retry briefly.
-        let mut last_error = None;
+        // First WebView of the context: create its environment. If a browser
+        // process from a previous run (started with different arguments) is
+        // still shutting down, creation fails until it is gone, so retry
+        // briefly.
+        let mut last_error = String::new();
+        let deadline = std::time::Instant::now() + ENVIRONMENT_TIMEOUT;
         for attempt in 0..12 {
-            let mut web_context = wry::WebContext::new(Some(context.data_dir.clone()));
-            let builder = common(
-                WebViewBuilder::new_with_web_context(&mut web_context)
-                    .with_additional_browser_args(context.browser_args.clone()),
-                class,
-                private,
-                &configure,
-            );
-            match builder.build_as_child(parent.window) {
-                Ok(webview) => {
-                    context.environment = Some(webview.environment());
-                    return Ok(webview);
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                break;
+            };
+            match super::win::create_environment(
+                &context.data_dir,
+                &context.browser_args,
+                remaining,
+            ) {
+                Ok(environment) => {
+                    context.environment = Some(environment.clone());
+                    let builder = common(
+                        WebViewBuilder::new().with_environment(environment),
+                        class,
+                        private,
+                        &configure,
+                    );
+                    return Ok(builder.build_as_child(parent.window)?);
                 }
                 Err(err) => {
                     tracing::warn!(attempt, %err, context = %context.name, "WebView2 environment not ready");
-                    last_error = Some(err);
+                    last_error = err;
                     std::thread::sleep(std::time::Duration::from_millis(250));
                 }
             }
         }
-        Err(last_error
-            .map(HostError::Wry)
-            .unwrap_or_else(|| HostError::Platform("WebView2 unavailable".into())))
+        Err(HostError::Platform(last_error))
     }
     #[cfg(not(windows))]
     {

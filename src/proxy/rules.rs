@@ -1,0 +1,565 @@
+//! Per-site routing rules.
+//!
+//! A rule matches the *destination host of a connection*. That is the only
+//! thing the gateway can know for certain about a request, and it is what
+//! makes the routing verifiable: redirects, subdomains, WebSockets and
+//! third-party resources are all just connections to some host, and each is
+//! routed by the rule matching that host - not by the page that caused it.
+//! The UI says so explicitly, because "proxy for example.com" does not cover
+//! the CDN domains example.com loads its scripts from unless they are listed.
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+use serde::{Deserialize, Serialize};
+
+/// What to do with connections matching a rule.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleAction {
+    /// Connect without a proxy.
+    Direct,
+    /// Use the rule's proxy.
+    Proxy,
+    /// Refuse the connection.
+    Block,
+}
+
+impl RuleAction {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            RuleAction::Direct => "direct",
+            RuleAction::Proxy => "proxy",
+            RuleAction::Block => "block",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<RuleAction> {
+        match value {
+            "direct" => Some(RuleAction::Direct),
+            "proxy" => Some(RuleAction::Proxy),
+            "block" => Some(RuleAction::Block),
+            _ => None,
+        }
+    }
+}
+
+/// A stored rule.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct SiteRule {
+    pub id: i64,
+    pub position: i64,
+    pub pattern: String,
+    pub action: RuleAction,
+    pub proxy_id: Option<i64>,
+    pub enabled: bool,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PatternError {
+    #[error("the pattern is empty")]
+    Empty,
+    #[error("'{0}' is not a host name, IP address, network or wildcard pattern")]
+    Invalid(String),
+}
+
+/// A compiled host pattern.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Pattern {
+    /// `example.com` - the domain and every subdomain.
+    Domain(String),
+    /// `=example.com` - exactly this host.
+    Exact(String),
+    /// `*.example.com`, `*cdn*` - `*` matches any run of characters.
+    Glob(String),
+    /// `10.1.2.3`, `[::1]`
+    Ip(IpAddr),
+    /// `10.0.0.0/8`, `fd00::/8`
+    Net(IpAddr, u8),
+    /// `<local>` - names without a dot and private/loopback/link-local
+    /// addresses.
+    Local,
+}
+
+impl Pattern {
+    /// Parses a pattern as typed by the user. The canonical text (lower
+    /// case, punycode) is what gets stored.
+    pub fn parse(input: &str) -> Result<Pattern, PatternError> {
+        let text = input.trim();
+        if text.is_empty() {
+            return Err(PatternError::Empty);
+        }
+        let invalid = || PatternError::Invalid(text.chars().take(80).collect());
+        if text.len() > 253 {
+            return Err(invalid());
+        }
+        if text.eq_ignore_ascii_case("<local>") {
+            return Ok(Pattern::Local);
+        }
+        // Users paste URLs; take the host out of them.
+        let text = match text.split_once("://") {
+            Some((_, rest)) => rest.split(['/', '?', '#']).next().unwrap_or(""),
+            None => text,
+        };
+        if let Some((address, bits)) = text.split_once('/') {
+            let ip: IpAddr = address
+                .trim_matches(['[', ']'])
+                .parse()
+                .map_err(|_| invalid())?;
+            let bits: u8 = bits.parse().map_err(|_| invalid())?;
+            let max = if ip.is_ipv4() { 32 } else { 128 };
+            if bits > max {
+                return Err(invalid());
+            }
+            return Ok(Pattern::Net(mask(ip, bits), bits));
+        }
+        if let Ok(ip) = text.trim_matches(['[', ']']).parse::<IpAddr>() {
+            return Ok(Pattern::Ip(ip));
+        }
+        let (exact, body) = match text.strip_prefix('=') {
+            Some(rest) => (true, rest),
+            None => (false, text),
+        };
+        if body.contains('*') {
+            if exact {
+                return Err(invalid());
+            }
+            let glob = body.to_ascii_lowercase();
+            let ok = glob
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-._*".contains(c))
+                && glob.chars().any(|c| c != '*' && c != '.');
+            return if ok {
+                Ok(Pattern::Glob(glob))
+            } else {
+                Err(invalid())
+            };
+        }
+        // A leading dot is the common "suffix" notation; same meaning here.
+        let body = body.strip_prefix('.').unwrap_or(body);
+        // Strip a port if one was pasted along.
+        let body = match body.rsplit_once(':') {
+            Some((host, port)) if port.chars().all(|c| c.is_ascii_digit()) && !port.is_empty() => {
+                host
+            }
+            _ => body,
+        };
+        let host = super::model::normalize_host(body).map_err(|_| invalid())?;
+        if host.parse::<IpAddr>().is_ok() {
+            return Err(invalid());
+        }
+        Ok(if exact {
+            Pattern::Exact(host)
+        } else {
+            Pattern::Domain(host)
+        })
+    }
+
+    /// Canonical text of the pattern (what `parse` accepts back).
+    pub fn canonical(&self) -> String {
+        match self {
+            Pattern::Domain(domain) => domain.clone(),
+            Pattern::Exact(host) => format!("={host}"),
+            Pattern::Glob(glob) => glob.clone(),
+            Pattern::Ip(ip) => ip.to_string(),
+            Pattern::Net(ip, bits) => format!("{ip}/{bits}"),
+            Pattern::Local => "<local>".to_string(),
+        }
+    }
+
+    /// Does the pattern match this destination host (a lower-case DNS name
+    /// or an IP literal without brackets)?
+    pub fn matches(&self, host: &str) -> bool {
+        let ip = host.parse::<IpAddr>().ok();
+        match self {
+            Pattern::Domain(domain) => {
+                ip.is_none()
+                    && (host == domain
+                        || host
+                            .strip_suffix(domain.as_str())
+                            .is_some_and(|prefix| prefix.ends_with('.')))
+            }
+            Pattern::Exact(exact) => ip.is_none() && host == exact,
+            Pattern::Glob(glob) => ip.is_none() && glob_match(glob.as_bytes(), host.as_bytes()),
+            Pattern::Ip(rule) => ip.is_some_and(|ip| same_address(ip, *rule)),
+            Pattern::Net(net, bits) => ip.is_some_and(|ip| in_net(ip, *net, *bits)),
+            Pattern::Local => is_local_destination(host),
+        }
+    }
+}
+
+/// `*` matches any run of characters (including none and including dots).
+fn glob_match(pattern: &[u8], text: &[u8]) -> bool {
+    // Iterative matcher with backtracking to the last star: linear in
+    // practice and immune to pathological patterns.
+    let (mut p, mut t) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while t < text.len() {
+        if p < pattern.len() && pattern[p] == b'*' {
+            star = Some((p, t));
+            p += 1;
+        } else if p < pattern.len() && pattern[p] == text[t] {
+            p += 1;
+            t += 1;
+        } else if let Some((star_p, star_t)) = star {
+            p = star_p + 1;
+            t = star_t + 1;
+            star = Some((star_p, star_t + 1));
+        } else {
+            return false;
+        }
+    }
+    pattern[p..].iter().all(|b| *b == b'*')
+}
+
+fn mask(ip: IpAddr, bits: u8) -> IpAddr {
+    match ip {
+        IpAddr::V4(v4) => {
+            let value = u32::from(v4);
+            let mask = if bits == 0 {
+                0
+            } else {
+                u32::MAX << (32 - bits as u32)
+            };
+            IpAddr::V4(Ipv4Addr::from(value & mask))
+        }
+        IpAddr::V6(v6) => {
+            let value = u128::from(v6);
+            let mask = if bits == 0 {
+                0
+            } else {
+                u128::MAX << (128 - bits as u32)
+            };
+            IpAddr::V6(Ipv6Addr::from(value & mask))
+        }
+    }
+}
+
+/// IPv4-mapped IPv6 addresses are compared as the IPv4 address they carry.
+fn unmap(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
+        v4 => v4,
+    }
+}
+
+fn same_address(a: IpAddr, b: IpAddr) -> bool {
+    unmap(a) == unmap(b)
+}
+
+fn in_net(ip: IpAddr, net: IpAddr, bits: u8) -> bool {
+    let (ip, net) = (unmap(ip), unmap(net));
+    match (ip, net) {
+        (IpAddr::V4(_), IpAddr::V4(_)) | (IpAddr::V6(_), IpAddr::V6(_)) => mask(ip, bits) == net,
+        _ => false,
+    }
+}
+
+/// Is the address one that can only be on this machine or the local network?
+pub fn is_private_address(ip: IpAddr) -> bool {
+    match unmap(ip) {
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                // 100.64.0.0/10, carrier-grade NAT
+                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xC0) == 64)
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                // fc00::/7 unique local, fe80::/10 link-local
+                || (v6.segments()[0] & 0xFE00) == 0xFC00
+                || (v6.segments()[0] & 0xFFC0) == 0xFE80
+        }
+    }
+}
+
+/// A destination that is local by its text alone: an address in a private
+/// range, `localhost`, or a single-label name. Names are never resolved to
+/// decide this, so a public name pointing at a private address is *not*
+/// local - resolving it here would be exactly the DNS query a proxy user
+/// does not want to make.
+pub fn is_local_destination(host: &str) -> bool {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return is_private_address(ip);
+    }
+    host == "localhost" || host.ends_with(".localhost") || !host.contains('.')
+}
+
+/// Normalizes a destination host from a request for matching: lower case,
+/// no brackets, no trailing dot.
+pub fn normalize_destination(host: &str) -> String {
+    host.trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
+/// A rule ready for matching.
+#[derive(Clone, Debug)]
+pub struct CompiledRule {
+    pub id: i64,
+    pub pattern: Pattern,
+    pub action: RuleAction,
+    pub proxy_id: Option<i64>,
+}
+
+/// Compiles the enabled rules in order. Rules whose pattern no longer parses
+/// are skipped (they cannot be created through the UI).
+pub fn compile(rules: &[SiteRule]) -> Vec<CompiledRule> {
+    let mut ordered: Vec<&SiteRule> = rules.iter().filter(|r| r.enabled).collect();
+    ordered.sort_by_key(|r| (r.position, r.id));
+    ordered
+        .into_iter()
+        .filter_map(|rule| {
+            Some(CompiledRule {
+                id: rule.id,
+                pattern: Pattern::parse(&rule.pattern).ok()?,
+                action: rule.action,
+                proxy_id: rule.proxy_id,
+            })
+        })
+        .collect()
+}
+
+/// First matching rule, in list order.
+pub fn first_match<'a>(rules: &'a [CompiledRule], host: &str) -> Option<&'a CompiledRule> {
+    rules.iter().find(|rule| rule.pattern.matches(host))
+}
+
+/// The "site" a host belongs to, for keeping one proxy per site in rotation.
+///
+/// This is a heuristic (the last two labels, or three when the second-level
+/// label is a generic one under a country code such as `co.uk`); it does not
+/// use the public suffix list. It only groups hosts for proxy selection and
+/// is never used for a security decision.
+pub fn site_key(host: &str) -> &str {
+    if host.parse::<IpAddr>().is_ok() {
+        return host;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() <= 2 {
+        return host;
+    }
+    let tld = labels[labels.len() - 1];
+    let second = labels[labels.len() - 2];
+    let generic = matches!(
+        second,
+        "co" | "com" | "net" | "org" | "gov" | "edu" | "ac" | "or" | "ne" | "go" | "gob" | "nom"
+    );
+    let keep = if tld.len() == 2 && generic { 3 } else { 2 };
+    let skip: usize = labels[..labels.len() - keep.min(labels.len())]
+        .iter()
+        .map(|label| label.len() + 1)
+        .sum();
+    &host[skip..]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(text: &str) -> Pattern {
+        Pattern::parse(text).unwrap_or_else(|err| panic!("{text}: {err}"))
+    }
+
+    #[test]
+    fn domain_patterns_cover_subdomains() {
+        let rule = p("Example.COM");
+        assert_eq!(rule, Pattern::Domain("example.com".into()));
+        assert!(rule.matches("example.com"));
+        assert!(rule.matches("www.example.com"));
+        assert!(rule.matches("a.b.example.com"));
+        // Not a suffix match on characters:
+        assert!(!rule.matches("notexample.com"));
+        assert!(!rule.matches("example.com.evil.org"));
+        assert!(!rule.matches("example.co"));
+        // The leading-dot notation means the same.
+        assert_eq!(p(".example.com"), rule);
+    }
+
+    #[test]
+    fn exact_patterns() {
+        let rule = p("=example.com");
+        assert!(rule.matches("example.com"));
+        assert!(!rule.matches("www.example.com"));
+        assert_eq!(rule.canonical(), "=example.com");
+    }
+
+    #[test]
+    fn glob_patterns() {
+        let subdomains = p("*.example.com");
+        assert!(subdomains.matches("www.example.com"));
+        assert!(subdomains.matches("a.b.example.com"));
+        assert!(!subdomains.matches("example.com"));
+        let anywhere = p("*cdn*");
+        assert!(anywhere.matches("cdn.example.com"));
+        assert!(anywhere.matches("static-cdn42.example.net"));
+        assert!(!anywhere.matches("example.com"));
+        let middle = p("img*.example.com");
+        assert!(middle.matches("img.example.com"));
+        assert!(middle.matches("img-7.example.com"));
+        assert!(!middle.matches("www.example.com"));
+        // Never matches IP literals.
+        assert!(!p("*0*").matches("10.0.0.1"));
+    }
+
+    #[test]
+    fn glob_matching_is_not_exponential() {
+        let pattern = "*a*a*a*a*a*a*a*a*a*a*a*a*b";
+        let text = "a".repeat(200);
+        let started = std::time::Instant::now();
+        assert!(!glob_match(pattern.as_bytes(), text.as_bytes()));
+        assert!(started.elapsed() < std::time::Duration::from_millis(200));
+    }
+
+    #[test]
+    fn address_patterns() {
+        assert!(p("10.1.2.3").matches("10.1.2.3"));
+        assert!(!p("10.1.2.3").matches("10.1.2.4"));
+        assert!(p("[::1]").matches("::1"));
+        let net = p("192.168.0.0/16");
+        assert!(net.matches("192.168.44.1"));
+        assert!(!net.matches("192.169.0.1"));
+        assert!(!net.matches("example.com"));
+        // The network address is normalized.
+        assert_eq!(p("192.168.77.5/16").canonical(), "192.168.0.0/16");
+        let v6 = p("fd00::/8");
+        assert!(v6.matches("fd12:3456::1"));
+        assert!(!v6.matches("2001:db8::1"));
+        assert!(p("0.0.0.0/0").matches("8.8.8.8"));
+        // IPv4-mapped IPv6 is the same address.
+        assert!(p("10.0.0.0/8").matches("::ffff:10.1.2.3"));
+        // A domain rule never matches an address.
+        assert!(!p("example.com").matches("93.184.216.34"));
+    }
+
+    #[test]
+    fn local_pattern() {
+        let local = p("<local>");
+        for host in [
+            "localhost",
+            "app.localhost",
+            "intranet",
+            "127.0.0.1",
+            "10.0.0.7",
+            "172.16.5.5",
+            "192.168.1.1",
+            "169.254.10.10",
+            "100.64.1.1",
+            "::1",
+            "fe80::1",
+            "fd00::5",
+        ] {
+            assert!(local.matches(host), "{host}");
+        }
+        for host in [
+            "example.com",
+            "8.8.8.8",
+            "172.32.0.1",
+            "100.128.0.1",
+            "2001:db8::1",
+        ] {
+            assert!(!local.matches(host), "{host}");
+        }
+    }
+
+    #[test]
+    fn parsing_accepts_what_users_paste() {
+        assert_eq!(
+            p("https://www.example.com/path?q=1"),
+            Pattern::Domain("www.example.com".into())
+        );
+        assert_eq!(p("example.com:8443"), Pattern::Domain("example.com".into()));
+        assert_eq!(
+            p("  пример.рф "),
+            Pattern::Domain("xn--e1afmkfd.xn--p1ai".into())
+        );
+    }
+
+    #[test]
+    fn parsing_rejects_garbage() {
+        for bad in [
+            "",
+            "   ",
+            "*",
+            "*.*",
+            "exa mple.com",
+            "10.0.0.0/33",
+            "fd00::/129",
+            "10.0.0.0/x",
+            "=*.example.com",
+            "a/b",
+            "exa$mple.com",
+        ] {
+            assert!(Pattern::parse(bad).is_err(), "{bad:?} must be rejected");
+        }
+    }
+
+    #[test]
+    fn canonical_text_roundtrips() {
+        for text in [
+            "example.com",
+            "=example.com",
+            "*.example.com",
+            "10.1.2.3",
+            "10.0.0.0/8",
+            "fd00::/8",
+            "<local>",
+        ] {
+            let pattern = p(text);
+            assert_eq!(Pattern::parse(&pattern.canonical()).unwrap(), pattern);
+        }
+    }
+
+    fn rule(id: i64, position: i64, pattern: &str, action: RuleAction) -> SiteRule {
+        SiteRule {
+            id,
+            position,
+            pattern: pattern.into(),
+            action,
+            proxy_id: (action == RuleAction::Proxy).then_some(7),
+            enabled: true,
+            note: String::new(),
+        }
+    }
+
+    #[test]
+    fn first_match_wins_in_position_order() {
+        let mut rules = vec![
+            rule(1, 2, "example.com", RuleAction::Proxy),
+            rule(2, 1, "api.example.com", RuleAction::Direct),
+            rule(3, 3, "*.tracker.net", RuleAction::Block),
+        ];
+        let compiled = compile(&rules);
+        assert_eq!(first_match(&compiled, "api.example.com").unwrap().id, 2);
+        assert_eq!(first_match(&compiled, "www.example.com").unwrap().id, 1);
+        assert_eq!(first_match(&compiled, "x.tracker.net").unwrap().id, 3);
+        assert!(first_match(&compiled, "other.org").is_none());
+
+        // Disabled rules do not take part.
+        rules[1].enabled = false;
+        let compiled = compile(&rules);
+        assert_eq!(first_match(&compiled, "api.example.com").unwrap().id, 1);
+    }
+
+    #[test]
+    fn destinations_are_normalized() {
+        assert_eq!(normalize_destination("WWW.Example.COM."), "www.example.com");
+        assert_eq!(normalize_destination("[2001:DB8::1]"), "2001:db8::1");
+    }
+
+    #[test]
+    fn site_keys() {
+        assert_eq!(site_key("example.com"), "example.com");
+        assert_eq!(site_key("www.example.com"), "example.com");
+        assert_eq!(site_key("a.b.c.example.com"), "example.com");
+        assert_eq!(site_key("www.example.co.uk"), "example.co.uk");
+        assert_eq!(site_key("example.co.uk"), "example.co.uk");
+        assert_eq!(site_key("shop.example.com.au"), "example.com.au");
+        assert_eq!(site_key("localhost"), "localhost");
+        assert_eq!(site_key("10.0.0.1"), "10.0.0.1");
+        assert_eq!(site_key("2001:db8::1"), "2001:db8::1");
+    }
+}

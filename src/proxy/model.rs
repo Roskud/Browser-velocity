@@ -1,0 +1,645 @@
+//! Proxy profiles: what is stored, what is accepted as input, and what the
+//! browser tells the user about the safety of each kind of proxy.
+
+use std::net::IpAddr;
+
+use serde::{Deserialize, Serialize};
+
+use crate::security::Secret;
+
+/// Protocol spoken with the proxy server.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ProxyKind {
+    /// HTTP proxy (`CONNECT` for HTTPS, absolute-URI requests for HTTP).
+    #[default]
+    Http,
+    /// HTTP proxy reached over TLS.
+    Https,
+    /// SOCKS version 5 (RFC 1928), names resolved by the proxy.
+    Socks5,
+}
+
+impl ProxyKind {
+    pub const ALL: [ProxyKind; 3] = [ProxyKind::Http, ProxyKind::Https, ProxyKind::Socks5];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ProxyKind::Http => "http",
+            ProxyKind::Https => "https",
+            ProxyKind::Socks5 => "socks5",
+        }
+    }
+
+    /// Parses a scheme name as users write it.
+    pub fn parse(value: &str) -> Option<ProxyKind> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "http" => Some(ProxyKind::Http),
+            "https" => Some(ProxyKind::Https),
+            "socks5" | "socks5h" | "socks" => Some(ProxyKind::Socks5),
+            _ => None,
+        }
+    }
+
+    pub const fn default_port(self) -> u16 {
+        match self {
+            ProxyKind::Http => 8080,
+            ProxyKind::Https => 443,
+            ProxyKind::Socks5 => 1080,
+        }
+    }
+}
+
+/// Outcome category of a proxy check.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckStatus {
+    Ok,
+    /// The proxy host name does not resolve.
+    DnsFailure,
+    /// Nothing is listening on the proxy address.
+    Refused,
+    /// The proxy address cannot be reached at all.
+    Unreachable,
+    /// No answer in time.
+    Timeout,
+    /// The proxy demands credentials and none are configured.
+    AuthRequired,
+    /// The proxy rejected the configured credentials.
+    AuthFailed,
+    /// The server does not behave like a proxy of the configured kind.
+    ProtocolError,
+    /// TLS to the proxy or to the check service failed (certificate, protocol).
+    TlsError,
+    /// The proxy works but could not reach the check service.
+    TargetUnreachable,
+    /// The proxy refuses to connect to the check service.
+    TargetBlocked,
+    /// The check service answered with something unusable.
+    BadResponse,
+    /// The stored password cannot be decrypted on this device.
+    SecretUnavailable,
+}
+
+impl CheckStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            CheckStatus::Ok => "ok",
+            CheckStatus::DnsFailure => "dns_failure",
+            CheckStatus::Refused => "refused",
+            CheckStatus::Unreachable => "unreachable",
+            CheckStatus::Timeout => "timeout",
+            CheckStatus::AuthRequired => "auth_required",
+            CheckStatus::AuthFailed => "auth_failed",
+            CheckStatus::ProtocolError => "protocol_error",
+            CheckStatus::TlsError => "tls_error",
+            CheckStatus::TargetUnreachable => "target_unreachable",
+            CheckStatus::TargetBlocked => "target_blocked",
+            CheckStatus::BadResponse => "bad_response",
+            CheckStatus::SecretUnavailable => "secret_unavailable",
+        }
+    }
+}
+
+/// Result of one proxy check. Every number is a measurement taken during the
+/// check; fields the check could not determine are `None`, never estimated.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct CheckResult {
+    /// Unix time in milliseconds.
+    pub checked_at: i64,
+    pub ok: bool,
+    pub status: CheckStatus,
+    /// TCP connection to the proxy server.
+    pub connect_ms: Option<u32>,
+    /// Until the tunnel through the proxy was ready (includes `connect_ms`).
+    pub tunnel_ms: Option<u32>,
+    /// Request sent -> first byte of the answer, through the proxy.
+    pub latency_ms: Option<u32>,
+    /// Whole check.
+    pub total_ms: u32,
+    /// Address the check service saw the request coming from.
+    pub external_ip: Option<String>,
+    /// Country *as reported by the check service*. Velocity has no
+    /// geolocation database and never derives a country itself.
+    pub country: Option<String>,
+    /// Host of the service that reported `external_ip` / `country`.
+    pub source: Option<String>,
+    /// Safe human-readable detail (never contains credentials).
+    pub error: Option<String>,
+}
+
+impl CheckResult {
+    pub fn failed(status: CheckStatus, error: impl Into<String>, total_ms: u32) -> CheckResult {
+        CheckResult {
+            checked_at: crate::storage::now_ms(),
+            ok: false,
+            status,
+            connect_ms: None,
+            tunnel_ms: None,
+            latency_ms: None,
+            total_ms,
+            external_ip: None,
+            country: None,
+            source: None,
+            error: Some(error.into()),
+        }
+    }
+}
+
+/// Share of recent checks that succeeded.
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Reliability {
+    pub ok: u32,
+    pub total: u32,
+}
+
+impl Reliability {
+    /// Percentage, or `None` when the proxy has never been checked.
+    pub fn percent(self) -> Option<u32> {
+        (self.total > 0).then(|| (self.ok * 100 + self.total / 2) / self.total)
+    }
+}
+
+/// A saved proxy as shown to the UI. The password is never part of it.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct ProxyProfile {
+    pub id: i64,
+    pub name: String,
+    pub kind: ProxyKind,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub has_password: bool,
+    pub group: String,
+    pub favorite: bool,
+    pub notes: String,
+    pub position: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub last_check: Option<CheckResult>,
+    pub reliability: Reliability,
+}
+
+impl ProxyProfile {
+    /// `host:port`, with brackets around IPv6 literals.
+    pub fn endpoint(&self) -> String {
+        format_endpoint(&self.host, self.port)
+    }
+
+    pub fn has_auth(&self) -> bool {
+        !self.username.is_empty() || self.has_password
+    }
+
+    /// Identity used to detect duplicates.
+    pub fn identity(&self) -> (ProxyKind, String, u16, String) {
+        (
+            self.kind,
+            self.host.clone(),
+            self.port,
+            self.username.clone(),
+        )
+    }
+}
+
+pub fn format_endpoint(host: &str, port: u16) -> String {
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+/// What to do with the stored password when saving a profile.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum PasswordChange {
+    /// Leave whatever is stored.
+    #[default]
+    Keep,
+    Clear,
+    Set(Secret),
+}
+
+/// Validated input for creating or updating a profile.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProxyDraft {
+    pub name: String,
+    pub kind: ProxyKind,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub password: PasswordChange,
+    pub group: String,
+    pub favorite: bool,
+    pub notes: String,
+}
+
+/// Unvalidated input as the UI sends it.
+#[derive(Deserialize, Clone, Default)]
+#[serde(default)]
+pub struct ProxyInput {
+    pub name: String,
+    pub kind: Option<ProxyKind>,
+    pub host: String,
+    pub port: u32,
+    pub username: String,
+    /// `null`/absent keeps the stored password, `""` removes it.
+    pub password: Option<String>,
+    pub group: String,
+    pub favorite: bool,
+    pub notes: String,
+}
+
+impl std::fmt::Debug for ProxyInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProxyInput")
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "***"))
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ModelError {
+    #[error("the proxy address is empty")]
+    EmptyHost,
+    #[error("'{0}' is not a valid host name or IP address")]
+    BadHost(String),
+    #[error("the port must be between 1 and 65535")]
+    BadPort,
+    #[error("the user name is too long or contains characters a proxy cannot accept")]
+    BadUsername,
+    #[error("the password is too long or contains characters a proxy cannot accept")]
+    BadPassword,
+    #[error("a password needs a user name")]
+    PasswordWithoutUsername,
+    #[error("the {0} is too long")]
+    TooLong(&'static str),
+}
+
+impl ModelError {
+    /// Stable code for the UI.
+    pub fn code(&self) -> &'static str {
+        match self {
+            ModelError::EmptyHost => "empty_host",
+            ModelError::BadHost(_) => "bad_host",
+            ModelError::BadPort => "bad_port",
+            ModelError::BadUsername => "bad_username",
+            ModelError::BadPassword => "bad_password",
+            ModelError::PasswordWithoutUsername => "password_without_username",
+            ModelError::TooLong(_) => "too_long",
+        }
+    }
+}
+
+pub const MAX_NAME: usize = 80;
+pub const MAX_GROUP: usize = 40;
+pub const MAX_NOTES: usize = 500;
+/// RFC 1929 limits both fields to 255 bytes; the same cap is applied to HTTP
+/// proxies so a profile can change kind without becoming invalid.
+pub const MAX_CREDENTIAL_BYTES: usize = 255;
+
+/// Normalizes and validates a proxy host: a DNS name, an IPv4 address or an
+/// IPv6 address (brackets optional). Rejects anything that carries a scheme,
+/// a path, credentials or whitespace.
+pub fn normalize_host(input: &str) -> Result<String, ModelError> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err(ModelError::EmptyHost);
+    }
+    let bad = || ModelError::BadHost(trimmed.chars().take(80).collect());
+    if trimmed.len() > 253 + 2 {
+        return Err(bad());
+    }
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'));
+    if let Some(inner) = unbracketed {
+        return match inner.parse::<IpAddr>() {
+            Ok(IpAddr::V6(v6)) => Ok(v6.to_string()),
+            _ => Err(bad()),
+        };
+    }
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return Ok(ip.to_string());
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || "/\\@?#:[]%".contains(c))
+    {
+        return Err(bad());
+    }
+    match url::Host::parse(trimmed) {
+        Ok(url::Host::Domain(domain)) => {
+            let valid_labels = domain.split('.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            });
+            // All-numeric names ("1234", "1.2.3") are malformed addresses,
+            // not host names.
+            let numeric = domain.chars().all(|c| c.is_ascii_digit() || c == '.');
+            if valid_labels && !numeric && domain.len() <= 253 {
+                Ok(domain)
+            } else {
+                Err(bad())
+            }
+        }
+        // Canonical addresses were handled above. What is left are the
+        // shorthand spellings ("1234", "0x7f.1") that URL parsers accept;
+        // in a proxy list they are far more likely to be mistakes.
+        Ok(url::Host::Ipv4(_)) | Ok(url::Host::Ipv6(_)) | Err(_) => Err(bad()),
+    }
+}
+
+fn credential_ok(value: &str) -> bool {
+    value.len() <= MAX_CREDENTIAL_BYTES && !value.chars().any(|c| c.is_control())
+}
+
+/// Credentials must never be able to break out of a header line or a SOCKS
+/// field, whatever a proxy list contains.
+pub fn validate_credentials(
+    kind: ProxyKind,
+    username: &str,
+    password: Option<&str>,
+) -> Result<(), ModelError> {
+    if !credential_ok(username) {
+        return Err(ModelError::BadUsername);
+    }
+    // RFC 7617: the user-id of Basic authentication cannot contain a colon.
+    if kind != ProxyKind::Socks5 && username.contains(':') {
+        return Err(ModelError::BadUsername);
+    }
+    if let Some(password) = password {
+        if !credential_ok(password) {
+            return Err(ModelError::BadPassword);
+        }
+        if !password.is_empty() && username.is_empty() {
+            return Err(ModelError::PasswordWithoutUsername);
+        }
+    }
+    Ok(())
+}
+
+fn clean_text(value: &str, max: usize, what: &'static str) -> Result<String, ModelError> {
+    let cleaned: String = value
+        .trim()
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    if cleaned.chars().count() > max {
+        return Err(ModelError::TooLong(what));
+    }
+    Ok(cleaned)
+}
+
+impl ProxyInput {
+    /// Validates the input into a draft that is safe to store and to use.
+    pub fn validate(self) -> Result<ProxyDraft, ModelError> {
+        let kind = self.kind.unwrap_or_default();
+        let host = normalize_host(&self.host)?;
+        let port = u16::try_from(self.port)
+            .ok()
+            .filter(|p| *p != 0)
+            .ok_or(ModelError::BadPort)?;
+        let username = self.username.trim().to_string();
+        validate_credentials(kind, &username, self.password.as_deref())?;
+        let password = match self.password {
+            None => PasswordChange::Keep,
+            Some(p) if p.is_empty() => PasswordChange::Clear,
+            Some(p) => PasswordChange::Set(Secret::new(p)),
+        };
+        let mut name = clean_text(&self.name, MAX_NAME, "name")?;
+        if name.is_empty() {
+            name = format_endpoint(&host, port);
+        }
+        Ok(ProxyDraft {
+            name,
+            kind,
+            host,
+            port,
+            username,
+            password,
+            group: clean_text(&self.group, MAX_GROUP, "group name")?,
+            favorite: self.favorite,
+            notes: clean_text(&self.notes, MAX_NOTES, "note")?,
+        })
+    }
+}
+
+/// Things the user should know before trusting a proxy of this kind. The UI
+/// shows the text for each code; the list is what the browser can state as
+/// fact from the configuration alone.
+pub fn security_notes(kind: ProxyKind, has_auth: bool) -> Vec<&'static str> {
+    let mut notes = Vec::new();
+    match kind {
+        ProxyKind::Http => {
+            // The hop to the proxy is plain TCP.
+            notes.push("link_unencrypted");
+            if has_auth {
+                notes.push("credentials_cleartext");
+            }
+        }
+        ProxyKind::Socks5 => {
+            notes.push("link_unencrypted");
+            if has_auth {
+                notes.push("credentials_cleartext");
+            }
+        }
+        ProxyKind::Https => notes.push("link_encrypted"),
+    }
+    // True of every proxy: its operator sees which hosts are contacted, and
+    // the content of anything that is not HTTPS.
+    notes.push("operator_sees_destinations");
+    notes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn input(host: &str, port: u32) -> ProxyInput {
+        ProxyInput {
+            host: host.into(),
+            port,
+            ..ProxyInput::default()
+        }
+    }
+
+    #[test]
+    fn kinds() {
+        assert_eq!(ProxyKind::parse("SOCKS5"), Some(ProxyKind::Socks5));
+        assert_eq!(ProxyKind::parse("socks5h"), Some(ProxyKind::Socks5));
+        assert_eq!(ProxyKind::parse(" https "), Some(ProxyKind::Https));
+        assert_eq!(ProxyKind::parse("socks4"), None);
+        assert_eq!(ProxyKind::parse("ftp"), None);
+        for kind in ProxyKind::ALL {
+            assert_eq!(ProxyKind::parse(kind.as_str()), Some(kind));
+            assert_eq!(
+                serde_json::to_string(&kind).unwrap(),
+                format!("\"{}\"", kind.as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn hosts() {
+        assert_eq!(
+            normalize_host(" Proxy.Example.COM ").unwrap(),
+            "proxy.example.com"
+        );
+        assert_eq!(normalize_host("10.0.0.1").unwrap(), "10.0.0.1");
+        assert_eq!(normalize_host("[2001:db8::1]").unwrap(), "2001:db8::1");
+        assert_eq!(normalize_host("2001:DB8::1").unwrap(), "2001:db8::1");
+        assert_eq!(normalize_host("localhost").unwrap(), "localhost");
+        assert_eq!(normalize_host("my_proxy.lan").unwrap(), "my_proxy.lan");
+        assert_eq!(
+            normalize_host("прокси.рф").unwrap(),
+            "xn--h1adldfi.xn--p1ai"
+        );
+        for bad in [
+            "",
+            "  ",
+            "http://proxy.example.com",
+            "proxy.example.com/path",
+            "user@proxy.example.com",
+            "proxy.example.com:8080",
+            "proxy example.com",
+            "proxy\r\nHost: evil",
+            "-bad.example.com",
+            "a..b",
+            "1234",
+            "1.2.3",
+            "999.1.1.1",
+            "[10.0.0.1]",
+            "[::1",
+            "%00",
+        ] {
+            assert!(normalize_host(bad).is_err(), "{bad:?} must be rejected");
+        }
+        assert!(normalize_host(&"a".repeat(300)).is_err());
+    }
+
+    #[test]
+    fn draft_validation() {
+        let draft = input("proxy.example.com", 8080).validate().unwrap();
+        assert_eq!(draft.name, "proxy.example.com:8080");
+        assert_eq!(draft.kind, ProxyKind::Http);
+        assert_eq!(draft.password, PasswordChange::Keep);
+
+        assert_eq!(input("h.example", 0).validate(), Err(ModelError::BadPort));
+        assert_eq!(
+            input("h.example", 70000).validate(),
+            Err(ModelError::BadPort)
+        );
+        assert_eq!(input("", 80).validate(), Err(ModelError::EmptyHost));
+
+        let v6 = input("::1", 1080).validate().unwrap();
+        assert_eq!(v6.name, "[::1]:1080");
+    }
+
+    #[test]
+    fn password_changes() {
+        let mut with = input("h.example", 80);
+        with.username = "user".into();
+        with.password = Some("p:a:s:s".into());
+        assert_eq!(
+            with.validate().unwrap().password,
+            PasswordChange::Set(Secret::new("p:a:s:s"))
+        );
+
+        let mut clear = input("h.example", 80);
+        clear.password = Some(String::new());
+        assert_eq!(clear.validate().unwrap().password, PasswordChange::Clear);
+
+        let mut orphan = input("h.example", 80);
+        orphan.password = Some("secret".into());
+        assert_eq!(orphan.validate(), Err(ModelError::PasswordWithoutUsername));
+    }
+
+    #[test]
+    fn credentials_cannot_inject_protocol_data() {
+        for bad in ["user\r\nX-Injected: 1", "user\n", "user\0", "tab\tuser"] {
+            assert_eq!(
+                validate_credentials(ProxyKind::Http, bad, None),
+                Err(ModelError::BadUsername),
+                "{bad:?}"
+            );
+            assert_eq!(
+                validate_credentials(ProxyKind::Socks5, "user", Some(bad)),
+                Err(ModelError::BadPassword),
+                "{bad:?}"
+            );
+        }
+        // A colon would shift the boundary between user and password in
+        // Basic authentication.
+        assert_eq!(
+            validate_credentials(ProxyKind::Http, "us:er", Some("p")),
+            Err(ModelError::BadUsername)
+        );
+        assert!(validate_credentials(ProxyKind::Socks5, "us:er", Some("p")).is_ok());
+        assert!(validate_credentials(ProxyKind::Http, &"u".repeat(255), Some("p")).is_ok());
+        assert!(validate_credentials(ProxyKind::Http, &"u".repeat(256), Some("p")).is_err());
+        assert!(validate_credentials(ProxyKind::Http, "u", Some(&"p".repeat(256))).is_err());
+    }
+
+    #[test]
+    fn text_fields_are_cleaned_and_bounded() {
+        let mut named = input("h.example", 80);
+        named.name = "  My\tproxy\n ".into();
+        named.group = "EU".into();
+        let draft = named.validate().unwrap();
+        assert_eq!(draft.name, "My proxy");
+        assert_eq!(draft.group, "EU");
+
+        let mut long = input("h.example", 80);
+        long.name = "x".repeat(81);
+        assert_eq!(long.validate(), Err(ModelError::TooLong("name")));
+    }
+
+    #[test]
+    fn debug_output_never_contains_the_password() {
+        let mut secret = input("h.example", 80);
+        secret.username = "user".into();
+        secret.password = Some("hunter2".into());
+        let printed = format!("{secret:?}");
+        assert!(!printed.contains("hunter2"));
+        let printed = format!("{:?}", secret.validate().unwrap());
+        assert!(!printed.contains("hunter2"));
+    }
+
+    #[test]
+    fn notes_by_kind() {
+        assert_eq!(
+            security_notes(ProxyKind::Http, true),
+            vec![
+                "link_unencrypted",
+                "credentials_cleartext",
+                "operator_sees_destinations"
+            ]
+        );
+        assert_eq!(
+            security_notes(ProxyKind::Socks5, false),
+            vec!["link_unencrypted", "operator_sees_destinations"]
+        );
+        assert_eq!(
+            security_notes(ProxyKind::Https, true),
+            vec!["link_encrypted", "operator_sees_destinations"]
+        );
+    }
+
+    #[test]
+    fn reliability_percent() {
+        assert_eq!(Reliability::default().percent(), None);
+        assert_eq!(Reliability { ok: 9, total: 10 }.percent(), Some(90));
+        assert_eq!(Reliability { ok: 2, total: 3 }.percent(), Some(67));
+        assert_eq!(Reliability { ok: 0, total: 4 }.percent(), Some(0));
+    }
+}

@@ -222,6 +222,7 @@ impl BrowserWindow {
                 builder = builder.with_window_icon(Some(icon));
             }
         }
+        crate::app::shell::watchdog::stage("create_window");
         let window = builder.build(target).map_err(|err| err.to_string())?;
 
         // A saved position may be on a monitor that is gone.
@@ -246,9 +247,13 @@ impl BrowserWindow {
         };
 
         // Show the (graphite) window before the WebViews exist so the user
-        // sees something immediately.
-        window.set_visible(true);
-        core.metrics.mark("window_visible");
+        // sees something immediately. `VELOCITY_STARTUP_HIDDEN` keeps it
+        // hidden until the views exist (a diagnostic switch).
+        let show_late = std::env::var_os("VELOCITY_STARTUP_HIDDEN").is_some();
+        if !show_late {
+            window.set_visible(true);
+            core.metrics.mark("window_visible");
+        }
 
         let chrome_height = CHROME_BASE_HEIGHT
             + if core.settings.show_bookmarks_bar {
@@ -270,6 +275,7 @@ impl BrowserWindow {
         let flavor = core.flavor;
         let devtools = core.settings.devtools_enabled;
         let started = Instant::now();
+        crate::app::shell::watchdog::stage("create_toolbar_view");
         let chrome = {
             let parent = Parent {
                 window: &window,
@@ -295,6 +301,7 @@ impl BrowserWindow {
         core.metrics
             .record_webview_creation(started.elapsed().as_secs_f64() * 1000.0);
         core.metrics.mark("chrome_view_created");
+        crate::app::shell::watchdog::stage("create_first_tab");
 
         let mut this = BrowserWindow {
             window,
@@ -374,6 +381,11 @@ impl BrowserWindow {
             }
         }
         core.metrics.mark("first_tab_created");
+        if show_late {
+            this.window.set_visible(true);
+            core.metrics.mark("window_visible");
+        }
+        crate::app::shell::watchdog::stage("window_open");
         Ok(this)
     }
 

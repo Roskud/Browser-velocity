@@ -1,7 +1,22 @@
 //! Velocity Proxy Manager.
+//!
+//! * [`model`], [`import`], [`rules`] - what a proxy and a routing rule are.
+//! * [`store`] - persistence; passwords only ever in vault-protected form.
+//! * [`upstream`] - speaking HTTP CONNECT, HTTPS and SOCKS5 to proxies.
+//! * [`router`] - which route a connection takes: rules, rotation, failover
+//!   and the kill switch.
+//! * [`gateway`] - the loopback proxy the browser engine is pointed at.
+//! * [`tester`] - proxy checks.
+//! * [`service`] - the facade the rest of the browser uses.
 
 pub mod config;
+pub mod import;
+pub mod model;
+pub mod rules;
 pub mod service;
+#[doc(hidden)]
+pub mod testkit;
+pub mod upstream;
 
 #[cfg(shell)]
 pub mod commands;

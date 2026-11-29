@@ -1,9 +1,11 @@
 //! The GUI application: event loop, windows, session handling, timers.
 
+mod diagnose;
 pub mod platform;
 mod selftest;
 pub mod services;
 pub mod state;
+pub mod watchdog;
 
 use std::{
     collections::HashMap,
@@ -844,6 +846,9 @@ fn fatal(message: &str) -> i32 {
 /// Runs the browser. Returns only when start-up fails or another instance
 /// took over; otherwise the event loop ends the process.
 pub fn run(args: Args, metrics: Metrics) -> i32 {
+    if args.diagnose {
+        return diagnose::run(&args);
+    }
     let paths = match AppPaths::resolve(args.user_data_dir.as_deref()) {
         Ok(paths) => paths,
         Err(err) => return fatal(&format!("Cannot determine the data folder: {err}")),
@@ -863,6 +868,16 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
         || std::env::var_os("VELOCITY_LOG").is_some();
     logging::init(Some(&paths.logs_dir()), level, log_to_stderr);
     tracing::info!(version = crate::VERSION, "starting");
+    if let Some(report) = args.self_test.clone() {
+        // The scenario has its own per-step timeouts, but they only run
+        // while the event loop does. This covers everything else - above
+        // all a web engine that never finishes starting.
+        let marks = metrics.clone();
+        watchdog::arm(selftest::WATCHDOG_LIMIT, move |stage, running| {
+            selftest::write_stuck_report(&report, stage, running, &marks);
+            std::process::exit(4);
+        });
+    }
 
     if let Some(pid) = args.restart_of {
         platform::wait_for_process_exit(pid, Duration::from_secs(10));
@@ -976,6 +991,7 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
         }
     }
 
+    watchdog::stage("event_loop");
     event_loop.run(move |event, target, control_flow| {
         match event {
             Event::WindowEvent {
