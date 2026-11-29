@@ -1,7 +1,7 @@
 /target/
 /dist/
 /node_modules/
-/ui-tests/node_modules/
+/ui-tests/node_modules
 /ui-tests/test-results/
 /ui-tests/playwright-report/
 *.log

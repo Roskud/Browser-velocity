@@ -237,6 +237,7 @@ pub fn put_cookies(
     match read {
         Err(err) => outcome.error = Some(err.code().to_string()),
         Ok(set) => {
+            outcome.app_bound = set.app_bound;
             outcome.unreadable = set.unreadable;
             outcome.skipped = set.skipped;
             outcome.truncated = set.truncated;
@@ -244,7 +245,7 @@ pub fn put_cookies(
                 .windows
                 .get(&window)
                 .filter(|win| !win.private)
-                .and_then(|win| tab.and_then(|tab| win.view(tab)));
+                .and_then(|win| ordinary_view(win, tab));
             match view.map(|view| view.add_cookies(&set.cookies)) {
                 Some(Some((added, refused))) => {
                     outcome.imported = added;
@@ -263,4 +264,29 @@ pub fn put_cookies(
     }
     report.cookies = Some(outcome);
     report
+}
+
+/// A view whose engine profile is the one of ordinary tabs: the page that
+/// asked if it is in one, else another tab of the window that is. A tab
+/// bound to a proxy has a cookie store of its own, kept apart on purpose,
+/// and never gets the user's sign-ins.
+fn ordinary_view(
+    win: &BrowserWindow,
+    preferred: Option<TabId>,
+) -> Option<&crate::webview::host::ContentView> {
+    let ordinary = |tab: TabId| {
+        win.strip
+            .get(tab)
+            .is_some_and(|tab| tab.context == crate::tabs::DEFAULT_CONTEXT)
+    };
+    preferred
+        .filter(|tab| ordinary(*tab))
+        .and_then(|tab| win.view(tab))
+        .or_else(|| {
+            win.strip
+                .tabs()
+                .iter()
+                .filter(|tab| tab.context == crate::tabs::DEFAULT_CONTEXT)
+                .find_map(|tab| win.view(tab.id))
+        })
 }

@@ -252,7 +252,8 @@ function importReport(report) {
       lines.push(has(key) ? t(key, { browser: report.browser }) : t("set.import.done.cookies_failed"));
     } else {
       lines.push(cookies.imported > 0 ? t("set.import.done.cookies", { n: cookies.imported }) : t("set.import.done.cookies_none"));
-      if (cookies.unreadable > 0) lines.push(t("set.import.done.cookies_unreadable", { n: cookies.unreadable, browser: report.browser }));
+      if (cookies.app_bound > 0) lines.push(t("set.import.done.cookies_app_bound", { n: cookies.app_bound, browser: report.browser }));
+      if (cookies.unreadable > 0) lines.push(t("set.import.done.cookies_unreadable", { n: cookies.unreadable }));
       if (cookies.skipped > 0) lines.push(t("set.import.done.cookies_skipped", { n: cookies.skipped }));
       if (cookies.truncated) lines.push(t("set.import.done.cookies_truncated"));
     }

@@ -293,10 +293,12 @@ pub struct CookieReport {
     /// Cookies the engine took.
     pub imported: usize,
     /// Cookies the other browser encrypts so that only it can read them
-    /// (app-bound encryption of newer Chrome and Edge), or that did not
-    /// decrypt.
+    /// (app-bound encryption of Chrome 127 and later).
+    pub app_bound: usize,
+    /// Cookies that did not decrypt.
     pub unreadable: usize,
-    /// Cookies that were not usable, or that the engine refused.
+    /// Cookies left out (expired, of a container or partitioned, too large,
+    /// damaged) or refused by the engine.
     pub skipped: usize,
     /// The profile had more than the import takes; the rest was left.
     pub truncated: bool,
@@ -694,15 +696,16 @@ fn read_cookies(source: &Source, own_dir: &Path) -> Result<CookieSet, ImportErro
         tracing::debug!(reason = %err.0, "another browser's cookie database cannot be used");
         ImportError::Malformed(Part::Cookies)
     };
+    let now = now_ms() / 1000;
     match source.family {
-        Family::Firefox => cookies::read_firefox(copy.conn()).map_err(unusable),
+        Family::Firefox => cookies::read_firefox(copy.conn(), now).map_err(unusable),
         Family::Chromium => {
             let key = source
                 .local_state
                 .as_deref()
                 .and_then(|path| files::read_limited(path, cookies::MAX_LOCAL_STATE_BYTES).ok())
                 .and_then(|bytes| cookies::os_crypt_key(&bytes));
-            cookies::read_chromium(copy.conn(), key.as_ref()).map_err(unusable)
+            cookies::read_chromium(copy.conn(), key.as_deref(), now).map_err(unusable)
         }
     }
 }

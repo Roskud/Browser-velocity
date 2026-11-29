@@ -1131,43 +1131,50 @@ pub fn add_cookies(webview: &WebView, cookies: &[crate::migration::Cookie]) -> C
 }
 
 /// Reads back the cookies the engine profile of `webview` would send to
-/// `uri`, as (name, value) pairs; `done` runs on this thread.
+/// `uri`; `done` runs on this thread, once, whatever happens.
 pub fn read_cookies(
     webview: &WebView,
     uri: &str,
-    done: impl FnOnce(std::result::Result<Vec<(String, String)>, String>) + 'static,
+    done: impl FnOnce(std::result::Result<Vec<super::host::StoredCookie>, String>) + 'static,
 ) {
-    let done = Rc::new(RefCell::new(Some(done)));
-    let answer = done.clone();
-    let finish = move |result: std::result::Result<Vec<(String, String)>, String>| {
-        if let Some(done) = answer.borrow_mut().take() {
-            done(result);
+    type Answer = std::result::Result<Vec<super::host::StoredCookie>, String>;
+    type Waiting = RefCell<Option<Box<dyn FnOnce(Answer)>>>;
+    let done: Rc<Waiting> = Rc::new(RefCell::new(Some(Box::new(done))));
+    let finish = {
+        let done = done.clone();
+        move |answer: Answer| {
+            if let Some(done) = done.borrow_mut().take() {
+                done(answer);
+            }
         }
     };
     let finish = Rc::new(finish);
-    let handler_finish = finish.clone();
+    let answered = finish.clone();
     let handler = GetCookiesCompletedHandler::create(Box::new(move |result, list| {
-        let read = match (result, list) {
-            (Ok(()), Some(list)) => {
-                let mut pairs = Vec::new();
-                let mut count = 0u32;
-                // SAFETY: reading a list the engine handed to this callback.
-                unsafe {
-                    list.Count(&mut count)?;
-                    for index in 0..count {
-                        let cookie = list.GetValueAtIndex(index)?;
-                        pairs.push((
-                            com_string(|v| cookie.Name(v)),
-                            com_string(|v| cookie.Value(v)),
-                        ));
-                    }
+        let read = || -> std::result::Result<Vec<super::host::StoredCookie>, String> {
+            result.map_err(|err| err.message())?;
+            let Some(list) = list else {
+                return Ok(Vec::new());
+            };
+            let mut cookies = Vec::new();
+            let mut count = 0u32;
+            // SAFETY: reading a list the engine handed to this callback.
+            unsafe {
+                list.Count(&mut count).map_err(|err| err.message())?;
+                for index in 0..count {
+                    let cookie = list.GetValueAtIndex(index).map_err(|err| err.message())?;
+                    cookies.push(super::host::StoredCookie {
+                        name: com_string(|v| cookie.Name(v)),
+                        value: com_string(|v| cookie.Value(v)),
+                        domain: com_string(|v| cookie.Domain(v)),
+                        secure: com_bool(|v| cookie.IsSecure(v)),
+                        http_only: com_bool(|v| cookie.IsHttpOnly(v)),
+                    });
                 }
-                Ok(pairs)
             }
-            (Ok(()), None) => Ok(Vec::new()),
-            (Err(err), _) => Err(err.message()),
+            Ok(cookies)
         };
-        handler_finish(read);
+        answered(read());
         Ok(())
     }));
     // SAFETY: plain calls on the live WebView of this thread; the handler

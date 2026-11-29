@@ -858,6 +858,17 @@ impl Drop for LiveView {
 }
 
 /// A WebView showing a tab.
+/// A cookie as the engine keeps it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredCookie {
+    pub name: String,
+    pub value: String,
+    /// With a leading dot for a cookie of the domain and its subdomains.
+    pub domain: String,
+    pub secure: bool,
+    pub http_only: bool,
+}
+
 pub struct ContentView {
     pub id: ViewId,
     webview: WebView,
@@ -1468,12 +1479,12 @@ impl ContentView {
         }
     }
 
-    /// The cookies this view's engine profile would send to `uri`, as
-    /// (name, value) pairs (the self-test reads back an import with it).
+    /// The cookies this view's engine profile would send to `uri` (the
+    /// self-test reads back an import with it).
     pub fn read_cookies(
         &self,
         uri: &str,
-        done: impl FnOnce(std::result::Result<Vec<(String, String)>, String>) + 'static,
+        done: impl FnOnce(std::result::Result<Vec<StoredCookie>, String>) + 'static,
     ) {
         #[cfg(windows)]
         super::win::read_cookies(&self.webview, uri, done);

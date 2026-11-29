@@ -561,3 +561,79 @@ pub fn write_chromium_cookies(profile: &Path, cookies: &[FixtureCookie]) -> Outc
     }
     Ok(())
 }
+
+/// Encrypts a cookie value as Chromium does (`v10`: AES-256-GCM, a 12-byte
+/// nonce before the text and the tag after it).
+pub fn seal_v10(key: &[u8; 32], nonce: &[u8; 12], value: &[u8]) -> Vec<u8> {
+    use ring::aead;
+    let unbound = aead::UnboundKey::new(&aead::AES_256_GCM, key).expect("a 32-byte key");
+    let sealing = aead::LessSafeKey::new(unbound);
+    let mut buffer = value.to_vec();
+    let tag = sealing
+        .seal_in_place_separate_tag(
+            aead::Nonce::assume_unique_for_key(*nonce),
+            aead::Aad::empty(),
+            &mut buffer,
+        )
+        .expect("sealing cannot fail");
+    let mut out = b"v10".to_vec();
+    out.extend_from_slice(nonce);
+    out.extend_from_slice(&buffer);
+    out.extend_from_slice(tag.as_ref());
+    out
+}
+
+/// Writes `Network/Cookies` as current Chromium versions do: every value
+/// encrypted with `key`, bound to its domain (version 24).
+pub fn write_chromium_cookies_sealed(
+    profile: &Path,
+    cookies: &[FixtureCookie],
+    key: &[u8; 32],
+) -> Outcome {
+    write_chromium_cookies(profile, &[])?;
+    let conn = Connection::open(profile.join("Network").join("Cookies")).map_err(text)?;
+    for (index, cookie) in cookies.iter().enumerate() {
+        let digest = ring::digest::digest(&ring::digest::SHA256, cookie.host.as_bytes());
+        let mut bound = digest.as_ref().to_vec();
+        bound.extend_from_slice(cookie.value.as_bytes());
+        let mut nonce = [0u8; 12];
+        nonce[..8].copy_from_slice(&(index as u64).to_le_bytes());
+        let sealed = seal_v10(key, &nonce, &bound);
+        let expires = if cookie.expires_unix_s > 0 {
+            chromium_time(cookie.expires_unix_s * 1000)
+        } else {
+            0
+        };
+        conn.execute(
+            "INSERT INTO cookies VALUES
+                 (0, ?1, '', ?2, '', ?3, ?4, ?5, ?6, ?7, 0, ?8, ?8, 1, 1, 2, 443, 0, 0, 0)",
+            params![
+                cookie.host,
+                cookie.name,
+                sealed,
+                cookie.path,
+                expires,
+                cookie.secure as i64,
+                cookie.http_only as i64,
+                (cookie.expires_unix_s > 0) as i64
+            ],
+        )
+        .map_err(text)?;
+    }
+    Ok(())
+}
+
+/// Writes `Local State` with the cookie key as Chromium keeps it: wrapped
+/// (`wrapped` is what DPAPI made of it), prefixed with "DPAPI", in base64.
+pub fn write_local_state_key(user_data: &Path, wrapped: &[u8]) -> Outcome {
+    use base64::Engine as _;
+    fs::create_dir_all(user_data).map_err(text)?;
+    let mut prefixed = b"DPAPI".to_vec();
+    prefixed.extend_from_slice(wrapped);
+    let document = json!({
+        "os_crypt": {
+            "encrypted_key": base64::engine::general_purpose::STANDARD.encode(prefixed)
+        }
+    });
+    fs::write(user_data.join("Local State"), document.to_string()).map_err(text)
+}

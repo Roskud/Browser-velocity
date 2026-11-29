@@ -1320,16 +1320,17 @@ fn cookies_of_firefox_and_chromium_are_read_for_the_engine() {
     let before = files_under(&dir);
     let mut gathered = gather(&firefox, COOKIES, &computer.own, Language::English).unwrap();
     let set = gathered.take_cookies().unwrap().unwrap();
-    assert_eq!(set.cookies.len(), 2);
-    let sid = set.cookies.iter().find(|c| c.name == "SID").unwrap();
+    assert_eq!(set.cookies.len(), 1);
+    let sid = &set.cookies[0];
     assert_eq!(
-        (sid.host.as_str(), sid.value.as_str()),
-        (".example.com", "firefox-session")
+        (sid.host.as_str(), sid.name.as_str(), sid.value.as_str()),
+        (".example.com", "SID", "firefox-session")
     );
     assert!(sid.secure && sid.http_only);
     assert_eq!(sid.expires_unix_s, Some(4_000_000_000));
-    let cart = set.cookies.iter().find(|c| c.name == "cart").unwrap();
-    assert_eq!(cart.expires_unix_s, None, "a session cookie");
+    // Firefox keeps no session cookies in its file: one without a time is
+    // left out, not made one.
+    assert_eq!(set.skipped, 1);
     // The other browser's files are as they were, and no copy is left.
     assert_eq!(files_under(&dir), before);
     assert!(fs::read_dir(scratch_dir(&computer.own))

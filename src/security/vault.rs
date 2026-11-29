@@ -89,6 +89,13 @@ pub fn unprotect_foreign(data: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
+/// Wraps bytes with DPAPI as another program of this Windows user would
+/// (the self-test plays the other browser with it).
+#[cfg(windows)]
+pub fn protect_foreign(data: &[u8]) -> Option<Vec<u8>> {
+    dpapi::protect_foreign(data)
+}
+
 /// The vault for the current platform.
 pub fn platform_vault() -> Arc<dyn SecretVault> {
     #[cfg(windows)]
@@ -225,6 +232,28 @@ mod dpapi {
         // the call; the output blob is released by `take`.
         unsafe {
             CryptUnprotectData(
+                &input,
+                None,
+                None,
+                None,
+                None,
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+            .ok()?;
+            Some(take(output))
+        }
+    }
+
+    /// Wraps bytes with DPAPI for this Windows user and no entropy - the way
+    /// a browser of the Chromium family wraps its cookie key (the self-test
+    /// makes such a key with it).
+    pub fn protect_foreign(data: &[u8]) -> Option<Vec<u8>> {
+        let input = blob(data);
+        let mut output = CRYPT_INTEGER_BLOB::default();
+        // SAFETY: as in `unprotect_foreign`.
+        unsafe {
+            CryptProtectData(
                 &input,
                 None,
                 None,

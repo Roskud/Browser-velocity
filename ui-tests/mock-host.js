@@ -223,7 +223,7 @@ const defaults = {
     profile: "Мария",
     bookmarks: { imported: 124, on_bar: 18, folders: 12, already_present: 3, skipped: 2, truncated: false, folder_id: 77, folder: "Imported from Chrome — Мария", folder_on_bar: false },
     history: { imported: 5310, already_present: 40, skipped: 7, truncated: true, limit: 20000 },
-    cookies: { imported: 812, unreadable: 0, skipped: 3, truncated: false, error: null, unsupported: false },
+    cookies: { imported: 812, app_bound: 0, unreadable: 0, skipped: 3, truncated: false, error: null, unsupported: false },
   },
   "extensions.take_offer": { id: null },
   "extensions.list": extensionList,

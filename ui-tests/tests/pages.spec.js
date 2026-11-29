@@ -137,8 +137,8 @@ test("settings: import lists the other browsers and names the chosen one by its 
   await expect(report).toContainText("Bookmarks left out: 2");
   await expect(report).toContainText("History addresses added: 5310; already in the history: 40.");
   await expect(report).toContainText("The latest 20000 addresses were imported");
-  await expect(report).toContainText("Cookies imported: 812 — you stay signed in to those sites.");
-  await expect(report).toContainText("Cookies left out: 3.");
+  await expect(report).toContainText("Cookies imported: 812.");
+  await expect(report).toContainText("Cookies left out: 3");
   await report.getByRole("button", { name: "Open bookmarks" }).click();
   expect(await last(page, "tabs.open")).toMatchObject({ url: "velocity://bookmarks" });
 
@@ -163,15 +163,16 @@ test("settings: import lists the other browsers and names the chosen one by its 
 test("settings: cookies the other browser keeps to itself, or keeps locked, are explained", async ({ page }) => {
   const { defaults } = require("../mock-host");
   const report = JSON.parse(JSON.stringify(defaults["migration.run"]));
-  report.cookies = { imported: 20, unreadable: 340, skipped: 0, truncated: false, error: null, unsupported: false };
+  report.cookies = { imported: 20, app_bound: 340, unreadable: 2, skipped: 0, truncated: false, error: null, unsupported: false };
   const errors = await open(page, "settings", { "migration.run": report }, "ru");
   await page.locator(".nav-item", { hasText: "Перенос данных" }).click();
   await page.locator('[data-action="import-run"]').click();
   const done = page.locator(".notice.ok");
-  await expect(done).toContainText("Cookie перенесено: 20");
-  await expect(done).toContainText("Не удалось прочитать cookie: 340. Google Chrome шифрует их так, что прочитать может только он сам");
+  await expect(done).toContainText("Перенесено cookie: 20.");
+  await expect(done).toContainText("Не перенесено cookie: 340 — Google Chrome шифрует их так, что прочитать может только он сам");
+  await expect(done).toContainText("Не удалось расшифровать cookie: 2.");
 
-  report.cookies = { imported: 0, unreadable: 0, skipped: 0, truncated: false, error: "migration_cookies_unreadable", unsupported: false };
+  report.cookies = { imported: 0, app_bound: 0, unreadable: 0, skipped: 0, truncated: false, error: "migration_cookies_unreadable", unsupported: false };
   await page.evaluate((r) => (window.__mock.fixtures["migration.run"] = r), report);
   await page.locator('[data-action="import-run"]').click();
   await expect(page.locator(".notice.ok")).toContainText("Закройте Google Chrome и повторите перенос.");
