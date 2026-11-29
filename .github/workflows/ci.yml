@@ -236,6 +236,15 @@ jobs:
           New-Item -ItemType Directory -Force dist | Out-Null
           & $makensis "/DVERSION=$version" "/DBIN_DIR=$PWD\target\release" "/DOUT_FILE=$PWD\dist\VelocityBrowser-$version-setup.exe" installer\velocity.nsi
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # The installer's own messages, as this makensis on this machine
+          # compiled them: a second, uncompressed copy is made only to be
+          # searched for them. (Text in an encoding the compiler guessed wrong
+          # compiles without a warning and is shown as garbage.)
+          New-Item -ItemType Directory -Force target\installer-check | Out-Null
+          & $makensis /V2 /DUNCOMPRESSED "/DVERSION=$version" "/DBIN_DIR=$PWD\target\release" "/DOUT_FILE=$PWD\target\installer-check\uncompressed.exe" installer\velocity.nsi
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts\check-installer-strings.py target\installer-check\uncompressed.exe installer\velocity.nsi installer\lang-ru.nsh
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item target\release\velocity.exe dist\velocity.exe
           Get-ChildItem dist | Format-Table Name, Length
           Get-FileHash dist\*.exe -Algorithm SHA256 | Format-Table Hash, Path

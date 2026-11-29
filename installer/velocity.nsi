@@ -2,7 +2,7 @@
 ;
 ; Build (from the repository root, after `cargo build --release`):
 ;
-;   makensis /DVERSION=0.1.2 /DBIN_DIR=target\release installer\velocity.nsi
+;   makensis /DVERSION=0.1.3 /DBIN_DIR=target\release installer\velocity.nsi
 ;
 ; BIN_DIR is the folder that contains velocity.exe. If WebView2Loader.dll is
 ; present there (GNU toolchain builds) it is installed next to the executable;
@@ -14,11 +14,18 @@
 ; bundled with this installer.
 
 Unicode true
-SetCompressor /SOLID lzma
+!ifdef UNCOMPRESSED
+  ; Only for the build's check of the message texts
+  ; (scripts/check-installer-strings.py): it looks for them in the compiled
+  ; file, where they must then be stored as they are.
+  SetCompress off
+!else
+  SetCompressor /SOLID lzma
+!endif
 RequestExecutionLevel user
 
 !ifndef VERSION
-  !define VERSION "0.1.2"
+  !define VERSION "0.1.3"
 !endif
 !ifndef BIN_DIR
   !define BIN_DIR "..\target\release"
@@ -72,13 +79,16 @@ VIAddVersionKey "LegalCopyright" "Copyright (c) ${PUBLISHER}"
 !insertmacro MUI_LANGUAGE "Russian"
 
 LangString MsgRunning ${LANG_ENGLISH} "${PRODUCT} is running. Close it and click Retry, or click Cancel to abort."
-LangString MsgRunning ${LANG_RUSSIAN} "${PRODUCT} запущен. Закройте его и нажмите «Повтор» либо «Отмена» для выхода."
 LangString MsgWv2Missing ${LANG_ENGLISH} "The Microsoft Edge WebView2 Runtime is required and is not installed.$\r$\n$\r$\nDownload and install it from Microsoft now?"
-LangString MsgWv2Missing ${LANG_RUSSIAN} "Для работы необходим Microsoft Edge WebView2 Runtime, он не установлен.$\r$\n$\r$\nСкачать и установить его с сайта Microsoft сейчас?"
 LangString MsgWv2Failed ${LANG_ENGLISH} "The WebView2 Runtime could not be installed automatically.$\r$\nInstall it from https://developer.microsoft.com/microsoft-edge/webview2/ and start ${PRODUCT} again."
-LangString MsgWv2Failed ${LANG_RUSSIAN} "Не удалось автоматически установить WebView2 Runtime.$\r$\nУстановите его с https://developer.microsoft.com/microsoft-edge/webview2/ и запустите ${PRODUCT} снова."
 LangString MsgKeepData ${LANG_ENGLISH} "Also delete your browsing data (profiles, history, bookmarks, saved proxies)?$\r$\n$\r$\nChoose No to keep it for a later installation."
-LangString MsgKeepData ${LANG_RUSSIAN} "Удалить также данные браузера (профили, историю, закладки, сохранённые прокси)?$\r$\n$\r$\nВыберите «Нет», чтобы сохранить их для последующей установки."
+
+; The Russian texts. They live in a file of their own because of its
+; encoding: this script is plain ASCII, which every makensis reads the same
+; way, and the texts are UTF-8, which is said here. (A script without a byte
+; order mark is otherwise read in the code page of the machine that builds
+; it - and UTF-8 Cyrillic read as a one-byte code page comes out as garbage.)
+!include /CHARSET=UTF8 "lang-ru.nsh"
 
 ; Sets $0 to the installed WebView2 Runtime version, or "" if absent.
 ; The runtime registers itself per machine (64- or 32-bit hive) or per user.

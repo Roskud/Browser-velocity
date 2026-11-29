@@ -31,3 +31,50 @@ fn the_readme_names_this_version() {
         "README.md does not say \"Версия {VERSION}.\""
     );
 }
+
+/// makensis reads a script without a byte order mark in the code page of the
+/// machine it runs on, so text outside ASCII in it comes out differently on
+/// different machines - and compiles everywhere. The script therefore stays
+/// ASCII, and texts in other alphabets are included with their encoding
+/// named.
+#[test]
+fn the_installer_script_does_not_leave_its_encoding_to_chance() {
+    let script = include_str!("../installer/velocity.nsi");
+    for (number, line) in script.lines().enumerate() {
+        assert!(
+            line.is_ascii(),
+            "installer/velocity.nsi:{}: text outside ASCII belongs in an included file",
+            number + 1
+        );
+    }
+    assert!(
+        script.contains("!include /CHARSET=UTF8 \"lang-ru.nsh\""),
+        "the Russian texts must be included with their encoding named"
+    );
+    // The included file is what the include says it is: UTF-8, no byte
+    // order mark (include_str! has already checked that it is UTF-8).
+    let russian = include_str!("../installer/lang-ru.nsh");
+    assert!(!russian.starts_with('\u{feff}'));
+    assert!(russian.chars().any(|ch| ('а'..='я').contains(&ch)));
+}
+
+/// Every message exists in both languages: a missing one would be shown as
+/// an empty box.
+#[test]
+fn the_installer_has_every_message_in_both_languages() {
+    fn names<'a>(text: &'a str, language: &str) -> Vec<&'a str> {
+        let mut found: Vec<&str> = text
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("LangString "))
+            .filter(|rest| rest.contains(&format!("${{LANG_{language}}}")))
+            .filter_map(|rest| rest.split_whitespace().next())
+            .collect();
+        found.sort_unstable();
+        found
+    }
+    let english = names(include_str!("../installer/velocity.nsi"), "ENGLISH");
+    let russian = names(include_str!("../installer/lang-ru.nsh"), "RUSSIAN");
+    assert!(!english.is_empty());
+    assert_eq!(english, russian);
+    assert!(names(include_str!("../installer/velocity.nsi"), "RUSSIAN").is_empty());
+}
