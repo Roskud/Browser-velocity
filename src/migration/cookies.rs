@@ -35,8 +35,9 @@ pub const MAX_COOKIES: usize = 20_000;
 const MAX_ROWS: usize = 4 * MAX_COOKIES;
 /// The largest name and value together, in bytes (what browsers accept).
 const MAX_COOKIE_BYTES: usize = 4096;
-/// The largest `Local State` read for the key.
-pub const MAX_LOCAL_STATE_BYTES: u64 = 8 * 1024 * 1024;
+/// The largest `Local State` read for the key (as large as the search for
+/// profiles reads).
+pub const MAX_LOCAL_STATE_BYTES: u64 = 32 * 1024 * 1024;
 
 /// How a cookie restricts cross-site sending.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -236,7 +237,12 @@ enum Decrypted {
 /// column (used when nothing is encrypted); `encrypted` is the
 /// `encrypted_value` column; `key` is the AES key from `Local State`, if it
 /// could be read.
-fn decrypt_value(host: &str, plain: &str, encrypted: &[u8], key: Option<&[u8; 32]>) -> Decrypted {
+fn decrypt_value(
+    host: &str,
+    plain: &str,
+    encrypted: &[u8],
+    key: Option<&ring::aead::LessSafeKey>,
+) -> Decrypted {
     if encrypted.is_empty() {
         return Decrypted::Value(plain.to_string());
     }
@@ -277,11 +283,9 @@ fn decrypt_value(host: &str, plain: &str, encrypted: &[u8], key: Option<&[u8; 32
 
 /// AES-256-GCM decryption: `body` is the ciphertext followed by the 16-byte
 /// tag, `nonce` is 12 bytes. `None` unless the tag proves the text genuine.
-fn aes_gcm_open(key: &[u8; 32], nonce: &[u8], body: &[u8]) -> Option<Vec<u8>> {
+fn aes_gcm_open(opening: &ring::aead::LessSafeKey, nonce: &[u8], body: &[u8]) -> Option<Vec<u8>> {
     use ring::aead;
     let nonce: [u8; 12] = nonce.try_into().ok()?;
-    let unbound = aead::UnboundKey::new(&aead::AES_256_GCM, key).ok()?;
-    let opening = aead::LessSafeKey::new(unbound);
     let mut buffer = Zeroizing::new(body.to_vec());
     let plain = opening
         .open_in_place(
@@ -330,6 +334,12 @@ pub(crate) fn read_chromium(
                 is_secure, is_httponly, samesite, is_persistent
          FROM cookies WHERE {ordinary} {order} LIMIT ?1"
     ))?;
+    // The key, made ready once for every value.
+    let opening = key.and_then(|key| {
+        ring::aead::UnboundKey::new(&ring::aead::AES_256_GCM, key)
+            .ok()
+            .map(ring::aead::LessSafeKey::new)
+    });
     let mut rows = statement.query([MAX_ROWS as i64 + 1])?;
     let mut seen = 0;
     while let Some(row) = rows.next()? {
@@ -343,8 +353,28 @@ pub(crate) fn read_chromium(
             set.skipped += 1;
             continue;
         };
+        let persistent = row.get::<_, i64>(9).unwrap_or(1) != 0;
+        let expires = chromium_time_to_unix_s(row.get::<_, i64>(5).unwrap_or(0));
+        let expires_unix_s = if persistent { expires } else { None };
+        // What would be left out anyway is not decrypted, nor counted as
+        // unreadable.
+        let probe = Cookie {
+            host,
+            name,
+            value: String::new(),
+            path: String::new(),
+            expires_unix_s,
+            secure: false,
+            http_only: false,
+            same_site: SameSite::Unspecified,
+        };
+        if !usable(&probe, now_unix_s) {
+            set.skipped += 1;
+            continue;
+        }
+        let Cookie { host, name, .. } = probe;
         let encrypted = row.get::<_, Vec<u8>>(3).unwrap_or_default();
-        let value = match decrypt_value(&host, &plain, &encrypted, key) {
+        let value = match decrypt_value(&host, &plain, &encrypted, opening.as_ref()) {
             Decrypted::Value(value) => value,
             Decrypted::AppBound => {
                 set.app_bound += 1;
@@ -355,8 +385,6 @@ pub(crate) fn read_chromium(
                 continue;
             }
         };
-        let persistent = row.get::<_, i64>(9).unwrap_or(1) != 0;
-        let expires = chromium_time_to_unix_s(row.get::<_, i64>(5).unwrap_or(0));
         let cookie = Cookie {
             host,
             name,
@@ -364,7 +392,7 @@ pub(crate) fn read_chromium(
             path: text(row, 4)
                 .filter(|path| path.starts_with('/'))
                 .unwrap_or_else(|| "/".into()),
-            expires_unix_s: if persistent { expires } else { None },
+            expires_unix_s,
             secure: row.get::<_, i64>(6).unwrap_or(0) != 0,
             http_only: row.get::<_, i64>(7).unwrap_or(0) != 0,
             same_site: match row.get::<_, i64>(8).unwrap_or(-1) {
@@ -637,6 +665,22 @@ mod tests {
         let newest = format!("c{}", MAX_COOKIES + 4);
         assert!(set.cookies.iter().any(|c| c.name == newest));
         assert!(set.cookies.iter().all(|c| c.name != "c0"));
+    }
+
+    #[test]
+    fn what_would_be_left_out_is_not_counted_as_unreadable() {
+        let conn = chromium_db();
+        conn.execute(
+            "INSERT INTO cookies
+                (host_key,name,value,encrypted_value,path,expires_utc,is_secure,is_httponly,samesite,is_persistent)
+             VALUES ('.example.com','old','',X'763230AA','/',?1,1,1,1,1),
+                    ('app.localhost','own','',X'763230AA','/',0,1,1,1,0),
+                    ('.example.com','live','',X'763230AA','/',?2,1,1,1,1)",
+            params![chromium_time(1_000_000_000), chromium_time(2_000_000_000)],
+        )
+        .unwrap();
+        let set = read_chromium(&conn, None, NOW).unwrap();
+        assert_eq!((set.skipped, set.app_bound, set.unreadable), (2, 1, 0));
     }
 
     #[test]

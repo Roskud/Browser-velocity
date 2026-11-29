@@ -2184,10 +2184,10 @@ fn step_import(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         }
         test.import_before = ["Bookmarks", "History", "Network/Cookies"]
             .iter()
-            .filter_map(|name| {
-                let path = profile.join(name);
-                std::fs::read(&path).ok().map(|bytes| (path, bytes))
-            })
+            .map(|name| profile.join(name))
+            // The key is read from Local State, beside the profiles.
+            .chain(cfg!(windows).then(|| profile.parent().unwrap_or(&profile).join("Local State")))
+            .filter_map(|path| std::fs::read(&path).ok().map(|bytes| (path, bytes)))
             .collect();
         core.migration_roots = crate::migration::Roots {
             local: Some(root.join("local")),
@@ -2329,7 +2329,7 @@ fn step_import(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                     return Poll::Fail(format!("{} was changed by the import", path.display()));
                 }
             }
-            if test.import_before.len() != 3 {
+            if test.import_before.len() != if cfg!(windows) { 4 } else { 3 } {
                 return Poll::Fail("the made-up profile's files could not be read back".into());
             }
             let scratch = crate::migration::scratch_dir(core.profile_paths.dir());

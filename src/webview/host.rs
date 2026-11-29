@@ -857,7 +857,6 @@ impl Drop for LiveView {
     }
 }
 
-/// A WebView showing a tab.
 /// A cookie as the engine keeps it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredCookie {
@@ -869,6 +868,7 @@ pub struct StoredCookie {
     pub http_only: bool,
 }
 
+/// A WebView showing a tab.
 pub struct ContentView {
     pub id: ViewId,
     webview: WebView,

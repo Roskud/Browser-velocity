@@ -1069,9 +1069,10 @@ pub struct CookiesAdded {
 }
 
 /// Puts cookies into the cookie store of the engine profile `webview` is in
-/// (every tab of that profile sees them). A cookie the engine will not have
-/// (a malformed one, `SameSite=None` without `Secure`, a prefixed name whose
-/// rules it breaks) is refused and counted, not forced in.
+/// (every tab of that profile sees them). A cookie that cannot even be made
+/// is counted as refused; the engine does not say whether it kept the ones
+/// it was given. `SameSite=None` without `Secure`, which the engine would
+/// not have, and a cookie without the attribute are written as `Lax`.
 pub fn add_cookies(webview: &WebView, cookies: &[crate::migration::Cookie]) -> CookiesAdded {
     use crate::migration::SameSite;
     let mut outcome = CookiesAdded::default();
@@ -1131,7 +1132,8 @@ pub fn add_cookies(webview: &WebView, cookies: &[crate::migration::Cookie]) -> C
 }
 
 /// Reads back the cookies the engine profile of `webview` would send to
-/// `uri`; `done` runs on this thread, once, whatever happens.
+/// `uri`; `done` runs on this thread, at most once (and not at all if the
+/// engine never answers).
 pub fn read_cookies(
     webview: &WebView,
     uri: &str,
