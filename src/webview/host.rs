@@ -630,6 +630,8 @@ pub struct ContentView {
     _live: LiveView,
     /// Last visibility given to the engine (each change is a call into it).
     visible: Cell<bool>,
+    /// The window layout this view's bounds were last set for.
+    layout_epoch: Cell<u64>,
     #[cfg(windows)]
     pub(super) win: super::win::ContentExtras,
 }
@@ -785,6 +787,7 @@ pub fn create_content_view(
         shared,
         _live: LiveView::new(&context.live),
         visible: Cell::new(spec.visible),
+        layout_epoch: Cell::new(0),
         #[cfg(windows)]
         win,
     })
@@ -939,6 +942,21 @@ impl ContentView {
         if self.visible.replace(visible) != visible {
             let _ = self.webview.set_visible(visible);
         }
+    }
+
+    /// Places the view for the window layout numbered `epoch`, unless that
+    /// has been done already. Returns whether the engine had to be told.
+    pub fn place(&self, bounds: Rect, epoch: u64) -> bool {
+        if self.layout_epoch.replace(epoch) == epoch {
+            return false;
+        }
+        self.set_bounds(bounds);
+        true
+    }
+
+    /// Moves the view above its sibling views.
+    pub fn raise(&self) {
+        raise(&self.webview);
     }
 
     pub fn focus(&self) {

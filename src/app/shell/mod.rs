@@ -83,6 +83,10 @@ const WARMUP_DELAY: Duration = Duration::from_millis(350);
 /// calls (about a millisecond each) per turn, this far apart.
 const FILTER_CALLS_PER_TURN: usize = 16;
 const FILTER_TURN_GAP: Duration = Duration::from_millis(12);
+/// How long after a tab switch the previous tab's view, by then covered by
+/// the new one, is told to hide. Long enough for the new view to have been
+/// put on screen first.
+const HIDE_COVERED_DELAY: Duration = Duration::from_millis(60);
 const SPARE_VIEW_DELAY: Duration = Duration::from_millis(800);
 const SPARE_VIEW_STARTUP_DELAY: Duration = Duration::from_millis(2500);
 
@@ -100,6 +104,8 @@ pub struct App {
     spare_due: Option<Instant>,
     /// When to register the next portion of request filters.
     filters_due: Option<Instant>,
+    /// When to hide the views a tab switch left covered.
+    hide_due: Option<Instant>,
     /// Session of the previous run, offered for restore after a crash.
     previous_session: Option<Session>,
     self_test: Option<selftest::SelfTest>,
@@ -118,6 +124,7 @@ impl App {
             warmup_due: Some(Instant::now() + WARMUP_DELAY),
             spare_due: Some(Instant::now() + SPARE_VIEW_STARTUP_DELAY),
             filters_due: None,
+            hide_due: None,
             previous_session,
             self_test: None,
         }
@@ -890,6 +897,18 @@ impl App {
             self.core.metrics.mark("warmup_done");
         }
 
+        if std::mem::take(&mut self.core.views_to_hide) {
+            // Each switch pushes the moment back, so switching quickly back
+            // and forth does not hide and show views for nothing.
+            self.hide_due = Some(now + HIDE_COVERED_DELAY);
+        }
+        if self.hide_due.is_some_and(|due| now >= due) {
+            self.hide_due = None;
+            for win in self.windows.values_mut() {
+                win.hide_covered_views();
+            }
+        }
+
         if std::mem::take(&mut self.core.filter_work) && self.filters_due.is_none() {
             self.filters_due = Some(now + FILTER_TURN_GAP);
         }
@@ -984,6 +1003,7 @@ impl App {
             self.warmup_due,
             self.spare_due,
             self.filters_due,
+            self.hide_due,
             self.core.next_deadline(),
             test_due,
         ]

@@ -346,6 +346,15 @@ impl ProxyService {
                         .unwrap_or_default();
                     shared.notify(ProxyEvent::Down { name, direct });
                 }
+                RouterEvent::RetestWanted { proxies } => {
+                    if let Ok(verify) = shared.verify.lock() {
+                        if let Some(verify) = verify.as_ref() {
+                            for proxy in proxies {
+                                let _ = verify.send(proxy);
+                            }
+                        }
+                    }
+                }
             }
         }));
         ProxyService {

@@ -281,6 +281,8 @@ pub struct SelfTest {
     prepared_view_timing: (f64, f64),
     /// Average and longest tab switch, in milliseconds.
     tab_switch_timing: (f64, f64),
+    switch_count: usize,
+    switch_last: Option<Instant>,
     prepared_phase: u8,
     /// Progress of the content-filter step.
     blocking_phase: u8,
@@ -507,6 +509,8 @@ impl SelfTest {
             blocking_tab: None,
             prepared_view_timing: (0.0, 0.0),
             tab_switch_timing: (0.0, 0.0),
+            switch_count: 0,
+            switch_last: None,
             prepared_phase: 0,
             blocking_phase: 0,
             blocking_under_catch_all: false,
@@ -921,7 +925,9 @@ fn step_prepared_view(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             test.prepared_phase = 2;
             Poll::Pending
         }
-        // Both show the new tab page and have settled: switch between them.
+        // Both show the new tab page and have settled: switch between them,
+        // one switch at a time with a pause in between, the way a person
+        // does (the previous tab's view has been hidden by then).
         2 => {
             let ready = new_tabs.len() == 2
                 && new_tabs.iter().all(|id| {
@@ -934,15 +940,30 @@ fn step_prepared_view(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                 return Poll::Pending;
             }
             const SWITCHES: usize = 6;
-            let (mut total, mut longest) = (0.0f64, 0.0f64);
-            for n in 0..SWITCHES {
-                let started = Instant::now();
-                win.activate_tab(core, new_tabs[n % 2]);
-                let took = started.elapsed().as_secs_f64() * 1000.0;
-                total += took;
-                longest = longest.max(took);
+            if test
+                .switch_last
+                .is_some_and(|last| last.elapsed() < Duration::from_millis(250))
+            {
+                return Poll::Pending;
             }
-            test.tab_switch_timing = (total / SWITCHES as f64, longest);
+            if test.switch_count < SWITCHES {
+                let target = new_tabs[test.switch_count % 2];
+                if win.strip.active_id() == Some(target) {
+                    // Start from the other one.
+                    win.activate_tab(core, new_tabs[(test.switch_count + 1) % 2]);
+                    test.switch_last = Some(Instant::now());
+                    return Poll::Pending;
+                }
+                let started = Instant::now();
+                win.activate_tab(core, target);
+                let took = started.elapsed().as_secs_f64() * 1000.0;
+                test.switch_count += 1;
+                test.tab_switch_timing.0 += took;
+                test.tab_switch_timing.1 = test.tab_switch_timing.1.max(took);
+                test.switch_last = Some(Instant::now());
+                return Poll::Pending;
+            }
+            test.tab_switch_timing.0 /= SWITCHES as f64;
             for id in new_tabs {
                 win.close_tab(core, id);
             }

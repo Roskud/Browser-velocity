@@ -143,6 +143,12 @@ pub struct BrowserWindow {
     pub strip: TabStrip,
     pub(crate) views: HashMap<TabId, ContentView>,
     pub(super) view_tabs: HashMap<ViewId, TabId>,
+    /// Counts applications of the window layout: a view whose bounds were
+    /// set for the current number does not need them set again.
+    layout_epoch: u64,
+    /// Tabs whose views are still shown underneath the active one and are
+    /// hidden a moment after a switch (see `activate_tab`).
+    hide_later: Vec<TabId>,
     /// A WebView created ahead of need, holding nothing but the engine's
     /// initial empty document. The next tab that needs a view in the default
     /// context takes it instead of waiting for a new one to be created.
@@ -327,6 +333,8 @@ impl BrowserWindow {
             strip: TabStrip::new(),
             views: HashMap::new(),
             view_tabs: HashMap::new(),
+            layout_epoch: 1,
+            hide_later: Vec::new(),
             spare: None,
             detached: HashMap::new(),
             page_tokens: HashMap::new(),
@@ -444,8 +452,11 @@ impl BrowserWindow {
         let chrome = layout.chrome();
         self.chrome.set_visible(chrome.height > 0.0);
         self.chrome.set_bounds(chrome);
+        // Views of other tabs are placed when they are next shown.
+        self.layout_epoch += 1;
+        let epoch = self.layout_epoch;
         if let Some(view) = self.active_view() {
-            view.set_bounds(layout.content());
+            view.place(layout.content(), epoch);
         }
     }
 
@@ -702,9 +713,6 @@ impl BrowserWindow {
             && self.views.contains_key(&id)
             && previous.is_some_and(|p| self.views.contains_key(&p));
         if previous != Some(id) {
-            if let Some(view) = previous.and_then(|p| self.views.get(&p)) {
-                view.set_visible(false);
-            }
             self.close_overlay(core);
             if self.find.open {
                 self.find = FindState::default();
@@ -714,8 +722,11 @@ impl BrowserWindow {
         if let Some(tab) = self.strip.get_mut(id) {
             tab.last_active_ms = now_ms();
         }
+        let mut shown = false;
+        let mut timing = [0.0f64; 3];
         if self.ensure_view(core, id) {
             let content = self.layout_now().content();
+            let epoch = self.layout_epoch;
             let was_sleeping = self.strip.get(id).map(|t| t.state) == Some(TabState::Sleeping);
             if let Some(view) = self.views.get(&id) {
                 if was_sleeping {
@@ -723,9 +734,27 @@ impl BrowserWindow {
                     view.resume();
                     view.set_low_memory(false);
                 }
-                view.set_bounds(content);
+                let mark = Instant::now();
+                view.place(content, epoch);
+                timing[0] = mark.elapsed().as_secs_f64() * 1000.0;
+                // The new view goes on top of the previous one, which stays
+                // where it is for a moment: the window never shows a gap
+                // between the two, and hiding the old view is not in the way
+                // of showing the new one.
+                let mark = Instant::now();
+                view.raise();
                 view.set_visible(true);
+                // A popup that is open stays above the tab.
+                if let (Some(overlay), Some(open)) = (&self.overlay, &self.overlay_open) {
+                    if open.shown {
+                        overlay.raise();
+                    }
+                }
+                timing[1] = mark.elapsed().as_secs_f64() * 1000.0;
+                let mark = Instant::now();
                 view.focus();
+                timing[2] = mark.elapsed().as_secs_f64() * 1000.0;
+                shown = true;
             }
             if was_sleeping {
                 if let Some(tab) = self.strip.get_mut(id) {
@@ -733,11 +762,40 @@ impl BrowserWindow {
                 }
             }
         }
+        if let Some(previous) = previous.filter(|p| *p != id) {
+            if shown {
+                self.hide_later.push(previous);
+                core.views_to_hide = true;
+            } else if let Some(view) = self.views.get(&previous) {
+                view.set_visible(false);
+            }
+        }
+        self.hide_later.retain(|tab| *tab != id);
         self.update_title();
         self.tab_changed();
         if plain_switch {
-            core.metrics
-                .record_tab_switch(started.elapsed().as_secs_f64() * 1000.0);
+            let total = started.elapsed().as_secs_f64() * 1000.0;
+            core.metrics.record_tab_switch(total);
+            tracing::debug!(
+                place_ms = timing[0],
+                show_ms = timing[1],
+                focus_ms = timing[2],
+                total_ms = total,
+                "tab switch"
+            );
+        }
+    }
+
+    /// Hides the views that a tab switch left shown underneath the active
+    /// one. Called shortly after the switch.
+    pub fn hide_covered_views(&mut self) {
+        let active = self.strip.active_id();
+        for tab in std::mem::take(&mut self.hide_later) {
+            if Some(tab) != active {
+                if let Some(view) = self.views.get(&tab) {
+                    view.set_visible(false);
+                }
+            }
         }
     }
 

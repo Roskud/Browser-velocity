@@ -265,5 +265,9 @@ jobs:
             Write-Host '== request filter registration (from the browser log) =='
             Select-String -Path $log -Pattern 'request filters settled' | ForEach-Object { Write-Host ('  ' + ($_.Line -replace '^.*request filters settled', '')) }
           }
+          if (Test-Path $log) {
+            Write-Host '== tab switches (from the browser log) =='
+            Select-String -Path $log -Pattern 'tab switch' | Select-Object -Last 8 | ForEach-Object { Write-Host ('  ' + ($_.Line -replace '^.*tab switch', '')) }
+          }
           Write-Host '== files =='
           Get-ChildItem dist\*.exe | ForEach-Object { Write-Host ("  {0,-36} {1,10:N0} bytes" -f $_.Name, $_.Length) }

@@ -167,6 +167,10 @@ pub enum RouterEvent {
     /// The default route has no usable proxy left: traffic is now blocked
     /// (kill switch) or direct (`direct` is true).
     Exhausted { direct: bool },
+    /// A connection was refused because of proxies that are down: checking
+    /// them now, instead of at the next scheduled re-check, may let the
+    /// user's next attempt through.
+    RetestWanted { proxies: Vec<i64> },
 }
 
 pub type Listener = Arc<dyn Fn(RouterEvent) + Send + Sync>;
@@ -717,7 +721,40 @@ impl Router {
             self.retire_stale_tunnels();
             self.emit(events);
         }
+        if let Decision::Block {
+            why: BlockWhy::KillSwitch,
+        } = &decision
+        {
+            // Someone is waiting for a proxy that is down: do not make them
+            // wait for the scheduled re-check if it is already back.
+            let proxies = self.retest_on_demand();
+            if !proxies.is_empty() {
+                self.emit(vec![RouterEvent::RetestWanted { proxies }]);
+            }
+        }
         decision
+    }
+
+    /// Proxies that are down and may be checked again right away because a
+    /// connection has just been refused for want of them. Demand brings the
+    /// next check forward, but no proxy is checked more often than every
+    /// [`Router::DEMAND_RETEST`].
+    fn retest_on_demand(&self) -> Vec<i64> {
+        let mut dynamic = self.dynamic();
+        let now = Instant::now();
+        let mut due = Vec::new();
+        for (id, health) in dynamic.health.iter_mut() {
+            if !health.down {
+                continue;
+            }
+            let last = health.last_retest.or(health.down_at);
+            if last.is_none_or(|last| now.duration_since(last) >= Self::DEMAND_RETEST) {
+                health.last_retest = Some(now);
+                due.push(*id);
+            }
+        }
+        due.sort_unstable();
+        due
     }
 
     /// Replaces the current proxy after it went down. Returns the events to
@@ -958,6 +995,10 @@ impl Router {
     pub fn since_last_switch(&self) -> Duration {
         self.dynamic().last_switch.elapsed()
     }
+
+    /// Shortest time between two checks of a proxy that is down when
+    /// connections keep being refused because of it.
+    pub const DEMAND_RETEST: Duration = Duration::from_secs(3);
 
     /// Proxies that are down and due for another check.
     pub fn due_for_retest(&self) -> Vec<i64> {
@@ -1394,6 +1435,54 @@ mod tests {
                 why: BlockWhy::PinnedProxyUnavailable
             }
         ));
+    }
+
+    /// The user pressing "try again" should not have to wait for the
+    /// scheduled re-check of a proxy that may already be back.
+    #[test]
+    fn a_refused_connection_brings_the_re_check_forward() {
+        let router = Router::new();
+        let log = events(&router);
+        let mut cfg = config(ProxyMode::Fixed, &[1]);
+        cfg.failover.failure_threshold = 1;
+        router.configure(cfg);
+        fail(&router, 1, 1);
+        let wanted = || {
+            log.lock()
+                .unwrap()
+                .iter()
+                .filter(|event| matches!(event, RouterEvent::RetestWanted { .. }))
+                .count()
+        };
+        // Refused right after the failure: the proxy has only just been
+        // found down, checking it again at once would tell nothing new.
+        assert!(matches!(
+            router.decide(Scope::Default, "example.com"),
+            Decision::Block {
+                why: BlockWhy::KillSwitch
+            }
+        ));
+        assert_eq!(wanted(), 0);
+        // A few seconds later a refusal asks for a check - once, however
+        // many connections are refused in the meantime.
+        let earlier = Instant::now()
+            .checked_sub(Router::DEMAND_RETEST + Duration::from_secs(1))
+            .expect("the clock has run for a few seconds");
+        router.dynamic().health.get_mut(&1).unwrap().down_at = Some(earlier);
+        for host in ["example.com", "example.org", "example.net"] {
+            assert!(matches!(
+                router.decide(Scope::Default, host),
+                Decision::Block { .. }
+            ));
+        }
+        assert_eq!(wanted(), 1);
+        assert!(log
+            .lock()
+            .unwrap()
+            .contains(&RouterEvent::RetestWanted { proxies: vec![1] }));
+        // A destination that never needed the proxy asks for nothing.
+        assert_eq!(via(&router, "192.168.1.1"), Some(Via::Direct));
+        assert_eq!(wanted(), 1);
     }
 
     #[test]
