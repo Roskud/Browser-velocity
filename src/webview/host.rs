@@ -141,6 +141,10 @@ pub struct NetContext {
     /// What the engine should run for extensions, waiting for a view of
     /// this context through which it can be told.
     extension_plan: Option<ExtensionPlan>,
+    /// When the engine was last told a plan it has not answered yet. One
+    /// plan at a time: each is worked out from what the engine has at that
+    /// moment, and two at once would each see what the other is changing.
+    extension_plan_told: Rc<Cell<Option<std::time::Instant>>>,
     #[cfg(windows)]
     pub(super) environment:
         Option<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment>,
@@ -159,6 +163,7 @@ impl NetContext {
         NetContext {
             extensions,
             extension_plan: None,
+            extension_plan_told: Rc::new(Cell::new(None)),
             name: name.to_string(),
             #[cfg(not(windows))]
             web_context: wry::WebContext::new(Some(data_dir.clone())),
@@ -253,8 +258,9 @@ pub struct ExtensionPlan {
 impl NetContext {
     /// Leaves a plan for the engine of this context. It is carried out
     /// through the next view created in the context, or through one that is
-    /// there ([`ContentView::apply_extension_plan`]); a plan left before
-    /// that replaces the one before it, which is told so.
+    /// there ([`ContentView::apply_extension_plan`]) - after the plan the
+    /// engine is busy with, if it is busy with one; a plan left before that
+    /// replaces the one before it, which is told so.
     pub fn plan_extensions(&mut self, plan: ExtensionPlan) {
         if let Some(previous) = self.extension_plan.replace(plan) {
             (previous.done)(crate::extensions::EngineReport {
@@ -264,15 +270,49 @@ impl NetContext {
         }
     }
 
-    /// Carries out the waiting plan through `webview`, if there is one.
+    /// Carries out the waiting plan through `webview`, if there is one and
+    /// the engine is not busy with another (the caller comes back when that
+    /// one has been answered).
     fn apply_extension_plan(&mut self, webview: &WebView) {
+        // An answer that does not come - the view it was asked through is
+        // gone, say - must not keep every later plan waiting.
+        const GIVEN_UP_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
+        if self
+            .extension_plan_told
+            .get()
+            .is_some_and(|told| told.elapsed() < GIVEN_UP_AFTER)
+        {
+            return;
+        }
         let Some(plan) = self.extension_plan.take() else {
             return;
         };
         #[cfg(windows)]
         {
             if self.extensions {
-                return super::win::sync_extensions(webview, plan);
+                let ExtensionPlan {
+                    wanted,
+                    renew,
+                    done,
+                } = plan;
+                let told = self.extension_plan_told.clone();
+                let asked = std::time::Instant::now();
+                told.set(Some(asked));
+                return super::win::sync_extensions(
+                    webview,
+                    ExtensionPlan {
+                        wanted,
+                        renew,
+                        done: Box::new(move |report| {
+                            // (Unless a later plan was told meanwhile,
+                            // after this one had been given up.)
+                            if told.get() == Some(asked) {
+                                told.set(None);
+                            }
+                            done(report)
+                        }),
+                    },
+                );
             }
         }
         let _ = webview;

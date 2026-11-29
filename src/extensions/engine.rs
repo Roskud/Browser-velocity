@@ -190,5 +190,7 @@ impl App {
         if context == DEFAULT_CONTEXT {
             self.core.extension_problems = report.refused.iter().cloned().collect();
         }
+        // A plan left while the engine was busy with this one has its turn.
+        self.carry_out_extension_plans();
     }
 }
