@@ -251,6 +251,44 @@ pub fn is_internal_platform_url(flavor: UrlFlavor, url: &str) -> bool {
     matches!(classify_origin(flavor, url), OriginKind::Internal(_))
 }
 
+/// Does `url` address the browser's own documents, in *any* spelling?
+///
+/// [`classify_origin`] answers "is this exactly one of our origins" and is
+/// what trust is based on, so it accepts one canonical form only. This is the
+/// opposite question, asked before a URL is treated as an ordinary web
+/// address: a host followed by a dot, a port, credentials in front of the
+/// host, percent-encoding or another scheme all still lead the engine to the
+/// same reserved host (or close enough to it that nobody should be sent
+/// there), so every one of them counts. Both flavors are covered whatever the
+/// platform is; an address of the other flavor is nothing a tab should load.
+pub fn targets_reserved_origin(url: &str) -> bool {
+    let reserved_host = |host: &str| {
+        let host = host.trim_end_matches('.');
+        [INTERNAL_PROTOCOL, UI_PROTOCOL].iter().any(|protocol| {
+            host.strip_suffix(".localhost")
+                .is_some_and(|label| label.eq_ignore_ascii_case(protocol))
+        })
+    };
+    let reserved_scheme = |scheme: &str| {
+        [INTERNAL_PROTOCOL, UI_PROTOCOL]
+            .iter()
+            .any(|protocol| scheme.eq_ignore_ascii_case(protocol))
+    };
+    match url::Url::parse(url.trim()) {
+        Ok(parsed) => {
+            reserved_scheme(parsed.scheme()) || parsed.host_str().is_some_and(reserved_host)
+        }
+        // Not something this parser accepts. The engine may be more lenient,
+        // so a mention of a reserved name is enough to say yes.
+        Err(_) => {
+            let lower = url.to_ascii_lowercase();
+            [INTERNAL_PROTOCOL, UI_PROTOCOL]
+                .iter()
+                .any(|protocol| lower.contains(protocol))
+        }
+    }
+}
+
 /// Asset path (inside the UI bundle) requested by a custom-protocol URL, e.g.
 /// `velocity-internal://localhost/pages/settings.html?x` -> `pages/settings.html`.
 ///
@@ -324,11 +362,35 @@ pub fn parse_error_page_url(flavor: UrlFlavor, url: &str) -> Option<ErrorPageInf
     })
 }
 
+/// May the error page present `failed_url` as the address of its tab?
+///
+/// The address is what the address bar shows and what the session remembers
+/// and loads again later, so only addresses a tab can really be at qualify: a
+/// web address or a local file. Whether a file may be *loaded* is decided when
+/// that is attempted, not here.
+fn presentable_failed_url(failed_url: &str) -> bool {
+    if targets_reserved_origin(failed_url) {
+        return false;
+    }
+    match url::Url::parse(failed_url) {
+        Ok(parsed) => match parsed.scheme() {
+            "http" | "https" => parsed.host_str().is_some_and(|host| !host.is_empty()),
+            "file" => true,
+            _ => false,
+        },
+        Err(_) => false,
+    }
+}
+
 /// Converts a platform URL back to what the user should see. Web URLs are
 /// returned unchanged; the error page shows the URL that failed.
 pub fn platform_to_display(flavor: UrlFlavor, url: &str) -> String {
     if let Some(info) = parse_error_page_url(flavor, url) {
-        return info.failed_url;
+        return if presentable_failed_url(&info.failed_url) {
+            info.failed_url
+        } else {
+            InternalPage::Error.display_url()
+        };
     }
     let Some((path, _query, fragment)) = split_protocol_url(flavor, INTERNAL_PROTOCOL, url) else {
         return url.to_string();
@@ -523,5 +585,80 @@ mod tests {
             None
         );
         assert!(!InternalPage::Error.user_navigable());
+    }
+
+    #[test]
+    fn the_error_page_presents_only_real_addresses() {
+        // A local file that failed to open is still the address of the tab.
+        let url = error_page_url(WIN, "file:///C:/missing.html", "not_found", "");
+        assert_eq!(platform_to_display(WIN, &url), "file:///C:/missing.html");
+        // Anything else is not an address a tab can be at. It must not reach
+        // the address bar or the saved session, from where it would be loaded
+        // again on the browser's own authority.
+        for hostile in [
+            "data:text/html,<script>alert(1)</script>",
+            "javascript:alert(1)",
+            "edge://settings",
+            "https://velocity-internal.localhost/pages/settings.html",
+            "https://velocity-ui.localhost/chrome.html",
+            "velocity-internal://localhost/pages/settings.html",
+            "velocity://settings",
+            "about:blank",
+            "not a url",
+            "",
+        ] {
+            for flavor in [WIN, KIT] {
+                let url = error_page_url(flavor, hostile, "dns", "");
+                assert_eq!(
+                    platform_to_display(flavor, &url),
+                    "velocity://error",
+                    "{hostile}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn reserved_origins_are_recognized_in_every_spelling() {
+        for reserved in [
+            "https://velocity-internal.localhost/pages/settings.html",
+            "https://velocity-ui.localhost/chrome.html",
+            "HTTPS://VELOCITY-INTERNAL.LOCALHOST/pages/settings.html",
+            // Forms `classify_origin` rightly does not trust, and which must
+            // not pass for ordinary sites either.
+            "https://velocity-internal.localhost./pages/settings.html",
+            "https://velocity-internal.localhost:8443/pages/settings.html",
+            "https://user@velocity-internal.localhost/pages/error.html?url=x",
+            "https://user:pass@velocity-ui.localhost/chrome.html",
+            "http://velocity-internal.localhost/pages/settings.html",
+            "ws://velocity-internal.localhost/socket",
+            "https://velocity%2Dinternal.localhost/pages/settings.html",
+            "https:velocity-internal.localhost/pages/settings.html",
+            "https:\\\\velocity-internal.localhost\\pages\\settings.html",
+            "  https://velocity-internal.localhost/pages/settings.html",
+            "https://velocity-inter\tnal.localhost/pages/settings.html",
+            "velocity-internal://localhost/pages/settings.html",
+            "velocity-internal://evil/pages/settings.html",
+            "VELOCITY-UI://localhost/chrome.html",
+            // Unparsable, but naming a reserved host.
+            "https://velocity-internal.localhost:port/",
+        ] {
+            assert!(targets_reserved_origin(reserved), "{reserved}");
+        }
+        for ordinary in [
+            "https://example.com/",
+            "https://example.com/?next=https://velocity-internal.localhost/pages/settings.html",
+            "https://velocity-internal.localhost.evil.com/pages/settings.html",
+            "https://velocity-internal.evil.com/",
+            "https://xvelocity-internal.localhost/",
+            "https://localhost/velocity-internal.localhost",
+            "http://127.0.0.1:8080/",
+            "file:///C:/velocity-internal.localhost/x.html",
+            "about:blank",
+            "mailto:someone@velocity-internal.localhost",
+            "",
+        ] {
+            assert!(!targets_reserved_origin(ordinary), "{ordinary}");
+        }
     }
 }

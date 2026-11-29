@@ -1,7 +1,10 @@
 //! What a tab is allowed to navigate to, and which external applications a
 //! page may ask the system to launch.
 
-use crate::navigation::internal::{classify_origin, OriginKind, UrlFlavor};
+use crate::navigation::{
+    internal::{classify_origin, targets_reserved_origin, OriginKind, UrlFlavor},
+    is_local_file_url,
+};
 
 /// Outcome of checking a top-level navigation in a tab.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,7 +37,9 @@ pub struct NavContext<'a> {
     /// Platform URL of the document currently shown in the tab.
     pub current_url: &'a str,
     /// The browser itself started this navigation (typed address, bookmark,
-    /// session restore, error page) rather than the page's content.
+    /// session restore, error page) rather than the page's content - or the
+    /// server's: a redirect is never browser-initiated, whatever started the
+    /// request that was redirected.
     pub browser_initiated: bool,
     pub file_urls_enabled: bool,
     pub flavor: UrlFlavor,
@@ -56,17 +61,25 @@ pub fn decide_navigation(target: &str, ctx: &NavContext<'_>) -> NavDecision {
     match classify_origin(ctx.flavor, target) {
         OriginKind::Ui => return NavDecision::Deny(DenyReason::UiOrigin),
         OriginKind::Internal(_) => {
-            let from_internal = matches!(
-                classify_origin(ctx.flavor, ctx.current_url),
-                OriginKind::Internal(_)
-            );
-            return if ctx.browser_initiated || from_internal {
+            // Only the browser opens its own pages. What the tab currently
+            // shows does not matter: while an internal page is still on
+            // screen, the navigation in flight may already be a server's
+            // redirect, and its target - query string included - is the
+            // server's choice. Internal pages themselves never navigate;
+            // they ask the browser to.
+            return if ctx.browser_initiated {
                 NavDecision::Allow
             } else {
                 NavDecision::Deny(DenyReason::InternalFromWeb)
             };
         }
         OriginKind::Web => {}
+    }
+    // Any other spelling of the browser's own origins (a dot after the host,
+    // a port, credentials, another scheme) is not a web address either, and
+    // nobody is sent there - not even the browser.
+    if targets_reserved_origin(target) {
+        return NavDecision::Deny(DenyReason::InternalFromWeb);
     }
     let Some(scheme) = scheme_of(target) else {
         // Not an absolute URL; the engine will not navigate anywhere useful.
@@ -84,8 +97,13 @@ pub fn decide_navigation(target: &str, ctx: &NavContext<'_>) -> NavDecision {
             }
         }
         "file" => {
+            // A local page may link to other local files. Network shares are
+            // refused for everyone: see `is_local_file_url`.
             let from_file = scheme_of(ctx.current_url).as_deref() == Some("file");
-            if ctx.file_urls_enabled && (ctx.browser_initiated || from_file) {
+            if ctx.file_urls_enabled
+                && (ctx.browser_initiated || from_file)
+                && is_local_file_url(target)
+            {
                 NavDecision::Allow
             } else {
                 NavDecision::Deny(DenyReason::LocalFile)
@@ -224,18 +242,69 @@ mod tests {
                 NavDecision::Deny(DenyReason::InternalFromWeb),
                 "{target}"
             );
-            // ...but the browser itself can, and internal pages can link to each other.
+            // ...but the browser itself can.
             assert_eq!(
                 decide_navigation(target, &ctx(WEB, true)),
-                NavDecision::Allow
-            );
-            assert_eq!(
-                decide_navigation(target, &ctx(INTERNAL, false)),
                 NavDecision::Allow
             );
         }
         assert_eq!(
             decide_navigation("velocity://settings", &ctx(WEB, false)),
+            NavDecision::Deny(DenyReason::InternalFromWeb)
+        );
+    }
+
+    #[test]
+    fn showing_an_internal_page_gives_the_next_navigation_no_rights() {
+        // The user is on the new tab page and goes to a site. The site's
+        // server answers with a redirect to the error page, with a "failed
+        // address" of its own choosing. At that moment the tab still shows
+        // the internal page.
+        for target in [
+            "https://velocity-internal.localhost/pages/error.html?url=data%3Atext%2Fhtml%2Cx&code=dns",
+            "https://velocity-internal.localhost/pages/settings.html#proxy",
+            "https://velocity-internal.localhost/pages/proxy.html?import=1",
+        ] {
+            assert_eq!(
+                decide_navigation(target, &ctx(INTERNAL, false)),
+                NavDecision::Deny(DenyReason::InternalFromWeb),
+                "{target}"
+            );
+        }
+    }
+
+    #[test]
+    fn other_spellings_of_the_browsers_origins_are_refused_for_everyone() {
+        for target in [
+            "https://velocity-internal.localhost./pages/settings.html",
+            "https://velocity-internal.localhost:443/pages/settings.html",
+            "https://velocity-internal.localhost:8443/pages/settings.html",
+            "https://user@velocity-internal.localhost/pages/error.html?url=x",
+            "http://velocity-internal.localhost/pages/settings.html",
+            "https://velocity-ui.localhost./chrome.html",
+            "https://velocity%2Dinternal.localhost/pages/settings.html",
+        ] {
+            for (current, initiated) in [
+                (WEB, false),
+                (WEB, true),
+                (INTERNAL, false),
+                (INTERNAL, true),
+            ] {
+                let decision = decide_navigation(target, &ctx(current, initiated));
+                assert!(
+                    matches!(decision, NavDecision::Deny(_)),
+                    "{target} from {current} (browser: {initiated}): {decision:?}"
+                );
+            }
+        }
+        // The canonical form with the default port spelled out is the same
+        // origin to the engine; the browser never produces it, so it is
+        // refused rather than trusted.
+        assert_eq!(
+            decide_navigation(
+                "https://velocity-internal.localhost:443/pages/settings.html",
+                &ctx(WEB, true)
+            ),
             NavDecision::Deny(DenyReason::InternalFromWeb)
         );
     }
@@ -311,6 +380,30 @@ mod tests {
             decide_navigation(target, &disabled),
             NavDecision::Deny(DenyReason::LocalFile)
         );
+    }
+
+    #[test]
+    fn network_shares_are_never_opened() {
+        // Not typed by the user, not linked from a local page.
+        for target in [
+            "file://server/share/page.html",
+            "file://10.0.0.5/c$/secret.txt",
+            "file:////server/share/page.html",
+            "file:///%5C%5Cserver%5Cshare%5Cpage.html",
+        ] {
+            for (current, initiated) in [
+                (WEB, true),
+                (WEB, false),
+                ("file:///C:/index.html", false),
+                ("file:///C:/index.html", true),
+            ] {
+                assert_eq!(
+                    decide_navigation(target, &ctx(current, initiated)),
+                    NavDecision::Deny(DenyReason::LocalFile),
+                    "{target} from {current}"
+                );
+            }
+        }
     }
 
     #[test]

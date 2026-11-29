@@ -12,8 +12,13 @@ pub enum BlockReason {
     /// Top-level `data:` documents are a phishing vector.
     DataUrl,
     FileUrlsDisabled,
+    /// A `file:` URL that names a network share rather than a local file.
+    RemoteFile,
     UnsupportedScheme(String),
     UnknownInternalPage,
+    /// An address on a host reserved for the browser's own documents. Those
+    /// are reached as `velocity://` pages, never by their engine address.
+    ReservedAddress,
 }
 
 /// The result of interpreting address-bar input.
@@ -52,7 +57,7 @@ impl Default for ResolveOptions {
 }
 
 /// `edge://` pages that are useful for diagnostics and safe to open by hand.
-const EDGE_PAGES: &[&str] = &["gpu", "version", "webrtc-internals", "media-internals"];
+pub(crate) const EDGE_PAGES: &[&str] = &["gpu", "version", "webrtc-internals", "media-internals"];
 
 /// Removes characters browsers strip from URLs (tab, CR, LF) and trims.
 fn sanitize(input: &str) -> String {
@@ -215,6 +220,21 @@ fn search(engine: &SearchEngine, query: &str) -> NavTarget {
 
 /// Interprets address-bar input.
 pub fn resolve_input(input: &str, engine: &SearchEngine, options: &ResolveOptions) -> NavTarget {
+    match interpret(input, engine, options) {
+        // Whatever the input looked like, the result must not be an address
+        // of the browser's own documents: those carry rights, and what they
+        // are given in the query string would be chosen by whoever supplied
+        // the input (a link, a command line, another program).
+        NavTarget::Url { url, .. } | NavTarget::Search { url, .. }
+            if internal::targets_reserved_origin(&url) =>
+        {
+            NavTarget::Blocked(BlockReason::ReservedAddress)
+        }
+        target => target,
+    }
+}
+
+fn interpret(input: &str, engine: &SearchEngine, options: &ResolveOptions) -> NavTarget {
     let text = sanitize(input);
     if text.is_empty() {
         return NavTarget::Blocked(BlockReason::Empty);
@@ -250,10 +270,11 @@ pub fn resolve_input(input: &str, engine: &SearchEngine, options: &ResolveOption
                     NavTarget::Blocked(BlockReason::FileUrlsDisabled)
                 } else {
                     match normalized(&text) {
-                        Some(url) => NavTarget::Url {
+                        Some(url) if super::is_local_file_url(&url) => NavTarget::Url {
                             url,
                             https_upgraded: false,
                         },
+                        Some(_) => NavTarget::Blocked(BlockReason::RemoteFile),
                         None => NavTarget::Blocked(BlockReason::UnsupportedScheme(scheme)),
                     }
                 }
@@ -527,6 +548,98 @@ mod tests {
             },
         );
         assert_eq!(blocked, NavTarget::Blocked(BlockReason::FileUrlsDisabled));
+    }
+
+    #[test]
+    fn network_shares_are_not_local_files() {
+        // Opening one makes Windows connect to the server by itself.
+        for share in [
+            "file://server/share/page.html",
+            "file://10.0.0.5/c$/x.html",
+            "file:///%5C%5Cserver/share/page.html",
+            "file:///%2F%2Fserver/share/page.html",
+            "FILE://server/share",
+        ] {
+            assert_eq!(
+                resolve(share),
+                NavTarget::Blocked(BlockReason::RemoteFile),
+                "{share}"
+            );
+        }
+        // Whatever else is typed, what is handed to the engine is a local
+        // path in its normal form, or nothing.
+        for typed in [
+            "file:////server/share/page.html",
+            "file://///server/share/page.html",
+            "file:/server/share/page.html",
+            "file:\\\\server\\share\\page.html",
+        ] {
+            match resolve(typed) {
+                NavTarget::Url { url, .. } => {
+                    assert!(crate::navigation::is_local_file_url(&url), "{typed}: {url}")
+                }
+                NavTarget::Blocked(_) => {}
+                other => panic!("{typed}: {other:?}"),
+            }
+        }
+        // "localhost" as the host is this computer.
+        assert_eq!(
+            resolve("file://localhost/C:/a.html"),
+            url("file:///C:/a.html", false)
+        );
+    }
+
+    #[test]
+    fn addresses_of_the_browsers_own_documents_are_refused() {
+        // Typed, pasted, passed on the command line or taken from a link:
+        // none of these may open an internal document with a query string of
+        // the sender's choosing.
+        for input in [
+            "https://velocity-internal.localhost/pages/error.html?url=data:text/html,x",
+            "https://velocity-internal.localhost/pages/settings.html",
+            "https://velocity-ui.localhost/chrome.html",
+            "HTTPS://Velocity-Internal.Localhost/pages/settings.html",
+            "https://velocity-internal.localhost./pages/settings.html",
+            "https://user@velocity-internal.localhost/pages/settings.html",
+            "http://velocity-internal.localhost/pages/settings.html",
+            "view-source:https://velocity-internal.localhost/pages/settings.html",
+        ] {
+            assert!(
+                matches!(resolve(input), NavTarget::Blocked(_)),
+                "{input}: {:?}",
+                resolve(input)
+            );
+        }
+        // Without a scheme the same text is completed to a URL or searched
+        // for; either way it does not become an address of that host.
+        for input in [
+            "velocity-internal.localhost/pages/settings.html",
+            "velocity-ui.localhost/chrome.html",
+            "velocity-internal.localhost",
+            "velocity-internal.localhost:443",
+            "localhost.velocity-internal.localhost",
+        ] {
+            match resolve(input) {
+                NavTarget::Url { url, .. } => panic!("{input} became {url}"),
+                NavTarget::Search { url, .. } => {
+                    assert!(url.starts_with("https://duckduckgo.com/"), "{input}")
+                }
+                NavTarget::Blocked(_) => {}
+                other => panic!("{input}: {other:?}"),
+            }
+        }
+        // The pages themselves stay reachable the proper way.
+        assert_eq!(
+            resolve("velocity://settings"),
+            NavTarget::Internal {
+                display: "velocity://settings".into()
+            }
+        );
+        // A look-alike on the open web is just a site.
+        assert_eq!(
+            resolve("https://velocity-internal.localhost.example.com/"),
+            url("https://velocity-internal.localhost.example.com/", false)
+        );
     }
 
     #[test]

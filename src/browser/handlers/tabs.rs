@@ -223,11 +223,21 @@ pub fn handle(
             let Some(tab) = caller.tab else {
                 return Some(Err(CmdError::forbidden()));
             };
-            // The error page may only retry web addresses.
-            if !(retry.url.starts_with("http://") || retry.url.starts_with("https://"))
-                || retry.url.len() > 8192
+            // The error page retries the address that failed in its tab (or
+            // the plain-HTTP form of it) and nothing else. What failed is
+            // known here; the page's word for it is only compared with that.
+            let failed = win
+                .strip
+                .get(tab)
+                .filter(|tab| tab.error.is_some())
+                .map(|tab| tab.url.clone())
+                .unwrap_or_default();
+            let offered = retry.url == failed
+                || navigation::omnibox::http_fallback(&failed).is_some_and(|url| url == retry.url);
+            if !offered
+                || !navigation::browser_may_load(&retry.url, core.settings.file_urls_enabled)
             {
-                return Some(Err(CmdError::invalid("not a web address")));
+                return Some(Err(CmdError::invalid("not the address that failed")));
             }
             win.navigate_display(core, tab, &retry.url, false, false);
             done()

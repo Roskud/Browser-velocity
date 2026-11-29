@@ -61,14 +61,13 @@ pub const MAX_QUERY_CHARS: usize = 1000;
 const LABEL_EXCERPT_CHARS: usize = 32;
 const PROXY_NAME_CHARS: usize = 40;
 
-/// Is this an address the menu may offer to open: `http` or `https`, no
-/// control characters, not absurdly long?
+/// Is this an address the menu may offer to open: an ordinary web address
+/// (never one of the browser's own documents, whose address a page can put
+/// in a link like any other), without control characters, not absurdly long?
 pub fn is_web_url(url: &str) -> bool {
     url.len() <= MAX_URL_LEN
         && !url.chars().any(char::is_control)
-        && url::Url::parse(url).is_ok_and(|parsed| {
-            matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some()
-        })
+        && crate::navigation::is_web_url(url)
 }
 
 fn excerpt(text: &str, max_chars: usize) -> String {
@@ -543,6 +542,13 @@ mod tests {
             "data:text/html,<script>1</script>",
             "velocity://settings",
             "https://velocity-internal.localhost\u{0}/",
+            // A page can put the address of one of the browser's own
+            // documents into a link; "open in a new tab" must not load it.
+            "https://velocity-internal.localhost/pages/error.html?url=data:x",
+            "https://velocity-internal.localhost./pages/settings.html",
+            "https://user@velocity-internal.localhost/pages/settings.html",
+            "https://velocity-ui.localhost/chrome.html",
+            "velocity-internal://localhost/pages/settings.html",
             "about:blank",
             "mailto:someone@example.com",
             "ms-settings:privacy",

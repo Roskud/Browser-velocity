@@ -301,13 +301,31 @@ impl Core {
     }
 
     /// Platform URL to load for a display URL (`velocity://...` or a web URL).
+    ///
+    /// Every navigation the browser starts by itself gets its URL here, so
+    /// this is also where it is decided whether the browser may load the
+    /// address at all (see [`crate::navigation::browser_may_load`]). An
+    /// address that does not qualify - text a page managed to get into a
+    /// menu, the saved session or the closed-tab list - is replaced by the
+    /// new tab page instead of being loaded with the browser's rights.
     pub fn to_platform_url(&self, display: &str, private: bool) -> String {
-        match internal::parse_display(display) {
-            Some((page, section)) => {
-                internal::platform_url(self.flavor, page, &section, &self.ui_query(private))
-            }
-            None => display.to_string(),
+        if let Some((page, section)) = internal::parse_display(display) {
+            return internal::platform_url(self.flavor, page, &section, &self.ui_query(private));
         }
+        if crate::navigation::browser_may_load(display, self.settings.file_urls_enabled) {
+            return display.to_string();
+        }
+        let length = display.len();
+        tracing::warn!(
+            length,
+            "an address the browser may not load by itself was replaced by the new tab page"
+        );
+        internal::platform_url(
+            self.flavor,
+            InternalPage::NewTab,
+            "",
+            &self.ui_query(private),
+        )
     }
 
     /// Display URL for a platform URL reported by a WebView.

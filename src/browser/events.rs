@@ -147,7 +147,13 @@ impl BrowserWindow {
                 success,
                 error_status,
                 http_status,
+                superseded,
             } => {
+                if !success && superseded {
+                    // The end of a navigation that a newer one replaced. The
+                    // tab is busy with the newer one; nothing here applies.
+                    return;
+                }
                 if let Some(tab) = self.strip.get_mut(id) {
                     tab.loading = false;
                 }
@@ -192,12 +198,9 @@ impl BrowserWindow {
             }
             ViewEvent::NewWindow { url, .. } => {
                 // Popups open as tabs next to their opener, in its context.
-                let scheme_ok = url.starts_with("http://")
-                    || url.starts_with("https://")
-                    || url == "about:blank";
-                if scheme_ok
-                    && internal::classify_origin(core.flavor, &url) == internal::OriginKind::Web
-                {
+                // The address is the page's choice: only a web address (or
+                // the blank page) is opened for it.
+                if navigation::is_web_url(&url) || url == "about:blank" {
                     self.open_url(core, &url, Disposition::Foreground, Some(id));
                 }
             }
@@ -344,8 +347,12 @@ impl BrowserWindow {
         let kind = classify_web_error(error_status);
         if !kind.shows_error_page() || internal::is_internal_platform_url(core.flavor, url) {
             // Cancelled navigations and failures of our own pages are not
-            // replaced by an error page.
+            // replaced by an error page. The tab still shows what it showed
+            // before, and must say so: the address the navigation was headed
+            // for (typed, or refused halfway by the navigation policy) is
+            // not where the tab is.
             self.nav.entry(id).or_default().pending_url = None;
+            self.apply_url(core, id, url);
             return;
         }
         let meta = self.nav.entry(id).or_default();

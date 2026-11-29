@@ -45,7 +45,10 @@ use crate::{
     browser::shortcuts::{self, KeyStroke},
     navigation::errors::web_error_status as status,
     privacy::plan::{FilterOp, FilterPlan},
-    security::url_policy::{decide_external, ExternalDecision},
+    security::{
+        attribution::NavKind,
+        url_policy::{decide_external, ExternalDecision},
+    },
 };
 
 // The navigation module classifies errors by numeric status so that it can be
@@ -544,6 +547,10 @@ pub fn attach_content(
         attach_navigation(webview, shared.clone(), sink.clone()),
     );
     log_failure(
+        "navigation kinds",
+        attach_navigation_kind(webview, shared.clone(), sink.clone()),
+    );
+    log_failure(
         "page state events",
         attach_page_state(webview, sink.clone()),
     );
@@ -607,6 +614,73 @@ fn apply_settings(webview: &WebView, settings: &ContentSettings) -> WinResult<()
     Ok(())
 }
 
+/// Completes the navigation policy with what only the engine knows: how a
+/// navigation came about.
+///
+/// The policy itself runs in the handler wry registered when the view was
+/// built, which is given the target address and nothing else. For one case
+/// that is not enough: the address of an internal page this view has shown
+/// before may be returned to by a step through the history or a reload, but
+/// must not be reachable by a link, a script or a redirect. That handler
+/// leaves the question open; this one, called right after it for the same
+/// event (handlers run in the order they were added), answers it - and
+/// cancels the navigation unless the engine says it is a return.
+fn attach_navigation_kind(
+    webview: &WebView,
+    shared: Rc<ContentShared>,
+    sink: ViewSink,
+) -> WinResult<()> {
+    let core = webview.webview();
+    let mut token = 0i64;
+    let handler_shared = shared.clone();
+    // SAFETY: registering an event handler on a live WebView.
+    unsafe {
+        core.add_NavigationStarting(
+            &NavigationStartingEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else { return Ok(()) };
+                let mut number = 0u64;
+                if args.NavigationId(&mut number).is_ok() {
+                    handler_shared.latest_navigation.set(number);
+                }
+                let target = com_string(|v| args.Uri(v));
+                // Unreadable means "redirected": the cautious answer.
+                let mut redirected = BOOL(1);
+                if args.IsRedirected(&mut redirected).is_err() {
+                    redirected = BOOL(1);
+                }
+                let kind = match args.cast::<ICoreWebView2NavigationStartingEventArgs3>() {
+                    Ok(args3) => {
+                        let mut kind = COREWEBVIEW2_NAVIGATION_KIND_NEW_DOCUMENT;
+                        match args3.NavigationKind(&mut kind) {
+                            Ok(()) if kind == COREWEBVIEW2_NAVIGATION_KIND_BACK_OR_FORWARD => {
+                                NavKind::BackOrForward
+                            }
+                            Ok(()) if kind == COREWEBVIEW2_NAVIGATION_KIND_RELOAD => {
+                                NavKind::Reload
+                            }
+                            Ok(()) if kind == COREWEBVIEW2_NAVIGATION_KIND_NEW_DOCUMENT => {
+                                NavKind::NewDocument
+                            }
+                            _ => NavKind::Unknown,
+                        }
+                    }
+                    // A runtime older than the interface.
+                    Err(_) => NavKind::Unknown,
+                };
+                if !handler_shared.confirm(&sink, &target, kind, redirected.as_bool()) {
+                    args.SetCancel(true)?;
+                }
+                Ok(())
+            })),
+            &mut token,
+        )?;
+    }
+    // Only now that the handler is in place does the policy leave anything
+    // to it; without it, the policy decides alone, on the strict side.
+    shared.attribution.set_kind_reported();
+    Ok(())
+}
+
 fn attach_navigation(
     webview: &WebView,
     shared: Rc<ContentShared>,
@@ -618,13 +692,14 @@ fn attach_navigation(
     unsafe {
         let source_sink = sink.clone();
         let source_shared = shared;
+        let changed_shared = source_shared.clone();
         core.add_SourceChanged(
             &SourceChangedEventHandler::create(Box::new(move |webview, _| {
                 let Some(webview) = webview else {
                     return Ok(());
                 };
                 let url = com_string(|v| webview.Source(v));
-                *source_shared.current_url.borrow_mut() = url.clone();
+                *changed_shared.current_url.borrow_mut() = url.clone();
                 source_sink.send(ViewEvent::UrlChanged { url });
                 Ok(())
             })),
@@ -647,11 +722,16 @@ fn attach_navigation(
         )?;
 
         let result_sink = sink.clone();
+        let result_shared = source_shared.clone();
         core.add_NavigationCompleted(
             &NavigationCompletedEventHandler::create(Box::new(move |webview, args| {
                 let (Some(webview), Some(args)) = (webview, args) else {
                     return Ok(());
                 };
+                let mut number = 0u64;
+                let latest = result_shared.latest_navigation.get();
+                let superseded =
+                    args.NavigationId(&mut number).is_ok() && latest != 0 && number != latest;
                 let success = com_bool(|v| args.IsSuccess(v));
                 let mut error = COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN;
                 let _ = args.WebErrorStatus(&mut error);
@@ -664,6 +744,7 @@ fn attach_navigation(
                     success,
                     error_status: error.0,
                     http_status,
+                    superseded,
                 });
                 Ok(())
             })),

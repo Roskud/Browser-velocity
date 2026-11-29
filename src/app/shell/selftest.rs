@@ -68,6 +68,9 @@ for (let i = 0; i < 3; i++) {
 const PAGE2: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Velocity Test Page 2</title></head>
 <body><p>page two</p></body></html>"#;
 
+const PAGE3: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Velocity Test Page 3</title></head>
+<body><p>page three</p></body></html>"#;
+
 fn hostile_page(internal_url: &str) -> String {
     format!(
         r#"<!doctype html><html><head><meta charset="utf-8"><title>Velocity Hostile Page</title></head>
@@ -80,22 +83,32 @@ setTimeout(function () {{ location.href = {}; }}, 150);
 }
 
 const DOWNLOAD_BODY: &[u8] = b"velocity download test payload\n";
+/// The "address that failed" a hostile server puts into its redirect to the
+/// error page. If the redirect were followed, this is what the address bar
+/// would show and what the session would load again later.
+const FORGED_FAILED_URL: &str = "data:text/html,<title>forged</title>";
 
 impl TestServer {
-    fn start(internal_settings_url: String) -> std::io::Result<TestServer> {
+    /// `internal_settings_url` is where the hostile page tries to go;
+    /// `redirect_target` is where `/redirect-internal` sends the browser.
+    fn start(
+        internal_settings_url: String,
+        redirect_target: String,
+    ) -> std::io::Result<TestServer> {
         let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
         let port = listener.local_addr()?.port();
         let hits = Arc::new(AtomicU64::new(0));
         let paths = Arc::new(std::sync::Mutex::new(Vec::new()));
         let (thread_hits, thread_paths) = (hits.clone(), paths.clone());
+        let urls = Arc::new((internal_settings_url, redirect_target));
         thread::Builder::new()
             .name("selftest-http".into())
             .spawn(move || {
                 for stream in listener.incoming().flatten() {
                     thread_hits.fetch_add(1, Ordering::Relaxed);
-                    let internal = internal_settings_url.clone();
+                    let urls = urls.clone();
                     let paths = thread_paths.clone();
-                    thread::spawn(move || serve(stream, &internal, port, &paths));
+                    thread::spawn(move || serve(stream, &urls.0, &urls.1, port, &paths));
                 }
             })?;
         Ok(TestServer { port, hits, paths })
@@ -144,8 +157,9 @@ const COOKIE_NAME: &str = "velocity_selftest=";
 /// Suffix under which a request that carried the cookie is recorded.
 const WITH_COOKIE: &str = "+cookie";
 const COOKIE_PAGE: &str = "<!doctype html><html><head><title>Velocity Cookie Page</title></head><body>cookie</body></html>";
-/// A page that is one big link, so a click anywhere on it is on the link.
-const MENU_PAGE: &str = "<!doctype html><html><head><title>Velocity Menu Page</title></head><body><a href=\"/page2\" style=\"position:fixed;inset:0;display:block\">a link that fills the page</a></body></html>";
+/// A page whose upper part is one link and whose lower part is nothing, so
+/// a click lands on a link or on the page itself depending on its height.
+const MENU_PAGE: &str = "<!doctype html><html><head><title>Velocity Menu Page</title></head><body><a href=\"/page2\" style=\"position:fixed;left:0;top:0;right:0;height:40%;display:block\">a link across the top</a></body></html>";
 const BLOCKED_HOST: &str = "tracker.localhost";
 const ALLOWED_HOST: &str = "allowed.localhost";
 const LATE_HOST: &str = "late.localhost";
@@ -155,7 +169,13 @@ const LISTED_PAGE: &str = "<!doctype html><html><head><title>Velocity Listed Pag
 /// A 1x1 transparent GIF.
 const PIXEL: &[u8] = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;";
 
-fn serve(stream: TcpStream, internal_url: &str, port: u16, paths: &std::sync::Mutex<Vec<String>>) {
+fn serve(
+    stream: TcpStream,
+    internal_url: &str,
+    redirect_target: &str,
+    port: u16,
+    paths: &std::sync::Mutex<Vec<String>>,
+) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let mut reader = BufReader::new(match stream.try_clone() {
         Ok(clone) => clone,
@@ -193,6 +213,17 @@ fn serve(stream: TcpStream, internal_url: &str, port: u16, paths: &std::sync::Mu
         } else {
             path.to_string()
         });
+    }
+    if path == "/redirect-internal" {
+        // A server that answers with a redirect to one of the browser's own
+        // pages, with a query string of its choosing.
+        let mut stream = stream;
+        let head = format!(
+            "HTTP/1.1 302 Found\r\nLocation: {redirect_target}\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+        );
+        let _ = stream.write_all(head.as_bytes());
+        let _ = stream.flush();
+        return;
     }
     let (status, content_type, extra, body): (&str, &str, &str, Vec<u8>) = match path {
         "/with-tracker" => (
@@ -243,6 +274,12 @@ fn serve(stream: TcpStream, internal_url: &str, port: u16, paths: &std::sync::Mu
             "text/html; charset=utf-8",
             "",
             PAGE2.as_bytes().to_vec(),
+        ),
+        "/page3" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            "",
+            PAGE3.as_bytes().to_vec(),
         ),
         "/hostile" => (
             "200 OK",
@@ -309,6 +346,13 @@ pub struct SelfTest {
     clear_phase: u8,
     clear_result: Arc<std::sync::Mutex<Option<crate::ui::ipc::CmdResult>>>,
     cookie_hits_before_clear: (usize, usize),
+    /// The tab of the internal-pages step, its progress, and the number of
+    /// refused navigations when the current phase began.
+    guard_tab: Option<TabId>,
+    guard_phase: u8,
+    guard_denied: u64,
+    guard_rejected: u64,
+    guard_refused: bool,
 }
 
 struct ProxyFixture {
@@ -409,7 +453,15 @@ impl SelfTest {
         let second = |n: u64| Duration::from_secs(n);
         Ok(SelfTest {
             report_path,
-            server: TestServer::start(internal)?,
+            server: TestServer::start(
+                internal,
+                crate::navigation::internal::error_page_url(
+                    app.core.flavor,
+                    FORGED_FAILED_URL,
+                    "dns",
+                    "",
+                ),
+            )?,
             steps: vec![
                 Step {
                     name: "toolbar_document_ready",
@@ -450,6 +502,11 @@ impl SelfTest {
                     name: "back_navigation",
                     timeout: second(20),
                     run: step_back,
+                },
+                Step {
+                    name: "internal_pages_only_by_the_browser",
+                    timeout: second(40),
+                    run: step_internal_guard,
                 },
                 Step {
                     name: "tabs_open_switch_close",
@@ -547,6 +604,11 @@ impl SelfTest {
             clear_phase: 0,
             clear_result: Arc::new(std::sync::Mutex::new(None)),
             cookie_hits_before_clear: (0, 0),
+            guard_tab: None,
+            guard_phase: 0,
+            guard_denied: 0,
+            guard_rejected: 0,
+            guard_refused: false,
         })
     }
 
@@ -587,6 +649,15 @@ impl SelfTest {
             Poll::Skip(detail) => ("skip", detail),
         };
         tracing::info!(step = name, status, detail = %detail, "self-test step");
+        if status == "fail" {
+            // Whatever the step left on screen must not block the next one.
+            let core = &mut app.core;
+            for win in app.windows.values_mut() {
+                if win.overlay_kind().is_some() {
+                    win.dismiss_overlay(core);
+                }
+            }
+        }
         self.results.push(json!({
             "name": name,
             "status": status,
@@ -853,6 +924,169 @@ fn step_back(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     }
 }
 
+/// Only the browser opens its own pages - also while one of them is on
+/// screen, and also when the address is one this tab has really shown:
+///
+/// 1. a server's redirect to the error page (with a forged "failed address")
+///    is refused although the tab still shows the new tab page;
+/// 2. a page navigating to the exact address of the new tab page this tab
+///    showed before is refused;
+/// 3. going back to that page through the tab's history works.
+fn step_internal_guard(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    let redirect = test.server.url("/redirect-internal");
+    let page = test.server.url("/page3");
+    let newtab_platform = app.core.to_platform_url("velocity://newtab", false);
+    let core = &mut app.core;
+    let Some(win) = app.windows.values_mut().next() else {
+        return Poll::Fail("no window".into());
+    };
+    if first {
+        test.tab_count = win.strip.len();
+        test.guard_phase = 1;
+        test.guard_tab = Some(win.open_tab(
+            core,
+            "velocity://newtab",
+            crate::tabs::InsertAt::End,
+            true,
+            None,
+            crate::tabs::DEFAULT_CONTEXT,
+        ));
+        return Poll::Pending;
+    }
+    let Some(id) = test.guard_tab else {
+        return Poll::Fail("no tab".into());
+    };
+    if test.guard_phase >= 6 {
+        // The tab of this step is closed; the window is as it was.
+        if win.strip.len() != test.tab_count {
+            return Poll::Pending;
+        }
+        let redirect = if test.guard_refused {
+            "a redirect to the error page was refused while an internal page was shown"
+        } else {
+            "this engine does not announce redirects, so the forged error page loaded - without the bridge, and without its forged address in the tab"
+        };
+        return Poll::Pass(format!(
+            "{redirect}; a page could not navigate to an internal page the tab had shown; going back to it through the history worked"
+        ));
+    }
+    let Some((url, title, loading, error)) = win.strip.get(id).map(|tab| {
+        (
+            tab.url.clone(),
+            tab.title.clone(),
+            tab.loading,
+            tab.error.clone(),
+        )
+    }) else {
+        return Poll::Fail("tab disappeared".into());
+    };
+    let (denied, rejected, shown) = win
+        .view(id)
+        .map(|view| {
+            (
+                view.denied_navigations(),
+                view.rejected_messages(),
+                view.url(),
+            )
+        })
+        .unwrap_or_default();
+    // Whatever happens, the forged address must never become the tab's.
+    if url.starts_with("data:") || error.is_some() {
+        return Poll::Fail(format!(
+            "the forged address reached the tab: it says {url:?}, its view shows {shown:?}"
+        ));
+    }
+    // WebView2 announces a redirect like any navigation, so the policy
+    // refuses it. The development shell's engine does not: there the forged
+    // document loads, and the second line of defence is what is checked -
+    // it is not given the bridge, and its "failed address" is not shown.
+    let redirect_followed = shown.contains("/pages/error.html");
+    if redirect_followed && cfg!(windows) {
+        return Poll::Fail(format!(
+            "the redirect reached the error page: the tab says {url:?}, its view shows {shown:?}"
+        ));
+    }
+    match test.guard_phase {
+        // The new tab page is on screen: go to the redirecting server.
+        1 => {
+            let connected = win
+                .token_of(crate::browser::window::ViewRole::Tab(id))
+                .is_some();
+            if url != "velocity://newtab" || loading || !connected {
+                return Poll::Pending;
+            }
+            test.guard_denied = denied;
+            test.guard_rejected = rejected;
+            win.navigate_input(core, id, &redirect, true);
+            test.guard_phase = 2;
+            Poll::Pending
+        }
+        // The redirect was refused and the tab is where it was - or, in the
+        // development shell, the forged document was left without the bridge.
+        2 => {
+            let refused = denied > test.guard_denied;
+            let muted = redirect_followed && rejected > test.guard_rejected;
+            if !(refused || muted) || loading {
+                return Poll::Pending;
+            }
+            if test.server.requests_for("/redirect-internal") == 0 {
+                return Poll::Fail("the redirecting server was never asked".into());
+            }
+            test.guard_refused = refused;
+            win.navigate_input(core, id, &page, true);
+            test.guard_phase = 3;
+            Poll::Pending
+        }
+        // A web page is shown. It navigates to the new tab page by address.
+        3 => {
+            if url != page || loading || title != "Velocity Test Page 3" {
+                return Poll::Pending;
+            }
+            test.guard_denied = denied;
+            let Some(view) = win.view(id) else {
+                return Poll::Fail("no view".into());
+            };
+            let target = serde_json::to_string(&newtab_platform).unwrap_or_default();
+            view.eval(&format!("location.href = {target};"));
+            test.guard_phase = 4;
+            Poll::Pending
+        }
+        // Refused. Now back through the history: by the page's own script
+        // where the engine tells how a navigation came about, by the
+        // browser's Back command elsewhere.
+        4 => {
+            if denied <= test.guard_denied {
+                return Poll::Pending;
+            }
+            if url != page {
+                return Poll::Fail(format!("after the refused navigation the tab says {url:?}"));
+            }
+            if cfg!(windows) {
+                let Some(view) = win.view(id) else {
+                    return Poll::Fail("no view".into());
+                };
+                view.eval("history.back();");
+            } else {
+                win.run_command(core, Command::Back);
+            }
+            test.guard_phase = 5;
+            Poll::Pending
+        }
+        5 => {
+            if url != "velocity://newtab" || loading {
+                return Poll::Pending;
+            }
+            win.close_tab(core, id);
+            if let Some(first_tab) = test.first_tab {
+                win.activate_tab(core, first_tab);
+            }
+            test.guard_phase = 6;
+            Poll::Pending
+        }
+        _ => Poll::Pending,
+    }
+}
+
 fn step_tabs(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     let core = &mut app.core;
     let Some(win) = app.windows.values_mut().next() else {
@@ -1043,9 +1277,12 @@ fn step_page_menu(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         .strip
         .get(tab_id)
         .is_some_and(|tab| !tab.loading && tab.title == "Velocity Menu Page");
-    let click = |win: &BrowserWindow| {
+    // The link covers the upper 40 % of the page.
+    let page_height = (win.logical_size().1 - win.chrome_height()).max(100.0);
+    let click = |win: &BrowserWindow, on_link: bool| {
+        let y = page_height * if on_link { 0.2 } else { 0.8 };
         win.view(tab_id)
-            .is_some_and(|view| view.synthetic_right_click(80.0, 80.0))
+            .is_some_and(|view| view.synthetic_right_click(80.0, y))
     };
     // The menu on screen: (number of own entries, number of rows).
     let menu_open = |win: &BrowserWindow| {
@@ -1054,43 +1291,47 @@ fn step_page_menu(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             .flatten()
             .map(|menu| (menu.actions.len(), menu.rows.len()))
     };
+    let labels = |win: &BrowserWindow| -> Vec<String> {
+        win.page_menu()
+            .map(|menu| menu.rows.iter().map(|row| row.label.clone()).collect())
+            .unwrap_or_default()
+    };
     match test.menu_phase {
         1 => {
             if !loaded {
                 return Poll::Pending;
             }
-            if !click(win) {
+            if !click(win, false) {
                 return Poll::Fail("the right click could not be sent".into());
             }
             test.menu_phase = 2;
             Poll::Pending
         }
-        // The menu is on screen: use the engine's "refresh".
+        // The menu of the page itself: nothing of the browser's own to offer
+        // there, and the engine's "refresh" among its entries. Use it.
         2 => {
             let Some((own, rows)) = menu_open(win) else {
                 return Poll::Pending;
             };
-            let Some(menu) = win.page_menu() else {
-                return Poll::Pending;
-            };
-            if !matches!(
-                menu.actions.first(),
-                Some(crate::browser::context_menu::ContextAction::OpenInNewTab(target)) if *target == link
-            ) {
+            let reload = win.page_menu().and_then(|menu| {
+                menu.rows
+                    .iter()
+                    .find(|row| row.icon == "reload" && row.enabled)
+                    .and_then(|row| row.id)
+            });
+            let Some(reload) = reload else {
                 return Poll::Fail(format!(
-                    "the menu does not offer to open the link in a new tab ({own} own entries, {rows} rows)"
+                    "no refresh entry in the menu of the page: {:?}",
+                    labels(win)
+                ));
+            };
+            if own != 0 {
+                return Poll::Fail(format!(
+                    "the menu of an empty spot offers {own} link entries: {:?}",
+                    labels(win)
                 ));
             }
-            let Some(reload) = menu
-                .rows
-                .iter()
-                .find(|row| row.icon == "reload" && row.enabled)
-                .and_then(|row| row.id)
-            else {
-                let labels: Vec<&str> = menu.rows.iter().map(|row| row.label.as_str()).collect();
-                return Poll::Fail(format!("no refresh entry among the engine's: {labels:?}"));
-            };
-            test.menu_shape = (own, rows);
+            test.menu_shape.1 = rows;
             test.menu_reloads = test.server.requests_for("/menu-page");
             win.answer_page_menu(core, Some(reload), None);
             test.menu_phase = 3;
@@ -1101,17 +1342,31 @@ fn step_page_menu(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             if test.server.requests_for("/menu-page") <= test.menu_reloads || !loaded {
                 return Poll::Pending;
             }
-            if !click(win) {
+            if !click(win, true) {
                 return Poll::Fail("the second right click could not be sent".into());
             }
             test.menu_phase = 4;
             Poll::Pending
         }
-        // The menu again: this time one of the browser's own entries.
+        // The menu of the link: the browser's own entries come first.
         4 => {
-            if menu_open(win).is_none() {
+            let Some((own, _)) = menu_open(win) else {
                 return Poll::Pending;
+            };
+            let offers_new_tab = win.page_menu().is_some_and(|menu| {
+                matches!(
+                    menu.actions.first(),
+                    Some(crate::browser::context_menu::ContextAction::OpenInNewTab(target))
+                        if *target == link
+                )
+            });
+            if !offers_new_tab {
+                return Poll::Fail(format!(
+                    "the menu of a link does not offer to open it in a new tab ({own} own entries): {:?}",
+                    labels(win)
+                ));
             }
+            test.menu_shape.0 = own;
             win.answer_page_menu(core, None, Some(0));
             test.menu_phase = 5;
             Poll::Pending
@@ -1135,7 +1390,7 @@ fn step_page_menu(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             win.close_tab(core, opened.0);
             let (own, rows) = test.menu_shape;
             Poll::Pass(format!(
-                "a right click on a link opened the browser's menu ({rows} rows, {own} of them the browser's own); the engine's refresh reloaded the page and \"open link in new tab\" opened it in a background tab"
+                "a right click opened the browser's own menu: on the page, {rows} rows of the engine's, and its refresh reloaded the page; on a link, {own} entries of the browser's first, and \"open link in new tab\" opened it in a background tab"
             ))
         }
     }

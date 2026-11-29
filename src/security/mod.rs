@@ -2,6 +2,7 @@
 //! IPC command, where tabs may navigate, which external applications may be
 //! launched, and how stored secrets are protected.
 
+pub mod attribution;
 pub mod ipc;
 pub mod url_policy;
 pub mod vault;

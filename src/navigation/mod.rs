@@ -225,6 +225,106 @@ pub fn origin_of(url: &str) -> Option<String> {
     })
 }
 
+/// Is `url` an ordinary web address: `http` or `https`, with a host, and not
+/// one of the hosts reserved for the browser's own documents?
+pub fn is_web_url(url: &str) -> bool {
+    if internal::targets_reserved_origin(url) {
+        return false;
+    }
+    url::Url::parse(url).is_ok_and(|parsed| {
+        matches!(parsed.scheme(), "http" | "https")
+            && parsed.host_str().is_some_and(|host| !host.is_empty())
+    })
+}
+
+/// Is `url` a `file:` URL naming a file on this computer?
+///
+/// A file URL can also name a network share (`\\server\share`). Opening one
+/// makes Windows connect to that server by itself - past any proxy, and
+/// offering the user's credentials to it - so such URLs are not local files.
+///
+/// Two readers have to agree that the URL is local: the URL standard (a host
+/// means a share) and Chromium on Windows, which reads the same text its own
+/// way: unless a drive letter follows, anything but exactly three slashes
+/// after `file:` is a share, and a path that turns into `\\...` once its
+/// percent-escapes are decoded is one too.
+pub fn is_local_file_url(url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    if parsed.scheme() != "file" || parsed.host_str().is_some_and(|host| !host.is_empty()) {
+        return false;
+    }
+    let is_separator = |c: char| c == '/' || c == '\\';
+    if starts_with_escaped_separator(parsed.path().trim_start_matches(is_separator)) {
+        return false;
+    }
+    // The text exactly as the engine is going to receive it.
+    let Some(rest) = url
+        .get(..5)
+        .filter(|scheme| scheme.eq_ignore_ascii_case("file:"))
+        .map(|_| &url[5..])
+    else {
+        return false;
+    };
+    let after = rest.trim_start_matches(is_separator);
+    let slashes = rest.len() - after.len();
+    if starts_with_escaped_separator(after) {
+        return false;
+    }
+    begins_drive_spec(after) || slashes == 3
+}
+
+/// `C:` or `C|`, followed by a separator or nothing.
+fn begins_drive_spec(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    matches!(bytes, [letter, b':' | b'|', ..] if letter.is_ascii_alphabetic())
+        && matches!(bytes.get(2), None | Some(b'/' | b'\\'))
+}
+
+/// Does `text` begin with a percent-escape of `/` or `\`?
+fn starts_with_escaped_separator(text: &str) -> bool {
+    let hex = |byte: u8| (byte as char).to_digit(16);
+    match text.as_bytes() {
+        [b'%', high, low, ..] => match (hex(*high), hex(*low)) {
+            (Some(high), Some(low)) => matches!((high * 16 + low) as u8, b'/' | b'\\'),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// May the browser load `display_url` into a tab on its own authority?
+///
+/// Everything the browser navigates to by itself - a typed address, a
+/// bookmark, a restored session, a reopened or duplicated tab, a link opened
+/// from a menu - passes through here just before it is loaded. Text that came
+/// from a page (a link, a failed address) or from a file on disk (the saved
+/// session) is therefore never loaded with the browser's rights unless it is
+/// one of these:
+///
+/// * a page of the browser (`velocity://...`),
+/// * a web address,
+/// * the blank page,
+/// * the source view of a web address,
+/// * one of the few engine pages that are offered,
+/// * a local file, when the user has turned file access on.
+pub fn browser_may_load(display_url: &str, allow_file_urls: bool) -> bool {
+    if internal::parse_display(display_url).is_some() || display_url == "about:blank" {
+        return true;
+    }
+    if is_web_url(display_url) {
+        return true;
+    }
+    if let Some(inner) = display_url.strip_prefix("view-source:") {
+        return is_web_url(inner);
+    }
+    if let Some(page) = display_url.strip_prefix("edge://") {
+        return omnibox::EDGE_PAGES.contains(&page);
+    }
+    allow_file_urls && is_local_file_url(display_url)
+}
+
 /// Title to show for a tab that has not reported one yet.
 pub fn fallback_title(url: &str) -> String {
     if url.is_empty() || url == "about:blank" {
@@ -244,6 +344,113 @@ pub fn fallback_title(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn web_addresses() {
+        for web in [
+            "https://example.com/",
+            "http://example.com:8080/a?b#c",
+            "https://user:pass@example.com/",
+            "http://127.0.0.1:3000/",
+            "http://localhost/",
+            "https://пример.рф/",
+        ] {
+            assert!(is_web_url(web), "{web}");
+        }
+        for other in [
+            "",
+            "example.com",
+            "about:blank",
+            "file:///C:/a.html",
+            "data:text/html,x",
+            "javascript:alert(1)",
+            "blob:https://example.com/uuid",
+            "view-source:https://example.com/",
+            "ftp://example.com/",
+            "https://",
+            "velocity://settings",
+            "https://velocity-internal.localhost/pages/settings.html",
+            "https://x@velocity-internal.localhost./pages/settings.html",
+            "https://velocity-ui.localhost/chrome.html",
+            "velocity-internal://localhost/pages/settings.html",
+        ] {
+            assert!(!is_web_url(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn local_files_and_network_shares() {
+        for local in [
+            "file:///C:/Users/me/page.html",
+            "file:///c|/Users/me/page.html",
+            "file:///home/me/page.html",
+            "file:///C:/with%20space/%2Fnot-first.html",
+            "FILE:///C:/page.html",
+        ] {
+            assert!(is_local_file_url(local), "{local}");
+        }
+        for remote in [
+            "file://server/share/page.html",
+            "file://192.168.1.10/c$/page.html",
+            "file:////server/share/page.html",
+            "file://///server/share/page.html",
+            "file:///%2F%2Fserver/share/page.html",
+            "file:///%2fserver/share",
+            "file:///%5C%5Cserver%5Cshare",
+            "file:///\\\\server\\share\\page.html",
+            // Chromium on Windows: no drive letter and not three slashes.
+            "file:/server/share/page.html",
+            "file:server/share/page.html",
+            "file://localhost/C:/page.html",
+            "file:///%5C%5C.%5Cpipe%5Cname",
+            " file:///C:/page.html",
+            "https://example.com/file.html",
+            "not a url",
+        ] {
+            assert!(!is_local_file_url(remote), "{remote}");
+        }
+    }
+
+    #[test]
+    fn what_the_browser_loads_on_its_own_authority() {
+        for display in [
+            "velocity://newtab",
+            "velocity://settings/privacy",
+            "about:blank",
+            "https://example.com/a?b#c",
+            "http://127.0.0.1:8080/",
+            "view-source:https://example.com/",
+            "edge://gpu",
+        ] {
+            assert!(browser_may_load(display, false), "{display}");
+        }
+        assert!(browser_may_load("file:///C:/a.html", true));
+        assert!(!browser_may_load("file:///C:/a.html", false));
+        assert!(!browser_may_load("file://server/share/a.html", true));
+        // Text that reached storage or a menu from a page must not be loaded
+        // with the browser's rights.
+        for display in [
+            "",
+            "data:text/html,<script>alert(1)</script>",
+            "javascript:alert(1)",
+            "blob:https://example.com/uuid",
+            "edge://settings",
+            "edge://gpu/../settings",
+            "chrome://version",
+            "devtools://devtools/bundled/inspector.html",
+            "view-source:file:///C:/a.html",
+            "view-source:https://velocity-internal.localhost/pages/settings.html",
+            "https://velocity-internal.localhost/pages/error.html?url=x",
+            "https://velocity-internal.localhost./pages/settings.html",
+            "https://user@velocity-ui.localhost/chrome.html",
+            "velocity-internal://localhost/pages/settings.html",
+            "velocity://nonexistent",
+            "ms-msdt:/id x",
+            "mailto:someone@example.com",
+        ] {
+            assert!(!browser_may_load(display, true), "{display}");
+        }
+    }
 
     #[test]
     fn tld_lookup() {

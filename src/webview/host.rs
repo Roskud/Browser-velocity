@@ -32,6 +32,7 @@ use crate::{
         UI_PROTOCOL,
     },
     security::{
+        attribution::{Attribution, NavKind, Verdict},
         ipc::MAX_MESSAGE_BYTES,
         url_policy::{decide_navigation, NavContext, NavDecision},
     },
@@ -524,12 +525,12 @@ pub struct ContentShared {
     pub frame_navigations: crate::privacy::FrameNavigations,
     /// The content filter.
     pub filter: std::sync::Arc<crate::privacy::FilterShared>,
-    /// URL of a navigation the browser itself is about to start.
-    expected_navigation: RefCell<Option<String>>,
-    /// Internal pages the browser has opened in this view. Going back or
-    /// forward to one of them (a navigation the engine reports like any
-    /// other) is allowed; arbitrary internal URLs chosen by a page are not.
-    internal_history: RefCell<Vec<String>>,
+    /// What the browser asked the engine to do, to tell its own navigations
+    /// from a page's.
+    pub(super) attribution: Attribution,
+    /// The engine's number of the navigation that started last (0: unknown).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(super) latest_navigation: Cell<u64>,
     pub file_urls_enabled: Cell<bool>,
     /// Messages dropped because they came from a document that is not an
     /// internal page.
@@ -543,40 +544,66 @@ pub struct ContentShared {
     pub flavor: UrlFlavor,
 }
 
-fn normalized(url: &str) -> String {
-    url::Url::parse(url)
-        .map(|u| u.to_string())
-        .unwrap_or_else(|_| url.to_string())
-}
-
 impl ContentShared {
-    /// Is `target` a navigation the browser itself started (or a return to an
-    /// internal page it opened earlier in this view)?
-    fn take_expected(&self, target: &str) -> bool {
-        let target_normalized = normalized(target);
-        let is_internal = matches!(
-            classify_origin(self.flavor, target),
-            OriginKind::Internal(_)
-        );
-        let mut expected = self.expected_navigation.borrow_mut();
-        let matches = match expected.as_deref() {
-            Some(url) => url == target || normalized(url) == target_normalized,
-            None => false,
-        };
-        if matches {
-            *expected = None;
-            if is_internal {
-                let mut history = self.internal_history.borrow_mut();
-                if !history.contains(&target_normalized) {
-                    if history.len() >= 64 {
-                        history.remove(0);
-                    }
-                    history.push(target_normalized);
-                }
-            }
-            return true;
+    /// The navigation policy, applied when the engine announces a top-level
+    /// navigation. Returns whether it may proceed.
+    fn on_navigation(&self, sink: &ViewSink, target: String) -> bool {
+        match self.attribution.begin(&target) {
+            Verdict::Decide { browser_initiated } => self.decide(sink, target, browser_initiated),
+            // The engine tells how this navigation came about, but only to
+            // the handler that runs right after this one. `confirm` finishes
+            // the decision there, and the navigation is cancelled if need be.
+            Verdict::AwaitKind => true,
         }
-        is_internal && self.internal_history.borrow().contains(&target_normalized)
+    }
+
+    /// Finishes the decision `on_navigation` left open, now that the engine
+    /// has told how the navigation came about. Returns whether the navigation
+    /// may proceed (true as well when nothing was left open).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(super) fn confirm(
+        &self,
+        sink: &ViewSink,
+        target: &str,
+        kind: NavKind,
+        redirected: bool,
+    ) -> bool {
+        match self.attribution.confirm(target, kind, redirected) {
+            Some((target, browser_initiated)) => self.decide(sink, target, browser_initiated),
+            None => true,
+        }
+    }
+
+    fn decide(&self, sink: &ViewSink, target: String, browser_initiated: bool) -> bool {
+        let current = self.current_url.borrow().clone();
+        let decision = decide_navigation(
+            &target,
+            &NavContext {
+                current_url: &current,
+                browser_initiated,
+                file_urls_enabled: self.file_urls_enabled.get(),
+                flavor: self.flavor,
+            },
+        );
+        match decision {
+            NavDecision::Allow => {
+                // The content filter must recognize the page the user is
+                // going to, so it never blocks it.
+                *self.pending_url.borrow_mut() = target.clone();
+                self.frame_navigations.clear();
+                sink.send(ViewEvent::NavStarting { url: target });
+                true
+            }
+            // WebView2 runs its external-protocol flow next, where the
+            // launch policy (and the engine's own confirmation) applies.
+            NavDecision::External => cfg!(windows),
+            NavDecision::Deny(_) => {
+                self.denied_navigations
+                    .set(self.denied_navigations.get() + 1);
+                sink.send(ViewEvent::NavigationDenied { url: target });
+                false
+            }
+        }
     }
 }
 
@@ -648,8 +675,8 @@ pub fn create_content_view(
         pending_url: RefCell::new(String::new()),
         frame_navigations: crate::privacy::FrameNavigations::default(),
         filter: spec.settings.filter.clone(),
-        expected_navigation: RefCell::new(spec.url.clone()),
-        internal_history: RefCell::new(Vec::new()),
+        attribution: Attribution::new(flavor, spec.url.as_deref()),
+        latest_navigation: Cell::new(0),
         file_urls_enabled: Cell::new(spec.settings.file_urls),
         rejected_messages: Cell::new(0),
         denied_navigations: Cell::new(0),
@@ -683,10 +710,15 @@ pub fn create_content_view(
             let ipc_sink = sink.clone();
             builder = builder.with_ipc_handler(move |request: Request<String>| {
                 let source_url = request.uri().to_string();
+                // An internal page, and one the browser itself put into this
+                // view: a document that got onto the internal origin any
+                // other way (with a query string of somebody's choosing)
+                // would still be the browser's code, but not the browser's
+                // doing, and has no say.
                 let trusted = matches!(
                     classify_origin(ipc_shared.flavor, &source_url),
                     OriginKind::Internal(Some(_))
-                );
+                ) && ipc_shared.attribution.opened_by_browser(&source_url);
                 let body = request.into_body();
                 if !trusted || body.len() > MAX_MESSAGE_BYTES {
                     ipc_shared
@@ -701,37 +733,7 @@ pub fn create_content_view(
             let nav_shared = shared.clone();
             let nav_sink = sink.clone();
             builder = builder.with_navigation_handler(move |target: String| {
-                let browser_initiated = nav_shared.take_expected(&target);
-                let current = nav_shared.current_url.borrow().clone();
-                let decision = decide_navigation(
-                    &target,
-                    &NavContext {
-                        current_url: &current,
-                        browser_initiated,
-                        file_urls_enabled: nav_shared.file_urls_enabled.get(),
-                        flavor: nav_shared.flavor,
-                    },
-                );
-                match decision {
-                    NavDecision::Allow => {
-                        // The content filter must recognize the page the
-                        // user is going to, so it never blocks it.
-                        *nav_shared.pending_url.borrow_mut() = target.clone();
-                        nav_shared.frame_navigations.clear();
-                        nav_sink.send(ViewEvent::NavStarting { url: target });
-                        true
-                    }
-                    // WebView2 runs its external-protocol flow next, where the
-                    // launch policy (and the engine's own confirmation) applies.
-                    NavDecision::External => cfg!(windows),
-                    NavDecision::Deny(_) => {
-                        nav_shared
-                            .denied_navigations
-                            .set(nav_shared.denied_navigations.get() + 1);
-                        nav_sink.send(ViewEvent::NavigationDenied { url: target });
-                        false
-                    }
-                }
+                nav_shared.on_navigation(&nav_sink, target)
             });
 
             let new_window_sink = sink.clone();
@@ -855,7 +857,7 @@ impl ContentView {
     /// Navigates as the browser (address bar, bookmark, restore...). The
     /// navigation policy lets such navigations reach internal pages and files.
     pub fn navigate(&self, platform_url: &str) {
-        *self.shared.expected_navigation.borrow_mut() = Some(platform_url.to_string());
+        self.shared.attribution.expect(platform_url);
         if let Err(err) = self.webview.load_url(platform_url) {
             tracing::warn!(%err, "navigation failed to start");
         }
@@ -864,7 +866,7 @@ impl ContentView {
     /// Navigates by replacing the current history entry (used for the error
     /// page, so that Back leaves the error instead of retrying it).
     pub fn navigate_replacing(&self, platform_url: &str) {
-        *self.shared.expected_navigation.borrow_mut() = Some(platform_url.to_string());
+        self.shared.attribution.expect(platform_url);
         match serde_json::to_string(platform_url) {
             Ok(literal) => self.eval(&format!("location.replace({literal})")),
             Err(_) => self.navigate(platform_url),
@@ -885,7 +887,7 @@ impl ContentView {
 
     pub fn reload(&self, bypass_cache: bool) {
         let url = self.shared.current_url.borrow().clone();
-        *self.shared.expected_navigation.borrow_mut() = Some(url);
+        self.shared.attribution.expect(&url);
         #[cfg(windows)]
         if bypass_cache && super::win::hard_reload(&self.webview) {
             return;
@@ -902,10 +904,12 @@ impl ContentView {
     }
 
     pub fn go_back(&self) {
+        self.shared.attribution.expect_history_step();
         let _ = self.webview.go_back();
     }
 
     pub fn go_forward(&self) {
+        self.shared.attribution.expect_history_step();
         let _ = self.webview.go_forward();
     }
 

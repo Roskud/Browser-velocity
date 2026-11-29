@@ -82,6 +82,9 @@ pub enum ViewEvent {
         success: bool,
         error_status: i32,
         http_status: i32,
+        /// Another navigation of the view had started by the time this one
+        /// ended: the view is busy with that one now.
+        superseded: bool,
     },
     /// A navigation was refused by the navigation policy.
     NavigationDenied {
