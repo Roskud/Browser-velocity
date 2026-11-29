@@ -22,6 +22,7 @@ pub fn handle(
             "navigations": core.metrics.navigations(),
             "counters": core.metrics.counters(),
             "process": super::current_process_usage(),
+            "engine_processes": core.engine_processes(),
             "database": core.db.stats(),
             "tabs": win.strip.len(),
             "views": win.views().count(),

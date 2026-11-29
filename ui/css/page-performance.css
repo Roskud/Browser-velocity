@@ -1,1 +1,26 @@
-/* Styles specific to velocity://performance */
+/* velocity://performance */
+.marks {
+  display: grid;
+  gap: 8px;
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-l);
+  background: var(--bg-1);
+}
+.mark {
+  display: grid;
+  grid-template-columns: minmax(180px, 260px) 1fr 80px;
+  align-items: center;
+  gap: 14px;
+  font-size: var(--font-size-s);
+}
+.mark .bar {
+  margin: 0;
+}
+.mark-name {
+  color: var(--text-2);
+}
+.mark-value {
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}

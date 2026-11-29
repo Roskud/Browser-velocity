@@ -1,4 +1,165 @@
 // velocity://profiles
-import { initPage } from "../lib/page.js";
+import { call } from "../lib/bridge.js";
+import { h, icon, mount } from "../lib/dom.js";
+import { t } from "../lib/i18n.js";
+import { initPage, dialog, notice, showError, toast } from "../lib/page.js";
 
 await initPage("page.profiles");
+
+let data = { profiles: [], current: "", colors: [] };
+const grid = h("div.profile-grid");
+
+mount(
+  document.getElementById("app"),
+  h(
+    "div.main",
+    h(
+      "div.content",
+      h(
+        "div.page-header",
+        h("h1", { text: t("page.profiles") }),
+        h("div.actions", h("button.btn.primary", { onclick: () => editProfile(null) }, icon("plus"), t("prof.new")))
+      ),
+      h("p.page-sub", { text: t("prof.intro") }),
+      grid
+    )
+  )
+);
+
+function swatches(colors, chosen, onPick) {
+  const node = h("div.swatches");
+  const draw = (active) =>
+    mount(
+      node,
+      colors.map((color) =>
+        h("button.swatch", {
+          class: color === active ? "active" : "",
+          style: { background: color },
+          title: color,
+          onclick: (event) => {
+            event.preventDefault();
+            draw(color);
+            onPick(color);
+          },
+        })
+      )
+    );
+  draw(chosen);
+  return node;
+}
+
+function card(profile) {
+  const isCurrent = profile.id === data.current;
+  return h(
+    "div.profile-card",
+    { class: isCurrent ? "current" : "" },
+    h("div.avatar", { style: { background: profile.color }, text: (profile.name || "?").charAt(0).toUpperCase() }),
+    h(
+      "div.grow",
+      h("div.name", { text: profile.name }),
+      h("div.sub", {
+        text: isCurrent ? t("prof.current") : profile.running ? t("prof.running") : t("prof.closed"),
+      })
+    ),
+    h(
+      "div.card-actions",
+      isCurrent
+        ? null
+        : h("button.btn.small", {
+            text: t("common.open"),
+            onclick: async () => {
+              try {
+                await call("profiles.open", { id: profile.id });
+                toast(t("prof.opening", { name: profile.name }), "ok");
+              } catch (error) {
+                showError(error);
+              }
+            },
+          }),
+      h("button.icon-btn", { title: t("common.edit"), onclick: () => editProfile(profile) }, icon("edit")),
+      isCurrent || profile.running
+        ? null
+        : h("button.icon-btn", { title: t("common.delete"), onclick: () => deleteProfile(profile) }, icon("trash"))
+    )
+  );
+}
+
+function render() {
+  mount(grid, data.profiles.map(card));
+}
+
+async function load() {
+  try {
+    data = await call("profiles.list");
+    render();
+  } catch (error) {
+    showError(error);
+  }
+}
+
+async function editProfile(profile) {
+  const name = h("input.input", { type: "text", maxLength: 40, value: profile ? profile.name : "" });
+  let color = profile ? profile.color : data.colors[0];
+  await dialog({
+    title: t(profile ? "prof.edit" : "prof.new"),
+    iconName: "user",
+    build: () =>
+      h(
+        "div.form",
+        h("label.field", h("span.field-label", { text: t("common.name") }), name),
+        h("div.field", h("span.field-label", { text: t("prof.color") }), swatches(data.colors, color, (picked) => (color = picked))),
+        profile ? null : h("div.hint", { text: t("prof.new.hint") })
+      ),
+    buttons: [
+      { label: t("common.cancel"), kind: "ghost", value: false },
+      {
+        label: t("common.save"),
+        kind: "primary",
+        onclick: async () => {
+          if (profile) {
+            if (name.value.trim() !== profile.name) await call("profiles.rename", { id: profile.id, name: name.value });
+            if (color !== profile.color) await call("profiles.set_color", { id: profile.id, color });
+          } else {
+            await call("profiles.create", { name: name.value, color });
+          }
+        },
+      },
+    ],
+  });
+  await load();
+}
+
+async function deleteProfile(profile) {
+  // Deleting a profile destroys its history, cookies, bookmarks and proxy
+  // list. The name has to be typed to confirm, and the host checks it too.
+  const typed = h("input.input", { type: "text", autocomplete: "off", spellcheck: false });
+  await dialog({
+    title: t("prof.delete.title", { name: profile.name }),
+    iconName: "alert",
+    build: () =>
+      h(
+        "div.form",
+        notice("danger", t("prof.delete.text")),
+        h("label.field", h("span.field-label", { text: t("prof.delete.type", { name: profile.name }) }), typed)
+      ),
+    buttons: [
+      { label: t("common.cancel"), kind: "ghost", value: false },
+      {
+        label: t("prof.delete.confirm"),
+        kind: "danger",
+        onclick: async () => {
+          if (typed.value !== profile.name) {
+            typed.classList.add("invalid");
+            return false;
+          }
+          await call("profiles.delete", { id: profile.id, confirm_name: typed.value });
+          toast(t("prof.deleted", { name: profile.name }), "ok");
+          return true;
+        },
+      },
+    ],
+  });
+  await load();
+}
+
+await load();

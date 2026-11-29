@@ -1,4 +1,335 @@
 // velocity://settings
-import { initPage } from "../lib/page.js";
+import { call, on, send } from "../lib/bridge.js";
+import { h, mount } from "../lib/dom.js";
+import { t } from "../lib/i18n.js";
+import {
+  initPage,
+  sidebar,
+  section,
+  row,
+  toggle,
+  select,
+  segmented,
+  confirmDialog,
+  notice,
+  showError,
+  toast,
+  openUrl,
+} from "../lib/page.js";
 
-await initPage("page.settings");
+const info = await initPage("page.settings");
+
+const SECTIONS = ["general", "appearance", "tabs", "downloads", "privacy", "advanced"];
+let current = SECTIONS.includes(info.section) ? info.section : "general";
+let data = null;
+
+const main = h("div.content");
+const nav = sidebar(
+  t("page.settings"),
+  [
+    { id: "general", icon: "settings", label: t("set.nav.general") },
+    { id: "appearance", icon: "sun", label: t("set.nav.appearance") },
+    { id: "tabs", icon: "tab", label: t("set.nav.tabs") },
+    { id: "downloads", icon: "download", label: t("set.nav.downloads") },
+    { id: "privacy", icon: "shield", label: t("set.nav.privacy") },
+    { id: "advanced", icon: "code", label: t("set.nav.advanced") },
+  ],
+  current,
+  (id) => {
+    current = id;
+    render();
+  }
+);
+mount(document.getElementById("app"), nav.node, h("div.main", main));
+
+async function set(key, value) {
+  try {
+    const result = await call("settings.set", { key, value });
+    if (result && result.restart_required) toast(t("set.restart_needed"));
+  } catch (error) {
+    showError(error);
+  }
+  await reload();
+}
+
+const value = (key) => data.values[key];
+const bool = (key) => toggle(value(key), (checked) => set(key, checked));
+const choice = (key, options) => select(options, value(key), (chosen) => set(key, chosen));
+
+/** A text setting saved on Enter or when the field loses focus. */
+function text(key, placeholder, type) {
+  const input = h("input.input.wide", { type: type || "text", value: value(key), placeholder: placeholder || "", spellcheck: false });
+  const commit = () => {
+    if (input.value !== value(key)) set(key, input.value.trim());
+  };
+  input.addEventListener("change", commit);
+  input.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") input.blur();
+  });
+  return input;
+}
+
+function minutes(key) {
+  const input = h("input.input.number", { type: "number", min: 0, max: 1440, value: value(key) });
+  input.addEventListener("change", () => {
+    const number = Math.min(1440, Math.max(0, Math.round(Number(input.value) || 0)));
+    input.value = number;
+    set(key, number);
+  });
+  return [input, h("span.unit", { text: t("unit.min") })];
+}
+
+const views = {
+  general: () => [
+    section(
+      t("set.startup"),
+      h(
+        "div.group",
+        row(
+          t("set.startup.mode"),
+          "",
+          choice("startup_mode", [
+            ["new_tab", t("set.startup.new_tab")],
+            ["restore_session", t("set.startup.restore")],
+            ["homepage", t("set.startup.homepage")],
+          ])
+        ),
+        row(t("set.homepage"), t("set.homepage.desc"), text("homepage", "velocity://newtab"), "stack"),
+        row(t("set.home_button"), "", bool("show_home_button"))
+      )
+    ),
+    section(
+      t("set.search"),
+      h(
+        "div.group",
+        row(
+          t("set.search.engine"),
+          t("set.search.engine.desc"),
+          choice("search_engine", [...data.search_engines.map((engine) => [engine.id, engine.name]), ["custom", t("set.search.custom")]])
+        ),
+        value("search_engine") === "custom"
+          ? row(t("set.search.custom_url"), t("set.search.custom_url.desc"), text("custom_search_url", "https://example.com/search?q=%s", "url"), "stack sub")
+          : null
+      )
+    ),
+    section(
+      t("set.language"),
+      h(
+        "div.group",
+        row(
+          t("set.language.ui"),
+          t("set.language.desc"),
+          choice("language", data.languages.map((code) => [code, t(`set.language.${code}`)]))
+        )
+      )
+    ),
+  ],
+  appearance: () => [
+    section(
+      t("set.theme"),
+      h(
+        "div.group",
+        row(
+          t("set.theme.mode"),
+          "",
+          segmented(
+            [
+              ["dark", t("set.theme.dark")],
+              ["light", t("set.theme.light")],
+              ["system", t("set.theme.system")],
+            ],
+            value("theme"),
+            (theme) => set("theme", theme)
+          )
+        ),
+        row(
+          t("set.accent"),
+          "",
+          h(
+            "div.swatches",
+            data.accents.map((accent) =>
+              h("button.swatch", {
+                class: accent === value("accent") ? "active" : "",
+                title: accent,
+                dataset: { accent },
+                onclick: () => set("accent", accent),
+              })
+            )
+          )
+        ),
+        row(
+          t("set.density"),
+          t("set.density.desc"),
+          segmented(
+            [
+              ["comfortable", t("set.density.comfortable")],
+              ["compact", t("set.density.compact")],
+            ],
+            value("density"),
+            (density) => set("density", density)
+          )
+        )
+      )
+    ),
+    section(
+      t("set.window"),
+      h(
+        "div.group",
+        row(t("set.bookmarks_bar"), "", bool("show_bookmarks_bar")),
+        row(t("set.native_frame"), t("set.native_frame.desc"), bool("native_window_frame"))
+      )
+    ),
+  ],
+  tabs: () => [
+    section(
+      t("set.tabs"),
+      h(
+        "div.group",
+        row(t("set.tabs.next_to_current"), "", bool("new_tab_next_to_current")),
+        row(t("set.tabs.confirm_close"), "", bool("confirm_close_multiple"))
+      )
+    ),
+    section(
+      t("set.memory"),
+      h("p.section-note", { text: t("set.memory.note") }),
+      h(
+        "div.group",
+        row(t("set.memory.sleep"), t("set.memory.sleep.desc"), minutes("tab_sleep_minutes")),
+        row(t("set.memory.discard"), t("set.memory.discard.desc"), minutes("tab_discard_minutes")),
+        row(t("set.memory.preload"), t("set.memory.preload.desc"), bool("preload_new_tab")),
+        row(t("set.hw"), t("set.hw.desc"), bool("hardware_acceleration"))
+      ),
+      h("button.linkish", { text: t("set.open_performance"), onclick: (event) => openUrl("velocity://performance", event) })
+    ),
+  ],
+  downloads: () => [
+    section(
+      t("set.downloads"),
+      h(
+        "div.group",
+        row(t("set.downloads.dir"), t("set.downloads.dir.desc", { dir: data.download_dir }), text("download_dir", data.download_dir), "stack"),
+        row(t("set.downloads.ask"), "", bool("ask_download_location"))
+      ),
+      h("button.linkish", { text: t("set.open_downloads"), onclick: (event) => openUrl("velocity://downloads", event) })
+    ),
+  ],
+  privacy: () => {
+    const clear = value("clear_on_exit");
+    const clearBox = (key) =>
+      h(
+        "label.check-row",
+        h("input.check", {
+          type: "checkbox",
+          checked: clear[key],
+          onchange: (event) => set("clear_on_exit", { ...clear, [key]: event.target.checked }),
+        }),
+        h("span", { text: t(`set.clear.${key}`) })
+      );
+    return [
+      section(
+        t("set.protection"),
+        h(
+          "div.group",
+          row(
+            t("set.tracking"),
+            t("set.tracking.desc"),
+            choice("tracking_prevention", [
+              ["off", t("set.tracking.off")],
+              ["basic", t("set.tracking.basic")],
+              ["balanced", t("set.tracking.balanced")],
+              ["strict", t("set.tracking.strict")],
+            ])
+          ),
+          row(t("set.adblock"), t("set.adblock.desc"), bool("adblock_enabled")),
+          row(
+            t("set.webrtc"),
+            t("set.webrtc.desc"),
+            choice("webrtc_policy", [
+              ["auto", t("set.webrtc.auto")],
+              ["default", t("set.webrtc.default")],
+              ["public_interface_only", t("set.webrtc.public")],
+              ["disable_non_proxied_udp", t("set.webrtc.proxied")],
+            ])
+          ),
+          row(t("set.notifications"), t("set.notifications.desc"), bool("block_notification_requests"))
+        )
+      ),
+      section(
+        t("set.forms"),
+        h("div.group", row(t("set.passwords"), t("set.passwords.desc"), bool("password_autosave")), row(t("set.autofill"), "", bool("general_autofill")))
+      ),
+      section(
+        t("set.clear"),
+        h("p.section-note", { text: t("set.clear.note") }),
+        h("div.group", h("div.row.stack", h("div.checklist", ["history", "downloads", "cookies", "cache"].map(clearBox))))
+      ),
+      h("button.linkish", { text: t("set.open_privacy"), onclick: (event) => openUrl("velocity://privacy", event) }),
+    ];
+  },
+  advanced: () => [
+    section(
+      t("set.developer"),
+      h(
+        "div.group",
+        row(t("set.devtools"), t("set.devtools.desc"), bool("devtools_enabled")),
+        row(t("set.file_urls"), t("set.file_urls.desc"), bool("file_urls_enabled"))
+      )
+    ),
+    section(
+      t("set.reset"),
+      h(
+        "div.group",
+        row(
+          t("set.reset.label"),
+          t("set.reset.desc"),
+          h("button.btn.danger", {
+            text: t("common.reset"),
+            onclick: async () => {
+              const ok = await confirmDialog({
+                title: t("set.reset.label"),
+                text: t("set.reset.confirm"),
+                confirmLabel: t("common.reset"),
+                danger: true,
+              });
+              if (!ok) return;
+              try {
+                await call("settings.reset");
+              } catch (error) {
+                showError(error);
+              }
+              await reload();
+            },
+          })
+        )
+      )
+    ),
+  ],
+};
+
+function render() {
+  if (!data) return;
+  mount(
+    main,
+    h("div.page-header", h("h1", { text: t(`set.nav.${current}`) })),
+    data.restart_pending
+      ? notice(
+          "warn",
+          t("set.restart_pending"),
+          h("button.btn.primary", { text: t("common.restart_now"), onclick: () => send("app.restart") })
+        )
+      : null,
+    views[current]()
+  );
+}
+
+async function reload() {
+  try {
+    data = await call("settings.get");
+    render();
+  } catch (error) {
+    showError(error);
+  }
+}
+
+on("settings.changed", () => reload());
+await reload();

@@ -126,6 +126,68 @@ const defaults = {
     { url: "https://docs.rs/", title: "Docs.rs", host: "docs.rs", visits: 17, favicon: null },
     { url: "https://пример.рф/", title: "Пример", host: "пример.рф", visits: 5, favicon: null },
   ],
+  "settings.get": {
+    values: {
+      startup_mode: "new_tab", homepage: "velocity://newtab", show_home_button: false, search_engine: "duckduckgo",
+      custom_search_url: "", language: "auto", theme: "dark", accent: "violet", show_bookmarks_bar: true,
+      native_window_frame: false, density: "comfortable", tab_sleep_minutes: 15, tab_discard_minutes: 120,
+      preload_new_tab: true, confirm_close_multiple: true, new_tab_next_to_current: true, download_dir: "",
+      ask_download_location: false, tracking_prevention: "balanced", adblock_enabled: true, webrtc_policy: "auto",
+      password_autosave: false, general_autofill: false, block_notification_requests: false,
+      clear_on_exit: { history: false, downloads: false, cookies: false, cache: false },
+      hardware_acceleration: true, devtools_enabled: false, file_urls_enabled: false,
+    },
+    defaults: {},
+    restart_keys: ["native_window_frame", "hardware_acceleration"],
+    restart_pending: false,
+    accents: ["violet", "blue", "cyan", "emerald", "amber", "rose"],
+    languages: ["auto", "en", "ru"],
+    search_engines: [{ id: "duckduckgo", name: "DuckDuckGo" }, { id: "google", name: "Google" }],
+    download_dir: "C:\\Users\\me\\Downloads",
+    language: "en",
+  },
+  "history.stats": { urls: 2, visits: 3 },
+  "history.query": [
+    { visit_id: 31, url_id: 1, url: "https://www.rust-lang.org/learn", title: "Learn Rust", host: "www.rust-lang.org", visit_time: Date.now() - 60000, favicon: null },
+    { visit_id: 30, url_id: 2, url: "https://docs.rs/", title: "Docs.rs", host: "docs.rs", visit_time: Date.now() - 3600000, favicon: null },
+    { visit_id: 29, url_id: 1, url: "https://www.rust-lang.org/learn", title: "Learn Rust", host: "www.rust-lang.org", visit_time: Date.now() - 2 * 86400000, favicon: null },
+  ],
+  "bookmarks.tree": [
+    { id: 1, parent_id: null, position: 0, is_folder: true, title: "Bookmarks bar", url: null, created_at: 1, children: [
+      { id: 10, parent_id: 1, position: 0, is_folder: false, title: "Docs", url: "https://docs.rs/", created_at: 1, children: [] },
+      { id: 11, parent_id: 1, position: 1, is_folder: true, title: "Work", url: null, created_at: 1, children: [
+        { id: 20, parent_id: 11, position: 0, is_folder: false, title: "Tracker", url: "https://tracker.example/", created_at: 1, children: [] },
+      ] },
+    ] },
+    { id: 2, parent_id: null, position: 1, is_folder: true, title: "Other bookmarks", url: null, created_at: 1, children: [] },
+  ],
+  "bookmarks.search": [{ id: 20, parent_id: 11, position: 0, is_folder: false, title: "Tracker", url: "https://tracker.example/", created_at: 1 }],
+  "bookmarks.export": { html: "<!DOCTYPE NETSCAPE-Bookmark-file-1>" },
+  "perf.snapshot": {
+    uptime_ms: 754000,
+    startup: [
+      { name: "storage_ready", at_ms: 11 }, { name: "window_visible", at_ms: 41 }, { name: "chrome_view_created", at_ms: 357 },
+      { name: "first_tab_created", at_ms: 470 }, { name: "chrome_ready", at_ms: 644 },
+    ],
+    navigations: [{ host: "www.rust-lang.org", duration_ms: 412, success: true, finished_at: 1 }, { host: "broken.example", duration_ms: 3000, success: false, finished_at: 2 }],
+    counters: { webviews_created: 5, webview_create_avg_ms: 137.7, webview_create_max_ms: 320.7, tabs_slept: 2, tabs_discarded: 1, blocked_requests: 14, tabs_created: 3 },
+    process: { pid: 1380, cpu_ms: 406, private_bytes: 6807552, working_set: 31907840 },
+    engine_processes: [
+      { pid: 6964, name: "msedgewebview2.exe", kind: "browser", cpu_ms: 1843, private_bytes: 63889408, working_set: 162148352 },
+      { pid: 1680, name: "msedgewebview2.exe", kind: "renderer", cpu_ms: 171, private_bytes: 27688960, working_set: 67207168 },
+      { pid: 8984, name: "msedgewebview2.exe", kind: "gpu", cpu_ms: 218, private_bytes: 16134144, working_set: 51392512 },
+    ],
+    database: { jobs: 124, busy_micros: 18430, max_micros: 2927, slow_jobs: 0 },
+    tabs: 4,
+    views: 3,
+  },
+  "app.info": {
+    name: "Velocity Browser", version: "0.1.0", engine: "Microsoft Edge WebView2 (Chromium)", engine_version: "157.0.4341.60",
+    os: "Windows 11 (build 26100)", profile: { id: "default", name: "Personal" }, data_dir: "C:\\Users\\me\\AppData\\Local\\Velocity Browser",
+    profile_dir: "C:\\Users\\me\\AppData\\Local\\Velocity Browser\\profiles\\default",
+    vault: "Windows Data Protection API (DPAPI), bound to your Windows account", vault_persistent: true,
+    network: "Direct", restart_pending: false, build: "release", target: "x86_64",
+  },
   "error.info": { route: "Frankfurt 1", via_proxy: true, proxy_error: "connection refused", kill_switch_active: true, http_fallback: null },
 };
 

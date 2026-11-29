@@ -663,3 +663,66 @@ table.table {
     padding: 20px 16px 48px;
   }
 }
+
+/* ---- Bits shared by the smaller pages ----------------------------------- */
+.swatch[data-accent="violet"] {
+  background: linear-gradient(135deg, #4f8cff, #7c5cff);
+}
+.swatch[data-accent="blue"] {
+  background: linear-gradient(135deg, #38bdf8, #3b82f6);
+}
+.swatch[data-accent="cyan"] {
+  background: linear-gradient(135deg, #22d3ee, #0891b2);
+}
+.swatch[data-accent="emerald"] {
+  background: linear-gradient(135deg, #34d399, #059669);
+}
+.swatch[data-accent="amber"] {
+  background: linear-gradient(135deg, #fbbf24, #ea8a0c);
+}
+.swatch[data-accent="rose"] {
+  background: linear-gradient(135deg, #fb7185, #e11d67);
+}
+.tools.center {
+  justify-content: center;
+  margin-top: 14px;
+}
+.search-box.grow {
+  flex: 1;
+}
+.input.number {
+  width: 92px;
+  text-align: right;
+}
+.input.wide {
+  flex: 1;
+  min-width: 260px;
+}
+.unit {
+  color: var(--text-3);
+}
+.danger-text {
+  color: var(--danger);
+}
+.checklist {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 6px 18px;
+}
+.list-item .row-actions.always {
+  opacity: 1;
+}
+.list-item .bar {
+  margin: 6px 0 2px;
+}
+.crumbs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: 4px 2px 10px;
+  color: var(--text-2);
+}
+.crumbs .sep {
+  color: var(--text-3);
+}
