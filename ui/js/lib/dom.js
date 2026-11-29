@@ -108,6 +108,26 @@ export function $$(selector, root) {
   return Array.from((root || document).querySelectorAll(selector));
 }
 
+let graphemes = null;
+
+/**
+ * The first character of `text` as a reader sees it, for a letter tile or an
+ * avatar. One UTF-16 unit is half an emoji ("📚" is two), and an emoji can
+ * be several joined into one picture ("👩‍💻"), so the text is cut where the
+ * engine says a character ends. Empty for empty text.
+ */
+export function initial(text) {
+  const value = String(text || "").trim();
+  if (!value) return "";
+  try {
+    graphemes = graphemes || new Intl.Segmenter(undefined, { granularity: "grapheme" });
+    for (const { segment } of graphemes.segment(value)) return segment;
+  } catch {
+    // No segmenter: at least never half of a character.
+  }
+  return Array.from(value)[0];
+}
+
 /**
  * A favicon element: the image when a `data:` URL is known, otherwise a
  * letter tile derived from the host. Remote favicon URLs are never loaded by
@@ -117,7 +137,7 @@ export function favicon(dataUrl, label) {
   if (typeof dataUrl === "string" && dataUrl.startsWith("data:image/")) {
     return h("img.favicon", { src: dataUrl, alt: "", draggable: false });
   }
-  const letter = (label || "").replace(/^(https?:\/\/)?(www\.)?/, "").charAt(0) || "•";
+  const letter = initial((label || "").replace(/^(https?:\/\/)?(www\.)?/, "")) || "•";
   return h("span.favicon.letter", { text: letter });
 }
 

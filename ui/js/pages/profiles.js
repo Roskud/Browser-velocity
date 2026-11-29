@@ -3,6 +3,7 @@ import { call } from "../lib/bridge.js";
 import { h, icon, mount } from "../lib/dom.js";
 import { t } from "../lib/i18n.js";
 import { initPage, dialog, notice, showError, toast } from "../lib/page.js";
+import { profileName, profileInitial } from "../lib/profile.js";
 
 await initPage("page.profiles");
 
@@ -50,14 +51,15 @@ function swatches(colors, chosen, onPick) {
 
 function card(profile) {
   const isCurrent = profile.id === data.current;
+  const name = profileName(profile);
   return h(
     "div.profile-card",
     { class: isCurrent ? "current" : "" },
-    h("div.avatar", { style: { background: profile.color }, text: (profile.name || "?").charAt(0).toUpperCase() }),
+    h("div.avatar", { style: { background: profile.color }, text: profileInitial(profile).toUpperCase() }),
     h(
       "div.grow",
       // A long name is cut short; the whole of it shows on hover.
-      h("div.name", { text: profile.name, title: profile.name }),
+      h("div.name", { text: name, title: name }),
       h("div.sub", {
         text: isCurrent ? t("prof.current") : profile.running ? t("prof.running") : t("prof.closed"),
       })
@@ -71,7 +73,7 @@ function card(profile) {
             onclick: async () => {
               try {
                 await call("profiles.open", { id: profile.id });
-                toast(t("prof.opening", { name: profile.name }), "ok");
+                toast(t("prof.opening", { name }), "ok");
               } catch (error) {
                 showError(error);
               }
@@ -99,7 +101,10 @@ async function load() {
 }
 
 async function editProfile(profile) {
-  const name = h("input.input", { type: "text", maxLength: 40, value: profile ? profile.name : "" });
+  // A profile the user never named offers its default name to be changed;
+  // left as it is, the profile keeps following the interface's language.
+  const shown = profile ? profileName(profile) : "";
+  const name = h("input.input", { type: "text", maxLength: 40, value: shown });
   const nameError = h("div.error.hidden", { text: t("prof.name_required") });
   name.addEventListener("input", () => {
     name.classList.remove("invalid");
@@ -130,7 +135,7 @@ async function editProfile(profile) {
             return false;
           }
           if (profile) {
-            if (name.value.trim() !== profile.name) await call("profiles.rename", { id: profile.id, name: name.value });
+            if (name.value.trim() !== shown) await call("profiles.rename", { id: profile.id, name: name.value });
             if (color !== profile.color) await call("profiles.set_color", { id: profile.id, color });
           } else {
             await call("profiles.create", { name: name.value, color });
@@ -145,16 +150,19 @@ async function editProfile(profile) {
 async function deleteProfile(profile) {
   // Deleting a profile destroys its history, cookies, bookmarks and proxy
   // list. The name has to be typed to confirm, and the host checks it too.
+  // The name typed is the one shown; the host is sent the name it keeps
+  // (none for a profile never named).
+  const shown = profileName(profile);
   const typed = h("input.input", { type: "text", autocomplete: "off", spellcheck: false });
   await dialog({
-    title: t("prof.delete.title", { name: profile.name }),
+    title: t("prof.delete.title", { name: shown }),
     // The warning below carries the icon.
     iconName: null,
     build: () =>
       h(
         "div.form",
         notice("danger", t("prof.delete.text")),
-        h("label.field", h("span.field-label", { text: t("prof.delete.type", { name: profile.name }) }), typed)
+        h("label.field", h("span.field-label", { text: t("prof.delete.type", { name: shown }) }), typed)
       ),
     buttons: [
       { label: t("common.cancel"), kind: "ghost", value: false },
@@ -162,12 +170,12 @@ async function deleteProfile(profile) {
         label: t("prof.delete.confirm"),
         kind: "danger",
         onclick: async () => {
-          if (typed.value !== profile.name) {
+          if (typed.value !== shown) {
             typed.classList.add("invalid");
             return false;
           }
-          await call("profiles.delete", { id: profile.id, confirm_name: typed.value });
-          toast(t("prof.deleted", { name: profile.name }), "ok");
+          await call("profiles.delete", { id: profile.id, confirm_name: profile.name });
+          toast(t("prof.deleted", { name: shown }), "ok");
           return true;
         },
       },

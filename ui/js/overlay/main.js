@@ -11,6 +11,7 @@ import { formatBytes, formatMs, relativeTime } from "../lib/format.js";
 import { applyUi } from "../lib/appearance.js";
 import { routeName, routeText } from "../lib/route.js";
 import { stateLine } from "../lib/download-state.js";
+import { profileName, profileInitial } from "../lib/profile.js";
 
 const popup = document.getElementById("popup");
 let current = null; // { kind, data, limits, cleanup[] }
@@ -910,8 +911,8 @@ const views = {
             close();
           },
         },
-        h("span.avatar", { style: { background: profile.color }, text: profile.name.charAt(0) }),
-        h("span.name", { text: profile.name }),
+        h("span.avatar", { style: { background: profile.color }, text: profileInitial(profile) }),
+        h("span.name", { text: profileName(profile) }),
         profile.id === currentId ? h("span.meta", { text: t("profile.current") }) : null
       )
     );

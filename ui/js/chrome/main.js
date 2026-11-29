@@ -9,6 +9,7 @@ import { h, icon, mount, $, favicon, debounce } from "../lib/dom.js";
 import { t, localize, lang } from "../lib/i18n.js";
 import { applyUi, shownTheme, onThemeChange } from "../lib/appearance.js";
 import { routeName } from "../lib/route.js";
+import { profileName, profileInitial } from "../lib/profile.js";
 
 const root = document.documentElement;
 const els = {
@@ -294,6 +295,18 @@ function endTabPointer() {
 
 // ---------------------------------------------------------------- toolbar --
 
+// Where the host part of a shown address ends: at the first "/", "?" or "#"
+// after the scheme, if the address has one ("velocity://settings/...").
+function authorityEnd(text) {
+  const scheme = /^[a-z][a-z0-9+.-]*:\/\//i.exec(text);
+  const from = scheme ? scheme[0].length : 0;
+  const cut = text.slice(from).search(/[/?#]/);
+  return cut < 0 ? text.length : from + cut;
+}
+
+// The site's name is emphasized: it is what tells a real site from a
+// lookalike. The host sends its range in UTF-16 units, the units of these
+// strings; whatever the range says, the emphasis never runs into the path.
 function renderUrl(display) {
   if (!display || !display.short) {
     els.url.classList.add("placeholder");
@@ -303,7 +316,7 @@ function renderUrl(display) {
   els.url.classList.remove("placeholder");
   const text = display.short;
   const start = Math.max(0, Math.min(display.host_start, text.length));
-  const end = Math.max(start, Math.min(display.host_end, text.length));
+  const end = Math.max(start, Math.min(display.host_end, authorityEnd(text)));
   mount(els.url, text.slice(0, start), h("span.host", { text: text.slice(start, end) }), text.slice(end));
 }
 
@@ -422,8 +435,8 @@ function renderToolbar() {
   else els.downloads.style.removeProperty("--dl");
 
   const profile = state.profile || {};
-  els.profile.textContent = (profile.name || "?").trim().charAt(0);
-  els.profile.title = `${t("chrome.profile")}: ${profile.name || ""}`;
+  els.profile.textContent = profileInitial(profile);
+  els.profile.title = `${t("chrome.profile")}: ${profileName(profile)}`;
   if (profile.color) els.profile.style.background = profile.color;
 
   renderExtensions();

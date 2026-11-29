@@ -18,6 +18,15 @@ use crate::{
 
 pub const DEFAULT_PROFILE_ID: &str = "default";
 
+/// The English name older versions gave the first profile. Nobody chose it,
+/// and every interface language showed it as typed; see
+/// [`forget_builtin_name`].
+const BUILTIN_DEFAULT_NAME: &str = "Personal";
+
+/// Set in the installation-wide settings once the built-in name has been
+/// cleared, so that a name the user types later is never touched.
+const BUILTIN_NAME_CLEARED: &str = "profiles.builtin_name_cleared";
+
 /// Avatar colors offered in the UI.
 pub const PROFILE_COLORS: &[&str] = &[
     "#7c5cff", "#3b82f6", "#06b6d4", "#10b981", "#f59e0b", "#f43f5e", "#a855f7", "#64748b",
@@ -52,6 +61,9 @@ type Result<T> = std::result::Result<T, ProfileError>;
 #[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct Profile {
     pub id: String,
+    /// The name the user gave the profile. Empty for one never named (the
+    /// first profile, until the user renames it): the interface shows it
+    /// under the default name of its own language ("Profile 1", as Edge).
     pub name: String,
     pub color: String,
     pub created_at: i64,
@@ -96,17 +108,47 @@ pub fn get(conn: &Connection, id: &str) -> Result<Profile> {
 }
 
 /// Makes sure at least the default profile exists and returns all profiles.
+///
+/// The first profile is created without a name (see [`Profile::name`]): the
+/// interface names it in its own language until the user names it.
 pub fn ensure_default(conn: &Connection) -> Result<Vec<Profile>> {
+    forget_builtin_name(conn)?;
     let existing = list(conn)?;
     if !existing.is_empty() {
         return Ok(existing);
     }
     conn.execute(
         "INSERT INTO profiles (id, name, color, created_at, last_used, position)
-         VALUES (?1, ?2, ?3, ?4, 0, 0)",
-        params![DEFAULT_PROFILE_ID, "Personal", PROFILE_COLORS[0], now_ms()],
+         VALUES (?1, '', ?2, ?3, 0, 0)",
+        params![DEFAULT_PROFILE_ID, PROFILE_COLORS[0], now_ms()],
     )?;
     list(conn)
+}
+
+/// Clears the built-in English name of a first profile created by an older
+/// version, once: such a profile is then shown like a new one, under the
+/// default name of the interface's language. The installation-wide settings
+/// remember that this was done, so a name the user types later - even this
+/// one - is kept as typed.
+///
+/// Each statement is atomic and repeating them changes nothing, so two
+/// browser processes starting at once cannot get in each other's way.
+fn forget_builtin_name(conn: &Connection) -> Result<()> {
+    conn.execute(
+        "UPDATE profiles SET name = ''
+         WHERE id = ?1 AND name = ?2
+           AND NOT EXISTS (SELECT 1 FROM global_settings WHERE key = ?3)",
+        params![
+            DEFAULT_PROFILE_ID,
+            BUILTIN_DEFAULT_NAME,
+            BUILTIN_NAME_CLEARED
+        ],
+    )?;
+    conn.execute(
+        "INSERT OR IGNORE INTO global_settings (key, value) VALUES (?1, '1')",
+        [BUILTIN_NAME_CLEARED],
+    )?;
+    Ok(())
 }
 
 fn slug(name: &str) -> String {
@@ -262,6 +304,44 @@ mod tests {
         assert_eq!(profiles.len(), 1);
         assert_eq!(profiles[0].id, DEFAULT_PROFILE_ID);
         assert_eq!(ensure_default(&conn).unwrap().len(), 1);
+    }
+
+    /// The interface names an unnamed profile in its own language; the user
+    /// names it like any other, and cannot take its name away again.
+    #[test]
+    fn the_first_profile_starts_without_a_name() {
+        let conn = conn();
+        assert_eq!(ensure_default(&conn).unwrap()[0].name, "");
+        assert!(matches!(
+            rename(&conn, DEFAULT_PROFILE_ID, "   "),
+            Err(ProfileError::InvalidName)
+        ));
+        rename(&conn, DEFAULT_PROFILE_ID, "Дом").unwrap();
+        assert_eq!(get(&conn, DEFAULT_PROFILE_ID).unwrap().name, "Дом");
+        assert_eq!(ensure_default(&conn).unwrap()[0].name, "Дом");
+    }
+
+    /// An installation made by an older version has its first profile
+    /// called "Personal", a name nobody chose: it is cleared once. The same
+    /// name typed by the user, then or later, is kept.
+    #[test]
+    fn the_old_builtin_name_is_cleared_once() {
+        let conn = conn();
+        conn.execute(
+            "INSERT INTO profiles (id, name, color, created_at) VALUES (?1, 'Personal', ?2, 1)",
+            params![DEFAULT_PROFILE_ID, PROFILE_COLORS[0]],
+        )
+        .unwrap();
+        let other = create(&conn, "Personal", PROFILE_COLORS[1]).unwrap();
+        let profiles = ensure_default(&conn).unwrap();
+        assert_eq!(profiles.len(), 2);
+        assert_eq!(get(&conn, DEFAULT_PROFILE_ID).unwrap().name, "");
+        assert_eq!(get(&conn, &other.id).unwrap().name, "Personal");
+
+        rename(&conn, DEFAULT_PROFILE_ID, "Personal").unwrap();
+        ensure_default(&conn).unwrap();
+        last_used(&conn).unwrap();
+        assert_eq!(get(&conn, DEFAULT_PROFILE_ID).unwrap().name, "Personal");
     }
 
     #[test]

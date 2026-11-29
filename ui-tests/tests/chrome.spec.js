@@ -1,6 +1,6 @@
 // Toolbar / tab strip document.
 const { test, expect } = require("@playwright/test");
-const { installMockHost, collectErrors, snapshot, extensionIcon } = require("../mock-host");
+const { installMockHost, collectErrors, snapshot, defaults, extensionIcon } = require("../mock-host");
 
 async function open(page, overrides, query = "theme=dark&accent=violet&lang=en&frame=custom&platform=windows") {
   const errors = collectErrors(page);
@@ -858,5 +858,168 @@ test("pinned extensions never squeeze the address bar below 280 px: the last one
   await page.evaluate((state) => window.__mock.emit("state", state), wide);
   await expect.poll(visible).toBeLessThan(at900);
   expect((await layout()).omnibox).toBeGreaterThanOrEqual(280);
+  expect(errors).toEqual([]);
+});
+
+// ---------------------------------------------------------- address bar --
+
+test("a host in Unicode letters is emphasized up to its end, never into the path", async ({ page }) => {
+  const errors = await open(page, {}, "theme=dark&accent=violet&lang=ru&frame=custom&platform=windows");
+  const show = async (display) => {
+    const next = JSON.parse(JSON.stringify(snapshot));
+    next.nav.display = display;
+    await page.evaluate((state) => window.__mock.emit("state", state), next);
+  };
+  const full = "https://xn--e1afmkfd.xn--p1ai/catalog";
+  // What the host sends: the range in UTF-16 units, as the script counts.
+  await show({ full, short: "пример.рф/catalog", host_start: 0, host_end: 9, security: "secure" });
+  await expect(page.locator("#url")).toHaveText("пример.рф/catalog");
+  await expect(page.locator("#url .host")).toHaveText("пример.рф");
+  // A range that runs past the host (UTF-8 bytes, as an older host sent)
+  // still stops where the path begins.
+  await show({ full, short: "пример.рф/catalog", host_start: 0, host_end: 17, security: "secure" });
+  await expect(page.locator("#url")).toHaveText("пример.рф/catalog");
+  await expect(page.locator("#url .host")).toHaveText("пример.рф");
+  // The same for a port and a query, and for the browser's own pages.
+  await show({ full: "https://xn--e1afmkfd.xn--p1ai:8443/?q=1", short: "пример.рф:8443/?q=1", host_start: 0, host_end: 99, security: "secure" });
+  await expect(page.locator("#url .host")).toHaveText("пример.рф:8443");
+  await show({ full: "velocity://settings/privacy", short: "velocity://settings/privacy", host_start: 0, host_end: 19, security: "internal" });
+  await expect(page.locator("#url .host")).toHaveText("velocity://settings");
+  expect(errors).toEqual([]);
+});
+
+// --------------------------------------------------------------- initials --
+
+// Names that begin with an emoji, a flag, a family of emoji joined into one
+// picture, or a letter with an accent added to it.
+const EMOJI_NAMES = [
+  ["📚 Документация", "📚"],
+  ["👩‍💻 Работа", "👩‍💻"],
+  ["🇷🇺 Новости", "🇷🇺"],
+  ["école", "é"],
+];
+
+test("a letter tile and the profile button show the first character whole, an emoji too", async ({ page }) => {
+  const state = JSON.parse(JSON.stringify(snapshot));
+  state.bookmarks_bar = EMOJI_NAMES.map(([title], index) => ({ id: 40 + index, title, url: `https://e${index}.example/`, is_folder: false }));
+  state.tabs[1].title = "🔥 Скидки недели";
+  state.profile = { name: "😀 Дом", color: "#10b981" };
+  const errors = await open(page, { "chrome.ready": state });
+  const tiles = page.locator("#bookmarks-bar .favicon.letter");
+  await expect(tiles).toHaveCount(EMOJI_NAMES.length);
+  expect(await tiles.allTextContents()).toEqual(EMOJI_NAMES.map(([, first]) => first));
+  await expect(page.locator(".tab.active .favicon.letter")).toHaveText("🔥");
+  await expect(page.locator("#btn-profile")).toHaveText("😀");
+  // A name that starts with spaces is not drawn as a blank.
+  state.profile = { name: "  Мария", color: "#10b981" };
+  await page.evaluate((next) => window.__mock.emit("state", next), state);
+  await expect(page.locator("#btn-profile")).toHaveText("М");
+  expect(errors).toEqual([]);
+});
+
+test("the profile popup and the profiles page show the first character whole", async ({ page }) => {
+  const profiles = {
+    profiles: [
+      { id: "default", name: "😀 Дом", color: "#7c5cff", running: true },
+      { id: "work-1a2b", name: "👩‍💻 Работа", color: "#3b82f6", running: false },
+    ],
+    current: "default",
+    colors: ["#7c5cff", "#3b82f6"],
+  };
+  const errors = collectErrors(page);
+  await installMockHost(page, { "profiles.list": profiles });
+  await page.goto("/overlay.html?theme=dark&lang=ru");
+  await expect.poll(() => page.evaluate(() => window.__mock.count("overlay.ready"))).toBe(1);
+  await page.evaluate(() =>
+    window.__mock.emit("overlay.show", { kind: "profile", data: {}, generation: 3, max_width: 600, max_height: 600, anchor_width: 0 })
+  );
+  await expect(page.locator(".proxy-option .avatar")).toHaveCount(2);
+  expect(await page.locator(".proxy-option .avatar").allTextContents()).toEqual(["😀", "👩‍💻"]);
+
+  await page.goto("/pages/profiles.html?theme=dark&lang=ru");
+  await expect(page.locator(".profile-card .avatar")).toHaveCount(2);
+  expect(await page.locator(".profile-card .avatar").allTextContents()).toEqual(["😀", "👩‍💻"]);
+  expect(errors).toEqual([]);
+});
+
+// ---------------------------------------------------------------- profile --
+
+// The host keeps the first profile's name empty until the user names it.
+const UNNAMED = {
+  profiles: [
+    { id: "default", name: "", color: "#7c5cff", running: false },
+    { id: "work-1a2b", name: "Work", color: "#3b82f6", running: true },
+  ],
+  current: "work-1a2b",
+  colors: ["#7c5cff", "#3b82f6"],
+};
+
+test("a profile never named is called by the interface's default name; a typed name is shown as typed", async ({ page }) => {
+  for (const [lang, name, letter, title] of [
+    ["ru", "Профиль 1", "П", "Профиль: Профиль 1"],
+    ["en", "Profile 1", "P", "Profile: Profile 1"],
+  ]) {
+    const state = JSON.parse(JSON.stringify(snapshot));
+    state.profile = { name: "", color: "#7c5cff" };
+    const errors = await open(page, { "chrome.ready": state }, `theme=dark&accent=violet&lang=${lang}&frame=custom&platform=windows`);
+    await expect(page.locator("#btn-profile")).toHaveText(letter);
+    await expect(page.locator("#btn-profile")).toHaveAttribute("title", title);
+    // "Personal" is now a name like any other: the user's.
+    state.profile = { name: "Personal", color: "#7c5cff" };
+    await page.evaluate((next) => window.__mock.emit("state", next), state);
+    await expect(page.locator("#btn-profile")).toHaveText("P");
+    await expect(page.locator("#btn-profile")).toHaveAttribute("title", lang === "ru" ? "Профиль: Personal" : "Profile: Personal");
+
+    // The profile popup.
+    await installMockHost(page, { "profiles.list": { ...UNNAMED, current: "default" } });
+    await page.goto(`/overlay.html?theme=dark&lang=${lang}`);
+    await expect.poll(() => page.evaluate(() => window.__mock.count("overlay.ready"))).toBe(1);
+    await page.evaluate(() =>
+      window.__mock.emit("overlay.show", { kind: "profile", data: {}, generation: 3, max_width: 600, max_height: 600, anchor_width: 0 })
+    );
+    const row = page.locator(".proxy-option.active");
+    await expect(row.locator(".name")).toHaveText(name);
+    await expect(row.locator(".avatar")).toHaveText(letter);
+
+    // The About section of the settings.
+    await installMockHost(page, {
+      "page.init": { ...defaults["page.init"], section: "about" },
+      "app.info": { ...defaults["app.info"], profile: { id: "default", name: "" } },
+    });
+    await page.goto(`/pages/settings.html?theme=dark&lang=${lang}`);
+    const label = page.locator(".label", { hasText: lang === "ru" ? /^Профиль$/ : /^Profile$/ });
+    await expect(page.locator(".row.detail").filter({ has: label }).locator(".fact-value")).toHaveText(name);
+    expect(errors).toEqual([]);
+  }
+});
+
+test("the profiles page names an unnamed profile, renames it only when changed, and deletes it by its shown name", async ({ page }) => {
+  const errors = collectErrors(page);
+  await installMockHost(page, { "profiles.list": UNNAMED, "profiles.delete": null, "profiles.set_color": null, "profiles.rename": null });
+  await page.goto("/pages/profiles.html?theme=dark&lang=ru");
+  const card = page.locator(".profile-card").first();
+  await expect(card.locator(".name")).toHaveText("Профиль 1");
+  await expect(card.locator(".avatar")).toHaveText("П");
+
+  // Its default name is offered; saved as it is, nothing is renamed and
+  // the profile keeps following the interface's language.
+  await card.getByTitle("Изменить").click();
+  const dialog = page.locator(".dialog");
+  await expect(dialog.locator("input")).toHaveValue("Профиль 1");
+  await dialog.locator(".swatch").nth(1).click();
+  await dialog.getByRole("button", { name: "Сохранить" }).click();
+  await expect(dialog).toHaveCount(0);
+  expect(await page.evaluate(() => window.__mock.count("profiles.rename"))).toBe(0);
+  expect(await page.evaluate(() => window.__mock.last("profiles.set_color"))).toEqual({ id: "default", color: "#3b82f6" });
+
+  // Deleting it asks for the name shown; the host is sent the one it keeps.
+  await card.getByTitle("Удалить").click();
+  await expect(dialog).toContainText("Удалить «Профиль 1»?");
+  await dialog.locator("input").fill("Personal");
+  await dialog.getByRole("button", { name: "Удалить профиль" }).click();
+  expect(await page.evaluate(() => window.__mock.count("profiles.delete"))).toBe(0);
+  await dialog.locator("input").fill("Профиль 1");
+  await dialog.getByRole("button", { name: "Удалить профиль" }).click();
+  await expect.poll(() => page.evaluate(() => window.__mock.last("profiles.delete"))).toEqual({ id: "default", confirm_name: "" });
   expect(errors).toEqual([]);
 });

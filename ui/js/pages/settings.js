@@ -690,7 +690,7 @@ function aboutView() {
           h(
             "div.group",
             fact(t("about.os"), appInfo.os),
-            fact(t("about.profile.name"), appInfo.profile && appInfo.profile.name),
+            fact(t("about.profile.name"), appInfo.profile && (appInfo.profile.name || t("profile.default_name"))),
             fact(t("about.profile.dir"), appInfo.profile_dir),
             fact(t("about.data_dir"), appInfo.data_dir),
             fact(t("about.network"), network),

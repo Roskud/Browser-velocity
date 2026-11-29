@@ -46,7 +46,9 @@ pub struct DisplayUrl {
     pub full: String,
     /// The elided form shown while the address bar is not focused.
     pub short: String,
-    /// Byte range of the host inside `short` (for emphasis).
+    /// Range of the host inside `short` (for emphasis), in UTF-16 code
+    /// units: the toolbar's script indexes its strings by them, and a host
+    /// shown in Unicode (`пример.рф`) is longer in UTF-8 bytes.
     pub host_start: usize,
     pub host_end: usize,
     pub security: Security,
@@ -72,9 +74,10 @@ pub fn display_url(url: &str) -> DisplayUrl {
         }
         let mut display = neutral(url, Security::Internal);
         let prefix = "velocity://".len();
-        display.host_end = url[prefix..]
+        let end = url[prefix..]
             .find(['/', '?', '#'])
             .map_or(url.len(), |i| i + prefix);
+        display.host_end = utf16_len(&url[..end]);
         return display;
     }
     let Ok(parsed) = url::Url::parse(url) else {
@@ -100,7 +103,7 @@ pub fn display_url(url: &str) -> DisplayUrl {
         short.push(':');
         short.push_str(&port.to_string());
     }
-    let host_end = short.len();
+    let host_end = utf16_len(&short);
     let path = parsed.path();
     if path != "/" || parsed.query().is_some() || parsed.fragment().is_some() {
         short.push_str(path);
@@ -120,6 +123,11 @@ pub fn display_url(url: &str) -> DisplayUrl {
         host_end,
         security,
     }
+}
+
+/// Length of `text` in UTF-16 code units, the unit of `DisplayUrl`'s range.
+fn utf16_len(text: &str) -> usize {
+    text.encode_utf16().count()
 }
 
 /// Unicode script classes that matter for the IDN display decision.
@@ -474,11 +482,18 @@ mod tests {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')));
     }
 
+    /// The part of `short` the toolbar emphasizes, read the way its script
+    /// reads the range: in UTF-16 code units.
+    fn emphasized(d: &DisplayUrl) -> String {
+        let units: Vec<u16> = d.short.encode_utf16().collect();
+        String::from_utf16(&units[d.host_start..d.host_end]).unwrap()
+    }
+
     #[test]
     fn display_of_https_url() {
         let d = display_url("https://www.example.com/path?q=1#frag");
         assert_eq!(d.short, "www.example.com/path?q=1#frag");
-        assert_eq!(&d.short[d.host_start..d.host_end], "www.example.com");
+        assert_eq!(emphasized(&d), "www.example.com");
         assert_eq!(d.security, Security::Secure);
         assert_eq!(d.full, "https://www.example.com/path?q=1#frag");
     }
@@ -489,7 +504,29 @@ mod tests {
         let d = display_url("http://localhost:8080/");
         assert_eq!(d.short, "localhost:8080");
         assert_eq!(d.security, Security::Insecure);
-        assert_eq!(&d.short[d.host_start..d.host_end], "localhost:8080");
+        assert_eq!(emphasized(&d), "localhost:8080");
+    }
+
+    /// A host shown in Cyrillic letters takes two bytes a letter in UTF-8
+    /// but one unit in the script's strings: the emphasis must end where
+    /// the host does, not somewhere in the path.
+    #[test]
+    fn host_range_of_a_unicode_host_is_in_utf16_units() {
+        let d = display_url("https://xn--e1afmkfd.xn--p1ai/catalog/item");
+        assert_eq!(d.short, "пример.рф/catalog/item");
+        assert_eq!((d.host_start, d.host_end), (0, 9));
+        assert_eq!(emphasized(&d), "пример.рф");
+        let d = display_url("https://xn--e1afmkfd.xn--p1ai:8443/catalog");
+        assert_eq!(emphasized(&d), "пример.рф:8443");
+        let german = idna::domain_to_ascii("münchen.de").unwrap();
+        let d = display_url(&format!("https://{german}/stadtplan"));
+        assert_eq!(d.short, "münchen.de/stadtplan");
+        assert_eq!(emphasized(&d), "münchen.de");
+        let d = display_url(&format!(
+            "https://{}/",
+            idna::domain_to_ascii("例え.jp").unwrap()
+        ));
+        assert_eq!(emphasized(&d), "例え.jp");
     }
 
     #[test]
@@ -498,7 +535,7 @@ mod tests {
         let d = display_url("velocity://settings/privacy");
         assert_eq!(d.short, "velocity://settings/privacy");
         assert_eq!(d.security, Security::Internal);
-        assert_eq!(&d.short[d.host_start..d.host_end], "velocity://settings");
+        assert_eq!(emphasized(&d), "velocity://settings");
         assert_eq!(display_url("about:blank").short, "");
         assert_eq!(display_url("file:///C:/a.txt").security, Security::Local);
     }
