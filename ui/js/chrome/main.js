@@ -505,11 +505,16 @@ function showToast(toast) {
 
 let lastHeight = -1;
 
+/**
+ * Tells the host how tall the toolbar is, and for which state: `rev` is the
+ * number of the state snapshot rendered last, so the host can tell a height
+ * that already reflects a change from one measured before it.
+ */
 function reportLayout() {
   const height = Math.ceil(els.chrome.getBoundingClientRect().height);
   if (height === lastHeight) return;
   lastHeight = height;
-  send("chrome.layout", { height });
+  send("chrome.layout", { height, rev: (state && state.rev) || 0, visible: document.visibilityState === "visible" });
 }
 
 function render() {

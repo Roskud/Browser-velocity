@@ -363,6 +363,9 @@ pub struct SelfTest {
     menu_phase: u8,
     menu_shape: (usize, usize),
     menu_load: usize,
+    /// Number of the last toolbar state sent before the layout step changed
+    /// a setting.
+    layout_rev: u64,
     /// Progress of the content-filter step.
     blocking_phase: u8,
     /// Whether the first check of that step ran before the per-host
@@ -646,6 +649,7 @@ impl SelfTest {
             menu_phase: 0,
             menu_shape: (0, 0),
             menu_load: 0,
+            layout_rev: 0,
             blocking_phase: 0,
             blocking_under_catch_all: false,
             clear_phase: 0,
@@ -1642,7 +1646,13 @@ fn step_layout_feedback(test: &mut SelfTest, app: &mut App, first: bool) -> Poll
     let Some(win) = app.windows.values_mut().next() else {
         return Poll::Fail("no window".into());
     };
+    use crate::browser::layout::{BOOKMARKS_BAR_HEIGHT, CHROME_BASE_HEIGHT};
     if first {
+        // Every state the toolbar has been sent so far is from before the
+        // change. A height it reports for one of those says nothing about
+        // the bookmarks bar - not even if it arrives after this point, as
+        // the height after an info bar went away may.
+        test.layout_rev = win.chrome_rev();
         test.chrome_height_before = win.chrome_height();
         return match crate::browser::handlers::set_setting(
             win,
@@ -1654,10 +1664,37 @@ fn step_layout_feedback(test: &mut SelfTest, app: &mut App, first: bool) -> Poll
             Err(err) => Poll::Fail(err.to_string()),
         };
     }
-    let now = win.chrome_height();
-    if now > test.chrome_height_before + 10.0 {
+    let (height, rev) = win.chrome_layout();
+    test.progress = Some(format!(
+        "toolbar height {height} px, measured for state {rev}; states up to {} are from before the change (height then: {} px); state sent last: {}; bookmarks bar setting: {}; info bars: {}; find bar: {}",
+        test.layout_rev,
+        test.chrome_height_before,
+        win.chrome_rev(),
+        core.settings.show_bookmarks_bar,
+        win.infobars.len(),
+        win.find.open,
+    ));
+    if rev <= test.layout_rev {
+        test.chrome_height_before = height;
+        return Poll::Pending;
+    }
+    // With nothing else in the toolbar its height is known exactly: the two
+    // constants the window layout starts from must be what the style sheet
+    // makes of them.
+    if win.infobars.is_empty() && !win.find.open {
+        let expected = CHROME_BASE_HEIGHT + BOOKMARKS_BAR_HEIGHT;
+        return if (height - expected).abs() <= 1.0 {
+            Poll::Pass(format!(
+                "toolbar grew from {} to {height} px after enabling the bookmarks bar",
+                test.chrome_height_before
+            ))
+        } else {
+            Poll::Pending
+        };
+    }
+    if height > test.chrome_height_before + 10.0 {
         Poll::Pass(format!(
-            "toolbar grew from {} to {now} px after enabling the bookmarks bar",
+            "toolbar grew from {} to {height} px after enabling the bookmarks bar",
             test.chrome_height_before
         ))
     } else {

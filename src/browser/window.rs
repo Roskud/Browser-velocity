@@ -195,6 +195,10 @@ pub struct BrowserWindow {
     page_tokens: HashMap<TabId, String>,
     pub nav: HashMap<TabId, NavMeta>,
     chrome_height: f64,
+    /// Number of the last state snapshot sent to the toolbar, and the number
+    /// of the snapshot its last height report was measured for.
+    chrome_rev: u64,
+    chrome_height_rev: u64,
     pub fullscreen: bool,
     page_fullscreen: bool,
     pub find: FindState,
@@ -381,6 +385,8 @@ impl BrowserWindow {
             page_tokens: HashMap::new(),
             nav: HashMap::new(),
             chrome_height,
+            chrome_rev: 0,
+            chrome_height_rev: 0,
             fullscreen: false,
             page_fullscreen: false,
             find: FindState::default(),
@@ -501,13 +507,35 @@ impl BrowserWindow {
         }
     }
 
-    /// The toolbar reported its height (find bar, info bars...).
-    pub fn set_chrome_height(&mut self, height: f64) {
+    /// The toolbar reported its height (find bar, info bars...), measured
+    /// with state snapshot number `rev` rendered.
+    pub fn set_chrome_layout(&mut self, height: f64, rev: u64) {
         let height = height.clamp(0.0, super::layout::CHROME_MAX_HEIGHT);
+        // A document cannot have rendered a snapshot that was never sent.
+        self.chrome_height_rev = rev.min(self.chrome_rev);
         if (height - self.chrome_height).abs() > 0.5 {
             self.chrome_height = height;
             self.layout();
         }
+    }
+
+    /// Number of the last state snapshot sent to the toolbar.
+    pub fn chrome_rev(&self) -> u64 {
+        self.chrome_rev
+    }
+
+    /// The toolbar's height as last reported, and the number of the state
+    /// snapshot it was measured for.
+    pub fn chrome_layout(&self) -> (f64, u64) {
+        (self.chrome_height, self.chrome_height_rev)
+    }
+
+    /// The next state snapshot for the toolbar, numbered.
+    pub fn next_snapshot(&mut self, core: &Core) -> Value {
+        self.chrome_rev += 1;
+        let mut snapshot = self.snapshot(core);
+        snapshot["rev"] = json!(self.chrome_rev);
+        snapshot
     }
 
     pub fn mark_dirty(&mut self) {
@@ -1445,7 +1473,13 @@ impl BrowserWindow {
             return;
         }
         self.dirty = false;
-        let snapshot = self.snapshot(core);
+        let snapshot = self.next_snapshot(core);
+        tracing::debug!(
+            rev = self.chrome_rev,
+            bookmarks_bar = core.settings.show_bookmarks_bar,
+            infobars = self.infobars.len(),
+            "toolbar state sent"
+        );
         self.chrome_event("state", &snapshot);
     }
 

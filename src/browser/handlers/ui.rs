@@ -76,7 +76,7 @@ pub fn handle(
         // ---- toolbar -----------------------------------------------------
         "chrome.ready" => {
             core.metrics.mark("chrome_ready");
-            let mut snapshot = win.snapshot(core);
+            let mut snapshot = win.next_snapshot(core);
             let favicons: serde_json::Map<String, Value> = win
                 .strip
                 .tabs()
@@ -94,13 +94,28 @@ pub fn handle(
             #[derive(Deserialize)]
             struct Layout {
                 height: f64,
+                /// Number of the state snapshot this height was measured for.
+                #[serde(default)]
+                rev: u64,
+                /// Whether the engine considers the toolbar document visible.
+                #[serde(default = "yes")]
+                visible: bool,
+            }
+            fn yes() -> bool {
+                true
             }
             let layout: Layout = match args(raw) {
                 Ok(v) => v,
                 Err(err) => return Some(Err(err)),
             };
             if layout.height.is_finite() {
-                win.set_chrome_height(layout.height);
+                tracing::debug!(
+                    height = layout.height,
+                    rev = layout.rev,
+                    visible = layout.visible,
+                    "toolbar layout reported"
+                );
+                win.set_chrome_layout(layout.height, layout.rev);
             }
             done()
         }

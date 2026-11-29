@@ -268,13 +268,22 @@ jobs:
           # The installed copy works from where it was installed.
           $data = Join-Path $env:RUNNER_TEMP 'velocity-installed-selftest'
           $report = Join-Path $env:RUNNER_TEMP 'selftest-installed.json'
-          $run = Start-Process -FilePath $exe -ArgumentList '--user-data-dir', $data, '--self-test', $report -PassThru
-          if (-not $run.WaitForExit(200000)) { $run.Kill(); Fail 'the installed browser did not finish its self-test' }
+          $run = Start-Process -FilePath $exe -ArgumentList '--user-data-dir', $data, '--self-test', $report, '--log-level', 'debug' -PassThru
+          $finished = $run.WaitForExit(200000)
+          if (-not $finished) { $run.Kill(); $run.WaitForExit() }
           Get-Process msedgewebview2 -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
           if (Test-Path $report) { Copy-Item $report 'dist\selftest-report-installed.json' }
+          # The browser's own log explains a failed step; it goes into the artifact.
+          $log = Join-Path $data 'logs\velocity.log'
+          if (Test-Path $log) { Copy-Item $log 'dist\selftest-browser-installed.log' }
+          if (-not $finished) { Fail 'the installed browser did not finish its self-test' }
           if ($run.ExitCode -ne 0) {
             if (Test-Path $report) {
               (Get-Content $report -Raw | ConvertFrom-Json).steps | Where-Object { $_.status -ne 'pass' } | ForEach-Object { Write-Host ("  {0,7} {1} {2}: {3}" -f $_.elapsed_ms, $_.status, $_.name, $_.detail) }
+            }
+            if (Test-Path $log) {
+              Write-Host '===== browser log (installed copy, tail) ====='
+              Get-Content $log -Tail 200 | Out-Host
             }
             Fail "the installed browser failed its self-test (exit code $($run.ExitCode))"
           }
