@@ -181,8 +181,9 @@ pub struct Core {
     pub last_download_id: i64,
     /// A package the extensions page is sending, piece by piece.
     pub extension_upload: Option<crate::extensions::commands::Upload>,
-    /// A package that was read, waiting for the user to say yes or no.
-    pub extension_pending: Option<crate::extensions::commands::Pending>,
+    /// Packages that were read, waiting for the user to say yes or no, by
+    /// ticket.
+    pub extension_pending: crate::extensions::Offers<crate::extensions::commands::Pending>,
     /// What the last check for a newer version found (if one was made).
     pub update_last: Option<crate::update::UpdateStatus>,
     /// Whether a check for a newer version has already been made this run.
@@ -255,7 +256,7 @@ impl Core {
             extension_icons_sent: 0,
             last_download_id: 0,
             extension_upload: None,
-            extension_pending: None,
+            extension_pending: crate::extensions::commands::offers(),
             update_last: None,
             update_checked: false,
         }

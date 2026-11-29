@@ -13,8 +13,19 @@ import { initPage, confirmDialog, dialog, emptyState, errorText, notice, showErr
 await initPage("page.extensions");
 
 let data = { supported: true, running: false, restart_needed: false, held: false, extensions: [], piece_bytes: 1048576, max_bytes: 134217728 };
-/** Work in progress: `{text, id}`; `id` names the recommended extension being fetched. */
+/**
+ * Work in progress: `{text, id, inDialog}`; `id` names the recommended
+ * extension being fetched, `inDialog` says the dialog that started it shows
+ * the progress itself. One package at a time.
+ */
 let busy = null;
+/**
+ * What came while the page was busy and is seen to once it is not: a store's
+ * page asked for an extension (taking that offer hands it over, so it waits
+ * with the host), or the list changed.
+ */
+let offerWaiting = false;
+let changedWaiting = false;
 /** Cards whose details are open. */
 const expanded = new Set();
 
@@ -170,8 +181,12 @@ function badge(extension) {
     : h("span.ext-badge.warn", { text: t("ext.badge.unsigned"), title: t("ext.badge.unsigned.title") });
 }
 
-const sourceText = (extension) =>
-  extension.source === "chrome_web_store" ? t("ext.source.store") : extension.origin === "folder" ? t("ext.source.folder") : t("ext.source.file");
+/** Where an extension came from: the store it was fetched from, or a file or a folder. */
+function sourceText(extension) {
+  const key = `ext.source.${extension.source}`;
+  if (extension.source && has(key)) return t(key);
+  return extension.origin === "folder" ? t("ext.source.folder") : t("ext.source.file");
+}
 
 /**
  * "Show on toolbar": the extension's own button next to the address bar
@@ -278,15 +293,16 @@ async function remove(extension) {
 
 
 /**
- * Fetches an extension from the store by its identifier and offers it.
- * `inline`: the button that asked for it shows the progress.
+ * Fetches an extension by its identifier from `store` ("chrome_web_store",
+ * "edge_addons"; null: the Chrome Web Store first, then Edge Add-ons) and
+ * offers it. `inline`: the button that asked for it shows the progress.
  */
-async function fetchAndOffer(id, inline) {
+async function fetchAndOffer(id, store, inline) {
   if (busy) return;
   setBusy({ text: t("ext.store.fetching"), id: inline ? id : null });
   let offer = null;
   try {
-    offer = await call("extensions.fetch", { text: id });
+    offer = await call("extensions.fetch", { text: id, store: store || null });
   } catch (error) {
     setBusy(null);
     toast(errorText(error), "danger");
@@ -296,22 +312,43 @@ async function fetchAndOffer(id, inline) {
   if (offer) await offerDialog(offer);
 }
 
-const installRecommended = (item) => fetchAndOffer(item.id, true);
+// The recommended extensions are in the Chrome Web Store.
+async function installRecommended(item) {
+  await fetchAndOffer(item.id, "chrome_web_store", true);
+  idle();
+}
 
-// A page of the store asked for an extension: offer it as if its address
-// had been pasted here.
+// A page of a store asked for an extension: offer it as if its address had
+// been pasted here. Not while something else is under way, nor while the
+// offer of another one is open: it waits with the host until then.
 let offering = false;
 async function takeStoreOffer() {
-  if (offering || data.held || !data.supported) return;
+  if (data.held || !data.supported) return;
+  if (busy || offering) {
+    offerWaiting = true;
+    return;
+  }
+  offerWaiting = false;
   offering = true;
   try {
-    const { id } = await call("extensions.take_offer");
-    if (id) await fetchAndOffer(id);
+    const { id, store } = await call("extensions.take_offer");
+    if (id) await fetchAndOffer(id, store, false);
   } catch (error) {
     showError(error);
   } finally {
     offering = false;
   }
+  idle();
+}
+
+/** The work is done: what came meanwhile is seen to now. */
+function idle() {
+  if (busy || offering) return;
+  if (changedWaiting) {
+    changedWaiting = false;
+    reload();
+  }
+  if (offerWaiting) takeStoreOffer();
 }
 
 function recommendedCard(item) {
@@ -349,7 +386,7 @@ function render() {
   mount(
     content,
     notices,
-    busy && !busy.id ? h("div.ext-progress", h("span.spinner"), h("span", { text: busy.text })) : null,
+    busy && !busy.id && !busy.inDialog ? h("div.ext-progress", h("span.spinner"), h("span", { text: busy.text })) : null,
     data.extensions.length === 0 ? emptyState("plug", t("ext.empty.title"), t("ext.empty.text")) : h("div.ext-list", data.extensions.map(card)),
     recommendedSection(),
     h("p.ext-footnote", { text: `${t("ext.note.ui")} ${t("ext.note.safety")}` })
@@ -407,13 +444,18 @@ async function installFromFile(file) {
   } catch (error) {
     setBusy(null);
     toast(errorText(error), "danger");
+    idle();
     return;
   }
   setBusy(null);
   await offerDialog(offer);
+  idle();
 }
 
-/** Asks for an address in the store and fetches the package it names. */
+/**
+ * Asks for the address of an extension's page in a store, or its
+ * identifier, and fetches the package it names.
+ */
 async function storeDialog() {
   const input = h("input.input", { type: "text", spellcheck: false, placeholder: t("ext.store.placeholder") });
   const status = h("div.ext-store-status");
@@ -436,13 +478,21 @@ async function storeDialog() {
         action: "fetch",
         onclick: async () => {
           const text = input.value.trim();
-          if (!text) return false;
+          if (!text || busy) return false;
           mount(status, h("div.ext-progress", h("span.spinner"), h("span", { text: t("ext.store.fetching") })));
+          // One package at a time: an extension a store's page asks for
+          // meanwhile waits until this one is decided.
+          setBusy({ text: t("ext.store.fetching"), id: null, inDialog: true });
+          const next = status.closest(".dialog").querySelector('[data-action="fetch"]');
+          next.disabled = input.disabled = true;
           try {
             offer = await call("extensions.fetch", { text });
           } catch (error) {
             mount(status, notice("danger", errorText(error)));
             return false;
+          } finally {
+            next.disabled = input.disabled = false;
+            setBusy(null);
           }
           return true;
         },
@@ -450,6 +500,7 @@ async function storeDialog() {
     ],
   });
   if (fetched && offer) await offerDialog(offer);
+  idle();
 }
 
 /** Shows what a package is and asks; installs on a yes. */
@@ -474,7 +525,14 @@ async function offerDialog(offer) {
         offer.replaces ? notice("info", t("ext.offer.replaces", { version: offer.replaces.version })) : null,
         h("div.hint", { text: t(blocked ? "ext.offer.blocked" : "ext.offer.asks") }),
         accessList(offer.assessment),
-        h("div.ext-meta", h("span", { text: t("ext.offer.size", { files: offer.files, size: formatBytes(offer.bytes) }) + " · " }), h("span.mono", { text: offer.id })),
+        // Where it was found: a link names its store, an identifier alone
+        // may be either's.
+        h(
+          "div.ext-meta",
+          h("span", { text: `${sourceText(offer)} · ${t("ext.offer.size", { files: offer.files, size: formatBytes(offer.bytes) })} · ` }),
+          h("span.mono", { text: offer.id })
+        ),
+        offer.plain_http ? notice("info", t("ext.offer.plain")) : null,
         offer.verified ? null : notice("warn", t("ext.offer.unsigned"))
       ),
     buttons: blocked
@@ -498,7 +556,8 @@ async function offerDialog(offer) {
 // A mandatory proxy began or stopped waiting for the restart: extensions are
 // held back with the pages of ordinary tabs, and let go with them.
 on("extensions.changed", () => {
-  if (!busy) reload();
+  if (busy) changedWaiting = true;
+  else reload();
 });
 on("extensions.offer", () => takeStoreOffer());
 

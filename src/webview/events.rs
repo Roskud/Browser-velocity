@@ -22,10 +22,13 @@ pub enum DownloadEvent {
         total_bytes: i64,
         paused: bool,
     },
-    /// The page started the download of an extension's package from the
-    /// Chrome Web Store; it was not saved, so that the extension is
-    /// installed instead ([`crate::extensions::webstore::store_package`]).
-    StorePackage { id: Option<String> },
+    /// The page started the download of an extension's package from a
+    /// store; it was not saved, so that the extension is installed instead
+    /// ([`crate::extensions::webstore::store_package`]).
+    StorePackage {
+        id: Option<String>,
+        store: crate::extensions::webstore::Store,
+    },
     Finished {
         key: u64,
         /// Final path when the download completed.

@@ -197,9 +197,9 @@ pub struct BrowserWindow {
     proxy_export: Option<crate::proxy::commands::PendingExport>,
     /// Bridge tokens of internal pages, per tab.
     page_tokens: HashMap<TabId, String>,
-    /// An extension a page of the store asked for, for the page of
-    /// extensions to offer for installing (`extensions.take_offer`).
-    pub store_offer: Option<String>,
+    /// An extension a page of a store asked for, and the store, for the
+    /// page of extensions to offer for installing (`extensions.take_offer`).
+    pub store_offer: Option<crate::extensions::webstore::Reference>,
     /// Sites whose offer of a translation the user turned down in this
     /// window: it is not made again until the window closes.
     pub translate_declined: std::collections::HashSet<String>,

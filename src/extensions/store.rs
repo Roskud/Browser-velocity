@@ -206,100 +206,213 @@ fn new_directory_name(version: &str) -> String {
     format!("{version}-{random}{:x}", now_ms() & 0xFFFF)
 }
 
-/// Installs a package: writes its files and records it. An extension of the
-/// same identifier is replaced, and stays enabled or disabled as it was.
+/// How an extension installed for the first time starts: switched on or
+/// off, on the toolbar or in its menu. One that replaces an installed
+/// version keeps what the user chose for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NewState {
+    pub enabled: bool,
+    pub pinned: bool,
+}
+
+impl Default for NewState {
+    fn default() -> Self {
+        NewState {
+            enabled: true,
+            pinned: true,
+        }
+    }
+}
+
+/// A package whose files are written into a directory of their own and
+/// that is not recorded yet: everything its row needs, none of its files.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Staged {
+    pub id: String,
+    /// The directory the files are in, under the extension's own.
+    pub directory: String,
+    name: String,
+    version: String,
+    description: String,
+    origin: &'static str,
+    source: String,
+    verified: bool,
+    manifest_version: u8,
+    assessment: String,
+    options_page: Option<String>,
+    popup_page: Option<String>,
+    icon: Option<String>,
+    state: NewState,
+}
+
+/// A staged package once it is recorded.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Recorded {
+    pub installed: Installed,
+    /// The directory of the version it replaced, whose files can go.
+    pub replaced: Option<String>,
+}
+
+/// Writes the files of a package into a new directory of their own - on
+/// whatever thread the caller is: an extension of thousands of files takes
+/// a while, and the database's thread has other work. Nothing is recorded
+/// and the engine is given nothing; until [`record`], the files are just
+/// files no row refers to (and [`collect_garbage`] removes them at the next
+/// start, should the browser stop before). An extension that may not be
+/// installed is refused before anything is written.
 ///
 /// `source` says where the package was fetched from, if it was.
+pub fn stage(
+    root: &Path,
+    package: &Package,
+    source: &str,
+    state: NewState,
+) -> Result<Staged, StoreError> {
+    if !package.assessment.blockers.is_empty() {
+        return Err(StoreError::Blocked(package.assessment.blockers.clone()));
+    }
+    debug_assert!(is_valid_id(&package.id));
+    let directory = new_directory_name(&package.manifest.version);
+    package
+        .write_to(&root.join(&package.id).join(&directory))
+        .map_err(|err| StoreError::Io(err.kind()))?;
+    Ok(Staged {
+        id: package.id.clone(),
+        directory,
+        name: package.name.clone(),
+        version: package.manifest.version.clone(),
+        description: package.description.clone(),
+        origin: package.origin.as_str(),
+        source: source.to_string(),
+        verified: package.verified,
+        manifest_version: package.manifest.manifest_version,
+        assessment: serde_json::to_string(&package.assessment).unwrap_or_else(|_| "null".into()),
+        options_page: package.manifest.options_page.clone(),
+        popup_page: package.manifest.popup_page.clone(),
+        icon: package.icon.as_ref().map(|(kind, image)| {
+            format!(
+                "data:{kind};base64,{}",
+                base64::engine::general_purpose::STANDARD.encode(image)
+            )
+        }),
+        state,
+    })
+}
+
+/// Records a staged package: one short transaction, no files touched. An
+/// extension of the same identifier is replaced, and stays enabled or
+/// disabled, and on the toolbar or off it, as it was.
+pub fn record(conn: &mut Connection, staged: &Staged) -> Result<Recorded, StoreError> {
+    let tx = conn.transaction()?;
+    let previous: Option<(String, bool)> = tx
+        .query_row(
+            "SELECT directory, verified FROM extensions WHERE id = ?1",
+            [&staged.id],
+            |row| Ok((row.get(0)?, row.get::<_, i64>(1)? != 0)),
+        )
+        .optional()?;
+    // Identifiers of signed and unsigned packages never meet (see
+    // `Package::assemble`). Should they ever: a package does not take the
+    // place - and with it the stored data - of an extension whose identity
+    // was established in another way.
+    if previous
+        .as_ref()
+        .is_some_and(|(_, verified)| *verified != staged.verified)
+    {
+        return Err(StoreError::AnotherIdentity);
+    }
+    tx.execute(
+        "INSERT INTO extensions (id, name, version, description, enabled, directory, origin,
+             source, verified, manifest_version, assessment, options_page, popup_page, icon,
+             installed_at, updated_at, pinned)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15, ?16)
+         ON CONFLICT (id) DO UPDATE SET
+             name = excluded.name, version = excluded.version,
+             description = excluded.description, directory = excluded.directory,
+             origin = excluded.origin, source = excluded.source,
+             verified = excluded.verified, manifest_version = excluded.manifest_version,
+             assessment = excluded.assessment, options_page = excluded.options_page,
+             popup_page = excluded.popup_page, icon = excluded.icon,
+             updated_at = excluded.updated_at",
+        params![
+            staged.id,
+            staged.name,
+            staged.version,
+            staged.description,
+            staged.state.enabled as i64,
+            staged.directory,
+            staged.origin,
+            staged.source,
+            staged.verified as i64,
+            i64::from(staged.manifest_version),
+            staged.assessment,
+            staged.options_page,
+            staged.popup_page,
+            staged.icon,
+            now_ms(),
+            staged.state.pinned as i64,
+        ],
+    )?;
+    tx.commit()?;
+    let installed = get(conn, &staged.id)?.ok_or_else(|| {
+        StoreError::Storage(storage::Error::Invalid("the extension is gone".into()))
+    })?;
+    Ok(Recorded {
+        installed,
+        replaced: previous
+            .map(|(directory, _)| directory)
+            .filter(|directory| *directory != staged.directory),
+    })
+}
+
+/// Installs a package: [`stage`] where the caller is, then `record_with`
+/// records it - on the database's own thread, typically ([`record`]). If
+/// recording fails or is refused, the files written go again; once it
+/// succeeds, so do the files of the version it replaced.
+pub fn install_with(
+    root: &Path,
+    package: &Package,
+    source: &str,
+    state: NewState,
+    record_with: impl FnOnce(Staged) -> Result<Recorded, StoreError>,
+) -> Result<Installed, StoreError> {
+    let staged = stage(root, package, source, state)?;
+    let written = root.join(&staged.id).join(&staged.directory);
+    match record_with(staged) {
+        Ok(recorded) => {
+            // If the engine still holds files of the version it replaces
+            // open, this fails now and the directory goes at the next start.
+            if let Some(previous) = recorded
+                .replaced
+                .filter(|previous| is_directory_name(previous))
+            {
+                let _ = fs::remove_dir_all(root.join(&recorded.installed.id).join(previous));
+            }
+            Ok(recorded.installed)
+        }
+        Err(err) => {
+            let _ = fs::remove_dir_all(&written);
+            // And the extension's own directory, if that leaves it empty
+            // (an extension that was not installed before).
+            if let Some(parent) = written.parent() {
+                let _ = fs::remove_dir(parent);
+            }
+            Err(err)
+        }
+    }
+}
+
+/// Installs a package, recording it on `conn` where the caller is: for
+/// callers that have the database to themselves.
 pub fn install(
     conn: &mut Connection,
     root: &Path,
     package: &Package,
     source: &str,
 ) -> Result<Installed, StoreError> {
-    if !package.assessment.blockers.is_empty() {
-        return Err(StoreError::Blocked(package.assessment.blockers.clone()));
-    }
-    debug_assert!(is_valid_id(&package.id));
-    let directory = new_directory_name(&package.manifest.version);
-    let target = root.join(&package.id).join(&directory);
-    package
-        .write_to(&target)
-        .map_err(|err| StoreError::Io(err.kind()))?;
-    let icon = package.icon.as_ref().map(|(kind, image)| {
-        format!(
-            "data:{kind};base64,{}",
-            base64::engine::general_purpose::STANDARD.encode(image)
-        )
-    });
-    let assessment = serde_json::to_string(&package.assessment).unwrap_or_else(|_| "null".into());
-    let now = now_ms();
-    let recorded = (|| -> Result<Option<String>, StoreError> {
-        let tx = conn.transaction()?;
-        let previous: Option<(String, bool)> = tx
-            .query_row(
-                "SELECT directory, verified FROM extensions WHERE id = ?1",
-                [&package.id],
-                |row| Ok((row.get(0)?, row.get::<_, i64>(1)? != 0)),
-            )
-            .optional()?;
-        // Identifiers of signed and unsigned packages never meet (see
-        // `Package::assemble`). Should they ever: a package does not take
-        // the place - and with it the stored data - of an extension whose
-        // identity was established in another way.
-        if previous
-            .as_ref()
-            .is_some_and(|(_, verified)| *verified != package.verified)
-        {
-            return Err(StoreError::AnotherIdentity);
-        }
-        let previous = previous.map(|(directory, _)| directory);
-        tx.execute(
-            "INSERT INTO extensions (id, name, version, description, enabled, directory, origin,
-                 source, verified, manifest_version, assessment, options_page, popup_page, icon,
-                 installed_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14)
-             ON CONFLICT (id) DO UPDATE SET
-                 name = excluded.name, version = excluded.version,
-                 description = excluded.description, directory = excluded.directory,
-                 origin = excluded.origin, source = excluded.source,
-                 verified = excluded.verified, manifest_version = excluded.manifest_version,
-                 assessment = excluded.assessment, options_page = excluded.options_page,
-                 popup_page = excluded.popup_page, icon = excluded.icon,
-                 updated_at = excluded.updated_at",
-            params![
-                package.id,
-                package.name,
-                package.manifest.version,
-                package.description,
-                directory,
-                package.origin.as_str(),
-                source,
-                package.verified as i64,
-                i64::from(package.manifest.manifest_version),
-                assessment,
-                package.manifest.options_page,
-                package.manifest.popup_page,
-                icon,
-                now
-            ],
-        )?;
-        tx.commit()?;
-        Ok(previous)
-    })();
-    let previous = match recorded {
-        Ok(previous) => previous,
-        Err(err) => {
-            let _ = fs::remove_dir_all(&target);
-            return Err(err);
-        }
-    };
-    // The version it replaces. If the engine still holds files of it open,
-    // this fails now and the directory goes at the next start.
-    if let Some(previous) = previous.filter(|previous| is_directory_name(previous)) {
-        let _ = fs::remove_dir_all(root.join(&package.id).join(previous));
-    }
-    get(conn, &package.id)?
-        .ok_or_else(|| StoreError::Storage(storage::Error::Invalid("the extension is gone".into())))
+    install_with(root, package, source, NewState::default(), |staged| {
+        record(conn, &staged)
+    })
 }
 
 /// Enables or disables an extension. False if there is none of that
@@ -580,6 +693,144 @@ mod tests {
         );
         assert!(list(&conn).unwrap().is_empty());
         assert!(!root.exists());
+    }
+
+    #[test]
+    fn the_files_are_written_before_the_row_and_apart_from_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = root_of(dir.path());
+        let mut conn = conn();
+        let package = package(MANIFEST);
+        let staged = stage(&root, &package, "edge_addons", NewState::default()).unwrap();
+        let files = root.join(&staged.id).join(&staged.directory);
+        // Written, and nothing knows of them yet.
+        assert!(files.join("manifest.json").is_file());
+        assert!(list(&conn).unwrap().is_empty());
+        assert!(wanted(&conn, &root).unwrap().is_empty());
+        // Recorded, the files as they were.
+        let recorded = record(&mut conn, &staged).unwrap();
+        assert_eq!(recorded.replaced, None);
+        assert_eq!(recorded.installed.directory, staged.directory);
+        assert_eq!(recorded.installed.source, "edge_addons");
+        assert_eq!(
+            wanted(&conn, &root).unwrap()[0].path,
+            root.join(&staged.id).join(&staged.directory)
+        );
+        // The next version says which one it replaced.
+        let newer = stage(
+            &root,
+            &self::package(&MANIFEST.replace("1.2.3", "1.3.0")),
+            "",
+            NewState::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            record(&mut conn, &newer).unwrap().replaced,
+            Some(staged.directory.clone())
+        );
+    }
+
+    /// While the database's thread is busy with something else, the files
+    /// of an extension are written all the same: only the short record
+    /// waits for it.
+    #[test]
+    fn installing_writes_the_files_without_the_database_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = root_of(dir.path());
+        let db = crate::storage::Db::open_in_memory(&PROFILE_SCHEMA).unwrap();
+        let (release, busy) = std::sync::mpsc::channel::<()>();
+        db.spawn(
+            move |_| {
+                let _ = busy.recv();
+                Ok(())
+            },
+            |_: crate::storage::Result<()>| {},
+        );
+        let package = package(MANIFEST);
+        let id = package.id.clone();
+        let installing = {
+            let (db, root) = (db.clone(), root.clone());
+            std::thread::spawn(move || {
+                install_with(&root, &package, "", NewState::default(), |staged| {
+                    db.call(move |conn| Ok(record(conn, &staged)))?
+                })
+            })
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let written = || {
+            fs::read_dir(root.join(&id))
+                .map(|mut entries| entries.next().is_some())
+                .unwrap_or(false)
+        };
+        while !written() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the files wait for the database's thread"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!installing.is_finished());
+        release.send(()).unwrap();
+        let installed = installing.join().unwrap().unwrap();
+        assert_eq!(installed.id, id);
+        assert_eq!(db.call(|conn| Ok(list(conn)?.len())).unwrap(), 1);
+    }
+
+    #[test]
+    fn a_record_that_fails_leaves_no_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = root_of(dir.path());
+        let package = package(MANIFEST);
+        let mut seen = None;
+        let failure = install_with(&root, &package, "", NewState::default(), |staged| {
+            seen = Some(root.join(&staged.id).join(&staged.directory));
+            assert!(seen.as_ref().unwrap().join("manifest.json").is_file());
+            Err(StoreError::AnotherIdentity)
+        })
+        .unwrap_err();
+        assert!(matches!(failure, StoreError::AnotherIdentity));
+        assert!(!seen.unwrap().exists());
+        assert!(!root.join(&package.id).exists());
+        // A package that is refused is refused before anything is written.
+        let refused = self::package(&MANIFEST.replace("\"tabs\"", "\"proxy\""));
+        let failure = install_with(&root, &refused, "", NewState::default(), |_| {
+            panic!("nothing is recorded")
+        })
+        .unwrap_err();
+        assert!(matches!(failure, StoreError::Blocked(_)));
+        assert!(!root.join(&refused.id).exists());
+    }
+
+    #[test]
+    fn a_new_extension_starts_as_asked_and_a_new_version_keeps_what_the_user_chose() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = root_of(dir.path());
+        let mut conn = conn();
+        let off = NewState {
+            enabled: false,
+            pinned: false,
+        };
+        let first = install_with(
+            &root,
+            &package(MANIFEST),
+            "chrome_web_store",
+            off,
+            |staged| record(&mut conn, &staged),
+        )
+        .unwrap();
+        assert!(!first.enabled && !first.pinned);
+        assert!(!any_enabled(&conn).unwrap());
+        // An update asked to start on does not switch on what the user
+        // left off.
+        let newer = package(&MANIFEST.replace("1.2.3", "2.0"));
+        let second = install_with(&root, &newer, "", NewState::default(), |staged| {
+            record(&mut conn, &staged)
+        })
+        .unwrap();
+        assert_eq!(second.version, "2.0");
+        assert!(!second.enabled && !second.pinned);
+        // The replaced version's files are gone.
+        assert!(!root.join(&first.id).join(&first.directory).exists());
     }
 
     #[test]

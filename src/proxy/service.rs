@@ -924,7 +924,8 @@ impl ProxyService {
 
     /// Fetches a file for the browser itself (see [`super::download`]):
     /// every host on the way is reached the way the current settings reach
-    /// it for ordinary tabs, or not at all.
+    /// it for ordinary tabs, or not at all. `done` runs as
+    /// [`download_with`](Self::download_with) says.
     pub fn download(
         &mut self,
         address: url::Url,
@@ -933,26 +934,51 @@ impl ProxyService {
         timeout: Duration,
         done: impl FnOnce(Result<Vec<u8>, super::download::DownloadError>) + Send + 'static,
     ) {
-        use super::download::{self, DownloadError};
+        self.download_with(
+            move |fetcher| async move { fetcher.get(&address, agent, limit, timeout).await },
+            done,
+        );
+    }
+
+    /// Fetches files for the browser itself (see [`super::download`]):
+    /// `job` is given a fetcher that reaches every host on the way the way
+    /// the current settings reach it for ordinary tabs, or not at all; what
+    /// the job comes to is handed to `done`. A job may take several steps
+    /// (ask where a file is, then fetch it).
+    ///
+    /// `done` runs on a thread of the network runtime, which also relays
+    /// the connections of proxied tabs: whatever takes time - reading a
+    /// package - it hands to a thread of its own.
+    pub fn download_with<T, E, F>(
+        &mut self,
+        job: impl FnOnce(super::download::Fetcher) -> F,
+        done: impl FnOnce(Result<T, E>) + Send + 'static,
+    ) where
+        F: std::future::Future<Output = Result<T, E>> + Send + 'static,
+        T: Send + 'static,
+        E: From<super::download::DownloadError> + Send + 'static,
+    {
+        use super::download::{DownloadError, Fetcher};
         let Some(handle) = self.runtime_handle() else {
             return done(Err(DownloadError::Blocked(
                 "the network runtime is not available".into(),
-            )));
+            )
+            .into()));
         };
         let shared = self.shared.clone();
-        handle.spawn(async move {
-            let route_for = |host: &str| {
+        let fetcher = Fetcher::new(
+            move |host: &str| {
                 let host = rules::normalize_destination(host);
                 match shared.router.peek(Scope::Default, &host) {
                     Decision::Direct { .. } => Ok(None),
                     Decision::Proxy { upstream, .. } => Ok(Some(upstream)),
                     Decision::Block { why } => Err(why.message().to_string()),
                 }
-            };
-            done(
-                download::download(&address, &route_for, &shared.tls, agent, limit, timeout).await,
-            );
-        });
+            },
+            self.shared.tls.clone(),
+        );
+        let work = job(fetcher);
+        handle.spawn(async move { done(work.await) });
     }
 
     /// Fetches and verifies the installer of the latest release (see
@@ -1591,6 +1617,43 @@ mod tests {
         }
         let _ = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut body)).await;
         Ok(String::from_utf8_lossy(&body).into_owned())
+    }
+
+    /// A fetch of several steps: each one reaches its host by the route the
+    /// settings give it, and what the job comes to is handed over once.
+    #[test]
+    fn a_download_job_takes_its_steps_by_the_routes_of_the_settings() {
+        // The servers run on a runtime of their own.
+        let servers = tokio::runtime::Runtime::new().unwrap();
+        let (first, mut trusted) = servers.block_on(HttpOrigin::start_tls(
+            OriginBehavior::text("second"),
+            "localhost",
+        ));
+        let (second, more) = servers.block_on(HttpOrigin::start_tls(
+            OriginBehavior::text("the file"),
+            "localhost",
+        ));
+        trusted.roots.extend(more.roots);
+        let mut service = ProxyService::with_tls(TlsSettings::with_roots(trusted).unwrap());
+        let (tx, rx) = std_mpsc::channel();
+        let ports = (first.port(), second.port());
+        let wait = Duration::from_secs(10);
+        service.download_with(
+            move |fetcher| async move {
+                let at = |port: u16, path: &str| {
+                    url::Url::parse(&format!("https://localhost:{port}/{path}")).unwrap()
+                };
+                let next = fetcher.get(&at(ports.0, "where"), "T", 64, wait).await?;
+                let path = String::from_utf8_lossy(&next).into_owned();
+                fetcher.get(&at(ports.1, &path), "T", 64, wait).await
+            },
+            move |result: Result<Vec<u8>, super::super::download::DownloadError>| {
+                let _ = tx.send(result);
+            },
+        );
+        assert_eq!(rx.recv_timeout(wait).unwrap().unwrap(), b"the file");
+        assert_eq!(first.requests()[0].path, "/where");
+        assert_eq!(second.requests()[0].path, "/second");
     }
 
     #[test]

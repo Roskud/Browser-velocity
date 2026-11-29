@@ -3,15 +3,25 @@
 //! Installing is two steps, with the user between them:
 //!
 //! 1. a package is read - sent by the page piece by piece (a file the user
-//!    chose), or fetched from the Chrome Web Store - and what it is and what
-//!    it asks for goes back to the page under a ticket;
+//!    chose), or fetched from the Chrome Web Store or Edge Add-ons - and
+//!    what it is and what it asks for goes back to the page under a ticket;
 //! 2. the page shows that to the user, and only their yes (`install` with
-//!    the ticket) writes anything.
+//!    the ticket, or `install_many` with the tickets of several) writes
+//!    anything.
+//!
+//! Offers wait by ticket ([`super::Offers`]): one never takes the place of
+//! another, so several can wait for one review - the extensions of another
+//! browser, fetched one at a time, say.
+//!
+//! Reading a package and writing its files can take a second or more: both
+//! run on threads of their own, never on the window's thread, the network
+//! runtime's (which relays the connections of proxied tabs) or the
+//! database's.
 //!
 //! The page never names a file or a directory of this computer, and is
 //! never told one.
 
-use std::{thread, time::Duration};
+use std::path::{Path, PathBuf};
 
 use base64::Engine;
 use serde::Deserialize;
@@ -19,9 +29,11 @@ use serde_json::{json, Value};
 
 use super::{
     id::{is_valid_id, page_url},
+    on_own_thread,
     package::{Package, MAX_PACKAGE_BYTES},
-    store::{self, Installed, StoreError},
-    webstore, EngineReport,
+    store::{self, Installed, NewState, StoreError},
+    webstore::{self, Reference, Store},
+    EngineReport, Offers,
 };
 use crate::{
     app::shell::{state::Responder, App, Core, UserEvent},
@@ -30,7 +42,6 @@ use crate::{
         layout::Rect,
         window::{BrowserWindow, ViewRole},
     },
-    proxy::download::DownloadError,
     storage::Db,
     tabs::InsertAt,
     ui::ipc::{args, CmdError},
@@ -38,8 +49,12 @@ use crate::{
 
 /// Bytes of a package a page sends in one message (before base64).
 pub const PIECE_BYTES: usize = 1024 * 1024;
-/// How long fetching a package from the store may take.
-const FETCH_TIMEOUT: Duration = Duration::from_secs(180);
+/// Offers that may wait for the user at once: enough for the extensions of
+/// another browser to be reviewed together.
+pub const MAX_OFFERS: usize = 32;
+/// What waiting offers may hold in memory together (the newest is kept
+/// whatever its size).
+const MAX_OFFER_BYTES: u64 = 512 * 1024 * 1024;
 
 /// A package on its way from the page, piece by piece.
 pub struct Upload {
@@ -50,10 +65,29 @@ pub struct Upload {
 
 /// A package that was read and judged, waiting for the user's yes.
 pub struct Pending {
-    ticket: String,
     package: Package,
     source: &'static str,
 }
+
+/// The offers of a running browser: none to begin with.
+pub fn offers() -> Offers<Pending> {
+    Offers::new(MAX_OFFERS, MAX_OFFER_BYTES)
+}
+
+/// Where a package came from, as the offer tells the page.
+#[derive(Debug, Clone, Copy)]
+struct Provenance {
+    /// "chrome_web_store", "edge_addons", or "" for a file.
+    source: &'static str,
+    /// It came over plain `http`, trusted for the checksum the store named
+    /// over `https`.
+    plain: bool,
+}
+
+const FROM_A_FILE: Provenance = Provenance {
+    source: "",
+    plain: false,
+};
 
 fn token() -> String {
     let mut bytes = [0u8; 16];
@@ -75,16 +109,17 @@ fn store_error(err: StoreError) -> CmdError {
     }
 }
 
-fn download_error(err: DownloadError) -> CmdError {
-    match err {
-        // The store answers "no content" when it has no package of that
-        // identifier for this engine.
-        DownloadError::Status(204 | 404) => error(
-            "extension_not_in_store",
-            "the store has no such extension for this browser",
-        ),
-        other => error(other.code(), other),
-    }
+fn offer_gone() -> CmdError {
+    error(
+        "extension_offer_gone",
+        "this offer is not there any more; choose the package again",
+    )
+}
+
+/// The answer when no thread could be started to do the work: the page
+/// is not left waiting for one that never comes.
+fn no_thread() -> CmdError {
+    CmdError::internal("no thread could be started for the work")
 }
 
 /// What is needed to read a package away from the UI thread and come back.
@@ -108,7 +143,7 @@ impl Reader {
     fn read(
         self,
         bytes: Vec<u8>,
-        source: &'static str,
+        from: Provenance,
         expected: Option<String>,
         responder: Responder,
     ) {
@@ -133,12 +168,22 @@ impl Reader {
             move |installed| {
                 let _ = events.send_event(UserEvent::Task(Box::new(move |app| {
                     let ticket = token();
-                    let offer = offer_of(&ticket, &package, source, installed.ok().flatten());
-                    app.core.extension_pending = Some(Pending {
+                    let offer = offer_of(&ticket, &package, from, installed.ok().flatten());
+                    let bytes = package.total_bytes;
+                    let dropped = app.core.extension_pending.insert(
                         ticket,
-                        package,
-                        source,
-                    });
+                        Pending {
+                            package,
+                            source: from.source,
+                        },
+                        bytes,
+                    );
+                    if !dropped.is_empty() {
+                        tracing::info!(
+                            dropped = dropped.len(),
+                            "offers nobody answered made room for a new one"
+                        );
+                    }
                     responder.send(Ok(offer));
                 })));
             },
@@ -146,8 +191,136 @@ impl Reader {
     }
 }
 
+/// Reads a package on a thread of its own (see [`Reader::read`]), or - if
+/// there is none to be had - tells the page so.
+fn read_on_own_thread(
+    reader: Reader,
+    bytes: Vec<u8>,
+    from: Provenance,
+    expected: Option<String>,
+    responder: Responder,
+) {
+    let handed = on_own_thread("velocity-extension-read", responder, move |responder| {
+        reader.read(bytes, from, expected, responder)
+    });
+    if let Err(responder) = handed {
+        responder.send(Err(no_thread()));
+    }
+}
+
+/// An offer the user said yes to, and how it starts if it is new.
+type Chosen = (String, Pending, NewState);
+
+/// How an install is answered: one offer (an error if it failed), or a
+/// batch (what was installed and what failed, by ticket - those whose offer
+/// was gone already among them).
+enum Answer {
+    One,
+    Many { gone: Vec<String> },
+}
+
+/// Installs `chosen` one after another on a thread of its own: the files
+/// are written there, and only the short record of each goes to the
+/// database's thread. The page hears once, after the engines were told.
+/// If no thread can be started, the offers wait again and the page is told.
+fn install_on_own_thread(
+    core: &mut Core,
+    chosen: Vec<Chosen>,
+    responder: Responder,
+    answer: Answer,
+) {
+    let root: PathBuf = store::root_of(core.profile_paths.dir());
+    let db = core.db.clone();
+    let events = core.events.clone();
+    let handed = on_own_thread(
+        "velocity-extension-write",
+        (responder, chosen),
+        move |(responder, chosen)| {
+            let outcomes = write_and_record(&root, &db, chosen);
+            let _ = events.send_event(UserEvent::Task(Box::new(move |app| {
+                answer_install(app, responder, outcomes, answer)
+            })));
+        },
+    );
+    if let Err((responder, chosen)) = handed {
+        for (ticket, pending, _) in chosen {
+            let bytes = pending.package.total_bytes;
+            core.extension_pending.insert(ticket, pending, bytes);
+        }
+        responder.send(Err(no_thread()));
+    }
+}
+
+/// Installs each offer in turn, where the caller is (see
+/// [`install_on_own_thread`]); one that fails does not stop the others.
+fn write_and_record(
+    root: &Path,
+    db: &Db,
+    chosen: Vec<Chosen>,
+) -> Vec<(String, Result<Installed, StoreError>)> {
+    // One install at a time, as when installs ran on the database's thread:
+    // the files of two are not written side by side, and each one is
+    // recorded and its replaced version removed before the next begins.
+    static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one_at_a_time = WRITING
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    chosen
+        .into_iter()
+        .map(|(ticket, pending, state)| {
+            let installed =
+                store::install_with(root, &pending.package, pending.source, state, |staged| {
+                    db.call(move |conn| Ok(store::record(conn, &staged)))?
+                });
+            (ticket, installed)
+        })
+        .collect()
+}
+
+/// Answers an install: with the list, once the engines were told.
+fn answer_install(
+    app: &mut App,
+    responder: Responder,
+    outcomes: Vec<(String, Result<Installed, StoreError>)>,
+    answer: Answer,
+) {
+    let gone = match answer {
+        Answer::One => {
+            return match outcomes.into_iter().next() {
+                Some((_, Ok(installed))) => {
+                    reply_with_list(app, responder, json!({ "installed": installed.id }))
+                }
+                Some((_, Err(err))) => responder.send(Err(store_error(err))),
+                None => responder.send(Err(offer_gone())),
+            };
+        }
+        Answer::Many { gone } => gone,
+    };
+    let mut installed = Vec::new();
+    let mut failed: Vec<Value> = gone
+        .into_iter()
+        .map(|ticket| json!({ "ticket": ticket, "code": offer_gone().code }))
+        .collect();
+    for (ticket, outcome) in outcomes {
+        match outcome {
+            Ok(extension) => installed.push(json!({ "ticket": ticket, "id": extension.id })),
+            Err(err) => failed.push(json!({ "ticket": ticket, "code": store_error(err).code })),
+        }
+    }
+    reply_with_list(
+        app,
+        responder,
+        json!({ "installed": installed, "failed": failed }),
+    );
+}
+
 /// What the page is told about a package before the user decides.
-fn offer_of(ticket: &str, package: &Package, source: &str, installed: Option<Installed>) -> Value {
+fn offer_of(
+    ticket: &str,
+    package: &Package,
+    from: Provenance,
+    installed: Option<Installed>,
+) -> Value {
     json!({
         "ticket": ticket,
         "id": package.id,
@@ -156,7 +329,10 @@ fn offer_of(ticket: &str, package: &Package, source: &str, installed: Option<Ins
         "version": package.manifest.version,
         "manifest_version": package.manifest.manifest_version,
         "origin": package.origin.as_str(),
-        "source": source,
+        "source": from.source,
+        // Microsoft handed it out without encryption; it was checked by the
+        // checksum its store named over https, and by its signature.
+        "plain_http": from.plain,
         "verified": package.verified,
         "files": package.file_count(),
         "bytes": package.total_bytes,
@@ -266,16 +442,23 @@ pub fn handle(
         ticket: String,
     }
     match command {
-        // The extension a page of the store asked for, once.
-        "extensions.take_offer" => Some(Ok(json!({ "id": win.store_offer.take() }))),
-        // Settings asks for an extension of the store to be offered: the
-        // page of extensions does that, the way it offers any other.
+        // The extension a page of a store asked for, once, and the store.
+        "extensions.take_offer" => Some(Ok(match win.store_offer.take() {
+            Some(offer) => json!({ "id": offer.id, "store": offer.store.map(Store::source) }),
+            None => json!({ "id": null, "store": null }),
+        })),
+        // Settings asks for an extension of the Chrome Web Store to be
+        // offered (the recommended ones are there): the page of extensions
+        // does that, the way it offers any other.
         "extensions.suggest" => {
             let by_id = parse!(ById);
             if !super::id::is_valid_id(&by_id.id) {
                 return Some(Err(CmdError::invalid("not the identifier of an extension")));
             }
-            win.store_offer = Some(by_id.id);
+            win.store_offer = Some(Reference {
+                id: by_id.id,
+                store: Some(Store::ChromeWebStore),
+            });
             win.open_internal(core, crate::navigation::InternalPage::Extensions);
             // An open page of extensions takes the offer now.
             win.broadcast_page_event("extensions.offer", &Value::Null);
@@ -360,32 +543,45 @@ pub fn handle(
                     "the upload is incomplete",
                 )));
             };
-            let reader = Reader::new(core);
-            let spawned = thread::Builder::new()
-                .name("velocity-extension-read".into())
-                .spawn(move || reader.read(upload.bytes, "", None, responder));
-            match spawned {
-                Ok(_) => None,
-                Err(err) => {
-                    tracing::error!(%err, "cannot start a thread to read a package");
-                    // The responder went with the closure; the page gives up
-                    // waiting by its own timeout.
-                    None
-                }
-            }
+            read_on_own_thread(
+                Reader::new(core),
+                upload.bytes,
+                FROM_A_FILE,
+                None,
+                responder,
+            );
+            None
         }
 
-        // ---- a package from the store ---------------------------------------
+        // ---- a package from a store -----------------------------------------
+        // `text` is what the user pasted - a store's link, or an identifier -
+        // or an identifier of the caller's, with the `store` it is in
+        // ("chrome_web_store", "edge_addons"); an identifier with no store is
+        // looked for in the Chrome Web Store first, then in Edge Add-ons.
         "extensions.fetch" => {
             #[derive(Deserialize)]
             struct Fetch {
                 text: String,
+                #[serde(default)]
+                store: Option<String>,
             }
             let fetch = parse!(Fetch);
-            let reference = match webstore::parse_reference(&fetch.text) {
+            let mut reference = match webstore::parse_reference(&fetch.text) {
                 Ok(reference) => reference,
                 Err(err) => return Some(Err(error(err.code(), err))),
             };
+            if let Some(named) = fetch.store.as_deref() {
+                let Some(named) = Store::from_source(named) else {
+                    return Some(Err(CmdError::invalid("no such store")));
+                };
+                if reference.store.is_some_and(|store| store != named) {
+                    return Some(Err(error(
+                        "extension_bad_reference",
+                        "the link is to another store than the one named",
+                    )));
+                }
+                reference.store = Some(named);
+            }
             // With the system's proxy settings or a PAC script the engine
             // finds its own way out, and this downloader does not know it:
             // it would connect directly, which is not how the tabs go.
@@ -399,17 +595,27 @@ pub fn handle(
                 )));
             }
             let version = crate::webview::engine_version();
-            let address = webstore::package_address(&reference, version.as_deref());
             let reader = Reader::new(core);
             let expected = reference.id.clone();
-            core.proxy.download(
-                address,
-                "Velocity-Browser",
-                MAX_PACKAGE_BYTES as usize,
-                FETCH_TIMEOUT,
-                move |fetched| match fetched {
-                    Ok(bytes) => reader.read(bytes, "chrome_web_store", Some(expected), responder),
-                    Err(err) => responder.send(Err(download_error(err))),
+            core.proxy.download_with(
+                move |fetcher| async move {
+                    webstore::fetch(&fetcher, &reference, version.as_deref()).await
+                },
+                // This runs on a thread of the network runtime, which relays
+                // the connections of proxied tabs too: the package is read
+                // on a thread of its own.
+                move |fetched: Result<webstore::Fetched, webstore::FetchError>| match fetched {
+                    Ok(fetched) => read_on_own_thread(
+                        reader,
+                        fetched.bytes,
+                        Provenance {
+                            source: fetched.store.source(),
+                            plain: fetched.plain,
+                        },
+                        Some(expected),
+                        responder,
+                    ),
+                    Err(err) => responder.send(Err(error(err.code(), err))),
                 },
             );
             None
@@ -418,13 +624,7 @@ pub fn handle(
         // ---- the user's answer ----------------------------------------------
         "extensions.discard" => {
             let discard = parse!(ByTicket);
-            if core
-                .extension_pending
-                .as_ref()
-                .is_some_and(|pending| pending.ticket == discard.ticket)
-            {
-                core.extension_pending = None;
-            }
+            core.extension_pending.remove(&discard.ticket);
             Some(Ok(Value::Null))
         }
         "extensions.install" => {
@@ -433,40 +633,60 @@ pub fn handle(
                 // The offer stays, for when nothing is held back any more.
                 return Some(Err(held_error()));
             }
-            let Some(pending) = core
-                .extension_pending
-                .take()
-                .filter(|pending| pending.ticket == install.ticket)
-            else {
-                return Some(Err(error(
-                    "extension_offer_gone",
-                    "this offer is not there any more; choose the package again",
-                )));
+            // A ticket that is not there takes no other offer with it.
+            let Some(pending) = core.extension_pending.remove(&install.ticket) else {
+                return Some(Err(offer_gone()));
             };
-            let root = store::root_of(core.profile_paths.dir());
-            core.db_then(
-                move |conn| {
-                    Ok(store::install(
-                        conn,
-                        &root,
-                        &pending.package,
-                        pending.source,
-                    ))
-                },
-                move |app, installed| {
-                    let installed: Result<Installed, CmdError> = match installed {
-                        Ok(Ok(installed)) => Ok(installed),
-                        Ok(Err(err)) => Err(store_error(err)),
-                        Err(err) => Err(err.into()),
-                    };
-                    match installed {
-                        Ok(installed) => {
-                            reply_with_list(app, responder, json!({ "installed": installed.id }))
-                        }
-                        Err(err) => responder.send(Err(err)),
-                    }
-                },
+            install_on_own_thread(
+                core,
+                vec![(install.ticket, pending, NewState::default())],
+                responder,
+                Answer::One,
             );
+            None
+        }
+        // Several offers after one review, in the order given: each new one
+        // starts on or off, on the toolbar or not, as the caller says (as it
+        // was in the browser it comes from, say). The answer is the list,
+        // with `installed: [{ticket, id}]` and `failed: [{ticket, code}]`.
+        "extensions.install_many" => {
+            #[derive(Deserialize)]
+            struct Many {
+                offers: Vec<ChosenOffer>,
+            }
+            #[derive(Deserialize)]
+            struct ChosenOffer {
+                ticket: String,
+                #[serde(default = "yes")]
+                enabled: bool,
+                #[serde(default = "yes")]
+                pinned: bool,
+            }
+            fn yes() -> bool {
+                true
+            }
+            let many = parse!(Many);
+            if many.offers.is_empty() || many.offers.len() > MAX_OFFERS {
+                return Some(Err(CmdError::invalid("no offers, or more than may wait")));
+            }
+            if core.extensions_held() {
+                return Some(Err(held_error()));
+            }
+            let mut chosen = Vec::new();
+            let mut gone = Vec::new();
+            for offer in many.offers {
+                match core.extension_pending.remove(&offer.ticket) {
+                    Some(pending) => {
+                        let state = NewState {
+                            enabled: offer.enabled,
+                            pinned: offer.pinned,
+                        };
+                        chosen.push((offer.ticket, pending, state));
+                    }
+                    None => gone.push(offer.ticket),
+                }
+            }
+            install_on_own_thread(core, chosen, responder, Answer::Many { gone });
             None
         }
         "extensions.set_enabled" => {

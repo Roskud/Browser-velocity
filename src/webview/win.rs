@@ -1352,6 +1352,7 @@ fn attach_downloads(
                     args.SetHandled(true)?;
                     sink.send(ViewEvent::Download(DownloadEvent::StorePackage {
                         id: package.id,
+                        store: package.store,
                     }));
                     return Ok(());
                 }

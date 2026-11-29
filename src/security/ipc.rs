@@ -252,6 +252,9 @@ const CAPABILITIES: &[(&str, &[Who])] = &[
         "extensions.remove",
         &[Who::Overlay, Who::Page(P::Extensions)],
     ),
+    // Several offers installed after one review (the extensions of another
+    // browser): only where every other install is said yes to.
+    ("extensions.install_many", &[Who::Page(P::Extensions)]),
     ("extensions.", &[Who::Page(P::Extensions)]),
     // --- error page ----------------------------------------------------------
     ("error.", &[Who::Page(P::Error)]),
@@ -356,6 +359,7 @@ mod tests {
         "migration.run",
         "extensions.list",
         "extensions.install",
+        "extensions.install_many",
         "extensions.fetch",
         "extensions.remove",
         "error.info",
@@ -474,6 +478,30 @@ mod tests {
         }
         // An extension's own page is anybody's: nothing.
         assert!(!is_allowed(Principal::Web, "extensions.popup"));
+    }
+
+    /// Several offers are installed after one review only where every
+    /// install is said yes to: settings (which will hand over the
+    /// extensions of another browser) cannot install them itself.
+    #[test]
+    fn installing_several_offers_is_the_extensions_pages_alone() {
+        let others = InternalPage::ALL
+            .into_iter()
+            .filter(|page| *page != InternalPage::Extensions)
+            .map(Principal::Page);
+        for principal in [Principal::Chrome, Principal::Overlay, Principal::Web]
+            .into_iter()
+            .chain(others)
+        {
+            assert!(
+                !is_allowed(principal, "extensions.install_many"),
+                "{principal:?}"
+            );
+        }
+        assert!(is_allowed(
+            Principal::Page(InternalPage::Extensions),
+            "extensions.install_many"
+        ));
     }
 
     #[test]

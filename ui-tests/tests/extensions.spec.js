@@ -14,6 +14,35 @@ const last = (page, cmd) => page.evaluate((cmd) => window.__mock.last(cmd), cmd)
 const count = (page, cmd) => page.evaluate((cmd) => window.__mock.count(cmd), cmd);
 const clone = (value) => JSON.parse(JSON.stringify(value));
 
+/**
+ * The host does not answer `cmds` until the test says so:
+ * `window.__answer(index, data)` answers the index-th held call.
+ */
+async function holdAnswers(page, cmds) {
+  await page.addInitScript((cmds) => {
+    const post = window.ipc.postMessage;
+    window.__held = [];
+    window.ipc.postMessage = (text) => {
+      const message = JSON.parse(text);
+      if (!cmds.includes(message.cmd)) return post(text);
+      window.__mock.token = message.t;
+      window.__mock.calls.push({ cmd: message.cmd, args: message.args });
+      window.__held.push(message);
+    };
+    window.__answer = (index, data) => {
+      const message = window.__held[index];
+      window["__vb_" + message.t]({ id: message.id, ok: true, data });
+    };
+  }, cmds);
+}
+
+/** A store's page asks for an extension, as the host tells the page. */
+const storePageAsks = (page, offer) =>
+  page.evaluate((offer) => {
+    window.__mock.fixtures["extensions.take_offer"] = offer;
+    window.__mock.emit("extensions.offer", null);
+  }, offer);
+
 test("the list says what each extension may do and offers what it can", async ({ page }) => {
   const errors = await open(page);
   const cards = page.locator(".ext-card");
@@ -165,7 +194,7 @@ test("failures say what happened: the store, the package, the engine", async ({ 
   list.running = false;
   const errors = await open(page, {
     "extensions.list": list,
-    "extensions.fetch": { __error: { code: "extension_not_in_store", message: "x" } },
+    "extensions.fetch": { __error: { code: "extension_not_in_chrome_web_store", message: "x" } },
     "extensions.upload_end": { __error: { code: "extension_bad_signature", message: "x" } },
   });
   // A plain sentence about an extension the engine did not take; its own
@@ -183,9 +212,10 @@ test("failures say what happened: the store, the package, the engine", async ({ 
   await page.locator('[data-action="from-store"]').click();
   await page.locator(".dialog input").fill("https://chromewebstore.google.com/detail/x/eimadpbcbfnmbkopoojfekhnkhdbieeh");
   await page.locator('.dialog [data-action="fetch"]').click();
-  await expect(page.locator(".dialog .notice.danger")).toContainText("The store has no such extension");
-  // Still open: the address can be corrected.
-  await expect(page.locator(".dialog input")).toBeVisible();
+  await expect(page.locator(".dialog .notice.danger")).toContainText("The Chrome Web Store has no such extension");
+  // Still open: the address can be corrected, and fetched again.
+  await expect(page.locator(".dialog input")).toBeEditable();
+  await expect(page.locator('.dialog [data-action="fetch"]')).toBeEnabled();
   await page.locator(".dialog").getByRole("button", { name: "Cancel" }).click();
 
   await page.locator('input[type="file"]').setInputFiles({ name: "bad.crx", mimeType: "application/octet-stream", buffer: Buffer.from("Cr24 not really") });
@@ -258,7 +288,8 @@ test("a recommended extension installs from the store in one click", async ({ pa
   await expect(vot).toContainText("Yandex and VOT project servers");
   expect(await count(page, "extensions.fetch")).toBe(0);
   await vot.locator('[data-action="install-recommended"]').click();
-  expect(await last(page, "extensions.fetch")).toEqual({ text: "dnioaagdjgpcokckfpokpndoblenmfcg" });
+  // From the store the recommended extensions are in.
+  expect(await last(page, "extensions.fetch")).toEqual({ text: "dnioaagdjgpcokckfpokpndoblenmfcg", store: "chrome_web_store" });
   // The usual offer dialog opens; nothing is installed until the user agrees.
   await expect(page.locator(".dialog")).toContainText("Dark Reader");
   await page.locator(".dialog").getByRole("button", { name: "Cancel" }).click();
@@ -267,22 +298,172 @@ test("a recommended extension installs from the store in one click", async ({ pa
 });
 
 test("an extension a store page asked for is offered like any other", async ({ page }) => {
-  // The page was opened for it: the offer is taken once, at the start.
-  const errors = await open(page, { "extensions.take_offer": { id: "dnioaagdjgpcokckfpokpndoblenmfcg" } });
-  await expect.poll(() => last(page, "extensions.fetch")).toEqual({ text: "dnioaagdjgpcokckfpokpndoblenmfcg" });
+  // The page was opened for it: the offer is taken once, at the start, from
+  // the store whose page asked.
+  const errors = await open(page, { "extensions.take_offer": { id: "dnioaagdjgpcokckfpokpndoblenmfcg", store: "chrome_web_store" } });
+  await expect.poll(() => last(page, "extensions.fetch")).toEqual({ text: "dnioaagdjgpcokckfpokpndoblenmfcg", store: "chrome_web_store" });
   await expect(page.locator(".dialog")).toContainText("Dark Reader");
   await page.locator(".dialog").getByRole("button", { name: "Cancel" }).click();
   expect(await count(page, "extensions.install")).toBe(0);
   expect(await count(page, "extensions.take_offer")).toBe(1);
 
-  // The page was already open: the host says there is an offer to take.
-  await page.evaluate(() => {
-    window.__mock.fixtures["extensions.take_offer"] = { id: "ddkjiahejlhfcafbddmgiahcphecmpfh" };
-    window.__mock.emit("extensions.offer", null);
-  });
-  await expect.poll(() => last(page, "extensions.fetch")).toEqual({ text: "ddkjiahejlhfcafbddmgiahcphecmpfh" });
+  // The page was already open: the host says there is an offer to take - a
+  // page of Edge Add-ons this time.
+  await storePageAsks(page, { id: "odfafepnkmbhccpbejgmiehpchacaeak", store: "edge_addons" });
+  await expect.poll(() => last(page, "extensions.fetch")).toEqual({ text: "odfafepnkmbhccpbejgmiehpchacaeak", store: "edge_addons" });
   await expect(page.locator(".dialog")).toBeVisible();
   expect(errors).toEqual([]);
+});
+
+test("an extension of Edge Add-ons is fetched from its link and says where it came from", async ({ page }) => {
+  const list = clone(extensionList);
+  list.extensions[1].source = "edge_addons";
+  list.extensions[1].origin = "crx";
+  const offer = { ...clone(extensionOffer), id: "odfafepnkmbhccpbejgmiehpchacaeak", name: "uBlock Origin", source: "edge_addons", plain_http: true };
+  const errors = await open(page, { "extensions.list": list, "extensions.fetch": offer }, "ru");
+  // The list names the store of each.
+  const cards = page.locator(".ext-card");
+  await cards.nth(0).locator('[data-action="details"]').click();
+  await cards.nth(1).locator('[data-action="details"]').click();
+  await expect(cards.nth(0).locator(".ext-meta")).toContainText("Chrome Web Store · ");
+  await expect(cards.nth(1).locator(".ext-meta")).toContainText("Microsoft Edge Add-ons · ");
+
+  // The dialog takes a link to either store.
+  await page.locator('[data-action="from-store"]').click();
+  await expect(page.locator(".dialog-head")).toHaveText("Расширение из магазина");
+  await expect(page.locator(".dialog .hint")).toContainText("Chrome Web Store или Microsoft Edge Add-ons");
+  const link = "https://microsoftedge.microsoft.com/addons/detail/ublock-origin/odfafepnkmbhccpbejgmiehpchacaeak";
+  await page.locator(".dialog input").fill(link);
+  await page.locator('.dialog [data-action="fetch"]').click();
+  expect(await last(page, "extensions.fetch")).toEqual({ text: link });
+  // The offer says which store it was found in, and that Microsoft handed
+  // the package out without encryption and how it was checked.
+  const dialog = page.locator(".dialog");
+  await expect(dialog.locator(".ext-meta")).toContainText("Microsoft Edge Add-ons · Файлов: 88");
+  await expect(dialog.locator(".notice.info")).toHaveText(
+    "Microsoft раздаёт этот пакет без шифрования, поэтому сеть или прокси по пути могут видеть, что загружается. Velocity проверил пакет: его контрольная сумма совпала с той, что магазин сообщил по защищённому соединению, а подпись подтверждает, что это то самое расширение."
+  );
+  await dialog.locator('[data-action="install"]').click();
+  expect(await last(page, "extensions.install")).toEqual({ ticket: "feedfacefeedfacefeedfacefeedface" });
+  expect(errors).toEqual([]);
+});
+
+test("a package that came over a secure connection, or from a file, says nothing about encryption", async ({ page }) => {
+  const fromFile = { ...clone(extensionOffer), source: "", origin: "zip", verified: false, plain_http: false };
+  const errors = await open(page, { "extensions.upload_end": fromFile });
+  await page.locator('[data-action="from-store"]').click();
+  await page.locator(".dialog input").fill("eimadpbcbfnmbkopoojfekhnkhdbieeh");
+  await page.locator('.dialog [data-action="fetch"]').click();
+  await expect(page.locator(".dialog .ext-meta")).toContainText("Chrome Web Store · Files: 88");
+  await expect(page.locator(".dialog .notice")).toHaveCount(0);
+  await page.locator(".dialog").getByRole("button", { name: "Cancel" }).click();
+  await page.locator('input[type="file"]').setInputFiles({ name: "notes.zip", mimeType: "application/zip", buffer: Buffer.from("PK zip") });
+  await expect(page.locator(".dialog .ext-meta")).toContainText("from a file · Files: 88");
+  await expect(page.locator(".dialog .notice.info")).toHaveCount(0);
+  await expect(page.locator(".dialog .notice.warn")).toContainText("The package has no signature");
+  expect(errors).toEqual([]);
+});
+
+test("what the stores do not have, and what cannot be fetched, is said in words that fit", async ({ page }) => {
+  const errors = await open(page, {}, "ru");
+  const cases = [
+    ["extension_other_store", "Расширения загружаются только из Chrome Web Store и Microsoft Edge Add-ons. Найдите это расширение там."],
+    ["extension_not_in_stores", "Расширения с таким идентификатором нет ни в Chrome Web Store, ни в Microsoft Edge Add-ons."],
+    ["extension_not_in_edge_addons", "В Microsoft Edge Add-ons нет этого расширения или его версии для этого браузера."],
+    ["extension_not_in_chrome_web_store", "В Chrome Web Store нет этого расширения или его версии для этого браузера."],
+    ["extension_bad_reference", "Это не адрес страницы расширения в Chrome Web Store или Microsoft Edge Add-ons и не идентификатор расширения."],
+    ["extension_store_answer", "Магазин ответил не так, как ожидалось, и пакет не загружен. Попробуйте позже."],
+    ["download_mismatch", "Загруженный пакет не совпал с контрольной суммой, которую сообщил магазин: он повреждён или подменён по пути. Расширение не установлено."],
+    ["download_not_secure", "Магазин направил загрузку на адрес без защищённого соединения. Такой адрес не используется, пакет не загружен."],
+  ];
+  await page.locator('[data-action="from-store"]').click();
+  for (const [code, text] of cases) {
+    await page.evaluate((code) => (window.__mock.fixtures["extensions.fetch"] = { __error: { code, message: "the host's own words" } }), code);
+    await page.locator(".dialog input").fill("odfafepnkmbhccpbejgmiehpchacaeak");
+    await page.locator('.dialog [data-action="fetch"]').click();
+    await expect(page.locator(".dialog .notice.danger")).toHaveText(text);
+  }
+  await expect(page.locator(".dialog")).not.toContainText("the host's own words");
+  expect(errors.filter((error) => !/extensions\.fetch/.test(error))).toEqual([]);
+});
+
+test("while the dialog fetches a package, a store page's offer waits and is taken after", async ({ page }) => {
+  const errors = collectErrors(page);
+  await installMockHost(page);
+  await holdAnswers(page, ["extensions.fetch"]);
+  await page.goto("/pages/extensions.html?theme=dark&lang=en");
+  await expect.poll(() => count(page, "extensions.take_offer")).toBe(1);
+  await page.locator('[data-action="from-store"]').click();
+  await page.locator(".dialog input").fill("https://chromewebstore.google.com/detail/dark-reader/eimadpbcbfnmbkopoojfekhnkhdbieeh");
+  await page.locator('.dialog [data-action="fetch"]').click();
+  await expect.poll(() => count(page, "extensions.fetch")).toBe(1);
+  // One package at a time: the buttons wait, the dialog shows the progress.
+  await expect(page.locator('[data-action="from-store"]')).toBeDisabled();
+  await expect(page.locator('[data-action="from-file"]')).toBeDisabled();
+  await expect(page.locator(".content > .ext-body > .ext-progress")).toHaveCount(0);
+  await expect(page.locator(".dialog .ext-progress")).toContainText("Fetching the package…");
+  // Nothing to press again meanwhile.
+  await expect(page.locator('.dialog [data-action="fetch"]')).toBeDisabled();
+  await expect(page.locator(".dialog input")).toBeDisabled();
+  // A store's page asks meanwhile: its offer is not taken (taking it would
+  // hand it over), and nothing else is fetched.
+  await storePageAsks(page, { id: "ddkjiahejlhfcafbddmgiahcphecmpfh", store: "chrome_web_store" });
+  await page.waitForTimeout(300);
+  expect(await count(page, "extensions.take_offer")).toBe(1);
+  expect(await count(page, "extensions.fetch")).toBe(1);
+
+  // The first one arrives and is decided; then the waiting one is taken.
+  await page.evaluate((offer) => window.__answer(0, offer), extensionOffer);
+  await expect(page.locator(".dialog-backdrop")).toHaveCount(1);
+  await expect(page.locator(".dialog .ext-name")).toHaveText("Dark Reader");
+  expect(await count(page, "extensions.take_offer")).toBe(1);
+  await page.locator(".dialog").getByRole("button", { name: "Cancel" }).click();
+  await expect.poll(() => count(page, "extensions.take_offer")).toBe(2);
+  await expect.poll(() => count(page, "extensions.fetch")).toBe(2);
+  expect(await last(page, "extensions.fetch")).toEqual({ text: "ddkjiahejlhfcafbddmgiahcphecmpfh", store: "chrome_web_store" });
+  await page.evaluate((offer) => window.__answer(1, { ...offer, ticket: "0123456789abcdef0123456789abcdef", name: "uBlock Origin Lite" }), extensionOffer);
+  await expect(page.locator(".dialog .ext-name")).toHaveText("uBlock Origin Lite");
+  await expect(page.locator(".dialog-backdrop")).toHaveCount(1);
+  await page.locator('.dialog [data-action="install"]').click();
+  expect(await last(page, "extensions.install")).toEqual({ ticket: "0123456789abcdef0123456789abcdef" });
+  expect(errors).toEqual([]);
+});
+
+test("while a file is read, a store page's offer is not consumed but taken after", async ({ page }) => {
+  const errors = collectErrors(page);
+  await installMockHost(page);
+  await holdAnswers(page, ["extensions.upload_end"]);
+  await page.goto("/pages/extensions.html?theme=dark&lang=en");
+  await expect.poll(() => count(page, "extensions.take_offer")).toBe(1);
+  await page.locator('input[type="file"]').setInputFiles({ name: "a.crx", mimeType: "application/octet-stream", buffer: Buffer.from("Cr24 bytes") });
+  await expect.poll(() => count(page, "extensions.upload_end")).toBe(1);
+  await storePageAsks(page, { id: "ddkjiahejlhfcafbddmgiahcphecmpfh", store: "chrome_web_store" });
+  await page.waitForTimeout(300);
+  expect(await count(page, "extensions.take_offer")).toBe(1);
+  // The list changed meanwhile too: it is read again once the work is done.
+  await page.evaluate(() => window.__mock.emit("extensions.changed", null));
+  await page.waitForTimeout(100);
+  expect(await count(page, "extensions.list")).toBe(1);
+
+  await page.evaluate((offer) => window.__answer(0, offer), extensionOffer);
+  await page.locator(".dialog").getByRole("button", { name: "Cancel" }).click();
+  await expect.poll(() => count(page, "extensions.take_offer")).toBe(2);
+  await expect.poll(() => last(page, "extensions.fetch")).toEqual({ text: "ddkjiahejlhfcafbddmgiahcphecmpfh", store: "chrome_web_store" });
+  await expect.poll(() => count(page, "extensions.list")).toBe(2);
+  await expect(page.locator(".dialog")).toContainText("Dark Reader");
+  expect(errors).toEqual([]);
+});
+
+test("a read the host could not start says so and lets the page go on", async ({ page }) => {
+  // What the host answers when no thread can be started for the work.
+  const errors = await open(page, { "extensions.upload_end": { __error: { code: "internal", message: "no thread could be started for the work" } } }, "ru");
+  await page.locator('input[type="file"]').setInputFiles({ name: "a.crx", mimeType: "application/octet-stream", buffer: Buffer.from("Cr24 bytes") });
+  await expect(page.locator(".page-toast")).toContainText("Не удалось выполнить действие. Попробуйте ещё раз.");
+  await expect(page.locator(".ext-progress")).toHaveCount(0);
+  await expect(page.locator('[data-action="from-file"]')).toBeEnabled();
+  await expect(page.locator('[data-action="from-store"]')).toBeEnabled();
+  await expect(page.locator(".page-toast")).not.toContainText("thread");
+  expect(errors.filter((error) => !/extensions\.upload_end/.test(error))).toEqual([]);
 });
 
 test("with no offer waiting, opening the page fetches nothing", async ({ page }) => {
@@ -359,7 +540,8 @@ test("with nothing installed the page says how to add one, in Russian too", asyn
   await expect(page.locator(".empty-state")).toContainText("Расширений нет");
   await expect(page.locator(".notice")).toContainText("Расширения работают только в Windows.");
   await expect(page.locator(".ext-footnote")).toContainText("Расширения, которые управляют прокси, не устанавливаются.");
-  await expect(page.locator('[data-action="from-store"]')).toContainText("Из Chrome Web Store");
+  await expect(page.locator('[data-action="from-store"]')).toContainText("Из магазина");
+  await expect(page.locator(".empty-state")).toContainText("из Chrome Web Store или Microsoft Edge Add-ons");
   expect(errors).toEqual([]);
 });
 

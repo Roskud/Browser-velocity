@@ -7,7 +7,9 @@
 //! current settings (a proxy, directly, or not at all).
 //!
 //! Only `https` addresses are fetched, and a redirect to anything else ends
-//! the fetch.
+//! the fetch. The one exception is a file whose SHA-256 the caller already
+//! has from a secure source ([`Pin`]): it may come over plain `http` from
+//! the hosts the pin names, and is accepted only if it has that hash.
 
 use std::{sync::Arc, time::Duration};
 
@@ -19,10 +21,46 @@ use super::{
 /// Redirects followed.
 const MAX_HOPS: usize = 5;
 
+/// What a fetched file must be, and where it may come from without
+/// encryption.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pin {
+    /// The SHA-256 the file must have, learnt over a secure connection.
+    pub sha256: [u8; 32],
+    /// Hosts whose names end in this (".example.com": its subdomains, not
+    /// the name itself) may be asked over plain `http`. `None` keeps every
+    /// hop on `https`: the hash is then checked on top of it.
+    pub plain_host_suffix: Option<&'static str>,
+}
+
+impl Pin {
+    /// May `host` be asked over plain `http`?
+    fn allows_plain(&self, host: &str) -> bool {
+        self.plain_host_suffix.is_some_and(|suffix| {
+            suffix.starts_with('.')
+                && host.len() > suffix.len()
+                && host.ends_with(suffix)
+                && !host.starts_with('.')
+        })
+    }
+}
+
+/// A file fetched under a [`Pin`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Downloaded {
+    pub body: Vec<u8>,
+    /// Some hop went over plain `http`, as the pin allowed: what came is
+    /// trusted for its hash alone, and whoever was on the way saw it.
+    pub plain: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum DownloadError {
     #[error("only https addresses are fetched")]
     NotSecure,
+    /// The file is not the one the pin names.
+    #[error("the file does not have the checksum it should have")]
+    Mismatch,
     /// The current settings do not let this host be reached.
     #[error("{0}")]
     Blocked(String),
@@ -45,6 +83,7 @@ impl DownloadError {
     pub fn code(&self) -> &'static str {
         match self {
             DownloadError::NotSecure => "download_not_secure",
+            DownloadError::Mismatch => "download_mismatch",
             DownloadError::Blocked(_) => "download_blocked",
             DownloadError::Connect(_) => "download_unreachable",
             DownloadError::Tls(_) => "download_tls",
@@ -58,7 +97,9 @@ impl DownloadError {
 
 /// How a host is reached: through a proxy, directly (`None`), or - `Err` -
 /// not at all, with the reason.
-pub type RouteFor<'a> = &'a (dyn Fn(&str) -> Result<Option<Arc<Upstream>>, String> + Send + Sync);
+pub type Route<'a> = dyn Fn(&str) -> Result<Option<Arc<Upstream>>, String> + Send + Sync + 'a;
+/// A [`Route`] borrowed for one fetch.
+pub type RouteFor<'a> = &'a Route<'a>;
 
 /// Fetches what is behind `address`: at most `limit` bytes, within
 /// `timeout` for the whole of it.
@@ -70,9 +111,90 @@ pub async fn download(
     limit: usize,
     timeout: Duration,
 ) -> Result<Vec<u8>, DownloadError> {
-    tokio::time::timeout(timeout, follow(address, route_for, tls, agent, limit))
+    tokio::time::timeout(timeout, follow(address, route_for, tls, agent, limit, None))
         .await
         .unwrap_or(Err(DownloadError::Timeout))
+        .map(|downloaded| downloaded.body)
+}
+
+/// Like [`download`], for a file that must have the hash `pin` names - and
+/// that may then come over plain `http` from the hosts the pin allows.
+pub async fn download_pinned(
+    address: &url::Url,
+    route_for: RouteFor<'_>,
+    tls: &TlsSettings,
+    agent: &str,
+    limit: usize,
+    timeout: Duration,
+    pin: &Pin,
+) -> Result<Downloaded, DownloadError> {
+    tokio::time::timeout(
+        timeout,
+        follow(address, route_for, tls, agent, limit, Some(pin)),
+    )
+    .await
+    .unwrap_or(Err(DownloadError::Timeout))
+}
+
+/// What fetches files for the browser itself: the routes the settings give
+/// each host, and how certificates are verified. Owned, so that a fetch of
+/// several steps can carry it from one to the next.
+#[derive(Clone)]
+pub struct Fetcher {
+    route_for: Arc<Route<'static>>,
+    tls: TlsSettings,
+}
+
+impl Fetcher {
+    pub fn new(
+        route_for: impl Fn(&str) -> Result<Option<Arc<Upstream>>, String> + Send + Sync + 'static,
+        tls: TlsSettings,
+    ) -> Fetcher {
+        Fetcher {
+            route_for: Arc::new(route_for),
+            tls,
+        }
+    }
+
+    /// [`download`] by this fetcher's routes.
+    pub async fn get(
+        &self,
+        address: &url::Url,
+        agent: &str,
+        limit: usize,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, DownloadError> {
+        download(
+            address,
+            self.route_for.as_ref(),
+            &self.tls,
+            agent,
+            limit,
+            timeout,
+        )
+        .await
+    }
+
+    /// [`download_pinned`] by this fetcher's routes.
+    pub async fn get_pinned(
+        &self,
+        address: &url::Url,
+        agent: &str,
+        limit: usize,
+        timeout: Duration,
+        pin: &Pin,
+    ) -> Result<Downloaded, DownloadError> {
+        download_pinned(
+            address,
+            self.route_for.as_ref(),
+            &self.tls,
+            agent,
+            limit,
+            timeout,
+            pin,
+        )
+        .await
+    }
 }
 
 async fn follow(
@@ -81,18 +203,29 @@ async fn follow(
     tls: &TlsSettings,
     agent: &str,
     limit: usize,
-) -> Result<Vec<u8>, DownloadError> {
+    pin: Option<&Pin>,
+) -> Result<Downloaded, DownloadError> {
     let options = ConnectOptions {
         connect_timeout: Duration::from_secs(15),
         handshake_timeout: Duration::from_secs(20),
     };
     let client = Client { agent, limit };
     let mut url = address.clone();
+    let mut plain = false;
     for _ in 0..=MAX_HOPS {
-        let host = match (url.scheme(), url.host_str()) {
-            ("https", Some(host)) => host.trim_matches(['[', ']']).to_string(),
+        // Every hop is judged on its own: a redirect from a host the pin
+        // allows leads nowhere else without encryption.
+        let host = match (url.scheme(), url.host()) {
+            ("https", Some(host)) => host.to_string(),
+            ("http", Some(url::Host::Domain(host)))
+                if pin.is_some_and(|pin| pin.allows_plain(host)) =>
+            {
+                plain = true;
+                host.to_string()
+            }
             _ => return Err(DownloadError::NotSecure),
         };
+        let host = host.trim_matches(['[', ']']).to_string();
         let route = route_for(&host).map_err(DownloadError::Blocked)?;
         let fetched = tester::fetch(route.as_deref(), &url, tls, &options, &client)
             .await
@@ -103,7 +236,18 @@ async fn follow(
                 tester::FetchError::BadUrl(_) => DownloadError::NotSecure,
             })?;
         match fetched.status {
-            200 => return Ok(fetched.body),
+            200 => {
+                if let Some(pin) = pin {
+                    let digest = ring::digest::digest(&ring::digest::SHA256, &fetched.body);
+                    if digest.as_ref() != pin.sha256.as_slice() {
+                        return Err(DownloadError::Mismatch);
+                    }
+                }
+                return Ok(Downloaded {
+                    body: fetched.body,
+                    plain,
+                });
+            }
             301 | 302 | 303 | 307 | 308 => {
                 url = fetched
                     .location
@@ -179,6 +323,255 @@ mod tests {
             .unwrap_err();
         assert_eq!(failure.code(), "download_tls");
         assert!(secure.requests().is_empty());
+    }
+
+    // ---- a file pinned by its hash -------------------------------------------
+
+    use crate::proxy::{
+        model::ProxyKind,
+        testkit::{tls_acceptor, MockProxy, ProxyBehavior, ServerHandle},
+        upstream::{read_head, MAX_HEAD_BYTES},
+    };
+    use tokio::io::AsyncWriteExt;
+
+    const SUFFIX: &str = ".dl.delivery.mp.microsoft.com";
+    const PLAIN_HOST: &str = "msedgeextensions.f.tlu.dl.delivery.mp.microsoft.com";
+    const SECURE_HOST: &str = "msedgeextensions.sf.tlu.dl.delivery.mp.microsoft.com";
+    /// The address of a file as Microsoft hands it out: signed, with
+    /// escapes in its query that must reach the server as they are.
+    const FILE: &str =
+        "/filestreamingservice/files/e7b68c5f?P1=1796583651&P2=404&P4=SFZf%2bmWg%3d%3d";
+
+    fn sha256(bytes: &[u8]) -> [u8; 32] {
+        ring::digest::digest(&ring::digest::SHA256, bytes)
+            .as_ref()
+            .try_into()
+            .unwrap()
+    }
+
+    /// The mock proxy as a route: real host names, loopback servers.
+    fn via(proxy: &MockProxy) -> Option<Arc<Upstream>> {
+        Some(Arc::new(Upstream {
+            id: 1,
+            name: "mock".into(),
+            kind: ProxyKind::Http,
+            host: "127.0.0.1".into(),
+            port: proxy.port(),
+            credentials: None,
+            vless: None,
+        }))
+    }
+
+    async fn mapped_to(port: u16) -> MockProxy {
+        MockProxy::http(ProxyBehavior {
+            map_all_to: Some(port),
+            ..ProxyBehavior::default()
+        })
+        .await
+    }
+
+    /// A server that answers every request with a redirect to `location`,
+    /// over TLS when given an acceptor.
+    async fn redirecting(
+        location: &'static str,
+        tls: Option<tokio_rustls::TlsAcceptor>,
+    ) -> ServerHandle {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let tls = tls.clone();
+                tokio::spawn(async move {
+                    let answer = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    match tls {
+                        Some(acceptor) => {
+                            if let Ok(mut stream) = acceptor.accept(stream).await {
+                                let _ = read_head(&mut stream, MAX_HEAD_BYTES).await;
+                                let _ = stream.write_all(answer.as_bytes()).await;
+                                let _ = stream.shutdown().await;
+                            }
+                        }
+                        None => {
+                            let mut stream = stream;
+                            let _ = read_head(&mut stream, MAX_HEAD_BYTES).await;
+                            let _ = stream.write_all(answer.as_bytes()).await;
+                            let _ = stream.shutdown().await;
+                        }
+                    }
+                });
+            }
+        });
+        ServerHandle::new(port, task)
+    }
+
+    #[tokio::test]
+    async fn a_pinned_file_may_come_over_plain_http_from_the_hosts_the_pin_names() {
+        let origin = HttpOrigin::start(OriginBehavior::text("the package")).await;
+        let proxy = mapped_to(origin.port()).await;
+        let route = via(&proxy);
+        let route_for =
+            move |_: &str| -> Result<Option<Arc<Upstream>>, String> { Ok(route.clone()) };
+        let tls = TlsSettings::with_roots(rustls::RootCertStore::empty()).unwrap();
+        let address = url::Url::parse(&format!("http://{PLAIN_HOST}{FILE}")).unwrap();
+        let pin = Pin {
+            sha256: sha256(b"the package"),
+            plain_host_suffix: Some(SUFFIX),
+        };
+        let fetched = download_pinned(&address, &route_for, &tls, "T", 1024, SECOND, &pin)
+            .await
+            .unwrap();
+        assert_eq!(
+            fetched,
+            Downloaded {
+                body: b"the package".to_vec(),
+                plain: true
+            }
+        );
+        // Through the proxy, as the settings route that host; the signed
+        // address reaches the server exactly as it was given.
+        assert_eq!(proxy.requests()[0].method, "GET");
+        assert_eq!(proxy.requests()[0].target, format!("{PLAIN_HOST}:80"));
+        assert_eq!(origin.requests()[0].path, FILE);
+
+        // Another file than the one pinned: refused, whatever came.
+        let older = Pin {
+            sha256: sha256(b"an older version"),
+            ..pin
+        };
+        let failure = download_pinned(&address, &route_for, &tls, "T", 1024, SECOND, &older)
+            .await
+            .unwrap_err();
+        assert_eq!(failure, DownloadError::Mismatch);
+        assert_eq!(failure.code(), "download_mismatch");
+
+        // Without a pin, or with one that keeps to https, nothing goes
+        // over plain http; nor to a host the pin does not name.
+        let asked = origin.requests().len();
+        assert_eq!(
+            download(&address, &route_for, &tls, "T", 1024, SECOND).await,
+            Err(DownloadError::NotSecure)
+        );
+        let secure_only = Pin {
+            plain_host_suffix: None,
+            ..pin
+        };
+        assert_eq!(
+            download_pinned(&address, &route_for, &tls, "T", 1024, SECOND, &secure_only).await,
+            Err(DownloadError::NotSecure)
+        );
+        for elsewhere in [
+            "http://dl.delivery.mp.microsoft.com/file",
+            "http://evil-dl.delivery.mp.microsoft.com/file",
+            "http://msedgeextensions.f.tlu.dl.delivery.mp.microsoft.com.evil.example/file",
+            "http://evil.example/msedgeextensions.f.tlu.dl.delivery.mp.microsoft.com/file",
+            "http://203.0.113.7/file",
+            "ftp://msedgeextensions.f.tlu.dl.delivery.mp.microsoft.com/file",
+        ] {
+            let address = url::Url::parse(elsewhere).unwrap();
+            assert_eq!(
+                download_pinned(&address, &route_for, &tls, "T", 1024, SECOND, &pin).await,
+                Err(DownloadError::NotSecure),
+                "{elsewhere}"
+            );
+        }
+        assert_eq!(origin.requests().len(), asked);
+    }
+
+    #[tokio::test]
+    async fn every_hop_of_a_redirect_is_judged_on_its_own() {
+        // https on the host with a certificate, redirecting to the same file
+        // over plain http; that host serves it.
+        let origin = HttpOrigin::start(OriginBehavior::text("the package")).await;
+        let (acceptor, roots) = tls_acceptor(SECURE_HOST);
+        let secure = redirecting(
+            "http://msedgeextensions.f.tlu.dl.delivery.mp.microsoft.com/filestreamingservice/files/x",
+            Some(acceptor),
+        )
+        .await;
+        // A plain host of the network that sends the fetch elsewhere.
+        let astray = redirecting("http://evil.example/package.crx", None).await;
+        let (to_secure, to_plain, to_astray, to_evil) = (
+            mapped_to(secure.port()).await,
+            mapped_to(origin.port()).await,
+            mapped_to(astray.port()).await,
+            mapped_to(origin.port()).await,
+        );
+        let routes: std::collections::HashMap<&str, Option<Arc<Upstream>>> = [
+            (SECURE_HOST, via(&to_secure)),
+            (PLAIN_HOST, via(&to_plain)),
+            ("astray.dl.delivery.mp.microsoft.com", via(&to_astray)),
+            ("evil.example", via(&to_evil)),
+        ]
+        .into();
+        let route_for = move |host: &str| -> Result<Option<Arc<Upstream>>, String> {
+            routes
+                .get(host)
+                .cloned()
+                .ok_or(format!("no route to {host}"))
+        };
+        let tls = TlsSettings::with_roots(roots).unwrap();
+        let pin = Pin {
+            sha256: sha256(b"the package"),
+            plain_host_suffix: Some(SUFFIX),
+        };
+
+        let start = url::Url::parse(&format!("https://{SECURE_HOST}/start")).unwrap();
+        assert_eq!(
+            download_pinned(&start, &route_for, &tls, "T", 1024, SECOND, &pin).await,
+            Ok(Downloaded {
+                body: b"the package".to_vec(),
+                plain: true
+            })
+        );
+        assert_eq!(origin.requests()[0].path, "/filestreamingservice/files/x");
+
+        // Kept to https, the same redirect ends the fetch.
+        let secure_only = Pin {
+            plain_host_suffix: None,
+            ..pin
+        };
+        assert_eq!(
+            download_pinned(&start, &route_for, &tls, "T", 1024, SECOND, &secure_only).await,
+            Err(DownloadError::NotSecure)
+        );
+        // A plain hop the pin allows leads nowhere else without encryption.
+        let astray_start =
+            url::Url::parse("http://astray.dl.delivery.mp.microsoft.com/file").unwrap();
+        assert_eq!(
+            download_pinned(&astray_start, &route_for, &tls, "T", 1024, SECOND, &pin).await,
+            Err(DownloadError::NotSecure)
+        );
+        assert_eq!(origin.requests().len(), 1);
+        assert!(to_evil.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_fetcher_carries_its_routes_and_certificates() {
+        let (origin, roots) =
+            HttpOrigin::start_tls(OriginBehavior::text("the file"), "localhost").await;
+        let fetcher = Fetcher::new(direct, TlsSettings::with_roots(roots).unwrap());
+        let address =
+            url::Url::parse(&format!("https://localhost:{}/file", origin.port())).unwrap();
+        assert_eq!(
+            fetcher.get(&address, "T", 1024, SECOND).await.unwrap(),
+            b"the file"
+        );
+        let pin = Pin {
+            sha256: sha256(b"the file"),
+            plain_host_suffix: None,
+        };
+        assert_eq!(
+            fetcher
+                .get_pinned(&address, "T", 1024, SECOND, &pin)
+                .await
+                .unwrap(),
+            Downloaded {
+                body: b"the file".to_vec(),
+                plain: false
+            }
+        );
     }
 
     #[tokio::test]

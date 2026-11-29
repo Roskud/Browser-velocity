@@ -1226,6 +1226,7 @@ fn attach_basic_downloads<'a>(
             {
                 started_sink.send(ViewEvent::Download(DownloadEvent::StorePackage {
                     id: package.id,
+                    store: package.store,
                 }));
                 return false;
             }

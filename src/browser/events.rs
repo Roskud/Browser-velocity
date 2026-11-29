@@ -739,7 +739,7 @@ impl BrowserWindow {
                 self.downloads.insert((view, key), (row, name));
                 core.queue(AppAction::DownloadsChanged);
             }
-            DownloadEvent::StorePackage { id } => {
+            DownloadEvent::StorePackage { id, store } => {
                 // Like any download, the navigation that started it ends
                 // here and the tab keeps its page.
                 if let Some(tab) = self.view_tabs.get(&view).copied() {
@@ -750,7 +750,11 @@ impl BrowserWindow {
                         meta.became_download = true;
                     }
                 }
-                self.offer_store_extension(core, id);
+                let offer = id.map(|id| crate::extensions::webstore::Reference {
+                    id,
+                    store: Some(store),
+                });
+                self.offer_store_extension(core, offer);
             }
             DownloadEvent::Progress {
                 key,
@@ -1231,12 +1235,16 @@ impl BrowserWindow {
         }
     }
 
-    /// Brings up the page of extensions to offer the extension a page of the
+    /// Brings up the page of extensions to offer the extension a page of a
     /// store asked for: the page takes the offer when it is ready, or now if
     /// it already is.
-    fn offer_store_extension(&mut self, core: &mut Core, id: Option<String>) {
-        if id.is_some() {
-            self.store_offer = id;
+    fn offer_store_extension(
+        &mut self,
+        core: &mut Core,
+        offer: Option<crate::extensions::webstore::Reference>,
+    ) {
+        if offer.is_some() {
+            self.store_offer = offer;
         }
         let display = InternalPage::Extensions.display_url();
         let open = self
