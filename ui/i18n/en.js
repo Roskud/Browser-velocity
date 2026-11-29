@@ -1198,7 +1198,7 @@ export default {
   "pv.data.exit.cookies": "cookies and site data",
   "pv.data.on_exit_none": "Nothing is cleared when Velocity closes.",
   "pv.data.open_settings": "Change in Settings",
-  "pv.perm.intro": "Sites you've allowed or blocked from using something.",
+  "pv.perm.intro": "Sites you've allowed or blocked.",
   "pv.perm.site": "Site",
   "pv.perm.what": "Permission",
   "pv.perm.decision": "Decision",
