@@ -3,6 +3,7 @@
 //! handlers exist with the GUI shell (`cfg(shell)`).
 
 pub mod commands;
+pub mod context_menu;
 pub mod layout;
 pub mod shortcuts;
 

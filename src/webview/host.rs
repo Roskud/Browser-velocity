@@ -1108,6 +1108,29 @@ impl ContentView {
         clear_profile_data_blocking(&self.webview, kinds, timeout);
     }
 
+    /// Presses and releases the right mouse button at a point of the page
+    /// (CSS pixels), through the engine's own input pipeline. Returns false
+    /// where the engine integration cannot do it. For the self-test.
+    pub fn synthetic_right_click(&self, x: f64, y: f64) -> bool {
+        #[cfg(windows)]
+        {
+            ["mousePressed", "mouseReleased"].iter().all(|kind| {
+                super::win::devtools_command(
+                    &self.webview,
+                    "Input.dispatchMouseEvent",
+                    &serde_json::json!({
+                        "type": kind, "x": x, "y": y, "button": "right", "clickCount": 1,
+                    }),
+                )
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (x, y);
+            false
+        }
+    }
+
     /// Clears what `origin` has stored besides cookies. Returns false where
     /// the engine integration cannot do it.
     pub fn clear_origin_storage(&self, origin: &str) -> bool {
@@ -1164,6 +1187,9 @@ impl ContentView {
     /// Completes a page context menu: `item` is the chosen engine command, or
     /// `None` when the menu was dismissed.
     pub fn select_context_menu_item(&self, request: u64, item: Option<i32>) {
+        #[cfg(windows)]
+        self.win.select_context_menu_item(request, item);
+        #[cfg(not(windows))]
         let _ = (request, item);
     }
 

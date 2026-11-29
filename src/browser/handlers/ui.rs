@@ -253,8 +253,12 @@ pub fn handle(
             #[derive(Deserialize)]
             struct Select {
                 request_id: u64,
+                /// An engine command...
                 #[serde(default)]
                 id: Option<i32>,
+                /// ...or one of the browser's own entries, by its index.
+                #[serde(default)]
+                custom: Option<usize>,
             }
             let select: Select = match args(raw) {
                 Ok(v) => v,
@@ -262,10 +266,7 @@ pub fn handle(
             };
             // Only the request the open popup was created for can be answered.
             if win.overlay_request() == Some(select.request_id) {
-                if let Some(view) = win.active_view() {
-                    view.select_context_menu_item(select.request_id, select.id);
-                }
-                win.close_overlay(core);
+                win.answer_page_menu(core, select.id, select.custom);
             }
             done()
         }

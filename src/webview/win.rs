@@ -395,11 +395,19 @@ fn read_stream(stream: &IStream, limit: usize) -> Option<Vec<u8>> {
 pub struct ContentExtras {
     downloads: Rc<RefCell<HashMap<u64, ICoreWebView2DownloadOperation>>>,
     permissions: Rc<RefCell<HashMap<u64, PendingPermission>>>,
+    menus: Rc<RefCell<HashMap<u64, PendingMenu>>>,
     pub(super) filters: Rc<RequestFilters>,
 }
 
 struct PendingPermission {
     args: ICoreWebView2PermissionRequestedEventArgs,
+    deferral: ICoreWebView2Deferral,
+}
+
+/// A page context menu the browser is showing in its own popup; the engine
+/// waits for the choice.
+struct PendingMenu {
+    args: ICoreWebView2ContextMenuRequestedEventArgs,
     deferral: ICoreWebView2Deferral,
 }
 
@@ -449,12 +457,34 @@ impl ContentExtras {
     }
 }
 
+impl ContentExtras {
+    /// Settles a page context menu: `item` is the engine command the user
+    /// chose, `None` when the menu was dismissed or the choice was one of
+    /// the browser's own entries.
+    pub fn select_context_menu_item(&self, request: u64, item: Option<i32>) {
+        let Some(pending) = self.menus.borrow_mut().remove(&request) else {
+            return;
+        };
+        // SAFETY: the args and deferral are kept alive by `pending`.
+        unsafe {
+            if let Some(id) = item {
+                log_failure("menu command", pending.args.SetSelectedCommandId(id));
+            }
+            log_failure("menu deferral", pending.deferral.Complete());
+        }
+    }
+}
+
 impl Drop for ContentExtras {
     fn drop(&mut self) {
         // Never leave the engine waiting on a deferral.
         let pending: Vec<u64> = self.permissions.borrow().keys().copied().collect();
         for request in pending {
             self.resolve_permission(request, Some(false));
+        }
+        let menus: Vec<u64> = self.menus.borrow().keys().copied().collect();
+        for request in menus {
+            self.select_context_menu_item(request, None);
         }
     }
 }
@@ -499,6 +529,7 @@ pub fn attach_content(
     let extras = ContentExtras {
         downloads: Rc::new(RefCell::new(HashMap::new())),
         permissions: Rc::new(RefCell::new(HashMap::new())),
+        menus: Rc::new(RefCell::new(HashMap::new())),
         filters: Rc::new(RequestFilters::new(webview)),
     };
     // Individual features degrade independently: an older runtime that lacks
@@ -533,6 +564,10 @@ pub fn attach_content(
         ),
     );
     log_failure("external protocols", attach_external(webview, sink.clone()));
+    log_failure(
+        "context menu",
+        attach_context_menu(webview, sink.clone(), extras.menus.clone()),
+    );
     log_failure(
         "content filter",
         attach_blocking(webview, blocking_shared, sink.clone()),
@@ -1004,6 +1039,115 @@ fn attach_external(webview: &WebView, sink: ViewSink) -> WinResult<()> {
     }
 }
 
+/// Hands page context menus to the browser's own popup.
+///
+/// The engine's menu is not drawn: its entries are read, the request is
+/// deferred, and the browser shows them - together with its own entries -
+/// in its popup. The choice comes back through
+/// [`ContentExtras::select_context_menu_item`].
+fn attach_context_menu(
+    webview: &WebView,
+    sink: ViewSink,
+    pending: Rc<RefCell<HashMap<u64, PendingMenu>>>,
+) -> WinResult<()> {
+    use crate::browser::context_menu::ContextTarget;
+    use crate::webview::events::ContextMenuItem;
+
+    let core = webview.webview().cast::<ICoreWebView2_11>()?;
+    let hwnd = webview.hwnd();
+    let next_request = Rc::new(Cell::new(1u64));
+    let mut token = 0i64;
+    // SAFETY: registering an event handler on a live WebView; the COM calls
+    // inside it are made on objects the engine passes to the handler.
+    unsafe {
+        core.add_ContextMenuRequested(
+            &ContextMenuRequestedEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else { return Ok(()) };
+                let collection = args.MenuItems()?;
+                let mut count = 0u32;
+                collection.Count(&mut count)?;
+                let mut items = Vec::with_capacity(count as usize);
+                for index in 0..count.min(64) {
+                    let item = collection.GetValueAtIndex(index)?;
+                    let mut kind = COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND;
+                    item.Kind(&mut kind)?;
+                    let mut id = 0i32;
+                    item.CommandId(&mut id)?;
+                    items.push(ContextMenuItem {
+                        id,
+                        name: com_string(|v| item.Name(v)),
+                        label: com_string(|v| item.Label(v)),
+                        kind: match kind {
+                            COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_CHECK_BOX => "check",
+                            COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_RADIO => "radio",
+                            COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR => "separator",
+                            COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SUBMENU => "submenu",
+                            _ => "command",
+                        }
+                        .to_string(),
+                        enabled: com_bool(|v| item.IsEnabled(v)),
+                        checked: com_bool(|v| item.IsChecked(v)),
+                        shortcut: com_string(|v| item.ShortcutKeyDescription(v)),
+                    });
+                }
+                let about = args.ContextMenuTarget()?;
+                let mut target_kind = COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_PAGE;
+                about.Kind(&mut target_kind)?;
+                let text =
+                    |has: bool, value: String| has.then_some(value).filter(|v| !v.is_empty());
+                let target = ContextTarget {
+                    link_url: text(
+                        com_bool(|v| about.HasLinkUri(v)),
+                        com_string(|v| about.LinkUri(v)),
+                    ),
+                    source_url: text(
+                        com_bool(|v| about.HasSourceUri(v)),
+                        com_string(|v| about.SourceUri(v)),
+                    ),
+                    is_image: target_kind == COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_IMAGE,
+                    selection: text(
+                        com_bool(|v| about.HasSelection(v)),
+                        com_string(|v| about.SelectionText(v)),
+                    ),
+                };
+                // Raw pixels from the view's corner; the browser lays out in
+                // logical pixels.
+                let mut point = windows::Win32::Foundation::POINT::default();
+                args.Location(&mut point)?;
+                let scale =
+                    f64::from(windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd).max(96)) / 96.0;
+                let deferral = args.GetDeferral()?;
+                args.SetHandled(true)?;
+                let request = next_request.get();
+                next_request.set(request + 1);
+                // One menu at a time: an earlier one that is still pending
+                // was abandoned.
+                let stale: Vec<PendingMenu> =
+                    pending.borrow_mut().drain().map(|(_, menu)| menu).collect();
+                for menu in stale {
+                    let _ = menu.deferral.Complete();
+                }
+                pending.borrow_mut().insert(
+                    request,
+                    PendingMenu {
+                        args: args.clone(),
+                        deferral,
+                    },
+                );
+                sink.send(ViewEvent::ContextMenu {
+                    request,
+                    x: f64::from(point.x) / scale,
+                    y: f64::from(point.y) / scale,
+                    items,
+                    target,
+                });
+                Ok(())
+            })),
+            &mut token,
+        )
+    }
+}
+
 /// Above this many blocked domains, one catch-all request filter is used
 /// instead of two patterns per domain.
 const MAX_DOMAIN_FILTERS: usize = 500;
@@ -1279,6 +1423,23 @@ pub fn clear_browsing_data(
         if let Some(done) = done.borrow_mut().take() {
             done(Err(err.to_string()));
         }
+    }
+}
+
+/// Sends a DevTools protocol command to the view. Returns whether it was
+/// issued. Used by the built-in self-test to produce input the way a user
+/// would (a synthetic right click).
+pub fn devtools_command(webview: &WebView, method: &str, params: &serde_json::Value) -> bool {
+    // SAFETY: plain method call on a live WebView.
+    unsafe {
+        webview
+            .webview()
+            .CallDevToolsProtocolMethod(
+                &HSTRING::from(method),
+                &HSTRING::from(params.to_string()),
+                &CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(()))),
+            )
+            .is_ok()
     }
 }
 

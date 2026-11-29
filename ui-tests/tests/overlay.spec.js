@@ -146,6 +146,46 @@ test("shield popup clears the data of the current site only", async ({ page }) =
   expect(await page.evaluate(() => window.__mock.last("privacy.clear_site"))).toEqual({ host: "www.rust-lang.org" });
 });
 
+test("page menu: the browser's entries and the engine's answer differently", async ({ page }) => {
+  const items = [
+    { kind: "item", label: "Open link in new tab", icon: "tab", hint: "", enabled: true, checked: null, id: null, custom: 0 },
+    { kind: "item", label: "Open link in private window", icon: "private", hint: "", enabled: true, checked: null, id: null, custom: 1 },
+    { kind: "title", label: "Open link through proxy", icon: "", hint: "", enabled: false, checked: null, id: null, custom: null },
+    { kind: "item", label: "Frankfurt 1", icon: "proxy", hint: "", enabled: true, checked: null, id: null, custom: 2 },
+    { kind: "separator", label: "", icon: "", hint: "", enabled: false, checked: null, id: null, custom: null },
+    { kind: "item", label: "Copy link", icon: "link", hint: "", enabled: true, checked: null, id: 50151, custom: null },
+    { kind: "item", label: "Check spelling", icon: "dot", hint: "", enabled: true, checked: true, id: 50200, custom: null },
+    { kind: "item", label: "Paste", icon: "copy", hint: "Ctrl+V", enabled: false, checked: null, id: 50102, custom: null },
+  ];
+  const errors = await openPopup(page, "page_menu", { request_id: 42, items });
+  await expect(page.locator(".menu-item")).toHaveCount(6);
+  await expect(page.locator(".menu-title")).toHaveText("Open link through proxy");
+  await expect(page.locator(".menu-sep")).toHaveCount(1);
+  await expect(page.locator(".menu-item", { hasText: "Paste" })).toBeDisabled();
+  await expect(page.locator(".menu-item", { hasText: "Paste" }).locator(".hint")).toHaveText("Ctrl+V");
+  await expect(page.locator(".menu-item", { hasText: "Check spelling" }).locator(".check-mark")).toHaveCount(1);
+
+  // One of the browser's own entries: answered by its index, no engine id.
+  await page.locator(".menu-item", { hasText: "Frankfurt 1" }).click();
+  expect(await page.evaluate(() => window.__mock.last("contextmenu.select"))).toEqual({ request_id: 42, custom: 2 });
+  expect(await page.evaluate(() => window.__mock.count("overlay.close"))).toBeGreaterThan(0);
+  expect(errors).toEqual([]);
+});
+
+test("page menu: an engine entry is answered with its command id", async ({ page }) => {
+  const items = [
+    { kind: "item", label: "Back", icon: "back", hint: "Alt+Left", enabled: true, checked: null, id: 33000, custom: null },
+    { kind: "item", label: '<img src=x onerror="window.__pwned=1">', icon: "dot", hint: "", enabled: true, checked: null, id: 33001, custom: null },
+  ];
+  await openPopup(page, "page_menu", { request_id: 7, items });
+  // A label is whatever the page's language pack or a spelling suggestion
+  // says: text, never markup.
+  await expect(page.locator(".menu-item").nth(1).locator(".label")).toHaveText('<img src=x onerror="window.__pwned=1">');
+  expect(await page.evaluate(() => window.__pwned)).toBeUndefined();
+  await page.locator(".menu-item", { hasText: "Back" }).click();
+  expect(await page.evaluate(() => window.__mock.last("contextmenu.select"))).toEqual({ request_id: 7, id: 33000 });
+});
+
 test("popup content from the host is text, not markup", async ({ page }) => {
   const hostile = '<img src=x onerror="window.__pwned=1">';
   const errors = await openPopup(

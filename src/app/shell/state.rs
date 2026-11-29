@@ -323,6 +323,21 @@ impl Core {
         SearchEngine::from_settings(&self.settings)
     }
 
+    /// What the page context menu depends on: language, search engine and
+    /// the proxies a link can be opened through (favorites first).
+    pub fn menu_config(&self) -> crate::browser::context_menu::MenuConfig {
+        let mut proxies: Vec<_> = self.proxy.profiles().iter().collect();
+        proxies.sort_by_key(|proxy| !proxy.favorite);
+        crate::browser::context_menu::MenuConfig {
+            language: self.language.clone(),
+            search_engine: self.search_engine().name,
+            proxies: proxies
+                .into_iter()
+                .map(|proxy| (proxy.id, proxy.name.clone()))
+                .collect(),
+        }
+    }
+
     pub fn download_dir(&self) -> PathBuf {
         if !self.settings.download_dir.is_empty() {
             return PathBuf::from(&self.settings.download_dir);

@@ -144,6 +144,8 @@ const COOKIE_NAME: &str = "velocity_selftest=";
 /// Suffix under which a request that carried the cookie is recorded.
 const WITH_COOKIE: &str = "+cookie";
 const COOKIE_PAGE: &str = "<!doctype html><html><head><title>Velocity Cookie Page</title></head><body>cookie</body></html>";
+/// A page that is one big link, so a click anywhere on it is on the link.
+const MENU_PAGE: &str = "<!doctype html><html><head><title>Velocity Menu Page</title></head><body><a href=\"/page2\" style=\"position:fixed;inset:0;display:block\">a link that fills the page</a></body></html>";
 const BLOCKED_HOST: &str = "tracker.localhost";
 const ALLOWED_HOST: &str = "allowed.localhost";
 const LATE_HOST: &str = "late.localhost";
@@ -218,6 +220,12 @@ fn serve(stream: TcpStream, internal_url: &str, port: u16, paths: &std::sync::Mu
             LISTED_PAGE.as_bytes().to_vec(),
         ),
         "/pixel" | "/ok" | "/late" | "/ok2" => ("200 OK", "image/gif", "", PIXEL.to_vec()),
+        "/menu-page" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            "",
+            MENU_PAGE.as_bytes().to_vec(),
+        ),
         "/cookie-main" | "/cookie-proxy" => (
             "200 OK",
             "text/html; charset=utf-8",
@@ -287,6 +295,11 @@ pub struct SelfTest {
     /// Start of the idle measurement: when, and the processor time used
     /// until then by the browser process and by the engine (ms).
     idle_start: Option<(Instant, u64, u64)>,
+    /// Progress of the page-menu step, what its menu looked like and how
+    /// often the page had been requested before the engine's refresh.
+    menu_phase: u8,
+    menu_shape: (usize, usize),
+    menu_reloads: usize,
     /// Progress of the content-filter step.
     blocking_phase: u8,
     /// Whether the first check of that step ran before the per-host
@@ -449,6 +462,11 @@ impl SelfTest {
                     run: step_prepared_view,
                 },
                 Step {
+                    name: "page_context_menu",
+                    timeout: second(40),
+                    run: step_page_menu,
+                },
+                Step {
                     name: "popup_document",
                     timeout: second(20),
                     run: step_overlay,
@@ -521,6 +539,9 @@ impl SelfTest {
             switch_last: None,
             prepared_phase: 0,
             idle_start: None,
+            menu_phase: 0,
+            menu_shape: (0, 0),
+            menu_reloads: 0,
             blocking_phase: 0,
             blocking_under_catch_all: false,
             clear_phase: 0,
@@ -990,6 +1011,131 @@ fn step_prepared_view(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             let (switch_avg, switch_max) = test.tab_switch_timing;
             Poll::Pass(format!(
                 "a new tab had its view after {prepared:.1} ms with the prepared view, {created:.1} ms when one had to be created; switching between two loaded tabs took {switch_avg:.1} ms on average (longest {switch_max:.1} ms)"
+            ))
+        }
+    }
+}
+
+/// The page context menu is the browser's own: a right click on a link
+/// opens it in the browser's popup with the engine's commands and the
+/// browser's entries; an engine command ("refresh") and a browser entry
+/// ("open link in new tab") both do what they say.
+fn step_page_menu(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    if !cfg!(windows) {
+        return Poll::Skip("the page context menu is wired for WebView2 only".into());
+    }
+    let url = test.server.url("/menu-page");
+    let link = test.server.url("/page2");
+    let Some(tab_id) = test.first_tab else {
+        return Poll::Fail("no tab".into());
+    };
+    let core = &mut app.core;
+    let Some(win) = app.windows.values_mut().next() else {
+        return Poll::Fail("no window".into());
+    };
+    if first {
+        test.menu_phase = 1;
+        test.tab_count = win.strip.len();
+        win.navigate_display(core, tab_id, &url, true, false);
+        return Poll::Pending;
+    }
+    let loaded = win
+        .strip
+        .get(tab_id)
+        .is_some_and(|tab| !tab.loading && tab.title == "Velocity Menu Page");
+    let click = |win: &BrowserWindow| {
+        win.view(tab_id)
+            .is_some_and(|view| view.synthetic_right_click(80.0, 80.0))
+    };
+    // The menu on screen: (number of own entries, number of rows).
+    let menu_open = |win: &BrowserWindow| {
+        (win.overlay_kind() == Some("page_menu"))
+            .then(|| win.page_menu())
+            .flatten()
+            .map(|menu| (menu.actions.len(), menu.rows.len()))
+    };
+    match test.menu_phase {
+        1 => {
+            if !loaded {
+                return Poll::Pending;
+            }
+            if !click(win) {
+                return Poll::Fail("the right click could not be sent".into());
+            }
+            test.menu_phase = 2;
+            Poll::Pending
+        }
+        // The menu is on screen: use the engine's "refresh".
+        2 => {
+            let Some((own, rows)) = menu_open(win) else {
+                return Poll::Pending;
+            };
+            let Some(menu) = win.page_menu() else {
+                return Poll::Pending;
+            };
+            if !matches!(
+                menu.actions.first(),
+                Some(crate::browser::context_menu::ContextAction::OpenInNewTab(target)) if *target == link
+            ) {
+                return Poll::Fail(format!(
+                    "the menu does not offer to open the link in a new tab ({own} own entries, {rows} rows)"
+                ));
+            }
+            let Some(reload) = menu
+                .rows
+                .iter()
+                .find(|row| row.icon == "reload" && row.enabled)
+                .and_then(|row| row.id)
+            else {
+                let labels: Vec<&str> = menu.rows.iter().map(|row| row.label.as_str()).collect();
+                return Poll::Fail(format!("no refresh entry among the engine's: {labels:?}"));
+            };
+            test.menu_shape = (own, rows);
+            test.menu_reloads = test.server.requests_for("/menu-page");
+            win.answer_page_menu(core, Some(reload), None);
+            test.menu_phase = 3;
+            Poll::Pending
+        }
+        // The engine carried out its command: the page was requested again.
+        3 => {
+            if test.server.requests_for("/menu-page") <= test.menu_reloads || !loaded {
+                return Poll::Pending;
+            }
+            if !click(win) {
+                return Poll::Fail("the second right click could not be sent".into());
+            }
+            test.menu_phase = 4;
+            Poll::Pending
+        }
+        // The menu again: this time one of the browser's own entries.
+        4 => {
+            if menu_open(win).is_none() {
+                return Poll::Pending;
+            }
+            win.answer_page_menu(core, None, Some(0));
+            test.menu_phase = 5;
+            Poll::Pending
+        }
+        _ => {
+            let Some(opened) = win
+                .strip
+                .tabs()
+                .iter()
+                .find(|tab| tab.id != tab_id && tab.url == link)
+                .map(|tab| (tab.id, tab.loading, tab.title.clone()))
+            else {
+                return Poll::Pending;
+            };
+            if opened.1 || opened.2 != "Velocity Test Page 2" {
+                return Poll::Pending;
+            }
+            if win.strip.active_id() != Some(tab_id) {
+                return Poll::Fail("the link was to open in a background tab".into());
+            }
+            win.close_tab(core, opened.0);
+            let (own, rows) = test.menu_shape;
+            Poll::Pass(format!(
+                "a right click on a link opened the browser's menu ({rows} rows, {own} of them the browser's own); the engine's refresh reloaded the page and \"open link in new tab\" opened it in a background tab"
             ))
         }
     }

@@ -200,19 +200,25 @@ const views = {
     ]);
   },
 
+  // The page's context menu. The host decides what is in it (its own
+  // entries first, then the web engine's); a row answers either with one of
+  // the host's entries (`custom`, an index) or with an engine command (`id`).
   async page_menu(data) {
+    const choose = (item) => () => {
+      const own = item.custom !== null && item.custom !== undefined;
+      send("contextmenu.select", own ? { request_id: data.request_id, custom: item.custom } : { request_id: data.request_id, id: item.id });
+      close();
+    };
     const items = (data.items || []).map((item) => {
       if (item.kind === "separator") return "-";
+      if (item.kind === "title") return { title: item.label };
       return {
         label: item.label,
-        hint: item.shortcut || "",
+        hint: item.hint || "",
         icon: item.icon || "dot",
-        checked: item.kind === "check" ? !!item.checked : undefined,
+        checked: item.checked === null || item.checked === undefined ? undefined : !!item.checked,
         disabled: item.enabled === false,
-        action: () => {
-          send("contextmenu.select", { request_id: data.request_id, id: item.id });
-          close();
-        },
+        action: choose(item),
       };
     });
     return menu(items);

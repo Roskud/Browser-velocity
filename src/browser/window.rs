@@ -51,6 +51,16 @@ pub struct WindowOptions {
     pub tabs: InitialTabs,
 }
 
+/// What the page context menu on screen can do besides the engine's own
+/// commands.
+pub struct PageMenuState {
+    pub request: u64,
+    pub tab: TabId,
+    pub actions: Vec<super::context_menu::ContextAction>,
+    /// The rows on screen.
+    pub rows: Vec<super::context_menu::MenuRow>,
+}
+
 /// How a URL opened from the UI is placed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -140,6 +150,9 @@ pub struct BrowserWindow {
     overlay_token: Option<String>,
     overlay_open: Option<OverlayOpen>,
     overlay_generation: u64,
+    /// The browser's own actions offered by the page menu that is open, and
+    /// the request and tab they belong to.
+    pub(super) page_menu: Option<PageMenuState>,
     pub strip: TabStrip,
     pub(crate) views: HashMap<TabId, ContentView>,
     pub(super) view_tabs: HashMap<ViewId, TabId>,
@@ -335,6 +348,7 @@ impl BrowserWindow {
             overlay_token: None,
             overlay_open: None,
             overlay_generation: 0,
+            page_menu: None,
             strip: TabStrip::new(),
             views: HashMap::new(),
             view_tabs: HashMap::new(),
@@ -1482,9 +1496,114 @@ impl BrowserWindow {
         self.overlay_open.as_ref().and_then(|o| o.request)
     }
 
+    /// Shows the page context menu for a request of tab `tab`.
+    pub(super) fn open_page_menu(
+        &mut self,
+        core: &mut Core,
+        tab: TabId,
+        request: u64,
+        at: (f64, f64),
+        menu: super::context_menu::PageMenu,
+    ) {
+        let top = self.chrome_height();
+        let data = json!({ "request_id": request, "items": menu.rows });
+        self.page_menu = Some(PageMenuState {
+            request,
+            tab,
+            actions: menu.actions,
+            rows: menu.rows,
+        });
+        self.open_overlay(
+            core,
+            "page_menu",
+            Rect::new(at.0, at.1 + top, 0.0, 0.0),
+            PopupAlign::Start,
+            data,
+            Some(request),
+        );
+    }
+
+    /// The page context menu on screen, if any.
+    pub fn page_menu(&self) -> Option<&PageMenuState> {
+        self.page_menu.as_ref()
+    }
+
+    /// Answers the page menu on screen the way the popup does: with an
+    /// engine command (`id`) or one of the browser's own entries (`custom`).
+    pub fn answer_page_menu(&mut self, core: &mut Core, id: Option<i32>, custom: Option<usize>) {
+        let Some(request) = self.page_menu.as_ref().map(|menu| menu.request) else {
+            return;
+        };
+        if self.overlay_request() != Some(request) {
+            return;
+        }
+        // The engine's part of the request is settled either way: with its
+        // command, or with none when the choice is one of the browser's own.
+        let engine_choice = id.filter(|_| custom.is_none());
+        if let Some(view) = self.active_view() {
+            view.select_context_menu_item(request, engine_choice);
+        }
+        self.close_overlay(core);
+        match custom {
+            Some(index) => self.run_page_menu_action(core, request, index),
+            None => self.page_menu = None,
+        }
+    }
+
+    /// Runs one of the browser's own page-menu actions. The action is looked
+    /// up by index in what the host itself put into the menu, so the popup
+    /// can only choose among what it was offered.
+    pub fn run_page_menu_action(&mut self, core: &mut Core, request: u64, index: usize) {
+        use super::context_menu::{is_web_url, ContextAction};
+        let Some(state) = self
+            .page_menu
+            .take()
+            .filter(|state| state.request == request)
+        else {
+            return;
+        };
+        let Some(action) = state.actions.into_iter().nth(index) else {
+            return;
+        };
+        let opener = Some(state.tab).filter(|tab| self.strip.get(*tab).is_some());
+        match action {
+            ContextAction::OpenInNewTab(url) if is_web_url(&url) => {
+                self.open_url(core, &url, Disposition::Background, opener);
+            }
+            ContextAction::OpenInPrivateWindow(url) if is_web_url(&url) => {
+                core.queue(AppAction::NewWindow {
+                    private: true,
+                    urls: vec![url],
+                });
+            }
+            ContextAction::OpenThroughProxy { url, proxy }
+                if is_web_url(&url) && core.proxy_exists(proxy) =>
+            {
+                let at = opener.map(InsertAt::AfterOpener).unwrap_or(InsertAt::End);
+                self.open_tab(core, &url, at, false, opener, &format!("proxy:{proxy}"));
+            }
+            ContextAction::Search(query) => {
+                let url = core.search_engine().search_url(&query);
+                let at = opener.map(InsertAt::AfterOpener).unwrap_or(InsertAt::End);
+                let context = self.context_of(opener);
+                self.open_tab(core, &url, at, true, opener, &context);
+            }
+            _ => {}
+        }
+    }
+
     /// Hides the popup. Returns what was open.
     pub fn close_overlay(&mut self, _core: &mut Core) -> Option<(String, Option<u64>)> {
         let open = self.overlay_open.take()?;
+        if open.kind == "page_menu" {
+            // The engine is waiting for the menu's outcome. If it was already
+            // answered this does nothing; otherwise the menu was dismissed.
+            if let (Some(request), Some(menu)) = (open.request, self.page_menu.as_ref()) {
+                if let Some(view) = self.views.get(&menu.tab) {
+                    view.select_context_menu_item(request, None);
+                }
+            }
+        }
         if let Some(overlay) = &self.overlay {
             overlay.set_visible(false);
         }

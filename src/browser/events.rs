@@ -7,7 +7,6 @@ use serde_json::json;
 use super::{
     commands::{next_zoom, Command},
     handlers,
-    layout::{PopupAlign, Rect},
     window::{BrowserWindow, Disposition, InfobarAction, ViewRole},
 };
 use crate::{
@@ -271,17 +270,18 @@ impl BrowserWindow {
                 x,
                 y,
                 items,
-                ..
+                target,
             } => {
-                let top = self.chrome_height();
-                self.open_overlay(
-                    core,
-                    "page_menu",
-                    Rect::new(x, y + top, 0.0, 0.0),
-                    PopupAlign::Start,
-                    json!({ "request_id": request, "items": items }),
-                    Some(request),
-                );
+                let menu = super::context_menu::build(&target, &core.menu_config(), &items);
+                if menu.rows.is_empty() || self.strip.active_id() != Some(id) {
+                    // Nothing to offer (or not the tab on screen): let the
+                    // engine go on without a choice.
+                    if let Some(view) = self.view(id) {
+                        view.select_context_menu_item(request, None);
+                    }
+                } else {
+                    self.open_page_menu(core, id, request, (x, y), menu);
+                }
             }
             ViewEvent::Blocked { .. } => {
                 if let Some(tab) = self.strip.get_mut(id) {
@@ -643,6 +643,7 @@ impl BrowserWindow {
     pub fn dismiss_overlay(&mut self, core: &mut Core) {
         if let Some((kind, request)) = self.close_overlay(core) {
             if kind == "page_menu" {
+                self.page_menu = None;
                 if let (Some(request), Some(view)) = (request, self.active_view()) {
                     view.select_context_menu_item(request, None);
                 }

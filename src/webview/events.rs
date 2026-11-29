@@ -36,6 +36,9 @@ pub enum DownloadEvent {
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct ContextMenuItem {
     pub id: i32,
+    /// The engine's stable name of the entry ("back", "copy", ...); empty
+    /// for separators.
+    pub name: String,
     pub label: String,
     /// "command", "check", "radio", "separator" or "submenu".
     pub kind: String,
@@ -126,11 +129,12 @@ pub enum ViewEvent {
     /// The user opened the context menu on the page.
     ContextMenu {
         request: u64,
+        /// Where, in logical pixels from the view's top-left corner.
         x: f64,
         y: f64,
         items: Vec<ContextMenuItem>,
-        link_url: String,
-        selection: String,
+        /// What was clicked (all of it supplied by the page).
+        target: crate::browser::context_menu::ContextTarget,
     },
     /// The content blocker stopped a request.
     Blocked {

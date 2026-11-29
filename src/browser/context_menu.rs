@@ -1,0 +1,670 @@
+//! The browser's own entries in a page's context menu.
+//!
+//! The web engine shows its menu (copy, save, print, inspect...). What it
+//! cannot know about is added here: tabs, private windows, proxies and the
+//! configured search engine. Which entries are offered is decided in this
+//! module so that it can be tested without an engine; the engine integration
+//! only turns the result into menu items.
+//!
+//! Everything in [`ContextTarget`] comes from the page that was clicked and
+//! is untrusted: addresses are offered only if they are plain web addresses
+//! of a sane length, and text is cut before it is shown or searched for.
+
+/// What the user chose.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ContextAction {
+    /// Open the address in a new tab next to the current one.
+    OpenInNewTab(String),
+    /// Open the address in a new private window.
+    OpenInPrivateWindow(String),
+    /// Open the address in a new tab bound to this proxy.
+    OpenThroughProxy { url: String, proxy: i64 },
+    /// Search the web for this text with the configured engine.
+    Search(String),
+}
+
+/// What was right-clicked, as the engine reports it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ContextTarget {
+    pub link_url: Option<String>,
+    /// Address of the image (or other media) under the pointer.
+    pub source_url: Option<String>,
+    pub is_image: bool,
+    pub selection: Option<String>,
+}
+
+/// What the menu depends on besides the target.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MenuConfig {
+    /// "en" or "ru".
+    pub language: String,
+    /// Name of the configured search engine.
+    pub search_engine: String,
+    /// Proxies a link can be opened through: (id, name).
+    pub proxies: Vec<(i64, String)>,
+}
+
+/// One entry to add to the menu. An entry with children is a submenu.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MenuEntry {
+    pub label: String,
+    pub action: Option<ContextAction>,
+    pub children: Vec<MenuEntry>,
+}
+
+/// Longest address a menu entry will act on.
+pub const MAX_URL_LEN: usize = 8192;
+/// Most proxies listed in the submenu.
+pub const MAX_PROXIES: usize = 12;
+/// Longest selection handed to the search engine.
+pub const MAX_QUERY_CHARS: usize = 1000;
+const LABEL_EXCERPT_CHARS: usize = 32;
+const PROXY_NAME_CHARS: usize = 40;
+
+/// Is this an address the menu may offer to open: `http` or `https`, no
+/// control characters, not absurdly long?
+pub fn is_web_url(url: &str) -> bool {
+    url.len() <= MAX_URL_LEN
+        && !url.chars().any(char::is_control)
+        && url::Url::parse(url).is_ok_and(|parsed| {
+            matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some()
+        })
+}
+
+fn excerpt(text: &str, max_chars: usize) -> String {
+    let mut out: String = text.chars().take(max_chars).collect();
+    if text.chars().count() > max_chars {
+        out.push('…');
+    }
+    out
+}
+
+/// Collapses whitespace (a selection can span lines) and trims.
+fn single_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+struct Labels {
+    new_tab: &'static str,
+    private_window: &'static str,
+    through_proxy: &'static str,
+    image_new_tab: &'static str,
+    /// `{engine}` and `{text}` are replaced.
+    search: &'static str,
+}
+
+fn labels(language: &str) -> Labels {
+    if language == "ru" {
+        Labels {
+            new_tab: "Открыть ссылку в новой вкладке",
+            private_window: "Открыть ссылку в приватном окне",
+            through_proxy: "Открыть ссылку через прокси",
+            image_new_tab: "Открыть изображение в новой вкладке",
+            search: "Искать в {engine}: «{text}»",
+        }
+    } else {
+        Labels {
+            new_tab: "Open link in new tab",
+            private_window: "Open link in private window",
+            through_proxy: "Open link through proxy",
+            image_new_tab: "Open image in new tab",
+            search: "Search {engine} for “{text}”",
+        }
+    }
+}
+
+fn entry(label: impl Into<String>, action: ContextAction) -> MenuEntry {
+    MenuEntry {
+        label: label.into(),
+        action: Some(action),
+        children: Vec::new(),
+    }
+}
+
+/// The entries to put at the top of the engine's menu for this target, in
+/// order. Empty when the browser has nothing to add.
+pub fn entries(target: &ContextTarget, config: &MenuConfig) -> Vec<MenuEntry> {
+    let text = labels(&config.language);
+    let mut out = Vec::new();
+    if let Some(url) = target.link_url.as_deref().filter(|url| is_web_url(url)) {
+        out.push(entry(text.new_tab, ContextAction::OpenInNewTab(url.into())));
+        out.push(entry(
+            text.private_window,
+            ContextAction::OpenInPrivateWindow(url.into()),
+        ));
+        let proxies: Vec<MenuEntry> = config
+            .proxies
+            .iter()
+            .take(MAX_PROXIES)
+            .map(|(id, name)| {
+                entry(
+                    excerpt(&single_line(name), PROXY_NAME_CHARS),
+                    ContextAction::OpenThroughProxy {
+                        url: url.into(),
+                        proxy: *id,
+                    },
+                )
+            })
+            .collect();
+        if !proxies.is_empty() {
+            out.push(MenuEntry {
+                label: text.through_proxy.into(),
+                action: None,
+                children: proxies,
+            });
+        }
+    }
+    if target.is_image {
+        // A linked image offers its link above; the image itself as well.
+        if let Some(url) = target.source_url.as_deref().filter(|url| is_web_url(url)) {
+            out.push(entry(
+                text.image_new_tab,
+                ContextAction::OpenInNewTab(url.into()),
+            ));
+        }
+    }
+    if let Some(selection) = target.selection.as_deref() {
+        let query = single_line(selection);
+        if !query.is_empty() {
+            let query: String = query.chars().take(MAX_QUERY_CHARS).collect();
+            let label = text
+                .search
+                .replace("{engine}", &single_line(&config.search_engine))
+                .replace("{text}", &excerpt(&query, LABEL_EXCERPT_CHARS));
+            out.push(entry(label, ContextAction::Search(query)));
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// The whole menu: the browser's entries and the engine's
+// ---------------------------------------------------------------------------
+
+use crate::webview::events::ContextMenuItem;
+
+/// One row of the page menu as the browser's popup shows it.
+#[derive(serde::Serialize, Clone, Debug, PartialEq)]
+pub struct MenuRow {
+    /// "item", "separator" or "title".
+    pub kind: &'static str,
+    pub label: String,
+    pub icon: &'static str,
+    /// Keyboard shortcut shown next to the label.
+    pub hint: String,
+    pub enabled: bool,
+    /// Present for entries that are switched on and off.
+    pub checked: Option<bool>,
+    /// The engine command this row selects, or...
+    pub id: Option<i32>,
+    /// ...the index of one of the browser's own actions.
+    pub custom: Option<usize>,
+}
+
+impl MenuRow {
+    fn separator() -> MenuRow {
+        MenuRow {
+            kind: "separator",
+            label: String::new(),
+            icon: "",
+            hint: String::new(),
+            enabled: false,
+            checked: None,
+            id: None,
+            custom: None,
+        }
+    }
+
+    fn title(label: String) -> MenuRow {
+        MenuRow {
+            kind: "title",
+            label,
+            ..MenuRow::separator()
+        }
+    }
+}
+
+/// The menu to show and the actions its `custom` rows stand for.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PageMenu {
+    pub rows: Vec<MenuRow>,
+    pub actions: Vec<ContextAction>,
+}
+
+/// Engine entries that are not shown: the browser has its own way of
+/// opening a link elsewhere, and the rest are features of another product
+/// (sharing, screenshots, QR codes) that would lead outside this browser.
+const HIDDEN_ENGINE_ITEMS: &[&str] = &[
+    "openLinkInNewWindow",
+    "share",
+    "webCapture",
+    "createQrCode",
+    "emoji",
+    "other",
+];
+
+/// Should an entry of the engine's menu (by its stable name) be shown?
+pub fn keep_engine_item(name: &str) -> bool {
+    !HIDDEN_ENGINE_ITEMS.contains(&name)
+}
+
+/// Icon (from the UI's icon set) for an engine entry.
+pub fn engine_item_icon(name: &str) -> &'static str {
+    match name {
+        "back" => "back",
+        "forward" => "forward",
+        "reload" => "reload",
+        "saveAs" | "saveLinkAs" | "saveImageAs" | "saveMediaAs" => "download",
+        "print" => "printer",
+        "copy" | "cut" | "paste" | "pasteAndMatchStyle" | "copyImage" | "copyVideoFrame" => "copy",
+        "copyLinkLocation" | "copyImageLocation" | "copyMediaLocation" => "link",
+        "inspectElement" => "code",
+        "selectAll" => "check",
+        _ => "dot",
+    }
+}
+
+/// Removes the keyboard-mnemonic marker from a native menu label
+/// ("&Back" -> "Back", "Save && close" -> "Save & close").
+pub fn strip_mnemonic(label: &str) -> String {
+    let mut out = String::with_capacity(label.len());
+    let mut chars = label.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '&' {
+            if chars.peek() == Some(&'&') {
+                chars.next();
+                out.push('&');
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    // Some locales put the mnemonic in parentheses at the end: "戻る(B)".
+    out.trim().to_string()
+}
+
+fn action_icon(action: &ContextAction) -> &'static str {
+    match action {
+        ContextAction::OpenInNewTab(_) => "tab",
+        ContextAction::OpenInPrivateWindow(_) => "private",
+        ContextAction::OpenThroughProxy { .. } => "proxy",
+        ContextAction::Search(_) => "search",
+    }
+}
+
+/// Builds the page menu: the browser's entries for this target first, then
+/// what the engine offers (without the entries the browser replaces).
+pub fn build(target: &ContextTarget, config: &MenuConfig, engine: &[ContextMenuItem]) -> PageMenu {
+    let mut menu = PageMenu::default();
+    let add_action = |menu: &mut PageMenu, label: String, action: ContextAction| {
+        menu.rows.push(MenuRow {
+            kind: "item",
+            label,
+            icon: action_icon(&action),
+            hint: String::new(),
+            enabled: true,
+            checked: None,
+            id: None,
+            custom: Some(menu.actions.len()),
+        });
+        menu.actions.push(action);
+    };
+    for entry in entries(target, config) {
+        match entry.action {
+            Some(action) => add_action(&mut menu, entry.label, action),
+            None => {
+                // A group: its title, then its entries.
+                menu.rows.push(MenuRow::title(entry.label));
+                for child in entry.children {
+                    if let Some(action) = child.action {
+                        add_action(&mut menu, child.label, action);
+                    }
+                }
+            }
+        }
+    }
+    let own = menu.rows.len();
+    let mut pending_separator = own > 0;
+    for item in engine {
+        match item.kind.as_str() {
+            "separator" => pending_separator = !menu.rows.is_empty(),
+            "command" | "check" | "radio" if keep_engine_item(&item.name) => {
+                if pending_separator && !menu.rows.is_empty() {
+                    menu.rows.push(MenuRow::separator());
+                }
+                pending_separator = false;
+                menu.rows.push(MenuRow {
+                    kind: "item",
+                    label: strip_mnemonic(&item.label),
+                    icon: engine_item_icon(&item.name),
+                    hint: item.shortcut.clone(),
+                    enabled: item.enabled,
+                    checked: (item.kind != "command").then_some(item.checked),
+                    id: Some(item.id),
+                    custom: None,
+                });
+            }
+            // Submenus and hidden entries are left out.
+            _ => {}
+        }
+    }
+    menu
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn engine_item(name: &str, label: &str, id: i32, kind: &str) -> ContextMenuItem {
+        ContextMenuItem {
+            id,
+            name: name.into(),
+            label: label.into(),
+            kind: kind.into(),
+            enabled: true,
+            checked: false,
+            shortcut: String::new(),
+        }
+    }
+
+    #[test]
+    fn the_menu_puts_the_browsers_entries_before_the_engines() {
+        let target = ContextTarget {
+            link_url: Some("https://example.com/".into()),
+            ..ContextTarget::default()
+        };
+        let engine = [
+            engine_item(
+                "openLinkInNewWindow",
+                "Open link in new &window",
+                1,
+                "command",
+            ),
+            engine_item("", "", 0, "separator"),
+            engine_item("saveLinkAs", "Save lin&k as", 2, "command"),
+            engine_item("copyLinkLocation", "C&opy link", 3, "command"),
+            engine_item("", "", 0, "separator"),
+            engine_item("share", "Share", 4, "command"),
+            engine_item("", "", 0, "separator"),
+            engine_item("inspectElement", "I&nspect", 5, "command"),
+        ];
+        let menu = build(&target, &config(), &engine);
+        let shape: Vec<String> = menu
+            .rows
+            .iter()
+            .map(|row| match row.kind {
+                "separator" => "---".to_string(),
+                "title" => format!("[{}]", row.label),
+                _ => row.label.clone(),
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                "Open link in new tab",
+                "Open link in private window",
+                "[Open link through proxy]",
+                "Frankfurt 1",
+                "Amsterdam",
+                "---",
+                "Save link as",
+                "Copy link",
+                "---",
+                "Inspect",
+            ]
+        );
+        // The browser's rows refer to actions, the engine's to command ids.
+        assert_eq!(menu.actions.len(), 4);
+        assert_eq!(menu.rows[0].custom, Some(0));
+        assert_eq!(menu.rows[4].custom, Some(3));
+        assert_eq!(
+            menu.actions[3],
+            ContextAction::OpenThroughProxy {
+                url: "https://example.com/".into(),
+                proxy: 8
+            }
+        );
+        let save = menu
+            .rows
+            .iter()
+            .find(|r| r.label == "Save link as")
+            .unwrap();
+        assert_eq!(
+            (save.id, save.custom, save.icon),
+            (Some(2), None, "download")
+        );
+    }
+
+    #[test]
+    fn a_plain_page_shows_the_engines_menu_without_stray_separators() {
+        let engine = [
+            engine_item("", "", 0, "separator"),
+            engine_item("back", "&Back", 10, "command"),
+            engine_item("reload", "&Refresh", 11, "command"),
+            engine_item("", "", 0, "separator"),
+            engine_item("", "", 0, "separator"),
+            engine_item("webCapture", "Screenshot", 12, "command"),
+            engine_item("spellcheck", "Check spelling", 13, "check"),
+            engine_item("moreTools", "More", 14, "submenu"),
+            engine_item("", "", 0, "separator"),
+        ];
+        let menu = build(&ContextTarget::default(), &config(), &engine);
+        let kinds: Vec<&str> = menu.rows.iter().map(|row| row.kind).collect();
+        assert_eq!(kinds, ["item", "item", "separator", "item"]);
+        assert!(menu.actions.is_empty());
+        assert_eq!(menu.rows[0].label, "Back");
+        assert_eq!(menu.rows[0].icon, "back");
+        // A toggle reports its state; a command has none.
+        assert_eq!(menu.rows[3].checked, Some(false));
+        assert_eq!(menu.rows[0].checked, None);
+    }
+
+    #[test]
+    fn mnemonic_markers_are_removed_from_labels() {
+        assert_eq!(strip_mnemonic("&Back"), "Back");
+        assert_eq!(strip_mnemonic("Save lin&k as"), "Save link as");
+        assert_eq!(strip_mnemonic("Cut && paste"), "Cut & paste");
+        assert_eq!(strip_mnemonic("Назад"), "Назад");
+        assert_eq!(strip_mnemonic(""), "");
+    }
+
+    fn config() -> MenuConfig {
+        MenuConfig {
+            language: "en".into(),
+            search_engine: "DuckDuckGo".into(),
+            proxies: vec![(7, "Frankfurt 1".into()), (8, "Amsterdam".into())],
+        }
+    }
+
+    fn labels_of(entries: &[MenuEntry]) -> Vec<&str> {
+        entries.iter().map(|e| e.label.as_str()).collect()
+    }
+
+    #[test]
+    fn nothing_is_added_to_a_plain_page_menu() {
+        assert!(entries(&ContextTarget::default(), &config()).is_empty());
+    }
+
+    #[test]
+    fn a_link_can_be_opened_in_a_tab_a_private_window_or_through_a_proxy() {
+        let target = ContextTarget {
+            link_url: Some("https://example.com/a?b=1".into()),
+            ..ContextTarget::default()
+        };
+        let menu = entries(&target, &config());
+        assert_eq!(
+            labels_of(&menu),
+            [
+                "Open link in new tab",
+                "Open link in private window",
+                "Open link through proxy"
+            ]
+        );
+        assert_eq!(
+            menu[0].action,
+            Some(ContextAction::OpenInNewTab(
+                "https://example.com/a?b=1".into()
+            ))
+        );
+        assert_eq!(
+            menu[1].action,
+            Some(ContextAction::OpenInPrivateWindow(
+                "https://example.com/a?b=1".into()
+            ))
+        );
+        // The submenu itself does nothing; its entries name the proxies.
+        assert_eq!(menu[2].action, None);
+        assert_eq!(labels_of(&menu[2].children), ["Frankfurt 1", "Amsterdam"]);
+        assert_eq!(
+            menu[2].children[1].action,
+            Some(ContextAction::OpenThroughProxy {
+                url: "https://example.com/a?b=1".into(),
+                proxy: 8
+            })
+        );
+    }
+
+    #[test]
+    fn without_proxies_there_is_no_proxy_submenu() {
+        let target = ContextTarget {
+            link_url: Some("http://example.com/".into()),
+            ..ContextTarget::default()
+        };
+        let mut config = config();
+        config.proxies.clear();
+        assert_eq!(entries(&target, &config).len(), 2);
+    }
+
+    #[test]
+    fn only_web_addresses_are_offered() {
+        for url in [
+            "javascript:alert(1)",
+            "file:///C:/Windows/win.ini",
+            "data:text/html,<script>1</script>",
+            "velocity://settings",
+            "https://velocity-internal.localhost\u{0}/",
+            "about:blank",
+            "mailto:someone@example.com",
+            "ms-settings:privacy",
+            "https://",
+            "not a url",
+            "",
+        ] {
+            let target = ContextTarget {
+                link_url: Some(url.into()),
+                source_url: Some(url.into()),
+                is_image: true,
+                ..ContextTarget::default()
+            };
+            assert!(entries(&target, &config()).is_empty(), "{url:?}");
+            assert!(!is_web_url(url), "{url:?}");
+        }
+        let long = format!("https://example.com/{}", "a".repeat(MAX_URL_LEN));
+        assert!(!is_web_url(&long));
+        assert!(is_web_url("https://пример.рф/страница"));
+    }
+
+    #[test]
+    fn an_image_offers_itself_and_a_linked_image_also_its_link() {
+        let image = ContextTarget {
+            source_url: Some("https://cdn.example/pic.png".into()),
+            is_image: true,
+            ..ContextTarget::default()
+        };
+        let menu = entries(&image, &config());
+        assert_eq!(labels_of(&menu), ["Open image in new tab"]);
+        assert_eq!(
+            menu[0].action,
+            Some(ContextAction::OpenInNewTab(
+                "https://cdn.example/pic.png".into()
+            ))
+        );
+        let linked = ContextTarget {
+            link_url: Some("https://example.com/".into()),
+            ..image.clone()
+        };
+        assert_eq!(entries(&linked, &config()).len(), 4);
+        // A media address that is not an image is left to the engine's menu.
+        let video = ContextTarget {
+            is_image: false,
+            ..image
+        };
+        assert!(entries(&video, &config()).is_empty());
+    }
+
+    #[test]
+    fn a_selection_is_searched_with_the_configured_engine() {
+        let target = ContextTarget {
+            selection: Some("  rust   borrow\nchecker ".into()),
+            ..ContextTarget::default()
+        };
+        let menu = entries(&target, &config());
+        assert_eq!(
+            labels_of(&menu),
+            ["Search DuckDuckGo for “rust borrow checker”"]
+        );
+        assert_eq!(
+            menu[0].action,
+            Some(ContextAction::Search("rust borrow checker".into()))
+        );
+        // Blank selections add nothing.
+        let blank = ContextTarget {
+            selection: Some(" \n\t ".into()),
+            ..ContextTarget::default()
+        };
+        assert!(entries(&blank, &config()).is_empty());
+    }
+
+    #[test]
+    fn long_text_is_cut_in_the_label_and_bounded_in_the_query() {
+        let target = ContextTarget {
+            selection: Some("слово ".repeat(600)),
+            ..ContextTarget::default()
+        };
+        let menu = entries(&target, &config());
+        assert!(menu[0].label.ends_with("…”"), "{}", menu[0].label);
+        assert!(menu[0].label.chars().count() < 80);
+        let Some(ContextAction::Search(query)) = &menu[0].action else {
+            panic!("a search entry");
+        };
+        assert_eq!(query.chars().count(), MAX_QUERY_CHARS);
+    }
+
+    #[test]
+    fn the_proxy_list_is_bounded_and_names_are_single_line() {
+        let mut config = config();
+        config.proxies = (1..=30)
+            .map(|id| (id, format!("proxy\n{id} {}", "x".repeat(80))))
+            .collect();
+        let target = ContextTarget {
+            link_url: Some("https://example.com/".into()),
+            ..ContextTarget::default()
+        };
+        let menu = entries(&target, &config);
+        let proxies = &menu[2].children;
+        assert_eq!(proxies.len(), MAX_PROXIES);
+        assert!(proxies
+            .iter()
+            .all(|p| !p.label.contains('\n') && p.label.chars().count() <= PROXY_NAME_CHARS + 1));
+    }
+
+    #[test]
+    fn russian_labels() {
+        let mut config = config();
+        config.language = "ru".into();
+        let target = ContextTarget {
+            link_url: Some("https://example.com/".into()),
+            selection: Some("прокси".into()),
+            ..ContextTarget::default()
+        };
+        assert_eq!(
+            labels_of(&entries(&target, &config)),
+            [
+                "Открыть ссылку в новой вкладке",
+                "Открыть ссылку в приватном окне",
+                "Открыть ссылку через прокси",
+                "Искать в DuckDuckGo: «прокси»",
+            ]
+        );
+    }
+}
