@@ -66,7 +66,7 @@ pub fn handle(
             return crate::migration::commands::handle(win, core, caller, command, raw, responder)
         }
         "extensions" => {
-            return crate::extensions::commands::handle(win, core, command, raw, responder)
+            return crate::extensions::commands::handle(win, core, caller, command, raw, responder)
         }
         "update" => return crate::update::commands::handle(win, core, command, raw, responder),
         _ => {}

@@ -566,6 +566,186 @@ body.overlay {
   font-size: var(--font-size-s);
 }
 
+/* ---- Extensions --------------------------------------------------------- */
+/* The menu of the puzzle button, like Edge's: a heading, a row for every
+ * extension that is turned on - its icon and name, then its pin and its
+ * other actions on the right - and the links at the foot. With many
+ * extensions only the list scrolls. */
+.ext-menu,
+.ext-one {
+  --inner-w: calc(var(--max-w, 800px) - 2px);
+  max-width: min(380px, var(--inner-w));
+}
+.ext-menu {
+  min-width: min(300px, var(--inner-w));
+}
+.ext-one {
+  min-width: min(250px, var(--inner-w));
+}
+.ext-menu > *,
+.ext-one > *,
+.ext-list > *,
+.ext-more > * {
+  flex: none;
+}
+.ext-menu > .menu-title {
+  padding: 4px 10px 8px;
+  color: var(--text-1);
+  font-size: var(--font-size-l);
+  font-weight: 600;
+}
+/* The links at the foot are as tall as the rows of the extensions. */
+.ext-menu > .menu-item {
+  height: 32px;
+}
+/* The name of one extension heads its menu; a long one is cut. */
+.ext-one > .menu-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ext-menu > .ext-list {
+  display: flex;
+  flex-direction: column;
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+}
+.ext-list > .empty {
+  padding: 14px 8px;
+}
+.ext-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 32px;
+  padding-right: 3px;
+  border-radius: 7px;
+}
+/* The whole row lights up, under the pointer or the keyboard. */
+.ext-row:hover,
+.ext-row:has(> .ext-open.selected) {
+  background: var(--bg-3);
+}
+.ext-row > .ext-open {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 100%;
+  background: transparent;
+}
+.ext-open .hint {
+  flex: none;
+  margin-left: 12px;
+}
+.ext-open .hint.problem {
+  color: var(--warn);
+}
+.ext-row > .icon-btn {
+  flex: none;
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  color: var(--text-3);
+}
+/* Pinned: a filled pin in the accent colour, as in other browsers. */
+.ext-row > .ext-pin-toggle.active {
+  background: transparent;
+  color: var(--accent);
+}
+.ext-pin-toggle.active .icon {
+  fill: currentColor;
+}
+.ext-row > .icon-btn:hover,
+.ext-row > .ext-more-toggle.active {
+  background: var(--bg-4);
+  color: var(--text-1);
+}
+.ext-row > .ext-pin-toggle.active:hover {
+  color: var(--accent);
+}
+/* The other actions of one extension, or the question before removing it,
+ * under its row and in line with its name (the row's padding, icon and
+ * gap: 10 + 16 + 10). */
+.ext-more,
+.ext-confirm {
+  margin: 2px 0 6px 36px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-m);
+}
+.ext-more {
+  display: flex;
+  flex-direction: column;
+  padding: 4px;
+}
+.ext-more .menu-item {
+  height: 28px;
+}
+.ext-confirm {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px 12px;
+}
+/* In the menu of one extension the question takes the place of its rows. */
+.ext-one > .ext-confirm {
+  margin: 2px 4px 4px;
+}
+/* Running text wraps instead of widening the menu. */
+.ext-confirm .text {
+  width: 0;
+  min-width: 100%;
+  font-size: var(--font-size-s);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.ext-confirm .text.failed {
+  color: var(--danger);
+}
+.ext-confirm-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+}
+/* Why extensions do not run here: one note under the heading. */
+.ext-notes {
+  padding: 0 0 6px;
+}
+.ext-notes:empty {
+  display: none;
+}
+.ext-note {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  align-items: start;
+  gap: 8px;
+  width: 0;
+  min-width: 100%;
+  padding: 8px 10px;
+  border-radius: var(--radius-s);
+  background: var(--bg-3);
+  color: var(--text-2);
+  font-size: var(--font-size-s);
+  line-height: 1.45;
+}
+.ext-note .icon {
+  width: 14px;
+  height: 14px;
+  margin-top: 1px;
+  color: var(--accent);
+}
+.ext-note.warn {
+  background: var(--warn-soft);
+  color: var(--text-1);
+}
+.ext-note.warn .icon {
+  color: var(--warn);
+}
+.ext-note .btn {
+  grid-column: 2;
+  justify-self: start;
+}
+
 /* Profile switcher */
 .avatar {
   display: inline-flex;

@@ -90,7 +90,7 @@ pub enum Family {
 }
 
 /// A profile of another browser that data can be taken from.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Source {
     pub family: Family,
     /// The browser's name as it is listed ("Google Chrome").
@@ -115,6 +115,12 @@ pub struct Source {
     /// The database the cookies (the sites the user is signed in to) are
     /// read from, if the profile has one.
     pub cookies: Option<PathBuf>,
+    /// The browser encrypts its cookies with a key only it can use: little
+    /// or nothing of them can be imported, and the user is told before.
+    pub cookies_app_bound: bool,
+    /// When the profile was last used, in seconds since 1970 (0: unknown):
+    /// the one used last is offered first.
+    pub last_used: f64,
     /// The browser's `Local State`, which holds the key its cookies are
     /// encrypted with (the Chromium family).
     pub local_state: Option<PathBuf>,
@@ -217,8 +223,10 @@ impl std::fmt::Display for Part {
     }
 }
 
-/// Why nothing was imported. An import is all or nothing: when it fails,
-/// Velocity's bookmarks and history are as they were.
+/// Why a part of an import did not happen; when every part chosen failed,
+/// why the import did not. Each part is read and written on its own: one
+/// that fails does not hold back the others, and what fails leaves
+/// Velocity's bookmarks and history as they were.
 #[derive(Debug, thiserror::Error)]
 pub enum ImportError {
     #[error("nothing was chosen to import")]
@@ -227,6 +235,12 @@ pub enum ImportError {
     Missing(Part),
     #[error("the other browser's {0} file could not be read ({1})")]
     Unreadable(Part, std::io::ErrorKind),
+    #[error(
+        "the other browser keeps its {0} file locked: it is running, perhaps in the background"
+    )]
+    Locked(Part),
+    #[error("Velocity could not make its copy of the other browser's file ({0})")]
+    Scratch(std::io::ErrorKind),
     #[error("the other browser's {0} file is larger than an import takes")]
     TooLarge(Part),
     #[error("the other browser's {0} file is damaged or in a format this version does not know")]
@@ -246,6 +260,10 @@ impl ImportError {
             ImportError::Unreadable(Part::Bookmarks, _) => "migration_bookmarks_unreadable",
             ImportError::Unreadable(Part::History, _) => "migration_history_unreadable",
             ImportError::Unreadable(Part::Cookies, _) => "migration_cookies_unreadable",
+            ImportError::Locked(Part::Bookmarks) => "migration_bookmarks_locked",
+            ImportError::Locked(Part::History) => "migration_history_locked",
+            ImportError::Locked(Part::Cookies) => "migration_cookies_locked",
+            ImportError::Scratch(_) => "migration_scratch",
             ImportError::TooLarge(Part::Bookmarks) => "migration_bookmarks_too_large",
             ImportError::TooLarge(Part::History) => "migration_history_too_large",
             ImportError::TooLarge(Part::Cookies) => "migration_cookies_too_large",
@@ -326,6 +344,9 @@ pub struct BookmarkReport {
     pub skipped: usize,
     /// The profile had more than [`MAX_BOOKMARK_ITEMS`]; the rest was left.
     pub truncated: bool,
+    /// Why the bookmarks were not imported, as a code the page has words
+    /// for. The other parts are not held back by it.
+    pub error: Option<String>,
     /// The folder "Imported from ..." that was created, if one was needed:
     /// no empty folder is left behind.
     pub folder_id: Option<i64>,
@@ -347,6 +368,8 @@ pub struct HistoryReport {
     /// left.
     pub truncated: bool,
     pub limit: usize,
+    /// Why the history was not imported (see [`BookmarkReport::error`]).
+    pub error: Option<String>,
 }
 
 /// A bookmark or a folder read from another browser: checked, clipped and
@@ -583,9 +606,10 @@ pub struct Gathered {
     short: &'static str,
     profile: String,
     sole: bool,
-    marks: Option<BookmarkSet>,
-    pages: Option<HistorySet>,
-    /// The cookies, or why none were read: they do not hold back the rest.
+    /// Each part asked for, or why it was not read: one part does not hold
+    /// back another.
+    marks: Option<Result<BookmarkSet, ImportError>>,
+    pages: Option<Result<HistorySet, ImportError>>,
     cookies: Option<Result<CookieSet, ImportError>>,
 }
 
@@ -612,29 +636,45 @@ pub fn gather(
     if !options.bookmarks && !options.history && !options.cookies {
         return Err(ImportError::NothingChosen);
     }
-    if options.bookmarks && source.bookmarks.is_none() {
-        return Err(ImportError::Missing(Part::Bookmarks));
-    }
-    if options.history && source.history.is_none() {
-        return Err(ImportError::Missing(Part::History));
-    }
-    if options.cookies && source.cookies.is_none() {
-        return Err(ImportError::Missing(Part::Cookies));
-    }
     // What a run that was cut short may have left.
     remove_leftover_copies(own_dir);
-    let (marks, pages) = read_source(source, options, own_dir, language)?;
-    let cookies = options
-        .cookies
-        .then(|| read_cookies(source, own_dir))
-        .map(|read| {
-            read.inspect_err(|err| {
-                tracing::info!(
-                    code = err.code(),
-                    "the other browser's cookies were not read"
-                )
-            })
-        });
+    let (marks, pages) = read_source(source, options, own_dir, language);
+    let cookies = options.cookies.then(|| read_cookies(source, own_dir));
+    for (part, failed) in [
+        (
+            Part::Bookmarks,
+            marks.as_ref().and_then(|read| read.as_ref().err()),
+        ),
+        (
+            Part::History,
+            pages.as_ref().and_then(|read| read.as_ref().err()),
+        ),
+        (
+            Part::Cookies,
+            cookies.as_ref().and_then(|read| read.as_ref().err()),
+        ),
+    ] {
+        if let Some(err) = failed {
+            tracing::info!(%part, code = err.code(), %err, "a part of the import was not read");
+        }
+    }
+    // Only when nothing at all could be read does the import fail as a
+    // whole; otherwise the report says what failed, part by part.
+    let all_failed = [
+        marks.as_ref().map(Result::is_err),
+        pages.as_ref().map(Result::is_err),
+        cookies.as_ref().map(Result::is_err),
+    ]
+    .into_iter()
+    .flatten()
+    .all(|failed| failed);
+    if all_failed {
+        let first = marks
+            .and_then(Result::err)
+            .or_else(|| pages.and_then(Result::err))
+            .or_else(|| cookies.and_then(Result::err));
+        return Err(first.unwrap_or(ImportError::NothingChosen));
+    }
     Ok(Gathered {
         browser: source.browser,
         short: source.short,
@@ -656,15 +696,24 @@ pub fn write(
     let now = now_ms();
     let tx = conn.transaction()?;
     let bookmarks = match gathered.marks {
-        Some(set) => {
+        Some(Ok(set)) => {
             let profile = (!gathered.sole).then_some(gathered.profile.as_str());
             let title = folder_title(language, gathered.short, profile);
             Some(write_bookmarks(&tx, &title, set, language)?)
         }
+        Some(Err(err)) => Some(BookmarkReport {
+            error: Some(err.code().to_string()),
+            ..BookmarkReport::default()
+        }),
         None => None,
     };
     let history = match gathered.pages {
-        Some(set) => Some(merge_history(&tx, set, now)?),
+        Some(Ok(set)) => Some(merge_history(&tx, set, now)?),
+        Some(Err(err)) => Some(HistoryReport {
+            error: Some(err.code().to_string()),
+            limit: HISTORY_LIMIT,
+            ..HistoryReport::default()
+        }),
         None => None,
     };
     tx.commit()?;
@@ -722,63 +771,112 @@ pub fn run_import(
     write(conn, gathered, language)
 }
 
-/// Everything the import wants from the other browser, read into memory.
-/// When this returns, that browser's files are not needed any more and the
-/// copy of its database is gone.
+/// How many times a database copy that reads as damaged is taken again: the
+/// other browser may have been writing while it was copied.
+const READ_ATTEMPTS: u32 = 3;
+const READ_PAUSE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Reads from a copy of the database at `file`, taking the copy again when
+/// it reads as damaged.
+fn read_copy<T>(
+    file: &Path,
+    own_dir: &Path,
+    part: Part,
+    read: impl Fn(&Connection) -> Result<T, Unusable>,
+) -> Result<T, ImportError> {
+    let mut attempt = 1;
+    loop {
+        let outcome = files::Snapshot::take(file, own_dir)
+            .map_err(|err| err.for_part(part))
+            .and_then(|copy| {
+                read(copy.conn()).map_err(|err| {
+                    tracing::debug!(reason = %err.0, %part, "another browser's database cannot be used");
+                    ImportError::Malformed(part)
+                })
+            });
+        match outcome {
+            Err(ImportError::Malformed(_)) if attempt < READ_ATTEMPTS => {
+                tracing::debug!(attempt, %part, "the copy read as damaged; copying again");
+                attempt += 1;
+                std::thread::sleep(READ_PAUSE);
+            }
+            outcome => return outcome,
+        }
+    }
+}
+
+/// Everything the import wants from the other browser, read into memory,
+/// part by part: each part asked for, or why it could not be read. When
+/// this returns, that browser's files are not needed any more and the
+/// copies of its databases are gone.
+#[allow(clippy::type_complexity)]
 fn read_source(
     source: &Source,
     options: Options,
     own_dir: &Path,
     language: Language,
-) -> Result<(Option<BookmarkSet>, Option<HistorySet>), ImportError> {
-    let unusable = |part: Part| {
-        move |err: Unusable| {
-            tracing::debug!(reason = %err.0, %part, "another browser's database cannot be used");
-            ImportError::Malformed(part)
-        }
+) -> (
+    Option<Result<BookmarkSet, ImportError>>,
+    Option<Result<HistorySet, ImportError>>,
+) {
+    let wanted = |file: &Option<PathBuf>, wanted: bool, part: Part| {
+        wanted.then(|| file.clone().ok_or(ImportError::Missing(part)))
     };
-    let wanted = |file: &Option<PathBuf>, wanted: bool| file.clone().filter(|_| wanted);
-    let bookmarks_file = wanted(&source.bookmarks, options.bookmarks);
-    let history_file = wanted(&source.history, options.history);
+    let bookmarks_file = wanted(&source.bookmarks, options.bookmarks, Part::Bookmarks);
+    let history_file = wanted(&source.history, options.history, Part::History);
     match source.family {
         Family::Chromium => {
-            let marks = match bookmarks_file {
-                Some(file) => Some(chromium::read_bookmarks(&file, language)?),
-                None => None,
-            };
-            let pages = match history_file {
-                Some(file) => {
-                    let copy = files::Snapshot::take(&file, own_dir)
-                        .map_err(|err| err.for_part(Part::History))?;
-                    Some(chromium::read_history(copy.conn()).map_err(unusable(Part::History))?)
-                }
-                None => None,
-            };
-            Ok((marks, pages))
+            let marks = bookmarks_file
+                .map(|file| file.and_then(|file| chromium::read_bookmarks(&file, language)));
+            let pages = history_file.map(|file| {
+                file.and_then(|file| {
+                    read_copy(&file, own_dir, Part::History, chromium::read_history)
+                })
+            });
+            (marks, pages)
         }
         Family::Firefox => {
             // Bookmarks and history are in the same database: one copy
             // serves both.
-            let (file, part) = match (&bookmarks_file, &history_file) {
-                (Some(file), _) => (file, Part::Bookmarks),
-                (None, Some(file)) => (file, Part::History),
-                (None, None) => return Ok((None, None)),
-            };
-            let copy = files::Snapshot::take(file, own_dir).map_err(|err| err.for_part(part))?;
-            let marks = match bookmarks_file {
-                Some(_) => Some(
-                    firefox::read_bookmarks(copy.conn(), language)
-                        .map_err(unusable(Part::Bookmarks))?,
-                ),
-                None => None,
-            };
-            let pages = match history_file {
-                Some(_) => {
-                    Some(firefox::read_history(copy.conn()).map_err(unusable(Part::History))?)
+            let file = match (&bookmarks_file, &history_file) {
+                (Some(Ok(file)), _) | (_, Some(Ok(file))) => file.clone(),
+                _ => {
+                    return (
+                        bookmarks_file.map(|file| file.map(|_| BookmarkSet::default())),
+                        history_file.map(|file| file.map(|_| HistorySet::default())),
+                    )
                 }
-                None => None,
             };
-            Ok((marks, pages))
+            let read = read_copy(&file, own_dir, Part::History, |conn| {
+                let marks = options
+                    .bookmarks
+                    .then(|| firefox::read_bookmarks(conn, language))
+                    .transpose()?;
+                let pages = options
+                    .history
+                    .then(|| firefox::read_history(conn))
+                    .transpose()?;
+                Ok((marks, pages))
+            });
+            match read {
+                Ok((marks, pages)) => (marks.map(Ok), pages.map(Ok)),
+                Err(err) => {
+                    // One copy, one reason, told for each part asked for.
+                    let code = |part: Part| match &err {
+                        ImportError::Malformed(_) => ImportError::Malformed(part),
+                        ImportError::Locked(_) => ImportError::Locked(part),
+                        ImportError::TooLarge(_) => ImportError::TooLarge(part),
+                        ImportError::Unreadable(_, kind) => ImportError::Unreadable(part, *kind),
+                        ImportError::Scratch(kind) => ImportError::Scratch(*kind),
+                        ImportError::Missing(_) => ImportError::Missing(part),
+                        _ => ImportError::Malformed(part),
+                    };
+                    (
+                        options.bookmarks.then(|| Err(code(Part::Bookmarks))),
+                        options.history.then(|| Err(code(Part::History))),
+                    )
+                }
+            }
         }
     }
 }
@@ -915,5 +1013,6 @@ fn merge_history(
         skipped: set.skipped + stats.skipped,
         truncated: set.truncated,
         limit: HISTORY_LIMIT,
+        error: None,
     })
 }

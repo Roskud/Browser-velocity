@@ -247,16 +247,25 @@ fn protocol_response(bundle: Bundle, request: &Request<Vec<u8>>) -> Response<Cow
 /// `crate::extensions`), and who to tell what it made of them.
 pub struct ExtensionPlan {
     pub wanted: Vec<crate::extensions::store::Wanted>,
+    /// Called once, from inside the engine's message handling: it must only
+    /// pass the report on.
+    pub done: Box<dyn FnOnce(crate::extensions::EngineReport)>,
+}
+
+/// What an engine is told when a plan is carried out: worked out from the
+/// engine's record (see `crate::extensions::store::read_synced`) at that
+/// moment, not when the plan was left - only one plan is with the engine at
+/// a time, so the record then says what the earlier ones did.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub struct ExtensionOrder {
+    pub wanted: Vec<crate::extensions::store::Wanted>,
     /// Identifiers to install again although the engine has them: their
     /// files are new.
     pub renew: Vec<String>,
-    /// What the browser gave this engine before (its record, see
-    /// [`crate::extensions::store::read_synced`]): the only extensions taken
+    /// What the browser gave this engine before: the only extensions taken
     /// away from it when they are not wanted. The engine lists extensions of
     /// its own as well, and those are not the browser's to remove.
     pub given_before: Vec<String>,
-    /// Called once, from inside the engine's message handling: it must only
-    /// pass the report on.
     pub done: Box<dyn FnOnce(crate::extensions::EngineReport)>,
 }
 
@@ -295,25 +304,42 @@ impl NetContext {
         #[cfg(windows)]
         {
             if self.extensions {
-                let ExtensionPlan {
-                    wanted,
-                    renew,
-                    given_before,
-                    done,
-                } = plan;
+                use crate::extensions::store;
+                let ExtensionPlan { wanted, done } = plan;
+                let synced = store::read_synced(&self.data_dir);
+                // A version the engine was not given yet is installed over
+                // the one it has.
+                let renew = wanted
+                    .iter()
+                    .filter(|extension| synced.get(&extension.id) != Some(&extension.directory))
+                    .map(|extension| extension.id.clone())
+                    .collect();
+                // Written down before the engine has them: should its answer
+                // never come, they are still known as the browser's.
+                let ahead = store::synced_ahead(
+                    &synced,
+                    wanted.iter().map(|extension| extension.id.as_str()),
+                );
+                if ahead != synced {
+                    store::write_synced(&self.data_dir, &ahead);
+                }
+                let given_before: Vec<String> = synced.into_keys().collect();
                 let told = self.extension_plan_told.clone();
                 let asked = std::time::Instant::now();
                 told.set(Some(asked));
                 return super::win::sync_extensions(
                     webview,
-                    ExtensionPlan {
+                    ExtensionOrder {
                         wanted,
                         renew,
-                        given_before,
-                        done: Box::new(move |report| {
-                            // (Unless a later plan was told meanwhile,
-                            // after this one had been given up.)
-                            if told.get() == Some(asked) {
+                        given_before: given_before.clone(),
+                        done: Box::new(move |mut report| {
+                            report.given_before = given_before;
+                            // An answer after this plan was given up on: a
+                            // later plan may have been told since, and what
+                            // this one saw is not written down.
+                            report.late = told.get() != Some(asked);
+                            if !report.late {
                                 told.set(None);
                             }
                             done(report)
@@ -339,6 +365,8 @@ impl NetContext {
 enum ViewClass {
     Ui,
     Content,
+    /// An extension's window: it serves none of the browser's documents.
+    Extension,
 }
 
 #[cfg(not(windows))]
@@ -373,20 +401,20 @@ fn create_view(
             let webview = configure(builder)
                 .with_incognito(private)
                 .build_as_child(parent.window)?;
-            super::win::attach_bundle(
-                &webview,
-                match class {
-                    ViewClass::Ui => Bundle::Ui,
-                    ViewClass::Content => Bundle::Internal,
-                },
-            );
+            match class {
+                ViewClass::Ui => super::win::attach_bundle(&webview, Bundle::Ui),
+                ViewClass::Content => super::win::attach_bundle(&webview, Bundle::Internal),
+                ViewClass::Extension => {}
+            }
             Ok(webview)
         };
+        // A private view has a profile of its own, in which extensions do
+        // not run: the plan is for the context's ordinary profile. An
+        // extension's window lives a moment and leaves plans to the others.
+        let carries_plans = !private && class != ViewClass::Extension;
         if let Some(environment) = context.environment.clone() {
             let webview = build(environment)?;
-            // A private view has a profile of its own, in which extensions
-            // do not run: the plan is for the context's ordinary profile.
-            if !private {
+            if carries_plans {
                 context.apply_extension_plan(&webview);
             }
             return Ok(webview);
@@ -412,7 +440,7 @@ fn create_view(
                 Ok(environment) => {
                     context.environment = Some(environment.clone());
                     let webview = build(environment)?;
-                    if !private {
+                    if carries_plans {
                         context.apply_extension_plan(&webview);
                     }
                     return Ok(webview);
@@ -420,7 +448,9 @@ fn create_view(
                 Err(err) => {
                     tracing::warn!(attempt, %err, context = %context.name, "WebView2 environment not ready");
                     last_error = err;
-                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    // The window's messages keep being handled while it waits.
+                    let (_never, nothing) = std::sync::mpsc::channel::<()>();
+                    let _ = super::win::pump_until(&nothing, std::time::Duration::from_millis(250));
                 }
             }
         }
@@ -707,6 +737,137 @@ fn raise(webview: &WebView) {
         if let Some(window) = webview.webview().window() {
             window.raise();
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Extension windows
+// ---------------------------------------------------------------------------
+
+/// What an extension's window is made with.
+pub struct ExtensionPopupSpec {
+    pub id: ViewId,
+    /// The page the extension's manifest names for its toolbar button.
+    pub url: String,
+    pub bounds: Rect,
+    pub appearance: Appearance,
+    pub devtools: bool,
+}
+
+/// A WebView showing an extension's window: the page its toolbar button
+/// opens, under that button. It is created hidden and shown once its page
+/// has been measured; it has no bridge to the browser, and shows only pages
+/// of its own extension. A link it follows to a site is reported, to become
+/// a tab.
+pub struct ExtensionPopupView {
+    pub id: ViewId,
+    webview: WebView,
+    _live: LiveView,
+}
+
+pub fn create_extension_popup_view(
+    parent: &Parent<'_>,
+    context: &mut NetContext,
+    spec: ExtensionPopupSpec,
+    sink: ViewSink,
+) -> Result<ExtensionPopupView> {
+    let Some(extension) = crate::extensions::id::extension_of_url(&spec.url).map(str::to_string)
+    else {
+        return Err(HostError::Platform("not a page of an extension".into()));
+    };
+    let url = spec.url.clone();
+    let webview = create_view(parent, context, ViewClass::Extension, false, |builder| {
+        #[cfg(not(windows))]
+        let builder = builder.with_url(url.clone());
+        let nav_extension = extension.clone();
+        let nav_sink = sink.clone();
+        let builder = builder
+            .with_bounds(to_wry_rect(spec.bounds))
+            .with_visible(false)
+            .with_focused(false)
+            .with_background_color(spec.appearance.background())
+            .with_devtools(spec.devtools)
+            .with_hotkeys_zoom(false)
+            .with_back_forward_navigation_gestures(false)
+            // Pages of its own extension only. A site it is asked to show
+            // opens as a tab instead; anything else goes nowhere.
+            .with_navigation_handler(move |target: String| {
+                if crate::extensions::id::extension_of_url(&target) == Some(nav_extension.as_str())
+                {
+                    return true;
+                }
+                if crate::navigation::is_web_url(&target) {
+                    nav_sink.send(ViewEvent::NewWindow {
+                        url: target,
+                        user_gesture: true,
+                    });
+                }
+                false
+            })
+            .with_new_window_req_handler(|_url, _features| NewWindowResponse::Deny);
+        #[cfg(windows)]
+        let builder = {
+            use wry::WebViewBuilderExtWindows;
+            builder
+                .with_browser_accelerator_keys(false)
+                .with_default_context_menus(true)
+                .with_theme(engine_theme(spec.appearance.theme))
+        };
+        builder
+    })?;
+    #[cfg(windows)]
+    {
+        super::win::attach_extension_popup(&webview, sink);
+        if let Err(err) = webview.load_url(&url) {
+            tracing::warn!(%err, "an extension's window failed to start loading");
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = sink;
+    Ok(ExtensionPopupView {
+        id: spec.id,
+        webview,
+        _live: LiveView::new(&context.live),
+    })
+}
+
+impl ExtensionPopupView {
+    /// Evaluates script and passes the JSON result to `done`.
+    pub fn eval_with_result(&self, script: &str, done: impl Fn(String) + Send + 'static) {
+        if let Err(err) = self.webview.evaluate_script_with_callback(script, done) {
+            tracing::debug!(%err, "a script in an extension's window failed");
+        }
+    }
+
+    pub fn set_bounds(&self, bounds: Rect) {
+        let _ = self.webview.set_bounds(to_wry_rect(bounds));
+    }
+
+    pub fn set_visible(&self, visible: bool) {
+        let _ = self.webview.set_visible(visible);
+    }
+
+    pub fn focus(&self) {
+        let _ = self.webview.focus();
+    }
+
+    /// Moves the view above its sibling WebViews.
+    pub fn raise(&self) {
+        raise(&self.webview);
+    }
+
+    pub fn url(&self) -> String {
+        self.webview.url().unwrap_or_default()
+    }
+
+    /// Outer rectangle of the view and the parent's client size, in
+    /// physical pixels.
+    #[cfg(windows)]
+    pub fn geometry(
+        &self,
+        parent: windows::Win32::Foundation::HWND,
+    ) -> Option<super::win::Geometry> {
+        super::win::geometry(&self.webview, parent)
     }
 }
 

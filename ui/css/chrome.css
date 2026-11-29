@@ -506,6 +506,27 @@ body.chrome {
   letter-spacing: 0.04em;
 }
 
+/* Extensions: the pinned ones, then the button of the menu with all of
+   them. A pin keeps its size; the script hides the last ones when the
+   address bar would get too narrow. */
+.ext-pins {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+.ext-pins:empty {
+  display: none;
+}
+.ext-pin {
+  flex: none;
+}
+/* Not running now: dimmed, and still a button - its menu says why. */
+.ext-pin.dim .favicon {
+  opacity: 0.45;
+  filter: grayscale(1);
+}
+
 .has-count {
   position: relative;
 }

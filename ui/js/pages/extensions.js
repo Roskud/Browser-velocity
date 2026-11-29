@@ -173,6 +173,33 @@ function badge(extension) {
 const sourceText = (extension) =>
   extension.source === "chrome_web_store" ? t("ext.source.store") : extension.origin === "folder" ? t("ext.source.folder") : t("ext.source.file");
 
+/**
+ * "Show on toolbar": the extension's own button next to the address bar
+ * (else it is in the menu of the puzzle button). Only for one that is on.
+ * The card stays as it is; only the box follows the host's answer.
+ */
+function pinBox(extension) {
+  const input = h("input.check", {
+    type: "checkbox",
+    checked: !!extension.pinned,
+    disabled: !extension.enabled,
+    attrs: { "data-action": "pin" },
+  });
+  input.addEventListener("change", async () => {
+    const pinned = input.checked;
+    input.disabled = true;
+    try {
+      const answer = await call("extensions.pin", { id: extension.id, pinned });
+      extension.pinned = answer && typeof answer.pinned === "boolean" ? answer.pinned : pinned;
+    } catch (error) {
+      showError(error);
+    }
+    input.checked = !!extension.pinned;
+    input.disabled = !extension.enabled;
+  });
+  return h("label.ext-on-toolbar", input, h("span", { text: t("ext.pin.label") }));
+}
+
 async function act(work) {
   try {
     const answer = await work();
@@ -228,7 +255,8 @@ function card(extension) {
         extension.popup_page
           ? h("button.btn.small", { disabled: !usable, attrs: { "data-action": "popup" }, text: t("ext.popup"), onclick: () => send("extensions.open", { id: extension.id, page: "popup" }) })
           : null,
-        h("button.btn.small", { attrs: { "data-action": "remove" }, text: t("ext.remove"), onclick: () => remove(extension) })
+        h("button.btn.small", { attrs: { "data-action": "remove" }, text: t("ext.remove"), onclick: () => remove(extension) }),
+        pinBox(extension)
       )
     ),
     h(

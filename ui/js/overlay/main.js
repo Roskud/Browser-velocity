@@ -160,6 +160,112 @@ function bookmarkEditor(bookmark, folders, created) {
 const isMac = false;
 const mod = isMac ? "⌘" : "Ctrl+";
 
+// ------------------------------------------------------------- extensions --
+
+const STORE_URL = "https://chromewebstore.google.com/";
+
+/**
+ * Why extensions do not run here, as one note - the first reason that
+ * applies - or null when they do.
+ */
+function extensionNote(state) {
+  const s = state || {};
+  let key = "";
+  let warn = false;
+  let action = null;
+  if (!s.supported) {
+    key = "extmenu.note.unsupported";
+  } else if (s.held) {
+    key = "extmenu.note.held";
+    warn = true;
+  } else if (!s.running && s.restart_needed) {
+    key = "extmenu.note.restart";
+    warn = true;
+    action = h("button.btn.small.primary", {
+      attrs: { "data-action": "restart" },
+      text: t("extmenu.restart"),
+      onclick: () => send("app.restart"),
+    });
+  } else if (s.page === "internal") {
+    key = "extmenu.note.internal";
+  }
+  if (!key) return null;
+  return h("div.ext-note", { class: warn ? "warn" : "" }, icon(warn ? "alert" : "info"), h("span.text", { text: t(key) }), action);
+}
+
+/** Opens the options page of an extension (in a tab of its own). */
+function openExtensionOptions(id) {
+  send("extensions.open", { id, page: "options" });
+  close();
+}
+
+/** Asks the host to pin an extension or unpin it; resolves with what it is now. */
+async function pinExtension(item) {
+  try {
+    const answer = await call("extensions.pin", { id: item.id, pinned: !item.pinned });
+    return answer && typeof answer.pinned === "boolean" ? answer.pinned : !item.pinned;
+  } catch (error) {
+    console.warn("extensions.pin", error.code, error.message);
+    return !!item.pinned;
+  }
+}
+
+/**
+ * The question before an extension is removed, in place of its rows.
+ * `removed()` runs once the host has removed it, `cancel()` on a no; a
+ * failure is said in the question's place, and can be tried again.
+ */
+function removalQuestion(item, removed, cancel) {
+  const text = h("div.text", { text: t("ext.remove.title", { name: item.name || item.id }) });
+  const ok = h("button.btn.small.danger", { attrs: { "data-action": "remove-ok" }, text: t("ext.remove") });
+  ok.addEventListener("click", async () => {
+    ok.disabled = true;
+    try {
+      await call("extensions.remove", { id: item.id });
+    } catch (error) {
+      console.warn("extensions.remove", error.code, error.message);
+      ok.disabled = false;
+      text.textContent = t("error.generic");
+      text.classList.add("failed");
+      if (text.isConnected) reportSize();
+      return;
+    }
+    removed();
+  });
+  return h(
+    "div.ext-confirm",
+    { dataset: { extension: item.id } },
+    text,
+    h(
+      "div.ext-confirm-actions",
+      h("button.btn.small", { attrs: { "data-action": "remove-cancel" }, text: t("common.cancel"), onclick: cancel }),
+      ok
+    )
+  );
+}
+
+/**
+ * The actions of one extension, as menu rows: its pages, its place on the
+ * toolbar and its removal, and the extensions page - in groups divided by
+ * separators when `grouped`.
+ */
+function extensionActions(item, { pin, remove, grouped }) {
+  const pages = [
+    // The host closes the popup itself and opens the extension's window.
+    item.popup ? { icon: "window", label: t("ext.popup"), action: () => send("extensions.popup", { id: item.id }) } : null,
+    item.options ? { icon: "settings", label: t("ext.options"), action: () => openExtensionOptions(item.id) } : null,
+  ].filter(Boolean);
+  const own = [
+    { icon: "pin", label: t(item.pinned ? "extmenu.unpin" : "extmenu.pin"), action: pin },
+    { icon: "trash", label: t("extmenu.remove"), danger: true, action: remove },
+  ];
+  // The extensions page has the icon it has in the main menu; the sliders
+  // stand for the extension's own options here.
+  const manage = { icon: "plug", label: t("extmenu.manage"), command: "open_extensions" };
+  if (!grouped) return [...pages, ...own, manage];
+  return [...pages, pages.length ? "-" : null, ...own, "-", manage].filter(Boolean);
+}
+
 // ------------------------------------------------------------------ views --
 
 const views = {
@@ -819,6 +925,196 @@ const views = {
         h("button.btn.small", { text: t("profile.manage"), onclick: () => openPage("velocity://profiles") })
       )
     );
+  },
+
+  // The menu of the puzzle button, like Edge's: the extensions that are
+  // turned on - each with its icon and name, its pin and its other actions
+  // - and the ways to the extensions page and to the store. The host fills
+  // `data`, and sends the same again ("extensions.update") when it changes.
+  async extensions_menu(data) {
+    const mine = current;
+    let state = data.state || {};
+    let items = Array.isArray(data.items) ? data.items.slice() : [];
+    let openId = null; // the extension whose other actions are shown
+    let askingId = null; // the extension whose removal is being asked about
+    const notes = h("div.ext-notes");
+    const list = h("div.ext-list");
+    const pins = new Map(); // id -> its pin button, as drawn now
+
+    const showPin = (button, pinned) => {
+      button.classList.toggle("active", pinned);
+      button.setAttribute("aria-pressed", pinned ? "true" : "false");
+      button.title = t(pinned ? "extmenu.unpin" : "extmenu.pin");
+    };
+    const redraw = () => {
+      if (current !== mine) return;
+      // The button that had the focus keeps it, in its row drawn anew.
+      const focused = document.activeElement;
+      const owner = focused && focused.dataset && focused.dataset.action ? focused.closest(".ext-row") : null;
+      const before = owner ? [owner.dataset.extension, focused.dataset.action] : null;
+      draw();
+      if (before) {
+        const row = Array.from(list.querySelectorAll(".ext-row")).find((node) => node.dataset.extension === before[0]);
+        const button = row && row.querySelector(`[data-action="${before[1]}"]`);
+        if (button) button.focus();
+      }
+      reportSize();
+    };
+    const togglePin = async (item) => {
+      const pinned = await pinExtension(item);
+      if (current !== mine) return;
+      // The data may have been replaced meanwhile: the extension by its id.
+      const now = items.find((other) => other.id === item.id);
+      if (!now) return;
+      now.pinned = pinned;
+      const button = pins.get(now.id);
+      if (button) showPin(button, pinned);
+      // Its row of actions says what a click does now.
+      if (openId === now.id && askingId !== now.id) redraw();
+      else reportSize();
+    };
+    const run = (item) => {
+      if (item.popup) send("extensions.popup", { id: item.id });
+      else if (item.options) openExtensionOptions(item.id);
+      else runCommand("open_extensions");
+    };
+    const row = (item) => {
+      const name = item.name || item.id;
+      // What clicking it does not do: open a window of its own, or start.
+      const hint = item.problem
+        ? h("span.hint.problem", { text: t("extmenu.problem"), title: String(item.problem) })
+        : !item.popup && !item.options
+          ? h("span.hint", { text: t("extmenu.no_window") })
+          : null;
+      const open = h(
+        "button.menu-item.ext-open",
+        { title: name, onclick: () => run(item) },
+        favicon(item.icon, name),
+        h("span.label", { text: name }),
+        hint
+      );
+      const pin = h("button.icon-btn.ext-pin-toggle", { attrs: { "data-action": "pin" }, onclick: () => togglePin(item) }, icon("pin"));
+      showPin(pin, !!item.pinned);
+      pins.set(item.id, pin);
+      const expanded = openId === item.id;
+      const more = h(
+        "button.icon-btn.ext-more-toggle",
+        {
+          class: expanded ? "active" : "",
+          title: t("extmenu.more"),
+          attrs: { "data-action": "more", "aria-expanded": String(expanded) },
+          onclick: () => {
+            openId = expanded ? null : item.id;
+            askingId = null;
+            redraw();
+          },
+        },
+        icon("more")
+      );
+      return h("div.ext-row", { dataset: { extension: item.id } }, open, pin, more);
+    };
+    const actions = (item) => {
+      if (askingId === item.id) {
+        return removalQuestion(
+          item,
+          () => {
+            items = items.filter((other) => other.id !== item.id);
+            openId = askingId = null;
+            redraw();
+          },
+          () => {
+            askingId = null;
+            redraw();
+          }
+        );
+      }
+      return h(
+        "div.ext-more",
+        { dataset: { extension: item.id } },
+        extensionActions(item, {
+          pin: () => togglePin(item),
+          remove: () => {
+            askingId = item.id;
+            redraw();
+          },
+        }).map(menuItem)
+      );
+    };
+    const draw = () => {
+      mount(notes, extensionNote(state));
+      pins.clear();
+      if (items.length === 0) {
+        mount(list, h("div.empty", { text: t("extmenu.empty") }));
+        return;
+      }
+      mount(list, items.map((item) => (item.id === openId ? [row(item), actions(item)] : row(item))));
+    };
+
+    // The extensions changed while the menu is open: drawn anew, with the
+    // actions of the one they were open for, if it is still there.
+    current.cleanup.push(
+      on("extensions.update", (next) => {
+        if (current !== mine || !next) return;
+        state = next.state || {};
+        items = Array.isArray(next.items) ? next.items.slice() : [];
+        if (!items.some((item) => item.id === openId)) openId = askingId = null;
+        redraw();
+      })
+    );
+
+    draw();
+    return h(
+      "div.menu.ext-menu",
+      h("div.menu-title", { text: t("menu.extensions") }),
+      notes,
+      list,
+      h("div.menu-sep"),
+      menuItem({ icon: "settings", label: t("extmenu.manage"), command: "open_extensions" }),
+      menuItem({ icon: "external", label: t("extmenu.store"), action: () => openPage(STORE_URL, "foreground") })
+    );
+  },
+
+  // The menu of one pinned extension (the right button on its icon, or a
+  // click when its window cannot open). The host fills `data`.
+  async extension_menu(data) {
+    const mine = current;
+    const item = data.item || null;
+    const box = h("div.menu.ext-one");
+    // After an answer from the host: not a popup opened meanwhile.
+    const done = () => {
+      if (current === mine) close();
+    };
+    const manage = { icon: "plug", label: t("extmenu.manage"), command: "open_extensions" };
+    if (!item) {
+      // Removed or turned off meanwhile.
+      return mount(box, extensionNote(data.state), h("div.empty", { text: t("extmenu.empty") }), menuItem("-"), menuItem(manage));
+    }
+    const name = item.name || item.id;
+    const draw = (asking) => {
+      mount(
+        box,
+        h("div.menu-title", { text: name, title: name }),
+        extensionNote(data.state),
+        asking
+          ? removalQuestion(item, done, () => {
+              draw(false);
+              reportSize();
+            })
+          : extensionActions(item, {
+              grouped: true,
+              pin: async () => {
+                await pinExtension(item);
+                done();
+              },
+              remove: () => {
+                draw(true);
+                reportSize();
+              },
+            }).map(menuItem)
+      );
+    };
+    draw(false);
+    return box;
   },
 
   async omnibox(data) {

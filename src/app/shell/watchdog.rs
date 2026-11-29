@@ -121,6 +121,94 @@ pub fn disarm() {
     ARMED.store(false, Ordering::SeqCst);
 }
 
+// ---------------------------------------------------------------- stalls --
+//
+// In every run: when the UI thread is busy with one thing for long - the
+// window does not respond meanwhile - the log says so, with the step and the
+// command it was in, and says again when it responds again. A user's report
+// of the browser "hanging" can then be matched to its cause.
+
+fn epoch() -> Instant {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    *EPOCH.get_or_init(Instant::now)
+}
+
+fn since_epoch_ms() -> u64 {
+    (epoch().elapsed().as_millis() as u64).max(1)
+}
+
+/// When the UI thread began what it is doing now, in ms since [`epoch`];
+/// 0 while it waits for something to happen.
+static BUSY_SINCE: AtomicU64 = AtomicU64::new(0);
+/// How long the last thing it did took, in ms.
+static LAST_SPAN: AtomicU64 = AtomicU64::new(0);
+
+fn noted() -> &'static Mutex<String> {
+    static NOTE: OnceLock<Mutex<String>> = OnceLock::new();
+    NOTE.get_or_init(|| Mutex::new(String::new()))
+}
+
+/// The UI thread starts handling something.
+pub fn busy() {
+    BUSY_SINCE.store(since_epoch_ms(), Ordering::Relaxed);
+}
+
+/// The UI thread is done and waits.
+pub fn idle() {
+    let since = BUSY_SINCE.swap(0, Ordering::Relaxed);
+    if since != 0 {
+        LAST_SPAN.store(since_epoch_ms().saturating_sub(since), Ordering::Relaxed);
+    }
+}
+
+/// What the UI thread is busy with, in a few words (a command's name).
+pub fn note(what: &str) {
+    if let Ok(mut note) = noted().lock() {
+        note.clear();
+        note.extend(what.chars().take(64));
+    }
+}
+
+/// Watches the UI thread for the rest of the run (see above): a stall longer
+/// than `limit` is logged as it happens and when it ends.
+pub fn watch_stalls(limit: Duration) {
+    let limit_ms = limit.as_millis() as u64;
+    let spawned = thread::Builder::new()
+        .name("velocity-stall-watch".into())
+        .spawn(move || {
+            // The moment the stall that was reported began.
+            let mut reported: Option<u64> = None;
+            loop {
+                thread::sleep(Duration::from_millis(500));
+                let since = BUSY_SINCE.load(Ordering::Relaxed);
+                if let Some(began) = reported {
+                    if since != began {
+                        tracing::warn!(
+                            ms = LAST_SPAN.load(Ordering::Relaxed),
+                            "the browser responds again"
+                        );
+                        reported = None;
+                    }
+                    continue;
+                }
+                if since != 0 && since_epoch_ms().saturating_sub(since) >= limit_ms {
+                    let (stage, _) = current();
+                    let note = noted().lock().map(|note| note.clone()).unwrap_or_default();
+                    tracing::warn!(
+                        ms = since_epoch_ms().saturating_sub(since),
+                        stage,
+                        doing = %note,
+                        "the browser is not responding: one task has kept it busy"
+                    );
+                    reported = Some(since);
+                }
+            }
+        });
+    if let Err(err) = spawned {
+        tracing::warn!(%err, "cannot start the stall watch");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

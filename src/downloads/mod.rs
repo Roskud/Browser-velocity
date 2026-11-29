@@ -236,6 +236,43 @@ const COLUMNS: &str =
 /// Records a new download and returns its id. `private`: it was started in
 /// a private window, and the record goes when those windows do
 /// ([`forget_private`]).
+/// The largest number a download was recorded under (0: none).
+pub fn max_id(conn: &Connection) -> Result<i64> {
+    Ok(
+        conn.query_row("SELECT COALESCE(MAX(id), 0) FROM downloads", [], |row| {
+            row.get(0)
+        })?,
+    )
+}
+
+/// Records a download under a number the caller chose (the browser numbers
+/// downloads as they start, without waiting for the database).
+pub fn insert_with_id(
+    conn: &Connection,
+    id: i64,
+    url: &str,
+    path: &str,
+    mime: &str,
+    total_bytes: i64,
+    private: bool,
+) -> Result<()> {
+    conn.prepare_cached(
+        "INSERT INTO downloads (id, url, path, mime, total_bytes, received_bytes, state, danger, started_at, private)
+         VALUES (?1, ?2, ?3, ?4, ?5, 0, 'in_progress', ?6, ?7, ?8)",
+    )?
+    .execute(params![
+        id,
+        url,
+        path,
+        mime,
+        total_bytes,
+        classify_danger(path).as_str(),
+        now_ms(),
+        private
+    ])?;
+    Ok(())
+}
+
 pub fn insert(
     conn: &Connection,
     url: &str,
@@ -397,6 +434,40 @@ mod tests {
 
     fn conn() -> Connection {
         open_memory_connection(&PROFILE_SCHEMA).unwrap()
+    }
+
+    #[test]
+    fn downloads_are_recorded_under_the_number_the_browser_gave_them() {
+        let conn = conn();
+        assert_eq!(max_id(&conn).unwrap(), 0);
+        let first = insert(&conn, "https://e.test/a.zip", "/d/a.zip", "", 10, false).unwrap();
+        assert_eq!(max_id(&conn).unwrap(), first);
+        // The browser numbers the next one itself, from the largest.
+        insert_with_id(
+            &conn,
+            first + 1,
+            "https://e.test/b.zip",
+            "/d/b.zip",
+            "",
+            20,
+            false,
+        )
+        .unwrap();
+        assert_eq!(max_id(&conn).unwrap(), first + 1);
+        let second = get(&conn, first + 1).unwrap().unwrap();
+        assert_eq!(second.path, "/d/b.zip");
+        assert_eq!(second.total_bytes, 20);
+        // A number taken is refused, not overwritten.
+        assert!(insert_with_id(
+            &conn,
+            first,
+            "https://e.test/c.zip",
+            "/d/c.zip",
+            "",
+            0,
+            false
+        )
+        .is_err());
     }
 
     #[test]

@@ -479,6 +479,12 @@ pub struct SelfTest {
     import_before: Vec<(PathBuf, Vec<u8>)>,
     import_cookie: Arc<std::sync::Mutex<Option<CookiesRead>>>,
     import_cookie_checked: Option<String>,
+    /// The id the made-up profile was listed under, and what an import
+    /// said while that browser kept its cookie database to itself.
+    import_source: String,
+    import_locked: Option<String>,
+    #[cfg(windows)]
+    import_cookie_lock: Option<std::fs::File>,
     import_cookie_value: String,
     import_other: Option<rusqlite::Connection>,
     /// The extension step: its progress, the identifier of its extension,
@@ -502,6 +508,12 @@ pub struct SelfTest {
     /// extensions page while it is installed through that page.
     extension_package: String,
     extension_tab: Option<TabId>,
+    /// What the toolbar, the extensions menu or the extension's window last
+    /// answered a question of the step, and when the question was asked.
+    extension_ui: Arc<std::sync::Mutex<Option<String>>>,
+    extension_ui_asked: Option<Instant>,
+    /// What was seen of the extension's window, for the report.
+    extension_window: String,
     /// Progress of the content-filter step.
     blocking_phase: u8,
     /// Whether the first check of that step ran before the per-host
@@ -836,6 +848,10 @@ impl SelfTest {
             import_before: Vec::new(),
             import_cookie: Arc::new(std::sync::Mutex::new(None)),
             import_cookie_checked: None,
+            import_source: String::new(),
+            import_locked: None,
+            #[cfg(windows)]
+            import_cookie_lock: None,
             import_cookie_value: String::new(),
             import_other: None,
             extension_phase: 0,
@@ -849,6 +865,9 @@ impl SelfTest {
             extension_injected: false,
             extension_package: String::new(),
             extension_tab: None,
+            extension_ui: Arc::new(std::sync::Mutex::new(None)),
+            extension_ui_asked: None,
+            extension_window: String::new(),
             blocking_phase: 0,
             blocking_under_catch_all: false,
             clear_phase: 0,
@@ -920,6 +939,7 @@ impl SelfTest {
                 if win.overlay_kind().is_some() {
                     win.dismiss_overlay(core, "self-test");
                 }
+                win.close_extension_popup("self-test", false);
                 if !direct {
                     let _ = crate::browser::handlers::set_setting(
                         win,
@@ -2246,6 +2266,7 @@ fn step_import(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                 ));
             }
             let id = source["id"].as_str().unwrap_or_default().to_string();
+            test.import_source = id.clone();
             let slot = test.import_outcome.clone();
             // The cookies go into the engine profile of the active tab - an
             // ordinary one, as the page of settings is.
@@ -2258,12 +2279,22 @@ fn step_import(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                     history: true,
                     cookies: true,
                 },
-                move |app, outcome| {
-                    let outcome = outcome.map(|imported| {
-                        crate::migration::commands::put_cookies(app, window, tab, imported)
-                    });
-                    if let Ok(mut slot) = slot.lock() {
-                        *slot = Some(outcome.map_err(|err| format!("{} ({err})", err.code())));
+                move |app, outcome| match outcome {
+                    Ok(imported) => crate::migration::commands::put_cookies(
+                        app,
+                        window,
+                        tab,
+                        imported,
+                        Box::new(move |_, report| {
+                            if let Ok(mut slot) = slot.lock() {
+                                *slot = Some(Ok(report));
+                            }
+                        }),
+                    ),
+                    Err(err) => {
+                        if let Ok(mut slot) = slot.lock() {
+                            *slot = Some(Err(format!("{} ({err})", err.code())));
+                        }
                     }
                 },
             );
@@ -2422,6 +2453,63 @@ fn step_import(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             if !(on_bar(core, BAR_URL) && core.bookmarks_bar.len() == 2 && shown >= 2) {
                 return Poll::Pending;
             }
+            // The other browser runs - in the background, as Edge does when
+            // its windows are closed - and keeps its cookie database to
+            // itself: the rest of an import comes all the same, and the
+            // report says why the cookies did not.
+            #[cfg(windows)]
+            if test.import_locked.is_none() {
+                use std::os::windows::fs::OpenOptionsExt;
+                let lock = std::fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(0)
+                    .open(profile.join("Network").join("Cookies"));
+                match lock {
+                    Ok(lock) => test.import_cookie_lock = Some(lock),
+                    Err(err) => {
+                        return Poll::Fail(format!(
+                            "cannot hold the made-up cookie database open: {err}"
+                        ))
+                    }
+                }
+                let slot = test.import_outcome.clone();
+                let (window, tab) = (win.id(), win.strip.active_id());
+                let started = crate::migration::commands::start_import(
+                    core,
+                    &test.import_source,
+                    crate::migration::Options {
+                        bookmarks: true,
+                        history: false,
+                        cookies: true,
+                    },
+                    move |app, outcome| match outcome {
+                        Ok(imported) => crate::migration::commands::put_cookies(
+                            app,
+                            window,
+                            tab,
+                            imported,
+                            Box::new(move |_, report| {
+                                if let Ok(mut slot) = slot.lock() {
+                                    *slot = Some(Ok(report));
+                                }
+                            }),
+                        ),
+                        Err(err) => {
+                            if let Ok(mut slot) = slot.lock() {
+                                *slot = Some(Err(format!("{} ({err})", err.code())));
+                            }
+                        }
+                    },
+                );
+                if let Err(err) = started {
+                    return Poll::Fail(format!(
+                        "the import with the cookies locked could not start: {}",
+                        err.message
+                    ));
+                }
+                test.import_phase = 5;
+                return Poll::Pending;
+            }
             // Leave the profile as the following steps expect it.
             test.import_other = None;
             let _ = std::fs::remove_dir_all(&root);
@@ -2443,12 +2531,53 @@ fn step_import(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             test.import_phase = 3;
             Poll::Pending
         }
+        // The import while the cookie database was locked.
+        5 => {
+            let Some(outcome) = test
+                .import_outcome
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take())
+            else {
+                return Poll::Pending;
+            };
+            #[cfg(windows)]
+            {
+                test.import_cookie_lock = None;
+            }
+            let report = match outcome {
+                Ok(report) => report,
+                Err(err) => {
+                    return Poll::Fail(format!(
+                        "with the cookie database locked, the whole import failed: {err}"
+                    ))
+                }
+            };
+            let marks = report.bookmarks.clone().unwrap_or_default();
+            let cookies = report.cookies.clone().unwrap_or_default();
+            if marks.error.is_some() || marks.already_present != 3 {
+                return Poll::Fail(format!(
+                    "with the cookie database locked, the bookmarks did not come: {report:?}"
+                ));
+            }
+            if cookies.error.as_deref() != Some("migration_cookies_locked") {
+                return Poll::Fail(format!(
+                    "with the cookie database locked, the report says {cookies:?}"
+                ));
+            }
+            test.import_locked = Some(
+                "with the cookie database held by the other browser alone the bookmarks still came, and the report said the cookies were locked by a running browser".into(),
+            );
+            test.import_phase = 2;
+            Poll::Pending
+        }
         _ => {
             if core.bookmarks_bar.is_empty() && shown == 0 {
                 Poll::Pass(if cfg!(windows) {
                     format!(
-                        "a profile in the layout of Chrome was found, its bookmarks and history were read while its database was held open and locked, its cookies (encrypted with a key wrapped by DPAPI, bound to their domain) were decrypted, went into the engine and were read back from it ({}), the bookmarks bar showed what was on that browser's bar, and nothing of that browser's was changed or left copied",
-                        test.import_cookie_checked.clone().unwrap_or_default()
+                        "a profile in the layout of Chrome was found, its bookmarks and history were read while its database was held open and locked, its cookies (encrypted with a key wrapped by DPAPI, bound to their domain) were decrypted, went into the engine and were read back from it ({}); {}; the bookmarks bar showed what was on that browser's bar, and nothing of that browser's was changed or left copied",
+                        test.import_cookie_checked.clone().unwrap_or_default(),
+                        test.import_locked.clone().unwrap_or_default()
                     )
                 } else {
                     "a profile in the layout of Chrome was found, its bookmarks and history were read while its database was held open and locked, its cookie was read (this engine takes none), the bookmarks bar showed what was on that browser's bar, and nothing of that browser's was changed or left copied"
@@ -2474,7 +2603,10 @@ const EXTENSION_MANIFEST: &str = r#"{
   "content_scripts": [
     { "matches": ["<all_urls>"], "js": ["mark.js"], "run_at": "document_end", "all_frames": false }
   ],
-  "background": { "service_worker": "worker.js" }
+  "background": { "service_worker": "worker.js" },
+  "action": { "default_popup": "popup.html", "default_title": "Velocity self-test" },
+  "options_page": "options.html",
+  "icons": { "16": "icon.png" }
 }"#;
 const EXTENSION_CONTENT_SCRIPT: &str = "document.title = document.title + ' [extension]';\ndocument.documentElement.setAttribute('data-velocity-selftest-extension', '1');\n";
 const EXTENSION_WORKER: &str = r#"chrome.tabs.onUpdated.addListener((tabId, info) => {
@@ -2498,6 +2630,19 @@ const EXTENSION_INJECTED_MARK: &str = "[injected]";
 /// document may set its title again and so wipe a mark off it; the
 /// attributes stay.
 const EXTENSION_PROBE: &str = "[document.title, document.documentElement.getAttribute('data-velocity-selftest-extension'), document.documentElement.getAttribute('data-velocity-selftest-injected')]";
+/// The extension's window: a page of a known size, and a script of its own
+/// (extension pages run no inline script) that marks it with the
+/// extension's identifier - which only a page of the extension knows.
+const EXTENSION_POPUP: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Velocity self-test window</title><script src="popup.js"></script></head><body style="margin:0"><div style="width:300px;height:180px">Velocity self-test window</div></body></html>"#;
+const EXTENSION_POPUP_SCRIPT: &str =
+    "document.documentElement.setAttribute('data-velocity-selftest-popup', chrome.runtime.id);\n";
+const EXTENSION_OPTIONS: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Velocity self-test settings</title></head><body>Settings</body></html>"#;
+/// A 1 x 1 PNG for the extension's icon.
+const EXTENSION_ICON: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+/// What the host asks the extension's window: where it is, and its mark.
+const EXTENSION_POPUP_PROBE: &str =
+    "[location.href, document.documentElement.getAttribute('data-velocity-selftest-popup')]";
 
 /// What a document answered to `EXTENSION_PROBE`.
 struct ExtensionMarks {
@@ -2587,10 +2732,17 @@ fn step_extension(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         }));
     }
     if first {
+        let icon = base64::engine::general_purpose::STANDARD
+            .decode(EXTENSION_ICON)
+            .unwrap_or_default();
         let package = archive(&[
             File::new("manifest.json", EXTENSION_MANIFEST.as_bytes()),
             File::new("mark.js", EXTENSION_CONTENT_SCRIPT.as_bytes()),
             File::stored("worker.js", EXTENSION_WORKER.as_bytes()),
+            File::new("popup.html", EXTENSION_POPUP.as_bytes()),
+            File::new("popup.js", EXTENSION_POPUP_SCRIPT.as_bytes()),
+            File::new("options.html", EXTENSION_OPTIONS.as_bytes()),
+            File::stored("icon.png", &icon),
         ]);
         // The identifier the host will give it, worked out the same way.
         test.extension_id = match Package::from_bytes(&package, &["en"]) {
@@ -2653,6 +2805,22 @@ fn step_extension(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         let mut answers = test.extension_answers.lock().ok()?;
         (answers.len() >= test.extension_asked).then(|| std::mem::take(&mut *answers))
     };
+    // Time to ask (again): never asked, or asked `ms` ago.
+    let again = |since: Option<Instant>, ms: u64| {
+        since.is_none_or(|since| since.elapsed() >= Duration::from_millis(ms))
+    };
+    // The last answer of the toolbar, the menu or the extension's window.
+    fn take_ui(test: &mut SelfTest) -> Option<String> {
+        test.extension_ui.lock().ok()?.take()
+    }
+    fn answer_ui(test: &SelfTest) -> impl Fn(String) + Send + 'static {
+        let slot = test.extension_ui.clone();
+        move |answer| {
+            if let Ok(mut slot) = slot.lock() {
+                *slot = Some(answer);
+            }
+        }
+    }
     let waited = |since: Option<Instant>, ms: u64| {
         since.is_some_and(|since| since.elapsed() >= Duration::from_millis(ms))
     };
@@ -2972,18 +3140,191 @@ fn step_extension(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             Err(err) => Poll::Fail(err),
             Ok(None) => Poll::Pending,
             Ok(Some(Some(true))) => {
-                // The same web page again, in a private window.
-                app.core.queue(super::state::AppAction::NewWindow {
-                    private: true,
-                    urls: vec![web_page.clone()],
-                });
-                test.extension_phase = 4;
+                // Its button on the toolbar, its window under it.
+                test.extension_since = None;
+                test.extension_ui_asked = None;
+                test.extension_phase = 40;
                 Poll::Pending
             }
             Ok(Some(state)) => Poll::Fail(format!(
                 "with nothing held back, the engine has the extension as {state:?} (expected: running)"
             )),
         },
+        // The extension runs: the toolbar shows its button, pinned there
+        // when it was installed.
+        40 => {
+            let Some(win) = app.windows.values().next() else {
+                return Poll::Fail("no window".into());
+            };
+            if take_ui(test).as_deref() == Some("true") {
+                test.extension_ui_asked = None;
+                test.extension_since = None;
+                test.extension_phase = 41;
+                return Poll::Pending;
+            }
+            if again(test.extension_ui_asked, 300) {
+                let probe = format!(
+                    "(() => {{ const pin = document.querySelector('.ext-pin[data-extension=\"{extension}\"]'); const menu = document.getElementById('btn-extensions'); return !!pin && !pin.hidden && !!menu && !menu.hidden; }})()"
+                );
+                win.chrome_view().eval_with_result(&probe, answer_ui(test));
+                test.extension_ui_asked = Some(Instant::now());
+            }
+            Poll::Pending
+        }
+        // The extensions menu lists it.
+        41 => {
+            let core = &mut app.core;
+            let Some(win) = app.windows.values_mut().next() else {
+                return Poll::Fail("no window".into());
+            };
+            if win.overlay_kind() != Some("extensions_menu") || !win.overlay_is_shown() {
+                if again(test.extension_since, 1500) {
+                    win.ensure_overlay(core);
+                    win.request_popup("extensions_menu");
+                    test.extension_since = Some(Instant::now());
+                }
+                return Poll::Pending;
+            }
+            if take_ui(test).as_deref() == Some("true") {
+                win.dismiss_overlay(core, "self-test");
+                test.extension_ui_asked = None;
+                test.extension_since = None;
+                test.extension_phase = 42;
+                return Poll::Pending;
+            }
+            if again(test.extension_ui_asked, 300) {
+                if let Some(overlay) = win.overlay_view() {
+                    let probe = format!(
+                        "!!document.querySelector('.ext-row[data-extension=\"{extension}\"]')"
+                    );
+                    overlay.eval_with_result(&probe, answer_ui(test));
+                    test.extension_ui_asked = Some(Instant::now());
+                }
+            }
+            Poll::Pending
+        }
+        // A click on its button opens its window, under the button, with
+        // the page its manifest names and of the size that page has.
+        42 | 44 | 46 => {
+            let Some(win) = app.windows.values().next() else {
+                return Poll::Fail("no window".into());
+            };
+            if !win.extension_popup_shown() {
+                if win.extension_popup_of().is_none() && again(test.extension_since, 3000) {
+                    win.chrome_view().eval(&format!(
+                        "document.querySelector('.ext-pin[data-extension=\"{extension}\"]')?.click()"
+                    ));
+                    test.extension_since = Some(Instant::now());
+                }
+                return Poll::Pending;
+            }
+            if test.extension_phase == 44 {
+                // Shown, and given the focus: losing it closes the window.
+                if !win.extension_popup_focused() || !waited(test.extension_since, 400) {
+                    return Poll::Pending;
+                }
+                let core = &mut app.core;
+                let Some(win) = app.windows.values_mut().next() else {
+                    return Poll::Fail("no window".into());
+                };
+                let Some(view) = win.extension_popup_view().map(|view| view.id) else {
+                    return Poll::Pending;
+                };
+                win.on_view_event(core, view, crate::webview::events::ViewEvent::FocusLost);
+                if win.extension_popup_of().is_some() {
+                    return Poll::Fail(
+                        "the extension's window stayed open when it lost the focus".into(),
+                    );
+                }
+                test.extension_since = None;
+                test.extension_phase = 46;
+                return Poll::Pending;
+            }
+            if test.extension_phase == 46 {
+                // A click into the page closes it.
+                if !waited(test.extension_since, 400) {
+                    return Poll::Pending;
+                }
+                let core = &mut app.core;
+                let Some(win) = app.windows.values_mut().next() else {
+                    return Poll::Fail("no window".into());
+                };
+                let Some(page) = win.active_view().map(|view| view.id) else {
+                    return Poll::Fail("no page to click into".into());
+                };
+                win.on_view_event(
+                    core,
+                    page,
+                    crate::webview::events::ViewEvent::Focused { by_browser: false },
+                );
+                if win.extension_popup_of().is_some() {
+                    return Poll::Fail(
+                        "the extension's window stayed open when the page was clicked".into(),
+                    );
+                }
+                // The same web page again, in a private window.
+                core.queue(super::state::AppAction::NewWindow {
+                    private: true,
+                    urls: vec![web_page.clone()],
+                });
+                test.extension_since = None;
+                test.extension_phase = 4;
+                return Poll::Pending;
+            }
+            let Some(answer) = take_ui(test) else {
+                if again(test.extension_ui_asked, 1000) {
+                    if let Some(view) = win.extension_popup_view() {
+                        view.eval_with_result(EXTENSION_POPUP_PROBE, answer_ui(test));
+                        test.extension_ui_asked = Some(Instant::now());
+                    }
+                }
+                return Poll::Pending;
+            };
+            let seen: Value = serde_json::from_str(&answer).unwrap_or(Value::Null);
+            let expected_url = crate::extensions::id::page_url(&extension, "popup.html");
+            if seen[0].as_str() != Some(expected_url.as_str()) || seen[1].as_str() != Some(extension.as_str()) {
+                return Poll::Fail(format!(
+                    "the extension's window shows {seen}, expected {expected_url} marked by the extension"
+                ));
+            }
+            let Some((rect, anchor)) = win.extension_popup_placement() else {
+                return Poll::Fail("the extension's window has no place".into());
+            };
+            let (width, height) = win.logical_size();
+            let fits = rect.x >= 0.0 && rect.right() <= width + 0.5 && rect.bottom() <= height + 0.5;
+            let under = rect.y >= anchor.bottom() || rect.bottom() <= anchor.y;
+            let sized = (290.0..=360.0).contains(&rect.width) && (170.0..=260.0).contains(&rect.height);
+            if !fits || !under || !sized {
+                return Poll::Fail(format!(
+                    "the extension's window is at {rect:?} for the button at {anchor:?} in a window of {width}x{height}: expected under the button, inside the window, about 300x180"
+                ));
+            }
+            test.extension_window = format!(
+                "{}x{} px under its button",
+                rect.width.round(),
+                rect.height.round()
+            );
+            // Escape closes it (the key the window's own handler takes).
+            let core = &mut app.core;
+            let Some(win) = app.windows.values_mut().next() else {
+                return Poll::Fail("no window".into());
+            };
+            let Some(view) = win.extension_popup_view().map(|view| view.id) else {
+                return Poll::Fail("the extension's window went away".into());
+            };
+            win.on_view_event(
+                core,
+                view,
+                crate::webview::events::ViewEvent::Command(crate::browser::commands::Command::Escape),
+            );
+            if win.extension_popup_of().is_some() {
+                return Poll::Fail("Escape did not close the extension's window".into());
+            }
+            test.extension_since = None;
+            test.extension_ui_asked = None;
+            test.extension_phase = 44;
+            Poll::Pending
+        }
         // A private window: the extension does not run there.
         4 => {
             let Some((private_id, private_title)) = app
@@ -3005,6 +3346,22 @@ fn step_extension(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             if !waited(test.extension_since, 2500) {
                 test.extension_since.get_or_insert_with(Instant::now);
                 return Poll::Pending;
+            }
+            // Nor is it offered there: no button, no window.
+            let core = &mut app.core;
+            if let Some(private) = app.windows.get_mut(&private_id) {
+                if private.snapshot(core)["extensions"]["shown"] != json!(false) {
+                    return Poll::Fail("a private window's toolbar offers extensions".into());
+                }
+                let anchor = crate::browser::layout::Rect::new(0.0, 0.0, 32.0, 32.0);
+                match private.open_extension_popup(core, &extension, anchor) {
+                    Err(err) if err.code == "extension_private" => {}
+                    other => {
+                        return Poll::Fail(format!(
+                            "an extension's window was asked for in a private window: {other:?}"
+                        ))
+                    }
+                }
             }
             app.core
                 .queue(super::state::AppAction::ForceCloseWindow(private_id));
@@ -3098,8 +3455,9 @@ fn step_extension(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                     1 => "; the one extension of the engine's own it listed was left as it was".into(),
                     n => format!("; the {n} extensions of the engine's own it listed were left as they were"),
                 };
+                let window = &test.extension_window;
                 Poll::Pass(format!(
-                    "the extensions page sent a package to the host in pieces, was told what it asks for, and installed it while the browser ran; given every website, the extension marked a web page with its content script; {asked}; {own}, loaded while the extension ran and asked directly, carried neither mark; {hold}; it did not run in a private window; disabled, it left pages alone; removed, the engine had it no more{left}"
+                    "the extensions page sent a package to the host in pieces, was told what it asks for, and installed it while the browser ran; given every website, the extension marked a web page with its content script; {asked}; {own}, loaded while the extension ran and asked directly, carried neither mark; {hold}; its button was on the toolbar and in the extensions menu, and a click on it opened its window ({window}) showing its own page; Escape, a loss of focus and a click into the page each closed that window; it did not run in a private window, which offered neither button nor window; disabled, it left pages alone; removed, the engine had it no more{left}"
                 ))
             }
             Ok(Some(Some(_))) => Poll::Fail("the engine still has the removed extension".into()),

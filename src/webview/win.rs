@@ -372,6 +372,123 @@ pub fn raise(webview: &WebView) {
     }
 }
 
+/// Wires a view showing an extension's window: its keys (the browser's
+/// shortcuts, Escape among them), its focus coming and going, its closing,
+/// its page loading, and links it opens are reported; what would need the
+/// user's say - permissions, downloads - is refused, as the window closes as
+/// soon as anything else is clicked.
+pub fn attach_extension_popup(webview: &WebView, sink: ViewSink) {
+    log_failure(
+        "extension window keys",
+        attach_accelerators(webview, sink.clone(), true),
+    );
+    log_failure(
+        "extension window links",
+        attach_new_window(webview, sink.clone()),
+    );
+    log_failure(
+        "extension window",
+        attach_extension_popup_events(webview, sink),
+    );
+}
+
+fn attach_extension_popup_events(webview: &WebView, sink: ViewSink) -> WinResult<()> {
+    let core = webview.webview();
+    let controller = webview.controller();
+    let mut token = 0i64;
+    // SAFETY: settings and event handlers of a live WebView.
+    unsafe {
+        let settings = core.Settings()?;
+        settings.SetIsStatusBarEnabled(false)?;
+        // No message channel at all: nothing it says reaches the browser.
+        settings.SetIsWebMessageEnabled(false)?;
+
+        let got_sink = sink.clone();
+        controller.add_GotFocus(
+            &FocusChangedEventHandler::create(Box::new(move |_, _| {
+                got_sink.send(ViewEvent::Focused { by_browser: false });
+                Ok(())
+            })),
+            &mut token,
+        )?;
+        let lost_sink = sink.clone();
+        controller.add_LostFocus(
+            &FocusChangedEventHandler::create(Box::new(move |_, _| {
+                lost_sink.send(ViewEvent::FocusLost);
+                Ok(())
+            })),
+            &mut token,
+        )?;
+
+        let close_sink = sink.clone();
+        core.add_WindowCloseRequested(
+            &WindowCloseRequestedEventHandler::create(Box::new(move |_, _| {
+                close_sink.send(ViewEvent::CloseRequested);
+                Ok(())
+            })),
+            &mut token,
+        )?;
+
+        let done_sink = sink.clone();
+        core.add_NavigationCompleted(
+            &NavigationCompletedEventHandler::create(Box::new(move |webview, args| {
+                let (Some(webview), Some(args)) = (webview, args) else {
+                    return Ok(());
+                };
+                let mut error = COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN;
+                let _ = args.WebErrorStatus(&mut error);
+                done_sink.send(ViewEvent::NavResult {
+                    url: com_string(|v| webview.Source(v)),
+                    success: com_bool(|v| args.IsSuccess(v)),
+                    error_status: error.0,
+                    http_status: 0,
+                    superseded: false,
+                    engine_error_page: false,
+                });
+                Ok(())
+            })),
+            &mut token,
+        )?;
+
+        let failed_sink = sink;
+        core.add_ProcessFailed(
+            &ProcessFailedEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else { return Ok(()) };
+                let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
+                args.ProcessFailedKind(&mut kind)?;
+                failed_sink.send(ViewEvent::ProcessFailed {
+                    kind: process_failed_kind_name(kind).to_string(),
+                });
+                Ok(())
+            })),
+            &mut token,
+        )?;
+
+        core.add_PermissionRequested(
+            &PermissionRequestedEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else { return Ok(()) };
+                if let Ok(args3) = args.cast::<ICoreWebView2PermissionRequestedEventArgs3>() {
+                    let _ = args3.SetSavesInProfile(false);
+                }
+                args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY)
+            })),
+            &mut token,
+        )?;
+
+        if let Ok(core4) = core.cast::<ICoreWebView2_4>() {
+            core4.add_DownloadStarting(
+                &DownloadStartingEventHandler::create(Box::new(move |_, args| {
+                    let Some(args) = args else { return Ok(()) };
+                    args.SetCancel(true)?;
+                    args.SetHandled(true)
+                })),
+                &mut token,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 pub fn attach_ui(webview: &WebView, sink: ViewSink) {
     log_failure("ui accelerators", attach_accelerators(webview, sink, true));
 }
@@ -1792,8 +1909,8 @@ impl ExtensionSync {
 /// what the browser gave the engine and does not want any more, and enables
 /// or disables the rest. The engine's own extensions are left as they are.
 /// The plan's `done` is called once, with what the engine made of it.
-pub fn sync_extensions(webview: &WebView, plan: super::host::ExtensionPlan) {
-    let super::host::ExtensionPlan {
+pub fn sync_extensions(webview: &WebView, plan: super::host::ExtensionOrder) {
+    let super::host::ExtensionOrder {
         wanted,
         renew,
         given_before,
@@ -1855,6 +1972,7 @@ pub fn sync_extensions(webview: &WebView, plan: super::host::ExtensionPlan) {
                     have.push((id, enabled, extension));
                 }
             }
+            sync.report.borrow_mut().listed = have.iter().map(|(id, ..)| id.clone()).collect();
             // What is there and not wanted goes - if the browser put it
             // there. The engine lists extensions of its own as well (its PDF
             // viewer, for one): they stay as they are.

@@ -25,7 +25,11 @@ use super::{
 };
 use crate::{
     app::shell::{state::Responder, App, Core, UserEvent},
-    browser::{handlers::Handled, window::BrowserWindow},
+    browser::{
+        handlers::{Caller, Handled},
+        layout::Rect,
+        window::{BrowserWindow, ViewRole},
+    },
     proxy::download::DownloadError,
     storage::Db,
     tabs::InsertAt,
@@ -240,6 +244,7 @@ fn reply_with_list(app: &mut App, responder: Responder, extra: Value) {
 pub fn handle(
     win: &mut BrowserWindow,
     core: &mut Core,
+    caller: &Caller,
     command: &str,
     raw: &Value,
     responder: Responder,
@@ -507,38 +512,102 @@ pub fn handle(
                 page: String,
             }
             let open = parse!(Open);
+            if win.private {
+                return Some(Err(error(
+                    "extension_private",
+                    "extensions do not run in private windows",
+                )));
+            }
             // The address is put together here, from what the extension's
             // manifest named when it was installed: a page cannot ask for
             // any other.
             let url = core
                 .extensions_wanted
                 .iter()
-                .filter(|_| !core.extensions_held())
                 .find(|extension| extension.id == open.id && extension.enabled)
                 .and_then(|extension| match open.page.as_str() {
-                    "options" => extension.pages.first(),
-                    "popup" => extension.pages.last(),
+                    "options" => extension.options_page.as_ref(),
+                    "popup" => extension.popup_page.as_ref(),
                     _ => None,
                 })
                 .map(|page| page_url(&open.id, page))
                 .filter(|url| core.is_offered_extension_page(url));
-            match url {
-                Some(url) => {
-                    win.open_tab(
-                        core,
-                        &url,
-                        InsertAt::End,
-                        true,
-                        None,
-                        crate::tabs::DEFAULT_CONTEXT,
-                    );
-                    Some(Ok(Value::Null))
-                }
-                None => Some(Err(error(
+            let Some(url) = url else {
+                return Some(Err(error(
                     "extension_page_unavailable",
                     "this extension has no such page, or does not run",
-                ))),
+                )));
+            };
+            // In the engine of the tab it is opened from: each engine keeps
+            // its own copy of an extension, with settings of its own.
+            let context = match caller.role {
+                ViewRole::Tab(tab) => win.strip.get(tab).map(|tab| tab.context.clone()),
+                _ => win.strip.active().map(|tab| tab.context.clone()),
             }
+            .unwrap_or_else(|| crate::tabs::DEFAULT_CONTEXT.to_string());
+            if caller.role == ViewRole::Overlay {
+                win.dismiss_overlay(core, "an extension's page opens");
+            }
+            win.open_tab(core, &url, InsertAt::End, true, None, &context);
+            Some(Ok(Value::Null))
+        }
+        // ---- the extension's window, under its toolbar button -------------
+        "extensions.popup" => {
+            #[derive(Deserialize)]
+            struct Popup {
+                id: String,
+                #[serde(default)]
+                anchor: Option<Rect>,
+            }
+            let popup = parse!(Popup);
+            // From the extensions menu the window hangs from the menu's
+            // button; the menu's own coordinates mean nothing to the window.
+            let anchor = match caller.role {
+                ViewRole::Overlay => win.overlay_anchor(),
+                _ => popup.anchor,
+            };
+            let Some(anchor) = anchor else {
+                return Some(Err(CmdError::invalid(
+                    "no anchor for the extension's window",
+                )));
+            };
+            Some(
+                win.open_extension_popup(core, &popup.id, anchor)
+                    .map(|()| Value::Null),
+            )
+        }
+        // ---- on the toolbar or in its menu ----------------------------------
+        "extensions.pin" => {
+            #[derive(Deserialize)]
+            struct Pin {
+                id: String,
+                pinned: bool,
+            }
+            let pin = parse!(Pin);
+            if !is_valid_id(&pin.id) {
+                return Some(Err(CmdError::not_found("no such extension")));
+            }
+            let (id, pinned) = (pin.id, pin.pinned);
+            core.db_then(
+                move |conn| store::set_pinned(conn, &id, pinned).map(|found| (id, found)),
+                move |app, outcome| match outcome {
+                    Ok((id, true)) => {
+                        if let Some(extension) = app
+                            .core
+                            .extensions_installed
+                            .iter_mut()
+                            .find(|extension| extension.id == id)
+                        {
+                            extension.pinned = pinned;
+                        }
+                        app.extensions_changed();
+                        responder.send(Ok(json!({ "pinned": pinned })));
+                    }
+                    Ok((_, false)) => responder.send(Err(CmdError::not_found("no such extension"))),
+                    Err(err) => responder.send(Err(err.into())),
+                },
+            );
+            None
         }
         _ => Some(Err(CmdError::new(
             "unknown_command",

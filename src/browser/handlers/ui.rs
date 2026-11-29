@@ -29,6 +29,8 @@ const POPUP_KINDS: &[&str] = &[
     "profile",
     "zoom",
     "site_info",
+    "extensions_menu",
+    "extension_menu",
 ];
 
 #[derive(Deserialize)]
@@ -77,6 +79,7 @@ pub fn handle(
         // ---- toolbar -----------------------------------------------------
         "chrome.ready" => {
             core.metrics.mark("chrome_ready");
+            win.forget_sent_bookmarks();
             let mut snapshot = win.next_snapshot(core);
             let favicons: serde_json::Map<String, Value> = win
                 .strip
@@ -89,6 +92,10 @@ pub fn handle(
                 })
                 .collect();
             snapshot["favicons"] = Value::Object(favicons);
+            // The icons of the extensions on the toolbar travel apart from
+            // the state, which is sent often.
+            snapshot["extension_icons"] =
+                crate::extensions::toolbar::icons(&core.extensions_installed);
             Some(Ok(snapshot))
         }
         "chrome.layout" => {
@@ -368,6 +375,17 @@ fn popup_data(win: &BrowserWindow, core: &Core, kind: &str, data: Value) -> Valu
             "id": data.get("id").and_then(Value::as_u64).unwrap_or(0),
             "skip": data.get("skip").and_then(Value::as_u64).unwrap_or(0).min(10_000),
         }),
+        "extensions_menu" => win.extensions_menu_data(core),
+        // The menu of one extension's button: what the host knows of it,
+        // never what the toolbar said.
+        "extension_menu" => {
+            let id = data
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| crate::extensions::id::is_valid_id(id))
+                .unwrap_or("");
+            win.extension_menu_data(core, id)
+        }
         _ => json!({}),
     }
 }

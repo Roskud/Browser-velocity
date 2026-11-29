@@ -7,9 +7,10 @@
 //! of Velocity's own, the copy is read, and the copy is removed again,
 //! whatever happens.
 //!
-//! A copy taken while the other browser writes can be inconsistent. SQLite
-//! then says so when the copy is read, and the import reports a damaged
-//! file; closing the other browser and trying again helps.
+//! A copy taken while the other browser writes can be inconsistent. The
+//! files are looked at before and after copying, and copied again when they
+//! changed in between; a copy SQLite still finds damaged when it is read is
+//! taken again by the import (see `super::read_source`).
 //!
 //! The copy is someone else's file: its schema is not trusted, and reading
 //! it is given a limited time.
@@ -20,7 +21,7 @@ use std::{
     path::{Path, PathBuf},
     sync::mpsc,
     thread,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use rusqlite::{Connection, OpenFlags};
@@ -47,10 +48,24 @@ pub fn remove_leftover_copies(own_dir: &Path) {
     let _ = fs::remove_dir_all(scratch_dir(own_dir));
 }
 
+/// How many times a copy is taken before the import makes do with the last.
+const COPY_ATTEMPTS: u32 = 3;
+/// The pause before a copy is taken again: the other browser is in the
+/// middle of writing.
+const COPY_PAUSE: Duration = Duration::from_millis(400);
+
 /// Why a database could not be copied or opened.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) enum SnapshotError {
+    /// The other browser's file could not be read.
     Unreadable(io::ErrorKind),
+    /// The other browser keeps the file locked against anybody else, as a
+    /// browser of the Chromium family does with its cookies while it runs -
+    /// in the background too.
+    Locked,
+    /// Velocity's own copy could not be made: the disk is full, or the
+    /// profile's folder may not be written.
+    Scratch(io::ErrorKind),
     TooLarge,
     /// The copy is not a database SQLite can read.
     Unusable(String),
@@ -60,6 +75,8 @@ impl SnapshotError {
     pub fn for_part(self, part: Part) -> ImportError {
         match self {
             SnapshotError::Unreadable(kind) => ImportError::Unreadable(part, kind),
+            SnapshotError::Locked => ImportError::Locked(part),
+            SnapshotError::Scratch(kind) => ImportError::Scratch(kind),
             SnapshotError::TooLarge => ImportError::TooLarge(part),
             SnapshotError::Unusable(reason) => {
                 tracing::debug!(%reason, %part, "the copy of another browser's database cannot be opened");
@@ -67,12 +84,44 @@ impl SnapshotError {
             }
         }
     }
+
+    /// What reading the other browser's file failed with.
+    fn of_source(err: io::Error) -> SnapshotError {
+        // ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION: the file is open
+        // in a way that lets nobody else in.
+        if cfg!(windows) && matches!(err.raw_os_error(), Some(32 | 33)) {
+            return SnapshotError::Locked;
+        }
+        SnapshotError::Unreadable(err.kind())
+    }
+
+    /// What writing Velocity's own copy failed with.
+    fn of_copy(err: io::Error) -> SnapshotError {
+        SnapshotError::Scratch(err.kind())
+    }
 }
 
 impl From<io::Error> for SnapshotError {
     fn from(err: io::Error) -> Self {
-        SnapshotError::Unreadable(err.kind())
+        SnapshotError::of_source(err)
     }
+}
+
+/// What a database and its log looked like on disk: their sizes and times.
+/// A copy taken while this changed may mix two states of the database.
+fn appearance(source: &Path) -> Vec<Option<(u64, Option<SystemTime>)>> {
+    [None, Some("-wal"), Some("-journal")]
+        .into_iter()
+        .map(|suffix| {
+            let path = match suffix {
+                None => source.to_path_buf(),
+                Some(suffix) => with_suffix(source, suffix),
+            };
+            fs::metadata(path)
+                .ok()
+                .map(|meta| (meta.len(), meta.modified().ok()))
+        })
+        .collect()
 }
 
 /// A private copy of a database, open for reading. Dropping it closes the
@@ -86,13 +135,32 @@ pub(crate) struct Snapshot {
 
 impl Snapshot {
     /// Copies the database at `source` into a new directory under
-    /// [`scratch_dir`] and opens the copy.
+    /// [`scratch_dir`] and opens the copy. When the database or its log
+    /// changed while it was copied, it is copied again, a few times.
     pub fn take(source: &Path, own_dir: &Path) -> Result<Snapshot, SnapshotError> {
+        let mut attempt = 1;
+        loop {
+            let before = appearance(source);
+            let snapshot = Snapshot::take_once(source, own_dir)?;
+            if appearance(source) == before || attempt >= COPY_ATTEMPTS {
+                return Ok(snapshot);
+            }
+            tracing::debug!(
+                attempt,
+                "another browser wrote its database while it was copied"
+            );
+            drop(snapshot);
+            attempt += 1;
+            thread::sleep(COPY_PAUSE);
+        }
+    }
+
+    fn take_once(source: &Path, own_dir: &Path) -> Result<Snapshot, SnapshotError> {
         let mut name = [0u8; 8];
         let _ = getrandom::fill(&mut name);
         let name: String = name.iter().map(|byte| format!("{byte:02x}")).collect();
         let dir = scratch_dir(own_dir).join(name);
-        fs::create_dir_all(&dir)?;
+        fs::create_dir_all(&dir).map_err(SnapshotError::of_copy)?;
         // From here on the directory goes away with this value.
         let mut snapshot = Snapshot {
             dir,
@@ -184,7 +252,7 @@ fn copy_limited(from: &Path, to: &Path, limit: u64) -> Result<(), SnapshotError>
     if source.metadata()?.len() > limit {
         return Err(SnapshotError::TooLarge);
     }
-    let mut target = File::create(to)?;
+    let mut target = File::create(to).map_err(SnapshotError::of_copy)?;
     let mut buffer = vec![0u8; 256 * 1024];
     let mut copied = 0u64;
     loop {
@@ -196,9 +264,11 @@ fn copy_limited(from: &Path, to: &Path, limit: u64) -> Result<(), SnapshotError>
         if copied > limit {
             return Err(SnapshotError::TooLarge);
         }
-        target.write_all(&buffer[..read])?;
+        target
+            .write_all(&buffer[..read])
+            .map_err(SnapshotError::of_copy)?;
     }
-    target.flush()?;
+    target.flush().map_err(SnapshotError::of_copy)?;
     Ok(())
 }
 

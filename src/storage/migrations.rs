@@ -251,6 +251,16 @@ CREATE TABLE extensions (
 ) WITHOUT ROWID;
 "#,
     },
+    Migration {
+        version: 5,
+        name: "extensions pinned to the toolbar",
+        // Installed extensions are shown on the toolbar unless the user
+        // unpins them - those installed before there was a toolbar for them
+        // too, so that nobody has to look for them.
+        sql: r#"
+ALTER TABLE extensions ADD COLUMN pinned INTEGER NOT NULL DEFAULT 1;
+"#,
+    },
 ];
 
 /// Schema of the installation-wide database (`global.db`).
@@ -400,6 +410,32 @@ mod tests {
             )
             .unwrap();
         assert_eq!((count, last), (3, 3));
+    }
+
+    /// Extensions installed before the toolbar showed them are pinned to it
+    /// by the upgrade.
+    #[test]
+    fn version_4_extensions_are_pinned_by_the_upgrade() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        let up_to_4 = Schema {
+            name: PROFILE_SCHEMA.name,
+            application_id: PROFILE_SCHEMA.application_id,
+            migrations: &PROFILE_MIGRATIONS[..4],
+        };
+        migrate(&mut conn, &up_to_4).unwrap();
+        conn.execute(
+            "INSERT INTO extensions (id, name, version, enabled, directory, origin,
+                 manifest_version, assessment, installed_at, updated_at)
+             VALUES ('abcdefghijklmnopabcdefghijklmnop', 'One', '1.0', 1, '1.0-ab', 'crx', 3,
+                 '{}', 0, 0)",
+            [],
+        )
+        .unwrap();
+        migrate(&mut conn, &PROFILE_SCHEMA).unwrap();
+        let pinned: i64 = conn
+            .query_row("SELECT pinned FROM extensions", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(pinned, 1);
     }
 
     #[test]

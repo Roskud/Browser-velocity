@@ -362,3 +362,56 @@ test("with nothing installed the page says how to add one, in Russian too", asyn
   await expect(page.locator('[data-action="from-store"]')).toContainText("Из Chrome Web Store");
   expect(errors).toEqual([]);
 });
+
+test("an extension is shown on the toolbar or not from its card, which stays as it is", async ({ page }) => {
+  const errors = await open(page, { "extensions.pin": { pinned: false } });
+  const cards = page.locator(".ext-card");
+  const blocker = cards.nth(0);
+  const box = blocker.locator('[data-action="pin"]');
+  await expect(blocker.locator(".ext-on-toolbar")).toHaveText("Show on toolbar");
+  await expect(box).toBeChecked();
+  await expect(box).toBeEnabled();
+  // One that is switched off has nothing to show.
+  const off = cards.nth(1).locator('[data-action="pin"]');
+  await expect(off).not.toBeChecked();
+  await expect(off).toBeDisabled();
+
+  // The card is not drawn anew: its details stay open.
+  await blocker.locator('[data-action="details"]').click();
+  await box.click();
+  expect(await last(page, "extensions.pin")).toEqual({ id: "ddkjiahejlhfcafbddmgiahcphecmpfh", pinned: false });
+  await expect(box).not.toBeChecked();
+  await expect(box).toBeEnabled();
+  await expect(blocker.locator(".ext-access")).toBeVisible();
+  expect(await count(page, "extensions.list")).toBe(1);
+  // The box says what the host answered.
+  await page.evaluate(() => (window.__mock.fixtures["extensions.pin"] = { pinned: false }));
+  await box.click();
+  expect(await last(page, "extensions.pin")).toEqual({ id: "ddkjiahejlhfcafbddmgiahcphecmpfh", pinned: true });
+  await expect(box).not.toBeChecked();
+  // A refusal leaves it as it was, and says so.
+  await page.evaluate(() => (window.__mock.fixtures["extensions.pin"] = { __error: { code: "internal", message: "x" } }));
+  await box.click();
+  await expect(page.locator(".page-toast")).toContainText("Something went wrong. Try again.");
+  await expect(box).not.toBeChecked();
+  expect(await count(page, "extensions.pin")).toBe(3);
+
+  // Switched on, it can be shown again (the page reloads its list).
+  await page.evaluate(() => {
+    const list = JSON.parse(JSON.stringify(window.__mock.fixtures["extensions.list"]));
+    list.extensions[1].enabled = true;
+    window.__mock.fixtures["extensions.list"] = list;
+    window.__mock.emit("extensions.changed", null);
+  });
+  await expect(off).toBeEnabled();
+  // The footnote says where extensions are now.
+  await expect(page.locator(".ext-footnote")).toContainText("Pinned extensions are shown on the toolbar; the rest are in the Extensions menu (the puzzle icon).");
+  expect(errors).toEqual([]);
+});
+
+test("the toolbar box and its note speak Russian", async ({ page }) => {
+  const errors = await open(page, {}, "ru");
+  await expect(page.locator(".ext-card").first().locator(".ext-on-toolbar")).toHaveText("Показывать на панели");
+  await expect(page.locator(".ext-footnote")).toContainText("Закреплённые расширения показываются на панели инструментов, остальные — в меню «Расширения» (значок пазла).");
+  expect(errors).toEqual([]);
+});

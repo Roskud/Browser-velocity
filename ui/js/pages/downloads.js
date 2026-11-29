@@ -195,30 +195,105 @@ function itemRow(item) {
   );
 }
 
+// Rows by download, with what they were made from: progress updates a row
+// in place, so a button under the pointer is not replaced in the middle of
+// a click.
+const rows = new Map();
+
+/** What a row is made of, apart from its progress. */
+function shapeOf(item) {
+  return [item.state, item.path, item.url, item.danger, item.total_bytes > 0].join("|");
+}
+
+function rowFor(item) {
+  const shape = shapeOf(item);
+  const known = rows.get(item.id);
+  if (known && known.shape === shape) {
+    // The same row: only the bar and the line under it change.
+    const percent = item.total_bytes > 0 ? Math.min(100, (item.received_bytes / item.total_bytes) * 100) : 0;
+    const bar = known.node.querySelector(".bar > span");
+    if (bar) bar.style.width = `${percent}%`;
+    const lines = known.node.querySelectorAll(".grow > .sub");
+    const line = lines[lines.length - 1];
+    const text = stateLine(item) + (item.danger === "executable" && item.state === "completed" ? ` · ${t("dl.executable")}` : "");
+    if (line && line.textContent !== text) line.textContent = text;
+    return known.node;
+  }
+  const node = itemRow(item);
+  rows.set(item.id, { shape, node });
+  return node;
+}
+
+let shownOrder = "";
+
 function render() {
   if (items.length === 0) {
+    rows.clear();
+    shownOrder = "";
     mount(
       list,
       query ? emptyState("search", t("dl.no_match"), "") : emptyState("download", t("dl.empty.title"), t("dl.empty.text"))
     );
   } else {
-    mount(list, items.map(itemRow));
+    const nodes = items.map(rowFor);
+    const order = items.map((item) => `${item.id}:${shapeOf(item)}`).join(",");
+    // The list itself is put together again only when rows came, went or
+    // changed what they are; otherwise the rows were updated in place.
+    if (order !== shownOrder) {
+      shownOrder = order;
+      mount(list, nodes);
+      const present = new Set(items.map((item) => item.id));
+      for (const id of rows.keys()) if (!present.has(id)) rows.delete(id);
+    }
   }
   // A search shows part of the list; what "clear" would clear is all of it.
   if (!query) clear.hidden = !items.some((item) => item.state !== "in_progress" && item.state !== "paused");
   // Progress is polled only while something is running.
   clearTimeout(timer);
-  if (items.some((item) => item.state === "in_progress")) timer = setTimeout(load, 1000);
+  if (items.some((item) => item.state === "in_progress")) timer = setTimeout(requestLoad, 1000);
 }
 
+// One request at a time, and not more often than every LOAD_GAP: every
+// running download reports its progress several times a second.
+const LOAD_GAP = 400;
+let loading = false;
+let again = false;
+let lastLoad = 0;
+let pending = 0;
+
+function requestLoad() {
+  if (loading) {
+    again = true;
+    return;
+  }
+  clearTimeout(pending);
+  pending = setTimeout(load, Math.max(0, lastLoad + LOAD_GAP - Date.now()));
+}
+
+// A load asked for directly (a search, a button) may overlap one that was
+// already running: only the answer to the latest is shown.
+let latest = 0;
+
 async function load() {
+  loading = true;
+  lastLoad = Date.now();
+  const mine = ++latest;
   try {
-    items = await call("downloads.list", { text: query, limit: 300 });
-    render();
+    const answer = await call("downloads.list", { text: query, limit: 300 });
+    if (mine === latest) {
+      items = answer;
+      render();
+    }
   } catch (error) {
     showError(error);
+  } finally {
+    loading = false;
+    if (again) {
+      again = false;
+      requestLoad();
+    }
   }
 }
 
-on("downloads.changed", () => load());
+on("downloads.changed", () => requestLoad());
 await load();

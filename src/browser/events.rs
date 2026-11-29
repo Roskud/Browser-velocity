@@ -32,6 +32,11 @@ impl BrowserWindow {
         let Some(role) = self.role_of(view) else {
             return;
         };
+        if role == ViewRole::ExtensionPopup {
+            // It has no bridge, and its keys, focus and links mean what they
+            // mean for it alone.
+            return self.on_extension_popup_event(core, event);
+        }
         match event {
             ViewEvent::Ipc { source_url, body } => {
                 handlers::handle_ipc(self, core, view, role, &source_url, &body)
@@ -346,6 +351,9 @@ impl BrowserWindow {
                 let own_menu = self
                     .page_menu()
                     .is_some_and(|menu| menu.tab == id && menu.opened.elapsed() < SAME_CLICK);
+                if !by_browser {
+                    self.close_extension_popup("the page got the focus", false);
+                }
                 if self.overlay_kind().is_none() {
                     return;
                 }
@@ -355,6 +363,8 @@ impl BrowserWindow {
                     self.dismiss_overlay(core, "the page got the focus");
                 }
             }
+            // Reported for extension windows only.
+            ViewEvent::FocusLost => {}
             ViewEvent::CloseRequested => self.close_tab(core, id),
             ViewEvent::Permission {
                 request,
@@ -704,22 +714,29 @@ impl BrowserWindow {
                 }
                 let name = file_name(&path);
                 let (insert_url, insert_path) = (url.clone(), path.clone());
-                // Synchronous on purpose: the row id is needed to route the
-                // progress events that follow immediately.
+                // Numbered here and written down in the background: the
+                // progress that follows at once is routed by this number,
+                // and its writes queue up behind this one. (Waiting for the
+                // database held the window still while it was busy.)
                 let private = self.private;
-                let row = core.db.call(move |conn| {
-                    downloads::insert(conn, &insert_url, &insert_path, &mime, total_bytes, private)
+                core.last_download_id += 1;
+                let row = core.last_download_id;
+                core.db.execute("record a download", move |conn| {
+                    downloads::insert_with_id(
+                        conn,
+                        row,
+                        &insert_url,
+                        &insert_path,
+                        &mime,
+                        total_bytes,
+                        private,
+                    )
                 });
-                match row {
-                    Ok(row) => {
-                        core.downloads_live.insert(row, (0, total_bytes));
-                        if core.settings.notify_on_download_start {
-                            self.toast("info", "toast.download_started", json!({ "name": name }));
-                        }
-                        self.downloads.insert((view, key), (row, name));
-                    }
-                    Err(err) => tracing::error!(%err, "cannot record download"),
+                core.downloads_live.insert(row, (0, total_bytes));
+                if core.settings.notify_on_download_start {
+                    self.toast("info", "toast.download_started", json!({ "name": name }));
                 }
+                self.downloads.insert((view, key), (row, name));
                 core.queue(AppAction::DownloadsChanged);
             }
             DownloadEvent::StorePackage { id } => {

@@ -36,6 +36,11 @@ use crate::{
     },
 };
 
+mod extension_popup;
+
+/// The least time between two states sent to the toolbar.
+const STATE_GAP: std::time::Duration = std::time::Duration::from_millis(33);
+
 /// What to open in a new window.
 pub enum InitialTabs {
     /// One new tab page.
@@ -176,6 +181,12 @@ pub struct BrowserWindow {
     overlay_token: Option<String>,
     overlay_open: Option<OverlayOpen>,
     overlay_generation: u64,
+    /// An extension's window that is open (see `extension_popup`).
+    extension_popup: Option<extension_popup::ExtensionPopup>,
+    /// The extension whose window closed last because something else was
+    /// clicked, and when: a click on its own button right after does not
+    /// open it again.
+    extension_popup_closed: Option<(String, Instant)>,
     /// The browser's own actions offered by the page menu that is open, and
     /// the request and tab they belong to.
     pub(super) page_menu: Option<PageMenuState>,
@@ -225,6 +236,10 @@ pub struct BrowserWindow {
     chrome_language: String,
     /// How many bookmarks the toolbar document last said its bar shows.
     chrome_bookmarks: u32,
+    /// The version of the bookmarks bar the toolbar was last sent.
+    chrome_bookmarks_rev: Option<u64>,
+    /// When the toolbar was last sent its state.
+    last_flush: Option<Instant>,
     pub fullscreen: bool,
     page_fullscreen: bool,
     pub find: FindState,
@@ -248,6 +263,8 @@ pub enum ViewRole {
     Tab(TabId),
     /// A closed tab kept alive for its downloads.
     Detached,
+    /// An extension's window (see `extension_popup`).
+    ExtensionPopup,
 }
 
 impl BrowserWindow {
@@ -395,6 +412,8 @@ impl BrowserWindow {
             overlay_token: None,
             overlay_open: None,
             overlay_generation: 0,
+            extension_popup: None,
+            extension_popup_closed: None,
             page_menu: None,
             strip: TabStrip::new(),
             views: HashMap::new(),
@@ -417,6 +436,8 @@ impl BrowserWindow {
             chrome_theme: String::new(),
             chrome_language: String::new(),
             chrome_bookmarks: 0,
+            chrome_bookmarks_rev: None,
+            last_flush: None,
             fullscreen: false,
             page_fullscreen: false,
             find: FindState::default(),
@@ -496,6 +517,8 @@ impl BrowserWindow {
             Some(ViewRole::Tab(*tab))
         } else if self.detached.contains_key(&view) {
             Some(ViewRole::Detached)
+        } else if self.extension_popup_view().map(|popup| popup.id) == Some(view) {
+            Some(ViewRole::ExtensionPopup)
         } else {
             None
         }
@@ -540,6 +563,12 @@ impl BrowserWindow {
     /// The toolbar reported its height (find bar, info bars...), measured
     /// with state snapshot number `rev` rendered.
     pub fn set_chrome_layout(&mut self, height: f64, rev: u64) {
+        // Measured before the document had any state: what it says of its
+        // height is about to change, and following it would move the page
+        // twice.
+        if rev == 0 && self.chrome_rev > 0 {
+            return;
+        }
         let height = height.clamp(0.0, super::layout::CHROME_MAX_HEIGHT);
         // A document cannot have rendered a snapshot that was never sent.
         self.chrome_height_rev = rev.min(self.chrome_rev);
@@ -659,7 +688,32 @@ impl BrowserWindow {
         self.chrome_rev += 1;
         let mut snapshot = self.snapshot(core);
         snapshot["rev"] = json!(self.chrome_rev);
+        // The bookmarks bar, with its sites' icons, only when it changed
+        // since the toolbar was last sent it: it is most of a state's
+        // weight, and a state is sent many times a second.
+        if self.chrome_bookmarks_rev != Some(core.bookmarks_rev) {
+            self.chrome_bookmarks_rev = Some(core.bookmarks_rev);
+            snapshot["bookmarks_bar"] = json!(core.bookmarks_bar);
+            snapshot["bookmarks_other"] = json!(core.bookmarks_other);
+            snapshot["bookmark_icons"] = core.bookmark_icons();
+            snapshot["bookmarks_rev"] = json!(core.bookmarks_rev);
+        }
         snapshot
+    }
+
+    /// The toolbar document starts again (it loaded, or loaded anew): its
+    /// next state carries the bookmarks bar whatever was sent before.
+    pub fn forget_sent_bookmarks(&mut self) {
+        self.chrome_bookmarks_rev = None;
+    }
+
+    /// When the toolbar is to be sent its state next, if it is to be sent
+    /// one: states are sent at most every [`STATE_GAP`].
+    pub fn flush_due(&self) -> Option<Instant> {
+        (self.dirty && self.chrome_token.is_some()).then(|| {
+            self.last_flush
+                .map_or_else(Instant::now, |at| at + STATE_GAP)
+        })
     }
 
     pub fn mark_dirty(&mut self) {
@@ -1014,6 +1068,30 @@ impl BrowserWindow {
 
     // ----------------------------------------------------------------- tabs --
 
+    /// Adds a tab that loads only when it is first shown: no WebView is made
+    /// for it now (a restored session can hold dozens).
+    pub fn add_unloaded_tab(
+        &mut self,
+        core: &Core,
+        display_url: &str,
+        title: &str,
+        context: &str,
+    ) -> TabId {
+        let id = self.strip.allocate_id();
+        let mut tab = Tab::new(id, display_url);
+        tab.context = context.to_string();
+        if !title.is_empty() {
+            tab.title = title.to_string();
+        }
+        if let Some(icon) = core.favicon_for_url(display_url) {
+            tab.favicon = Some(icon.clone());
+        }
+        self.strip.insert(tab, InsertAt::End, false);
+        self.dirty = true;
+        self.session_dirty = true;
+        id
+    }
+
     /// Adds a tab showing `display_url`. Foreground tabs are activated;
     /// background tabs start loading right away.
     pub fn open_tab(
@@ -1056,6 +1134,7 @@ impl BrowserWindow {
             && previous.is_some_and(|p| self.views.contains_key(&p));
         if previous != Some(id) {
             self.close_overlay(core, "another tab was activated");
+            self.close_extension_popup("another tab was activated", false);
             if self.find.open {
                 self.find = FindState::default();
             }
@@ -1167,6 +1246,9 @@ impl BrowserWindow {
         self.popup_times.remove(&id);
         self.page_tokens.remove(&id);
         self.nav.remove(&id);
+        if self.strip.active_id().is_none() || outcome.activated.is_some() {
+            self.close_extension_popup("its tab was closed", false);
+        }
         if let Some(next) = outcome.activated {
             self.activate_tab(core, next);
         }
@@ -1223,12 +1305,14 @@ impl BrowserWindow {
     /// WebView is recreated there and the page reloads; cookies and storage
     /// belong to the container.
     pub fn set_tab_context(&mut self, core: &mut Core, id: TabId, context: &str) {
+        if self.strip.get(id).is_none_or(|tab| tab.context == context) {
+            return;
+        }
+        // An extension's window of the tab's engine does not outlive it.
+        self.close_extension_popup("the tab moved to another engine", false);
         let Some(tab) = self.strip.get_mut(id) else {
             return;
         };
-        if tab.context == context {
-            return;
-        }
         tab.context = context.to_string();
         tab.state = TabState::Unloaded;
         tab.loading = false;
@@ -1550,12 +1634,16 @@ impl BrowserWindow {
                 "show_bookmarks_bar": core.settings.show_bookmarks_bar,
                 "show_home_button": core.settings.show_home_button,
             },
-            "bookmarks_bar": core.bookmarks_bar,
-            "bookmarks_other": core.bookmarks_other,
             "proxy": core.proxy_summary(active),
             "privacy": { "protection": core.settings.adblock_enabled },
             "downloads": core.downloads_summary(),
             "profile": { "name": core.profile.name, "color": core.profile.color },
+            "extensions": crate::extensions::toolbar::toolbar(
+                &core.extensions_installed,
+                &core.extension_problems,
+                core.extension_state(),
+                self.private,
+            ),
             "infobars": self
                 .infobars
                 .iter()
@@ -1612,6 +1700,12 @@ impl BrowserWindow {
         if !self.dirty || self.chrome_token.is_none() {
             return;
         }
+        // Changes that come in a burst (a download's progress, popups
+        // opening and closing) go out as one state.
+        if self.last_flush.is_some_and(|at| at.elapsed() < STATE_GAP) {
+            return;
+        }
+        self.last_flush = Some(Instant::now());
         self.dirty = false;
         let snapshot = self.next_snapshot(core);
         tracing::debug!(
@@ -1701,7 +1795,7 @@ impl BrowserWindow {
             ViewRole::Tab(tab) => {
                 self.page_tokens.insert(tab, token.to_string());
             }
-            ViewRole::Detached => {}
+            ViewRole::Detached | ViewRole::ExtensionPopup => {}
         }
     }
 
@@ -1715,7 +1809,7 @@ impl BrowserWindow {
             ViewRole::Chrome => self.chrome_token.as_deref(),
             ViewRole::Overlay => self.overlay_token.as_deref(),
             ViewRole::Tab(tab) => self.page_tokens.get(&tab).map(String::as_str),
-            ViewRole::Detached => None,
+            ViewRole::Detached | ViewRole::ExtensionPopup => None,
         }
     }
 
@@ -1733,7 +1827,7 @@ impl BrowserWindow {
                     view.eval(script);
                 }
             }
-            ViewRole::Detached => {}
+            ViewRole::Detached | ViewRole::ExtensionPopup => {}
         }
     }
 
@@ -1796,6 +1890,7 @@ impl BrowserWindow {
             return;
         }
         self.close_overlay(core, "another popup takes its place");
+        self.close_extension_popup("a popup opens", false);
         self.ensure_overlay(core);
         self.overlay_generation += 1;
         tracing::debug!(
@@ -1892,6 +1987,16 @@ impl BrowserWindow {
 
     pub fn overlay_kind(&self) -> Option<&str> {
         self.overlay_open.as_ref().map(|o| o.kind.as_str())
+    }
+
+    /// The button the open popup hangs from, in window coordinates.
+    pub fn overlay_anchor(&self) -> Option<Rect> {
+        self.overlay_open.as_ref().map(|o| o.anchor)
+    }
+
+    /// The data the open popup was opened with.
+    pub fn overlay_data(&self) -> Option<&Value> {
+        self.overlay_open.as_ref().map(|o| &o.data)
     }
 
     /// Request (permission / context menu) the open popup is answering.
@@ -1999,8 +2104,23 @@ impl BrowserWindow {
     /// Hides the popup. Returns what was open.
     pub fn close_overlay(
         &mut self,
+        core: &mut Core,
+        why: &'static str,
+    ) -> Option<(String, Option<u64>)> {
+        self.close_overlay_and(core, why, true)
+    }
+
+    /// Hides the popup without handing the focus back to the page: what
+    /// replaces it takes the focus.
+    pub fn hide_overlay(&mut self, core: &mut Core, why: &'static str) {
+        let _ = self.close_overlay_and(core, why, false);
+    }
+
+    fn close_overlay_and(
+        &mut self,
         _core: &mut Core,
         why: &'static str,
+        refocus: bool,
     ) -> Option<(String, Option<u64>)> {
         let open = self.overlay_open.take()?;
         tracing::debug!(kind = %open.kind, shown = open.shown, why, "popup closed");
@@ -2017,7 +2137,7 @@ impl BrowserWindow {
             overlay.set_visible(false);
         }
         self.overlay_event("overlay.hide", &json!({}));
-        if open.shown {
+        if open.shown && refocus {
             if let Some(view) = self.active_view() {
                 view.focus();
             }
@@ -2051,6 +2171,10 @@ impl BrowserWindow {
 
     fn apply_fullscreen(&mut self) {
         let on = self.fullscreen || self.page_fullscreen;
+        if on {
+            // Its button is gone with the toolbar.
+            self.close_extension_popup("the window went full screen", false);
+        }
         let is_on = self.window.fullscreen().is_some();
         if on != is_on {
             self.window

@@ -56,8 +56,37 @@ pub fn open_external_url(url: &str) -> io::Result<()> {
     }
 }
 
+/// Hands `target` to the shell on a thread of its own: the shell returns
+/// only once its own windows for the file (a security warning for a file
+/// from the internet, a choice of application) are answered, and wants a
+/// thread prepared for COM. A failure is logged.
 #[cfg(windows)]
 fn shell_execute(target: &Path, parameters: Option<&str>) -> io::Result<()> {
+    let target = target.to_path_buf();
+    let parameters = parameters.map(str::to_string);
+    std::thread::Builder::new()
+        .name("velocity-shell-open".into())
+        .spawn(move || {
+            use windows::Win32::System::Com::{
+                CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+            };
+            // SAFETY: COM is prepared for this thread and released by it.
+            let prepared =
+                unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) }
+                    .is_ok();
+            if let Err(err) = shell_execute_now(&target, parameters.as_deref()) {
+                tracing::warn!(%err, "the shell did not open a file");
+            }
+            if prepared {
+                // SAFETY: pairs the successful CoInitializeEx above.
+                unsafe { CoUninitialize() };
+            }
+        })
+        .map(|_| ())
+}
+
+#[cfg(windows)]
+fn shell_execute_now(target: &Path, parameters: Option<&str>) -> io::Result<()> {
     use windows::{
         core::{HSTRING, PCWSTR},
         Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},

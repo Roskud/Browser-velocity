@@ -133,6 +133,9 @@ pub enum ViewEvent {
     Focused {
         by_browser: bool,
     },
+    /// The WebView lost the keyboard focus (reported for extension windows
+    /// only, which close then).
+    FocusLost,
     /// Script asked to close the window (`window.close()`).
     CloseRequested,
     Download(DownloadEvent),

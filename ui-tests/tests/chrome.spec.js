@@ -1,6 +1,6 @@
 // Toolbar / tab strip document.
 const { test, expect } = require("@playwright/test");
-const { installMockHost, collectErrors, snapshot } = require("../mock-host");
+const { installMockHost, collectErrors, snapshot, extensionIcon } = require("../mock-host");
 
 async function open(page, overrides, query = "theme=dark&accent=violet&lang=en&frame=custom&platform=windows") {
   const errors = collectErrors(page);
@@ -9,6 +9,43 @@ async function open(page, overrides, query = "theme=dark&accent=violet&lang=en&f
   await expect(page.locator(".tab")).toHaveCount(snapshot.tabs.length);
   return errors;
 }
+
+test("the bookmarks bar is kept between states that do not carry it, and takes its icons by site", async ({ page }) => {
+  const errors = await open(page);
+  const icon = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+  const next = JSON.parse(JSON.stringify(snapshot));
+  next.bookmarks_bar = [
+    { id: 30, title: "Rust docs", url: "https://docs.rs/serde", is_folder: false },
+    { id: 31, title: "Elsewhere", url: "https://elsewhere.example/", is_folder: false },
+  ];
+  next.bookmark_icons = { "docs.rs": icon };
+  next.bookmarks_rev = 7;
+  await page.evaluate((state) => window.__mock.emit("state", state), next);
+  const docs = page.locator("#bookmarks-bar .bm-item", { hasText: "Rust docs" });
+  await expect(docs).toBeVisible();
+  await expect(docs.locator("img")).toHaveAttribute("src", icon);
+  // No icon for the other site: its letter.
+  await expect(page.locator("#bookmarks-bar .bm-item", { hasText: "Elsewhere" }).locator("img")).toHaveCount(0);
+
+  // States that do not carry the bar leave it as it is.
+  const lighter = JSON.parse(JSON.stringify(next));
+  delete lighter.bookmarks_bar;
+  delete lighter.bookmarks_other;
+  delete lighter.bookmark_icons;
+  delete lighter.bookmarks_rev;
+  lighter.tabs[0].title = "Another title";
+  await page.evaluate((state) => window.__mock.emit("state", state), lighter);
+  await expect(page.locator(".tab").first()).toContainText("Another title");
+  await expect(docs).toBeVisible();
+
+  // A new bar replaces it.
+  const empty = JSON.parse(JSON.stringify(next));
+  empty.bookmarks_bar = [];
+  empty.bookmarks_rev = 8;
+  await page.evaluate((state) => window.__mock.emit("state", state), empty);
+  await expect(page.locator("#bookmarks-bar .bm-empty")).toBeVisible();
+  expect(errors).toEqual([]);
+});
 
 test("renders tabs, toolbar and route chip from the host snapshot", async ({ page }) => {
   const errors = await open(page);
@@ -123,9 +160,10 @@ test("the bookmarks bar shows what fits and keeps the rest behind a chevron", as
     title: `Bookmark number ${index}`,
     url: `https://site${index}.example/`,
     is_folder: false,
-    favicon: null,
   }));
   next.bookmarks_other = true;
+  // The host numbers every bar it sends anew.
+  next.bookmarks_rev += 1;
   await page.evaluate((state) => window.__mock.emit("state", state), next);
   await expect(bar.locator(".bm-more")).toBeVisible();
   const wide = await shown();
@@ -170,11 +208,13 @@ test("the bookmarks bar shows what fits and keeps the rest behind a chevron", as
 
   // Nothing on the bar, something elsewhere: the folder is still offered.
   next.bookmarks_bar = [];
+  next.bookmarks_rev += 1;
   await page.evaluate((state) => window.__mock.emit("state", state), next);
   await expect(bar.locator(".bm-other")).toBeVisible();
   await expect(bar.locator(".bm-empty")).toHaveCount(0);
   // Nothing anywhere: the bar says how a bookmark gets there.
   next.bookmarks_other = false;
+  next.bookmarks_rev += 1;
   await page.evaluate((state) => window.__mock.emit("state", state), next);
   await expect(bar.locator(".bm-empty")).toContainText("Ctrl+D");
   expect(errors).toEqual([]);
@@ -573,5 +613,250 @@ test("toolbar details: grey close buttons on bars, a ring for downloads, one-lin
   expect(await badge.evaluate((node) => node.getBoundingClientRect().height)).toBeLessThanOrEqual(34);
   await page.setViewportSize({ width: 800, height: 400 });
   await expect(badge.locator("span")).toBeHidden();
+  expect(errors).toEqual([]);
+});
+
+// ------------------------------------------------------------- extensions --
+
+const UBLOCK = "ddkjiahejlhfcafbddmgiahcphecmpfh";
+const DARK_READER = "eimadpbcbfnmbkopoojfekhnkhdbieeh";
+const OTHER_PIXEL = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+
+/** The snapshot with these extensions, for a "state" event. */
+function withExtensions(extensions) {
+  const next = JSON.parse(JSON.stringify(snapshot));
+  next.extensions = Object.assign({}, next.extensions, extensions);
+  return next;
+}
+
+test("pinned extensions sit before the puzzle button, which opens the menu of them all", async ({ page }) => {
+  const errors = await open(page);
+  const last = (cmd) => page.evaluate((name) => window.__mock.last(name), cmd);
+  const opened = () => page.evaluate(() => window.__mock.count("overlay.open"));
+  const puzzle = page.locator("#btn-extensions");
+  await expect(puzzle).toBeVisible();
+  await expect(puzzle).toHaveAttribute("title", "Extensions");
+  await expect(puzzle.locator("svg.icon")).toHaveCount(1);
+
+  // Only the pinned one has a button of its own, with its picture and name.
+  const pins = page.locator("#ext-pins .ext-pin");
+  await expect(pins).toHaveCount(1);
+  const pin = pins.first();
+  await expect(pin).toHaveAttribute("data-extension", UBLOCK);
+  await expect(pin).toHaveAttribute("title", "uBlock Origin Lite");
+  await expect(pin).toHaveAttribute("aria-label", "uBlock Origin Lite");
+  await expect(pin.locator("img.favicon")).toHaveAttribute("src", extensionIcon);
+  await expect(pin).not.toHaveClass(/dim/);
+  // As in Edge: the pins, the puzzle button, then the rest of the toolbar.
+  const lefts = await page.evaluate(() =>
+    ["#ext-pins", "#btn-extensions", "#proxy-chip"].map((selector) => document.querySelector(selector).getBoundingClientRect().left)
+  );
+  expect(lefts[0]).toBeLessThan(lefts[1]);
+  expect(lefts[1]).toBeLessThan(lefts[2]);
+
+  // A click opens the extension's own window under its button.
+  await pin.click();
+  const popup = await last("extensions.popup");
+  expect(popup.id).toBe(UBLOCK);
+  expect(popup.anchor.width).toBeGreaterThan(0);
+  expect(popup.anchor.y).toBeGreaterThan(0);
+  expect(await opened()).toBe(0);
+  // When it cannot (no window, not running), its menu opens instead.
+  await page.evaluate(() => (window.__mock.fixtures["extensions.popup"] = { __error: { code: "extension_unavailable", message: "x" } }));
+  await pin.click();
+  await expect.poll(opened).toBe(1);
+  expect(await last("overlay.open")).toMatchObject({ kind: "extension_menu", align: "end", data: { id: UBLOCK } });
+  // The right button opens its menu.
+  await pin.click({ button: "right" });
+  await expect.poll(opened).toBe(2);
+  const menu = await last("overlay.open");
+  expect(menu).toMatchObject({ kind: "extension_menu", align: "end", data: { id: UBLOCK } });
+  expect(menu.anchor).toEqual(popup.anchor);
+
+  // The puzzle button opens the menu of all of them.
+  await puzzle.click();
+  const all = await last("overlay.open");
+  expect(all).toMatchObject({ kind: "extensions_menu", align: "end" });
+  expect(all.anchor.width).toBeGreaterThan(0);
+  expect(all.anchor.x).toBeGreaterThan(menu.anchor.x);
+  // So does the host (a shortcut, the self-test), under the same button.
+  await page.evaluate(() => window.__mock.emit("ui.popup", { kind: "extensions_menu" }));
+  await expect.poll(opened).toBe(4);
+  expect(await last("overlay.open")).toEqual(all);
+  expect(errors).toEqual([]);
+});
+
+test("the toolbar's extensions follow the host: hidden where there are none, dimmed while they cannot run", async ({ page }) => {
+  const errors = await open(page);
+  const pins = page.locator("#ext-pins .ext-pin");
+  const show = (extensions) => page.evaluate((state) => window.__mock.emit("state", state), withExtensions(extensions));
+  await expect(pins).toHaveCount(1);
+  await pins.first().evaluate((node) => (node.__kept = true));
+
+  // Two pinned, in the host's order (by name). The button that was there is
+  // kept, not drawn anew.
+  const both = [
+    { id: DARK_READER, name: "Dark Reader", pinned: true, popup: true, options: true, problem: false },
+    { id: UBLOCK, name: "uBlock Origin Lite", pinned: true, popup: true, options: true, problem: false },
+  ];
+  await show({ items: both });
+  await expect(pins).toHaveCount(2);
+  await expect(pins.nth(0)).toHaveAttribute("data-extension", DARK_READER);
+  expect(await pins.nth(1).evaluate((node) => node.__kept === true)).toBe(true);
+  // No picture known: its first letter.
+  await expect(pins.nth(0).locator(".favicon.letter")).toHaveText("D");
+  await expect(pins.nth(1).locator("img.favicon")).toHaveAttribute("src", extensionIcon);
+
+  // The pictures come separately, the whole map at a time.
+  await page.evaluate((icon) => window.__mock.emit("extension_icons", { icons: { eimadpbcbfnmbkopoojfekhnkhdbieeh: icon } }), OTHER_PIXEL);
+  await expect(pins.nth(0).locator("img.favicon")).toHaveAttribute("src", OTHER_PIXEL);
+  await expect(pins.nth(1).locator(".favicon.letter")).toHaveText("u");
+  // Nothing but a data: image is ever shown (a remote one would be loaded).
+  await page.evaluate(() => window.__mock.emit("extension_icons", { icons: { eimadpbcbfnmbkopoojfekhnkhdbieeh: "https://tracker.example/icon.png" } }));
+  await expect(pins.locator("img")).toHaveCount(0);
+  await expect(pins.nth(0).locator(".favicon.letter")).toHaveText("D");
+
+  // Not running (a restart, a mandatory proxy waiting for one): dimmed, and
+  // still a button.
+  await show({ items: both, running: false });
+  await expect(pins.nth(0)).toHaveClass(/dim/);
+  await expect(pins.nth(1)).toHaveClass(/dim/);
+  await pins.nth(1).click();
+  expect((await page.evaluate(() => window.__mock.last("extensions.popup"))).id).toBe(UBLOCK);
+  await show({ items: both, held: true });
+  await expect(pins.nth(0)).toHaveClass(/dim/);
+  // One that did not start is dimmed alone.
+  await show({ items: [both[0], { ...both[1], problem: true }] });
+  await expect(pins.nth(0)).not.toHaveClass(/dim/);
+  await expect(pins.nth(1)).toHaveClass(/dim/);
+
+  // Unpinned elsewhere: its button goes, the puzzle button stays.
+  await show({ items: [{ ...both[0], pinned: false }, both[1]] });
+  await expect(pins).toHaveCount(1);
+  await expect(pins.first()).toHaveAttribute("data-extension", UBLOCK);
+
+  // None installed, or a private window: no puzzle button and no pins.
+  await show({ shown: false, items: both });
+  await expect(page.locator("#btn-extensions")).toBeHidden();
+  await expect(page.locator("#ext-pins")).toBeHidden();
+  await expect(pins).toHaveCount(0);
+  // Asked for the menu all the same, it opens under the main menu's button.
+  await page.evaluate(() => window.__mock.emit("ui.popup", { kind: "extensions_menu" }));
+  const asked = await page.evaluate(() => window.__mock.last("overlay.open"));
+  const menuButton = await page.locator("#btn-menu").boundingBox();
+  expect(asked.kind).toBe("extensions_menu");
+  expect(asked.anchor.x).toBeCloseTo(menuButton.x, 0);
+
+  // A name is text, never markup.
+  const hostile = '<img src=x onerror="window.__pwned = 1">';
+  await show({ shown: true, items: [{ ...both[1], name: hostile }] });
+  await expect(pins.first()).toHaveAttribute("title", hostile);
+  expect(await page.evaluate(() => window.__pwned)).toBeUndefined();
+  expect(await page.locator("img[src='x']").count()).toBe(0);
+  expect(errors).toEqual([]);
+});
+
+test("the toolbar shows no extensions before the host says there are some, nor in a private window", async ({ page }) => {
+  const errors = collectErrors(page);
+  await installMockHost(page);
+  // The host has not answered yet.
+  await page.addInitScript(() => {
+    const post = window.ipc.postMessage;
+    window.ipc.postMessage = (text) => {
+      const message = JSON.parse(text);
+      if (message.cmd === "chrome.ready") {
+        window.__mock.token = message.t;
+        window.__mock.calls.push({ cmd: message.cmd, args: message.args });
+        return;
+      }
+      post(text);
+    };
+  });
+  await page.goto("/chrome.html?theme=dark&accent=violet&lang=ru&frame=custom&platform=windows&private=1");
+  await expect.poll(() => page.evaluate(() => window.__mock.count("chrome.ready"))).toBe(1);
+  await expect(page.locator("#btn-extensions")).toBeHidden();
+  await expect(page.locator("#ext-pins")).toBeHidden();
+
+  // A private window: the host has none to show there.
+  const state = withExtensions({ shown: false });
+  state.window.private = true;
+  await page.evaluate((next) => window.__mock.emit("state", next), state);
+  await expect(page.locator("#private-badge")).toBeVisible();
+  await expect(page.locator(".tab")).toHaveCount(snapshot.tabs.length);
+  await expect(page.locator("#btn-extensions")).toBeHidden();
+  await expect(page.locator("#ext-pins")).toBeHidden();
+  await expect(page.locator(".ext-pin")).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
+test("pinned extensions never squeeze the address bar below 280 px: the last ones give way", async ({ page }) => {
+  const errors = await open(page);
+  const many = Array.from({ length: 8 }, (_, index) => ({
+    id: String.fromCharCode(97 + index).repeat(32),
+    name: `Extension ${index + 1}`,
+    pinned: true,
+    popup: true,
+    options: false,
+    problem: false,
+  }));
+  await page.evaluate((state) => window.__mock.emit("state", state), withExtensions({ items: many }));
+  await expect(page.locator(".ext-pin")).toHaveCount(8);
+  const layout = () =>
+    page.evaluate(() => ({
+      omnibox: document.getElementById("omnibox").getBoundingClientRect().width,
+      shown: Array.from(document.querySelectorAll(".ext-pin")).map((pin) => !pin.hidden),
+    }));
+  const visible = async () => (await layout()).shown.filter(Boolean).length;
+  // The shown ones come first; only the last ones are hidden.
+  const inOrder = (shown) => shown.indexOf(false) === -1 || shown.slice(shown.indexOf(false)).every((on) => !on);
+
+  // A wide window has room for all of them.
+  let now = await layout();
+  expect(now.shown.every(Boolean)).toBe(true);
+  expect(now.omnibox).toBeGreaterThanOrEqual(280);
+
+  // Narrower: some give way, and the address bar keeps its 280 px.
+  await page.setViewportSize({ width: 900, height: 400 });
+  await expect.poll(visible).toBeLessThan(8);
+  now = await layout();
+  expect(now.shown.filter(Boolean).length).toBeGreaterThan(0);
+  expect(inOrder(now.shown)).toBe(true);
+  expect(now.omnibox).toBeGreaterThanOrEqual(280);
+  const at900 = now.shown.filter(Boolean).length;
+  // One more pin would have taken the address bar below its minimum.
+  const tight = await page.evaluate((count) => {
+    const pins = document.querySelectorAll(".ext-pin");
+    pins[count].hidden = false;
+    const width = document.getElementById("omnibox").getBoundingClientRect().width;
+    pins[count].hidden = true;
+    return width;
+  }, at900);
+  expect(tight).toBeLessThan(280);
+
+  await page.setViewportSize({ width: 760, height: 400 });
+  await expect.poll(visible).toBeLessThan(at900);
+  now = await layout();
+  expect(inOrder(now.shown)).toBe(true);
+  expect(now.omnibox).toBeGreaterThanOrEqual(280);
+
+  // So narrow that none fits: all of them give way, the puzzle button stays.
+  await page.setViewportSize({ width: 600, height: 400 });
+  await expect.poll(visible).toBe(0);
+  await expect(page.locator("#btn-extensions")).toBeVisible();
+
+  // Wider again: they come back. Each keeps its size meanwhile.
+  await page.setViewportSize({ width: 1280, height: 400 });
+  await expect.poll(visible).toBe(8);
+  expect(await page.locator(".ext-pin").first().evaluate((node) => [getComputedStyle(node).flexShrink, node.getBoundingClientRect().width])).toEqual(["0", 32]);
+
+  // A route chip that grows (to its widest here) takes its room from the
+  // pins, not from the address bar.
+  await page.setViewportSize({ width: 900, height: 400 });
+  await expect.poll(visible).toBe(at900);
+  const wide = withExtensions({ items: many });
+  wide.proxy = Object.assign({}, wide.proxy, { label: "A proxy with a very long name indeed, in Frankfurt" });
+  await page.evaluate((state) => window.__mock.emit("state", state), wide);
+  await expect.poll(visible).toBeLessThan(at900);
+  expect((await layout()).omnibox).toBeGreaterThanOrEqual(280);
   expect(errors).toEqual([]);
 });

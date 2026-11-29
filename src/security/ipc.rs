@@ -239,6 +239,16 @@ const CAPABILITIES: &[(&str, &[Who])] = &[
         &[Who::Page(P::Extensions), Who::Page(P::Settings)],
     ),
     ("extensions.suggest", &[Who::Page(P::Settings)]),
+    // The toolbar's buttons open an extension's window; its extensions menu
+    // also opens an extension's settings page, pins and unpins, and removes
+    // (after asking, as the extensions page does).
+    ("extensions.popup", &[Who::Chrome, Who::Overlay]),
+    ("extensions.open", &[Who::Overlay, Who::Page(P::Extensions)]),
+    ("extensions.pin", &[Who::Overlay, Who::Page(P::Extensions)]),
+    (
+        "extensions.remove",
+        &[Who::Overlay, Who::Page(P::Extensions)],
+    ),
     ("extensions.", &[Who::Page(P::Extensions)]),
     // --- error page ----------------------------------------------------------
     ("error.", &[Who::Page(P::Error)]),
@@ -405,6 +415,62 @@ mod tests {
         ] {
             assert!(!is_allowed(Principal::Chrome, command), "{command}");
         }
+    }
+
+    /// The toolbar opens extensions' windows; its extensions menu manages
+    /// what is installed as far as the extensions page lets the user, but
+    /// neither installs anything nor lists more than the menu shows.
+    #[test]
+    fn the_toolbar_and_its_menu_reach_extensions_only_so_far() {
+        assert!(is_allowed(Principal::Chrome, "extensions.popup"));
+        for command in [
+            "extensions.popup",
+            "extensions.open",
+            "extensions.pin",
+            "extensions.remove",
+        ] {
+            assert!(is_allowed(Principal::Overlay, command), "{command}");
+        }
+        for command in [
+            "extensions.pin",
+            "extensions.remove",
+            "extensions.open",
+            "extensions.list",
+            "extensions.install",
+            "extensions.fetch",
+            "extensions.upload_begin",
+            "extensions.take_offer",
+        ] {
+            assert!(!is_allowed(Principal::Chrome, command), "{command}");
+        }
+        for command in [
+            "extensions.list",
+            "extensions.install",
+            "extensions.fetch",
+            "extensions.upload_begin",
+            "extensions.upload_piece",
+            "extensions.upload_end",
+            "extensions.discard",
+            "extensions.take_offer",
+            "extensions.suggest",
+            "extensions.set_enabled",
+        ] {
+            assert!(!is_allowed(Principal::Overlay, command), "{command}");
+        }
+        // The extensions page keeps everything it had, and pins too.
+        for command in [
+            "extensions.open",
+            "extensions.remove",
+            "extensions.pin",
+            "extensions.install",
+        ] {
+            assert!(
+                is_allowed(Principal::Page(InternalPage::Extensions), command),
+                "{command}"
+            );
+        }
+        // An extension's own page is anybody's: nothing.
+        assert!(!is_allowed(Principal::Web, "extensions.popup"));
     }
 
     #[test]

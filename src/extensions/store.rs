@@ -46,6 +46,8 @@ pub struct Installed {
     pub version: String,
     pub description: String,
     pub enabled: bool,
+    /// Shown on the toolbar (the rest are in its extensions menu).
+    pub pinned: bool,
     /// Name of the directory of the installed version, under the
     /// extension's own. Not told to pages.
     #[serde(skip)]
@@ -75,9 +77,17 @@ pub struct Wanted {
     /// Where its files are.
     pub path: PathBuf,
     pub enabled: bool,
-    /// The pages of its own the browser offers to open (its settings, what
-    /// its toolbar button would show), relative to its directory.
-    pub pages: Vec<String>,
+    /// The pages of its own the browser offers to open, relative to its
+    /// directory: its settings, and the window its toolbar button shows.
+    pub options_page: Option<String>,
+    pub popup_page: Option<String>,
+}
+
+impl Wanted {
+    /// The pages of its own the browser offers to open.
+    pub fn pages(&self) -> impl Iterator<Item = &String> {
+        self.options_page.iter().chain(self.popup_page.iter())
+    }
 }
 
 /// Where the extensions of a profile are kept.
@@ -87,7 +97,7 @@ pub fn root_of(profile_dir: &Path) -> PathBuf {
 
 const COLUMNS: &str =
     "id, name, version, description, enabled, directory, origin, source, verified,
-    manifest_version, assessment, options_page, popup_page, icon, installed_at, updated_at";
+    manifest_version, assessment, options_page, popup_page, icon, installed_at, updated_at, pinned";
 
 fn row_to_installed(row: &rusqlite::Row<'_>) -> rusqlite::Result<Installed> {
     Ok(Installed {
@@ -108,6 +118,7 @@ fn row_to_installed(row: &rusqlite::Row<'_>) -> rusqlite::Result<Installed> {
         icon: row.get(13)?,
         installed_at: row.get(14)?,
         updated_at: row.get(15)?,
+        pinned: row.get::<_, i64>(16)? != 0,
     })
 }
 
@@ -142,21 +153,35 @@ pub fn any_enabled(conn: &Connection) -> storage::Result<bool> {
 /// What the engine should have: every installed extension whose files are
 /// where they should be.
 pub fn wanted(conn: &Connection, root: &Path) -> storage::Result<Vec<Wanted>> {
-    Ok(list(conn)?
+    Ok(wanted_of(list(conn)?, root))
+}
+
+/// The installed extensions as listed, with those the engine should have
+/// (see [`wanted`]) - from one reading of the table. An extension whose files
+/// are gone stays listed, to be removed or installed again.
+pub fn installed_and_wanted(
+    conn: &Connection,
+    root: &Path,
+) -> storage::Result<(Vec<Installed>, Vec<Wanted>)> {
+    let installed = list(conn)?;
+    let wanted = wanted_of(installed.clone(), root);
+    Ok((installed, wanted))
+}
+
+fn wanted_of(installed: Vec<Installed>, root: &Path) -> Vec<Wanted> {
+    installed
         .into_iter()
         .filter(|extension| is_valid_id(&extension.id) && is_directory_name(&extension.directory))
         .map(|extension| Wanted {
             path: root.join(&extension.id).join(&extension.directory),
-            pages: [extension.options_page, extension.popup_page]
-                .into_iter()
-                .flatten()
-                .collect(),
+            options_page: extension.options_page,
+            popup_page: extension.popup_page,
             id: extension.id,
             directory: extension.directory,
             enabled: extension.enabled,
         })
         .filter(|wanted| wanted.path.join("manifest.json").is_file())
-        .collect())
+        .collect()
 }
 
 /// Names this module gives the directory of an installed version.
@@ -286,6 +311,15 @@ pub fn set_enabled(conn: &Connection, id: &str, enabled: bool) -> storage::Resul
     )? > 0)
 }
 
+/// Pins an extension to the toolbar or takes it off. False if there is none
+/// of that identifier.
+pub fn set_pinned(conn: &Connection, id: &str, pinned: bool) -> storage::Result<bool> {
+    Ok(conn.execute(
+        "UPDATE extensions SET pinned = ?2 WHERE id = ?1",
+        params![id, pinned as i64],
+    )? > 0)
+}
+
 /// Removes an extension: its row and its files. False if there was none.
 pub fn remove(conn: &Connection, root: &Path, id: &str) -> storage::Result<bool> {
     let removed = conn.execute("DELETE FROM extensions WHERE id = ?1", [id])? > 0;
@@ -310,9 +344,12 @@ pub fn read_synced(engine_dir: &Path) -> std::collections::HashMap<String, Strin
         .unwrap_or_default()
 }
 
-/// Records what an engine has been given.
+/// Records what an engine has been given. The engine's data directory is
+/// made if it is not there yet: the first plan of an engine is written down
+/// before the engine has started and made it.
 pub fn write_synced(engine_dir: &Path, synced: &std::collections::HashMap<String, String>) {
     if let Ok(text) = serde_json::to_vec(synced) {
+        let _ = fs::create_dir_all(engine_dir);
         let _ = fs::write(engine_dir.join(SYNCED_FILE), text);
     }
 }
@@ -334,28 +371,41 @@ pub fn synced_ahead<'a>(
     ahead
 }
 
-/// The record of an engine after it answered a plan: which of the
-/// extensions it was `given` (identifier to directory) it has now - and,
-/// from the `previous` record, those it would not let go of or take again.
-/// The record is what the browser may take away from the engine later: an
-/// extension the engine refused to remove is still the browser's to remove,
-/// and one it refused to take again in a new version still has the old one
-/// there.
+/// The record of an engine after it answered a plan. It is updated, not
+/// rebuilt: other plans may have written to it since this one was made (a
+/// plan waiting behind this one writes ahead; an answer can come late).
+/// What this plan learnt goes in: an extension of the plan the engine has
+/// now is recorded with the directory it was `given` from, and one the
+/// engine removed goes. An extension the plan knew of - it was in the
+/// record the plan was made from (`known`) or among those it gave - that
+/// the engine neither listed, nor has now, nor refused, is not there any
+/// more and goes too. Everything else stays: an extension the engine refused
+/// to remove is still the browser's to remove later, and one it refused to
+/// take in a new version keeps the record of the old one, so that it is
+/// given again.
 pub fn synced_after(
     previous: &std::collections::HashMap<String, String>,
+    known: &[String],
     given: &std::collections::HashMap<String, String>,
     report: &super::EngineReport,
 ) -> std::collections::HashMap<String, String> {
-    let mut synced: std::collections::HashMap<String, String> = report
-        .present
-        .iter()
-        .filter_map(|(id, _)| Some((id.clone(), given.get(id)?.clone())))
-        .collect();
-    for (id, _) in &report.refused {
-        if let Some(directory) = previous.get(id) {
-            synced
-                .entry(id.clone())
-                .or_insert_with(|| directory.clone());
+    let mut synced = previous.clone();
+    for (id, _) in &report.present {
+        if let Some(directory) = given.get(id) {
+            synced.insert(id.clone(), directory.clone());
+        }
+    }
+    for id in &report.removed {
+        synced.remove(id);
+    }
+    let still_there = |id: &str| {
+        report.listed.iter().any(|listed| listed == id)
+            || report.present.iter().any(|(present, _)| present == id)
+            || report.refused.iter().any(|(refused, _)| refused == id)
+    };
+    for id in known.iter().chain(given.keys()) {
+        if !still_there(id) {
+            synced.remove(id);
         }
     }
     synced
@@ -468,7 +518,12 @@ mod tests {
         );
         assert!(wanted_now[0].path.join("content.js").is_file());
         assert!(wanted_now[0].enabled);
-        assert_eq!(wanted_now[0].pages, ["options.html", "popup.html"]);
+        assert_eq!(wanted_now[0].options_page.as_deref(), Some("options.html"));
+        assert_eq!(wanted_now[0].popup_page.as_deref(), Some("popup.html"));
+        assert_eq!(
+            wanted_now[0].pages().collect::<Vec<_>>(),
+            ["options.html", "popup.html"]
+        );
 
         // What a page is told has no directory in it.
         let told = serde_json::to_value(&installed).unwrap();
@@ -482,6 +537,10 @@ mod tests {
         let root = root_of(dir.path());
         let mut conn = conn();
         let first = install(&mut conn, &root, &package(MANIFEST), "").unwrap();
+        // Installed on the toolbar; the user takes it off.
+        assert!(first.pinned);
+        assert!(set_pinned(&conn, &first.id, false).unwrap());
+        assert!(!set_pinned(&conn, &"z".repeat(32), false).unwrap());
         assert!(set_enabled(&conn, &first.id, false).unwrap());
         assert!(!any_enabled(&conn).unwrap());
 
@@ -490,8 +549,10 @@ mod tests {
         assert_eq!(second.id, first.id);
         assert_eq!(second.version, "1.3.0");
         assert_ne!(second.directory, first.directory);
-        // Disabled before, disabled still; installed when it first was.
+        // Disabled before, disabled still; off the toolbar still; installed
+        // when it first was.
         assert!(!second.enabled);
+        assert!(!second.pinned);
         assert_eq!(second.installed_at, first.installed_at);
         assert_eq!(list(&conn).unwrap().len(), 1);
         // The old version's files are gone, the new one's are there.
@@ -598,6 +659,7 @@ mod tests {
                 .map(|(id, dir)| (id.to_string(), dir.to_string()))
                 .collect()
         };
+        let ids = |list: &[&str]| -> Vec<String> { list.iter().map(|id| id.to_string()).collect() };
         let refused = |id: &str| (id.to_string(), "Unspecified error (0x80004005)".to_string());
 
         // Taken: recorded with the directory it was given from.
@@ -606,35 +668,38 @@ mod tests {
             present: vec![("a".into(), true)],
             ..Default::default()
         };
-        assert_eq!(synced_after(&map(&[]), &given, &report), given);
+        assert_eq!(synced_after(&map(&[]), &[], &given, &report), given);
 
         // Removed when it was no longer wanted: gone from the record.
         let report = EngineReport {
-            removed: vec!["a".into()],
+            listed: ids(&["a"]),
+            removed: ids(&["a"]),
             ..Default::default()
         };
-        assert!(synced_after(&map(&[("a", "1.0")]), &map(&[]), &report).is_empty());
+        assert!(synced_after(&map(&[("a", "1.0")]), &ids(&["a"]), &map(&[]), &report).is_empty());
 
         // The engine would not remove it: it is still the browser's to
         // remove, the next time.
         let report = EngineReport {
+            listed: ids(&["a"]),
             refused: vec![refused("a")],
             ..Default::default()
         };
         assert_eq!(
-            synced_after(&map(&[("a", "1.0")]), &map(&[]), &report),
+            synced_after(&map(&[("a", "1.0")]), &ids(&["a"]), &map(&[]), &report),
             map(&[("a", "1.0")])
         );
 
         // A new version was refused: the old one is what the record says the
         // engine has, so the new one is tried again and an uninstall still
         // reaches it.
-        let report = EngineReport {
-            refused: vec![refused("a")],
-            ..Default::default()
-        };
         assert_eq!(
-            synced_after(&map(&[("a", "1.0")]), &map(&[("a", "2.0")]), &report),
+            synced_after(
+                &map(&[("a", "1.0")]),
+                &ids(&["a"]),
+                &map(&[("a", "2.0")]),
+                &report
+            ),
             map(&[("a", "1.0")])
         );
 
@@ -643,41 +708,80 @@ mod tests {
         // already known as it was.
         let ahead = synced_ahead(&map(&[("a", "1.0")]), ["a", "b"]);
         assert_eq!(ahead, map(&[("a", "1.0"), ("b", "")]));
-        // The engine's answer never came: "b" is still in the record, so an
-        // uninstall later takes it away from the engine. Once the engine
-        // has it, the record says where from.
+        // Once the engine has it, the record says where from.
+        let both = map(&[("a", "1.0"), ("b", "2.0")]);
         let report = EngineReport {
+            listed: ids(&["a"]),
             present: vec![("a".into(), true), ("b".into(), true)],
             ..Default::default()
         };
-        assert_eq!(
-            synced_after(&ahead, &map(&[("a", "1.0"), ("b", "2.0")]), &report),
-            map(&[("a", "1.0"), ("b", "2.0")])
-        );
+        assert_eq!(synced_after(&ahead, &ids(&["a"]), &both, &report), both);
         // The engine would not take the new one: it stays written down, with
         // no directory, and is offered again.
         let report = EngineReport {
+            listed: ids(&["a"]),
             present: vec![("a".into(), true)],
             refused: vec![refused("b")],
             ..Default::default()
         };
         assert_eq!(
-            synced_after(&ahead, &map(&[("a", "1.0"), ("b", "2.0")]), &report),
+            synced_after(&ahead, &ids(&["a"]), &both, &report),
             map(&[("a", "1.0"), ("b", "")])
+        );
+
+        // What another plan wrote meanwhile - ahead of a plan waiting behind
+        // this one, or in a later answer - is not this plan's to undo.
+        let report = EngineReport {
+            listed: ids(&["a", "m"]),
+            present: vec![("a".into(), true)],
+            engines_own: ids(&["m"]),
+            ..Default::default()
+        };
+        assert_eq!(
+            synced_after(
+                &map(&[("a", "1.0"), ("y", ""), ("z", "3.0")]),
+                &ids(&["a"]),
+                &map(&[("a", "1.0")]),
+                &report
+            ),
+            map(&[("a", "1.0"), ("y", ""), ("z", "3.0")])
+        );
+        // One this plan knew of that the engine does not have any more goes.
+        assert_eq!(
+            synced_after(
+                &map(&[("a", "1.0"), ("z", "3.0")]),
+                &ids(&["a", "z"]),
+                &map(&[("a", "1.0")]),
+                &report
+            ),
+            map(&[("a", "1.0")])
         );
 
         // Something the engine refused that the browser never gave it, and
         // the engine's own extensions, never enter the record.
         let report = EngineReport {
+            listed: ids(&["a", "mhjfbmdgcfjbbpaeojofohoefgiehjai"]),
             present: vec![("a".into(), true)],
             refused: vec![refused("b")],
-            engines_own: vec!["mhjfbmdgcfjbbpaeojofohoefgiehjai".into()],
+            engines_own: ids(&["mhjfbmdgcfjbbpaeojofohoefgiehjai"]),
             ..Default::default()
         };
         assert_eq!(
-            synced_after(&map(&[]), &map(&[("a", "1.0")]), &report),
+            synced_after(&map(&[]), &[], &map(&[("a", "1.0")]), &report),
             map(&[("a", "1.0")])
         );
+    }
+
+    #[test]
+    fn the_record_of_an_engine_not_started_yet_is_kept() {
+        // The first plan of an engine is written down before the engine
+        // has made its data directory.
+        let dir = tempfile::tempdir().unwrap();
+        let engine = dir.path().join("webview").join("proxy-1");
+        let ahead: std::collections::HashMap<String, String> =
+            [("a".repeat(32), String::new())].into();
+        write_synced(&engine, &ahead);
+        assert_eq!(read_synced(&engine), ahead);
     }
 
     #[test]

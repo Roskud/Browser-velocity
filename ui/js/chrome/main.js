@@ -25,6 +25,8 @@ const els = {
   url: $("#url"),
   zoom: $("#zoom-badge"),
   star: $("#btn-star"),
+  extPins: $("#ext-pins"),
+  extensions: $("#btn-extensions"),
   proxy: $("#proxy-chip"),
   shield: $("#btn-shield"),
   downloads: $("#btn-downloads"),
@@ -45,6 +47,12 @@ let state = null;
 const favicons = new Map();
 /** Tab elements by id, reused across renders. */
 const tabNodes = new Map();
+/** Extension icons by id (pushed separately: the state is resent often). */
+let extensionIcons = {};
+/** Counts the icon maps received, so a new one redraws the pins. */
+let extensionIconsRev = 0;
+/** Buttons of the pinned extensions by id, reused across renders. */
+const pinNodes = new Map();
 
 // ---------------------------------------------------------------- helpers --
 
@@ -417,6 +425,85 @@ function renderToolbar() {
   els.profile.textContent = (profile.name || "?").trim().charAt(0);
   els.profile.title = `${t("chrome.profile")}: ${profile.name || ""}`;
   if (profile.color) els.profile.style.background = profile.color;
+
+  renderExtensions();
+}
+
+// ------------------------------------------------------------- extensions --
+
+// The address bar keeps at least this width: pinned extensions that leave it
+// less are hidden (they are still in the menu of the puzzle button).
+const OMNIBOX_MIN_WIDTH = 280;
+
+function createPin(id) {
+  const node = h("button.icon-btn.ext-pin", { dataset: { extension: id } });
+  // The extension's own window, under its button. An extension without one,
+  // or one that cannot run now, gets its menu instead, which says why.
+  node.addEventListener("click", () => {
+    call("extensions.popup", { id, anchor: rectOf(node) }).catch(() => openPopup("extension_menu", node, "end", { id }));
+  });
+  node.addEventListener("contextmenu", (event) => {
+    event.preventDefault();
+    openPopup("extension_menu", node, "end", { id });
+  });
+  return node;
+}
+
+function renderExtensions() {
+  const extensions = state.extensions || {};
+  const shown = !!extensions.shown;
+  els.extensions.hidden = !shown;
+  els.extPins.hidden = !shown;
+  const pinned = shown && Array.isArray(extensions.items) ? extensions.items.filter((item) => item.pinned) : [];
+  // Extensions that cannot run now (a restart, a mandatory proxy waiting
+  // for one, an engine error) are drawn dimmed, and stay clickable.
+  const stopped = !extensions.running || !!extensions.held;
+  const signature = JSON.stringify([pinned, stopped, extensionIconsRev]);
+  if (els.extPins.dataset.sig === signature) return;
+  els.extPins.dataset.sig = signature;
+  const seen = new Set();
+  let previous = null;
+  for (const item of pinned) {
+    seen.add(item.id);
+    let node = pinNodes.get(item.id);
+    if (!node) {
+      node = createPin(item.id);
+      pinNodes.set(item.id, node);
+    }
+    const name = item.name || item.id;
+    if (node.title !== name) {
+      node.title = name;
+      node.setAttribute("aria-label", name);
+    }
+    // Only a data: image is shown (favicon() checks); else the first letter.
+    const face = extensionIcons[item.id] || "";
+    if (node.face !== face || node.faceName !== name) {
+      node.face = face;
+      node.faceName = name;
+      mount(node, favicon(face, name));
+    }
+    node.classList.toggle("dim", stopped || !!item.problem);
+    const expected = previous ? previous.nextSibling : els.extPins.firstChild;
+    if (node !== expected) els.extPins.insertBefore(node, expected);
+    previous = node;
+  }
+  for (const [id, node] of pinNodes) {
+    if (!seen.has(id)) {
+      node.remove();
+      pinNodes.delete(id);
+    }
+  }
+}
+
+// All the pins are shown, then the last ones hidden while the address bar
+// is narrower than its minimum.
+function fitPins() {
+  const pins = Array.from(els.extPins.children);
+  if (els.extPins.hidden || pins.length === 0) return;
+  const cramped = () => els.omnibox.getBoundingClientRect().width < OMNIBOX_MIN_WIDTH;
+  if (!pins.some((pin) => pin.hidden) && !cramped()) return;
+  for (const pin of pins) pin.hidden = false;
+  for (let index = pins.length - 1; index >= 0 && cramped(); index -= 1) pins[index].hidden = true;
 }
 
 // ---------------------------------------------------------- bookmarks bar --
@@ -425,11 +512,37 @@ function renderToolbar() {
 const BAR_FOLDER = 1;
 const OTHER_FOLDER = 2;
 
+// The bookmarks bar as the host last sent it: it comes with a state only
+// when it changed, and its sites' icons come apart from its items, by host
+// (most of a state's weight was the bar with an icon in every item).
+const bar = { items: [], other: false, icons: {}, rev: -1 };
+
+function takeBookmarks(snapshot) {
+  if (!snapshot || !("bookmarks_bar" in snapshot)) return;
+  bar.items = Array.isArray(snapshot.bookmarks_bar) ? snapshot.bookmarks_bar : [];
+  bar.other = !!snapshot.bookmarks_other;
+  const icons = snapshot.bookmark_icons;
+  bar.icons = icons && typeof icons === "object" ? icons : {};
+  bar.rev = typeof snapshot.bookmarks_rev === "number" ? snapshot.bookmarks_rev : bar.rev + 1;
+}
+
+function hostOf(url) {
+  try {
+    return new URL(url).hostname.toLowerCase();
+  } catch {
+    return "";
+  }
+}
+
+// More than this never fit on a bar, however wide the screen: the rest are
+// reached through the chevron, without a button of their own in the page.
+const BAR_BUTTONS = 120;
+
 function bookmarkButton(item) {
   const button = h(
     "button.bm-item",
     { title: item.url ? `${item.title}\n${item.url}` : item.title },
-    item.is_folder ? icon("folder") : favicon(item.favicon, item.title || item.url),
+    item.is_folder ? icon("folder") : favicon(item.url ? bar.icons[hostOf(item.url)] : null, item.title || item.url),
     h("span.label", { text: item.title || item.url || "" })
   );
   button.addEventListener("click", (event) => {
@@ -458,9 +571,9 @@ function renderBookmarks() {
   const visible = !!state.settings.show_bookmarks_bar;
   els.bookmarks.classList.toggle("hidden", !visible);
   if (!visible) return;
-  const items = state.bookmarks_bar || [];
-  const other = !!state.bookmarks_other;
-  const signature = JSON.stringify([items, other]);
+  const items = bar.items;
+  const other = bar.other;
+  const signature = String(bar.rev);
   if (els.bookmarks.dataset.sig === signature) return;
   els.bookmarks.dataset.sig = signature;
   if (items.length === 0 && !other) {
@@ -477,7 +590,9 @@ function renderBookmarks() {
     ? h("button.bm-item.bm-other", { title: t("bookmarks.other") }, icon("folder"), h("span.label", { text: t("bookmarks.other") }))
     : null;
   if (rest) rest.addEventListener("click", () => openPopup("bookmark_folder", rest, "end", { id: OTHER_FOLDER }));
-  mount(els.bookmarks, h("div.bm-list", items.map(bookmarkButton)), more, rest);
+  const list = h("div.bm-list", items.slice(0, BAR_BUTTONS).map(bookmarkButton));
+  list.dataset.total = String(items.length);
+  mount(els.bookmarks, list, more, rest);
   fitBookmarks();
 }
 
@@ -488,9 +603,11 @@ function fitBookmarks() {
   const more = els.bookmarks.querySelector(".bm-more");
   if (!list || !more) return;
   const items = Array.from(list.children);
+  // Bookmarks beyond those given a button are behind the chevron in any case.
+  const beyond = (Number(list.dataset.total) || items.length) > items.length;
   for (const item of items) item.classList.remove("hidden");
   more.classList.add("hidden");
-  if (list.scrollWidth <= list.clientWidth) return;
+  if (!beyond && list.scrollWidth <= list.clientWidth) return;
   // The chevron takes room of its own, so the list is measured with it.
   more.classList.remove("hidden");
   const limit = list.clientWidth;
@@ -653,6 +770,8 @@ function render() {
   renderBookmarks();
   renderFind();
   renderInfobars();
+  // The route chip or a pin may have changed what the address bar has left.
+  fitPins();
   reportLayout();
 }
 
@@ -664,6 +783,7 @@ function wire() {
   setIcon(els.forward, "forward");
   setIcon(els.home, "home");
   setIcon(els.downloads, "download");
+  setIcon(els.extensions, "puzzle");
   setIcon(els.menu, "menu");
   setIcon($("#wc-min"), "win-minimize");
   setIcon($("#wc-close"), "win-close");
@@ -694,6 +814,7 @@ function wire() {
   els.siteInfo.addEventListener("click", () => openPopup("site_info", els.siteInfo, "start"));
   els.zoom.addEventListener("click", () => openPopup("zoom", els.zoom, "end"));
   els.star.addEventListener("click", () => openPopup("bookmark", els.star, "end"));
+  els.extensions.addEventListener("click", () => openPopup("extensions_menu", els.extensions, "end"));
   els.proxy.addEventListener("click", () => openPopup("proxy", els.proxy, "end"));
   els.shield.addEventListener("click", () => openPopup("shield", els.shield, "end"));
   els.downloads.addEventListener("click", () => openPopup("downloads", els.downloads, "end"));
@@ -766,6 +887,8 @@ function wire() {
   });
   new ResizeObserver(() => {
     if (state) revealActiveTab();
+    // A narrower window leaves the address bar less room for pins.
+    fitPins();
     reportLayout();
   }).observe(els.chrome);
   // A wider or narrower window fits a different number of bookmarks.
@@ -777,6 +900,7 @@ function wire() {
 
 // Host events.
 on("state", (snapshot) => {
+  takeBookmarks(snapshot);
   state = snapshot;
   render();
 });
@@ -786,6 +910,14 @@ on("favicon", ({ id, data }) => {
   const node = tabNodes.get(id);
   const tab = state && state.tabs.find((candidate) => candidate.id === id);
   if (node && tab) renderTabIcon(node, tab);
+});
+// The icons of the extensions: the whole map, whenever extensions change.
+on("extension_icons", (data) => {
+  extensionIcons = data && data.icons && typeof data.icons === "object" ? data.icons : {};
+  extensionIconsRev += 1;
+  if (!state) return;
+  renderExtensions();
+  fitPins();
 });
 on("toast", showToast);
 // The user changed the theme, the accent or the density.
@@ -802,6 +934,8 @@ on("ui.popup", ({ kind }) => {
     profile: [els.profile, "end"],
     zoom: [els.zoom.classList.contains("hidden") ? els.star : els.zoom, "end"],
     site_info: [els.siteInfo, "start"],
+    // Where there is no puzzle button (a private window), under the menu's.
+    extensions_menu: [els.extensions.hidden ? els.menu : els.extensions, "end"],
   };
   const entry = anchors[kind];
   if (!entry) return;
@@ -817,8 +951,11 @@ localize();
 wire();
 call("chrome.ready")
   .then((snapshot) => {
+    takeBookmarks(snapshot);
     state = snapshot;
     for (const [id, data] of Object.entries(snapshot.favicons || {})) favicons.set(Number(id), data);
+    const icons = snapshot.extension_icons;
+    extensionIcons = icons && typeof icons === "object" ? icons : {};
     render();
   })
   .catch((error) => console.error("chrome.ready failed", error));

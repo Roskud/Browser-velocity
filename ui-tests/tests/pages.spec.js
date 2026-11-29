@@ -167,6 +167,7 @@ test("settings: cookies the other browser keeps to itself, or keeps locked, are 
   const errors = await open(page, "settings", { "migration.run": report }, "ru");
   await page.locator(".nav-item", { hasText: "Перенос данных" }).click();
   await page.locator('[data-action="import-run"]').click();
+  // Some came: the report says why the rest did not.
   const done = page.locator(".notice.ok");
   await expect(done).toContainText("Перенесено cookie: 20.");
   await expect(done).toContainText("Не перенесено cookie: 340 — Google Chrome шифрует их так, что прочитать может только он сам");
@@ -175,7 +176,62 @@ test("settings: cookies the other browser keeps to itself, or keeps locked, are 
   report.cookies = { imported: 0, app_bound: 0, unreadable: 0, skipped: 0, truncated: false, error: "migration_cookies_unreadable", unsupported: false };
   await page.evaluate((r) => (window.__mock.fixtures["migration.run"] = r), report);
   await page.locator('[data-action="import-run"]').click();
-  await expect(page.locator(".notice.ok")).toContainText("Закройте Google Chrome и повторите перенос.");
+  await expect(page.locator(".notice.warn")).toContainText("Закройте Google Chrome и повторите перенос.");
+
+  // Locked by a browser that runs in the background: what to turn off.
+  report.cookies = { imported: 0, app_bound: 0, unreadable: 0, skipped: 0, truncated: false, error: "migration_cookies_locked", unsupported: false };
+  await page.evaluate((r) => (window.__mock.fixtures["migration.run"] = r), report);
+  await page.locator('[data-action="import-run"]').click();
+  await expect(page.locator(".notice.warn")).toContainText("работает в фоне");
+  await expect(page.locator(".notice.warn")).toContainText("диспетчере задач");
+  expect(errors).toEqual([]);
+});
+
+test("settings: the browser used last is offered first, and sign-ins it keeps to itself are not asked for", async ({ page }) => {
+  const errors = await open(
+    page,
+    "settings",
+    {
+      "migration.sources": {
+        sources: [
+          { id: "a1b2c3d4e5f60718", browser: "Google Chrome", profile: "Default", sole: true, bookmarks: true, history: true, cookies: true, cookies_app_bound: false, last_used: 1600000000 },
+          { id: "e1e2e3e4e5e6e7e8", browser: "Microsoft Edge", profile: "Личный", sole: true, bookmarks: true, history: true, cookies: true, cookies_app_bound: true, last_used: 1750000000 },
+        ],
+      },
+    },
+    "ru"
+  );
+  await page.locator(".nav-item", { hasText: "Перенос данных" }).click();
+  // Edge was used last: it is the one chosen.
+  await expect(page.locator(".import-source.selected")).toContainText("Microsoft Edge");
+  // Its sign-ins are encrypted for it alone: not ticked, and said why.
+  await expect(page.locator('[data-kind="cookies"]')).not.toBeChecked();
+  await expect(page.locator('[data-note="app-bound"]')).toContainText("Microsoft Edge шифрует их так, что прочитать может только он сам");
+  await page.locator('[data-action="import-run"]').click();
+  expect(await last(page, "migration.run")).toEqual({ id: "e1e2e3e4e5e6e7e8", bookmarks: true, history: true, cookies: false });
+  // Chrome keeps no such key: its sign-ins are asked for again.
+  await page.locator(".import-source", { hasText: "Google Chrome" }).click();
+  await expect(page.locator('[data-kind="cookies"]')).toBeChecked();
+  expect(errors).toEqual([]);
+});
+
+test("settings: a part of an import that failed is said so, and the rest is reported", async ({ page }) => {
+  const { defaults } = require("../mock-host");
+  const report = JSON.parse(JSON.stringify(defaults["migration.run"]));
+  report.browser = "Microsoft Edge";
+  report.history = { imported: 0, already_present: 0, skipped: 0, truncated: false, limit: 20000, error: "migration_history_malformed" };
+  report.cookies = { imported: 0, app_bound: 0, unreadable: 0, skipped: 0, truncated: false, error: "migration_cookies_locked", unsupported: false };
+  const errors = await open(page, "settings", { "migration.run": report }, "ru");
+  await page.locator(".nav-item", { hasText: "Перенос данных" }).click();
+  await page.locator('[data-action="import-run"]').click();
+  const done = page.locator(".notice.warn");
+  await expect(done).toContainText("Перенос из браузера Microsoft Edge выполнен не полностью");
+  // The bookmarks came...
+  await expect(done).toContainText("124");
+  // ...the history did not, and why.
+  await expect(done).toContainText("История не перенесена: Microsoft Edge записывал историю, пока она копировалась");
+  // No way to the history that did not come.
+  await expect(done.locator("button.linkish")).toHaveCount(1);
   expect(errors).toEqual([]);
 });
 
@@ -196,7 +252,7 @@ test("settings: an import that fails says why, and no browser found says so", as
   });
   await page.locator(".nav-item", { hasText: "Import data" }).click();
   await page.locator('[data-action="import-run"]').click();
-  await expect(page.locator(".notice.danger")).toContainText("Nothing was imported. Close that browser and try again.");
+  await expect(page.locator(".notice.danger")).toContainText("Close that browser and try again.");
   await expect(page.locator(".notice.ok")).toHaveCount(0);
   // The button is usable again.
   await expect(page.locator('[data-action="import-run"]')).toBeEnabled();
@@ -223,7 +279,7 @@ test("settings: without other browsers the import says so, in Russian too", asyn
   await page.locator(".nav-item", { hasText: "Перенос данных" }).click();
   await expect(page.locator(".empty-state")).toContainText("Другие браузеры не найдены");
   await expect(page.locator('[data-action="import-run"]')).toBeDisabled();
-  await expect(page.locator(".content")).toContainText("Пароли и расширения не переносятся");
+  await expect(page.locator(".content")).toContainText("Пароли не переносятся");
   expect(errors).toEqual([]);
 });
 
@@ -392,6 +448,32 @@ test("downloads: clearing is offered only when something has finished, and a fai
   await expect(page.locator(".page-toast")).toHaveText("The file was moved or deleted.");
   await expect(page.locator(".page-toast")).toHaveClass(/danger/);
   expect(errors.filter((error) => !/downloads\.remove/.test(error))).toEqual([]);
+});
+
+test("downloads: progress updates rows in place and does not flood the host with requests", async ({ page }) => {
+  const errors = await open(page, "downloads");
+  const pause = page.locator('.list-item.download.in_progress button.icon-btn').first();
+  await expect(pause).toBeVisible();
+  await page.evaluate(() => {
+    window.__pauseButton = document.querySelector(".list-item.download.in_progress button.icon-btn");
+  });
+  const before = await page.evaluate(() => window.__mock.count("downloads.list"));
+  // Twenty progress reports in quick succession, as several running
+  // downloads send them.
+  await page.evaluate(() => {
+    for (let i = 0; i < 20; i += 1) window.__mock.emit("downloads.changed", {});
+  });
+  await page.waitForTimeout(900);
+  const after = await page.evaluate(() => window.__mock.count("downloads.list"));
+  expect(after - before).toBeGreaterThan(0);
+  expect(after - before).toBeLessThanOrEqual(3);
+  // The button under the pointer is the very same element: a click is not
+  // lost to a redraw.
+  const same = await page.evaluate(
+    () => window.__pauseButton === document.querySelector(".list-item.download.in_progress button.icon-btn")
+  );
+  expect(same).toBe(true);
+  expect(errors).toEqual([]);
 });
 
 test("downloads: a file that can run programs is opened only after a yes", async ({ page }) => {

@@ -292,6 +292,7 @@ impl App {
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                 if let Some(win) = self.windows.get_mut(&id) {
                     win.dismiss_overlay(&mut self.core, "the window was resized");
+                    win.close_extension_popup("the window was resized", false);
                     win.layout();
                     win.mark_dirty();
                     win.session_dirty = true;
@@ -493,25 +494,23 @@ impl App {
         for window in &session.windows {
             for (index, tab) in window.tabs.iter().enumerate() {
                 let activate = first && index == window.active;
-                let id = win.open_tab(
-                    &mut self.core,
-                    &tab.url,
-                    InsertAt::End,
-                    activate,
-                    None,
-                    &tab.context,
-                );
+                // Restored tabs load when they are first shown: no WebView
+                // is made for them now - making and dropping one per tab
+                // held the window still for seconds.
+                let id = if activate {
+                    win.open_tab(
+                        &mut self.core,
+                        &tab.url,
+                        InsertAt::End,
+                        true,
+                        None,
+                        &tab.context,
+                    )
+                } else {
+                    win.add_unloaded_tab(&self.core, &tab.url, &tab.title, &tab.context)
+                };
                 if tab.pinned {
                     win.strip.set_pinned(id, true);
-                }
-                if !activate {
-                    // Restored tabs load when they are first shown.
-                    win.discard_tab(&mut self.core, id);
-                    if let Some(restored) = win.strip.get_mut(id) {
-                        if !tab.title.is_empty() {
-                            restored.title = tab.title.clone();
-                        }
-                    }
                 }
             }
             first = false;
@@ -582,7 +581,26 @@ impl App {
             self.core.apply_proxy_settings();
         }
         self.sync_restart_notice();
-        self.renew_spare_views();
+        // The spare view carries only some settings (see
+        // `Core::content_settings`): making it again for others is a view
+        // made for nothing, and the window waits while one is made.
+        const SPARE_SETTINGS: &[&str] = &[
+            "theme",
+            "download_dir",
+            "tracking_prevention",
+            "adblock_enabled",
+            "password_autosave",
+            "general_autofill",
+            "block_notification_requests",
+            "devtools_enabled",
+            "file_urls_enabled",
+        ];
+        if keys
+            .iter()
+            .any(|key| SPARE_SETTINGS.contains(&key.as_str()))
+        {
+            self.renew_spare_views();
+        }
     }
 
     /// Reloads the bookmarks bar and the "bookmarked" state of active tabs.
@@ -598,20 +616,18 @@ impl App {
             |app, result| {
                 let Ok((items, other)) = result else { return };
                 app.core.bookmarks_other = other;
+                // The sites' icons go apart from the items (see
+                // `Core::bookmark_icons`).
                 app.core.bookmarks_bar = items
                     .into_iter()
                     .map(|item| {
-                        let favicon = item
-                            .url
-                            .as_deref()
-                            .and_then(|u| app.core.favicon_for_url(u))
-                            .cloned();
                         json!({
                             "id": item.id, "title": item.title, "url": item.url,
-                            "is_folder": item.is_folder, "favicon": favicon,
+                            "is_folder": item.is_folder,
                         })
                     })
                     .collect();
+                app.core.bookmarks_rev += 1;
                 let ids: Vec<WindowId> = app.windows.keys().copied().collect();
                 for id in ids {
                     if let Some(win) = app.windows.get_mut(&id) {
@@ -855,14 +871,17 @@ impl App {
             }
             win.mark_dirty();
         }
-        let bookmarked = self
-            .core
-            .db
-            .call(|conn| crate::history::bookmarked_hosts(conn))
-            .unwrap_or_default();
-        self.core
-            .favicons
-            .retain(|host, _| open_hosts.contains(host) || bookmarked.contains(host));
+        // Asked of the database when the clearing queued before it is done:
+        // the window does not wait for that meanwhile.
+        self.core.db_then(
+            |conn| crate::history::bookmarked_hosts(conn),
+            move |app, bookmarked| {
+                let bookmarked = bookmarked.unwrap_or_default();
+                app.core
+                    .favicons
+                    .retain(|host, _| open_hosts.contains(host) || bookmarked.contains(host));
+            },
+        );
         self.save_session(false);
     }
 
@@ -945,6 +964,11 @@ impl App {
             return;
         }
         self.save_session(true);
+        // What follows can take seconds (clearing data, the last writes):
+        // the windows go first, so that none stands frozen on the screen.
+        for win in self.windows.values() {
+            win.window.set_visible(false);
+        }
         let clear = self.core.settings.clear_on_exit.clone();
         if clear.history || clear.downloads {
             self.core.db.execute("clear on exit", move |conn| {
@@ -1056,8 +1080,10 @@ impl App {
                     win.ensure_overlay(&mut self.core);
                 }
             }
-            self.refresh_bookmarks();
+            // The site icons first: the database does its work in order, and
+            // the bookmarks bar takes its icons from them.
             self.core.load_startup_caches();
+            self.refresh_bookmarks();
             self.core.metrics.mark("warmup_done");
             // Once per run, quietly ask whether a newer version was published.
             if self.core.settings.update_notifications_enabled && !self.core.update_checked {
@@ -1124,6 +1150,10 @@ impl App {
             self.save_session(false);
         }
 
+        for win in self.windows.values_mut() {
+            win.extension_popup_tick(&self.core, now);
+        }
+
         if let Some(mut test) = self.self_test.take() {
             let code = test.poll(self);
             self.self_test = Some(test);
@@ -1175,7 +1205,19 @@ impl App {
             .as_ref()
             .filter(|test| !test.is_finished())
             .map(|_| Instant::now() + selftest::POLL_INTERVAL);
+        let popup_due = self
+            .windows
+            .values()
+            .filter_map(|win| win.extension_popup_due())
+            .min();
+        let state_due = self
+            .windows
+            .values()
+            .filter_map(|win| win.flush_due())
+            .min();
         for due in [
+            popup_due,
+            state_due,
             self.session_save_due,
             self.warmup_due,
             self.spare_due,
@@ -1344,10 +1386,11 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
         // Versions of extensions that were replaced, and extensions that
         // were removed while the engine still held their files.
         crate::extensions::store::collect_garbage(conn, &extensions_root)?;
-        let extensions = crate::extensions::store::wanted(conn, &extensions_root)?;
-        Ok((settings, last_session, closed, extensions))
+        let extensions = crate::extensions::store::installed_and_wanted(conn, &extensions_root)?;
+        let last_download = downloads::max_id(conn)?;
+        Ok((settings, last_session, closed, extensions, last_download))
     });
-    let (settings, last_session, closed_tabs, extensions) = match startup {
+    let (settings, last_session, closed_tabs, extensions, last_download) = match startup {
         Ok(values) => values,
         Err(err) => return fatal(&format!("Cannot read the profile: {err}")),
     };
@@ -1366,9 +1409,12 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
     );
     // Decided once: the engine cannot be told later. Without an extension
     // that should run, the engine does not accept or load any.
+    let (installed, wanted) = extensions;
     core.extensions_allowed =
-        extensions.iter().any(|extension| extension.enabled) || core.args.allow_extensions;
-    core.extensions_wanted = extensions;
+        wanted.iter().any(|extension| extension.enabled) || core.args.allow_extensions;
+    core.extensions_wanted = wanted;
+    core.extensions_installed = installed;
+    core.last_download_id = last_download;
     core.start_services();
     core.sweep_proxy_stores();
     let mut app = App::new(core, instance, last_session);
@@ -1396,25 +1442,36 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
     }
 
     watchdog::stage("event_loop");
+    watchdog::watch_stalls(Duration::from_secs(2));
     event_loop.run(move |event, target, control_flow| {
+        watchdog::busy();
         match event {
-            Event::NewEvents(_) => app.pump(target),
+            Event::NewEvents(_) => {
+                watchdog::note("housekeeping");
+                app.pump(target)
+            }
             Event::WindowEvent {
                 window_id, event, ..
             } => {
+                watchdog::note("a window event");
                 app.on_window_event(window_id, event);
                 app.pump(target);
             }
             Event::UserEvent(event) => {
+                watchdog::note("an event of a page or of the browser");
                 app.on_user_event(event);
                 app.pump(target);
             }
-            Event::MainEventsCleared => app.flush_windows(),
+            Event::MainEventsCleared => {
+                watchdog::note("sending the toolbar its state");
+                app.flush_windows()
+            }
             Event::LoopDestroyed => {
                 tracing::info!("exiting");
             }
             _ => {}
         }
+        watchdog::idle();
         *control_flow = app.control_flow();
         if let (ControlFlow::WaitUntil(deadline), Some(waker)) = (*control_flow, &app.waker) {
             waker.arm(deadline);

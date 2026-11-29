@@ -114,6 +114,10 @@ pub struct Core {
     pub favicons: HashMap<String, String>,
     /// Cached children of the bookmarks bar.
     pub bookmarks_bar: Vec<Value>,
+    /// Counts changes of the bookmarks bar - its items or their sites'
+    /// icons: the toolbar is sent the bar (and the icons, apart from the
+    /// items) only when it changed, not with every state.
+    pub bookmarks_rev: u64,
     /// Are there bookmarks outside the bar? Then the bar offers the folder
     /// that holds them.
     pub bookmarks_other: bool,
@@ -167,6 +171,14 @@ pub struct Core {
     pub extension_problems: HashMap<String, String>,
     /// The installed extensions as the engines should have them.
     pub extensions_wanted: Vec<crate::extensions::store::Wanted>,
+    /// The installed extensions as the extensions page lists them, by name:
+    /// what the toolbar and its extensions menu show.
+    pub extensions_installed: Vec<crate::extensions::store::Installed>,
+    /// A fingerprint of the extension icons the toolbars were last sent.
+    pub extension_icons_sent: u64,
+    /// The number the last download was recorded under: the next one is
+    /// numbered at once, and written down without the window waiting.
+    pub last_download_id: i64,
     /// A package the extensions page is sending, piece by piece.
     pub extension_upload: Option<crate::extensions::commands::Upload>,
     /// A package that was read, waiting for the user to say yes or no.
@@ -216,6 +228,7 @@ impl Core {
             language,
             favicons: HashMap::new(),
             bookmarks_bar: Vec::new(),
+            bookmarks_rev: 0,
             bookmarks_other: false,
             default_network,
             started: Instant::now(),
@@ -238,6 +251,9 @@ impl Core {
             extensions_allowed: false,
             extension_problems: HashMap::new(),
             extensions_wanted: Vec::new(),
+            extensions_installed: Vec::new(),
+            extension_icons_sent: 0,
+            last_download_id: 0,
             extension_upload: None,
             extension_pending: None,
             update_last: None,
@@ -401,10 +417,22 @@ impl Core {
                 extension.id == id
                     && extension.enabled
                     && extension
-                        .pages
-                        .iter()
+                        .pages()
                         .any(|page| crate::extensions::id::page_url(id, page) == url)
             })
+    }
+
+    /// The window of extension `id` - the page its manifest names for its
+    /// toolbar button - if the browser may open it now.
+    pub fn extension_popup_url(&self, id: &str) -> Option<String> {
+        let page = self
+            .extensions_wanted
+            .iter()
+            .find(|extension| extension.id == id && extension.enabled)?
+            .popup_page
+            .as_ref()?;
+        let url = crate::extensions::id::page_url(id, page);
+        self.is_offered_extension_page(&url).then_some(url)
     }
 
     /// Display URL for a platform URL reported by a WebView.
@@ -528,7 +556,17 @@ impl Core {
                 self.favicons.remove(&evict);
             }
         }
-        self.favicons.insert(host.to_string(), data_url.to_string());
+        let previous = self.favicons.insert(host.to_string(), data_url.to_string());
+        // A site on the bookmarks bar has a new icon: the bar is sent again.
+        if previous.as_deref() != Some(data_url)
+            && self.bookmarks_bar.iter().any(|item| {
+                item["url"]
+                    .as_str()
+                    .is_some_and(|url| crate::navigation::host_of(url) == host)
+            })
+        {
+            self.bookmarks_rev += 1;
+        }
         if persist {
             let (host, data) = (host.to_string(), data_url.to_string());
             self.db.execute("store favicon", move |conn| {
@@ -544,6 +582,21 @@ impl Core {
 
     pub fn favicon_for_url(&self, url: &str) -> Option<&String> {
         self.favicons.get(&crate::navigation::host_of(url))
+    }
+
+    /// The icons of the sites on the bookmarks bar, by host.
+    pub fn bookmark_icons(&self) -> Value {
+        let icons: serde_json::Map<String, Value> = self
+            .bookmarks_bar
+            .iter()
+            .filter_map(|item| item["url"].as_str())
+            .filter_map(|url| {
+                let host = crate::navigation::host_of(url);
+                let icon = self.favicons.get(&host)?.clone();
+                Some((host, Value::String(icon)))
+            })
+            .collect();
+        Value::Object(icons)
     }
 
     pub fn queue(&mut self, action: AppAction) {

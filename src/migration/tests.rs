@@ -667,8 +667,28 @@ fn chromium_history_arrives_with_its_counts_and_times() {
     assert_eq!(files_under(computer.roots.local.as_ref().unwrap()), before);
     assert!(files_under(&computer.own).is_empty());
 
-    // Bookmarks were not asked for and are not there to be had.
-    let failure = run_import(&mut conn, &source, ALL, &computer.own, Language::English);
+    // Bookmarks are asked for and are not there to be had: the history
+    // comes all the same, and the report says why the bookmarks did not.
+    let report = run_import(&mut conn, &source, ALL, &computer.own, Language::English).unwrap();
+    assert_eq!(
+        report
+            .bookmarks
+            .as_ref()
+            .and_then(|part| part.error.as_deref()),
+        Some("migration_bookmarks_missing")
+    );
+    assert!(report
+        .history
+        .as_ref()
+        .is_some_and(|part| part.error.is_none()));
+    // Nothing that can be had: then the import fails as a whole.
+    let failure = run_import(
+        &mut conn,
+        &source,
+        BOOKMARKS,
+        &computer.own,
+        Language::English,
+    );
     assert!(matches!(
         failure,
         Err(ImportError::Missing(Part::Bookmarks))
@@ -902,9 +922,35 @@ fn files_that_make_no_sense_import_nothing() {
         assert_eq!(history::counts(conn).unwrap(), (0, 0));
     };
 
-    // All or nothing: the good bookmarks do not come without the history
-    // that was asked for with them.
-    let failure = run_import(&mut conn, &source, ALL, &computer.own, Language::English);
+    // Each part on its own: the good bookmarks come, the history that
+    // makes no sense does not - it is tried a few times, as a copy taken
+    // while the other browser writes can read as damaged - and the report
+    // says why.
+    {
+        let mut conn = self::conn();
+        let report = run_import(&mut conn, &source, ALL, &computer.own, Language::English).unwrap();
+        assert_eq!(
+            report
+                .history
+                .as_ref()
+                .and_then(|part| part.error.as_deref()),
+            Some("migration_history_malformed")
+        );
+        assert!(report
+            .bookmarks
+            .as_ref()
+            .is_some_and(|part| part.imported > 0));
+        assert_eq!(history::counts(&conn).unwrap(), (0, 0));
+        assert!(files_under(&computer.own).is_empty());
+    }
+    // Only the history asked for: the import fails, and nothing changes.
+    let failure = run_import(
+        &mut conn,
+        &source,
+        HISTORY,
+        &computer.own,
+        Language::English,
+    );
     let failure = failure.unwrap_err();
     assert!(
         matches!(failure, ImportError::Malformed(Part::History)),
@@ -1442,4 +1488,74 @@ fn titles_of_the_folder() {
     assert_eq!(clean_label("  a\tb\n c\u{0} "), "a b c");
     assert_eq!(clean_label(&"x".repeat(200)).chars().count(), 60);
     assert_eq!(folder_name(" \n "), "—");
+}
+
+#[test]
+fn every_channel_is_found_and_the_profile_used_last_is_known() {
+    let computer = Computer::new();
+    let (bar, _, _) = chrome_marks();
+    for dir in [
+        "Microsoft/Edge Beta/User Data/Default",
+        "Microsoft/Edge Dev/User Data/Default",
+        "Microsoft/Edge SxS/User Data/Default",
+        "Google/Chrome Beta/User Data/Default",
+        "Google/Chrome SxS/User Data/Default",
+        "BraveSoftware/Brave-Browser-Nightly/User Data/Default",
+    ] {
+        write_chromium_bookmarks(&computer.local(dir), &bar, &[], &[]).unwrap();
+    }
+    let shorts: Vec<&str> = computer
+        .sources()
+        .iter()
+        .map(|source| source.short)
+        .collect();
+    for short in [
+        "Edge Beta",
+        "Edge Dev",
+        "Edge Canary",
+        "Chrome Beta",
+        "Chrome Canary",
+        "Brave Nightly",
+    ] {
+        assert!(shorts.contains(&short), "{short} in {shorts:?}");
+    }
+
+    // Edge with two profiles: the browser says when each was used last,
+    // and that it encrypts its cookies for itself.
+    let edge = computer.local("Microsoft/Edge/User Data");
+    write_chromium_bookmarks(&edge.join("Default"), &bar, &[], &[]).unwrap();
+    write_chromium_bookmarks(&edge.join("Profile 1"), &bar, &[], &[]).unwrap();
+    fs::write(
+        edge.join("Local State"),
+        serde_json::to_vec(&serde_json::json!({
+            "os_crypt": { "encrypted_key": "RFBBUEk=", "app_bound_encrypted_key": "QVBQQg==" },
+            "profile": { "info_cache": {
+                "Default": { "name": "Личный", "active_time": 1700000000.5 },
+                "Profile 1": { "name": "Рабочий", "active_time": 1750000000.0 },
+            } },
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let edge: Vec<Source> = computer
+        .sources()
+        .into_iter()
+        .filter(|source| source.short == "Edge")
+        .collect();
+    assert_eq!(edge.len(), 2);
+    let work = edge
+        .iter()
+        .find(|source| source.profile == "Рабочий")
+        .unwrap();
+    let own = edge
+        .iter()
+        .find(|source| source.profile == "Личный")
+        .unwrap();
+    assert!(work.last_used > own.last_used);
+    assert!(work.cookies_app_bound && own.cookies_app_bound);
+    // Without the key of its own a browser's cookies are not app-bound,
+    // and a profile it says nothing about is as old as its files.
+    let beta = computer.source("Edge Beta");
+    assert!(!beta.cookies_app_bound);
+    assert!(beta.last_used >= 0.0);
 }

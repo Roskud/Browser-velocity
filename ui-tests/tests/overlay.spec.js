@@ -1,6 +1,6 @@
 // Popup document: address-bar palette, menus, bubbles.
 const { test, expect } = require("@playwright/test");
-const { installMockHost, collectErrors, defaults } = require("../mock-host");
+const { installMockHost, collectErrors, defaults, extensionsMenu, extensionIcon } = require("../mock-host");
 
 async function openPopup(page, kind, data = {}, overrides = {}) {
   const errors = collectErrors(page);
@@ -481,6 +481,25 @@ test("losing focus dismisses the popup", async ({ page }) => {
 // document reported. So a popup has to report what it needs whatever the
 // window's size is at that moment, and then fit what it reported.
 
+// The menus of the extensions, as the host fills them.
+const EXT_STATE = extensionsMenu.state;
+const EXT_LONG = {
+  state: { ...EXT_STATE, running: false, restart_needed: true },
+  items: [
+    ...extensionsMenu.items,
+    {
+      id: "zzzzyyyyxxxxwwwwvvvvuuuuttttssss",
+      name: "A helper extension with a really long name that would make the menu very wide",
+      icon: null,
+      pinned: false,
+      popup: true,
+      options: false,
+      problem: "Manifest is not valid (0x80004004)",
+    },
+  ],
+  installed: 5,
+};
+
 const SIZED_POPUPS = [
   ["main_menu", { zoom: 1.1, show_bookmarks_bar: true, devtools: true }],
   ["tab_menu", { id: 2 }],
@@ -510,6 +529,12 @@ const SIZED_POPUPS = [
   ["site_info", {}],
   ["profile", {}],
   ["omnibox", { text: "" }],
+  ["extensions_menu", extensionsMenu],
+  ["extensions_menu", EXT_LONG, {}, "a note and a long name"],
+  ["extensions_menu", { state: { ...EXT_STATE, held: true }, items: [], installed: 1 }, {}, "none on, held"],
+  ["extension_menu", { state: EXT_STATE, item: extensionsMenu.items[2] }],
+  ["extension_menu", { state: { ...EXT_STATE, page: "internal" }, item: EXT_LONG.items[3] }, {}, "a note and a long name"],
+  ["extension_menu", { state: EXT_STATE, item: null }, {}, "gone"],
 ];
 
 /** Shows a popup the way the host does and returns what does not fit. */
@@ -527,7 +552,12 @@ async function showAndMeasure(page, kind, data, overrides, lang, before) {
   const size = await page.evaluate(() => window.__mock.last("overlay.resize"));
   // The host gives the window the reported size.
   await page.setViewportSize({ width: size.width, height: size.height });
-  const problems = await page.evaluate(() => {
+  return { size, problems: await misfits(page) };
+}
+
+/** What sticks out of the popup in its window (as the host sized it). */
+function misfits(page) {
+  return page.evaluate(() => {
     const popup = document.getElementById("popup");
     const box = popup.getBoundingClientRect();
     const found = [];
@@ -554,7 +584,6 @@ async function showAndMeasure(page, kind, data, overrides, lang, before) {
     }
     return found;
   });
-  return { size, problems };
 }
 
 for (const lang of ["ru", "en"]) {
@@ -730,4 +759,462 @@ test("menu rows without an icon keep the column empty instead of a bullet", asyn
   await expect(row.locator("svg")).toHaveCount(0);
   // The heading of the group reads as words, not as a shouted label.
   await expect(page.locator(".menu-title")).toHaveCSS("text-transform", "none");
+});
+
+// ------------------------------------------------------------- extensions --
+
+const UBLOCK = "ddkjiahejlhfcafbddmgiahcphecmpfh";
+const DARK_READER = "eimadpbcbfnmbkopoojfekhnkhdbieeh";
+const NOTES = "aaaabbbbccccddddeeeeffffgggghhhh";
+const clone = (value) => JSON.parse(JSON.stringify(value));
+const lastCall = (page, cmd) => page.evaluate((name) => window.__mock.last(name), cmd);
+const calls = (page, cmd) => page.evaluate((name) => window.__mock.count(name), cmd);
+const extRow = (page, id) => page.locator(`.ext-row[data-extension="${id}"]`);
+
+test("the extensions menu lists the extensions that are on, like Edge's", async ({ page }) => {
+  const errors = await openPopup(page, "extensions_menu", extensionsMenu);
+  const menu = page.locator(".ext-menu");
+  await expect(menu.locator(".menu-title")).toHaveText("Extensions");
+  const rows = menu.locator(".ext-row");
+  await expect(rows.locator(".ext-open .label")).toHaveText(["Dark Reader", "Notes helper", "uBlock Origin Lite"]);
+  // Its picture when the host has one, else its first letter.
+  await expect(rows.nth(2).locator("img.favicon")).toHaveAttribute("src", extensionIcon);
+  await expect(rows.nth(0).locator(".favicon.letter")).toHaveText("D");
+  // One that has no window of its own says so; the others say nothing.
+  await expect(rows.nth(1).locator(".hint")).toHaveText("No window");
+  await expect(rows.nth(0).locator(".hint")).toHaveCount(0);
+  // Every row: its pin, which says where it is, and its other actions.
+  const pinned = rows.nth(2).locator('[data-action="pin"]');
+  await expect(pinned).toHaveClass(/active/);
+  await expect(pinned).toHaveAttribute("aria-pressed", "true");
+  await expect(pinned).toHaveAttribute("title", "Unpin from toolbar");
+  const unpinned = rows.nth(0).locator('[data-action="pin"]');
+  await expect(unpinned).not.toHaveClass(/active/);
+  await expect(unpinned).toHaveAttribute("aria-pressed", "false");
+  await expect(unpinned).toHaveAttribute("title", "Pin to toolbar");
+  await expect(rows.locator('[data-action="more"]')).toHaveCount(3);
+  await expect(rows.nth(0).locator('[data-action="more"]')).toHaveAttribute("title", "More actions");
+  // The buttons of the rows line up.
+  const rights = await rows.locator('[data-action="more"]').evaluateAll((nodes) => nodes.map((node) => Math.round(node.getBoundingClientRect().right)));
+  expect(new Set(rights).size).toBe(1);
+  // Nothing to explain while they run; the links at the foot.
+  await expect(menu.locator(".ext-note")).toHaveCount(0);
+  await expect(menu.locator(":scope > .menu-item")).toHaveText(["Manage extensions", "Open Chrome Web Store"]);
+  await expect(menu.locator(".menu-sep")).toHaveCount(1);
+  const size = await lastCall(page, "overlay.resize");
+  expect(size.width).toBeGreaterThanOrEqual(300);
+  expect(size.width).toBeLessThanOrEqual(382);
+  expect(errors).toEqual([]);
+});
+
+test("a row of the extensions menu opens the extension's window, else its options, else the extensions page", async ({ page }) => {
+  const data = clone(extensionsMenu);
+  data.items[0].popup = false; // Dark Reader: options only
+  const errors = await openPopup(page, "extensions_menu", data);
+  // With a window: the host closes the menu and opens it under the button.
+  await extRow(page, UBLOCK).locator(".ext-open").click();
+  expect(await lastCall(page, "extensions.popup")).toEqual({ id: UBLOCK });
+  expect(await calls(page, "overlay.close")).toBe(0);
+  // Options only: they open in a tab, and the menu closes.
+  await extRow(page, DARK_READER).locator(".ext-open").click();
+  expect(await lastCall(page, "extensions.open")).toEqual({ id: DARK_READER, page: "options" });
+  expect(await calls(page, "overlay.close")).toBe(1);
+  // Neither: the extensions page.
+  await extRow(page, NOTES).locator(".ext-open").click();
+  expect(await lastCall(page, "command.run")).toEqual({ name: "open_extensions" });
+  // The links at the foot.
+  await page.locator(".ext-menu > .menu-item", { hasText: "Open Chrome Web Store" }).click();
+  expect(await lastCall(page, "tabs.open")).toEqual({ url: "https://chromewebstore.google.com/", disposition: "foreground" });
+  await page.locator(".ext-menu > .menu-item", { hasText: "Manage extensions" }).click();
+  expect(await page.evaluate(() => window.__mock.calls.filter((call) => call.cmd === "command.run").map((call) => call.args.name))).toEqual([
+    "open_extensions",
+    "open_extensions",
+  ]);
+  expect(await calls(page, "extensions.popup")).toBe(1);
+  expect(errors).toEqual([]);
+});
+
+test("the pin of a row pins and unpins in place, as the host answers", async ({ page }) => {
+  const errors = await openPopup(page, "extensions_menu", extensionsMenu);
+  const pin = extRow(page, DARK_READER).locator('[data-action="pin"]');
+  await pin.evaluate((node) => (node.__kept = true));
+  await pin.click();
+  expect(await lastCall(page, "extensions.pin")).toEqual({ id: DARK_READER, pinned: true });
+  await expect(pin).toHaveClass(/active/);
+  await expect(pin).toHaveAttribute("aria-pressed", "true");
+  await expect(pin).toHaveAttribute("title", "Unpin from toolbar");
+  // The same button, and the menu stays open.
+  expect(await pin.evaluate((node) => node.__kept === true)).toBe(true);
+  expect(await calls(page, "overlay.close")).toBe(0);
+  // What the host says counts: here it could not pin it after all.
+  await page.evaluate(() => (window.__mock.fixtures["extensions.pin"] = { pinned: true }));
+  const unpin = extRow(page, UBLOCK).locator('[data-action="pin"]');
+  await unpin.click();
+  expect(await lastCall(page, "extensions.pin")).toEqual({ id: UBLOCK, pinned: false });
+  await expect(unpin).toHaveAttribute("aria-pressed", "true");
+  await page.evaluate(() => (window.__mock.fixtures["extensions.pin"] = { pinned: false }));
+  await unpin.click();
+  await expect(unpin).toHaveAttribute("aria-pressed", "false");
+  await expect(unpin).not.toHaveClass(/active/);
+  // A failure changes nothing.
+  await page.evaluate(() => (window.__mock.fixtures["extensions.pin"] = { __error: { code: "extension_unknown", message: "x" } }));
+  await pin.click();
+  await expect.poll(() => calls(page, "extensions.pin")).toBe(4);
+  await expect(pin).toHaveAttribute("aria-pressed", "true");
+  expect(errors).toEqual([]);
+});
+
+test("the other actions of an extension open under its row, one row at a time", async ({ page }) => {
+  const errors = await openPopup(page, "extensions_menu", extensionsMenu, { "extensions.pin": { pinned: false } });
+  const panel = page.locator(".ext-more");
+  const more = (id) => extRow(page, id).locator('[data-action="more"]');
+  const sizes = await calls(page, "overlay.resize");
+  await more(UBLOCK).click();
+  await expect(panel).toHaveCount(1);
+  await expect(panel.locator(".menu-item")).toHaveText(["Extension window", "Options", "Unpin from toolbar", "Remove from Velocity", "Manage extensions"]);
+  await expect(panel.locator(".menu-item.danger")).toHaveText("Remove from Velocity");
+  await expect(more(UBLOCK)).toHaveAttribute("aria-expanded", "true");
+  // Right under its row, and the popup is resized for it.
+  expect(await panel.evaluate((node) => node.previousElementSibling.dataset.extension)).toBe(UBLOCK);
+  await expect.poll(() => calls(page, "overlay.resize")).toBeGreaterThan(sizes);
+  // Another row's actions take their place; a second click puts them away.
+  await more(NOTES).click();
+  await expect(panel).toHaveCount(1);
+  await expect(panel.locator(".menu-item")).toHaveText(["Pin to toolbar", "Remove from Velocity", "Manage extensions"]);
+  await expect(more(UBLOCK)).toHaveAttribute("aria-expanded", "false");
+  await more(NOTES).click();
+  await expect(panel).toHaveCount(0);
+
+  // The actions do what they say.
+  await more(UBLOCK).click();
+  await panel.locator(".menu-item", { hasText: "Extension window" }).click();
+  expect(await lastCall(page, "extensions.popup")).toEqual({ id: UBLOCK });
+  expect(await calls(page, "overlay.close")).toBe(0);
+  // Unpinned in place: the row's pin and this line follow, the panel stays.
+  await panel.locator(".menu-item", { hasText: "Unpin from toolbar" }).click();
+  expect(await lastCall(page, "extensions.pin")).toEqual({ id: UBLOCK, pinned: false });
+  await expect(panel.locator(".menu-item").nth(2)).toHaveText("Pin to toolbar");
+  await expect(extRow(page, UBLOCK).locator('[data-action="pin"]')).toHaveAttribute("aria-pressed", "false");
+  await panel.locator(".menu-item", { hasText: "Options" }).click();
+  expect(await lastCall(page, "extensions.open")).toEqual({ id: UBLOCK, page: "options" });
+  await panel.locator(".menu-item", { hasText: "Manage extensions" }).click();
+  expect(await lastCall(page, "command.run")).toEqual({ name: "open_extensions" });
+  expect(errors).toEqual([]);
+});
+
+test("removing an extension from the menu asks first, then takes its row away", async ({ page }) => {
+  const data = clone(extensionsMenu);
+  data.items = data.items.slice(1); // Notes helper, uBlock Origin Lite
+  const errors = await openPopup(page, "extensions_menu", data);
+  const confirm = page.locator(".ext-confirm");
+  const remove = async (id) => {
+    await extRow(page, id).locator('[data-action="more"]').click();
+    await page.locator(".ext-more .menu-item.danger").click();
+  };
+  await remove(UBLOCK);
+  await expect(confirm).toHaveCount(1);
+  await expect(confirm.locator(".text")).toHaveText('Remove "uBlock Origin Lite"?');
+  await expect(confirm.locator('[data-action="remove-ok"]')).toHaveText("Remove");
+  await expect(confirm.locator('[data-action="remove-cancel"]')).toHaveText("Cancel");
+  await expect(page.locator(".ext-more")).toHaveCount(0);
+  expect(await calls(page, "extensions.remove")).toBe(0);
+  // No: back to its actions.
+  await confirm.locator('[data-action="remove-cancel"]').click();
+  await expect(confirm).toHaveCount(0);
+  await expect(page.locator(".ext-more")).toHaveCount(1);
+  // A failure is said in the question's place; the row stays.
+  await page.evaluate(() => (window.__mock.fixtures["extensions.remove"] = { __error: { code: "extension_write_failed", message: "x" } }));
+  await page.locator(".ext-more .menu-item.danger").click();
+  await confirm.locator('[data-action="remove-ok"]').click();
+  await expect(confirm.locator(".text")).toHaveText("Something went wrong. Try again.");
+  await expect(extRow(page, UBLOCK)).toHaveCount(1);
+  // Yes: removed, its row goes, the menu stays open and is resized.
+  await page.evaluate(() => (window.__mock.fixtures["extensions.remove"] = null));
+  const sizes = await calls(page, "overlay.resize");
+  await confirm.locator('[data-action="remove-ok"]').click();
+  await expect(extRow(page, UBLOCK)).toHaveCount(0);
+  expect(await lastCall(page, "extensions.remove")).toEqual({ id: UBLOCK });
+  await expect(page.locator(".ext-row")).toHaveCount(1);
+  await expect(confirm).toHaveCount(0);
+  await expect.poll(() => calls(page, "overlay.resize")).toBeGreaterThan(sizes);
+  expect(await calls(page, "overlay.close")).toBe(0);
+  // The last one: the menu says none is on.
+  await remove(NOTES);
+  await confirm.locator('[data-action="remove-ok"]').click();
+  await expect(page.locator(".ext-list .empty")).toHaveText("No extensions are turned on");
+  await expect(page.locator(".ext-menu > .menu-item")).toHaveCount(2);
+  expect(errors).toEqual([]);
+});
+
+test("the extensions menu says why they do not run: one note, the first reason first", async ({ page }) => {
+  const cases = [
+    [{ supported: false, held: true, running: false, restart_needed: true, page: "internal" }, "Extensions run on Windows only."],
+    [{ held: true, running: false, restart_needed: true, page: "internal" }, "Extensions are off while the mandatory proxy waits for a browser restart."],
+    [{ running: false, restart_needed: true, page: "internal" }, "Extensions will run after the browser restarts."],
+    [{ page: "internal" }, "Extensions don't run on browser pages"],
+  ];
+  for (const [state, text] of cases) {
+    const errors = await openPopup(page, "extensions_menu", { ...extensionsMenu, state: { ...EXT_STATE, ...state } });
+    await expect(page.locator(".ext-note")).toHaveCount(1);
+    await expect(page.locator(".ext-note .text")).toHaveText(text);
+    // Under the heading, above the list.
+    expect(await page.locator(".ext-notes").evaluate((node) => node.previousElementSibling.className)).toBe("menu-title");
+    // A restart is offered where a restart is what it takes.
+    await expect(page.locator('[data-action="restart"]')).toHaveCount(text.includes("will run after") ? 1 : 0);
+    expect(errors).toEqual([]);
+  }
+  await openPopup(page, "extensions_menu", { ...extensionsMenu, state: { ...EXT_STATE, running: false, restart_needed: true } });
+  await page.locator('[data-action="restart"]').click();
+  expect(await calls(page, "app.restart")).toBe(1);
+  await expect(page.locator('[data-action="restart"]')).toHaveText("Restart");
+  // Running, on a web page: nothing to say.
+  await openPopup(page, "extensions_menu", extensionsMenu);
+  await expect(page.locator(".ext-note")).toHaveCount(0);
+});
+
+test("the extensions menu follows the host while it is open, keeping the actions that are open", async ({ page }) => {
+  const errors = await openPopup(page, "extensions_menu", extensionsMenu);
+  const update = (data) => page.evaluate((next) => window.__mock.emit("extensions.update", next), data);
+  await extRow(page, UBLOCK).locator('[data-action="more"]').click();
+  await expect(page.locator(".ext-more")).toHaveCount(1);
+  const sizes = await calls(page, "overlay.resize");
+
+  // Dark Reader was turned off and another one turned on elsewhere, and
+  // uBlock unpinned: drawn anew, its actions still open.
+  const next = clone(extensionsMenu);
+  next.items = [
+    { id: "qqqqrrrrssssttttuuuuvvvvwwwwxxxx", name: "Clipboard tool", icon: null, pinned: true, popup: true, options: false, problem: null },
+    next.items[1],
+    { ...next.items[2], pinned: false },
+  ];
+  await update(next);
+  await expect(page.locator(".ext-row .label")).toHaveText(["Clipboard tool", "Notes helper", "uBlock Origin Lite"]);
+  await expect(page.locator(".ext-more")).toHaveCount(1);
+  expect(await page.locator(".ext-more").evaluate((node) => node.previousElementSibling.dataset.extension)).toBe(UBLOCK);
+  await expect(page.locator(".ext-more .menu-item").nth(2)).toHaveText("Pin to toolbar");
+  await expect(extRow(page, UBLOCK).locator('[data-action="pin"]')).toHaveAttribute("aria-pressed", "false");
+  await expect.poll(() => calls(page, "overlay.resize")).toBeGreaterThan(sizes);
+  // The note follows the state.
+  await update({ ...next, state: { ...EXT_STATE, held: true } });
+  await expect(page.locator(".ext-note .text")).toHaveText("Extensions are off while the mandatory proxy waits for a browser restart.");
+  await expect(page.locator(".ext-more")).toHaveCount(1);
+  // The one whose actions were open is gone: so are they.
+  await update({ ...next, items: next.items.slice(0, 2) });
+  await expect(page.locator(".ext-row")).toHaveCount(2);
+  await expect(page.locator(".ext-more")).toHaveCount(0);
+  await expect(page.locator(".ext-note")).toHaveCount(0);
+  // None left.
+  await update({ ...next, items: [] });
+  await expect(page.locator(".ext-list .empty")).toHaveText("No extensions are turned on");
+
+  // Once the popup is closed, an update draws nothing.
+  await page.evaluate(() => window.__mock.emit("overlay.hide", {}));
+  await update(next);
+  await expect(page.locator("#popup > *")).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
+test("the extensions menu can be driven with the keyboard, the rows and the links alike", async ({ page }) => {
+  await openPopup(page, "extensions_menu", extensionsMenu);
+  const selected = page.locator(".menu-item.selected .label");
+  await page.keyboard.press("ArrowDown");
+  await expect(selected).toHaveText("Dark Reader");
+  // The whole row lights up, buttons and all.
+  const lit = await extRow(page, DARK_READER).evaluate((node) => getComputedStyle(node).backgroundColor);
+  const plain = await extRow(page, NOTES).evaluate((node) => getComputedStyle(node).backgroundColor);
+  expect(lit).not.toBe(plain);
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("ArrowDown");
+  await expect(selected).toHaveText("Manage extensions");
+  await page.keyboard.press("Enter");
+  expect(await lastCall(page, "command.run")).toEqual({ name: "open_extensions" });
+  // Up from the top goes round to the bottom.
+  await openPopup(page, "extensions_menu", extensionsMenu);
+  await page.keyboard.press("ArrowUp");
+  await expect(selected).toHaveText("Open Chrome Web Store");
+  // The rows of an open panel are reached too, between the rows.
+  await openPopup(page, "extensions_menu", extensionsMenu);
+  await extRow(page, UBLOCK).locator('[data-action="more"]').click();
+  await expect(page.locator(".ext-more")).toHaveCount(1);
+  for (let step = 0; step < 4; step += 1) await page.keyboard.press("ArrowDown");
+  await expect(selected).toHaveText("Extension window");
+  await page.keyboard.press("Enter");
+  expect(await lastCall(page, "extensions.popup")).toEqual({ id: UBLOCK });
+  // A row's own buttons work from the keyboard, and keep the focus while
+  // the list is drawn anew under them.
+  await openPopup(page, "extensions_menu", extensionsMenu);
+  const more = extRow(page, NOTES).locator('[data-action="more"]');
+  await more.focus();
+  await page.keyboard.press("Enter");
+  await expect(page.locator(".ext-more")).toHaveCount(1);
+  await expect(more).toBeFocused();
+  await expect(more).toHaveAttribute("aria-expanded", "true");
+  await page.keyboard.press("Space");
+  await expect(page.locator(".ext-more")).toHaveCount(0);
+  await expect(more).toBeFocused();
+});
+
+test("a long list of extensions scrolls; the heading and the links stay in view", async ({ page }) => {
+  const data = clone(extensionsMenu);
+  data.items = Array.from({ length: 30 }, (_, index) => ({
+    id: String.fromCharCode(97 + (index % 16)).repeat(16) + String(index).padStart(16, "a"),
+    name: `Extension number ${index + 1}`,
+    icon: null,
+    pinned: index % 3 === 0,
+    popup: true,
+    options: true,
+    problem: null,
+  }));
+  const { size, problems } = await showAndMeasure(page, "extensions_menu", data, {}, "en", { width: 320, height: 200 });
+  expect(problems).toEqual([]);
+  expect(size.height).toBeLessThanOrEqual(600);
+  expect(await page.locator(".ext-list").evaluate((node) => node.scrollHeight > node.clientHeight)).toBe(true);
+  await expect(page.locator(".ext-menu > .menu-title")).toBeInViewport();
+  await expect(page.locator(".ext-menu > .menu-item", { hasText: "Open Chrome Web Store" })).toBeInViewport();
+  // The last one is reached by scrolling the list.
+  const last = page.locator(".ext-row").last();
+  await last.scrollIntoViewIfNeeded();
+  await expect(last).toBeInViewport();
+});
+
+test("the extensions menu fits what it reports with an extension's actions or the question open", async ({ page }) => {
+  for (const lang of ["ru", "en"]) {
+    const errors = collectErrors(page);
+    const { problems } = await showAndMeasure(page, "extensions_menu", EXT_LONG, {}, lang, { width: 320, height: 200 });
+    expect(problems).toEqual([]);
+    // Waits for the size reported after `before` reports, and checks it.
+    const refit = async (before) => {
+      await expect.poll(() => calls(page, "overlay.resize")).toBeGreaterThan(before);
+      const size = await lastCall(page, "overlay.resize");
+      await page.setViewportSize({ width: size.width, height: size.height });
+      return misfits(page);
+    };
+    // The long one, whose name is cut.
+    let before = await calls(page, "overlay.resize");
+    await page.locator(".ext-row").last().locator('[data-action="more"]').click();
+    expect(await refit(before)).toEqual([]);
+    before = await calls(page, "overlay.resize");
+    await page.locator(".ext-more .menu-item.danger").click();
+    await expect(page.locator(".ext-confirm")).toHaveCount(1);
+    expect(await refit(before)).toEqual([]);
+    // The question about a long name wraps instead of widening the menu.
+    const confirm = await page.locator(".ext-confirm .text").evaluate((node) => node.getBoundingClientRect().height / parseFloat(getComputedStyle(node).lineHeight));
+    expect(confirm).toBeGreaterThan(1.5);
+    expect((await lastCall(page, "overlay.resize")).width).toBeLessThanOrEqual(382);
+    expect(errors).toEqual([]);
+  }
+});
+
+test("the menu of a pinned extension: its window, its options, its pin, its removal", async ({ page }) => {
+  const item = extensionsMenu.items[2]; // uBlock Origin Lite, pinned
+  const errors = await openPopup(page, "extension_menu", { state: EXT_STATE, item }, { "extensions.pin": { pinned: false } });
+  await expect(page.locator(".menu-title")).toHaveText("uBlock Origin Lite");
+  await expect(page.locator(".menu-item")).toHaveText(["Extension window", "Options", "Unpin from toolbar", "Remove from Velocity", "Manage extensions"]);
+  await expect(page.locator(".menu-sep")).toHaveCount(2);
+  await expect(page.locator(".menu-item.danger")).toHaveText("Remove from Velocity");
+  // The host closes the menu itself when the window opens.
+  await page.locator(".menu-item", { hasText: "Extension window" }).click();
+  expect(await lastCall(page, "extensions.popup")).toEqual({ id: UBLOCK });
+  expect(await calls(page, "overlay.close")).toBe(0);
+  await page.locator(".menu-item", { hasText: "Options" }).click();
+  expect(await lastCall(page, "extensions.open")).toEqual({ id: UBLOCK, page: "options" });
+  expect(await calls(page, "overlay.close")).toBe(1);
+  // Unpinned, then closed: the toolbar loses its button.
+  await page.locator(".menu-item", { hasText: "Unpin from toolbar" }).click();
+  expect(await lastCall(page, "extensions.pin")).toEqual({ id: UBLOCK, pinned: false });
+  await expect.poll(() => calls(page, "overlay.close")).toBe(2);
+  await page.locator(".menu-item", { hasText: "Manage extensions" }).click();
+  expect(await lastCall(page, "command.run")).toEqual({ name: "open_extensions" });
+
+  // Removing asks first, in place of the rows.
+  await page.locator(".menu-item.danger").click();
+  await expect(page.locator(".ext-confirm .text")).toHaveText('Remove "uBlock Origin Lite"?');
+  await expect(page.locator(".menu-item")).toHaveCount(0);
+  await expect(page.locator(".menu-title")).toHaveText("uBlock Origin Lite");
+  await page.locator('[data-action="remove-cancel"]').click();
+  await expect(page.locator(".menu-item")).toHaveCount(5);
+  expect(await calls(page, "extensions.remove")).toBe(0);
+  const closes = await calls(page, "overlay.close");
+  await page.locator(".menu-item.danger").click();
+  await page.locator('[data-action="remove-ok"]').click();
+  expect(await lastCall(page, "extensions.remove")).toEqual({ id: UBLOCK });
+  await expect.poll(() => calls(page, "overlay.close")).toBe(closes + 1);
+  expect(errors).toEqual([]);
+});
+
+test("the menu of an extension that is gone, or that cannot run here", async ({ page }) => {
+  let errors = await openPopup(page, "extension_menu", { state: EXT_STATE, item: null });
+  await expect(page.locator(".empty")).toHaveText("No extensions are turned on");
+  await expect(page.locator(".menu-item")).toHaveText(["Manage extensions"]);
+  await page.locator(".menu-item").click();
+  expect(await lastCall(page, "command.run")).toEqual({ name: "open_extensions" });
+  expect(errors).toEqual([]);
+  // On a browser page, with no window and no options: the note, and only
+  // what it has.
+  errors = await openPopup(page, "extension_menu", { state: { ...EXT_STATE, page: "internal" }, item: extensionsMenu.items[1] });
+  await expect(page.locator(".ext-note .text")).toHaveText("Extensions don't run on browser pages");
+  await expect(page.locator(".menu-item")).toHaveText(["Pin to toolbar", "Remove from Velocity", "Manage extensions"]);
+  await expect(page.locator(".menu-sep")).toHaveCount(1);
+  await page.locator(".menu-item", { hasText: "Pin to toolbar" }).click();
+  expect(await lastCall(page, "extensions.pin")).toEqual({ id: NOTES, pinned: true });
+  // Held back: a warning.
+  errors = await openPopup(page, "extension_menu", { state: { ...EXT_STATE, held: true }, item: extensionsMenu.items[2] });
+  await expect(page.locator(".ext-note")).toHaveClass(/warn/);
+  expect(errors).toEqual([]);
+});
+
+test("the extension menus speak Russian", async ({ page }) => {
+  await installMockHost(page);
+  await page.goto("/overlay.html?theme=light&lang=ru");
+  await expect.poll(() => page.evaluate(() => window.__mock.count("overlay.ready"))).toBe(1);
+  const show = (kind, data) =>
+    page.evaluate(([kind, data]) => window.__mock.emit("overlay.show", { kind, data, generation: 2, max_width: 900, max_height: 600, anchor_width: 32 }), [kind, data]);
+  await show("extensions_menu", { ...extensionsMenu, state: { ...EXT_STATE, running: false, restart_needed: true } });
+  await expect(page.locator(".ext-menu > .menu-title")).toHaveText("Расширения");
+  await expect(page.locator(".ext-note .text")).toHaveText("Расширения заработают после перезапуска браузера.");
+  await expect(page.locator('[data-action="restart"]')).toHaveText("Перезапустить");
+  await expect(extRow(page, NOTES).locator(".hint")).toHaveText("Без окна");
+  await expect(extRow(page, UBLOCK).locator('[data-action="pin"]')).toHaveAttribute("title", "Открепить от панели");
+  await expect(extRow(page, DARK_READER).locator('[data-action="pin"]')).toHaveAttribute("title", "Закрепить на панели");
+  await expect(extRow(page, UBLOCK).locator('[data-action="more"]')).toHaveAttribute("title", "Другие действия");
+  await expect(page.locator(".ext-menu > .menu-item")).toHaveText(["Управление расширениями", "Открыть Chrome Web Store"]);
+  await extRow(page, UBLOCK).locator('[data-action="more"]').click();
+  await expect(page.locator(".ext-more .menu-item")).toHaveText(["Окно расширения", "Параметры", "Открепить от панели", "Удалить из Velocity", "Управление расширениями"]);
+  await page.locator(".ext-more .menu-item.danger").click();
+  await expect(page.locator(".ext-confirm .text")).toHaveText("Удалить «uBlock Origin Lite»?");
+  await expect(page.locator(".ext-confirm .btn")).toHaveText(["Отмена", "Удалить"]);
+  const problem = { ...extensionsMenu.items[0], problem: "Manifest is not valid" };
+  await show("extensions_menu", { ...extensionsMenu, items: [problem], state: { ...EXT_STATE, held: true } });
+  await expect(page.locator(".ext-note .text")).toHaveText("Расширения выключены, пока обязательный прокси ждёт перезапуска браузера.");
+  await expect(page.locator(".ext-row .hint")).toHaveText("Не запустилось");
+  await show("extensions_menu", { ...extensionsMenu, items: [], state: { ...EXT_STATE, supported: false } });
+  await expect(page.locator(".ext-note .text")).toHaveText("Расширения работают только в Windows.");
+  await expect(page.locator(".ext-list .empty")).toHaveText("Нет включённых расширений");
+  await show("extension_menu", { state: { ...EXT_STATE, page: "internal" }, item: extensionsMenu.items[0] });
+  await expect(page.locator(".ext-note .text")).toHaveText("Расширения не работают на страницах браузера");
+  await expect(page.locator(".menu-item")).toHaveText(["Окно расширения", "Параметры", "Закрепить на панели", "Удалить из Velocity", "Управление расширениями"]);
+});
+
+test("what an extension calls itself is text in its menus, and only a data: picture is shown", async ({ page }) => {
+  const hostile = '<img src=x onerror="window.__pwned=1">';
+  const data = clone(extensionsMenu);
+  data.items[0] = { ...data.items[0], name: hostile, problem: hostile, icon: "https://tracker.example/icon.png" };
+  const errors = await openPopup(page, "extensions_menu", data);
+  const row = extRow(page, DARK_READER);
+  await expect(row.locator(".label")).toHaveText(hostile);
+  await expect(row.locator(".ext-open")).toHaveAttribute("title", hostile);
+  // The engine's own words about a failure are only in the tooltip.
+  await expect(row.locator(".hint")).toHaveText("Didn't start");
+  await expect(row.locator(".hint")).toHaveAttribute("title", hostile);
+  await expect(row.locator("img")).toHaveCount(0);
+  await expect(row.locator(".favicon.letter")).toHaveText("<");
+  await row.locator('[data-action="more"]').click();
+  await page.locator(".ext-more .menu-item.danger").click();
+  await expect(page.locator(".ext-confirm .text")).toHaveText(`Remove "${hostile}"?`);
+  await openPopup(page, "extension_menu", { state: EXT_STATE, item: data.items[0] });
+  await expect(page.locator(".menu-title")).toHaveText(hostile);
+  expect(await page.evaluate(() => window.__pwned)).toBeUndefined();
+  expect(await page.locator("img[src='x'], img[src^='https:']").count()).toBe(0);
+  expect(errors).toEqual([]);
 });

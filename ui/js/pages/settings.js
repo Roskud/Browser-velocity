@@ -183,10 +183,23 @@ async function findBrowsers() {
     migration.failure = error;
   }
   if (!migration.sources.some((source) => source.id === migration.selected)) {
-    migration.selected = migration.sources.length ? migration.sources[0].id : null;
+    // The profile used last is offered first: the browser the user lives in.
+    const latest = migration.sources.reduce(
+      (best, source) => (!best || (source.last_used || 0) > (best.last_used || 0) ? source : best),
+      null
+    );
+    choose(latest);
   }
   migration.searching = false;
   render();
+}
+
+/** Picks a profile to import from, with what can be taken from it. */
+function choose(source) {
+  migration.selected = source ? source.id : null;
+  // A browser that encrypts sign-ins for itself gives (almost) none:
+  // they are not asked for unless the user wants to try.
+  migration.cookies = !info.private && !!source && !source.cookies_app_bound;
 }
 
 async function runImport() {
@@ -220,8 +233,18 @@ const sourceName = (source) => (source.sole ? source.browser : `${source.browser
 
 function importReport(report) {
   const lines = [];
+  // Each part is imported on its own: one that failed is said so, and the
+  // others are reported as usual.
+  const failed = [];
+  const partFailure = (part, error) => {
+    const key = `set.import.part.${error}`;
+    const reason = has(key) ? t(key, { browser: report.browser }) : failureText({ code: error });
+    failed.push(part);
+    lines.push(t(`set.import.part_failed.${part}`, { reason }));
+  };
   const marks = report.bookmarks;
-  if (marks) {
+  if (marks && marks.error) partFailure("bookmarks", marks.error);
+  else if (marks) {
     if (marks.imported > 0) {
       lines.push(t("set.import.done.bookmarks", { n: marks.imported, folders: marks.folders }));
       if (marks.on_bar > 0) lines.push(t("set.import.done.on_bar", { n: marks.on_bar }));
@@ -234,7 +257,8 @@ function importReport(report) {
     if (marks.truncated) lines.push(t("set.import.done.bookmarks_truncated"));
   }
   const pages = report.history;
-  if (pages) {
+  if (pages && pages.error) partFailure("history", pages.error);
+  else if (pages) {
     lines.push(
       pages.imported > 0 || pages.already_present > 0
         ? t("set.import.done.history", { n: pages.imported, known: pages.already_present })
@@ -249,9 +273,15 @@ function importReport(report) {
       lines.push(t("set.import.done.cookies_unsupported"));
     } else if (cookies.error) {
       const key = `set.import.done.${cookies.error}`;
+      failed.push("cookies");
       lines.push(has(key) ? t(key, { browser: report.browser }) : t("set.import.done.cookies_failed"));
     } else {
-      lines.push(cookies.imported > 0 ? t("set.import.done.cookies", { n: cookies.imported }) : t("set.import.done.cookies_none"));
+      // "None found" only when there were none; otherwise the reasons say
+      // why what was found did not come.
+      const found = cookies.imported + cookies.app_bound + cookies.unreadable + cookies.skipped;
+      if (cookies.imported > 0) lines.push(t("set.import.done.cookies", { n: cookies.imported }));
+      else lines.push(t(found > 0 ? "set.import.done.cookies_not_moved" : "set.import.done.cookies_none"));
+      if (cookies.imported === 0 && found > 0) failed.push("cookies");
       if (cookies.app_bound > 0) lines.push(t("set.import.done.cookies_app_bound", { n: cookies.app_bound, browser: report.browser }));
       if (cookies.unreadable > 0) lines.push(t("set.import.done.cookies_unreadable", { n: cookies.unreadable }));
       if (cookies.skipped > 0) lines.push(t("set.import.done.cookies_skipped", { n: cookies.skipped }));
@@ -259,15 +289,15 @@ function importReport(report) {
     }
   }
   return notice(
-    "ok",
+    failed.length ? "warn" : "ok",
     h(
       "div.import-report",
-      h("b", { text: t("set.import.done", { browser: report.browser }) }),
+      h("b", { text: t(failed.length ? "set.import.done_partly" : "set.import.done", { browser: report.browser }) }),
       lines.map((line) => h("div", { text: line })),
       h(
         "div.import-links",
-        marks ? h("button.linkish", { text: t("set.import.open_bookmarks"), onclick: (event) => openUrl("velocity://bookmarks", event) }) : null,
-        pages ? h("button.linkish", { text: t("set.import.open_history"), onclick: (event) => openUrl("velocity://history", event) }) : null
+        marks && !marks.error ? h("button.linkish", { text: t("set.import.open_bookmarks"), onclick: (event) => openUrl("velocity://bookmarks", event) }) : null,
+        pages && !pages.error ? h("button.linkish", { text: t("set.import.open_history"), onclick: (event) => openUrl("velocity://history", event) }) : null
       )
     )
   );
@@ -303,10 +333,13 @@ function importView() {
                 ? "set.import.kind.bookmarks.encrypted"
                 : kind === "cookies" && info.private
                   ? "set.import.kind.cookies.private"
-                  : `set.import.kind.${kind}.none`
+                  : `set.import.kind.${kind}.none`,
+              { browser: chosen.browser }
             ),
           })
-        : null
+        : chosen && available && kind === "cookies" && chosen.cookies_app_bound
+          ? h("span.muted", { attrs: { "data-note": "app-bound" }, text: t("set.import.kind.cookies.app_bound", { browser: chosen.browser }) })
+          : null
     );
   };
   const wanted =
@@ -331,7 +364,7 @@ function importView() {
               checked: source.id === migration.selected,
               disabled: migration.running,
               onchange: () => {
-                migration.selected = source.id;
+                choose(source);
                 render();
               },
             }),

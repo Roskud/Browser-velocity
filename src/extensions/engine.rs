@@ -29,6 +29,20 @@ fn unavailable(why: &str) -> EngineReport {
 }
 
 impl Core {
+    /// How extensions stand in this run, as the toolbar and its menu say.
+    pub fn extension_state(&self) -> super::toolbar::EngineState {
+        super::toolbar::EngineState {
+            supported: cfg!(windows),
+            running: self.extensions_allowed,
+            held: self.extensions_held(),
+            restart_needed: !self.extensions_allowed
+                && self
+                    .extensions_installed
+                    .iter()
+                    .any(|extension| extension.enabled),
+        }
+    }
+
     /// Are the extensions in the engine of ordinary tabs held back until
     /// the restart? They are whenever its pages are (see
     /// `ProxyService::route_paused`): the settings forbid direct
@@ -74,45 +88,58 @@ impl Core {
                 extension.enabled = false;
             }
         }
-        // A version the engine was not given yet is installed over the one
-        // it has.
-        let synced = store::read_synced(&context.data_dir);
-        let renew = wanted
-            .iter()
-            .filter(|extension| synced.get(&extension.id) != Some(&extension.directory))
-            .map(|extension| extension.id.clone())
-            .collect();
+        // What the engine has and is given is worked out when the plan is
+        // carried out (see NetContext::apply_extension_plan).
         let given: HashMap<String, String> = wanted
             .iter()
             .map(|extension| (extension.id.clone(), extension.directory.clone()))
             .collect();
-        // Written down before the engine has them (see store::synced_ahead).
-        let ahead = store::synced_ahead(&synced, given.keys().map(String::as_str));
-        if ahead != synced {
-            store::write_synced(&context.data_dir, &ahead);
-        }
-        // Only what this browser gave the engine is ever taken from it.
-        let given_before = synced.into_keys().collect();
         let owner = name.to_string();
         context.plan_extensions(ExtensionPlan {
             wanted,
-            renew,
-            given_before,
             done: Box::new(move |report| tell(report, owner, given)),
         });
     }
 }
 
 impl App {
+    /// Tells every window that the installed extensions changed: its
+    /// toolbar (the state, and the icons when they changed), an open
+    /// extensions menu, an open extension's window that may not stay open,
+    /// and the internal pages.
+    pub fn extensions_changed(&mut self) {
+        use std::hash::{Hash, Hasher};
+        let icons = super::toolbar::icons(&self.core.extensions_installed);
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        icons.to_string().hash(&mut hasher);
+        let fingerprint = hasher.finish();
+        let icons_changed = fingerprint != self.core.extension_icons_sent;
+        self.core.extension_icons_sent = fingerprint;
+        let core = &mut self.core;
+        for win in self.windows.values_mut() {
+            win.mark_dirty();
+            if icons_changed {
+                win.chrome_event("extension_icons", &serde_json::json!({ "icons": icons }));
+            }
+            win.extensions_menu_changed(core);
+            win.check_extension_popup(core);
+            win.broadcast_page_event("extensions.changed", &serde_json::Value::Null);
+        }
+    }
+
     /// Reads the installed extensions and tells every engine what to run.
     /// `then` hears what the engine of ordinary tabs made of it.
     pub fn sync_extensions(&mut self, then: Then) {
         let root = store::root_of(self.core.profile_paths.dir());
         self.core.db_then(
-            move |conn| store::wanted(conn, &root),
-            move |app, wanted| {
-                match wanted {
-                    Ok(wanted) => app.core.extensions_wanted = wanted,
+            move |conn| store::installed_and_wanted(conn, &root),
+            move |app, read| {
+                match read {
+                    Ok((installed, wanted)) => {
+                        app.core.extensions_wanted = wanted;
+                        app.core.extensions_installed = installed;
+                        app.extensions_changed();
+                    }
                     Err(err) => {
                         tracing::error!(%err, "the installed extensions could not be read");
                         return then(
@@ -180,23 +207,30 @@ impl App {
             refused = report.refused.len(),
             removed = report.removed.len(),
             engines_own = report.engines_own.len(),
+            late = report.late,
             unavailable = report.unavailable.as_deref().unwrap_or(""),
             "the engine was told its extensions"
         );
         for (id, why) in &report.refused {
             tracing::warn!(context, id, why, "the engine did not take an extension");
         }
-        if report.unavailable.is_none() {
+        // A late answer is not written down: a later plan may have been told
+        // and have answered since.
+        if report.unavailable.is_none() && !report.late {
             if let Some(engine) = self.core.contexts.get(context) {
                 let previous = store::read_synced(&engine.data_dir);
                 store::write_synced(
                     &engine.data_dir,
-                    &store::synced_after(&previous, given, report),
+                    &store::synced_after(&previous, &report.given_before, given, report),
                 );
             }
         }
         if context == DEFAULT_CONTEXT {
-            self.core.extension_problems = report.refused.iter().cloned().collect();
+            let problems: HashMap<String, String> = report.refused.iter().cloned().collect();
+            if problems != self.core.extension_problems {
+                self.core.extension_problems = problems;
+                self.extensions_changed();
+            }
         }
         // A plan left while the engine was busy with this one has its turn.
         self.carry_out_extension_plans();

@@ -90,14 +90,17 @@ pub fn handle(
             };
             let window = win.id();
             let tab = caller.tab;
-            let started = start_import(core, &run.id, options, move |app, outcome| {
-                responder.send(match outcome {
-                    Ok(imported) => {
-                        let report = put_cookies(app, window, tab, imported);
-                        serde_json::to_value(report).map_err(CmdError::internal)
-                    }
-                    Err(err) => Err(command_error(err)),
-                });
+            let started = start_import(core, &run.id, options, move |app, outcome| match outcome {
+                Ok(imported) => put_cookies(
+                    app,
+                    window,
+                    tab,
+                    imported,
+                    Box::new(move |_, report| {
+                        responder.send(serde_json::to_value(report).map_err(CmdError::internal))
+                    }),
+                ),
+                Err(err) => responder.send(Err(command_error(err))),
             });
             match started {
                 Ok(()) => None,
@@ -141,6 +144,8 @@ pub fn find_sources(
                             "bookmarks_encrypted": source.bookmarks_encrypted,
                             "history": source.history.is_some(),
                             "cookies": source.cookies.is_some(),
+                            "cookies_app_bound": source.cookies_app_bound,
+                            "last_used": source.last_used,
                         })
                     })
                     .collect();
@@ -217,53 +222,103 @@ pub fn start_import(
     }
 }
 
+/// How many cookies the engine is handed in one turn of the event loop: each
+/// is a handful of calls into the engine, and thousands at once held the
+/// window still.
+const COOKIES_PER_TURN: usize = 200;
+
+/// Says what came of an import, once its cookies are in.
+pub type ReportDone = Box<dyn FnOnce(&mut App, Report) + Send>;
+
 /// Hands the cookies an import read to the web engine, through the view of
 /// `tab` in `window` (the page that asked: its engine profile is the one of
-/// ordinary tabs), and says in the report what came of them.
+/// ordinary tabs), a portion per turn of the event loop so that the window
+/// keeps responding, and gives `done` the report with what came of them.
 pub fn put_cookies(
     app: &mut App,
     window: tao::window::WindowId,
     tab: Option<TabId>,
     imported: Imported,
-) -> Report {
+    done: ReportDone,
+) {
     let Imported {
         mut report,
         cookies,
     } = imported;
     let Some(read) = cookies else {
-        return report;
+        return done(app, report);
     };
     let mut outcome = CookieReport::default();
     match read {
-        Err(err) => outcome.error = Some(err.code().to_string()),
+        Err(err) => {
+            outcome.error = Some(err.code().to_string());
+            report.cookies = Some(outcome);
+            done(app, report)
+        }
         Ok(set) => {
             outcome.app_bound = set.app_bound;
             outcome.unreadable = set.unreadable;
             outcome.skipped = set.skipped;
             outcome.truncated = set.truncated;
-            let view = app
-                .windows
-                .get(&window)
-                .filter(|win| !win.private)
-                .and_then(|win| ordinary_view(win, tab));
-            match view.map(|view| view.add_cookies(&set.cookies)) {
-                Some(Some((added, refused))) => {
-                    outcome.imported = added;
-                    outcome.skipped += refused;
-                    tracing::info!(
-                        added,
-                        refused,
-                        unreadable = set.unreadable,
-                        "imported cookies"
-                    );
-                }
-                Some(None) => outcome.unsupported = true,
-                None => outcome.error = Some("migration_cookies_no_view".into()),
-            }
+            put_portion(app, window, tab, set.cookies, 0, outcome, report, done);
         }
     }
-    report.cookies = Some(outcome);
-    report
+}
+
+#[allow(clippy::too_many_arguments)]
+fn put_portion(
+    app: &mut App,
+    window: tao::window::WindowId,
+    tab: Option<TabId>,
+    cookies: Vec<super::Cookie>,
+    from: usize,
+    mut outcome: CookieReport,
+    report: Report,
+    done: ReportDone,
+) {
+    let end = (from + COOKIES_PER_TURN).min(cookies.len());
+    let view = app
+        .windows
+        .get(&window)
+        .filter(|win| !win.private)
+        .and_then(|win| ordinary_view(win, tab));
+    let finish = |app: &mut App, outcome: CookieReport, mut report: Report, done: ReportDone| {
+        tracing::info!(
+            added = outcome.imported,
+            skipped = outcome.skipped,
+            unreadable = outcome.unreadable,
+            "imported cookies"
+        );
+        report.cookies = Some(outcome);
+        done(app, report)
+    };
+    match view.map(|view| view.add_cookies(&cookies[from..end])) {
+        Some(Some((added, refused))) => {
+            outcome.imported += added;
+            outcome.skipped += refused;
+        }
+        Some(None) => {
+            outcome.unsupported = true;
+            return finish(app, outcome, report, done);
+        }
+        None => {
+            // The window or its ordinary tabs are gone.
+            if outcome.imported == 0 {
+                outcome.error = Some("migration_cookies_no_view".into());
+            } else {
+                outcome.skipped += cookies.len() - from;
+            }
+            return finish(app, outcome, report, done);
+        }
+    }
+    if end >= cookies.len() {
+        return finish(app, outcome, report, done);
+    }
+    let events = app.core.events.clone();
+    // (Should the event loop be gone, so is the page that waits.)
+    let _ = events.send_event(UserEvent::Task(Box::new(move |app| {
+        put_portion(app, window, tab, cookies, end, outcome, report, done);
+    })));
 }
 
 /// A view whose engine profile is the one of ordinary tabs: the page that

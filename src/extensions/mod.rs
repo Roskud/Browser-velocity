@@ -24,12 +24,15 @@ pub mod manifest;
 pub mod package;
 pub mod permissions;
 pub mod store;
+pub mod toolbar;
 pub mod webstore;
 pub mod zip;
 
 /// What the engine made of the extensions it was told to have.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EngineReport {
+    /// Every extension it listed before it was told anything.
+    pub listed: Vec<String>,
     /// The extensions it has now, and whether each one runs.
     pub present: Vec<(String, bool)>,
     /// Extensions it would not take, and what it said.
@@ -42,4 +45,8 @@ pub struct EngineReport {
     /// It could not be asked at all (extensions are not allowed in this
     /// run, or this engine has none).
     pub unavailable: Option<String>,
+    /// What the engine's record said it had been given when it was told.
+    pub given_before: Vec<String>,
+    /// The answer came after the plan had been given up on.
+    pub late: bool,
 }

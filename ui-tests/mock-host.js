@@ -7,6 +7,10 @@
 //   await page.evaluate(() => window.__mock.emit("toast", { text: "hi" }));
 //   const calls = await page.evaluate(() => window.__mock.calls);
 
+// The picture of an extension, as the host sends it (a data: image).
+const extensionIcon =
+  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAP0lEQVR42mNgoAZYICLyv4GBgSQM0jNcDSAEhoABZIUBqYZgaCbFEJyaiTGEoGZ8hhCtGZshJGtGNoRszcQCAPlMKg49LK99AAAAAElFTkSuQmCC";
+
 const snapshot = {
   tabs: [
     { id: 1, title: "Velocity Browser", url: "https://velocity.example/", loading: false, pinned: true, audible: false, muted: false, state: "live", context: "default" },
@@ -28,11 +32,15 @@ const snapshot = {
   },
   window: { maximized: false, fullscreen: false, private: false },
   settings: { show_bookmarks_bar: true, show_home_button: false },
+  // As the host sends them: the bar only when it changed, its sites' icons
+  // apart from its items.
   bookmarks_bar: [
-    { id: 10, title: "Docs", url: "https://docs.rs/", is_folder: false, favicon: null },
-    { id: 11, title: "Work", url: null, is_folder: true, favicon: null },
+    { id: 10, title: "Docs", url: "https://docs.rs/", is_folder: false },
+    { id: 11, title: "Work", url: null, is_folder: true },
   ],
   bookmarks_other: false,
+  bookmark_icons: {},
+  bookmarks_rev: 1,
   proxy: { label: "Frankfurt 1", label_kind: "proxy", pool_size: 0, mode: "fixed", proxied: true, status: "ok", kill_switch: true, country: "DE", tooltip: null },
   privacy: { protection: true },
   downloads: { active: 0, progress: null },
@@ -41,6 +49,27 @@ const snapshot = {
   find: { open: false, text: "", matches: 0, active: 0, counted: false },
   overlay: null,
   favicons: {},
+  // The extensions that are turned on, by name; their icons come apart.
+  extensions: {
+    shown: true,
+    running: true,
+    held: false,
+    items: [
+      { id: "eimadpbcbfnmbkopoojfekhnkhdbieeh", name: "Dark Reader", pinned: false, popup: true, options: true, problem: false },
+      { id: "ddkjiahejlhfcafbddmgiahcphecmpfh", name: "uBlock Origin Lite", pinned: true, popup: true, options: true, problem: false },
+    ],
+  },
+};
+
+// What the menu of the puzzle button is given (the host fills it).
+const extensionsMenu = {
+  state: { supported: true, running: true, held: false, restart_needed: false, private: false, page: "web" },
+  items: [
+    { id: "eimadpbcbfnmbkopoojfekhnkhdbieeh", name: "Dark Reader", icon: null, pinned: false, popup: true, options: true, problem: null },
+    { id: "aaaabbbbccccddddeeeeffffgggghhhh", name: "Notes helper", icon: null, pinned: false, popup: false, options: false, problem: null },
+    { id: "ddkjiahejlhfcafbddmgiahcphecmpfh", name: "uBlock Origin Lite", icon: extensionIcon, pinned: true, popup: true, options: true, problem: null },
+  ],
+  installed: 4,
 };
 
 const extensionList = {
@@ -55,13 +84,13 @@ const extensionList = {
       id: "ddkjiahejlhfcafbddmgiahcphecmpfh", name: "uBlock Origin Lite", version: "2026.1124.1811",
       description: "An efficient content blocker.", enabled: true, origin: "crx", source: "chrome_web_store", verified: true, manifest_version: 3,
       assessment: { blockers: [], sites: { kind: "all" }, files: false, warnings: ["web_request", "active_tab", "scripting"], other: ["alarms", "storage"], optional: [], old_manifest: false, overrides_pages: false },
-      options_page: "dashboard.html", popup_page: "popup.html", icon: null, installed_at: 1, updated_at: 1, problem: null,
+      options_page: "dashboard.html", popup_page: "popup.html", icon: null, installed_at: 1, updated_at: 1, problem: null, pinned: true,
     },
     {
       id: "aaaabbbbccccddddeeeeffffgggghhhh", name: "Notes helper", version: "1.0",
       description: "", enabled: false, origin: "zip", source: "", verified: false, manifest_version: 3,
       assessment: { blockers: [], sites: { kind: "listed", hosts: ["*.example.com", "mail.example"] }, files: false, warnings: ["tabs"], other: ["storage"], optional: ["history"], old_manifest: false, overrides_pages: false },
-      options_page: null, popup_page: null, icon: null, installed_at: 1, updated_at: 1, problem: null,
+      options_page: null, popup_page: null, icon: null, installed_at: 1, updated_at: 1, problem: null, pinned: false,
     },
   ],
 };
@@ -73,7 +102,7 @@ const extensionOffer = {
 };
 
 const defaults = {
-  "chrome.ready": snapshot,
+  "chrome.ready": { ...snapshot, extension_icons: { ddkjiahejlhfcafbddmgiahcphecmpfh: extensionIcon } },
   "page.init": {
     ui: { theme: "dark", accent: "violet", density: "comfortable", lang: "en" },
     profile: { id: "default", name: "Personal", color: "#7c5cff" },
@@ -236,6 +265,9 @@ const defaults = {
   "extensions.upload_begin": { upload: "0123456789abcdef0123456789abcdef", piece_bytes: 1048576 },
   "extensions.upload_piece": { received: 1 },
   "extensions.upload_end": extensionOffer,
+  // The window of an extension opens (the host answers null), or fails.
+  "extensions.popup": null,
+  "extensions.pin": { pinned: true },
   "history.stats": { urls: 2, visits: 3 },
   "history.query": [
     { visit_id: 31, url_id: 1, url: "https://www.rust-lang.org/learn", title: "Learn Rust", host: "www.rust-lang.org", visit_time: Date.now() - 60000, favicon: null },
@@ -337,4 +369,4 @@ function collectErrors(page) {
   return errors;
 }
 
-module.exports = { installMockHost, collectErrors, snapshot, defaults, extensionList, extensionOffer };
+module.exports = { installMockHost, collectErrors, snapshot, defaults, extensionList, extensionOffer, extensionIcon, extensionsMenu };

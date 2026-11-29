@@ -87,6 +87,8 @@ impl Core {
                     for (host, data) in rows {
                         app.core.favicons.entry(host).or_insert(data);
                     }
+                    // The bookmarks bar shows them too.
+                    app.core.bookmarks_rev += 1;
                     for win in app.windows.values_mut() {
                         win.mark_dirty();
                     }

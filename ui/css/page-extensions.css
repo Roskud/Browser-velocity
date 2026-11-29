@@ -145,6 +145,25 @@
 .ext-foot .btn.active {
   background: var(--bg-4);
 }
+/* "Show on toolbar": at the end of the card's row of buttons. */
+.ext-on-toolbar {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+  color: var(--text-2);
+  font-size: var(--font-size-s);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.ext-on-toolbar:has(input:disabled) {
+  color: var(--text-3);
+  cursor: default;
+}
+.ext-on-toolbar input:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
 .ext-details {
   margin-top: 4px;
 }

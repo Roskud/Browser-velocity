@@ -53,7 +53,7 @@ pub fn handle_ipc(
         ViewRole::Chrome => ViewKind::Chrome,
         ViewRole::Overlay => ViewKind::Overlay,
         ViewRole::Tab(_) => ViewKind::Content,
-        ViewRole::Detached => return,
+        ViewRole::Detached | ViewRole::ExtensionPopup => return,
     };
     let principal = principal_for(kind, source_url, core.flavor);
     if principal == Principal::Web {
@@ -82,6 +82,7 @@ pub fn handle_ipc(
         );
         return;
     }
+    crate::app::shell::watchdog::note(&request.cmd);
     let caller = Caller {
         principal,
         role,

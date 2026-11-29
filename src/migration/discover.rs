@@ -115,6 +115,54 @@ const KNOWN: &[Known] = &[
         ],
     },
     Known {
+        browser: "Microsoft Edge Beta",
+        short: "Edge Beta",
+        family: Family::Chromium,
+        places: &[
+            (Local, &["Microsoft", "Edge Beta", "User Data"]),
+            (Config, &["microsoft-edge-beta"]),
+        ],
+    },
+    Known {
+        browser: "Microsoft Edge Dev",
+        short: "Edge Dev",
+        family: Family::Chromium,
+        places: &[
+            (Local, &["Microsoft", "Edge Dev", "User Data"]),
+            (Config, &["microsoft-edge-dev"]),
+        ],
+    },
+    Known {
+        browser: "Microsoft Edge Canary",
+        short: "Edge Canary",
+        family: Family::Chromium,
+        places: &[(Local, &["Microsoft", "Edge SxS", "User Data"])],
+    },
+    Known {
+        browser: "Google Chrome Beta",
+        short: "Chrome Beta",
+        family: Family::Chromium,
+        places: &[
+            (Local, &["Google", "Chrome Beta", "User Data"]),
+            (Config, &["google-chrome-beta"]),
+        ],
+    },
+    Known {
+        browser: "Google Chrome Dev",
+        short: "Chrome Dev",
+        family: Family::Chromium,
+        places: &[
+            (Local, &["Google", "Chrome Dev", "User Data"]),
+            (Config, &["google-chrome-unstable"]),
+        ],
+    },
+    Known {
+        browser: "Google Chrome Canary",
+        short: "Chrome Canary",
+        family: Family::Chromium,
+        places: &[(Local, &["Google", "Chrome SxS", "User Data"])],
+    },
+    Known {
         browser: "Yandex Browser",
         short: "Yandex",
         family: Family::Chromium,
@@ -145,6 +193,27 @@ const KNOWN: &[Known] = &[
         places: &[
             (Local, &["BraveSoftware", "Brave-Browser", "User Data"]),
             (Config, &["BraveSoftware", "Brave-Browser"]),
+        ],
+    },
+    Known {
+        browser: "Brave Beta",
+        short: "Brave Beta",
+        family: Family::Chromium,
+        places: &[
+            (Local, &["BraveSoftware", "Brave-Browser-Beta", "User Data"]),
+            (Config, &["BraveSoftware", "Brave-Browser-Beta"]),
+        ],
+    },
+    Known {
+        browser: "Brave Nightly",
+        short: "Brave Nightly",
+        family: Family::Chromium,
+        places: &[
+            (
+                Local,
+                &["BraveSoftware", "Brave-Browser-Nightly", "User Data"],
+            ),
+            (Config, &["BraveSoftware", "Brave-Browser-Nightly"]),
         ],
     },
     Known {
@@ -237,7 +306,8 @@ fn sub_directories(dir: &Path) -> Vec<(String, PathBuf)> {
 
 /// The profiles in a user-data directory of the Chromium family.
 fn chromium_profiles(known: &Known, user_data: &Path) -> Vec<Source> {
-    let names = chromium_profile_names(user_data);
+    let state = LocalState::read(user_data);
+    let names = &state.names;
     let mut profiles = Vec::new();
     let mut add = |dir: &Path, name: &str| {
         let bookmarks = dir.join("Bookmarks");
@@ -257,6 +327,14 @@ fn chromium_profiles(known: &Known, user_data: &Path) -> Vec<Source> {
             .find(|file| file.is_file());
         let local_state = Some(user_data.join("Local State")).filter(|file| file.is_file());
         let shown = names.get(name).cloned().unwrap_or_default();
+        // When the profile was last used: as the browser says, else when its
+        // history was last written.
+        let last_used = state
+            .active
+            .get(name)
+            .copied()
+            .or_else(|| modified_secs(&history))
+            .unwrap_or(0.0);
         profiles.push(Source {
             family: known.family,
             browser: known.browser,
@@ -272,7 +350,9 @@ fn chromium_profiles(known: &Known, user_data: &Path) -> Vec<Source> {
             bookmarks_encrypted,
             history: has_history.then_some(history),
             cookies,
+            cookies_app_bound: state.app_bound,
             local_state,
+            last_used,
         });
     };
     // A browser that keeps a single profile right in this directory.
@@ -308,32 +388,69 @@ fn has_encrypted_bookmarks(profile: &Path) -> bool {
         })
 }
 
-/// The names the browser shows for its profiles, by directory name.
-fn chromium_profile_names(user_data: &Path) -> HashMap<String, String> {
-    let mut names = HashMap::new();
-    let Ok(bytes) = files::read_limited(&user_data.join("Local State"), MAX_LOCAL_STATE_BYTES)
-    else {
-        return names;
-    };
-    let Ok(state) = serde_json::from_slice::<Value>(&bytes) else {
-        return names;
-    };
-    let Some(cache) = state
-        .get("profile")
-        .and_then(|profile| profile.get("info_cache"))
-        .and_then(Value::as_object)
-    else {
-        return names;
-    };
-    for (directory, info) in cache.iter().take(MAX_DIR_ENTRIES) {
-        if let Some(name) = info.get("name").and_then(Value::as_str) {
-            let name = clean_label(name);
-            if !name.is_empty() {
-                names.insert(directory.clone(), name);
+/// What a browser of the Chromium family says about its profiles in its
+/// `Local State`.
+#[derive(Default)]
+struct LocalState {
+    /// The names it shows for its profiles, by directory name.
+    names: HashMap<String, String>,
+    /// When each profile was last used, in seconds since 1970.
+    active: HashMap<String, f64>,
+    /// It encrypts cookies with a key only it can use (app-bound encryption,
+    /// Chrome and Edge from version 127): they cannot be imported.
+    app_bound: bool,
+}
+
+impl LocalState {
+    fn read(user_data: &Path) -> LocalState {
+        let mut found = LocalState::default();
+        let Ok(bytes) = files::read_limited(&user_data.join("Local State"), MAX_LOCAL_STATE_BYTES)
+        else {
+            return found;
+        };
+        let Ok(state) = serde_json::from_slice::<Value>(&bytes) else {
+            return found;
+        };
+        found.app_bound = state
+            .get("os_crypt")
+            .and_then(|os_crypt| os_crypt.get("app_bound_encrypted_key"))
+            .and_then(Value::as_str)
+            .is_some_and(|key| !key.is_empty());
+        let Some(cache) = state
+            .get("profile")
+            .and_then(|profile| profile.get("info_cache"))
+            .and_then(Value::as_object)
+        else {
+            return found;
+        };
+        for (directory, info) in cache.iter().take(MAX_DIR_ENTRIES) {
+            if let Some(name) = info.get("name").and_then(Value::as_str) {
+                let name = clean_label(name);
+                if !name.is_empty() {
+                    found.names.insert(directory.clone(), name);
+                }
+            }
+            if let Some(active) = info
+                .get("active_time")
+                .and_then(Value::as_f64)
+                .filter(|time| time.is_finite() && *time > 0.0)
+            {
+                found.active.insert(directory.clone(), active);
             }
         }
+        found
     }
-    names
+}
+
+/// When a file was last written, in seconds since 1970.
+fn modified_secs(file: &Path) -> Option<f64> {
+    let modified = fs::metadata(file).ok()?.modified().ok()?;
+    Some(
+        modified
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs_f64(),
+    )
 }
 
 /// The profiles of a Firefox data directory (the one with `profiles.ini`).
@@ -362,8 +479,10 @@ fn firefox_profiles(known: &Known, base: &Path) -> Vec<Source> {
             short: known.short,
             profile: name,
             sole: false,
+            last_used: modified_secs(&places).unwrap_or(0.0),
             dir,
             cookies,
+            cookies_app_bound: false,
             local_state: None,
             bookmarks: Some(places.clone()),
             bookmarks_encrypted: false,

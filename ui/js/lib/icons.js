@@ -128,6 +128,8 @@ export const ICONS = {
     "M6.500 8h11v3.500a5.500 5.500 0 0 1-11 0z",
     "M12 17v3.500",
   ],
+  // Extensions: a piece with a knob on its top and on its right side.
+  puzzle: "M4.250 19.750V8.250h3.500a2.600 2.600 0 1 1 4.500 0h3.500v3.500a2.600 2.600 0 1 1 0 4.500v3.500z",
 
   // Actions
   trash: ["M5 7h14", "M9.500 7V4.500h5V7", "M7 7l.800 12.500h8.400L17 7", "M10 10.500V16", "M14 10.500V16"],
