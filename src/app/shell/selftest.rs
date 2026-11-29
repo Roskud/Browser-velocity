@@ -2399,16 +2399,21 @@ fn step_import(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             if domain.domain.trim_start_matches('.') != COOKIE_DOMAIN.trim_start_matches('.') {
                 return Poll::Fail(format!("the domain cookie is kept for {}", domain.domain));
             }
-            // How the engine keeps a cookie of the host alone, and whether
-            // it took "__Host-": said in the report, for the documentation.
+            // A cookie of the host alone stays one (WebView2 157 keeps it
+            // without the leading dot of a domain cookie), and "__Host-",
+            // which may only be such a cookie, is taken.
+            if host.domain != COOKIE_HOST {
+                return Poll::Fail(format!(
+                    "the cookie of the host alone was widened to \"{}\"",
+                    host.domain
+                ));
+            }
+            if find("__Host-velocity").is_none() {
+                return Poll::Fail("the engine did not keep the \"__Host-\" cookie".into());
+            }
             test.import_cookie_checked = Some(format!(
-                "host-only cookie kept for \"{}\", __Host- cookie {}",
-                host.domain,
-                if find("__Host-velocity").is_some() {
-                    "kept"
-                } else {
-                    "refused"
-                }
+                "a cookie of the host alone stayed one, for \"{}\"; the __Host- cookie was kept",
+                host.domain
             ));
             Poll::Pending
         }
