@@ -223,6 +223,30 @@ test("an install refused because extensions are held back says so", async ({ pag
   expect(errors.filter((error) => !/extensions\.install/.test(error))).toEqual([]);
 });
 
+test("a recommended extension installs from the store in one click", async ({ page }) => {
+  const errors = await open(page);
+  const vot = page.locator(".ext-recommended", { hasText: "Voice-over Translation" });
+  await expect(vot).toBeVisible();
+  // The privacy note is shown before anything is fetched.
+  await expect(vot).toContainText("Yandex");
+  expect(await count(page, "extensions.fetch")).toBe(0);
+  await vot.locator('[data-action="install-recommended"]').click();
+  expect(await last(page, "extensions.fetch")).toEqual({ text: "dnioaagdjgpcokckfpokpndoblenmfcg" });
+  // The usual offer dialog opens; nothing is installed until the user agrees.
+  await expect(page.locator(".dialog")).toContainText("Dark Reader");
+  await page.locator(".dialog").getByRole("button", { name: "Cancel" }).click();
+  expect(await count(page, "extensions.install")).toBe(0);
+  expect(errors).toEqual([]);
+});
+
+test("a recommended extension that is already installed is not offered again", async ({ page }) => {
+  const list = clone(extensionList);
+  list.extensions[0].id = "dnioaagdjgpcokckfpokpndoblenmfcg";
+  const errors = await open(page, { "extensions.list": list });
+  await expect(page.locator(".ext-recommended")).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
 test("what an extension says about itself is shown as text", async ({ page }) => {
   const list = clone(extensionList);
   list.extensions[0].name = '<img src=x onerror="window.__owned = 1">';

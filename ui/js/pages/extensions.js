@@ -150,6 +150,42 @@ async function remove(extension) {
   if (ok) await act(() => call("extensions.remove", { id: extension.id }));
 }
 
+// Extensions the page offers to install from the Chrome Web Store in one
+// click. They are third parties, fetched from the store at the user's
+// request and installed through the same flow (and checks) as any other -
+// the privacy note shown with each says what to expect.
+const RECOMMENDED = [
+  {
+    id: "dnioaagdjgpcokckfpokpndoblenmfcg",
+    name: "Voice-over Translation (VOT)",
+    note: "ext.recommended.vot",
+  },
+];
+
+async function installRecommended(item) {
+  if (busy) return;
+  setBusy(t("ext.store.fetching"));
+  let offer = null;
+  try {
+    offer = await call("extensions.fetch", { text: item.id });
+  } catch (error) {
+    setBusy(null);
+    toast(failureText(error), "danger");
+    return;
+  }
+  setBusy(null);
+  if (offer) await offerDialog(offer);
+}
+
+function recommendedCard(item) {
+  return h(
+    "div.ext-recommended",
+    { attrs: { "data-id": item.id } },
+    h("div.grow", h("div.ext-name", { text: item.name }), h("p.section-note", { text: t(item.note) })),
+    h("button.btn", { disabled: !!data.held, attrs: { "data-action": "install-recommended" }, text: t("ext.recommended.install"), onclick: () => installRecommended(item).catch(showError) })
+  );
+}
+
 function render() {
   const notices = [];
   if (!data.supported) notices.push(notice("info", t("ext.unsupported")));
@@ -171,9 +207,18 @@ function render() {
     notices,
     busy ? h("div.ext-progress", h("span.spinner"), h("span", { text: busy })) : null,
     data.extensions.length === 0 ? emptyState("plug", t("ext.empty.title"), t("ext.empty.text")) : h("div.ext-list", data.extensions.map(card)),
+    recommendedSection(),
     h("p.section-note", { text: t("ext.note.ui") }),
     h("p.section-note", { text: t("ext.note.safety") })
   );
+}
+
+function recommendedSection() {
+  if (!data.supported) return null;
+  const installed = new Set((data.extensions || []).map((extension) => extension.id));
+  const items = RECOMMENDED.filter((item) => !installed.has(item.id));
+  if (items.length === 0) return null;
+  return h("div.ext-recommended-block", h("h2.ext-subhead", { text: t("ext.recommended.title") }), items.map(recommendedCard));
 }
 
 async function reload() {
