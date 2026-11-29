@@ -32,6 +32,10 @@ pub struct ServerHandle {
 }
 
 impl ServerHandle {
+    pub fn new(port: u16, task: JoinHandle<()>) -> ServerHandle {
+        ServerHandle { port, task }
+    }
+
     pub fn port(&self) -> u16 {
         self.port
     }

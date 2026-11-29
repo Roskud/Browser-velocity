@@ -249,6 +249,11 @@ impl TlsSettings {
         })
     }
 
+    /// The client configuration, for connections that drive TLS themselves.
+    pub(super) fn config(&self) -> Arc<rustls::ClientConfig> {
+        self.config.clone()
+    }
+
     /// TLS handshake over an established stream, verifying `host`.
     pub async fn handshake<S>(
         &self,
@@ -340,7 +345,7 @@ async fn connect_first(addrs: Vec<SocketAddr>) -> io::Result<TcpStream> {
 }
 
 /// TCP connection to `host:port`, resolving the name locally.
-async fn connect_tcp(
+pub(super) async fn connect_tcp(
     host: &str,
     port: u16,
     timeout: Duration,

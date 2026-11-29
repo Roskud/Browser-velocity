@@ -3,6 +3,8 @@
 //! * [`model`], [`import`], [`rules`] - what a proxy and a routing rule are.
 //! * [`store`] - persistence; passwords only ever in vault-protected form.
 //! * [`upstream`] - speaking HTTP CONNECT, HTTPS and SOCKS5 to proxies.
+//! * [`vless`] - speaking VLESS (with TLS, REALITY and Vision) to a server
+//!   named by a `vless://` link.
 //! * [`router`] - which route a connection takes: rules, rotation, failover
 //!   and the kill switch.
 //! * [`gateway`] - the loopback proxy the browser engine is pointed at.
@@ -23,6 +25,7 @@ pub mod tester;
 #[doc(hidden)]
 pub mod testkit;
 pub mod upstream;
+pub mod vless;
 
 #[cfg(shell)]
 pub mod commands;

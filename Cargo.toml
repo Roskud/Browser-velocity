@@ -40,6 +40,9 @@ base64 = "0.22"
 zeroize = "1"
 getrandom = "0.3"
 thiserror = "2"
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+ml-kem = "0.3.4"
+ring = "0.17"
 
 [target.'cfg(windows)'.dependencies]
 wry = { version = "0.58", default-features = false, features = ["os-webview", "devtools"] }
