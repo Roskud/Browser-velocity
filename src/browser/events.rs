@@ -282,9 +282,22 @@ impl BrowserWindow {
                     self.mark_dirty();
                 }
             }
-            ViewEvent::Focused => {
+            ViewEvent::Focused { by_browser } => {
                 // The user clicked into the page: dismiss any popup.
-                if self.overlay_kind().is_some() {
+                //
+                // But "the page got the focus" is also what the engine says,
+                // some time later, when the browser itself focused the page
+                // (after a tab switch, say) - and a popup opened in between
+                // must not vanish for that. Nor for the very click that
+                // opened this page's own menu: a right click focuses the
+                // page too, and the engine may report it after the menu.
+                /// A click into the page this soon after its menu opened is
+                /// taken to be the click that opened it.
+                const SAME_CLICK: std::time::Duration = std::time::Duration::from_millis(500);
+                let own_menu = self
+                    .page_menu()
+                    .is_some_and(|menu| menu.tab == id && menu.opened.elapsed() < SAME_CLICK);
+                if !by_browser && !own_menu && self.overlay_kind().is_some() {
                     self.dismiss_overlay(core);
                 }
             }

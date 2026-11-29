@@ -535,6 +535,10 @@ pub struct ContentShared {
     /// other programs are let through to the engine only if it is.
     #[cfg_attr(not(windows), allow(dead_code))]
     pub(super) external_policy: Cell<bool>,
+    /// When the browser last asked the engine to give this view the focus,
+    /// if the engine has not reported the focus since.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(super) focus_requested: Cell<Option<std::time::Instant>>,
     pub file_urls_enabled: Cell<bool>,
     /// Messages dropped because they came from a document that is not an
     /// internal page.
@@ -684,6 +688,7 @@ pub fn create_content_view(
         attribution: Attribution::new(flavor, spec.url.as_deref()),
         latest_navigation: Cell::new(0),
         external_policy: Cell::new(false),
+        focus_requested: Cell::new(None),
         file_urls_enabled: Cell::new(spec.settings.file_urls),
         rejected_messages: Cell::new(0),
         denied_navigations: Cell::new(0),
@@ -992,7 +997,13 @@ impl ContentView {
         raise(&self.webview);
     }
 
+    /// Gives the view the keyboard focus. The engine will report "focused"
+    /// for it later; that report is then known to be the browser's doing
+    /// and not a click into the page.
     pub fn focus(&self) {
+        self.shared
+            .focus_requested
+            .set(Some(std::time::Instant::now()));
         let _ = self.webview.focus();
     }
 

@@ -300,7 +300,7 @@ impl App {
             } => {
                 if matches!(
                     event,
-                    ViewEvent::Ipc { .. } | ViewEvent::Focused | ViewEvent::Command(_)
+                    ViewEvent::Ipc { .. } | ViewEvent::Focused { .. } | ViewEvent::Command(_)
                 ) {
                     self.touch_focus(window);
                 }

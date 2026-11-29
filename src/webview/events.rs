@@ -117,8 +117,14 @@ pub enum ViewEvent {
     },
     /// A keyboard shortcut was pressed while this WebView had focus.
     Command(Command),
-    /// The WebView received keyboard focus.
-    Focused,
+    /// The WebView received keyboard focus. `by_browser`: the browser itself
+    /// had just asked the engine to focus this view (after a tab switch, a
+    /// navigation from the address bar, a popup closing) - as opposed to the
+    /// user clicking into the page. The engine reports either one only some
+    /// time after it happened.
+    Focused {
+        by_browser: bool,
+    },
     /// Script asked to close the window (`window.close()`).
     CloseRequested,
     Download(DownloadEvent),

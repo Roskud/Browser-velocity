@@ -552,7 +552,7 @@ pub fn attach_content(
     );
     log_failure(
         "page state events",
-        attach_page_state(webview, sink.clone()),
+        attach_page_state(webview, shared.clone(), sink.clone()),
     );
     log_failure("favicon", attach_favicon(webview, sink.clone()));
     let blocking_shared = shared.clone();
@@ -784,7 +784,14 @@ fn attach_navigation(
     Ok(())
 }
 
-fn attach_page_state(webview: &WebView, sink: ViewSink) -> WinResult<()> {
+fn attach_page_state(
+    webview: &WebView,
+    shared: Rc<ContentShared>,
+    sink: ViewSink,
+) -> WinResult<()> {
+    /// How long after the browser asked for the focus a report of it still
+    /// counts as the answer to that request.
+    const OWN_FOCUS: Duration = Duration::from_secs(1);
     let core = webview.webview();
     let controller = webview.controller();
     let mut token = 0i64;
@@ -793,7 +800,11 @@ fn attach_page_state(webview: &WebView, sink: ViewSink) -> WinResult<()> {
         let focus_sink = sink.clone();
         controller.add_GotFocus(
             &FocusChangedEventHandler::create(Box::new(move |_, _| {
-                focus_sink.send(ViewEvent::Focused);
+                let by_browser = shared
+                    .focus_requested
+                    .take()
+                    .is_some_and(|asked| asked.elapsed() < OWN_FOCUS);
+                focus_sink.send(ViewEvent::Focused { by_browser });
                 Ok(())
             })),
             &mut token,

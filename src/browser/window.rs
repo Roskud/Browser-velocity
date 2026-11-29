@@ -59,6 +59,8 @@ pub struct PageMenuState {
     pub actions: Vec<super::context_menu::ContextAction>,
     /// The rows on screen.
     pub rows: Vec<super::context_menu::MenuRow>,
+    /// When the menu was put on screen.
+    pub opened: Instant,
 }
 
 /// How a URL opened from the UI is placed.
@@ -1708,6 +1710,7 @@ impl BrowserWindow {
             tab,
             actions: menu.actions,
             rows: menu.rows,
+            opened: Instant::now(),
         });
         self.open_overlay(
             core,
