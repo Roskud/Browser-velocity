@@ -235,13 +235,30 @@ jobs:
           $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches.Groups[1].Value
           $makensis = (Get-Command makensis.exe -ErrorAction SilentlyContinue).Source
           if (-not $makensis) { $makensis = 'C:\Program Files (x86)\NSIS\makensis.exe' }
-          # NSIS comes from Chocolatey when the image lacks it; its servers
-          # time out now and then, so the download is tried a few times.
+          # NSIS comes from Chocolatey when the image lacks it. Its feed times
+          # out or answers 503 now and then, so it is asked a few times...
           for ($try = 1; -not (Test-Path $makensis) -and $try -le 3; $try++) {
             if ($try -gt 1) { Start-Sleep -Seconds (20 * $try) }
             choco install nsis -y --no-progress
           }
+          # ...and when it keeps failing, the same NSIS is taken from its own
+          # distribution: the archive of the version Chocolatey installs,
+          # accepted only with the SHA-256 it had when it was pinned here (the
+          # MD5 SourceForge publishes for it agreed). Nothing is installed:
+          # makensis runs from where the archive was unpacked.
+          if (-not (Test-Path $makensis)) {
+            Write-Host "::warning::Chocolatey did not install NSIS; using the NSIS 3.13 archive"
+            $zip = Join-Path $env:RUNNER_TEMP 'nsis-3.13.zip'
+            curl.exe -fsSL --retry 5 --retry-all-errors --retry-delay 10 --max-time 300 -o $zip 'https://downloads.sourceforge.net/project/nsis/NSIS%203/3.13/nsis-3.13.zip'
+            if ($LASTEXITCODE -eq 0 -and (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -eq 'BA63DFFC4410EE89193E1CB5A41989991BD77C61068DA17E3156D136B7B0B3D8') {
+              Expand-Archive -LiteralPath $zip -DestinationPath (Join-Path $env:RUNNER_TEMP 'nsis') -Force
+              $makensis = Join-Path $env:RUNNER_TEMP 'nsis\nsis-3.13\makensis.exe'
+            } else {
+              Write-Host "::error::the NSIS archive could not be downloaded or its SHA-256 did not match"
+            }
+          }
           if (-not (Test-Path $makensis)) { Write-Host "::error::NSIS could not be installed (makensis.exe is missing)"; exit 1 }
+          & $makensis /VERSION
           New-Item -ItemType Directory -Force dist | Out-Null
           & $makensis "/DVERSION=$version" "/DBIN_DIR=$PWD\target\release" "/DOUT_FILE=$PWD\dist\VelocityBrowser-$version-setup.exe" installer\velocity.nsi
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
