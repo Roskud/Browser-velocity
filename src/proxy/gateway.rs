@@ -46,9 +46,11 @@ use super::{
 };
 use crate::proxy::model::ProxyKind;
 
-/// Decides whether a connecting client may use the gateway. The listener is
-/// on the loopback interface, which every local process can reach.
-pub type PeerCheck = Arc<dyn Fn(SocketAddr) -> bool + Send + Sync>;
+/// Decides whether a connecting client may use the gateway, given the
+/// client's address and the gateway's own, as the listener sees the
+/// connection. The listener is on the loopback interface, which every local
+/// process can reach.
+pub type PeerCheck = Arc<dyn Fn(SocketAddr, SocketAddr) -> bool + Send + Sync>;
 
 #[derive(Clone)]
 pub struct GatewayOptions {
@@ -56,6 +58,11 @@ pub struct GatewayOptions {
     pub connect: ConnectOptions,
     /// Time allowed for the browser to send a request head.
     pub head_timeout: Duration,
+    /// Time allowed for the first answer to a forwarded plain-HTTP request
+    /// that can be sent again (the wait during which another proxy could
+    /// still take over). Generous: some servers hold a request open on
+    /// purpose.
+    pub answer_timeout: Duration,
     pub peer_check: Option<PeerCheck>,
 }
 
@@ -68,6 +75,7 @@ impl GatewayOptions {
                 handshake_timeout: Duration::from_secs(30),
             },
             head_timeout: Duration::from_secs(30),
+            answer_timeout: Duration::from_secs(600),
             peer_check: None,
         }
     }
@@ -267,54 +275,64 @@ fn parse_authority(authority: &str) -> Option<Target> {
     valid.then(|| Target::new(host, port))
 }
 
-fn escape_html(text: &str) -> String {
-    text.chars()
-        .flat_map(|c| match c {
-            '&' => "&amp;".chars().collect::<Vec<_>>(),
-            '<' => "&lt;".chars().collect(),
-            '>' => "&gt;".chars().collect(),
-            '"' => "&quot;".chars().collect(),
-            '\'' => "&#39;".chars().collect(),
-            c if c.is_control() => vec![' '],
-            c => vec![c],
-        })
-        .collect()
+/// Who gets to read an answer the gateway gives by itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Audience {
+    /// Nobody but the engine: the answer to a `CONNECT` is never shown to a
+    /// page nor handed to its scripts. It can say what went wrong.
+    Engine,
+    /// A page. The answer to a plain-HTTP request *is* that request's
+    /// response: a script of the site can read every byte and header of it.
+    /// So it says nothing - not which proxy, not what state it is in, not
+    /// even a code. What went wrong is recorded in the router, where the
+    /// browser's own error page gets it from.
+    Page,
 }
 
-/// An error answer from the gateway itself. The body matters only for plain
-/// HTTP pages (browsers do not show the body of a failed `CONNECT`); it is
-/// static, script-free HTML.
-fn error_response(status: u16, code: &str, message: &str) -> Vec<u8> {
+/// The document a page gets when the gateway cannot serve its request.
+/// One fixed text: static, script-free, the same whatever happened.
+const PAGE_ERROR_BODY: &str =
+    "<!doctype html><html><head><meta charset=\"utf-8\"><title>Velocity</title></head>\
+<body style=\"margin:0;background:#16171d;color:#e7e8ee;font:15px/1.5 system-ui,sans-serif\">\
+<div style=\"max-width:560px;margin:14vh auto;padding:0 24px\">\
+<h1 style=\"font-size:20px;font-weight:600\">This connection is not available</h1>\
+<p>Velocity could not open it over the route that is set for this site.</p>\
+</div></body></html>";
+
+/// An error answer from the gateway itself.
+fn error_response(status: u16, code: &str, audience: Audience) -> Vec<u8> {
     let reason = match status {
         400 => "Bad Request",
         403 => "Forbidden",
+        405 => "Method Not Allowed",
         502 => "Bad Gateway",
         503 => "Service Unavailable",
         504 => "Gateway Timeout",
         _ => "Error",
     };
-    let body = format!(
-        "<!doctype html><html><head><meta charset=\"utf-8\"><title>Velocity</title></head>\
-         <body style=\"margin:0;background:#16171d;color:#e7e8ee;font:15px/1.5 system-ui,sans-serif\">\
-         <div style=\"max-width:560px;margin:14vh auto;padding:0 24px\">\
-         <h1 style=\"font-size:20px;font-weight:600\">This connection is not available</h1>\
-         <p>{}</p><p style=\"opacity:.55;font-size:13px\">Velocity proxy gateway · {}</p>\
-         </div></body></html>",
-        escape_html(message),
-        escape_html(code)
-    );
-    format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: text/html; charset=utf-8\r\n\
-         Cache-Control: no-store\r\nConnection: close\r\nX-Velocity-Gateway: {code}\r\n\
-         Content-Length: {}\r\n\r\n{body}",
-        body.len()
-    )
+    match audience {
+        Audience::Engine => format!(
+            "HTTP/1.1 {status} {reason}\r\nCache-Control: no-store\r\nConnection: close\r\n\
+             X-Velocity-Gateway: {code}\r\nContent-Length: 0\r\n\r\n"
+        ),
+        Audience::Page => format!(
+            "HTTP/1.1 {status} {reason}\r\nContent-Type: text/html; charset=utf-8\r\n\
+             Cache-Control: no-store\r\nConnection: close\r\n\
+             Content-Length: {}\r\n\r\n{PAGE_ERROR_BODY}",
+            PAGE_ERROR_BODY.len()
+        ),
+    }
     .into_bytes()
 }
 
-async fn respond<W: AsyncWrite + Unpin>(client: &mut W, status: u16, code: &str, message: &str) {
+async fn respond<W: AsyncWrite + Unpin>(
+    client: &mut W,
+    status: u16,
+    code: &str,
+    audience: Audience,
+) {
     let _ = client
-        .write_all(&error_response(status, code, message))
+        .write_all(&error_response(status, code, audience))
         .await;
     let _ = client.shutdown().await;
 }
@@ -334,12 +352,9 @@ enum Opened {
         via: Via,
         upstream: Option<Arc<Upstream>>,
     },
-    /// The client has to be told; nothing was opened.
-    Refused {
-        status: u16,
-        code: String,
-        message: String,
-    },
+    /// The client has to be told; nothing was opened. (Why is recorded in
+    /// the router, for the browser's error page.)
+    Refused { status: u16, code: String },
 }
 
 /// Opens the stream for a request according to the router, walking through
@@ -388,11 +403,7 @@ async fn open_route(context: &Context, target: &Target, forward: bool, retry: bo
                 } else {
                     503
                 };
-                return Opened::Refused {
-                    status,
-                    code,
-                    message,
-                };
+                return Opened::Refused { status, code };
             }
             Decision::Direct { .. } => {
                 return match open_tunnel(None, target, &context.tls, &context.options.connect).await
@@ -404,10 +415,25 @@ async fn open_route(context: &Context, target: &Target, forward: bool, retry: bo
                     },
                     Err(error) => {
                         router.count_failure(Via::Direct);
+                        // The engine only learns "the gateway said no"; why
+                        // (a name that does not resolve, a host that does
+                        // not answer) is kept for the error page.
+                        let code = if error.kind == FailureKind::Dns {
+                            "dns".to_string()
+                        } else {
+                            error.code().to_string()
+                        };
+                        router.note_problem(
+                            &target.host,
+                            HostProblem {
+                                code: code.clone(),
+                                message: error.detail.clone(),
+                                proxy: None,
+                            },
+                        );
                         Opened::Refused {
                             status: status_for(&error),
-                            code: error.code().to_string(),
-                            message: error.detail,
+                            code,
                         }
                     }
                 };
@@ -457,7 +483,6 @@ async fn open_route(context: &Context, target: &Target, forward: bool, retry: bo
                             return Opened::Refused {
                                 status: status_for(&error),
                                 code: error.code().to_string(),
-                                message: error.detail,
                             };
                         }
                         last_error = Some((upstream, error));
@@ -485,15 +510,11 @@ async fn open_route(context: &Context, target: &Target, forward: bool, retry: bo
         &target.host,
         HostProblem {
             code: code.clone(),
-            message: message.clone(),
+            message,
             proxy,
         },
     );
-    Opened::Refused {
-        status: 502,
-        code,
-        message,
-    }
+    Opened::Refused { status: 502, code }
 }
 
 /// Copies one direction of a tunnel, recording traffic. When the opposite
@@ -556,12 +577,8 @@ async fn handle_connect(
 ) {
     let (mut stream, via) = match open_route(&context, &target, false, false).await {
         Opened::Stream { stream, via, .. } => (stream, via),
-        Opened::Refused {
-            status,
-            code,
-            message,
-        } => {
-            respond(&mut client, status, &code, &message).await;
+        Opened::Refused { status, code, .. } => {
+            respond(&mut client, status, &code, Audience::Engine).await;
             return;
         }
     };
@@ -604,6 +621,103 @@ async fn handle_connect(
     tokio::select! {
         _ = async { tokio::join!(up, down) } => {}
         _ = guard.closed() => {}
+    }
+}
+
+/// Headers a request cannot be understood without. A client that names one
+/// of them in `Connection` asks the gateway to remove it - after which the
+/// next server would read the request differently from the way the gateway
+/// did. Such requests are refused, not repaired.
+const STRUCTURAL_HEADERS: &[&str] = &[
+    "host",
+    "content-length",
+    "transfer-encoding",
+    "content-type",
+    "content-encoding",
+    "expect",
+    "te",
+    "trailer",
+    "upgrade-insecure-requests",
+    "authorization",
+    "cookie",
+];
+
+/// Refuses requests the gateway will not pass on: `Err((status, code))`.
+fn check_forwardable(head: &RequestHead<'_>) -> Result<(), (u16, &'static str)> {
+    // TRACE makes the next hop send the request back as it received it -
+    // with the proxy credentials the gateway added on the way. Nothing in a
+    // browser needs it (pages cannot even send it).
+    if head.method.eq_ignore_ascii_case("TRACE") || head.method.eq_ignore_ascii_case("TRACK") {
+        return Err((405, "method_not_allowed"));
+    }
+    let count = |name: &str| head.headers.iter().filter(|(key, _)| key == name).count();
+    // One way to tell where the request ends, and one host.
+    if count("content-length") > 1
+        || count("transfer-encoding") > 1
+        || count("host") > 1
+        || (count("content-length") == 1 && count("transfer-encoding") == 1)
+    {
+        return Err((400, "bad_request"));
+    }
+    if let Some(value) = header_value(head, "transfer-encoding") {
+        if !value.eq_ignore_ascii_case(b"chunked") {
+            return Err((400, "bad_request"));
+        }
+    }
+    if let Some(value) = header_value(head, "content-length") {
+        if value.is_empty() || !value.iter().all(u8::is_ascii_digit) {
+            return Err((400, "bad_request"));
+        }
+    }
+    for (key, line) in &head.headers {
+        if key != "connection" {
+            continue;
+        }
+        let colon = line.iter().position(|b| *b == b':').unwrap_or(0);
+        for token in String::from_utf8_lossy(&line[colon + 1..]).split(',') {
+            let token = token.trim().to_ascii_lowercase();
+            if STRUCTURAL_HEADERS.contains(&token.as_str()) {
+                return Err((400, "bad_request"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// What waiting for the first answer of a forwarded request ended with.
+enum FirstHead {
+    Read(io::Result<(Vec<u8>, Vec<u8>)>),
+    /// The browser closed its end: nobody is waiting.
+    ClientGone,
+    TimedOut,
+}
+
+/// Waits for the head of the first answer to a request that has been
+/// forwarded completely - but not for ever, and not for a browser that has
+/// gone away in the meantime. (The connection is not yet in the router's
+/// books at this point, so nothing else would end the wait.)
+async fn await_first_head<S>(client: &mut TcpStream, upstream: &mut S, limit: Duration) -> FirstHead
+where
+    S: tokio::io::AsyncRead + Unpin,
+{
+    let read = read_head(upstream, MAX_HEAD_BYTES);
+    tokio::pin!(read);
+    let deadline = tokio::time::sleep(limit);
+    tokio::pin!(deadline);
+    // The request was sent whole, so the browser has nothing more to say:
+    // its end becoming readable means it closed (or it sends something out
+    // of turn, which is then simply no longer watched).
+    let mut watch_client = true;
+    loop {
+        let mut probe = [0u8; 1];
+        tokio::select! {
+            result = &mut read => return FirstHead::Read(result),
+            _ = &mut deadline => return FirstHead::TimedOut,
+            peeked = client.peek(&mut probe), if watch_client => match peeked {
+                Ok(0) | Err(_) => return FirstHead::ClientGone,
+                Ok(_) => watch_client = false,
+            },
+        }
     }
 }
 
@@ -700,19 +814,18 @@ async fn handle_plain(
     context: Arc<Context>,
 ) {
     let Some(head) = parse_request_head(&head_bytes) else {
-        respond(&mut client, 400, "bad_request", "The request is malformed.").await;
+        respond(&mut client, 400, "bad_request", Audience::Page).await;
         return;
     };
+    if let Err((status, code)) = check_forwardable(&head) {
+        respond(&mut client, status, code, Audience::Page).await;
+        return;
+    }
     let url = match url::Url::parse(head.target) {
+        // The gateway only forwards http:// requests and CONNECT tunnels.
         Ok(url) if url.scheme() == "http" && url.host_str().is_some() => url,
         _ => {
-            respond(
-                &mut client,
-                400,
-                "bad_request",
-                "The gateway only forwards http:// requests and CONNECT tunnels.",
-            )
-            .await;
+            respond(&mut client, 400, "bad_request", Audience::Page).await;
             return;
         }
     };
@@ -744,12 +857,8 @@ async fn handle_plain(
                     via,
                     upstream,
                 } => (stream, via, upstream),
-                Opened::Refused {
-                    status,
-                    code,
-                    message,
-                } => {
-                    respond(&mut client, status, &code, &message).await;
+                Opened::Refused { status, code, .. } => {
+                    respond(&mut client, status, &code, Audience::Page).await;
                     return;
                 }
             };
@@ -783,7 +892,19 @@ async fn handle_plain(
         // a proxy that accepted the connection and then dropped it can be
         // replaced before anything has reached the browser.
         let first_head = match (&sent, replayable) {
-            (Ok(()), true) => Some(read_head(&mut stream, MAX_HEAD_BYTES).await),
+            (Ok(()), true) => {
+                match await_first_head(&mut client, &mut stream, context.options.answer_timeout)
+                    .await
+                {
+                    FirstHead::Read(result) => Some(result),
+                    // Nobody is waiting for the answer any more.
+                    FirstHead::ClientGone => return,
+                    FirstHead::TimedOut => {
+                        respond(&mut client, 504, "timeout", Audience::Page).await;
+                        return;
+                    }
+                }
+            }
             _ => None,
         };
         let dropped = sent.is_err() || matches!(first_head, Some(Err(_)));
@@ -813,16 +934,11 @@ async fn handle_plain(
                     proxy: Some(upstream.name.clone()),
                 },
             );
-            respond(&mut client, 502, error.code(), &message).await;
+            respond(&mut client, 502, error.code(), Audience::Page).await;
             return;
         }
-        respond(
-            &mut client,
-            502,
-            "bad_response",
-            "The connection was closed without an answer.",
-        )
-        .await;
+        // The connection was closed without an answer.
+        respond(&mut client, 502, "bad_response", Audience::Page).await;
         return;
     };
 
@@ -871,11 +987,7 @@ async fn handle_plain(
                             router.report(upstream.id, Err(&error));
                         }
                         let _ = client_write
-                            .write_all(&error_response(
-                                502,
-                                "bad_response",
-                                "The connection was closed without an answer.",
-                            ))
+                            .write_all(&error_response(502, "bad_response", Audience::Page))
                             .await;
                         let _ = client_write.shutdown().await;
                         down_done.notify_one();
@@ -913,7 +1025,7 @@ async fn handle_plain(
                     },
                 );
                 let _ = client_write
-                    .write_all(&error_response(502, error.code(), &error.detail))
+                    .write_all(&error_response(502, error.code(), Audience::Page))
                     .await;
                 let _ = client_write.shutdown().await;
                 down_done.notify_one();
@@ -965,15 +1077,12 @@ async fn handle_plain(
 async fn handle_client(mut client: TcpStream, peer: SocketAddr, context: Arc<Context>) {
     let _ = client.set_nodelay(true);
     if let Some(check) = &context.options.peer_check {
-        if !check(peer) {
+        // Without both ends of the connection it cannot be identified.
+        let admitted = client.local_addr().is_ok_and(|local| check(peer, local));
+        if !admitted {
+            // This proxy is private to Velocity Browser.
             tracing::warn!(%peer, "gateway refused a client that is not this browser");
-            respond(
-                &mut client,
-                403,
-                "forbidden_client",
-                "This proxy is private to Velocity Browser.",
-            )
-            .await;
+            respond(&mut client, 403, "forbidden_client", Audience::Engine).await;
             return;
         }
     }
@@ -990,14 +1099,14 @@ async fn handle_client(mut client: TcpStream, peer: SocketAddr, context: Arc<Con
     let (is_connect, authority) = match parse_request_head(&head_bytes) {
         Some(head) => (head.method == "CONNECT", head.target.to_string()),
         None => {
-            respond(&mut client, 400, "bad_request", "The request is malformed.").await;
+            respond(&mut client, 400, "bad_request", Audience::Page).await;
             return;
         }
     };
     if is_connect {
         match parse_authority(&authority) {
             Some(target) => handle_connect(client, target, leftover, context).await,
-            None => respond(&mut client, 400, "bad_request", "The request is malformed.").await,
+            None => respond(&mut client, 400, "bad_request", Audience::Engine).await,
         }
     } else {
         handle_plain(client, head_bytes, leftover, context).await;
@@ -1369,7 +1478,9 @@ mod tests {
         )
         .await;
         assert!(head.starts_with("HTTP/1.1 502 "), "{head}");
-        assert!(head.contains("X-Velocity-Gateway: auth_failed"), "{head}");
+        // The answer goes to a page: it names neither the reason nor the
+        // proxy. The reason is in the router (asserted below).
+        assert!(!head.contains("X-Velocity-Gateway"), "{head}");
         assert!(!head.to_ascii_lowercase().contains("proxy-authenticate"));
         // The proxy is known to be unusable now.
         assert_eq!(router.status().down, vec![1]);
@@ -1402,9 +1513,15 @@ mod tests {
         )
         .await;
         assert!(head.starts_with("HTTP/1.1 503 "), "{head}");
-        assert!(head.contains("X-Velocity-Gateway: kill_switch"), "{head}");
+        assert!(!head.contains("X-Velocity-Gateway"), "{head}");
+        assert_eq!(
+            router.problem_for("127.0.0.1").map(|problem| problem.code),
+            Some("kill_switch".to_string())
+        );
         let (_s, head) = connect(&gateway, &format!("127.0.0.1:{}", echo.port())).await;
         assert!(head.starts_with("HTTP/1.1 503 "), "{head}");
+        // A tunnel request is answered to the engine alone and may say why.
+        assert!(head.contains("X-Velocity-Gateway: kill_switch"), "{head}");
 
         // The site never saw a connection.
         assert!(origin.requests().is_empty());
@@ -1672,12 +1789,137 @@ mod tests {
         let router = Router::new();
         router.configure(config(ProxyMode::Direct, vec![]));
         let mut options = GatewayOptions::new(Scope::Default);
-        options.peer_check = Some(Arc::new(|_peer| false));
+        options.peer_check = Some(Arc::new(|_peer, _local| false));
         let gateway =
             Gateway::serve(Gateway::bind(None).unwrap(), router.clone(), tls(), options).unwrap();
         let (_s, head) = connect(&gateway, &format!("127.0.0.1:{}", echo.port())).await;
         assert!(head.starts_with("HTTP/1.1 403 "), "{head}");
         assert!(head.contains("X-Velocity-Gateway: forbidden_client"));
+    }
+
+    #[tokio::test]
+    async fn trace_never_reaches_the_proxy() {
+        // The next hop would send the request back as it received it - with
+        // the credentials the gateway adds on the way.
+        let proxy = MockProxy::http(ProxyBehavior {
+            credentials: Some(("alice".into(), "secret".into())),
+            ..ProxyBehavior::default()
+        })
+        .await;
+        let router = Router::new();
+        router.configure(config(
+            ProxyMode::Fixed,
+            vec![upstream(
+                1,
+                ProxyKind::Http,
+                proxy.port(),
+                Some(("alice", "secret")),
+            )],
+        ));
+        let gateway = start(&router, Scope::Default);
+        let (_stream, head, body) = request(
+            &gateway,
+            "TRACE http://plain.invalid/ HTTP/1.1\r\nHost: plain.invalid\r\nMax-Forwards: 0\r\n\r\n",
+        )
+        .await;
+        assert!(head.starts_with("HTTP/1.1 405 "), "{head}");
+        let body = String::from_utf8_lossy(&read_all(_stream, body).await).into_owned();
+        assert!(!body.contains("Basic") && !head.contains("Basic"));
+        assert!(proxy.requests().is_empty(), "{:?}", proxy.requests());
+    }
+
+    #[tokio::test]
+    async fn a_request_that_disowns_its_own_framing_is_not_forwarded() {
+        let origin = HttpOrigin::start(OriginBehavior::text("must not be reached")).await;
+        let router = Router::new();
+        router.configure(config(ProxyMode::Direct, vec![]));
+        let gateway = start(&router, Scope::Default);
+        for extra in [
+            "Content-Length: 5\r\nConnection: content-length\r\n",
+            "Transfer-Encoding: chunked\r\nConnection: Transfer-Encoding\r\n",
+            "Content-Length: 5\r\nConnection: keep-alive, Host\r\n",
+            "Content-Length: 5\r\nTransfer-Encoding: chunked\r\n",
+            "Content-Length: 5\r\nContent-Length: 50\r\n",
+        ] {
+            let raw = format!(
+                "POST http://127.0.0.1:{port}/ HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{extra}\r\nhello",
+                port = origin.port()
+            );
+            let (_s, head, _) = request(&gateway, &raw).await;
+            assert!(head.starts_with("HTTP/1.1 400 "), "{extra:?} -> {head}");
+        }
+        assert!(origin.requests().is_empty());
+    }
+
+    /// A server that accepts a request and never answers. Reports whether
+    /// the other side hung up within `patience`.
+    async fn silent_server(patience: Duration) -> (u16, tokio::sync::oneshot::Receiver<bool>) {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buffer = [0u8; 2048];
+            // The request itself...
+            let _ = stream.read(&mut buffer).await;
+            // ...and then silence, until the gateway gives up on us.
+            let hung_up = matches!(
+                tokio::time::timeout(patience, stream.read(&mut buffer)).await,
+                Ok(Ok(0)) | Ok(Err(_))
+            );
+            let _ = tx.send(hung_up);
+        });
+        (port, rx)
+    }
+
+    #[tokio::test]
+    async fn an_unanswered_request_ends_with_its_time() {
+        let (port, hung_up) = silent_server(Duration::from_secs(5)).await;
+        let router = Router::new();
+        router.configure(config(ProxyMode::Direct, vec![]));
+        let mut options = GatewayOptions::new(Scope::Default);
+        options.answer_timeout = Duration::from_millis(300);
+        let gateway =
+            Gateway::serve(Gateway::bind(None).unwrap(), router.clone(), tls(), options).unwrap();
+        let started = std::time::Instant::now();
+        let (_s, head, _) = request(
+            &gateway,
+            &format!("GET http://127.0.0.1:{port}/ HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        )
+        .await;
+        assert!(head.starts_with("HTTP/1.1 504 "), "{head}");
+        assert!(started.elapsed() < Duration::from_secs(4));
+        // The connection to the server is not kept either.
+        assert!(hung_up.await.unwrap(), "the gateway kept the connection");
+    }
+
+    #[tokio::test]
+    async fn an_unanswered_request_ends_with_its_client() {
+        let (port, hung_up) = silent_server(Duration::from_secs(5)).await;
+        let router = Router::new();
+        router.configure(config(ProxyMode::Direct, vec![]));
+        // Plenty of time: it is the browser going away that ends this.
+        let gateway = start(&router, Scope::Default);
+        let mut stream = TcpStream::connect(("127.0.0.1", gateway.port()))
+            .await
+            .unwrap();
+        stream
+            .write_all(
+                format!("GET http://127.0.0.1:{port}/ HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        drop(stream);
+        assert!(
+            hung_up.await.unwrap(),
+            "the gateway went on waiting for an answer nobody wants"
+        );
     }
 
     #[tokio::test]
@@ -1750,23 +1992,109 @@ mod tests {
     }
 
     #[test]
-    fn error_pages_are_inert() {
-        let page = String::from_utf8(error_response(
-            502,
-            "x",
-            "<script>alert(1)</script> & \"quotes\"",
-        ))
-        .unwrap();
-        assert!(!page.contains("<script>"));
-        assert!(page.contains("&lt;script&gt;alert(1)&lt;/script&gt; &amp; &quot;quotes&quot;"));
-        let (head, body) = page.split_once("\r\n\r\n").unwrap();
-        let length: usize = head
-            .lines()
-            .find_map(|line| line.strip_prefix("Content-Length: "))
-            .unwrap()
-            .parse()
-            .unwrap();
-        assert_eq!(length, body.len());
+    fn answers_to_pages_say_nothing_and_answers_to_the_engine_carry_no_document() {
+        // A page (and any script of its site) reads the whole answer to a
+        // plain-HTTP request. It is the same text whatever went wrong.
+        let texts: Vec<String> = [
+            (502, "auth_failed"),
+            (503, "kill_switch"),
+            (403, "blocked_by_rule"),
+            (504, "timeout"),
+            (502, "<script>alert(1)</script>"),
+        ]
+        .iter()
+        .map(|(status, code)| {
+            String::from_utf8(error_response(*status, code, Audience::Page)).unwrap()
+        })
+        .collect();
+        for text in &texts {
+            let (head, body) = text.split_once("\r\n\r\n").unwrap();
+            assert_eq!(body, PAGE_ERROR_BODY);
+            assert!(!head.contains("X-Velocity-Gateway"), "{head}");
+            assert!(!text.contains("auth_failed") && !text.contains("kill_switch"));
+            assert!(!text.contains("<script>"));
+            let length: usize = head
+                .lines()
+                .find_map(|line| line.strip_prefix("Content-Length: "))
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert_eq!(length, body.len());
+        }
+        // Apart from the status line the answers are identical.
+        let tails: std::collections::HashSet<&str> = texts
+            .iter()
+            .map(|text| text.split_once("\r\n").unwrap().1)
+            .collect();
+        assert_eq!(tails.len(), 1);
+        assert!(!PAGE_ERROR_BODY.contains("<script"));
+
+        // The answer to a CONNECT never reaches a page: it carries the code
+        // for diagnostics, and no document at all.
+        let engine =
+            String::from_utf8(error_response(503, "kill_switch", Audience::Engine)).unwrap();
+        assert!(engine.starts_with("HTTP/1.1 503 Service Unavailable\r\n"));
+        assert!(engine.contains("X-Velocity-Gateway: kill_switch\r\n"));
+        assert!(engine.ends_with("Content-Length: 0\r\n\r\n"));
+    }
+
+    #[test]
+    fn requests_that_cannot_be_forwarded_safely_are_named() {
+        let check = |raw: &str| {
+            let head = parse_request_head(raw.as_bytes()).expect("well-formed");
+            check_forwardable(&head)
+        };
+        assert_eq!(
+            check("GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nConnection: keep-alive, X-Hop\r\nX-Hop: 1\r\n\r\n"),
+            Ok(())
+        );
+        assert_eq!(
+            check("POST http://example.com/ HTTP/1.1\r\nHost: example.com\r\nContent-Length: 4\r\n\r\n"),
+            Ok(())
+        );
+        assert_eq!(
+            check("POST http://example.com/ HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n"),
+            Ok(())
+        );
+        // TRACE makes the next hop echo the request - credentials included.
+        for method in ["TRACE", "trace", "TRACK"] {
+            assert_eq!(
+                check(&format!("{method} http://example.com/ HTTP/1.1\r\nHost: example.com\r\nMax-Forwards: 0\r\n\r\n")),
+                Err((405, "method_not_allowed")),
+                "{method}"
+            );
+        }
+        // A request that asks the gateway to drop a header the next server
+        // needs in order to read it the same way.
+        for named in [
+            "Content-Length",
+            "transfer-encoding",
+            "Host",
+            "close, content-length",
+            "Cookie",
+            "Authorization",
+        ] {
+            assert_eq!(
+                check(&format!(
+                    "POST http://example.com/ HTTP/1.1\r\nHost: example.com\r\nContent-Length: 4\r\nConnection: {named}\r\n\r\n"
+                )),
+                Err((400, "bad_request")),
+                "{named}"
+            );
+        }
+        // More than one way to tell where the request ends, or whom it is for.
+        for raw in [
+            "POST http://example.com/ HTTP/1.1\r\nHost: example.com\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n",
+            "POST http://example.com/ HTTP/1.1\r\nHost: example.com\r\nContent-Length: 4\r\nContent-Length: 40\r\n\r\n",
+            "POST http://example.com/ HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: identity\r\n\r\n",
+            "POST http://example.com/ HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: gzip, chunked\r\n\r\n",
+            "POST http://example.com/ HTTP/1.1\r\nHost: example.com\r\nContent-Length: 4, 4\r\n\r\n",
+            "POST http://example.com/ HTTP/1.1\r\nHost: example.com\r\nContent-Length: +4\r\n\r\n",
+            "POST http://example.com/ HTTP/1.1\r\nHost: example.com\r\nContent-Length:\r\n\r\n",
+            "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nHost: other.example\r\n\r\n",
+        ] {
+            assert_eq!(check(raw), Err((400, "bad_request")), "{raw:?}");
+        }
     }
 
     #[test]

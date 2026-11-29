@@ -248,11 +248,21 @@ fn a_dead_proxy_is_not_replaced_by_a_direct_connection() {
         let refused = setup
             .block_on(get_through(gateway, &url))
             .expect_err("no proxy, no page");
-        assert!(
-            refused.contains("X-Velocity-Gateway"),
-            "the refusal comes from the gateway itself: {refused}"
-        );
+        // The refusal comes from the gateway itself, and what it sends
+        // could be read by the page: no reason, no proxy name.
+        assert!(refused.starts_with("HTTP/1.1 503 "), "{refused}");
+        assert!(!refused.contains("X-Velocity-Gateway"), "{refused}");
+        assert!(!refused.contains("Stand-in"), "{refused}");
     }
+    // The browser's error page gets the reason from the router.
+    assert_eq!(
+        setup
+            .service
+            .router()
+            .problem_for("127.0.0.1")
+            .map(|problem| problem.code),
+        Some("kill_switch".to_string())
+    );
     assert_eq!(
         origin.requests().len(),
         before,
@@ -335,7 +345,15 @@ fn site_rules_decide_by_destination_host() {
     let refused = setup
         .block_on(get_through(gateway, "http://blocked.invalid/"))
         .expect_err("blocked by rule");
-    assert!(refused.contains("X-Velocity-Gateway"), "{refused}");
+    assert!(refused.starts_with("HTTP/1.1 403 "), "{refused}");
+    assert_eq!(
+        setup
+            .service
+            .router()
+            .problem_for("blocked.invalid")
+            .map(|problem| problem.code),
+        Some("blocked_by_rule".to_string())
+    );
     assert_eq!(origin.requests().len(), reached);
     assert!(proxy.requests().is_empty());
 

@@ -160,6 +160,22 @@ impl BrowserWindow {
                 self.mark_dirty();
                 if success {
                     self.apply_url(core, id, &url);
+                    if let Some(code) = self.gateway_refusal(core, id, &url, http_status) {
+                        // What loaded is the gateway's "not available" note
+                        // (it tells a page nothing). The browser knows why
+                        // and shows its own error page in its place.
+                        let failed = core.to_display_url(&url);
+                        self.nav.entry(id).or_default().pending_url = None;
+                        self.finish_navigation(core, id, false);
+                        self.show_error_page(
+                            core,
+                            id,
+                            &failed,
+                            code,
+                            &format!("gateway {http_status}"),
+                        );
+                        return;
+                    }
                     self.finish_navigation(core, id, true);
                     return;
                 }
@@ -364,20 +380,67 @@ impl BrowserWindow {
         let upgraded = std::mem::take(&mut meta.https_upgraded);
         let typed = meta.typed;
         self.finish_navigation(core, id, false);
-        if upgraded && kind.allows_http_fallback() {
+        // Behind the gateway the engine only knows that "the proxy" would
+        // not connect. What really went wrong is in the router's books.
+        let recorded = self.gateway_problem_code(core, id, &failed_url);
+        // When the route itself is the problem, plain HTTP would fare no
+        // better - and must not be tried as if the site had failed.
+        let route_problem = matches!(recorded, Some("proxy_blocked" | "proxy_auth"));
+        if upgraded && kind.allows_http_fallback() && !route_problem {
             if let Some(fallback) = http_fallback(&failed_url) {
                 tracing::info!("HTTPS upgrade failed; retrying the typed address over HTTP");
                 self.navigate_display(core, id, &fallback, typed, false);
                 return;
             }
         }
+        let code = recorded.unwrap_or(kind.code());
         self.show_error_page(
             core,
             id,
             &failed_url,
-            kind.code(),
+            code,
             &format!("status {error_status}"),
         );
+    }
+
+    /// Does the tab reach the network through a gateway?
+    fn behind_gateway(&self, core: &Core, id: TabId) -> bool {
+        self.strip.get(id).is_some_and(|tab| {
+            tab.proxy_id().is_some() || core.proxy.default_gateway_port().is_some()
+        })
+    }
+
+    /// The error-page code for what the gateway recorded about the host of
+    /// `url` just now, if the tab is behind a gateway and it recorded
+    /// anything.
+    fn gateway_problem_code(&self, core: &Core, id: TabId, url: &str) -> Option<&'static str> {
+        /// A failure reported by the engine follows the gateway's refusal
+        /// at once; anything older belongs to an earlier attempt.
+        const JUST_NOW: std::time::Duration = std::time::Duration::from_secs(10);
+        if !self.behind_gateway(core, id) {
+            return None;
+        }
+        let host = navigation::host_of(url);
+        let problem = core.proxy.router().recent_problem(&host, JUST_NOW)?;
+        navigation::errors::code_for_gateway_problem(&problem.code)
+    }
+
+    /// Is the document that just loaded the gateway's own answer to a
+    /// plain-HTTP request it would not forward? Returns the error-page code.
+    fn gateway_refusal(
+        &self,
+        core: &Core,
+        id: TabId,
+        url: &str,
+        http_status: i32,
+    ) -> Option<&'static str> {
+        // Only plain HTTP is ever answered by the gateway with a document,
+        // and only with these statuses.
+        if !url.starts_with("http://") || !matches!(http_status, 400 | 403 | 405 | 502 | 503 | 504)
+        {
+            return None;
+        }
+        self.gateway_problem_code(core, id, url)
     }
 
     /// Updates a tab's URL from a platform URL reported by its WebView.
@@ -386,14 +449,26 @@ impl BrowserWindow {
             return;
         }
         let display = core.to_display_url(platform_url);
-        let is_error_page = internal::parse_error_page_url(core.flavor, platform_url).is_some();
+        // Whether the tab shows an error is read off the document it shows,
+        // not kept on the side: events of the page that is being replaced
+        // can still arrive after the error page was asked for, and whatever
+        // order they come in, the last word is the document that is there.
+        // (Only the browser opens the error page, so its address - and the
+        // code in it - is the browser's own.)
+        let error = internal::parse_error_page_url(core.flavor, platform_url)
+            .map(|info| info.code)
+            .filter(|code| !code.is_empty());
         let Some(tab) = self.strip.get_mut(id) else {
             return;
         };
-        if !is_error_page {
-            tab.error = None;
+        let error_changed = tab.error != error;
+        if error_changed {
+            tab.error = error;
         }
         if tab.url == display {
+            if error_changed {
+                self.mark_dirty();
+            }
             return;
         }
         let host_changed = navigation::host_of(&tab.url) != navigation::host_of(&display);

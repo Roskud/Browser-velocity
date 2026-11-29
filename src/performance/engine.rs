@@ -95,8 +95,14 @@ fn process_table() -> Vec<(u32, u32, String)> {
     table
 }
 
-/// Guesses a process role from its executable name (used when the engine
-/// does not report roles itself).
+/// (pid, parent pid) of every process visible to us.
+pub fn process_parents() -> Vec<(u32, u32)> {
+    process_table()
+        .into_iter()
+        .map(|(pid, parent, _)| (pid, parent))
+        .collect()
+}
+
 /// Is `pid` this process's descendant (child, grandchild, ...)?
 ///
 /// Decided from a snapshot of the process table. A parent id can outlive its
@@ -125,6 +131,8 @@ pub fn is_descendant_of(pid: u32, ancestor: u32) -> bool {
     false
 }
 
+/// Guesses a process role from its executable name (used when the engine
+/// does not report roles itself).
 fn kind_from_name(name: &str) -> &'static str {
     let lower = name.to_ascii_lowercase();
     if lower.contains("webkitwebprocess") {

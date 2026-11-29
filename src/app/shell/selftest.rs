@@ -675,11 +675,21 @@ impl SelfTest {
         };
         tracing::info!(step = name, status, detail = %detail, "self-test step");
         if status == "fail" {
-            // Whatever the step left on screen must not block the next one.
+            // Whatever the step left behind must not fail the next ones: a
+            // popup on screen, or a proxy mode that holds tabs back.
             let core = &mut app.core;
+            let direct = core.settings.proxy_mode == crate::proxy::config::ProxyMode::Direct;
             for win in app.windows.values_mut() {
                 if win.overlay_kind().is_some() {
                     win.dismiss_overlay(core);
+                }
+                if !direct {
+                    let _ = crate::browser::handlers::set_setting(
+                        win,
+                        core,
+                        "proxy_mode",
+                        json!("direct"),
+                    );
                 }
             }
         }
@@ -2063,12 +2073,23 @@ fn step_tab_proxy_down(test: &mut SelfTest, app: &mut App, first: bool) -> Poll 
     if tab.title == "Velocity Test Page 1" {
         return Poll::Fail("the page loaded although its proxy was down".into());
     }
-    // What the tab ends up showing differs by engine: the browser's error
-    // page where the engine reports a failed navigation, or the gateway's
-    // own refusal document where it does not.
-    let refused = tab.error.is_some() || tab.title == "Velocity";
+    // What the tab ends up showing differs by engine. Where the engine
+    // reports how a navigation ended (WebView2), the browser replaces the
+    // gateway's note - which tells a page nothing - with its own error page
+    // and the real reason. Elsewhere the gateway's note stays.
+    let refused = if cfg!(windows) {
+        tab.error.is_some()
+    } else {
+        tab.error.is_some() || tab.title == "Velocity"
+    };
     if tab.loading || !refused {
         return Poll::Pending;
+    }
+    if cfg!(windows) && tab.error.as_deref() != Some("proxy_blocked") {
+        return Poll::Fail(format!(
+            "the error page does not say that the route is the problem: {:?}",
+            tab.error
+        ));
     }
     if hits != fixture.hits_before_failure {
         return Poll::Fail(format!(

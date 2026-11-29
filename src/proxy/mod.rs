@@ -14,7 +14,6 @@ pub mod gateway;
 pub mod import;
 pub mod model;
 pub mod pac;
-#[cfg(windows)]
 pub mod peer;
 pub mod router;
 pub mod rules;

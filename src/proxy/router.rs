@@ -1104,6 +1104,18 @@ impl Router {
             .map(|(_, _, problem)| problem.clone())
     }
 
+    /// The problem of `host` if it was recorded no longer than `within` ago:
+    /// recent enough to be the reason for what the engine reports right now.
+    pub fn recent_problem(&self, host: &str, within: Duration) -> Option<HostProblem> {
+        let dynamic = self.dynamic();
+        dynamic
+            .problems
+            .iter()
+            .rev()
+            .find(|(known, at, _)| known == host && at.elapsed() < within)
+            .map(|(_, _, problem)| problem.clone())
+    }
+
     pub fn clear_problem(&self, host: &str) {
         self.dynamic()
             .problems

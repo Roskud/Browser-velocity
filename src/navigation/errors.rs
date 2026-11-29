@@ -98,6 +98,39 @@ impl NavErrorKind {
     }
 }
 
+/// Error-page code for a refusal of the Velocity gateway, given the code
+/// under which the gateway recorded what went wrong.
+///
+/// To the engine every refusal of the gateway looks the same ("the proxy
+/// would not connect"), and to a page the gateway says nothing at all. What
+/// really happened is recorded on the browser's side, and this turns it into
+/// the error the user is shown. `None` for codes that say nothing useful.
+pub fn code_for_gateway_problem(code: &str) -> Option<&'static str> {
+    Some(match code {
+        // The proxy wants credentials, or rejected the stored ones.
+        "auth_required" | "auth_failed" => NavErrorKind::ProxyAuth.code(),
+        // Nothing may be sent the way it would have to go: the kill switch,
+        // a rule, a tab whose proxy is gone - or the proxy itself is down,
+        // and the request was not sent around it.
+        "kill_switch"
+        | "blocked_by_rule"
+        | "rule_proxy_unavailable"
+        | "tab_proxy_unavailable"
+        | "proxy_error"
+        | "refused"
+        | "unreachable"
+        | "protocol_error"
+        | "tls_error"
+        | "dns_failure"
+        | "target_blocked" => NavErrorKind::ProxyBlocked.code(),
+        // The route worked; the site did not.
+        "dns" => NavErrorKind::Dns.code(),
+        "target_unreachable" => NavErrorKind::Unreachable.code(),
+        "timeout" => NavErrorKind::Timeout.code(),
+        _ => return None,
+    })
+}
+
 /// A failed main-frame navigation.
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 pub struct NavError {
@@ -133,6 +166,67 @@ pub fn classify_web_error(status: i32) -> NavErrorKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gateway_problems_become_the_error_the_user_sees() {
+        assert_eq!(code_for_gateway_problem("auth_failed"), Some("proxy_auth"));
+        assert_eq!(
+            code_for_gateway_problem("auth_required"),
+            Some("proxy_auth")
+        );
+        for blocked in [
+            "kill_switch",
+            "blocked_by_rule",
+            "rule_proxy_unavailable",
+            "tab_proxy_unavailable",
+            "refused",
+            "protocol_error",
+        ] {
+            assert_eq!(
+                code_for_gateway_problem(blocked),
+                Some("proxy_blocked"),
+                "{blocked}"
+            );
+        }
+        assert_eq!(code_for_gateway_problem("dns"), Some("dns"));
+        assert_eq!(
+            code_for_gateway_problem("target_unreachable"),
+            Some("unreachable")
+        );
+        assert_eq!(code_for_gateway_problem("timeout"), Some("timeout"));
+        assert_eq!(code_for_gateway_problem("ok"), None);
+        assert_eq!(code_for_gateway_problem(""), None);
+        // Every code the proxy machinery can record is covered or
+        // deliberately left out.
+        use crate::proxy::{model::CheckStatus, router::BlockWhy};
+        for why in [
+            BlockWhy::Rule(1),
+            BlockWhy::KillSwitch,
+            BlockWhy::RuleProxyUnavailable(1),
+            BlockWhy::PinnedProxyUnavailable,
+        ] {
+            assert!(code_for_gateway_problem(why.code()).is_some(), "{why:?}");
+        }
+        // Everything a failed connection can be filed under.
+        for status in [
+            CheckStatus::DnsFailure,
+            CheckStatus::Refused,
+            CheckStatus::Unreachable,
+            CheckStatus::Timeout,
+            CheckStatus::AuthRequired,
+            CheckStatus::AuthFailed,
+            CheckStatus::ProtocolError,
+            CheckStatus::TlsError,
+            CheckStatus::TargetUnreachable,
+            CheckStatus::TargetBlocked,
+        ] {
+            assert!(
+                code_for_gateway_problem(status.as_str()).is_some(),
+                "{status:?}"
+            );
+        }
+        assert_eq!(code_for_gateway_problem(CheckStatus::Ok.as_str()), None);
+    }
 
     #[test]
     fn classification() {

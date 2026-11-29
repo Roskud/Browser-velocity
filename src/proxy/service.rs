@@ -1710,7 +1710,15 @@ mod tests {
             .block_on(plain_get(port, "http://site.invalid/"))
             .unwrap_err();
         assert!(head.starts_with("HTTP/1.1 503 "), "{head}");
-        assert!(head.contains("X-Velocity-Gateway: kill_switch"), "{head}");
+        // The page is told nothing; the browser knows why.
+        assert!(!head.contains("X-Velocity-Gateway"), "{head}");
+        assert_eq!(
+            fx.service
+                .router()
+                .problem_for("site.invalid")
+                .map(|problem| problem.code),
+            Some("kill_switch".to_string())
+        );
         let event = fx.wait_for(|event| matches!(event, ProxyEvent::Down { .. }));
         assert_eq!(
             event,
