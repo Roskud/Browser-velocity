@@ -137,7 +137,31 @@ impl ProfilePaths {
         } else {
             safe
         };
-        self.dir.join("webview").join(safe)
+        self.webview_root().join(safe)
+    }
+
+    /// Parent of this profile's WebView2 user data folders.
+    pub fn webview_root(&self) -> PathBuf {
+        self.dir.join("webview")
+    }
+
+    /// The separate stores of proxy-bound tabs that exist on disk: the proxy
+    /// id and the folder (the folder of context `proxy:<id>`).
+    pub fn proxy_stores(&self) -> Vec<(i64, PathBuf)> {
+        let Ok(entries) = std::fs::read_dir(self.webview_root()) else {
+            return Vec::new();
+        };
+        let mut stores: Vec<(i64, PathBuf)> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().into_string().ok()?;
+                let id = name.strip_prefix("proxy-")?.parse::<i64>().ok()?;
+                let is_dir = entry.file_type().ok()?.is_dir();
+                (is_dir && id > 0).then(|| (id, entry.path()))
+            })
+            .collect();
+        stores.sort();
+        stores
     }
 }
 
@@ -194,6 +218,35 @@ mod tests {
         ] {
             assert!(!is_valid_profile_id(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn proxy_stores_are_found_by_folder_name() {
+        let root = std::env::temp_dir().join(format!(
+            "velocity-paths-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = AppPaths::at(&root);
+        let profile = paths.profile("default").unwrap();
+        assert!(profile.proxy_stores().is_empty(), "no folder yet");
+        for context in ["default", "proxy:7", "proxy:12"] {
+            std::fs::create_dir_all(profile.webview_dir(context)).unwrap();
+        }
+        // Things that only look similar are not stores.
+        std::fs::create_dir_all(profile.webview_root().join("proxy-x")).unwrap();
+        std::fs::create_dir_all(profile.webview_root().join("proxy-0")).unwrap();
+        std::fs::write(profile.webview_root().join("proxy-9"), b"a file").unwrap();
+        let stores = profile.proxy_stores();
+        assert_eq!(
+            stores,
+            vec![
+                (7, profile.webview_dir("proxy:7")),
+                (12, profile.webview_dir("proxy:12")),
+            ]
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

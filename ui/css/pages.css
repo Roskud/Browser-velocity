@@ -726,3 +726,54 @@ table.table {
 .crumbs .sep {
   color: var(--text-3);
 }
+
+/* Result of a check: an icon, a short verdict, when it was made. */
+.probe {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 34px;
+  font-size: var(--font-size-s);
+  font-variant-numeric: tabular-nums;
+}
+.probe .icon {
+  flex: none;
+  width: 15px;
+  height: 15px;
+}
+.probe.good .icon {
+  color: var(--ok);
+}
+.probe.bad {
+  color: var(--danger);
+}
+.probe.none,
+.probe.pending,
+.probe .when {
+  color: var(--text-3);
+}
+.probe .when {
+  display: block;
+  font-size: var(--font-size-xs);
+}
+
+/* Short statements of fact shown as a list of cards. */
+.facts {
+  display: grid;
+  gap: 10px;
+}
+.fact {
+  display: flex;
+  gap: 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-m);
+  background: var(--bg-1);
+  color: var(--text-2);
+  line-height: 1.5;
+}
+.fact .icon {
+  flex: none;
+  margin-top: 2px;
+  color: var(--accent-hover);
+}

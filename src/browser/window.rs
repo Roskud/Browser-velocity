@@ -141,7 +141,7 @@ pub struct BrowserWindow {
     overlay_open: Option<OverlayOpen>,
     overlay_generation: u64,
     pub strip: TabStrip,
-    pub(super) views: HashMap<TabId, ContentView>,
+    pub(crate) views: HashMap<TabId, ContentView>,
     pub(super) view_tabs: HashMap<ViewId, TabId>,
     /// Closed tabs whose WebView is kept until its downloads finish.
     detached: HashMap<ViewId, ContentView>,
@@ -490,6 +490,17 @@ impl BrowserWindow {
             flavor: core.flavor,
             settings: core.content_settings(),
         };
+        if !self.private && context_name == crate::tabs::DEFAULT_CONTEXT {
+            if let Some(kinds) = core.pending_exit_clear.take() {
+                // Before any page of this run can be loaded with that data.
+                tracing::info!(
+                    ?kinds,
+                    "the previous run did not exit cleanly: clearing what it was to clear on exit"
+                );
+                self.chrome_view()
+                    .clear_browsing_data_blocking(kinds, std::time::Duration::from_secs(3));
+            }
+        }
         let started = Instant::now();
         let created = {
             let parent = self.parent();

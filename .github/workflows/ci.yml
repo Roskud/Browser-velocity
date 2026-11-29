@@ -42,6 +42,8 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: Tests
         run: cargo test --all-targets
+      - name: UI and host agree on command arguments
+        run: python3 scripts/check-ipc-args.py
 
   ui:
     name: UI (Chromium) - interface tests

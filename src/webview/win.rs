@@ -39,7 +39,7 @@ use wry::{WebView, WebViewExtWindows};
 
 use super::{
     events::{DownloadEvent, ViewEvent},
-    host::{ContentSettings, ContentShared, ViewSink},
+    host::{ContentSettings, ContentShared, DataKinds, ViewSink},
 };
 use crate::{
     browser::shortcuts::{self, KeyStroke},
@@ -107,7 +107,7 @@ fn key_down(vk: u16) -> bool {
 /// to be painted (which the windowing library does while it is buffering
 /// events) a plain `GetMessage` loop would never deliver one. The web engine
 /// runs its delayed work off timers.
-fn pump_until<T>(rx: &std::sync::mpsc::Receiver<T>, timeout: Duration) -> Option<T> {
+pub(crate) fn pump_until<T>(rx: &std::sync::mpsc::Receiver<T>, timeout: Duration) -> Option<T> {
     let deadline = Instant::now() + timeout;
     loop {
         if let Ok(value) = rx.try_recv() {
@@ -514,6 +514,7 @@ pub fn attach_content(
         attach_page_state(webview, sink.clone()),
     );
     log_failure("favicon", attach_favicon(webview, sink.clone()));
+    let blocking_shared = shared.clone();
     log_failure(
         "downloads",
         attach_downloads(webview, shared, sink.clone(), extras.downloads.clone()),
@@ -528,6 +529,14 @@ pub fn attach_content(
         ),
     );
     log_failure("external protocols", attach_external(webview, sink.clone()));
+    log_failure(
+        "content filter",
+        attach_blocking(webview, blocking_shared, sink.clone()),
+    );
+    log_failure(
+        "tracking prevention",
+        set_tracking_prevention(webview, settings.tracking),
+    );
     log_failure("runtime updates", attach_runtime_updates(webview, sink));
     extras
 }
@@ -987,6 +996,238 @@ fn attach_external(webview: &WebView, sink: ViewSink) -> WinResult<()> {
             })),
             &mut token,
         )
+    }
+}
+
+/// Above this many blocked domains, one catch-all request filter is used
+/// instead of four patterns per domain.
+const MAX_DOMAIN_FILTERS: usize = 500;
+
+fn host_of_url(url: &str) -> String {
+    url::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        .unwrap_or_default()
+}
+
+/// The request filters for a domain: the engine compares these wildcard
+/// strings with the whole request URI, so the host and its subdomains need a
+/// pattern each, and so do addresses with an explicit port.
+fn request_patterns(domain: &str) -> [String; 4] {
+    [
+        format!("*://{domain}/*"),
+        format!("*://{domain}:*"),
+        format!("*://*.{domain}/*"),
+        format!("*://*.{domain}:*"),
+    ]
+}
+
+/// Asks the engine to raise `WebResourceRequested` for requests to these
+/// domains. Patterns only select which requests are shown to the handler;
+/// whether a request is blocked is decided there, on the parsed host.
+pub fn watch_requests<'a>(
+    webview: &WebView,
+    domains: impl ExactSizeIterator<Item = &'a str>,
+) -> WinResult<()> {
+    let core = webview.webview();
+    // Requests made by workers are covered where the runtime can report them
+    // (WebView2 119+); otherwise only requests made by documents are.
+    let with_sources = core.cast::<ICoreWebView2_22>().ok();
+    let add = |pattern: &str| -> WinResult<()> {
+        let pattern = HSTRING::from(pattern);
+        // SAFETY: registering a request filter on a live WebView.
+        unsafe {
+            match &with_sources {
+                Some(core) => core.AddWebResourceRequestedFilterWithRequestSourceKinds(
+                    &pattern,
+                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+                    COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
+                ),
+                None => core
+                    .AddWebResourceRequestedFilter(&pattern, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL),
+            }
+        }
+    };
+    if domains.len() > MAX_DOMAIN_FILTERS {
+        return add("*");
+    }
+    for domain in domains {
+        for pattern in request_patterns(domain) {
+            add(&pattern)?;
+        }
+    }
+    Ok(())
+}
+
+/// Blocks requests to hosts on the filter list.
+///
+/// The engine is asked to raise `WebResourceRequested` only for the listed
+/// hosts, so ordinary requests never leave the engine's own processes and
+/// cost nothing here.
+///
+/// The document the user opens is never blocked: a document request is
+/// filtered only when a child frame was seen starting a navigation to the
+/// same address. A frame that slips through this test loads; a page the user
+/// asked for is never replaced by an error.
+fn attach_blocking(webview: &WebView, shared: Rc<ContentShared>, sink: ViewSink) -> WinResult<()> {
+    let core = webview.webview();
+    let environment = webview.environment();
+    let set = shared.filter.current();
+    let domains: Vec<&str> = set.blocked_domains().collect();
+    watch_requests(webview, domains.into_iter())?;
+    let mut token = 0i64;
+    // SAFETY: registering event handlers on a live WebView.
+    unsafe {
+        let frames = shared.clone();
+        core.add_FrameNavigationStarting(
+            &NavigationStartingEventHandler::create(Box::new(move |_, args| {
+                if let Some(args) = args {
+                    frames.frame_navigations.note(&com_string(|v| args.Uri(v)));
+                }
+                Ok(())
+            })),
+            &mut token,
+        )?;
+        core.add_WebResourceRequested(
+            &WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else { return Ok(()) };
+                let request = args.Request()?;
+                let url = com_string(|v| request.Uri(v));
+                // wry serves the browser's own pages through this event too;
+                // only web requests are of interest here.
+                if !(url.starts_with("http://") || url.starts_with("https://"))
+                    || crate::navigation::internal::is_internal_platform_url(shared.flavor, &url)
+                {
+                    return Ok(());
+                }
+                let mut context = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL;
+                args.ResourceContext(&mut context)?;
+                let kind = if context == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT
+                    && !shared.frame_navigations.contains(&url)
+                {
+                    crate::privacy::filter::RequestKind::MainFrame
+                } else {
+                    crate::privacy::filter::RequestKind::Subresource
+                };
+                let current = shared.current_url.borrow();
+                // Before the first commit the page is the one being loaded.
+                let page = if current.is_empty() || current.starts_with("about:") {
+                    host_of_url(&shared.pending_url.borrow())
+                } else {
+                    host_of_url(&current)
+                };
+                if shared.filter.blocks(&host_of_url(&url), &page, kind) {
+                    let response = environment.CreateWebResourceResponse(
+                        None,
+                        403,
+                        &HSTRING::from("Blocked"),
+                        &HSTRING::from("Cache-Control: no-store"),
+                    )?;
+                    args.SetResponse(&response)?;
+                    sink.send(ViewEvent::Blocked { url });
+                }
+                Ok(())
+            })),
+            &mut token,
+        )
+    }
+}
+
+/// Sets the engine's own tracking prevention for the view's profile.
+pub fn set_tracking_prevention(
+    webview: &WebView,
+    level: crate::settings::TrackingLevel,
+) -> WinResult<()> {
+    use crate::settings::TrackingLevel;
+    let level = match level {
+        TrackingLevel::Off => COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_NONE,
+        TrackingLevel::Basic => COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_BASIC,
+        TrackingLevel::Balanced => COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_BALANCED,
+        TrackingLevel::Strict => COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_STRICT,
+    };
+    // SAFETY: property access on a live WebView's profile.
+    unsafe {
+        webview
+            .webview()
+            .cast::<ICoreWebView2_13>()?
+            .Profile()?
+            .cast::<ICoreWebView2Profile3>()?
+            .SetPreferredTrackingPreventionLevel(level)
+    }
+}
+
+/// Clears browsing data of the view's profile (shared by every view of the
+/// same network context). `done` runs on the UI thread with the outcome.
+pub fn clear_browsing_data(
+    webview: &WebView,
+    kinds: DataKinds,
+    done: impl FnOnce(std::result::Result<(), String>) + 'static,
+) {
+    let mut mask = COREWEBVIEW2_BROWSING_DATA_KINDS(0);
+    if kinds.cookies {
+        mask.0 |= COREWEBVIEW2_BROWSING_DATA_KINDS_COOKIES.0;
+    }
+    if kinds.cache {
+        mask.0 |= COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE.0
+            | COREWEBVIEW2_BROWSING_DATA_KINDS_CACHE_STORAGE.0;
+    }
+    if kinds.site_storage {
+        mask.0 |= COREWEBVIEW2_BROWSING_DATA_KINDS_ALL_DOM_STORAGE.0;
+    }
+    if kinds.saved_passwords {
+        mask.0 |= COREWEBVIEW2_BROWSING_DATA_KINDS_PASSWORD_AUTOSAVE.0;
+    }
+    if kinds.autofill {
+        mask.0 |= COREWEBVIEW2_BROWSING_DATA_KINDS_GENERAL_AUTOFILL.0;
+    }
+    if mask.0 == 0 {
+        done(Ok(()));
+        return;
+    }
+    let done = Rc::new(RefCell::new(Some(done)));
+    let finish = done.clone();
+    // SAFETY: method calls on a live WebView's profile; the handler keeps
+    // itself alive until it has run.
+    let started: WinResult<()> = unsafe {
+        webview
+            .webview()
+            .cast::<ICoreWebView2_13>()
+            .and_then(|core| core.Profile())
+            .and_then(|profile| profile.cast::<ICoreWebView2Profile2>())
+            .and_then(|profile| {
+                profile.ClearBrowsingData(
+                    mask,
+                    &ClearBrowsingDataCompletedHandler::create(Box::new(move |result| {
+                        if let Some(done) = finish.borrow_mut().take() {
+                            done(result.map_err(|err| err.to_string()));
+                        }
+                        Ok(())
+                    })),
+                )
+            })
+    };
+    if let Err(err) = started {
+        if let Some(done) = done.borrow_mut().take() {
+            done(Err(err.to_string()));
+        }
+    }
+}
+
+/// Clears what one origin has stored in the view's profile (local storage,
+/// IndexedDB, cache storage, service workers and the like). Returns whether
+/// the request was issued.
+pub fn clear_origin_storage(webview: &WebView, origin: &str) -> bool {
+    let params = serde_json::json!({ "origin": origin, "storageTypes": "all" }).to_string();
+    // SAFETY: plain method call on a live WebView.
+    unsafe {
+        webview
+            .webview()
+            .CallDevToolsProtocolMethod(
+                &HSTRING::from("Storage.clearDataForOrigin"),
+                &HSTRING::from(params),
+                &CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(()))),
+            )
+            .is_ok()
     }
 }
 

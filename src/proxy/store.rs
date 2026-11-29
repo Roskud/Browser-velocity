@@ -167,10 +167,14 @@ pub fn insert(conn: &Connection, vault: &dyn SecretVault, draft: &ProxyDraft) ->
     }
     let secret = protect(vault, &draft.password)?;
     let now = now_ms();
+    // The id is explicit and higher than any id ever used: it names the
+    // separate storage of tabs bound to this proxy, which a later proxy must
+    // not inherit (the schema refuses anything else).
     conn.prepare_cached(
-        "INSERT INTO proxies (name, scheme, host, port, username, secret, group_name, favorite,
-                              notes, position, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
+        "INSERT INTO proxies (id, name, scheme, host, port, username, secret, group_name,
+                              favorite, notes, position, created_at, updated_at)
+         VALUES ((SELECT last + 1 FROM proxy_ids), ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
+                 ?11, ?11)",
     )?
     .execute(params![
         draft.name,
@@ -684,6 +688,37 @@ mod tests {
         }
         .validate()
         .unwrap()
+    }
+
+    /// A proxy's id names the separate cookie store of the tabs bound to
+    /// it, so a new proxy must never get the id of a deleted one.
+    #[test]
+    fn ids_of_deleted_proxies_are_not_given_out_again() {
+        let conn = db();
+        let vault = MemoryVault::default();
+        let first = insert(&conn, &vault, &draft("a.example", 1080, "", None)).unwrap();
+        let second = insert(&conn, &vault, &draft("b.example", 1080, "", None)).unwrap();
+        assert!(second > first);
+        // The newest one goes away - the case in which SQLite on its own
+        // would hand the same rowid out again.
+        assert_eq!(delete(&conn, &[second]).unwrap(), 1);
+        let third = insert(&conn, &vault, &draft("c.example", 1080, "", None)).unwrap();
+        assert!(third > second, "id {second} was reused");
+        // Even with every proxy deleted.
+        assert_eq!(delete(&conn, &[first, third]).unwrap(), 2);
+        let fourth = insert(&conn, &vault, &draft("d.example", 1080, "", None)).unwrap();
+        assert!(fourth > third);
+        // The schema itself refuses an insert that would reuse an id or
+        // leave the choice to SQLite.
+        for sql in [
+            "INSERT INTO proxies (name, scheme, host, port, created_at, updated_at)
+             VALUES ('x', 'http', 'x.example', 1, 0, 0)",
+            "INSERT INTO proxies (id, name, scheme, host, port, created_at, updated_at)
+             VALUES (1, 'x', 'http', 'x.example', 1, 0, 0)",
+        ] {
+            let err = conn.execute(sql, []).unwrap_err().to_string();
+            assert!(err.contains("never reused"), "{err}");
+        }
     }
 
     fn check(ok: bool, at: i64) -> CheckResult {

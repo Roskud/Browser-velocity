@@ -1,4 +1,491 @@
-// velocity://privacy
-import { initPage } from "../lib/page.js";
+// velocity://privacy - protection, browsing data, permissions, leak checks.
+//
+// The diagnostics on this page are run by the page itself, inside the web
+// engine, so they show what a web site would see from this browser - not
+// what the host process could find out by other means.
 
-await initPage("page.privacy");
+import { call, on } from "../lib/bridge.js";
+import { h, icon, mount } from "../lib/dom.js";
+import { t, tn } from "../lib/i18n.js";
+import { formatNumber } from "../lib/format.js";
+import {
+  initPage,
+  sidebar,
+  section,
+  row,
+  toggle,
+  select,
+  confirmDialog,
+  emptyState,
+  notice,
+  showError,
+  toast,
+  openUrl,
+} from "../lib/page.js";
+
+const info = await initPage("page.privacy");
+
+const SECTIONS = ["protection", "data", "permissions", "diagnostics"];
+let current = SECTIONS.includes(info.section) ? info.section : "protection";
+let state = null;
+/** Results of the leak checks, kept while the page is open. */
+const checks = { browser: null, direct: null, webrtc: null };
+
+const main = h("div.content");
+const nav = sidebar(
+  t("page.privacy"),
+  [
+    { id: "protection", icon: "shield", label: t("pv.nav.protection") },
+    { id: "data", icon: "database", label: t("pv.nav.data") },
+    { id: "permissions", icon: "lock", label: t("pv.nav.permissions") },
+    { id: "diagnostics", icon: "activity", label: t("pv.nav.diagnostics") },
+  ],
+  current,
+  (id) => {
+    current = id;
+    render();
+  }
+);
+mount(document.getElementById("app"), nav.node, h("div.main", main));
+
+async function setSetting(key, value) {
+  try {
+    await call("settings.set", { key, value });
+  } catch (error) {
+    showError(error);
+  }
+  await reload();
+}
+
+// ------------------------------------------------------------- protection --
+
+function protectionView() {
+  const rules = h("textarea.textarea.mono", {
+    rows: 7,
+    spellcheck: false,
+    placeholder: t("pv.rules.placeholder"),
+    dataset: { keep: "rules" },
+    value: state.filter.custom_rules,
+  });
+  const result = h("div.hint");
+  return [
+    h("div.page-header", h("h1", { text: t("pv.nav.protection") })),
+    state.filter.active ? null : notice("", t("pv.filter.inactive")),
+    h(
+      "div.tiles",
+      h("div.tile", h("div.tile-label", { text: t("pv.blocked_session") }), h("div.tile-value", { text: formatNumber(state.counters.blocked_requests || 0) })),
+      h(
+        "div.tile",
+        h("div.tile-label", { text: t("pv.filter.size") }),
+        h("div.tile-value", { text: formatNumber(state.filter.total) }),
+        h("div.tile-note", { text: t("pv.filter.builtin", { n: state.filter.builtin }) })
+      )
+    ),
+    section(
+      t("pv.blocking"),
+      h(
+        "div.group",
+        row(t("set.adblock"), t("pv.adblock.desc"), toggle(state.adblock_enabled, (value) => setSetting("adblock_enabled", value))),
+        row(
+          t("set.tracking"),
+          t("set.tracking.desc"),
+          select(
+            ["off", "basic", "balanced", "strict"].map((level) => [level, t(`set.tracking.${level}`)]),
+            state.tracking_prevention,
+            (value) => setSetting("tracking_prevention", value)
+          )
+        ),
+        row(
+          t("set.webrtc"),
+          t("set.webrtc.desc"),
+          select(
+            [
+              ["auto", t("set.webrtc.auto")],
+              ["default", t("set.webrtc.default")],
+              ["public_interface_only", t("set.webrtc.public")],
+              ["disable_non_proxied_udp", t("set.webrtc.proxied")],
+            ],
+            state.webrtc_policy,
+            (value) => setSetting("webrtc_policy", value)
+          )
+        ),
+        row(
+          t("set.notifications"),
+          t("set.notifications.desc"),
+          toggle(state.block_notification_requests, (value) => setSetting("block_notification_requests", value))
+        )
+      )
+    ),
+    section(
+      t("pv.rules"),
+      h("p.section-note", { text: t("pv.rules.note") }),
+      rules,
+      h(
+        "div.tools",
+        h("button.btn.primary", {
+          text: t("common.save"),
+          onclick: async () => {
+            try {
+              const stats = await call("privacy.set_rules", { text: rules.value });
+              result.textContent = t("pv.rules.saved", stats);
+              state.filter.custom_rules = rules.value;
+              state.filter.total = stats.total;
+            } catch (error) {
+              showError(error);
+            }
+          },
+        }),
+        result
+      )
+    ),
+    section(
+      t("pv.sites_off"),
+      state.sites_off.length
+        ? h(
+            "div.list",
+            state.sites_off.map((host) =>
+              h(
+                "div.list-item",
+                icon("globe"),
+                h("div.grow", h("div.title", { text: host })),
+                h("button.btn.small", {
+                  text: t("pv.sites_off.on"),
+                  onclick: async () => {
+                    try {
+                      await call("privacy.set_site_protection", { host, protect: true });
+                    } catch (error) {
+                      showError(error);
+                    }
+                    await reload();
+                  },
+                })
+              )
+            )
+          )
+        : h("p.section-note", { text: t("pv.sites_off.none") })
+    ),
+  ];
+}
+
+// ------------------------------------------------------------------- data --
+
+const DATA_KINDS = ["history", "downloads", "cookies", "cache", "site_storage", "saved_passwords", "autofill"];
+// Tabs bound to a proxy keep their data in a store of their own. Stores that
+// are open are cleared kind by kind like the main one; a store no tab uses
+// can only be removed as a whole, which is a choice of its own.
+const UNUSED_STORES = "proxy_stores";
+const chosen = new Set(["cookies", "cache", UNUSED_STORES]);
+
+function checkRow(key, label) {
+  return h(
+    "label.check-row",
+    h("input.check", {
+      type: "checkbox",
+      checked: chosen.has(key),
+      onchange: (event) => {
+        if (event.target.checked) chosen.add(key);
+        else chosen.delete(key);
+      },
+    }),
+    h("span", { text: label })
+  );
+}
+
+function dataView() {
+  const exit = state.clear_on_exit;
+  const onExit = ["history", "downloads", "cookies", "cache"].filter((key) => exit[key]).map((key) => t(`set.clear.${key}`));
+  const unused = state.private ? 0 : state.stores.unused;
+  return [
+    h("div.page-header", h("h1", { text: t("pv.nav.data") })),
+    h("p.page-sub", { text: t("pv.data.intro") }),
+    state.private ? notice("", t("pv.data.private")) : null,
+    section(
+      t("pv.data.clear"),
+      h(
+        "div.group",
+        h(
+          "div.row.stack",
+          h(
+            "div.checklist",
+            DATA_KINDS.map((kind) => checkRow(kind, t(`pv.data.${kind}`))),
+            unused > 0 ? checkRow(UNUSED_STORES, tn("pv.data.unused_stores", unused)) : null
+          )
+        )
+      ),
+      state.stores.open > 0 && !state.private ? h("p.section-note", { text: tn("pv.data.open_stores", state.stores.open) }) : null,
+      h(
+        "div.tools",
+        h("button.btn.danger", {
+          text: t("pv.data.clear_now"),
+          onclick: async () => {
+            const kinds = DATA_KINDS.filter((kind) => chosen.has(kind));
+            const stores = unused > 0 && chosen.has(UNUSED_STORES);
+            if (kinds.length === 0 && !stores) return;
+            const names = kinds.map((kind) => t(`pv.data.${kind}`));
+            if (stores) names.push(tn("pv.data.unused_stores", unused));
+            const ok = await confirmDialog({
+              title: t("pv.data.confirm.title"),
+              text: t("pv.data.confirm.text", { list: names.join("; ") }),
+              confirmLabel: t("pv.data.clear_now"),
+              danger: true,
+            });
+            if (!ok) return;
+            try {
+              const request = Object.fromEntries(kinds.map((kind) => [kind, true]));
+              if (stores) request[UNUSED_STORES] = true;
+              const result = await call("privacy.clear_data", request);
+              // A store the engine still holds open cannot be removed; say so
+              // instead of reporting a clean sweep.
+              if (result && result.stores_failed > 0) toast(tn("pv.data.cleared_partly", result.stores_failed), "danger");
+              else toast(t("pv.data.cleared"), "ok");
+            } catch (error) {
+              showError(error);
+            }
+            await reload();
+          },
+        })
+      )
+    ),
+    section(
+      t("set.clear"),
+      h("p.section-note", { text: onExit.length ? t("pv.data.on_exit", { list: onExit.join(", ") }) : t("pv.data.on_exit_none") }),
+      exit.cookies ? h("p.section-note", { text: t("pv.data.on_exit_stores") }) : null,
+      h("button.linkish", { text: t("pv.data.open_settings"), onclick: (event) => openUrl("velocity://settings/privacy", event) })
+    ),
+  ];
+}
+
+// ------------------------------------------------------------ permissions --
+
+function permissionsView() {
+  const items = state.permissions;
+  return [
+    h("div.page-header", h("h1", { text: t("pv.nav.permissions") })),
+    h("p.page-sub", { text: t("pv.perm.intro") }),
+    items.length
+      ? h(
+          "table.table",
+          h("thead", h("tr", h("th", { text: t("pv.perm.site") }), h("th", { text: t("pv.perm.what") }), h("th", { text: t("pv.perm.decision") }), h("th.tight"))),
+          h(
+            "tbody",
+            items.map((item) =>
+              h(
+                "tr",
+                h("td.mono", { text: item.origin }),
+                h("td", { text: t(`permission.kind.${item.kind}`) === `permission.kind.${item.kind}` ? item.kind : t(`permission.kind.${item.kind}`) }),
+                h("td", h("span.badge", { class: item.allow ? "ok" : "danger", text: t(item.allow ? "pv.perm.allowed" : "pv.perm.blocked") })),
+                h(
+                  "td.tight",
+                  h("button.btn.small", {
+                    text: t("pv.perm.forget"),
+                    title: t("pv.perm.forget.hint"),
+                    onclick: async () => {
+                      try {
+                        await call("privacy.permission_remove", { origin: item.origin, kind: item.kind });
+                      } catch (error) {
+                        showError(error);
+                      }
+                      await reload();
+                    },
+                  })
+                )
+              )
+            )
+          )
+        )
+      : emptyState("lock", t("pv.perm.empty.title"), t("pv.perm.empty.text")),
+  ];
+}
+
+// ------------------------------------------------------------ diagnostics --
+
+/** Asks an address-echo service from inside the engine. */
+async function echo(url) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 12000);
+  try {
+    const response = await fetch(url, { cache: "no-store", credentials: "omit", referrerPolicy: "no-referrer", signal: controller.signal });
+    if (!response.ok) return { error: `HTTP ${response.status}` };
+    const body = await response.json();
+    return typeof body.ip === "string" ? { ip: body.ip } : { error: t("pv.diag.unusable") };
+  } catch (error) {
+    return { error: error.name === "AbortError" ? t("pv.diag.timeout") : t("pv.diag.unreachable") };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function checkBrowserAddress() {
+  checks.browser = { running: true };
+  render();
+  // Two endpoints of the same public service: one reachable over IPv4 only,
+  // one over either protocol - an IPv6 address showing up only on the second
+  // reveals an IPv6 route next to the IPv4 one.
+  const [v4, any] = await Promise.all([echo("https://api.ipify.org?format=json"), echo("https://api64.ipify.org?format=json")]);
+  checks.browser = { v4, any, source: "api.ipify.org" };
+  render();
+}
+
+async function checkDirectAddress() {
+  if (state.diagnostics.kill_switch) {
+    const ok = await confirmDialog({
+      title: t("pm.tools.direct.confirm_title"),
+      text: t("pm.tools.direct.confirm"),
+      confirmLabel: t("pm.tools.direct.check"),
+      danger: true,
+    });
+    if (!ok) return;
+  }
+  checks.direct = { running: true };
+  render();
+  try {
+    checks.direct = { result: await call("privacy.check_direct") };
+  } catch (error) {
+    checks.direct = { error: (error && error.message) || String(error) };
+  }
+  render();
+}
+
+/** Collects the addresses WebRTC would expose to a page. */
+async function checkWebRtc() {
+  checks.webrtc = { running: true };
+  render();
+  const found = new Map();
+  let connection = null;
+  try {
+    connection = new RTCPeerConnection({ iceServers: [{ urls: "stun:stun.cloudflare.com:3478" }] });
+    connection.createDataChannel("probe");
+    connection.onicecandidate = (event) => {
+      if (!event.candidate || !event.candidate.candidate) return;
+      // candidate:<foundation> <component> <protocol> <priority> <address> <port> typ <type> ...
+      const parts = event.candidate.candidate.split(" ");
+      const address = parts[4];
+      const type = parts[7];
+      if (address && type) found.set(`${type} ${address}`, { type, address });
+    };
+    await connection.setLocalDescription(await connection.createOffer());
+    await new Promise((resolve) => setTimeout(resolve, 3500));
+    checks.webrtc = { candidates: [...found.values()] };
+  } catch (error) {
+    checks.webrtc = { error: (error && error.message) || String(error) };
+  } finally {
+    if (connection) connection.close();
+  }
+  render();
+}
+
+function spinner() {
+  return h("div.probe.pending", h("span.spinner"), h("span", { text: t("pm.checking") }));
+}
+
+function browserResult() {
+  const check = checks.browser;
+  if (!check) return null;
+  if (check.running) return spinner();
+  const line = (label, entry) =>
+    h("div.diag-line", h("span.muted", { text: label }), h("span.mono", { text: entry.ip || entry.error }));
+  const v6Leak = check.any.ip && check.any.ip.includes(":") && check.v4.ip;
+  return [
+    h("div.diag-box", line(t("pv.diag.ipv4"), check.v4), line(t("pv.diag.any"), check.any), h("div.muted", { text: t("pv.diag.source", { source: check.source }) })),
+    v6Leak ? notice("warn", t("pv.diag.dual_stack")) : null,
+  ];
+}
+
+function directResult() {
+  const check = checks.direct;
+  if (!check) return null;
+  if (check.running) return spinner();
+  if (check.error) return notice("danger", check.error);
+  const result = check.result;
+  if (!result.ok) return notice("danger", result.error || result.status);
+  const direct = result.external_ip;
+  const browser = checks.browser && checks.browser.v4 && checks.browser.v4.ip;
+  const proxied = ["fixed", "rotation", "pac"].includes(state.diagnostics.proxy_mode);
+  let verdict = null;
+  if (direct && browser && proxied) {
+    verdict = direct === browser ? notice("danger", t("pv.diag.same")) : notice("ok", t("pv.diag.different"));
+  } else if (direct && !browser) {
+    verdict = notice("", t("pv.diag.run_browser_first"));
+  }
+  return [h("div.diag-box", h("div.diag-line", h("span.muted", { text: t("pv.diag.direct_ip") }), h("span.mono", { text: direct || t("pm.result.not_reported") }))), verdict];
+}
+
+function webrtcResult() {
+  const check = checks.webrtc;
+  if (!check) return null;
+  if (check.running) return spinner();
+  if (check.error) return notice("danger", check.error);
+  const publicOnes = check.candidates.filter((candidate) => candidate.type === "srflx" || candidate.type === "relay");
+  const local = check.candidates.filter((candidate) => candidate.type === "host");
+  return [
+    check.candidates.length
+      ? h(
+          "div.diag-box",
+          check.candidates.map((candidate) =>
+            h("div.diag-line", h("span.muted", { text: t(`pv.diag.rtc.${candidate.type}`) === `pv.diag.rtc.${candidate.type}` ? candidate.type : t(`pv.diag.rtc.${candidate.type}`) }), h("span.mono", { text: candidate.address }))
+          )
+        )
+      : null,
+    publicOnes.length
+      ? notice("warn", t("pv.diag.rtc.exposed", { list: publicOnes.map((candidate) => candidate.address).join(", ") }))
+      : notice("ok", local.length ? t("pv.diag.rtc.local_only") : t("pv.diag.rtc.nothing")),
+  ];
+}
+
+function diagnosticsView() {
+  const diagnostics = state.diagnostics;
+  return [
+    h("div.page-header", h("h1", { text: t("pv.nav.diagnostics") })),
+    h("p.page-sub", { text: t("pv.diag.intro") }),
+    section(
+      t("pv.diag.address"),
+      h("p.section-note", { text: t("pv.diag.address.note") }),
+      h("div.tools", h("button.btn.primary", { text: t("pv.diag.check_browser"), onclick: checkBrowserAddress }), h("button.btn", { text: t("pm.tools.direct.check"), onclick: checkDirectAddress })),
+      browserResult(),
+      directResult()
+    ),
+    section(
+      t("pv.diag.webrtc"),
+      h("p.section-note", { text: t("pv.diag.webrtc.note") }),
+      h("div.tools", h("button.btn", { text: t("pv.diag.webrtc.check"), onclick: checkWebRtc })),
+      webrtcResult()
+    ),
+    section(
+      t("pv.diag.dns"),
+      notice(diagnostics.dns === "proxy" ? "ok" : "", t(`pv.diag.dns.${diagnostics.dns}`)),
+      h("p.section-note", { text: t("pv.diag.dns.note") })
+    ),
+    section(t("pv.diag.limits"), h("div.facts", ["scope", "third_party", "anonymity"].map((key) => h("div.fact", icon("info"), h("div", { text: t(`pv.diag.limit.${key}`) }))))),
+  ];
+}
+
+// ----------------------------------------------------------------- render --
+
+const views = { protection: protectionView, data: dataView, permissions: permissionsView, diagnostics: diagnosticsView };
+
+function render() {
+  if (!state) return;
+  const kept = new Map();
+  for (const node of main.querySelectorAll("[data-keep]")) {
+    kept.set(node.dataset.keep, { value: node.value, focused: node === document.activeElement });
+  }
+  mount(main, views[current]());
+  for (const node of main.querySelectorAll("[data-keep]")) {
+    const before = kept.get(node.dataset.keep);
+    if (!before) continue;
+    node.value = before.value;
+    if (before.focused) node.focus();
+  }
+}
+
+async function reload() {
+  try {
+    state = await call("privacy.state");
+    render();
+  } catch (error) {
+    showError(error);
+  }
+}
+
+on("settings.changed", () => reload());
+await reload();

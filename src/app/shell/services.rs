@@ -39,6 +39,34 @@ impl Core {
             .into_iter()
             .map(|p| ((p.origin, p.kind), p.allow))
             .collect();
+        self.load_filter();
+    }
+
+    /// Loads the user's filter rules and the sites where blocking is off.
+    fn load_filter(&mut self) {
+        use crate::privacy::{CUSTOM_RULES_KEY, SITE_PROTECTION_KEY};
+        let loaded = self.db.call(|conn| {
+            let rules: Option<String> = rusqlite::OptionalExtension::optional(conn.query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                [CUSTOM_RULES_KEY],
+                |row| row.get(0),
+            ))?;
+            let mut stmt =
+                conn.prepare("SELECT host FROM site_settings WHERE key = ?1 AND value = 'off'")?;
+            let sites = stmt
+                .query_map([SITE_PROTECTION_KEY], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok((rules.unwrap_or_default(), sites))
+        });
+        match loaded {
+            Ok((rules, sites)) => {
+                self.filter.set_custom_rules(&rules);
+                self.filter.set_sites_off(sites);
+                self.custom_rules = rules;
+            }
+            Err(err) => tracing::error!(%err, "cannot load the content filter settings"),
+        }
+        self.filter.set_enabled(self.settings.adblock_enabled);
     }
 
     /// Loads caches that are not needed for the first paint.
@@ -79,7 +107,7 @@ impl Core {
     pub fn before_exit(&mut self, windows: &HashMap<WindowId, BrowserWindow>) {
         let clear = self.settings.clear_on_exit.clone();
         if clear.cookies || clear.cache {
-            crate::privacy::commands::clear_at_exit(self, windows, clear.cookies, clear.cache);
+            super::data::clear_at_exit(self, windows, clear.cookies, clear.cache);
         }
         self.proxy.shutdown();
     }

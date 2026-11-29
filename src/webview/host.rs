@@ -81,6 +81,8 @@ pub struct NetContext {
     pub browser_args: String,
     /// Loopback port of the Velocity gateway serving this context, if any.
     pub gateway_port: Option<u16>,
+    /// Number of tab views that currently live in this context.
+    live: Rc<Cell<usize>>,
     #[cfg(windows)]
     pub(super) environment:
         Option<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment>,
@@ -102,9 +104,16 @@ impl NetContext {
             data_dir,
             browser_args,
             gateway_port,
+            live: Rc::new(Cell::new(0)),
             #[cfg(windows)]
             environment: None,
         }
+    }
+
+    /// How many tab views live in this context right now. While it is not
+    /// zero the context's data folder is in use by the web engine.
+    pub fn live_views(&self) -> usize {
+        self.live.get()
     }
 
     /// Roles of this context's engine processes, when the engine reports them.
@@ -359,7 +368,91 @@ pub fn create_ui_view(
     Ok(view)
 }
 
+/// Kinds of engine-held browsing data that can be cleared.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(default)]
+pub struct DataKinds {
+    pub cookies: bool,
+    pub cache: bool,
+    /// Local storage, IndexedDB, service workers and the like.
+    pub site_storage: bool,
+    pub saved_passwords: bool,
+    pub autofill: bool,
+}
+
+impl DataKinds {
+    pub fn any(&self) -> bool {
+        self.cookies || self.cache || self.site_storage || self.saved_passwords || self.autofill
+    }
+}
+
+/// Clears browsing data of the engine profile `webview` belongs to. `done`
+/// runs on the UI thread, possibly before this returns.
+fn clear_profile_data(
+    webview: &WebView,
+    kinds: DataKinds,
+    done: impl FnOnce(std::result::Result<(), String>) + 'static,
+) {
+    #[cfg(windows)]
+    super::win::clear_browsing_data(webview, kinds, done);
+    #[cfg(not(windows))]
+    {
+        // The development shell's engine only offers "everything".
+        if kinds.cookies && kinds.cache && kinds.site_storage {
+            done(
+                webview
+                    .clear_all_browsing_data()
+                    .map_err(|err| err.to_string()),
+            );
+        } else {
+            done(Err(
+                "selective clearing is only available with WebView2".to_string()
+            ));
+        }
+    }
+}
+
+/// Clears data of the engine profile `webview` belongs to and waits for it,
+/// at most `timeout`.
+fn clear_profile_data_blocking(webview: &WebView, kinds: DataKinds, timeout: std::time::Duration) {
+    #[cfg(windows)]
+    {
+        let (tx, rx) = std::sync::mpsc::channel();
+        super::win::clear_browsing_data(webview, kinds, move |result| {
+            let _ = tx.send(result);
+        });
+        match super::win::pump_until(&rx, timeout) {
+            Some(Ok(())) => {}
+            Some(Err(err)) => tracing::warn!(%err, "clearing browsing data failed"),
+            None => tracing::warn!("clearing browsing data did not finish in time"),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = timeout;
+        if kinds.cookies && kinds.cache {
+            let _ = webview.clear_all_browsing_data();
+        }
+    }
+}
+
 impl UiView {
+    /// Clears browsing data of the profile this view belongs to (the same
+    /// profile as the tabs of the default network context). `done` runs on
+    /// the UI thread.
+    pub fn clear_browsing_data(
+        &self,
+        kinds: DataKinds,
+        done: impl FnOnce(std::result::Result<(), String>) + 'static,
+    ) {
+        clear_profile_data(&self.webview, kinds, done);
+    }
+
+    /// Clears data and waits for it (used while the browser is closing).
+    pub fn clear_browsing_data_blocking(&self, kinds: DataKinds, timeout: std::time::Duration) {
+        clear_profile_data_blocking(&self.webview, kinds, timeout);
+    }
+
     pub fn eval(&self, script: &str) {
         if let Err(err) = self.webview.evaluate_script(script) {
             tracing::debug!(%err, "UI script evaluation failed");
@@ -425,6 +518,12 @@ fn raise(webview: &WebView) {
 pub struct ContentShared {
     /// Platform URL of the document currently committed in the view.
     pub current_url: RefCell<String>,
+    /// URL of the main-frame navigation in flight (cleared by the commit).
+    pub pending_url: RefCell<String>,
+    /// Recent navigations of child frames (see the type).
+    pub frame_navigations: crate::privacy::FrameNavigations,
+    /// The content filter.
+    pub filter: std::sync::Arc<crate::privacy::FilterShared>,
     /// URL of a navigation the browser itself is about to start.
     expected_navigation: RefCell<Option<String>>,
     /// Internal pages the browser has opened in this view. Going back or
@@ -490,6 +589,10 @@ pub struct ContentSettings {
     pub dark: bool,
     pub download_dir: PathBuf,
     pub block_notification_requests: bool,
+    /// The content filter shared by every view of the profile.
+    pub filter: std::sync::Arc<crate::privacy::FilterShared>,
+    /// The engine's own tracking prevention level.
+    pub tracking: crate::settings::TrackingLevel,
 }
 
 pub struct ContentSpec {
@@ -503,11 +606,28 @@ pub struct ContentSpec {
     pub settings: ContentSettings,
 }
 
+/// Counts a tab view in its network context for as long as the view exists.
+struct LiveView(Rc<Cell<usize>>);
+
+impl LiveView {
+    fn new(counter: &Rc<Cell<usize>>) -> LiveView {
+        counter.set(counter.get() + 1);
+        LiveView(counter.clone())
+    }
+}
+
+impl Drop for LiveView {
+    fn drop(&mut self) {
+        self.0.set(self.0.get().saturating_sub(1));
+    }
+}
+
 /// A WebView showing a tab.
 pub struct ContentView {
     pub id: ViewId,
     webview: WebView,
     pub shared: Rc<ContentShared>,
+    _live: LiveView,
     #[cfg(windows)]
     pub(super) win: super::win::ContentExtras,
 }
@@ -521,6 +641,9 @@ pub fn create_content_view(
     let flavor = spec.flavor;
     let shared = Rc::new(ContentShared {
         current_url: RefCell::new(String::new()),
+        pending_url: RefCell::new(String::new()),
+        frame_navigations: crate::privacy::FrameNavigations::default(),
+        filter: spec.settings.filter.clone(),
         expected_navigation: RefCell::new(spec.url.clone()),
         internal_history: RefCell::new(Vec::new()),
         file_urls_enabled: Cell::new(spec.settings.file_urls),
@@ -587,6 +710,10 @@ pub fn create_content_view(
                 );
                 match decision {
                     NavDecision::Allow => {
+                        // The content filter must recognize the page the
+                        // user is going to, so it never blocks it.
+                        *nav_shared.pending_url.borrow_mut() = target.clone();
+                        nav_shared.frame_navigations.clear();
                         nav_sink.send(ViewEvent::NavStarting { url: target });
                         true
                     }
@@ -654,6 +781,7 @@ pub fn create_content_view(
         id: spec.id,
         webview,
         shared,
+        _live: LiveView::new(&context.live),
         #[cfg(windows)]
         win,
     })
@@ -879,6 +1007,30 @@ impl ContentView {
         let _ = low;
     }
 
+    /// Makes requests to these (newly listed) domains visible to the content
+    /// filter of this view. Views register the list they are created with;
+    /// this covers rules added while the view is open.
+    pub fn watch_domains(&self, domains: &[String]) {
+        #[cfg(windows)]
+        if let Err(err) =
+            super::win::watch_requests(&self.webview, domains.iter().map(String::as_str))
+        {
+            tracing::debug!(%err, "cannot register request filters");
+        }
+        #[cfg(not(windows))]
+        let _ = domains;
+    }
+
+    /// Applies the engine's tracking prevention level to this view's profile.
+    pub fn set_tracking_prevention(&self, level: crate::settings::TrackingLevel) {
+        #[cfg(windows)]
+        if let Err(err) = super::win::set_tracking_prevention(&self.webview, level) {
+            tracing::debug!(%err, "cannot set the tracking prevention level");
+        }
+        #[cfg(not(windows))]
+        let _ = level;
+    }
+
     /// All cookies visible to this view's profile.
     pub fn cookies(&self) -> Vec<wry::cookie::Cookie<'static>> {
         self.webview.cookies().unwrap_or_default()
@@ -886,6 +1038,36 @@ impl ContentView {
 
     pub fn delete_cookie(&self, cookie: &wry::cookie::Cookie<'_>) {
         let _ = self.webview.delete_cookie(cookie);
+    }
+
+    /// Clears browsing data of the profile this view belongs to: the store
+    /// of its network context, shared by every tab of that context.
+    pub fn clear_browsing_data(
+        &self,
+        kinds: DataKinds,
+        done: impl FnOnce(std::result::Result<(), String>) + 'static,
+    ) {
+        clear_profile_data(&self.webview, kinds, done);
+    }
+
+    /// Clears data of this view's store and waits for it (used while the
+    /// browser is closing).
+    pub fn clear_browsing_data_blocking(&self, kinds: DataKinds, timeout: std::time::Duration) {
+        clear_profile_data_blocking(&self.webview, kinds, timeout);
+    }
+
+    /// Clears what `origin` has stored besides cookies. Returns false where
+    /// the engine integration cannot do it.
+    pub fn clear_origin_storage(&self, origin: &str) -> bool {
+        #[cfg(windows)]
+        {
+            super::win::clear_origin_storage(&self.webview, origin)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = origin;
+            false
+        }
     }
 
     /// Clears every kind of browsing data of this view's profile.

@@ -136,8 +136,14 @@ test("shield popup toggles protection for the site", async ({ page }) => {
   await page.locator(".switch").click();
   expect(await page.evaluate(() => window.__mock.last("privacy.set_site_protection"))).toEqual({
     host: "www.rust-lang.org",
-    enabled: false,
+    protect: false,
   });
+});
+
+test("shield popup clears the data of the current site only", async ({ page }) => {
+  await openPopup(page, "shield");
+  await page.getByRole("button", { name: "Clear site data" }).click();
+  expect(await page.evaluate(() => window.__mock.last("privacy.clear_site"))).toEqual({ host: "www.rust-lang.org" });
 });
 
 test("popup content from the host is text, not markup", async ({ page }) => {

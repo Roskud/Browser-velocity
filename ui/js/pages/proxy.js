@@ -455,7 +455,9 @@ async function removeProxies(ids) {
   const text =
     (names.length === 1 ? t("pm.delete.one", { name: names[0].name }) : tn("pm.delete.many", names.length)) +
     (usedByRules ? " " + tn("pm.delete.rules", usedByRules) : "") +
-    (ids.includes(state.active_id) ? " " + t("pm.delete.active") : "");
+    (ids.includes(state.active_id) ? " " + t("pm.delete.active") : "") +
+    " " +
+    t("pm.delete.stores");
   const ok = await confirmDialog({
     title: t("pm.delete.title"),
     text,

@@ -112,6 +112,23 @@ const defaults = {
     { id: 1, url: "https://example.com/setup.exe", path: "C:\\Users\\me\\Downloads\\setup.exe", mime: "", total_bytes: 1048576, received_bytes: 524288, state: "in_progress", danger: "executable", error: null, started_at: 1, ended_at: null },
     { id: 2, url: "https://example.com/report.pdf", path: "C:\\Users\\me\\Downloads\\report.pdf", mime: "application/pdf", total_bytes: 20480, received_bytes: 20480, state: "completed", danger: "safe", error: null, started_at: 1, ended_at: 2 },
   ],
+  "privacy.state": {
+    adblock_enabled: true,
+    tracking_prevention: "balanced",
+    webrtc_policy: "auto",
+    block_notification_requests: false,
+    clear_on_exit: { history: false, downloads: false, cookies: true, cache: false },
+    filter: { builtin: 125, total: 127, custom_rules: "ads.example.com\n||tracker.example^", active: true },
+    counters: { webviews_created: 5, tabs_slept: 2, tabs_discarded: 1, blocked_requests: 14, tabs_created: 3 },
+    diagnostics: { proxy_mode: "fixed", kill_switch: true, dns: "proxy", gateway: true },
+    private: false,
+    stores: { open: 1, unused: 2 },
+    sites_off: ["news.example"],
+    permissions: [
+      { origin: "https://meet.example", kind: "camera", allow: true, updated_at: 1 },
+      { origin: "https://maps.example", kind: "geolocation", allow: false, updated_at: 2 },
+    ],
+  },
   "privacy.site_state": { host: "www.rust-lang.org", security: "secure", protection: true, blocked: 3, tracking_level: "balanced", adblock_enabled: true, route: "Frankfurt 1" },
   "profiles.list": {
     profiles: [

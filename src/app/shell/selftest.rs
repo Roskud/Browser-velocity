@@ -49,6 +49,8 @@ struct Step {
 struct TestServer {
     port: u16,
     hits: Arc<AtomicU64>,
+    /// Paths requested so far.
+    paths: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 const PAGE1: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Velocity Test Page 1</title></head>
@@ -84,25 +86,74 @@ impl TestServer {
         let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
         let port = listener.local_addr()?.port();
         let hits = Arc::new(AtomicU64::new(0));
-        let thread_hits = hits.clone();
+        let paths = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (thread_hits, thread_paths) = (hits.clone(), paths.clone());
         thread::Builder::new()
             .name("selftest-http".into())
             .spawn(move || {
                 for stream in listener.incoming().flatten() {
                     thread_hits.fetch_add(1, Ordering::Relaxed);
                     let internal = internal_settings_url.clone();
-                    thread::spawn(move || serve(stream, &internal));
+                    let paths = thread_paths.clone();
+                    thread::spawn(move || serve(stream, &internal, port, &paths));
                 }
             })?;
-        Ok(TestServer { port, hits })
+        Ok(TestServer { port, hits, paths })
     }
 
     fn url(&self, path: &str) -> String {
         format!("http://127.0.0.1:{}{path}", self.port)
     }
+
+    /// How often `path` has been requested.
+    fn requests_for(&self, path: &str) -> usize {
+        self.paths
+            .lock()
+            .map(|paths| paths.iter().filter(|p| p.as_str() == path).count())
+            .unwrap_or(0)
+    }
 }
 
-fn serve(stream: TcpStream, internal_url: &str) {
+/// A page with an image and a frame from a host on the block list, and an
+/// image from a host that is not listed. All names resolve to this machine.
+fn tracker_page(port: u16) -> String {
+    format!(
+        r#"<!doctype html><html><head><meta charset="utf-8"><title>Velocity Tracker Page</title></head>
+<body><p>third-party resources</p>
+<img src="http://{BLOCKED_HOST}:{port}/pixel" alt="">
+<iframe src="http://{BLOCKED_HOST}:{port}/frame"></iframe>
+<img src="http://{ALLOWED_HOST}:{port}/ok" alt="">
+</body></html>"#
+    )
+}
+
+/// A page with an image from a host that is listed only after the tab that
+/// shows it was created.
+fn late_rule_page(port: u16) -> String {
+    format!(
+        r#"<!doctype html><html><head><meta charset="utf-8"><title>Velocity Late Rule Page</title></head>
+<body><p>a rule added while the tab was open</p>
+<img src="http://{LATE_HOST}:{port}/late" alt="">
+<img src="http://{ALLOWED_HOST}:{port}/ok2" alt="">
+</body></html>"#
+    )
+}
+
+/// Name of the cookie the cookie pages set (lower case, as it is matched).
+const COOKIE_NAME: &str = "velocity_selftest=";
+/// Suffix under which a request that carried the cookie is recorded.
+const WITH_COOKIE: &str = "+cookie";
+const COOKIE_PAGE: &str = "<!doctype html><html><head><title>Velocity Cookie Page</title></head><body>cookie</body></html>";
+const BLOCKED_HOST: &str = "tracker.localhost";
+const ALLOWED_HOST: &str = "allowed.localhost";
+const LATE_HOST: &str = "late.localhost";
+const FRAME_PAGE: &str =
+    "<!doctype html><html><head><title>frame</title></head><body>frame</body></html>";
+const LISTED_PAGE: &str = "<!doctype html><html><head><title>Velocity Listed Page</title></head><body>opened on purpose</body></html>";
+/// A 1x1 transparent GIF.
+const PIXEL: &[u8] = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;";
+
+fn serve(stream: TcpStream, internal_url: &str, port: u16, paths: &std::sync::Mutex<Vec<String>>) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let mut reader = BufReader::new(match stream.try_clone() {
         Ok(clone) => clone,
@@ -117,17 +168,62 @@ fn serve(stream: TcpStream, internal_url: &str) {
     {
         return;
     }
-    // Drain headers.
+    // Headers: only whether the test cookie came back is of interest.
+    let mut has_cookie = false;
     loop {
         let mut line = String::new();
         match reader.by_ref().take(8192).read_line(&mut line) {
-            Ok(n) if n > 2 => continue,
+            Ok(n) if n > 2 => {
+                let line = line.to_ascii_lowercase();
+                if line.starts_with("cookie:") && line.contains(COOKIE_NAME) {
+                    has_cookie = true;
+                }
+            }
             _ => break,
         }
     }
     let path = request_line.split_whitespace().nth(1).unwrap_or("/");
     let path = path.split('?').next().unwrap_or("/");
+    if let Ok(mut seen) = paths.lock() {
+        // A request that carried the cookie is recorded under its own name.
+        seen.push(if has_cookie && path.starts_with("/cookie-") {
+            format!("{path}{WITH_COOKIE}")
+        } else {
+            path.to_string()
+        });
+    }
     let (status, content_type, extra, body): (&str, &str, &str, Vec<u8>) = match path {
+        "/with-tracker" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            "",
+            tracker_page(port).into_bytes(),
+        ),
+        "/with-late-rule" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            "",
+            late_rule_page(port).into_bytes(),
+        ),
+        "/frame" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            "",
+            FRAME_PAGE.as_bytes().to_vec(),
+        ),
+        "/listed-page" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            "",
+            LISTED_PAGE.as_bytes().to_vec(),
+        ),
+        "/pixel" | "/ok" | "/late" | "/ok2" => ("200 OK", "image/gif", "", PIXEL.to_vec()),
+        "/cookie-main" | "/cookie-proxy" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            "Set-Cookie: velocity_selftest=1; Path=/; Max-Age=3600\r\n",
+            COOKIE_PAGE.as_bytes().to_vec(),
+        ),
         "/page1" => (
             "200 OK",
             "text/html; charset=utf-8",
@@ -180,6 +276,13 @@ pub struct SelfTest {
     finished: bool,
     /// The stand-in upstream proxy of the proxy steps.
     proxy: Option<ProxyFixture>,
+    blocking_tab: Option<TabId>,
+    /// Progress of the content-filter step.
+    blocking_phase: u8,
+    /// Progress of the clear-data step and the answer to its request.
+    clear_phase: u8,
+    clear_result: Arc<std::sync::Mutex<Option<crate::ui::ipc::CmdResult>>>,
+    cookie_hits_before_clear: (usize, usize),
 }
 
 struct ProxyFixture {
@@ -326,9 +429,19 @@ impl SelfTest {
                     run: step_download,
                 },
                 Step {
+                    name: "third_party_tracker_is_blocked",
+                    timeout: second(30),
+                    run: step_blocking,
+                },
+                Step {
                     name: "tab_proxy_routes_through_the_gateway",
                     timeout: second(40),
                     run: step_tab_proxy,
+                },
+                Step {
+                    name: "data_is_cleared_in_every_open_store",
+                    timeout: second(60),
+                    run: step_clear_data,
                 },
                 Step {
                     name: "tab_proxy_failure_is_not_a_direct_connection",
@@ -356,6 +469,11 @@ impl SelfTest {
             chrome_height_before: 0.0,
             finished: false,
             proxy: None,
+            blocking_tab: None,
+            blocking_phase: 0,
+            clear_phase: 0,
+            clear_result: Arc::new(std::sync::Mutex::new(None)),
+            cookie_hits_before_clear: (0, 0),
         })
     }
 
@@ -830,6 +948,131 @@ fn step_download(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     }
 }
 
+/// A page loads a resource from a listed third-party host: the request must
+/// not be made, while an unlisted third party loads normally.
+fn step_blocking(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    if !cfg!(windows) {
+        return Poll::Skip("request blocking is wired for WebView2 only".into());
+    }
+    let port = test.server.port;
+    let core = &mut app.core;
+    let Some(win) = app.windows.values_mut().next() else {
+        return Poll::Fail("no window".into());
+    };
+    if first {
+        // Listed before the tab's view exists: the view registers it.
+        core.filter.set_custom_rules(BLOCKED_HOST);
+        let tab = win.open_tab(
+            core,
+            &test.server.url("/with-tracker"),
+            crate::tabs::InsertAt::End,
+            true,
+            None,
+            crate::tabs::DEFAULT_CONTEXT,
+        );
+        test.blocking_tab = Some(tab);
+        test.blocking_phase = 1;
+        return Poll::Pending;
+    }
+    let Some(tab_id) = test.blocking_tab else {
+        return Poll::Fail("no tab".into());
+    };
+    let Some(tab) = win.strip.get(tab_id) else {
+        return Poll::Fail("the tab is gone".into());
+    };
+    let (loading, title, blocked) = (tab.loading, tab.title.clone(), tab.blocked);
+    let fail = |win: &mut BrowserWindow, core: &mut super::Core, detail: String| {
+        win.close_tab(core, tab_id);
+        core.filter.set_custom_rules("");
+        Poll::Fail(detail)
+    };
+    match test.blocking_phase {
+        // An image and a frame from the listed host, an image from another
+        // third party. The page has finished loading, so every resource has
+        // either been fetched or refused.
+        1 => {
+            if loading || title != "Velocity Tracker Page" || test.server.requests_for("/ok") == 0 {
+                return Poll::Pending;
+            }
+            let image = test.server.requests_for("/pixel");
+            let frame = test.server.requests_for("/frame");
+            if image > 0 || frame > 0 {
+                return fail(
+                    win,
+                    core,
+                    format!(
+                        "the listed host was requested (image: {image}, frame: {frame}; counted as blocked: {blocked})"
+                    ),
+                );
+            }
+            if blocked < 2 {
+                return fail(
+                    win,
+                    core,
+                    format!("two requests did not arrive, but {blocked} were counted as blocked"),
+                );
+            }
+            // Opening the listed host itself is the user's own choice.
+            win.navigate_input(
+                core,
+                tab_id,
+                &format!("http://{BLOCKED_HOST}:{port}/listed-page"),
+                false,
+            );
+            test.blocking_phase = 2;
+            Poll::Pending
+        }
+        2 => {
+            if loading || title != "Velocity Listed Page" {
+                return Poll::Pending;
+            }
+            if test.server.requests_for("/listed-page") == 0 {
+                return fail(
+                    win,
+                    core,
+                    "a page on a listed host shows a title without having been requested".into(),
+                );
+            }
+            // A rule added while the tab is open, the way the privacy page
+            // adds it.
+            core.filter
+                .set_custom_rules(&format!("{BLOCKED_HOST}\n{LATE_HOST}"));
+            core.queue(super::state::AppAction::FilterDomainsAdded(vec![
+                LATE_HOST.to_string()
+            ]));
+            test.blocking_phase = 3;
+            Poll::Pending
+        }
+        3 => {
+            win.navigate_input(core, tab_id, &test.server.url("/with-late-rule"), false);
+            test.blocking_phase = 4;
+            Poll::Pending
+        }
+        _ => {
+            if loading
+                || title != "Velocity Late Rule Page"
+                || test.server.requests_for("/ok2") == 0
+            {
+                return Poll::Pending;
+            }
+            let late = test.server.requests_for("/late");
+            win.close_tab(core, tab_id);
+            if let Some(first_tab) = test.first_tab {
+                win.activate_tab(core, first_tab);
+            }
+            core.filter.set_custom_rules("");
+            if late > 0 {
+                return Poll::Fail(format!(
+                    "a host listed while the tab was open was still requested {late} time(s)"
+                ));
+            }
+            Poll::Pass(format!(
+                "{blocked} request(s) to listed hosts were not made (image, frame, and a host listed while the tab was open); the unlisted third party loaded; the listed host opened as a page"
+            ))
+        }
+    }
+}
+
 /// Opens a tab bound to a proxy and loads a page through it.
 ///
 /// The whole path is real: the tab's own WebView environment is pointed at
@@ -952,6 +1195,134 @@ fn step_tab_proxy(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     ))
 }
 
+/// Clearing browsing data reaches every store that is open.
+///
+/// A cookie is set in the main store (first tab) and in the separate store
+/// of the proxy-bound tab; the server sees both come back. After the same
+/// request the privacy page makes, neither is sent again.
+fn step_clear_data(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    let main_url = test.server.url("/cookie-main");
+    let proxy_url = format!("http://{PROXY_ONLY_HOST}/cookie-proxy");
+    let (Some(main_tab), Some(proxy_tab)) = (test.first_tab, test.proxy.as_ref().map(|p| p.tab))
+    else {
+        return Poll::Fail("the tabs of the earlier steps are missing".into());
+    };
+    let requests = |test: &SelfTest, path: &str| {
+        (
+            test.server.requests_for(path),
+            test.server.requests_for(&format!("{path}{WITH_COOKIE}")),
+        )
+    };
+    let (main_plain, main_cookie) = requests(test, "/cookie-main");
+    let (proxy_plain, proxy_cookie) = requests(test, "/cookie-proxy");
+    let Some(window) = app.windows.keys().next().copied() else {
+        return Poll::Fail("no window".into());
+    };
+    let load_both = |app: &mut App| {
+        let core = &mut app.core;
+        if let Some(win) = app.windows.get_mut(&window) {
+            win.navigate_display(core, main_tab, &main_url, true, false);
+            win.navigate_display(core, proxy_tab, &proxy_url, true, false);
+        }
+    };
+    let settled = |app: &App| {
+        app.windows.get(&window).is_some_and(|win| {
+            [main_tab, proxy_tab].iter().all(|id| {
+                win.strip
+                    .get(*id)
+                    .is_some_and(|tab| !tab.loading && tab.title == "Velocity Cookie Page")
+            })
+        })
+    };
+    if first {
+        test.clear_phase = 1;
+        load_both(app);
+        return Poll::Pending;
+    }
+    match test.clear_phase {
+        // First visit: the cookie is set in both stores.
+        1 => {
+            if main_plain + main_cookie == 0 || proxy_plain + proxy_cookie == 0 || !settled(app) {
+                return Poll::Pending;
+            }
+            test.clear_phase = 2;
+            load_both(app);
+            Poll::Pending
+        }
+        // Second visit: both stores send it back.
+        2 => {
+            if main_plain + main_cookie < 2 || proxy_plain + proxy_cookie < 2 || !settled(app) {
+                return Poll::Pending;
+            }
+            if main_cookie == 0 || proxy_cookie == 0 {
+                return Poll::Fail(format!(
+                    "the test cookie was not kept (main store: {main_cookie} request(s) with it, proxy tab store: {proxy_cookie})"
+                ));
+            }
+            test.cookie_hits_before_clear = (main_cookie, proxy_cookie);
+            let slot = test.clear_result.clone();
+            app.clear_engine_data_then(
+                window,
+                crate::webview::host::DataKinds {
+                    cookies: true,
+                    cache: true,
+                    site_storage: true,
+                    ..Default::default()
+                },
+                false,
+                move |result| {
+                    if let Ok(mut slot) = slot.lock() {
+                        *slot = Some(result);
+                    }
+                },
+            );
+            test.clear_phase = 3;
+            Poll::Pending
+        }
+        // The engine has answered for every store.
+        3 => {
+            let Some(result) = test
+                .clear_result
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take())
+            else {
+                return Poll::Pending;
+            };
+            let cleared = match result {
+                Ok(value) => value["stores_cleared"].as_u64().unwrap_or(0),
+                Err(err) => return Poll::Fail(format!("clearing failed: {}", err.message)),
+            };
+            if cleared != 2 {
+                return Poll::Fail(format!(
+                    "{cleared} store(s) were cleared; the main one and the proxy tab's were open"
+                ));
+            }
+            test.clear_phase = 4;
+            load_both(app);
+            Poll::Pending
+        }
+        // Third visit: nothing to send back.
+        _ => {
+            if main_plain + main_cookie < 3 || proxy_plain + proxy_cookie < 3 || !settled(app) {
+                return Poll::Pending;
+            }
+            let (main_before, proxy_before) = test.cookie_hits_before_clear;
+            if main_cookie != main_before || proxy_cookie != proxy_before {
+                return Poll::Fail(format!(
+                    "a cookie survived the clearing (main store: {} request(s) with it afterwards, proxy tab store: {})",
+                    main_cookie - main_before,
+                    proxy_cookie - proxy_before
+                ));
+            }
+            Poll::Pass(
+                "cookies kept in the main store and in the proxy tab's store were sent back before the clearing and by neither store after it"
+                    .into(),
+            )
+        }
+    }
+}
+
 /// The tab's proxy stops working: the tab must show an error, and the test
 /// server must not be contacted any other way.
 fn step_tab_proxy_down(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
@@ -1070,7 +1441,14 @@ fn step_session(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         app.save_session(false);
         app.core.db.flush();
     }
-    let expected = test.server.url("/page1");
+    // The session must hold what the first tab shows now.
+    let Some(expected) = test.first_tab.and_then(|id| {
+        app.windows
+            .values()
+            .find_map(|win| win.strip.get(id).map(|tab| tab.url.clone()))
+    }) else {
+        return Poll::Fail("the first tab is gone".into());
+    };
     let session = app
         .core
         .db

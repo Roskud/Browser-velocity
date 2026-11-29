@@ -116,6 +116,12 @@ impl From<crate::storage::Error> for CmdError {
     }
 }
 
+impl From<rusqlite::Error> for CmdError {
+    fn from(err: rusqlite::Error) -> Self {
+        CmdError::new("storage", err.to_string())
+    }
+}
+
 impl From<serde_json::Error> for CmdError {
     fn from(err: serde_json::Error) -> Self {
         CmdError::invalid(err.to_string())

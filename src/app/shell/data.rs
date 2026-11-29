@@ -1,0 +1,402 @@
+//! Browsing data held by the web engine, across the stores of a profile.
+//!
+//! A profile keeps cookies, cache and site storage in one main store (the
+//! `default` network context) and in one separate store per proxy that tabs
+//! were bound to (`proxy:<id>`). Each store is a WebView2 user data folder.
+//!
+//! The engine can clear a store only while it has it open, kind by kind. A
+//! store that no tab uses cannot be opened just to be cleared, so it is
+//! removed as a whole - and only when that was asked for.
+
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    rc::Rc,
+    time::{Duration, Instant},
+};
+
+use serde_json::json;
+use tao::window::WindowId;
+
+use super::{state::Responder, App, Core};
+use crate::{
+    browser::window::BrowserWindow,
+    tabs::DEFAULT_CONTEXT,
+    ui::ipc::{CmdError, CmdResult},
+    webview::host::{ContentView, DataKinds},
+};
+
+/// Longest the browser waits for the engine while it is closing.
+const EXIT_CLEAR_BUDGET: Duration = Duration::from_secs(4);
+
+fn context_of(proxy_id: i64) -> String {
+    format!("proxy:{proxy_id}")
+}
+
+/// Removes store folders. Returns how many are gone and how many could not
+/// be removed (typically because the engine still has files open).
+pub fn remove_folders(folders: &[PathBuf]) -> (usize, usize) {
+    let (mut removed, mut failed) = (0, 0);
+    for folder in folders {
+        match std::fs::remove_dir_all(folder) {
+            Ok(()) => removed += 1,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => removed += 1,
+            Err(err) => {
+                tracing::warn!(folder = %folder.display(), %err, "cannot remove a storage folder");
+                failed += 1;
+            }
+        }
+    }
+    (removed, failed)
+}
+
+/// Decides which separate stores are removed when the browser starts:
+/// those whose proxy no longer exists, and all of them when cookies are to
+/// be cleared on exit (a store that was not open at exit could not be
+/// cleared then).
+pub fn stores_to_sweep(
+    stores: Vec<(i64, PathBuf)>,
+    existing_proxies: &HashSet<i64>,
+    clear_cookies_on_exit: bool,
+) -> Vec<PathBuf> {
+    stores
+        .into_iter()
+        .filter(|(id, _)| clear_cookies_on_exit || !existing_proxies.contains(id))
+        .map(|(_, folder)| folder)
+        .collect()
+}
+
+impl Core {
+    /// Separate stores of proxy-bound tabs that no open tab uses right now.
+    pub fn unused_proxy_stores(&self) -> Vec<(i64, PathBuf)> {
+        self.profile_paths
+            .proxy_stores()
+            .into_iter()
+            .filter(|(id, _)| {
+                self.contexts
+                    .get(&context_of(*id))
+                    .is_none_or(|context| context.live_views() == 0)
+            })
+            .collect()
+    }
+
+    /// How many separate stores have open tabs.
+    pub fn open_proxy_stores(&self) -> usize {
+        self.contexts
+            .values()
+            .filter(|context| context.name != DEFAULT_CONTEXT && context.live_views() > 0)
+            .count()
+    }
+
+    /// Forgets the idle network contexts of these stores and returns their
+    /// folders, ready to be removed. A store with open tabs is left alone:
+    /// its folder is in use.
+    fn release_proxy_stores(&mut self, stores: Vec<(i64, PathBuf)>) -> Vec<PathBuf> {
+        stores
+            .into_iter()
+            .filter_map(|(id, folder)| {
+                let name = context_of(id);
+                if self
+                    .contexts
+                    .get(&name)
+                    .is_some_and(|context| context.live_views() > 0)
+                {
+                    return None;
+                }
+                // Dropping the context lets go of its engine environment; a
+                // later tab for this proxy starts a fresh one.
+                self.contexts.remove(&name);
+                Some(folder)
+            })
+            .collect()
+    }
+
+    /// Removes the separate storage of proxies that were deleted. A store
+    /// that still has open tabs stays until the next start, when
+    /// [`Core::sweep_proxy_stores`] removes it; the proxy's id is never given
+    /// to another proxy, so nothing can pick the store up in between.
+    pub fn remove_proxy_stores(&mut self, ids: &[i64]) {
+        let stores = self
+            .profile_paths
+            .proxy_stores()
+            .into_iter()
+            .filter(|(id, _)| ids.contains(id))
+            .collect();
+        let folders = self.release_proxy_stores(stores);
+        if !folders.is_empty() {
+            std::thread::spawn(move || {
+                remove_folders(&folders);
+            });
+        }
+    }
+
+    /// Start-up housekeeping of the separate stores (see
+    /// [`stores_to_sweep`]). Runs before any tab exists, off the UI thread.
+    pub fn sweep_proxy_stores(&self) {
+        let stores = self.profile_paths.proxy_stores();
+        if stores.is_empty() {
+            return;
+        }
+        let existing: HashSet<i64> = self
+            .proxy
+            .profiles()
+            .iter()
+            .map(|profile| profile.id)
+            .collect();
+        let folders = stores_to_sweep(stores, &existing, self.settings.clear_on_exit.cookies);
+        if folders.is_empty() {
+            return;
+        }
+        std::thread::spawn(move || {
+            let (removed, failed) = remove_folders(&folders);
+            tracing::info!(removed, failed, "removed unused proxy tab storage");
+        });
+    }
+}
+
+/// One view per separate store that has open tabs in a regular window. (A
+/// private window's views belong to the store's temporary private profile,
+/// not to the data that is kept.)
+fn views_of_open_stores(windows: &HashMap<WindowId, BrowserWindow>) -> Vec<&ContentView> {
+    let mut seen = HashSet::new();
+    let mut views = Vec::new();
+    for win in windows.values().filter(|win| !win.private) {
+        for (tab_id, view) in win.views() {
+            let Some(tab) = win.strip.get(*tab_id) else {
+                continue;
+            };
+            if tab.context != DEFAULT_CONTEXT && seen.insert(tab.context.clone()) {
+                views.push(view);
+            }
+        }
+    }
+    views
+}
+
+/// Collects the outcomes of several engine requests and runs `finish` once
+/// with the errors when the last one has answered.
+struct ClearJob {
+    left: usize,
+    errors: Vec<String>,
+    finish: Option<Box<dyn FnOnce(Vec<String>)>>,
+}
+
+impl ClearJob {
+    fn settle(job: &Rc<RefCell<ClearJob>>, result: Result<(), String>) {
+        let finished = {
+            let mut job = job.borrow_mut();
+            if let Err(err) = result {
+                job.errors.push(err);
+            }
+            job.left = job.left.saturating_sub(1);
+            if job.left == 0 {
+                job.finish
+                    .take()
+                    .map(|finish| (finish, std::mem::take(&mut job.errors)))
+            } else {
+                None
+            }
+        };
+        if let Some((finish, errors)) = finished {
+            finish(errors);
+        }
+    }
+}
+
+impl App {
+    /// Clears engine-held browsing data on behalf of `window`.
+    ///
+    /// `kinds` are cleared in every store that is open: the main one and
+    /// that of each proxy with open tabs. With `unused_stores`, the separate
+    /// stores no tab uses are removed as a whole. A private window only
+    /// clears its own temporary data.
+    pub fn clear_engine_data(
+        &mut self,
+        window: WindowId,
+        kinds: DataKinds,
+        unused_stores: bool,
+        responder: Responder,
+    ) {
+        self.clear_engine_data_then(window, kinds, unused_stores, move |result| {
+            responder.send(result)
+        });
+    }
+
+    /// [`App::clear_engine_data`] with the outcome handed to `done` (which
+    /// may run on another thread).
+    pub fn clear_engine_data_then(
+        &mut self,
+        window: WindowId,
+        kinds: DataKinds,
+        unused_stores: bool,
+        done: impl FnOnce(CmdResult) + Send + 'static,
+    ) {
+        let Some(origin) = self.windows.get(&window) else {
+            done(Err(CmdError::internal("the window is gone")));
+            return;
+        };
+        let private = origin.private;
+        let (folders, busy) = if unused_stores && !private {
+            let stores = self.core.unused_proxy_stores();
+            let wanted = stores.len();
+            let folders = self.core.release_proxy_stores(stores);
+            let busy = wanted - folders.len();
+            (folders, busy)
+        } else {
+            (Vec::new(), 0)
+        };
+        let views = if kinds.any() && !private {
+            views_of_open_stores(&self.windows)
+        } else {
+            Vec::new()
+        };
+        let stores_cleared = usize::from(kinds.any()) + views.len();
+        let finish = move |errors: Vec<String>| {
+            let answer = move |removed: usize, failed: usize| {
+                if errors.is_empty() {
+                    done(Ok(json!({
+                        "cleared": true,
+                        "stores_cleared": stores_cleared,
+                        "stores_removed": removed,
+                        "stores_failed": failed + busy,
+                    })));
+                } else {
+                    tracing::warn!(errors = ?errors, "clearing browsing data failed");
+                    done(Err(CmdError::new("clear_failed", errors.join("; "))));
+                }
+            };
+            if folders.is_empty() {
+                answer(0, 0);
+            } else {
+                // Removing a store can take a while; not on the UI thread.
+                std::thread::spawn(move || {
+                    let (removed, failed) = remove_folders(&folders);
+                    answer(removed, failed);
+                });
+            }
+        };
+        if stores_cleared == 0 {
+            finish(Vec::new());
+            return;
+        }
+        let job = Rc::new(RefCell::new(ClearJob {
+            left: stores_cleared,
+            errors: Vec::new(),
+            finish: Some(Box::new(finish)),
+        }));
+        let settle = |job: &Rc<RefCell<ClearJob>>| {
+            let job = job.clone();
+            move |result| ClearJob::settle(&job, result)
+        };
+        origin
+            .chrome_view()
+            .clear_browsing_data(kinds, settle(&job));
+        for view in views {
+            view.clear_browsing_data(kinds, settle(&job));
+        }
+    }
+}
+
+/// Clears cookies and/or the cache while the browser is closing, in every
+/// store that is open, and removes the separate stores that are not (they
+/// cannot be cleared kind by kind). Waits for the engine, briefly, because
+/// the windows are destroyed right after.
+pub fn clear_at_exit(
+    core: &mut Core,
+    windows: &HashMap<WindowId, BrowserWindow>,
+    cookies: bool,
+    cache: bool,
+) {
+    let kinds = DataKinds {
+        cookies,
+        cache,
+        site_storage: cookies,
+        ..DataKinds::default()
+    };
+    let deadline = Instant::now() + EXIT_CLEAR_BUDGET;
+    let left = || deadline.saturating_duration_since(Instant::now());
+    if let Some(win) = windows.values().find(|win| !win.private) {
+        win.chrome_view()
+            .clear_browsing_data_blocking(kinds, left());
+    }
+    for view in views_of_open_stores(windows) {
+        view.clear_browsing_data_blocking(kinds, left());
+    }
+    if cookies {
+        let stores = core.unused_proxy_stores();
+        let folders = core.release_proxy_stores(stores);
+        // Whatever cannot be removed now is removed when the browser starts.
+        remove_folders(&folders);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn start_up_sweep_removes_orphans_and_follows_the_exit_setting() {
+        let stores = || {
+            vec![
+                (3, PathBuf::from("proxy-3")),
+                (7, PathBuf::from("proxy-7")),
+                (9, PathBuf::from("proxy-9")),
+            ]
+        };
+        let existing: HashSet<i64> = [3, 9].into_iter().collect();
+        // Proxy 7 was deleted: its store goes, the others stay.
+        assert_eq!(
+            stores_to_sweep(stores(), &existing, false),
+            vec![PathBuf::from("proxy-7")]
+        );
+        // Cookies are cleared on exit: no separate store survives a restart.
+        assert_eq!(stores_to_sweep(stores(), &existing, true).len(), 3);
+        assert!(stores_to_sweep(Vec::new(), &existing, true).is_empty());
+    }
+
+    #[test]
+    fn removing_folders_counts_missing_ones_as_gone() {
+        let root = std::env::temp_dir().join(format!(
+            "velocity-data-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = root.join("proxy-5");
+        std::fs::create_dir_all(store.join("EBWebView").join("Default")).unwrap();
+        std::fs::write(
+            store.join("EBWebView").join("Default").join("Cookies"),
+            b"x",
+        )
+        .unwrap();
+        let missing = root.join("proxy-6");
+        assert_eq!(remove_folders(&[store.clone(), missing]), (2, 0));
+        assert!(!store.exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn clear_job_finishes_once_with_every_error() {
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let sink = seen.clone();
+        let job = Rc::new(RefCell::new(ClearJob {
+            left: 3,
+            errors: Vec::new(),
+            finish: Some(Box::new(move |errors| sink.borrow_mut().push(errors))),
+        }));
+        ClearJob::settle(&job, Ok(()));
+        ClearJob::settle(&job, Err("store b".into()));
+        assert!(
+            seen.borrow().is_empty(),
+            "not finished before the last answer"
+        );
+        ClearJob::settle(&job, Err("store c".into()));
+        // A late duplicate answer changes nothing.
+        ClearJob::settle(&job, Ok(()));
+        assert_eq!(
+            *seen.borrow(),
+            vec![vec!["store b".to_string(), "store c".to_string()]]
+        );
+    }
+}

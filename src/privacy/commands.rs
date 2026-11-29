@@ -1,10 +1,9 @@
 //! IPC commands of the privacy features.
 
-use std::collections::HashMap;
-
+use serde::Deserialize;
 use serde_json::{json, Value};
-use tao::window::WindowId;
 
+use super::{permissions, CUSTOM_RULES_KEY, SITE_PROTECTION_KEY};
 use crate::{
     app::shell::{state::Responder, Core},
     browser::{
@@ -12,44 +11,316 @@ use crate::{
         window::BrowserWindow,
     },
     navigation,
-    ui::ipc::CmdError,
+    proxy::config::ProxyMode,
+    ui::ipc::{args, CmdError},
+    webview::host::DataKinds,
 };
+
+/// How names are resolved for the default route, as a code the UI explains.
+fn dns_path(core: &Core) -> &'static str {
+    match core.settings.proxy_mode {
+        ProxyMode::Fixed | ProxyMode::Rotation if core.proxy.default_gateway_port().is_some() => {
+            "proxy"
+        }
+        ProxyMode::Fixed | ProxyMode::Rotation => "pending_restart",
+        ProxyMode::Pac => "pac",
+        ProxyMode::System => "system",
+        ProxyMode::Direct => "local",
+    }
+}
+
+fn valid_host(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._:".contains(&b))
+}
 
 pub fn handle(
     win: &mut BrowserWindow,
     core: &mut Core,
     _caller: &Caller,
     command: &str,
-    _raw: &Value,
-    _responder: Responder,
+    raw: &Value,
+    responder: Responder,
 ) -> Handled {
+    macro_rules! parse {
+        ($ty:ty) => {
+            match args::<$ty>(raw) {
+                Ok(value) => value,
+                Err(err) => return Some(Err(err)),
+            }
+        };
+    }
     match command {
         "privacy.site_state" => {
             let tab = win.strip.active();
             let url = tab.map(|t| t.url.clone()).unwrap_or_default();
             let display = navigation::display_url(&url);
+            let host = navigation::host_of(&url);
             Some(Ok(json!({
-                "host": navigation::host_of(&url),
+                "host": host,
                 "security": display.security,
-                "protection": core.settings.adblock_enabled,
+                "protection": core.filter.protects(&host),
                 "blocked": tab.map(|t| t.blocked).unwrap_or(0),
                 "tracking_level": core.settings.tracking_prevention,
                 "adblock_enabled": core.settings.adblock_enabled,
-                "route": core.route_for_host(&navigation::host_of(&url), tab).label,
+                "route": core.route_for_host(&host, tab).label,
             })))
+        }
+        "privacy.state" => {
+            let filter = core.filter.current();
+            let custom_rules = core.custom_rules.clone();
+            let blocked = core.metrics.counters();
+            let summary = json!({
+                "adblock_enabled": core.settings.adblock_enabled,
+                "tracking_prevention": core.settings.tracking_prevention,
+                "webrtc_policy": core.settings.webrtc_policy,
+                "block_notification_requests": core.settings.block_notification_requests,
+                "clear_on_exit": core.settings.clear_on_exit,
+                "filter": {
+                    "builtin": super::filter::BUILTIN_BLOCKLIST.len(),
+                    "total": filter.len(),
+                    "custom_rules": custom_rules,
+                    // Requests are intercepted by the WebView2 integration.
+                    "active": cfg!(windows),
+                },
+                "counters": blocked,
+                "diagnostics": {
+                    "proxy_mode": core.settings.proxy_mode,
+                    "kill_switch": core.settings.proxy_is_mandatory(),
+                    "dns": dns_path(core),
+                    "gateway": core.proxy.default_gateway_port().is_some(),
+                },
+                "private": win.private,
+                // Tabs bound to a proxy keep their data in a store of their
+                // own; "unused" are the stores no open tab uses.
+                "stores": {
+                    "open": core.open_proxy_stores(),
+                    "unused": core.unused_proxy_stores().len(),
+                },
+            });
+            core.db_reply(responder, move |conn| {
+                let mut summary = summary;
+                let sites: Vec<String> = conn
+                    .prepare(
+                        "SELECT host FROM site_settings WHERE key = ?1 AND value = 'off' ORDER BY host",
+                    )?
+                    .query_map([SITE_PROTECTION_KEY], |row| row.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
+                summary["sites_off"] = json!(sites);
+                summary["permissions"] = json!(permissions::list(conn)?);
+                Ok(summary)
+            });
+            None
+        }
+        "privacy.set_site_protection" => {
+            #[derive(Deserialize)]
+            struct Protect {
+                /// Defaults to the site of the active tab.
+                #[serde(default)]
+                host: Option<String>,
+                protect: bool,
+            }
+            let protect = parse!(Protect);
+            let host = protect.host.unwrap_or_else(|| {
+                win.strip
+                    .active()
+                    .map(|tab| navigation::host_of(&tab.url))
+                    .unwrap_or_default()
+            });
+            if !valid_host(&host) {
+                return Some(Err(CmdError::invalid("no site to change")));
+            }
+            core.filter.set_site_protection(&host, protect.protect);
+            win.mark_dirty();
+            let stored = host.clone();
+            core.db.execute("store site protection", move |conn| {
+                if protect.protect {
+                    conn.execute(
+                        "DELETE FROM site_settings WHERE host = ?1 AND key = ?2",
+                        rusqlite::params![stored, SITE_PROTECTION_KEY],
+                    )?;
+                } else {
+                    conn.execute(
+                        "INSERT INTO site_settings (host, key, value) VALUES (?1, ?2, 'off')
+                         ON CONFLICT(host, key) DO UPDATE SET value = 'off'",
+                        rusqlite::params![stored, SITE_PROTECTION_KEY],
+                    )?;
+                }
+                Ok(())
+            });
+            Some(Ok(json!({ "host": host, "protection": protect.protect })))
+        }
+        "privacy.set_rules" => {
+            #[derive(Deserialize)]
+            struct Rules {
+                text: String,
+            }
+            let rules = parse!(Rules);
+            if rules.text.len() > super::filter::MAX_LIST_BYTES {
+                return Some(Err(CmdError::new("too_large", "the list is too large")));
+            }
+            let before = core.filter.current();
+            let stats = core.filter.set_custom_rules(&rules.text);
+            core.custom_rules = rules.text.clone();
+            // Open tabs only watch the hosts that were listed when they were
+            // created; show them the new ones.
+            let added: Vec<String> = core
+                .filter
+                .current()
+                .blocked_domains()
+                .filter(|domain| !before.is_listed(domain))
+                .map(str::to_string)
+                .collect();
+            if !added.is_empty() {
+                core.queue(crate::app::shell::state::AppAction::FilterDomainsAdded(
+                    added,
+                ));
+            }
+            core.db.execute("store filter rules", move |conn| {
+                conn.execute(
+                    "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    rusqlite::params![CUSTOM_RULES_KEY, rules.text],
+                )?;
+                Ok(())
+            });
+            Some(Ok(json!({
+                "blocked": stats.blocked,
+                "allowed": stats.allowed,
+                "ignored": stats.ignored,
+                "total": core.filter.current().len(),
+            })))
+        }
+        "privacy.permission_remove" => {
+            #[derive(Deserialize)]
+            struct Remove {
+                origin: String,
+                #[serde(default)]
+                kind: Option<String>,
+            }
+            let remove = parse!(Remove);
+            core.forget_permission(&remove.origin, remove.kind.as_deref());
+            core.db_reply(responder, move |conn| {
+                match &remove.kind {
+                    Some(kind) => permissions::remove(conn, &remove.origin, kind)?,
+                    None => {
+                        permissions::remove_origin(conn, &remove.origin)?;
+                    }
+                }
+                Ok(Value::Null)
+            });
+            None
+        }
+        "privacy.clear_data" => {
+            #[derive(Deserialize, Default)]
+            #[serde(default)]
+            struct Clear {
+                history: bool,
+                downloads: bool,
+                /// Remove the separate stores of proxy tabs that are not
+                /// open (they cannot be cleared kind by kind).
+                proxy_stores: bool,
+                #[serde(flatten)]
+                engine: DataKinds,
+            }
+            let clear = parse!(Clear);
+            if clear.history {
+                core.metrics.clear_navigations();
+            }
+            let (history, downloads) = (clear.history, clear.downloads);
+            if downloads {
+                core.queue(crate::app::shell::state::AppAction::DownloadsChanged);
+            }
+            // The browser's own records first (off the UI thread), then the
+            // data the engine holds.
+            core.db.execute("clear browsing records", move |conn| {
+                if history {
+                    crate::history::clear(conn)?;
+                }
+                if downloads {
+                    crate::downloads::clear_finished(conn)?;
+                }
+                Ok(())
+            });
+            if !clear.engine.any() && !clear.proxy_stores {
+                return Some(Ok(json!({ "cleared": true })));
+            }
+            // The engine's data lives in several stores, possibly shown in
+            // other windows: the application clears them all.
+            let window = win.id();
+            let (kinds, stores) = (clear.engine, clear.proxy_stores);
+            core.post(move |app| app.clear_engine_data(window, kinds, stores, responder));
+            None
+        }
+        "privacy.clear_site" => {
+            #[derive(Deserialize, Default)]
+            #[serde(default)]
+            struct Site {
+                host: Option<String>,
+            }
+            let site = parse!(Site);
+            let active = win.strip.active_id();
+            let tab_url = win
+                .strip
+                .active()
+                .map(|tab| tab.url.clone())
+                .unwrap_or_default();
+            let host = site.host.unwrap_or_else(|| navigation::host_of(&tab_url));
+            if !valid_host(&host) {
+                return Some(Err(CmdError::invalid("no site to clear")));
+            }
+            // The cookies this site receives, and those of its subdomains,
+            // in the cookie store the active tab uses.
+            let Some(view) = active.and_then(|id| win.views.get(&id)) else {
+                return Some(Err(CmdError::invalid("the tab is not loaded")));
+            };
+            let mut removed = 0;
+            for cookie in view.cookies() {
+                if super::cookie_belongs_to_site(cookie.domain().unwrap_or(""), &host) {
+                    view.delete_cookie(&cookie);
+                    removed += 1;
+                }
+            }
+            // Other storage is kept per origin; the origin is the one of the
+            // page in the active tab, when that page is on this site.
+            let storage_cleared = url::Url::parse(&tab_url)
+                .ok()
+                .filter(|url| {
+                    matches!(url.scheme(), "http" | "https")
+                        && url
+                            .host_str()
+                            .is_some_and(|h| h.eq_ignore_ascii_case(&host))
+                })
+                .is_some_and(|url| view.clear_origin_storage(&url.origin().ascii_serialization()));
+            win.toast(
+                "info",
+                if storage_cleared {
+                    "toast.site_data_cleared"
+                } else {
+                    "toast.site_cookies_cleared"
+                },
+                json!({ "host": host, "cookies": removed }),
+            );
+            Some(Ok(json!({
+                "host": host,
+                "cookies_removed": removed,
+                "storage_cleared": storage_cleared,
+            })))
+        }
+        "privacy.check_direct" => {
+            // The address sites see without any proxy. Started only by an
+            // explicit click on the diagnostics page.
+            core.proxy.check_route(None, move |result| {
+                responder.send(serde_json::to_value(result).map_err(CmdError::internal));
+            });
+            None
         }
         _ => Some(Err(CmdError::new(
             "unknown_command",
             format!("no handler for '{command}'"),
         ))),
     }
-}
-
-/// Clears cookies and/or cache when the browser exits.
-pub fn clear_at_exit(
-    _core: &mut Core,
-    _windows: &HashMap<WindowId, BrowserWindow>,
-    _cookies: bool,
-    _cache: bool,
-) {
 }

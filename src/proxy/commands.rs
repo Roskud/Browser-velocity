@@ -216,9 +216,27 @@ pub fn handle(
                     return Some(Err(err));
                 }
             }
-            mutate(core, responder, move |conn, _| {
-                Ok(json!({ "deleted": store::delete(conn, &ids)? }))
-            })
+            // The separate storage of tabs bound to these proxies goes with
+            // them (once the rows are gone, and not while a tab still uses
+            // it: then it is removed at the next start).
+            let gone = ids.clone();
+            let vault = core.vault.clone();
+            core.db_then(
+                move |conn| {
+                    let deleted = store::delete(conn, &ids)?;
+                    Ok((deleted, service::load(conn, vault.as_ref())?))
+                },
+                move |app, result| match result {
+                    Ok((deleted, data)) => {
+                        app.core.proxy.set_data(data, &app.core.settings);
+                        app.core.remove_proxy_stores(&gone);
+                        app.proxy_configuration_changed();
+                        responder.send(Ok(json!({ "deleted": deleted })));
+                    }
+                    Err(err) => responder.send(Err(err.into())),
+                },
+            );
+            None
         }
         "proxy.set_favorite" => {
             #[derive(Deserialize)]

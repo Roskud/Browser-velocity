@@ -39,10 +39,11 @@ pub const GLOBAL_SCHEMA: Schema = Schema {
 };
 
 /// Schema of the per-profile database (`profiles/<id>/velocity.db`).
-pub const PROFILE_MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    name: "initial profile schema",
-    sql: r#"
+pub const PROFILE_MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "initial profile schema",
+        sql: r#"
 CREATE TABLE settings (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -183,7 +184,35 @@ CREATE TABLE filter_lists (
     license    TEXT NOT NULL DEFAULT ''
 );
 "#,
-}];
+    },
+    Migration {
+        version: 2,
+        name: "proxy ids are never reused",
+        // A proxy's id names the separate cookie store of the tabs bound to
+        // it. SQLite hands the highest rowid out again once its row is
+        // deleted, which would give a new proxy the cookies of a deleted
+        // one. From here on every id is explicit and higher than any id
+        // ever used; inserts that do not follow the rule are refused.
+        sql: r#"
+CREATE TABLE proxy_ids (
+    one  INTEGER PRIMARY KEY CHECK (one = 1),
+    last INTEGER NOT NULL
+);
+INSERT INTO proxy_ids (one, last) VALUES (1, COALESCE((SELECT MAX(id) FROM proxies), 0));
+
+CREATE TRIGGER proxies_ids_are_fresh BEFORE INSERT ON proxies
+WHEN NEW.id IS NULL OR NEW.id <= (SELECT last FROM proxy_ids)
+BEGIN
+    SELECT RAISE(ABORT, 'proxy ids are never reused');
+END;
+
+CREATE TRIGGER proxies_remember_id AFTER INSERT ON proxies
+BEGIN
+    UPDATE proxy_ids SET last = NEW.id WHERE NEW.id > last;
+END;
+"#,
+    },
+];
 
 /// Schema of the installation-wide database (`global.db`).
 pub const GLOBAL_MIGRATIONS: &[Migration] = &[Migration {
@@ -300,6 +329,38 @@ mod tests {
             )
             .unwrap();
         assert_eq!(roots, 2);
+    }
+
+    /// A database created before proxy ids became explicit keeps its
+    /// proxies, and the next id continues after the highest one in use.
+    #[test]
+    fn version_1_profile_database_upgrades() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        let first_only = Schema {
+            name: PROFILE_SCHEMA.name,
+            application_id: PROFILE_SCHEMA.application_id,
+            migrations: &PROFILE_MIGRATIONS[..1],
+        };
+        migrate(&mut conn, &first_only).unwrap();
+        assert_eq!(schema_version(&conn).unwrap(), 1);
+        for name in ["one", "two", "three"] {
+            conn.execute(
+                "INSERT INTO proxies (name, scheme, host, port, created_at, updated_at)
+                 VALUES (?1, 'http', 'p.example', 8080, 0, 0)",
+                [name],
+            )
+            .unwrap();
+        }
+        let applied = migrate(&mut conn, &PROFILE_SCHEMA).unwrap();
+        assert_eq!(applied as usize, PROFILE_MIGRATIONS.len() - 1);
+        let (count, last): (i64, i64) = conn
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM proxies), (SELECT last FROM proxy_ids)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((count, last), (3, 3));
     }
 
     #[test]

@@ -439,7 +439,7 @@ const views = {
     const site = await call("privacy.site_state");
     const toggle = h("input", { type: "checkbox", checked: !!site.protection, disabled: !site.host });
     toggle.addEventListener("change", () => {
-      send("privacy.set_site_protection", { host: site.host, enabled: toggle.checked });
+      send("privacy.set_site_protection", { host: site.host, protect: toggle.checked });
     });
     return h(
       "div.bubble",

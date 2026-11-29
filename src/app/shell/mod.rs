@@ -1,5 +1,6 @@
 //! The GUI application: event loop, windows, session handling, timers.
 
+pub mod data;
 mod diagnose;
 pub mod platform;
 mod selftest;
@@ -154,6 +155,7 @@ impl App {
             .as_ref()
             .and_then(|s| s.windows.first())
             .and_then(|w| w.placement);
+        self.clear_after_unclean_exit(last.as_ref().is_some_and(|s| !s.clean_exit));
 
         let mut opened = Vec::new();
         if restore_requested && !args.private {
@@ -388,6 +390,13 @@ impl App {
                     win.broadcast_page_event("downloads.changed", &json!({}));
                 }
             }
+            AppAction::FilterDomainsAdded(domains) => {
+                for win in self.windows.values() {
+                    for (_, view) in win.views() {
+                        view.watch_domains(&domains);
+                    }
+                }
+            }
             AppAction::ControlDownload { row, action } => {
                 for win in self.windows.values() {
                     let route = win
@@ -451,10 +460,23 @@ impl App {
         if keys.iter().any(|k| k == "language") {
             self.core.language = state::resolve_language(&self.core.settings.language);
         }
+        // The content filter and the engine's tracking prevention follow
+        // their settings at once; no restart is involved.
+        self.core
+            .filter
+            .set_enabled(self.core.settings.adblock_enabled);
+        let tracking = keys.iter().any(|k| k == "tracking_prevention");
         let config = self.core.ui_config();
         let dir = self.core.download_dir();
         for win in self.windows.values_mut() {
             win.mark_dirty();
+            if tracking {
+                // The level belongs to the profile, so one view per context
+                // is enough; setting it on each is simply idempotent.
+                for (_, view) in win.views() {
+                    view.set_tracking_prevention(self.core.settings.tracking_prevention);
+                }
+            }
             if appearance {
                 win.chrome_event("ui.config", &config);
                 win.overlay_event("ui.config", &config);
@@ -681,6 +703,37 @@ impl App {
             }
             session::save_closed_tabs(conn, &strip)
         });
+    }
+
+    /// "Clear on exit" does not run when the browser is killed or crashes.
+    /// The next start makes up for it: the browser's own records at once,
+    /// the engine's data before the first tab is created.
+    fn clear_after_unclean_exit(&mut self, unclean: bool) {
+        let clear = self.core.settings.clear_on_exit.clone();
+        if !unclean {
+            return;
+        }
+        if clear.history || clear.downloads {
+            self.core
+                .db
+                .execute("clear after an unclean exit", move |conn| {
+                    if clear.history {
+                        crate::history::clear(conn)?;
+                    }
+                    if clear.downloads {
+                        downloads::clear_finished(conn)?;
+                    }
+                    Ok(())
+                });
+        }
+        if clear.cookies || clear.cache {
+            self.core.pending_exit_clear = Some(crate::webview::host::DataKinds {
+                cookies: clear.cookies,
+                cache: clear.cache,
+                site_storage: clear.cookies,
+                ..Default::default()
+            });
+        }
     }
 
     /// Orderly shutdown: persist, then leave the event loop.
@@ -1012,6 +1065,7 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
         metrics,
     );
     core.start_services();
+    core.sweep_proxy_stores();
     let mut app = App::new(core, instance, last_session);
     app.open_startup_windows(&event_loop);
     if let Some(win) = app

@@ -1,1 +1,26 @@
 /* Styles specific to velocity://privacy */
+
+/* A boxed result of a leak check: label on the left, value on the right. */
+.diag-box {
+  display: grid;
+  gap: 6px;
+  margin: 10px 0;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-m);
+  background: var(--bg-1);
+}
+.diag-line {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 4px 18px;
+}
+.diag-line .mono {
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.page-privacy .textarea {
+  width: 100%;
+  margin-bottom: 10px;
+}

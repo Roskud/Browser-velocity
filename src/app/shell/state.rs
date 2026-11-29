@@ -71,6 +71,9 @@ pub enum AppAction {
     BookmarksChanged,
     /// Downloads changed: refresh download indicators.
     DownloadsChanged,
+    /// Hosts were added to the content filter: open views start watching
+    /// requests to them.
+    FilterDomainsAdded(Vec<String>),
     /// Pause, resume or cancel a running download (by database row).
     ControlDownload {
         row: i64,
@@ -115,10 +118,18 @@ pub struct Core {
     pub actions: Vec<AppAction>,
     /// Settings changed in a way that needs a restart to apply.
     pub restart_pending: bool,
+    /// Data that was to be cleared when the previous run exited, when that
+    /// run did not get to exit cleanly. Cleared before the first tab of this
+    /// run is created.
+    pub pending_exit_clear: Option<crate::webview::host::DataKinds>,
     /// Running downloads: row id -> (received, total) bytes.
     pub downloads_live: HashMap<i64, (i64, i64)>,
     /// Stored site permission decisions: (origin, kind) -> allow.
     pub permissions: HashMap<(String, String), bool>,
+    /// The content filter shared by every web view of the profile.
+    pub filter: Arc<crate::privacy::FilterShared>,
+    /// The user's own filter rules, as typed.
+    pub custom_rules: String,
 }
 
 /// Maximum number of favicons kept in memory.
@@ -164,8 +175,11 @@ impl Core {
             started: Instant::now(),
             actions: Vec::new(),
             restart_pending: false,
+            pending_exit_clear: None,
             downloads_live: HashMap::new(),
             permissions: HashMap::new(),
+            filter: Arc::new(crate::privacy::FilterShared::default()),
+            custom_rules: String::new(),
         }
     }
 
@@ -311,6 +325,8 @@ impl Core {
             dark: self.is_dark(),
             download_dir: self.download_dir(),
             block_notification_requests: self.settings.block_notification_requests,
+            filter: self.filter.clone(),
+            tracking: self.settings.tracking_prevention,
         }
     }
 
@@ -387,6 +403,12 @@ impl Core {
 
     pub fn queue(&mut self, action: AppAction) {
         self.actions.push(action);
+    }
+
+    /// Runs `task` on the UI thread with the whole application, after the
+    /// current event has been handled. For work a single window cannot do.
+    pub fn post(&self, task: impl FnOnce(&mut super::App) + Send + 'static) {
+        let _ = self.events.send_event(UserEvent::Task(Box::new(task)));
     }
 }
 
