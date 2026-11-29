@@ -68,8 +68,15 @@ def main() -> None:
         f"{len(rows)} crates. License expressions as declared by each crate:",
         "",
     ]
+    # Crates built from a modified copy in vendor/ rather than as published.
+    modified = [
+        "- `webview2-com` 0.39.1 is built from a copy in `vendor/webview2-com` with one change "
+        "(how it waits for WebView2); `vendor/webview2-com/VELOCITY.md` describes it, and the "
+        "copy keeps the crate's MIT license in `vendor/webview2-com/LICENSE`.",
+    ]
     for license, count in sorted(licenses.items(), key=lambda item: (-item[1], item[0])):
         out.append(f"- `{license}`: {count}")
+    out += ["", "Modified:", ""] + modified
     out += ["", "| Crate | Version | License | Source |", "| --- | --- | --- | --- |"]
     for name, version, license, repository in rows:
         out.append(f"| {name} | {version} | {license} | {repository} |")

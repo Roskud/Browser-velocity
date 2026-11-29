@@ -36,6 +36,10 @@ dependencies change.
 - `Unlicense OR MIT`: 1
 - `Zlib`: 1
 
+Modified:
+
+- `webview2-com` 0.39.1 is built from a copy in `vendor/webview2-com` with one change (how it waits for WebView2); `vendor/webview2-com/VELOCITY.md` describes it, and the copy keeps the crate's MIT license in `vendor/webview2-com/LICENSE`.
+
 | Crate | Version | License | Source |
 | --- | --- | --- | --- |
 | adler2 | 2.0.1 | 0BSD OR MIT OR Apache-2.0 | https://github.com/oyvindln/adler2 |
