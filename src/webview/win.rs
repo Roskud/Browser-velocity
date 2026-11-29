@@ -44,6 +44,7 @@ use super::{
 use crate::{
     browser::shortcuts::{self, KeyStroke},
     navigation::errors::web_error_status as status,
+    privacy::plan::{FilterOp, FilterPlan},
     security::url_policy::{decide_external, ExternalDecision},
 };
 
@@ -394,6 +395,7 @@ fn read_stream(stream: &IStream, limit: usize) -> Option<Vec<u8>> {
 pub struct ContentExtras {
     downloads: Rc<RefCell<HashMap<u64, ICoreWebView2DownloadOperation>>>,
     permissions: Rc<RefCell<HashMap<u64, PendingPermission>>>,
+    pub(super) filters: Rc<RequestFilters>,
 }
 
 struct PendingPermission {
@@ -497,6 +499,7 @@ pub fn attach_content(
     let extras = ContentExtras {
         downloads: Rc::new(RefCell::new(HashMap::new())),
         permissions: Rc::new(RefCell::new(HashMap::new())),
+        filters: Rc::new(RequestFilters::new(webview)),
     };
     // Individual features degrade independently: an older runtime that lacks
     // one interface must not cost the others.
@@ -515,6 +518,7 @@ pub fn attach_content(
     );
     log_failure("favicon", attach_favicon(webview, sink.clone()));
     let blocking_shared = shared.clone();
+    let shared_filter = shared.filter.clone();
     log_failure(
         "downloads",
         attach_downloads(webview, shared, sink.clone(), extras.downloads.clone()),
@@ -533,6 +537,7 @@ pub fn attach_content(
         "content filter",
         attach_blocking(webview, blocking_shared, sink.clone()),
     );
+    extras.filters.start(&shared_filter);
     log_failure(
         "tracking prevention",
         set_tracking_prevention(webview, settings.tracking),
@@ -1000,7 +1005,7 @@ fn attach_external(webview: &WebView, sink: ViewSink) -> WinResult<()> {
 }
 
 /// Above this many blocked domains, one catch-all request filter is used
-/// instead of four patterns per domain.
+/// instead of two patterns per domain.
 const MAX_DOMAIN_FILTERS: usize = 500;
 
 fn host_of_url(url: &str) -> String {
@@ -1010,53 +1015,120 @@ fn host_of_url(url: &str) -> String {
         .unwrap_or_default()
 }
 
-/// The request filters for a domain: the engine compares these wildcard
-/// strings with the whole request URI, so the host and its subdomains need a
-/// pattern each, and so do addresses with an explicit port.
-fn request_patterns(domain: &str) -> [String; 4] {
-    [
-        format!("*://{domain}/*"),
-        format!("*://{domain}:*"),
-        format!("*://*.{domain}/*"),
-        format!("*://*.{domain}:*"),
-    ]
+/// The request filters of one view: which wildcard patterns are registered
+/// with the engine, and which are still to come (see `privacy::plan` for
+/// why they are not all registered when the view is created).
+pub struct RequestFilters {
+    core: ICoreWebView2,
+    /// Covers requests made by workers too, where the runtime has it
+    /// (WebView2 119+); otherwise only requests made by documents are seen.
+    with_sources: Option<ICoreWebView2_22>,
+    plan: RefCell<FilterPlan>,
+    /// Time spent in calls into the engine, and when the first one began.
+    spent: Cell<Duration>,
+    began: Cell<Option<Instant>>,
 }
 
-/// Asks the engine to raise `WebResourceRequested` for requests to these
-/// domains. Patterns only select which requests are shown to the handler;
-/// whether a request is blocked is decided there, on the parsed host.
-pub fn watch_requests<'a>(
-    webview: &WebView,
-    domains: impl ExactSizeIterator<Item = &'a str>,
-) -> WinResult<()> {
-    let core = webview.webview();
-    // Requests made by workers are covered where the runtime can report them
-    // (WebView2 119+); otherwise only requests made by documents are.
-    let with_sources = core.cast::<ICoreWebView2_22>().ok();
-    let add = |pattern: &str| -> WinResult<()> {
-        let pattern = HSTRING::from(pattern);
-        // SAFETY: registering a request filter on a live WebView.
+impl RequestFilters {
+    fn new(webview: &WebView) -> RequestFilters {
+        let core = webview.webview();
+        RequestFilters {
+            with_sources: core.cast::<ICoreWebView2_22>().ok(),
+            core,
+            plan: RefCell::new(FilterPlan::default()),
+            spent: Cell::new(Duration::ZERO),
+            began: Cell::new(None),
+        }
+    }
+
+    fn apply_one(&self, op: &FilterOp) -> WinResult<()> {
+        let all = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL;
+        let sources = COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL;
+        // SAFETY: registering or removing a request filter on a live WebView.
         unsafe {
-            match &with_sources {
-                Some(core) => core.AddWebResourceRequestedFilterWithRequestSourceKinds(
-                    &pattern,
-                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
-                    COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
-                ),
-                None => core
-                    .AddWebResourceRequestedFilter(&pattern, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL),
+            match (op, &self.with_sources) {
+                (FilterOp::Add(pattern), Some(core)) => core
+                    .AddWebResourceRequestedFilterWithRequestSourceKinds(
+                        &HSTRING::from(pattern.as_str()),
+                        all,
+                        sources,
+                    ),
+                (FilterOp::Add(pattern), None) => self
+                    .core
+                    .AddWebResourceRequestedFilter(&HSTRING::from(pattern.as_str()), all),
+                (FilterOp::Remove(pattern), Some(core)) => core
+                    .RemoveWebResourceRequestedFilterWithRequestSourceKinds(
+                        &HSTRING::from(pattern.as_str()),
+                        all,
+                        sources,
+                    ),
+                (FilterOp::Remove(pattern), None) => self
+                    .core
+                    .RemoveWebResourceRequestedFilter(&HSTRING::from(pattern.as_str()), all),
             }
         }
-    };
-    if domains.len() > MAX_DOMAIN_FILTERS {
-        return add("*");
     }
-    for domain in domains {
-        for pattern in request_patterns(domain) {
-            add(&pattern)?;
+
+    fn apply(&self, ops: &[FilterOp]) {
+        if ops.is_empty() {
+            return;
+        }
+        let started = Instant::now();
+        if self.began.get().is_none() {
+            self.began.set(Some(started));
+        }
+        for op in ops {
+            log_failure("request filter", self.apply_one(op));
+        }
+        self.spent.set(self.spent.get() + started.elapsed());
+        let plan = self.plan.borrow();
+        if plan.is_settled() {
+            if let Some(began) = self.began.take() {
+                tracing::debug!(
+                    patterns = plan.registered(),
+                    sees_everything = plan.sees_everything(),
+                    calls_ms = self.spent.get().as_secs_f64() * 1000.0,
+                    over_ms = began.elapsed().as_millis() as u64,
+                    "request filters settled"
+                );
+                self.spent.set(Duration::ZERO);
+            }
         }
     }
-    Ok(())
+
+    /// Covers the current block list, unless that has been done or blocking
+    /// is switched off (then no request is shown to the browser at all).
+    pub fn start(&self, filter: &crate::privacy::FilterShared) {
+        if !filter.is_enabled() || self.plan.borrow().covers_anything() {
+            return;
+        }
+        let set = filter.current();
+        let domains: Vec<&str> = set.blocked_domains().collect();
+        let (plan, ops) = FilterPlan::new(domains.into_iter(), MAX_DOMAIN_FILTERS);
+        *self.plan.borrow_mut() = plan;
+        self.apply(&ops);
+    }
+
+    /// Hosts were added to the list.
+    pub fn watch(&self, domains: &[String]) {
+        let ops = self
+            .plan
+            .borrow_mut()
+            .add_domains(domains.iter().map(String::as_str));
+        self.apply(&ops);
+    }
+
+    /// Registers a further portion. Returns the number of calls made into
+    /// the engine.
+    pub fn pump(&self, budget: usize) -> usize {
+        let ops = self.plan.borrow_mut().next_ops(budget);
+        self.apply(&ops);
+        ops.len()
+    }
+
+    pub fn is_settled(&self) -> bool {
+        self.plan.borrow().is_settled()
+    }
 }
 
 /// Blocks requests to hosts on the filter list.
@@ -1072,9 +1144,6 @@ pub fn watch_requests<'a>(
 fn attach_blocking(webview: &WebView, shared: Rc<ContentShared>, sink: ViewSink) -> WinResult<()> {
     let core = webview.webview();
     let environment = webview.environment();
-    let set = shared.filter.current();
-    let domains: Vec<&str> = set.blocked_domains().collect();
-    watch_requests(webview, domains.into_iter())?;
     let mut token = 0i64;
     // SAFETY: registering event handlers on a live WebView.
     unsafe {

@@ -277,8 +277,13 @@ pub struct SelfTest {
     /// The stand-in upstream proxy of the proxy steps.
     proxy: Option<ProxyFixture>,
     blocking_tab: Option<TabId>,
+    /// Milliseconds a new tab took with the prepared view and without.
+    prepared_view_timing: (f64, f64),
     /// Progress of the content-filter step.
     blocking_phase: u8,
+    /// Whether the first check of that step ran before the per-host
+    /// filters were in place.
+    blocking_under_catch_all: bool,
     /// Progress of the clear-data step and the answer to its request.
     clear_phase: u8,
     clear_result: Arc<std::sync::Mutex<Option<crate::ui::ipc::CmdResult>>>,
@@ -409,6 +414,11 @@ impl SelfTest {
                     run: step_tabs,
                 },
                 Step {
+                    name: "new_tab_takes_the_prepared_view",
+                    timeout: second(40),
+                    run: step_prepared_view,
+                },
+                Step {
                     name: "popup_document",
                     timeout: second(20),
                     run: step_overlay,
@@ -470,7 +480,9 @@ impl SelfTest {
             finished: false,
             proxy: None,
             blocking_tab: None,
+            prepared_view_timing: (0.0, 0.0),
             blocking_phase: 0,
+            blocking_under_catch_all: false,
             clear_phase: 0,
             clear_result: Arc::new(std::sync::Mutex::new(None)),
             cookie_hits_before_clear: (0, 0),
@@ -819,6 +831,85 @@ fn step_tabs(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     Poll::Pending
 }
 
+/// A new tab takes the view that was prepared ahead of need; the one after
+/// it has to create its own. Both are timed (the part that blocks the
+/// window: from the command until the tab has its view and is shown).
+fn step_prepared_view(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    let core = &mut app.core;
+    let Some(win) = app.windows.values_mut().next() else {
+        return Poll::Fail("no window".into());
+    };
+    if first {
+        if !core.settings.preload_new_tab {
+            return Poll::Skip("preparing a view for the next tab is switched off".into());
+        }
+        win.prepare_spare_view(core);
+        if !win.has_spare_view() {
+            return Poll::Fail("no view could be prepared".into());
+        }
+        let before = core.metrics.counters();
+        test.tab_count = win.strip.len();
+
+        let started = Instant::now();
+        win.run_command(core, Command::NewTab);
+        let with_prepared = started.elapsed();
+        let middle = core.metrics.counters();
+        if middle.prepared_views_used != before.prepared_views_used + 1
+            || middle.webviews_created != before.webviews_created
+        {
+            return Poll::Fail("the new tab did not take the prepared view".into());
+        }
+        if win.has_spare_view() {
+            return Poll::Fail("the prepared view is still there after it was used".into());
+        }
+
+        let started = Instant::now();
+        win.run_command(core, Command::NewTab);
+        let with_created = started.elapsed();
+        let after = core.metrics.counters();
+        if after.webviews_created != middle.webviews_created + 1 {
+            return Poll::Fail("the second tab did not create a view of its own".into());
+        }
+        test.prepared_view_timing = (
+            with_prepared.as_secs_f64() * 1000.0,
+            with_created.as_secs_f64() * 1000.0,
+        );
+        return Poll::Pending;
+    }
+    // Both tabs must end up showing the new tab page.
+    let new_tabs: Vec<TabId> = win
+        .strip
+        .tabs()
+        .iter()
+        .map(|tab| tab.id)
+        .filter(|id| Some(*id) != test.first_tab)
+        .collect();
+    if win.strip.len() == test.tab_count + 2 {
+        let ready = new_tabs.iter().all(|id| {
+            win.strip
+                .get(*id)
+                .is_some_and(|tab| tab.url == "velocity://newtab" && !tab.loading)
+        });
+        if !ready {
+            return Poll::Pending;
+        }
+        for id in new_tabs {
+            win.close_tab(core, id);
+        }
+        if let Some(first_tab) = test.first_tab {
+            win.activate_tab(core, first_tab);
+        }
+        return Poll::Pending;
+    }
+    if win.strip.len() != test.tab_count {
+        return Poll::Pending;
+    }
+    let (prepared, created) = test.prepared_view_timing;
+    Poll::Pass(format!(
+        "a new tab had its view after {prepared:.1} ms with the prepared view, {created:.1} ms when one had to be created; both loaded the new tab page"
+    ))
+}
+
 fn step_overlay(_test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     let core = &mut app.core;
     let Some(win) = app.windows.values_mut().next() else {
@@ -960,8 +1051,11 @@ fn step_blocking(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         return Poll::Fail("no window".into());
     };
     if first {
-        // Listed before the tab's view exists: the view registers it.
+        // Listed before the tab's view exists: the view registers it. No
+        // prepared view: the tab gets a brand-new one, whose filters are
+        // still going in while the page loads.
         core.filter.set_custom_rules(BLOCKED_HOST);
+        win.drop_spare_view();
         let tab = win.open_tab(
             core,
             &test.server.url("/with-tracker"),
@@ -986,16 +1080,26 @@ fn step_blocking(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         core.filter.set_custom_rules("");
         Poll::Fail(detail)
     };
+    let view_settled = win.view(tab_id).is_some_and(|view| view.filters_settled());
+    let page_done = |test: &SelfTest, loads: usize| {
+        !loading && title == "Velocity Tracker Page" && test.server.requests_for("/ok") >= loads
+    };
+    let leaked = |test: &SelfTest| {
+        (
+            test.server.requests_for("/pixel"),
+            test.server.requests_for("/frame"),
+        )
+    };
     match test.blocking_phase {
         // An image and a frame from the listed host, an image from another
         // third party. The page has finished loading, so every resource has
-        // either been fetched or refused.
+        // either been fetched or refused. The view is brand new: this is
+        // normally still the catch-all filter at work.
         1 => {
-            if loading || title != "Velocity Tracker Page" || test.server.requests_for("/ok") == 0 {
+            if !page_done(test, 1) {
                 return Poll::Pending;
             }
-            let image = test.server.requests_for("/pixel");
-            let frame = test.server.requests_for("/frame");
+            let (image, frame) = leaked(test);
             if image > 0 || frame > 0 {
                 return fail(
                     win,
@@ -1012,6 +1116,34 @@ fn step_blocking(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                     format!("two requests did not arrive, but {blocked} were counted as blocked"),
                 );
             }
+            test.blocking_under_catch_all = !view_settled;
+            test.blocking_phase = 2;
+            Poll::Pending
+        }
+        // The same page again once the per-host filters have replaced the
+        // catch-all one - the state a view spends its life in.
+        2 => {
+            if !view_settled {
+                return Poll::Pending;
+            }
+            win.navigate_display(core, tab_id, &test.server.url("/with-tracker"), true, false);
+            test.blocking_phase = 3;
+            Poll::Pending
+        }
+        3 => {
+            if !page_done(test, 2) {
+                return Poll::Pending;
+            }
+            let (image, frame) = leaked(test);
+            if image > 0 || frame > 0 || blocked < 2 {
+                return fail(
+                    win,
+                    core,
+                    format!(
+                        "with the per-host filters in place the listed host was requested (image: {image}, frame: {frame}; counted as blocked: {blocked})"
+                    ),
+                );
+            }
             // Opening the listed host itself is the user's own choice.
             win.navigate_input(
                 core,
@@ -1019,10 +1151,10 @@ fn step_blocking(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                 &format!("http://{BLOCKED_HOST}:{port}/listed-page"),
                 false,
             );
-            test.blocking_phase = 2;
+            test.blocking_phase = 4;
             Poll::Pending
         }
-        2 => {
+        4 => {
             if loading || title != "Velocity Listed Page" {
                 return Poll::Pending;
             }
@@ -1040,12 +1172,12 @@ fn step_blocking(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             core.queue(super::state::AppAction::FilterDomainsAdded(vec![
                 LATE_HOST.to_string()
             ]));
-            test.blocking_phase = 3;
+            test.blocking_phase = 5;
             Poll::Pending
         }
-        3 => {
+        5 => {
             win.navigate_input(core, tab_id, &test.server.url("/with-late-rule"), false);
-            test.blocking_phase = 4;
+            test.blocking_phase = 6;
             Poll::Pending
         }
         _ => {
@@ -1067,7 +1199,12 @@ fn step_blocking(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                 ));
             }
             Poll::Pass(format!(
-                "{blocked} request(s) to listed hosts were not made (image, frame, and a host listed while the tab was open); the unlisted third party loaded; the listed host opened as a page"
+                "an image and a frame from a listed host were not requested, {} and again with per-host filters; nor was a host listed while the tab was open; the unlisted third party loaded; the listed host opened as a page",
+                if test.blocking_under_catch_all {
+                    "first under the catch-all filter of a new view"
+                } else {
+                    "first in a view whose filters were already in place"
+                }
             ))
         }
     }

@@ -53,6 +53,9 @@ struct Inner {
     blocked_requests: u64,
     /// Time spent creating WebViews (count, total ms, max ms).
     webview_creations: (u64, f64, f64),
+    /// Tabs that took a view prepared ahead of need, and the time handing
+    /// it over took (count, total ms).
+    prepared_views_used: (u64, f64),
 }
 
 /// Cheap, clonable handle to the process-wide metrics.
@@ -80,6 +83,7 @@ impl Metrics {
                 tabs_discarded: 0,
                 blocked_requests: 0,
                 webview_creations: (0, 0.0, 0.0),
+                prepared_views_used: (0, 0.0),
             })),
         }
     }
@@ -151,6 +155,14 @@ impl Metrics {
         });
     }
 
+    /// A tab got its view from the one prepared ahead of need.
+    pub fn record_prepared_view_used(&self, elapsed_ms: f64) {
+        self.with(|inner| {
+            inner.prepared_views_used.0 += 1;
+            inner.prepared_views_used.1 += elapsed_ms;
+        });
+    }
+
     pub fn count_tab_created(&self) {
         self.with(|inner| inner.tabs_created += 1);
     }
@@ -180,6 +192,12 @@ impl Metrics {
                 0.0
             },
             webview_create_max_ms: inner.webview_creations.2,
+            prepared_views_used: inner.prepared_views_used.0,
+            prepared_view_avg_ms: if inner.prepared_views_used.0 > 0 {
+                inner.prepared_views_used.1 / inner.prepared_views_used.0 as f64
+            } else {
+                0.0
+            },
         })
         .unwrap_or_default()
     }
@@ -194,6 +212,10 @@ pub struct Counters {
     pub webviews_created: u64,
     pub webview_create_avg_ms: f64,
     pub webview_create_max_ms: f64,
+    /// Tabs whose view had been prepared ahead of need.
+    pub prepared_views_used: u64,
+    /// Average time handing a prepared view to a tab took.
+    pub prepared_view_avg_ms: f64,
 }
 
 /// Memory and CPU of one process, as reported by the operating system.

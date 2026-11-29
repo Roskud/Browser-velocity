@@ -143,6 +143,10 @@ pub struct BrowserWindow {
     pub strip: TabStrip,
     pub(crate) views: HashMap<TabId, ContentView>,
     pub(super) view_tabs: HashMap<ViewId, TabId>,
+    /// A WebView created ahead of need, holding nothing but the engine's
+    /// initial empty document. The next tab that needs a view in the default
+    /// context takes it instead of waiting for a new one to be created.
+    spare: Option<ContentView>,
     /// Closed tabs whose WebView is kept until its downloads finish.
     detached: HashMap<ViewId, ContentView>,
     /// Bridge tokens of internal pages, per tab.
@@ -323,6 +327,7 @@ impl BrowserWindow {
             strip: TabStrip::new(),
             views: HashMap::new(),
             view_tabs: HashMap::new(),
+            spare: None,
             detached: HashMap::new(),
             page_tokens: HashMap::new(),
             nav: HashMap::new(),
@@ -477,10 +482,37 @@ impl BrowserWindow {
             tracing::error!(%err, context = %context_name, "cannot create network context");
             return false;
         }
-        let view_id = core.allocate_view_id();
-        let sink = core.sink(self.window.id(), view_id);
         let platform_url =
             (!display_url.is_empty()).then(|| core.to_platform_url(&display_url, self.private));
+        if !self.private && context_name == DEFAULT_CONTEXT {
+            if let Some(kinds) = core.pending_exit_clear.take() {
+                // Before any page of this run can be loaded with that data.
+                tracing::info!(
+                    ?kinds,
+                    "the previous run did not exit cleanly: clearing what it was to clear on exit"
+                );
+                self.spare = None;
+                self.chrome_view()
+                    .clear_browsing_data_blocking(kinds, std::time::Duration::from_secs(3));
+            }
+        }
+        let started = Instant::now();
+        // A view prepared ahead of need saves the creation of one.
+        if context_name == DEFAULT_CONTEXT {
+            if let Some(view) = self.spare.take() {
+                view.set_bounds(self.layout_now().content());
+                if let Some(url) = &platform_url {
+                    view.navigate(url);
+                }
+                core.metrics
+                    .record_prepared_view_used(started.elapsed().as_secs_f64() * 1000.0);
+                core.spare_wanted = true;
+                self.install_view(id, view, zoom, &display_url);
+                return true;
+            }
+        }
+        let view_id = core.allocate_view_id();
+        let sink = core.sink(self.window.id(), view_id);
         let spec = ContentSpec {
             id: view_id,
             url: platform_url,
@@ -490,18 +522,6 @@ impl BrowserWindow {
             flavor: core.flavor,
             settings: core.content_settings(),
         };
-        if !self.private && context_name == crate::tabs::DEFAULT_CONTEXT {
-            if let Some(kinds) = core.pending_exit_clear.take() {
-                // Before any page of this run can be loaded with that data.
-                tracing::info!(
-                    ?kinds,
-                    "the previous run did not exit cleanly: clearing what it was to clear on exit"
-                );
-                self.chrome_view()
-                    .clear_browsing_data_blocking(kinds, std::time::Duration::from_secs(3));
-            }
-        }
-        let started = Instant::now();
         let created = {
             let parent = self.parent();
             let Some(context) = core.contexts.get_mut(&context_name) else {
@@ -513,24 +533,8 @@ impl BrowserWindow {
         match created {
             Ok(view) => {
                 core.metrics.record_webview_creation(elapsed_ms);
-                if (zoom - 1.0).abs() > 0.005 {
-                    view.zoom(zoom);
-                }
-                self.views.insert(id, view);
-                self.view_tabs.insert(view_id, id);
-                let meta = self.nav.entry(id).or_default();
-                meta.started = Some(Instant::now());
-                meta.pending_url = Some(display_url.clone());
-                if let Some(tab) = self.strip.get_mut(id) {
-                    tab.state = TabState::Live;
-                    tab.loading = !display_url.is_empty();
-                }
-                // A popup opened earlier must stay above the new WebView.
-                if let (Some(overlay), Some(open)) = (&self.overlay, &self.overlay_open) {
-                    if open.shown {
-                        overlay.raise();
-                    }
-                }
+                core.filter_work = true;
+                self.install_view(id, view, zoom, &display_url);
                 true
             }
             Err(err) => {
@@ -542,6 +546,99 @@ impl BrowserWindow {
                 false
             }
         }
+    }
+
+    /// Makes `view` the WebView of tab `id`.
+    fn install_view(&mut self, id: TabId, view: ContentView, zoom: f64, display_url: &str) {
+        if (zoom - 1.0).abs() > 0.005 {
+            view.zoom(zoom);
+        }
+        self.view_tabs.insert(view.id, id);
+        self.views.insert(id, view);
+        let meta = self.nav.entry(id).or_default();
+        meta.started = Some(Instant::now());
+        meta.pending_url = Some(display_url.to_string());
+        if let Some(tab) = self.strip.get_mut(id) {
+            tab.state = TabState::Live;
+            tab.loading = !display_url.is_empty();
+        }
+        // A popup opened earlier must stay above the new WebView.
+        if let (Some(overlay), Some(open)) = (&self.overlay, &self.overlay_open) {
+            if open.shown {
+                overlay.raise();
+            }
+        }
+    }
+
+    /// Creates the spare view when the setting asks for one and there is
+    /// none. Called while the window is idle; costs one WebView creation
+    /// then, so that the next new tab does not.
+    pub fn prepare_spare_view(&mut self, core: &mut Core) {
+        if self.spare.is_some()
+            || !core.settings.preload_new_tab
+            // Data that is still to be cleared must not be opened first.
+            || core.pending_exit_clear.is_some()
+            || core.ensure_context(DEFAULT_CONTEXT).is_err()
+        {
+            return;
+        }
+        let view_id = core.allocate_view_id();
+        let spec = ContentSpec {
+            id: view_id,
+            // No address: the view holds the engine's initial empty
+            // document, which the tab's first navigation replaces.
+            url: None,
+            bounds: self.layout_now().content(),
+            visible: false,
+            private: self.private,
+            flavor: core.flavor,
+            settings: core.content_settings(),
+        };
+        let sink = core.sink(self.window.id(), view_id);
+        let started = Instant::now();
+        let created = {
+            let parent = self.parent();
+            let Some(context) = core.contexts.get_mut(DEFAULT_CONTEXT) else {
+                return;
+            };
+            create_content_view(&parent, context, spec, sink)
+        };
+        match created {
+            Ok(view) => {
+                core.metrics
+                    .record_webview_creation(started.elapsed().as_secs_f64() * 1000.0);
+                core.filter_work = true;
+                self.spare = Some(view);
+            }
+            Err(err) => tracing::debug!(%err, "cannot prepare a spare view"),
+        }
+    }
+
+    /// Registers a further portion of the request filters of this window's
+    /// views with the engine: at most `budget` calls, the active tab first.
+    /// Returns the calls made and whether more remain.
+    pub fn pump_filters(&self, budget: usize) -> (usize, bool) {
+        let active = self.strip.active_id().and_then(|id| self.views.get(&id));
+        let others = self.views.values().chain(self.spare.iter());
+        let mut used = 0;
+        let mut more = false;
+        for view in active.into_iter().chain(others) {
+            if used < budget {
+                used += view.pump_filters(budget - used);
+            }
+            more |= !view.filters_settled();
+        }
+        (used, more)
+    }
+
+    /// Lets go of the spare view (settings it was created with changed, or
+    /// the window is not the one in use).
+    pub fn drop_spare_view(&mut self) {
+        self.spare = None;
+    }
+
+    pub fn has_spare_view(&self) -> bool {
+        self.spare.is_some()
     }
 
     /// Destroys a tab's WebView (keeping it alive only if it is downloading).

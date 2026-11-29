@@ -118,6 +118,11 @@ pub struct Core {
     pub actions: Vec<AppAction>,
     /// Settings changed in a way that needs a restart to apply.
     pub restart_pending: bool,
+    /// A view has request filters still to register with the engine.
+    pub filter_work: bool,
+    /// A window used its spare view (or lost it): prepare another one when
+    /// the application is idle.
+    pub spare_wanted: bool,
     /// Data that was to be cleared when the previous run exited, when that
     /// run did not get to exit cleanly. Cleared before the first tab of this
     /// run is created.
@@ -175,6 +180,8 @@ impl Core {
             started: Instant::now(),
             actions: Vec::new(),
             restart_pending: false,
+            filter_work: false,
+            spare_wanted: false,
             pending_exit_clear: None,
             downloads_live: HashMap::new(),
             permissions: HashMap::new(),

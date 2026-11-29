@@ -1008,17 +1008,46 @@ impl ContentView {
     }
 
     /// Makes requests to these (newly listed) domains visible to the content
-    /// filter of this view. Views register the list they are created with;
+    /// filter of this view. Views cover the list they are created with;
     /// this covers rules added while the view is open.
     pub fn watch_domains(&self, domains: &[String]) {
         #[cfg(windows)]
-        if let Err(err) =
-            super::win::watch_requests(&self.webview, domains.iter().map(String::as_str))
-        {
-            tracing::debug!(%err, "cannot register request filters");
-        }
+        self.win.filters.watch(domains);
         #[cfg(not(windows))]
         let _ = domains;
+    }
+
+    /// Covers the block list if the view has not done so yet (blocking was
+    /// switched off when it was created).
+    pub fn start_filters(&self) {
+        #[cfg(windows)]
+        self.win.filters.start(&self.shared.filter);
+    }
+
+    /// Registers a further portion of this view's request filters with the
+    /// engine. Returns the number of calls that took.
+    pub fn pump_filters(&self, budget: usize) -> usize {
+        #[cfg(windows)]
+        {
+            self.win.filters.pump(budget)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = budget;
+            0
+        }
+    }
+
+    /// Are all of this view's request filters in place?
+    pub fn filters_settled(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.win.filters.is_settled()
+        }
+        #[cfg(not(windows))]
+        {
+            true
+        }
     }
 
     /// Applies the engine's tracking prevention level to this view's profile.

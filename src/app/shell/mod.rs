@@ -74,6 +74,15 @@ const SESSION_SAVE_DELAY: Duration = Duration::from_millis(1500);
 const HOUSEKEEPING_INTERVAL: Duration = Duration::from_secs(30);
 /// Delay before the popup WebView is created in the background.
 const WARMUP_DELAY: Duration = Duration::from_millis(350);
+/// A spare WebView is prepared this long after the previous one was used,
+/// and this long after start-up, so that it never competes with a page that
+/// is being loaded right now.
+/// Request filters are registered with the engine in portions: this many
+/// calls (about a millisecond each) per turn, this far apart.
+const FILTER_CALLS_PER_TURN: usize = 16;
+const FILTER_TURN_GAP: Duration = Duration::from_millis(12);
+const SPARE_VIEW_DELAY: Duration = Duration::from_millis(800);
+const SPARE_VIEW_STARTUP_DELAY: Duration = Duration::from_millis(2500);
 
 pub struct App {
     pub core: Core,
@@ -85,6 +94,10 @@ pub struct App {
     session_save_due: Option<Instant>,
     next_housekeeping: Instant,
     warmup_due: Option<Instant>,
+    /// When to prepare the spare WebView of the window in use.
+    spare_due: Option<Instant>,
+    /// When to register the next portion of request filters.
+    filters_due: Option<Instant>,
     /// Session of the previous run, offered for restore after a crash.
     previous_session: Option<Session>,
     self_test: Option<selftest::SelfTest>,
@@ -101,6 +114,8 @@ impl App {
             session_save_due: None,
             next_housekeeping: Instant::now() + HOUSEKEEPING_INTERVAL,
             warmup_due: Some(Instant::now() + WARMUP_DELAY),
+            spare_due: Some(Instant::now() + SPARE_VIEW_STARTUP_DELAY),
+            filters_due: None,
             previous_session,
             self_test: None,
         }
@@ -232,7 +247,13 @@ impl App {
     fn on_window_event(&mut self, id: WindowId, event: WindowEvent<'_>) {
         match event {
             WindowEvent::CloseRequested => self.close_window(id, false),
-            WindowEvent::Focused(true) => self.touch_focus(id),
+            WindowEvent::Focused(true) => {
+                if self.current_window_id() != Some(id) {
+                    // The spare view follows the window in use.
+                    self.core.spare_wanted = true;
+                }
+                self.touch_focus(id)
+            }
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                 if let Some(win) = self.windows.get_mut(&id) {
                     win.dismiss_overlay(&mut self.core);
@@ -396,6 +417,8 @@ impl App {
                         view.watch_domains(&domains);
                     }
                 }
+                self.core.filter_work = true;
+                self.renew_spare_views();
             }
             AppAction::ControlDownload { row, action } => {
                 for win in self.windows.values() {
@@ -465,6 +488,15 @@ impl App {
         self.core
             .filter
             .set_enabled(self.core.settings.adblock_enabled);
+        if self.core.settings.adblock_enabled && keys.iter().any(|k| k == "adblock_enabled") {
+            // Views created while blocking was off never registered the list.
+            for win in self.windows.values() {
+                for (_, view) in win.views() {
+                    view.start_filters();
+                }
+            }
+            self.core.filter_work = true;
+        }
         let tracking = keys.iter().any(|k| k == "tracking_prevention");
         let config = self.core.ui_config();
         let dir = self.core.download_dir();
@@ -504,6 +536,7 @@ impl App {
         if keys.iter().any(|k| k.starts_with("proxy_")) {
             self.core.apply_proxy_settings();
         }
+        self.renew_spare_views();
     }
 
     /// Reloads the bookmarks bar and the "bookmarked" state of active tabs.
@@ -855,6 +888,31 @@ impl App {
             self.core.metrics.mark("warmup_done");
         }
 
+        if std::mem::take(&mut self.core.filter_work) && self.filters_due.is_none() {
+            self.filters_due = Some(now + FILTER_TURN_GAP);
+        }
+        if self.filters_due.is_some_and(|due| now >= due) {
+            self.filters_due = None;
+            let mut budget = FILTER_CALLS_PER_TURN;
+            let mut more = false;
+            for win in self.windows.values() {
+                let (used, left) = win.pump_filters(budget);
+                budget = budget.saturating_sub(used);
+                more |= left;
+            }
+            if more {
+                self.filters_due = Some(Instant::now() + FILTER_TURN_GAP);
+            }
+        }
+
+        if std::mem::take(&mut self.core.spare_wanted) && self.spare_due.is_none() {
+            self.spare_due = Some(now + SPARE_VIEW_DELAY);
+        }
+        if self.spare_due.is_some_and(|due| now >= due) {
+            self.spare_due = None;
+            self.prepare_spare_view();
+        }
+
         if now >= self.next_housekeeping {
             self.next_housekeeping = now + HOUSEKEEPING_INTERVAL;
             self.housekeeping();
@@ -879,6 +937,28 @@ impl App {
         self.process_actions(target);
     }
 
+    /// Keeps one spare WebView: in the window in use. Other windows give
+    /// theirs up, so the cost is one idle view for the whole application.
+    fn prepare_spare_view(&mut self) {
+        let current = self.current_window_id();
+        for (id, win) in self.windows.iter_mut() {
+            if Some(*id) == current {
+                win.prepare_spare_view(&mut self.core);
+            } else {
+                win.drop_spare_view();
+            }
+        }
+    }
+
+    /// Spare views carry the settings they were created with: when those
+    /// change, they are replaced.
+    fn renew_spare_views(&mut self) {
+        for win in self.windows.values_mut() {
+            win.drop_spare_view();
+        }
+        self.core.spare_wanted = true;
+    }
+
     /// Pushes pending state to the UI of every window. Cheap, and safe in
     /// any context: it only evaluates scripts.
     fn flush_windows(&mut self) {
@@ -900,6 +980,8 @@ impl App {
         for due in [
             self.session_save_due,
             self.warmup_due,
+            self.spare_due,
+            self.filters_due,
             self.core.next_deadline(),
             test_due,
         ]

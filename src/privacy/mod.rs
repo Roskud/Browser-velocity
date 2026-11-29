@@ -2,6 +2,7 @@
 
 pub mod filter;
 pub mod permissions;
+pub mod plan;
 
 #[cfg(shell)]
 pub mod commands;
