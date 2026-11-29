@@ -6,7 +6,7 @@
 
 import { call, send, on } from "../lib/bridge.js";
 import { h, icon, mount, favicon, debounce } from "../lib/dom.js";
-import { t, tn, localize, lang } from "../lib/i18n.js";
+import { t, tn, has, localize, lang } from "../lib/i18n.js";
 import { formatBytes, formatMs, relativeTime } from "../lib/format.js";
 import { applyUi } from "../lib/appearance.js";
 import { routeName, routeText } from "../lib/route.js";
@@ -30,6 +30,18 @@ function runCommand(name) {
 function openPage(url, disposition) {
   send("tabs.open", { url, disposition: disposition || "foreground" });
   close();
+}
+
+/**
+ * The words for a failed host call, by its code, as the pages put it (see
+ * errorText in lib/page.js). The host's own message is English, and can be
+ * an engine's or the system's: it goes to the console, never to the popup.
+ */
+function errorWords(error) {
+  const key = error && error.code ? `error.${error.code}` : "";
+  if (key && has(key)) return t(key);
+  console.warn("failed:", (error && error.code) || "", (error && error.message) || String(error));
+  return t("error.generic");
 }
 
 /**
@@ -84,32 +96,48 @@ function menu(items) {
   return h("div.menu", items.filter(Boolean).map(menuItem));
 }
 
-/** Arrow-key navigation over `.menu-item` / `.suggestion` rows. */
+/**
+ * Arrow-key navigation over `.menu-item` / `.suggestion` rows.
+ *
+ * The selected row is the one marked as such in the document, found again
+ * at each key: rows drawn anew (a folder of bookmarks entered, a list
+ * redrawn by the host) start again from the top, and Enter never picks a
+ * row that is no longer shown. With no rows at all (a menu replaced by an
+ * editor), the keys are left to the fields.
+ */
 function enableRowKeys(container, selector) {
-  let index = -1;
-  const rows = () => Array.from(container.querySelectorAll(selector)).filter((row) => !row.disabled);
-  const select = (next) => {
-    const list = rows();
-    if (list.length === 0) return;
-    index = (next + list.length) % list.length;
-    list.forEach((row, i) => row.classList.toggle("selected", i === index));
-    list[index].scrollIntoView({ block: "nearest" });
-  };
   const handler = (event) => {
-    if (event.key === "ArrowDown") {
+    if (!["ArrowDown", "ArrowUp", "Enter"].includes(event.key)) return;
+    const list = Array.from(container.querySelectorAll(selector)).filter((row) => !row.disabled);
+    if (list.length === 0) return;
+    const index = list.findIndex((row) => row.classList.contains("selected"));
+    if (event.key === "Enter") {
+      if (index < 0) return;
       event.preventDefault();
-      select(index + 1);
-    } else if (event.key === "ArrowUp") {
-      event.preventDefault();
-      select(index <= 0 ? rows().length - 1 : index - 1);
-    } else if (event.key === "Enter" && index >= 0) {
-      event.preventDefault();
-      rows()[index]?.click();
+      list[index].click();
+      return;
     }
+    event.preventDefault();
+    const next = event.key === "ArrowDown" ? (index + 1) % list.length : index <= 0 ? list.length - 1 : index - 1;
+    for (const row of container.querySelectorAll(`${selector}.selected`)) row.classList.remove("selected");
+    list[next].classList.add("selected");
+    list[next].scrollIntoView({ block: "nearest" });
   };
   window.addEventListener("keydown", handler);
   current.cleanup.push(() => window.removeEventListener("keydown", handler));
 }
+
+// The popups whose rows are menu rows, driven with the arrow keys: the menus
+// and the folders of bookmarks (the bar's folders and its chevron).
+const ROW_KEY_KINDS = new Set([
+  "main_menu",
+  "tab_menu",
+  "page_menu",
+  "bookmark_menu",
+  "bookmark_folder",
+  "extensions_menu",
+  "extension_menu",
+]);
 
 /** The bubble that renames a bookmark, moves it to a folder or removes it. */
 function bookmarkEditor(bookmark, folders, created) {
@@ -139,6 +167,8 @@ function bookmarkEditor(bookmark, folders, created) {
     name.focus();
     name.select();
   }, 0);
+  // The buttons have the size and the style of every other popup's: a plain
+  // bordered one for the removal, the filled one for what Enter does.
   return h(
     "div.bubble",
     h("div.bubble-title", icon("star", "filled"), t(created ? "bookmark.added" : "bookmark.edit")),
@@ -146,14 +176,15 @@ function bookmarkEditor(bookmark, folders, created) {
     h("div.field", h("label", { text: t("bookmark.folder") }), folder),
     h(
       "div.bubble-actions",
-      h("button.btn.ghost", {
+      h("button.btn.small", {
+        attrs: { "data-action": "remove" },
         text: t("bookmark.remove"),
         onclick: () => {
           send("bookmarks.remove", { id: bookmark.id });
           close();
         },
       }),
-      h("button.btn.primary", { text: t("common.done"), onclick: save })
+      h("button.btn.small.primary", { attrs: { "data-action": "done" }, text: t("common.done"), onclick: save })
     )
   );
 }
@@ -260,9 +291,9 @@ function extensionActions(item, { pin, remove, grouped }) {
     { icon: "pin", label: t(item.pinned ? "extmenu.unpin" : "extmenu.pin"), action: pin },
     { icon: "trash", label: t("extmenu.remove"), danger: true, action: remove },
   ];
-  // The extensions page has the icon it has in the main menu; the sliders
-  // stand for the extension's own options here.
-  const manage = { icon: "plug", label: t("extmenu.manage"), command: "open_extensions" };
+  // Every way to the extensions page has the puzzle of the toolbar's button;
+  // the sliders stand for the extension's own options here.
+  const manage = { icon: "puzzle", label: t("extmenu.manage"), command: "open_extensions" };
   if (!grouped) return [...pages, ...own, manage];
   return [...pages, pages.length ? "-" : null, ...own, "-", manage].filter(Boolean);
 }
@@ -302,7 +333,7 @@ const views = {
       { icon: "proxy", label: t("menu.proxy_manager"), command: "open_proxy_manager" },
       { icon: "shield", label: t("menu.privacy"), command: "open_privacy" },
       { icon: "user", label: t("menu.profiles"), command: "open_profiles" },
-      { icon: "plug", label: t("menu.extensions"), command: "open_extensions" },
+      { icon: "puzzle", label: t("menu.extensions"), command: "open_extensions" },
       "-",
       { icon: "search", label: t("menu.find"), hint: mod + "F", command: "find" },
       { icon: "globe", label: t("menu.translate"), command: "translate_page", disabled: !data.web_page },
@@ -330,6 +361,11 @@ const views = {
       send(cmd, { id: tab.id, ...args });
       close();
     };
+    // The host closes only unpinned tabs: "other tabs" and "tabs to the
+    // right" are offered when there is one to close.
+    const index = tabs.findIndex((candidate) => candidate.id === tab.id);
+    const othersToClose = tabs.some((other) => other.id !== tab.id && !other.pinned);
+    const rightToClose = tabs.slice(index + 1).some((other) => !other.pinned);
     const proxyState = await call("proxy.state").catch(() => ({ proxies: [] }));
     const proxyItems = (proxyState.proxies || []).slice(0, 12).map((proxy) => ({
       label: proxy.name,
@@ -361,8 +397,8 @@ const views = {
       ...proxyItems,
       "-",
       { icon: "close", label: t("tab.close"), hint: mod + "W", action: act("tabs.close") },
-      { label: t("tab.close_others"), action: act("tabs.close_others"), disabled: tabs.length < 2 },
-      { label: t("tab.close_right"), action: act("tabs.close_right") },
+      { label: t("tab.close_others"), action: act("tabs.close_others"), disabled: !othersToClose },
+      { label: t("tab.close_right"), action: act("tabs.close_right"), disabled: !rightToClose },
       "-",
       {
         icon: "history",
@@ -535,7 +571,7 @@ const views = {
         close();
       } catch (error) {
         note.classList.remove("hidden");
-        note.textContent = error.message;
+        note.textContent = errorWords(error);
         reportSize();
       }
     };
@@ -735,12 +771,38 @@ const views = {
         }
       }
     };
-    const button = (glyph, title, onclick) => h("button.icon-btn", { title, attrs: { "aria-label": title }, onclick }, icon(glyph));
+    // An answer that comes once this popup is gone changes nothing.
+    const mine = current;
+    // Takes a download that failed or was cancelled off the list, as the
+    // downloads page does (the file, if any, stays where it is). The row
+    // goes at once; the host's own refresh follows.
+    const remove = async (item) => {
+      let failure = null;
+      try {
+        await call("downloads.remove", { id: item.id });
+      } catch (error) {
+        failure = error;
+      }
+      if (current !== mine) return;
+      if (failure) {
+        notes.set(item.id, errorWords(failure));
+      } else {
+        items = items.filter((other) => other.id !== item.id);
+        notes.delete(item.id);
+      }
+      redraw();
+    };
+    const button = (glyph, title, onclick, action) =>
+      h("button.icon-btn", { title, attrs: { "aria-label": title, "data-action": action || null }, onclick }, icon(glyph));
     const row = (item) => {
       const name = item.path.split(/[\\/]/).pop() || item.path;
       const running = item.state === "in_progress";
       const paused = item.state === "paused";
       const done = item.state === "completed";
+      // Failed or cancelled. The engine keeps no way to go on with such a
+      // download (one it can resume is reported as paused, with its
+      // "Resume"), so it can only be taken off the list.
+      const ended = item.state === "interrupted" || item.state === "cancelled";
       const known = item.total_bytes > 0;
       const note = notes.get(item.id);
       // Only a finished file that can run programs carries a warning sign,
@@ -780,7 +842,8 @@ const views = {
         paused ? button("play", t("dl.resume"), () => send("downloads.resume", { id: item.id })) : null,
         running || paused ? button("close", t("downloads.cancel"), () => send("downloads.cancel", { id: item.id })) : null,
         done ? button("external", t("downloads.open"), () => open(item, false)) : null,
-        done ? button("folder", t("downloads.show"), () => call("downloads.show", { id: item.id }).catch(failed(item))) : null
+        done ? button("folder", t("downloads.show"), () => call("downloads.show", { id: item.id }).catch(failed(item))) : null,
+        ended ? button("close", t("dl.remove"), () => remove(item), "remove") : null
       );
       if (asking !== item.id) return node;
       // Programs and scripts are opened only after an explicit yes.
@@ -830,15 +893,30 @@ const views = {
 
   async shield() {
     const site = await call("privacy.site_state");
-    const title = h("div.bubble-title", icon("shield-check"), t("shield.title"));
+    // The shield of the title is the toolbar's: checked while the page is
+    // protected - blocking on, and not switched off for its site. A page of
+    // the browser's own has no site and follows the global switch.
+    const shieldOf = (on) => icon(on ? "shield-check" : "shield");
+    const title = h("div.bubble-title", shieldOf(site.host ? !!site.protection : !!site.adblock_enabled), t("shield.title"));
     const privacy = h("button.btn.small", { text: t("shield.open_privacy"), onclick: () => openPage("velocity://privacy") });
     if (!site.host) {
       // One of the browser's own pages: nothing to protect here.
       return h("div.bubble", title, h("div.bubble-note", { text: t("shield.no_site") }), h("div.bubble-actions", privacy));
     }
-    const toggle = h("input", { type: "checkbox", checked: !!site.protection });
+    // With blocking off everywhere, the switch of one site would change
+    // nothing: it stays off, and the row below says why.
+    const toggle = h("input", { type: "checkbox", checked: !!site.protection, disabled: !site.adblock_enabled });
+    const adblock = h("dd");
+    const show = () => {
+      title.firstChild.replaceWith(shieldOf(!!site.protection));
+      adblock.textContent = t(!site.adblock_enabled ? "common.off" : site.protection ? "common.on" : "shield.adblock_off_here");
+    };
+    show();
     toggle.addEventListener("change", () => {
       send("privacy.set_site_protection", { host: site.host, protect: toggle.checked });
+      site.protection = toggle.checked && !!site.adblock_enabled;
+      show();
+      reportSize();
     });
     return h(
       "div.bubble",
@@ -856,7 +934,7 @@ const views = {
         h("dt", { text: t("shield.tracking") }),
         h("dd", { text: t("tracking." + (site.tracking_level || "balanced")) }),
         h("dt", { text: t("shield.adblock") }),
-        h("dd", { text: t(site.adblock_enabled ? "common.on" : "common.off") })
+        adblock
       ),
       h(
         "div.bubble-actions",
@@ -941,6 +1019,7 @@ const views = {
     const notes = h("div.ext-notes");
     const list = h("div.ext-list");
     const pins = new Map(); // id -> its pin button, as drawn now
+    const problemsLogged = new Set(); // ids whose failure went to the console
 
     const showPin = (button, pinned) => {
       button.classList.toggle("active", pinned);
@@ -981,9 +1060,15 @@ const views = {
     };
     const row = (item) => {
       const name = item.name || item.id;
+      // Why it did not start is said in words; the engine's own message is
+      // English (and an error code) and goes to the console, once.
+      if (item.problem && !problemsLogged.has(item.id)) {
+        problemsLogged.add(item.id);
+        console.warn("extension did not start:", item.id, String(item.problem));
+      }
       // What clicking it does not do: open a window of its own, or start.
       const hint = item.problem
-        ? h("span.hint.problem", { text: t("extmenu.problem"), title: String(item.problem) })
+        ? h("span.hint.problem", { text: t("extmenu.problem"), title: t("ext.problem") })
         : !item.popup && !item.options
           ? h("span.hint", { text: t("extmenu.no_window") })
           : null;
@@ -1070,7 +1155,7 @@ const views = {
       notes,
       list,
       h("div.menu-sep"),
-      menuItem({ icon: "settings", label: t("extmenu.manage"), command: "open_extensions" }),
+      menuItem({ icon: "puzzle", label: t("extmenu.manage"), command: "open_extensions" }),
       menuItem({ icon: "external", label: t("extmenu.store"), action: () => openPage(STORE_URL, "foreground") })
     );
   },
@@ -1085,7 +1170,7 @@ const views = {
     const done = () => {
       if (current === mine) close();
     };
-    const manage = { icon: "plug", label: t("extmenu.manage"), command: "open_extensions" };
+    const manage = { icon: "puzzle", label: t("extmenu.manage"), command: "open_extensions" };
     if (!item) {
       // Removed or turned off meanwhile.
       return mount(box, extensionNote(data.state), h("div.empty", { text: t("extmenu.empty") }), menuItem("-"), menuItem(manage));
@@ -1269,7 +1354,7 @@ on("overlay.show", async (payload) => {
   }
   popup.classList.toggle("fill", !!current.fill);
   mount(popup, node);
-  if (!current.fill && payload.kind.endsWith("menu")) enableRowKeys(popup, ".menu-item");
+  if (!current.fill && ROW_KEY_KINDS.has(payload.kind)) enableRowKeys(popup, ".menu-item");
   reportSize();
 });
 

@@ -117,6 +117,59 @@ test("toolbar buttons open their popups with an anchor rectangle", async ({ page
   expect(omnibox.data.text).toBe("https://www.rust-lang.org/learn");
 });
 
+/** The paths of an icon of the set, and those drawn in `locator`. */
+const iconPaths = (page, name) =>
+  page.evaluate(async (glyph) => {
+    const { ICONS } = await import("/js/lib/icons.js");
+    const data = ICONS[glyph];
+    return Array.isArray(data) ? data : [data];
+  }, name);
+const drawnIcon = (locator) => locator.locator("svg.icon").first().locator("path").evaluateAll((nodes) => nodes.map((node) => node.getAttribute("d")));
+
+test("the shield follows whether the page in the tab is protected", async ({ page }) => {
+  const errors = await open(page);
+  const shield = page.locator("#btn-shield");
+  expect(await drawnIcon(shield)).toEqual(await iconPaths(page, "shield-check"));
+  // Switched off for the site (the host sends it per tab): the plain shield.
+  const next = JSON.parse(JSON.stringify(snapshot));
+  next.privacy = { protection: false };
+  await page.evaluate((state) => window.__mock.emit("state", state), next);
+  await expect.poll(() => drawnIcon(shield)).toEqual(await iconPaths(page, "shield"));
+  await expect(shield.locator(".count")).toHaveText("3");
+  expect(errors).toEqual([]);
+});
+
+test("the extensions page has the puzzle in its tab, as on the toolbar's button", async ({ page }) => {
+  const errors = await open(page);
+  const next = JSON.parse(JSON.stringify(snapshot));
+  next.tabs[3] = { ...next.tabs[3], title: "Extensions", url: "velocity://extensions", state: "live" };
+  await page.evaluate((state) => window.__mock.emit("state", state), next);
+  const tab = page.locator('.tab[data-id="4"] .tab-icon');
+  await expect.poll(() => drawnIcon(tab)).toEqual(await iconPaths(page, "puzzle"));
+  expect(errors).toEqual([]);
+});
+
+test("a bookmarked page has the filled star in the accent colour, as in its bubble", async ({ page }) => {
+  const errors = await open(page);
+  const next = JSON.parse(JSON.stringify(snapshot));
+  next.nav.bookmarked = true;
+  await page.evaluate((state) => window.__mock.emit("state", state), next);
+  const star = page.locator("#btn-star");
+  await expect(star).toHaveClass(/on/);
+  await expect(star.locator("svg.icon")).toHaveClass(/filled/);
+  const accent = await page.evaluate(() => {
+    const probe = document.createElement("span");
+    probe.style.color = "var(--accent)";
+    document.body.appendChild(probe);
+    const colour = getComputedStyle(probe).color;
+    probe.remove();
+    return colour;
+  });
+  // (The button's colour changes with a short transition.)
+  await expect(star).toHaveCSS("color", accent);
+  expect(errors).toEqual([]);
+});
+
 test("page titles and URLs are rendered as text, never as markup", async ({ page }) => {
   const hostile = '<img src=x onerror="window.__pwned = 1"><script>window.__pwned = 2</script>';
   const state = JSON.parse(JSON.stringify(snapshot));

@@ -151,6 +151,7 @@ function internalIcon(url) {
       privacy: "shield",
       performance: "zap",
       profiles: "user",
+      extensions: "puzzle",
       about: "info",
     }[page] || "globe"
   );

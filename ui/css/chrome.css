@@ -449,8 +449,10 @@ body.chrome {
   height: 26px;
   border-radius: 7px;
 }
+/* A bookmarked page: the filled star in the accent colour, as in the
+   bubble it opens (and as Edge does with its own accent). */
 .omni-btn.on {
-  color: var(--warn);
+  color: var(--accent);
 }
 .zoom-badge {
   height: 22px;

@@ -40,6 +40,13 @@ body.overlay {
   min-height: 0;
   overflow-y: auto;
 }
+/* Its rows, separators and headings keep their height: in a short window
+   the menu scrolls rather than squeezing them (a flex column shrinks its
+   items before it overflows). Only a list inside a menu that scrolls by
+   itself, as the extensions menu's, gives way (see .ext-list). */
+.menu > * {
+  flex: none;
+}
 .menu-item {
   display: flex;
   align-items: center;
@@ -94,9 +101,6 @@ body.overlay {
   max-width: min(360px, var(--max-w, 800px));
   min-height: 0;
   overflow-y: auto;
-}
-.bm-menu .menu-item {
-  flex: none;
 }
 .bm-menu .menu-item .label {
   white-space: nowrap;
@@ -258,6 +262,12 @@ body.overlay {
   min-width: min(320px, var(--inner-w));
   max-width: min(440px, var(--inner-w));
   padding: 14px;
+  /* In a window too short for all of it, the bubble keeps to the popup's
+     height: its list (of proxies, of downloads) gives way and scrolls, and
+     should that not be enough the bubble scrolls as a whole - it is never
+     cut off with its buttons out of reach. */
+  min-height: 0;
+  overflow-y: auto;
 }
 .bubble.wide {
   min-width: min(360px, var(--inner-w));
@@ -582,8 +592,8 @@ body.overlay {
 .ext-one {
   min-width: min(250px, var(--inner-w));
 }
-.ext-menu > *,
-.ext-one > *,
+/* The rows of the list and of an extension's actions keep their height too
+   (the menu's own children already do, see .menu > *). */
 .ext-list > *,
 .ext-more > * {
   flex: none;

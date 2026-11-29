@@ -1594,6 +1594,9 @@ impl BrowserWindow {
             .collect();
         let active = self.strip.active();
         let meta = active.and_then(|tab| self.nav.get(&tab.id));
+        // Whether the page in the active tab is protected: the shield
+        // follows the switch of its site, not only the global one.
+        let protection = page_protected(&core.filter, active.map_or("", |tab| tab.url.as_str()));
         let nav = match active {
             Some(tab) => {
                 let mut display = navigation::display_url(&tab.url);
@@ -1635,7 +1638,7 @@ impl BrowserWindow {
                 "show_home_button": core.settings.show_home_button,
             },
             "proxy": core.proxy_summary(active),
-            "privacy": { "protection": core.settings.adblock_enabled },
+            "privacy": { "protection": protection },
             "downloads": core.downloads_summary(),
             "profile": { "name": core.profile.name, "color": core.profile.color },
             "extensions": crate::extensions::toolbar::toolbar(
@@ -1927,9 +1930,12 @@ impl BrowserWindow {
                 "data": open.data,
                 "generation": open.generation,
                 "max_width": (size.0 - 12.0).max(200.0),
-                // All the room below the button - exactly what the popup
-                // will be given - so a tall menu scrolls only when the
-                // window itself is too short to hold it, and is never cut.
+                // The larger of the room below the anchor and the room
+                // above it - exactly what the popup will be given, on the
+                // side `popup_rect` then picks for the height it reports -
+                // so a tall menu scrolls only when the window itself is
+                // too short to hold it, is never cut, and a context menu
+                // opened low in the page is shown whole above the pointer.
                 "max_height": popup_room(size.1, open.anchor, open.align).max(160.0),
                 "anchor_width": anchor_width,
             }),
@@ -2283,6 +2289,18 @@ fn view_has_downloads(view: &ContentView) -> bool {
     view.has_active_downloads()
 }
 
+/// Is the page at `url` protected by the content filter? A web page is,
+/// unless blocking is off altogether or switched off for its site (the
+/// switch in the shield's popup). A page of the browser's own has no site:
+/// it says whether blocking is on at all.
+fn page_protected(filter: &crate::privacy::FilterShared, url: &str) -> bool {
+    if navigation::is_web_url(url) {
+        filter.protects(&navigation::host_of(url))
+    } else {
+        filter.is_enabled()
+    }
+}
+
 /// The look asked of the window frame; `None` leaves it to the system.
 #[cfg(windows)]
 fn frame_theme(theme: crate::settings::Theme) -> Option<tao::window::Theme> {
@@ -2311,4 +2329,35 @@ fn position_is_visible(window: &Window) -> bool {
             && position.y + 20 > origin.y
             && position.y < origin.y + size.height as i32 - 100
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::page_protected;
+    use crate::privacy::FilterShared;
+
+    #[test]
+    fn the_shield_follows_the_switch_of_the_site_in_the_tab() {
+        let filter = FilterShared::default();
+        assert!(page_protected(&filter, "https://www.rust-lang.org/learn"));
+        // Switched off for the site (and so for its subdomains): this page
+        // is not protected, another site still is.
+        filter.set_site_protection("rust-lang.org", false);
+        assert!(!page_protected(&filter, "https://www.rust-lang.org/learn"));
+        assert!(page_protected(&filter, "https://docs.rs/"));
+        // On again.
+        filter.set_site_protection("rust-lang.org", true);
+        assert!(page_protected(&filter, "https://www.rust-lang.org/learn"));
+    }
+
+    #[test]
+    fn a_page_without_a_site_follows_the_global_switch() {
+        let filter = FilterShared::default();
+        filter.set_site_protection("settings", false);
+        assert!(page_protected(&filter, "velocity://settings"));
+        assert!(page_protected(&filter, ""));
+        filter.set_enabled(false);
+        assert!(!page_protected(&filter, "velocity://settings"));
+        assert!(!page_protected(&filter, "https://docs.rs/"));
+    }
 }

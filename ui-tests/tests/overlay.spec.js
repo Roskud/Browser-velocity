@@ -16,6 +16,25 @@ async function openPopup(page, kind, data = {}, overrides = {}) {
   return errors;
 }
 
+/** The paths of an icon of the set, as `icon()` draws them. */
+function iconPaths(page, name) {
+  return page.evaluate(async (glyph) => {
+    const { ICONS } = await import("/js/lib/icons.js");
+    const data = ICONS[glyph];
+    return Array.isArray(data) ? data : [data];
+  }, name);
+}
+
+/** The paths of the first icon drawn in `locator`. */
+function drawnIcon(locator) {
+  return locator.locator("svg.icon").first().locator("path").evaluateAll((nodes) => nodes.map((node) => node.getAttribute("d")));
+}
+
+/** The dictionary of the interface's language, for words this file does not own. */
+function words(page, lang = "en") {
+  return page.evaluate(async (code) => (await import(`/i18n/${code}.js`)).default, lang);
+}
+
 test("main menu lists commands and reports its size", async ({ page }) => {
   const errors = await openPopup(page, "main_menu", { zoom: 1.1, show_bookmarks_bar: true, devtools: true, web_page: true });
   await expect(page.locator(".menu-item")).toHaveCount(18);
@@ -65,10 +84,122 @@ test("a menu taller than a short window scrolls instead of hiding its last items
   expect(errors).toEqual([]);
 });
 
+test("menus in a short window scroll instead of squeezing their rows", async ({ page }) => {
+  const errors = collectErrors(page);
+  // Twelve proxies make the tab menu long; a page menu as long as the
+  // engine's can be.
+  const proxies = Array.from({ length: 12 }, (_, index) => ({ ...defaults["proxy.state"].proxies[0], id: 100 + index, name: `Proxy ${index + 1}` }));
+  const pageItems = Array.from({ length: 16 }, (_, index) =>
+    index % 5 === 4
+      ? { kind: "separator", label: "", icon: "", hint: "", enabled: false, checked: null, id: null, custom: null }
+      : { kind: "item", label: `Entry ${index}`, icon: "dot", hint: "", enabled: true, checked: null, id: 100 + index, custom: null }
+  );
+  const cases = [
+    ["main_menu", { zoom: 1, show_bookmarks_bar: true, devtools: true, web_page: true }, 300],
+    ["tab_menu", { id: 2 }, 300],
+    ["page_menu", { request_id: 1, items: pageItems }, 200],
+    ["bookmark_menu", { id: 20 }, 160],
+    ["extension_menu", { state: extensionsMenu.state, item: extensionsMenu.items[2] }, 160],
+  ];
+  await installMockHost(page, { "proxy.state": { ...defaults["proxy.state"], proxies } });
+  await page.goto("/overlay.html?theme=dark&lang=ru");
+  await expect.poll(() => page.evaluate(() => window.__mock.count("overlay.ready"))).toBe(1);
+  for (const [kind, data, maxHeight] of cases) {
+    const before = await page.evaluate(() => window.__mock.count("overlay.resize"));
+    await page.evaluate(
+      ([kind, data, maxHeight]) => window.__mock.emit("overlay.show", { kind, data, generation: 9, max_width: 900, max_height: maxHeight, anchor_width: 0 }),
+      [kind, data, maxHeight]
+    );
+    await expect.poll(() => page.evaluate(() => window.__mock.count("overlay.resize"))).toBeGreaterThan(before);
+    const shape = await page.evaluate(() => {
+      const menu = document.querySelector("#popup > .menu");
+      const heights = (selector) => Array.from(menu.querySelectorAll(`:scope > ${selector}`)).map((node) => Math.round(node.getBoundingClientRect().height * 10) / 10);
+      return {
+        rows: heights(".menu-item"),
+        separators: heights(".menu-sep"),
+        zoom: heights(".menu-zoom"),
+        height: menu.getBoundingClientRect().height,
+        scrolls: menu.scrollHeight > menu.clientHeight + 1,
+      };
+    });
+    // Every row as tall as ever (30 px), every separator still there, and
+    // the menu scrolls within the room it was given.
+    expect(shape.rows.length, kind).toBeGreaterThan(3);
+    expect(shape.rows.filter((height) => height !== 30), kind).toEqual([]);
+    expect(shape.separators.filter((height) => height !== 1), kind).toEqual([]);
+    expect(shape.zoom.filter((height) => height !== 30), kind).toEqual([]);
+    expect(shape.height, kind).toBeLessThanOrEqual(maxHeight);
+    expect(shape.scrolls, kind).toBe(true);
+  }
+  expect(errors).toEqual([]);
+});
+
+test("a bubble taller than a short window keeps its buttons in reach: its list gives way and scrolls", async ({ page }) => {
+  const errors = collectErrors(page);
+  const proxies = Array.from({ length: 12 }, (_, index) => ({ ...defaults["proxy.state"].proxies[0], id: 100 + index, name: `Proxy ${index + 1}` }));
+  const proxyState = {
+    ...defaults["proxy.state"],
+    proxies,
+    site: { site: "rust-lang.org", host: "www.rust-lang.org", bound: false, rules_apply: true, rule: null },
+    page: { label: "Amsterdam SOCKS", proxied: true, status: "ok", via: "rule" },
+  };
+  const downloads = Array.from({ length: 8 }, (_, index) => ({ ...defaults["downloads.list"][1], id: 10 + index, path: `C:\\Users\\me\\Downloads\\file-${index}.pdf` }));
+  await installMockHost(page, { "proxy.state": proxyState, "downloads.list": downloads });
+  await page.goto("/overlay.html?theme=dark&lang=ru");
+  await expect.poll(() => page.evaluate(() => window.__mock.count("overlay.ready"))).toBe(1);
+  for (const [kind, list, maxHeight] of [
+    ["proxy", ".proxy-list", 420],
+    ["downloads", ".dl-list", 260],
+  ]) {
+    const before = await page.evaluate(() => window.__mock.count("overlay.resize"));
+    await page.evaluate(
+      ([kind, maxHeight]) => window.__mock.emit("overlay.show", { kind, data: {}, generation: 4, max_width: 900, max_height: maxHeight, anchor_width: 0 }),
+      [kind, maxHeight]
+    );
+    await expect.poll(() => page.evaluate(() => window.__mock.count("overlay.resize"))).toBeGreaterThan(before);
+    const size = await page.evaluate(() => window.__mock.last("overlay.resize"));
+    await page.setViewportSize({ width: size.width, height: size.height });
+    const shape = await page.evaluate((list) => {
+      const popup = document.getElementById("popup").getBoundingClientRect();
+      const actions = document.querySelector(".bubble > .bubble-actions").getBoundingClientRect();
+      const rows = document.querySelector(list);
+      return { popup: popup.bottom, actions: actions.bottom, listScrolls: rows.scrollHeight > rows.clientHeight + 1 };
+    }, list);
+    // The popup keeps to its room, the buttons at its foot are inside it,
+    // and the list scrolls in what is left.
+    expect(size.height, kind).toBeLessThanOrEqual(maxHeight);
+    expect(shape.actions, kind).toBeLessThanOrEqual(shape.popup);
+    expect(shape.listScrolls, kind).toBe(true);
+  }
+  expect(errors).toEqual([]);
+});
+
 test("the main menu leads to the extensions", async ({ page }) => {
   await openPopup(page, "main_menu", {});
   await page.locator(".menu-item", { hasText: "Extensions" }).click();
   expect(await page.evaluate(() => window.__mock.last("command.run"))).toEqual({ name: "open_extensions" });
+});
+
+test("every way to the extensions page has the puzzle of the toolbar's button", async ({ page }) => {
+  const errors = await openPopup(page, "main_menu", {});
+  const puzzle = await iconPaths(page, "puzzle");
+  const sliders = await iconPaths(page, "settings");
+  expect(await drawnIcon(page.locator(".menu-item", { hasText: "Extensions" }))).toEqual(puzzle);
+  // The sliders stay with the settings.
+  expect(await drawnIcon(page.locator(".menu-item", { hasText: "Settings" }))).toEqual(sliders);
+
+  // The menu of the puzzle button: its link at the foot, and the same link
+  // among an extension's actions, next to the extension's own options.
+  await openPopup(page, "extensions_menu", extensionsMenu);
+  expect(await drawnIcon(page.locator(".ext-menu > .menu-item", { hasText: "Manage extensions" }))).toEqual(puzzle);
+  await page.locator('.ext-row[data-extension="ddkjiahejlhfcafbddmgiahcphecmpfh"] [data-action="more"]').click();
+  expect(await drawnIcon(page.locator(".ext-more .menu-item", { hasText: "Manage extensions" }))).toEqual(puzzle);
+  expect(await drawnIcon(page.locator(".ext-more .menu-item", { hasText: "Options" }))).toEqual(sliders);
+
+  // The menu of a pinned extension.
+  await openPopup(page, "extension_menu", { state: extensionsMenu.state, item: extensionsMenu.items[2] });
+  expect(await drawnIcon(page.locator(".menu-item", { hasText: "Manage extensions" }))).toEqual(puzzle);
+  expect(errors).toEqual([]);
 });
 
 test("menus can be driven with the keyboard", async ({ page }) => {
@@ -203,6 +334,26 @@ test("proxy switcher explains when a restart is needed", async ({ page }) => {
   expect(await page.evaluate(() => window.__mock.count("app.restart"))).toBe(1);
 });
 
+test("the proxy switcher says what went wrong in the interface's words, never the host's", async ({ page }) => {
+  // A proxy another window has just deleted: the host's code has words.
+  const gone = { __error: { code: "not_found", message: "the proxy no longer exists" } };
+  const errors = await openPopup(page, "proxy", {}, { "proxy.activate": gone });
+  await page.locator(".proxy-option", { hasText: "Amsterdam SOCKS" }).click();
+  const note = page.locator(".bubble-note").last();
+  await expect(note).toHaveText((await words(page))["error.not_found"]);
+  expect(await page.evaluate(() => window.__mock.count("overlay.close"))).toBe(0);
+  expect(errors).toEqual([]);
+  // A code without words of its own: the general sentence, in Russian too.
+  const odd = { __error: { code: "invalid_argument", message: "not the name of a site" } };
+  await installMockHost(page, { "proxy.set_mode": odd });
+  await page.goto("/overlay.html?theme=dark&lang=ru");
+  await expect.poll(() => page.evaluate(() => window.__mock.count("overlay.ready"))).toBe(1);
+  await page.evaluate(() => window.__mock.emit("overlay.show", { kind: "proxy", data: {}, generation: 2, max_width: 900, max_height: 600, anchor_width: 0 }));
+  await page.locator(".proxy-option").first().click();
+  await expect(note).toHaveText((await words(page, "ru"))["error.generic"]);
+  await expect(page.locator("#popup")).not.toContainText("not the name of a site");
+});
+
 test("tab menu acts on the tab it was opened for", async ({ page }) => {
   await openPopup(page, "tab_menu", { id: 2 });
   await page.getByText("Duplicate").click();
@@ -213,6 +364,32 @@ test("tab menu can move a tab into a proxy container", async ({ page }) => {
   await openPopup(page, "tab_menu", { id: 2 });
   await page.locator(".menu-item", { hasText: "Amsterdam SOCKS" }).click();
   expect(await page.evaluate(() => window.__mock.last("tabs.set_proxy"))).toEqual({ id: 2, proxy_id: 8 });
+});
+
+test("the tab menu offers to close other tabs only when there are some it would close", async ({ page }) => {
+  const others = (page) => page.locator(".menu-item", { hasText: "Close other tabs" });
+  const right = (page) => page.locator(".menu-item", { hasText: "Close tabs to the right" });
+  // The last of four tabs: none to its right.
+  await openPopup(page, "tab_menu", { id: 4 });
+  await expect(right(page)).toBeDisabled();
+  await expect(others(page)).toBeEnabled();
+  // One in the middle: both.
+  await openPopup(page, "tab_menu", { id: 2 });
+  await expect(right(page)).toBeEnabled();
+  await expect(others(page)).toBeEnabled();
+  await right(page).click();
+  expect(await page.evaluate(() => window.__mock.last("tabs.close_right"))).toEqual({ id: 2 });
+  // Pinned tabs are never closed this way: with only pinned ones beside it,
+  // a tab has none to close...
+  const tabs = defaults["tabs.list"].tabs.slice(0, 3).map((tab) => ({ ...tab, pinned: tab.id !== 3 }));
+  const list = { "tabs.list": { ...defaults["tabs.list"], tabs } };
+  await openPopup(page, "tab_menu", { id: 3 }, list);
+  await expect(right(page)).toBeDisabled();
+  await expect(others(page)).toBeDisabled();
+  // ...while a pinned tab has the unpinned ones to close.
+  await openPopup(page, "tab_menu", { id: 1 }, list);
+  await expect(right(page)).toBeEnabled();
+  await expect(others(page)).toBeEnabled();
 });
 
 const PIXEL = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
@@ -253,6 +430,51 @@ test("the chevron of the bookmarks bar lists only what did not fit on the bar", 
   await openPopup(page, "bookmark_folder", { id: 1, skip: 1 });
   await expect(page.locator(".menu-item")).toHaveCount(1);
   await expect(page.locator(".menu-item .label")).toHaveText("Wiki");
+});
+
+test("a folder of bookmarks can be driven with the keyboard, also once a folder inside it is entered", async ({ page }) => {
+  const children = [
+    { id: 30, title: "Projects", url: null, is_folder: true, favicon: null },
+    { id: 20, title: "Tracker", url: "https://tracker.example/", is_folder: false, favicon: null },
+    { id: 21, title: "Wiki", url: "https://wiki.example/", is_folder: false, favicon: null },
+  ];
+  const errors = await openPopup(page, "bookmark_folder", { id: 11 }, { "bookmarks.children": children });
+  const selected = page.locator(".menu-item.selected .label");
+  await page.keyboard.press("ArrowDown");
+  await expect(selected).toHaveText("Projects");
+  await page.keyboard.press("ArrowDown");
+  await expect(selected).toHaveText("Tracker");
+  await page.keyboard.press("ArrowUp");
+  await expect(selected).toHaveText("Projects");
+  // Into the folder: its rows are new, and the arrows start from the top.
+  await page.keyboard.press("Enter");
+  expect(await page.evaluate(() => window.__mock.last("bookmarks.children"))).toEqual({ id: 30 });
+  await expect(page.locator(".bm-back")).toHaveText("Projects");
+  await expect(selected).toHaveCount(0);
+  await page.keyboard.press("ArrowDown");
+  await expect(selected).toHaveText("Projects"); // the row that leads back
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("ArrowDown");
+  await expect(selected).toHaveText("Tracker");
+  await page.keyboard.press("Enter");
+  expect(await page.evaluate(() => window.__mock.last("tabs.open"))).toEqual({ url: "https://tracker.example/", disposition: "current" });
+  // Up from the top goes round to the bottom, in the chevron's list too.
+  await openPopup(page, "bookmark_folder", { id: 1, skip: 1 });
+  await page.keyboard.press("ArrowUp");
+  await expect(selected).toHaveText("Wiki");
+  expect(errors).toEqual([]);
+});
+
+test("the arrows are left to the fields once a bookmark's menu turns into its editor", async ({ page }) => {
+  await openPopup(page, "bookmark_menu", { id: 20 });
+  await page.keyboard.press("ArrowDown");
+  await expect(page.locator(".menu-item.selected")).toHaveText("Open in new tab");
+  await page.getByText("Edit…").click();
+  const folder = page.locator(".bubble select.select");
+  await expect(folder).toHaveValue("11");
+  await folder.focus();
+  await page.keyboard.press("ArrowDown");
+  await expect(folder).toHaveValue("2");
 });
 
 test("a long folder of bookmarks scrolls inside the popup", async ({ page }) => {
@@ -314,6 +536,48 @@ test("bookmark bubble edits and removes the bookmark", async ({ page }) => {
   await page.locator(".bubble select").selectOption("11");
   await page.getByText("Done").click();
   expect(await page.evaluate(() => window.__mock.last("bookmarks.update"))).toEqual({ id: 55, title: "Rust", parent_id: 11 });
+});
+
+test("the bookmark bubble has the buttons of the other popups, and the star in the accent colour", async ({ page }) => {
+  const look = (locator) =>
+    locator.evaluate((node) => {
+      const style = getComputedStyle(node);
+      return {
+        height: node.getBoundingClientRect().height,
+        font: style.fontSize,
+        border: `${style.borderTopWidth} ${style.borderTopStyle} ${style.borderTopColor}`,
+        background: style.backgroundColor,
+      };
+    });
+  // A plain action of another popup, for comparison.
+  await openPopup(page, "downloads");
+  const plain = await look(page.locator(".bubble-actions .btn"));
+  const errors = await openPopup(page, "bookmark");
+  const remove = page.locator('.bubble-actions [data-action="remove"]');
+  const done = page.locator('.bubble-actions [data-action="done"]');
+  await expect(remove).toHaveText("Remove");
+  await expect(done).toHaveText("Done");
+  // The removal is a plain bordered button, like the others'; "Done" is the
+  // filled one, of the same size.
+  expect(await look(remove)).toEqual(plain);
+  await expect(done).toHaveClass(/primary/);
+  const filled = await look(done);
+  expect([filled.height, filled.font]).toEqual([plain.height, plain.font]);
+  // The star is filled, in the accent colour.
+  const star = page.locator(".bubble-title svg.icon");
+  await expect(star).toHaveClass(/filled/);
+  const colours = await star.evaluate((node) => {
+    const probe = document.createElement("span");
+    probe.style.color = "var(--accent)";
+    document.body.appendChild(probe);
+    const accent = getComputedStyle(probe).color;
+    probe.remove();
+    return [getComputedStyle(node).color, accent];
+  });
+  expect(colours[0]).toBe(colours[1]);
+  await done.click();
+  expect(await page.evaluate(() => window.__mock.last("bookmarks.update"))).toEqual({ id: 55, title: "Rust Programming Language", parent_id: 1 });
+  expect(errors).toEqual([]);
 });
 
 test("downloads popup lists transfers with progress", async ({ page }) => {
@@ -396,6 +660,36 @@ test("downloads popup closes once a file is opened", async ({ page }) => {
   await expect.poll(() => page.evaluate(() => window.__mock.count("overlay.close"))).toBe(1);
 });
 
+test("downloads popup takes a failed or cancelled download off the list", async ({ page }) => {
+  const cancelled = { ...DOWNLOADS[5], id: 7, path: "C:\\Users\\me\\Downloads\\photos.7z", state: "cancelled", received_bytes: 4096, ended_at: 2 };
+  const errors = await openPopup(page, "downloads", {}, { "downloads.list": [...DOWNLOADS, cancelled], "downloads.remove": null });
+  const rows = page.locator(".dl-item");
+  await expect(rows).toHaveCount(7);
+  // Only the failed and the cancelled ones; a running, paused or finished
+  // download has its own buttons.
+  const removable = await rows.evaluateAll((nodes) => nodes.filter((node) => node.querySelector('[data-action="remove"]')).map((node) => Number(node.dataset.id)));
+  expect(removable).toEqual([3, 4, 7]);
+  const remove = rows.nth(2).getByRole("button", { name: "Remove from list" });
+  await expect(remove).toHaveAttribute("title", "Remove from list");
+  // In line with the other rows' last buttons.
+  const rights = await page.locator(".dl-item .icon-btn:last-child").evaluateAll((nodes) => nodes.map((node) => Math.round(node.getBoundingClientRect().right)));
+  expect(new Set(rights).size).toBe(1);
+  // Taken off at once, and the popup is resized; it stays open.
+  const sizes = await page.evaluate(() => window.__mock.count("overlay.resize"));
+  await remove.click();
+  expect(await page.evaluate(() => window.__mock.last("downloads.remove"))).toEqual({ id: 3 });
+  await expect(rows).toHaveCount(6);
+  await expect(page.locator('.dl-item[data-id="3"]')).toHaveCount(0);
+  await expect.poll(() => page.evaluate(() => window.__mock.count("overlay.resize"))).toBeGreaterThan(sizes);
+  expect(await page.evaluate(() => window.__mock.count("overlay.close"))).toBe(0);
+  // A failure is said in the row, in words of the interface.
+  await page.evaluate(() => (window.__mock.fixtures["downloads.remove"] = { __error: { code: "invalid_argument", message: "the download is still running" } }));
+  await page.locator('.dl-item[data-id="7"]').getByRole("button", { name: "Remove from list" }).click();
+  await expect(page.locator('.dl-item[data-id="7"] .sub')).toHaveText((await words(page))["error.generic"]);
+  await expect(page.locator('.dl-item[data-id="7"] .sub')).toHaveClass(/failed/);
+  expect(errors).toEqual([]);
+});
+
 test("shield popup toggles protection for the site", async ({ page }) => {
   await openPopup(page, "shield");
   await expect(page.locator(".bubble")).toContainText("www.rust-lang.org");
@@ -410,6 +704,48 @@ test("shield popup clears the data of the current site only", async ({ page }) =
   await openPopup(page, "shield");
   await page.getByRole("button", { name: "Clear site data" }).click();
   expect(await page.evaluate(() => window.__mock.last("privacy.clear_site"))).toEqual({ host: "www.rust-lang.org" });
+});
+
+test("the shield says when blocking is off for the site, and follows its switch", async ({ page }) => {
+  const site = (changes) => ({ "privacy.site_state": { ...defaults["privacy.site_state"], ...changes } });
+  const errors = await openPopup(page, "shield", {}, site({ protection: false }));
+  const shield = await iconPaths(page, "shield");
+  const checked = await iconPaths(page, "shield-check");
+  const title = page.locator(".bubble-title");
+  const adblock = page.locator(".kv dd").last();
+  // Switched off for this site: the plain shield, as on the toolbar, and
+  // ad blocking is said to be off here.
+  await expect(page.locator(".switch input")).not.toBeChecked();
+  expect(await drawnIcon(title)).toEqual(shield);
+  await expect(adblock).toHaveText("Off on this site");
+  // Switched on: the checked shield, and on.
+  const sizes = await page.evaluate(() => window.__mock.count("overlay.resize"));
+  await page.locator(".switch").click();
+  expect(await page.evaluate(() => window.__mock.last("privacy.set_site_protection"))).toEqual({ host: "www.rust-lang.org", protect: true });
+  await expect(adblock).toHaveText("On");
+  expect(await drawnIcon(title)).toEqual(checked);
+  await expect.poll(() => page.evaluate(() => window.__mock.count("overlay.resize"))).toBeGreaterThan(sizes);
+  // And off again.
+  await page.locator(".switch").click();
+  await expect(adblock).toHaveText("Off on this site");
+  expect(await drawnIcon(title)).toEqual(shield);
+
+  // Blocking off everywhere: off, and the switch of one site cannot change that.
+  await openPopup(page, "shield", {}, site({ protection: false, adblock_enabled: false }));
+  await expect(adblock).toHaveText("Off");
+  await expect(page.locator(".switch input")).toBeDisabled();
+  expect(await drawnIcon(title)).toEqual(shield);
+  // A protected site: as before.
+  await openPopup(page, "shield");
+  await expect(adblock).toHaveText("On");
+  expect(await drawnIcon(title)).toEqual(checked);
+  // In Russian.
+  await installMockHost(page, site({ protection: false }));
+  await page.goto("/overlay.html?theme=light&lang=ru");
+  await expect.poll(() => page.evaluate(() => window.__mock.count("overlay.ready"))).toBe(1);
+  await page.evaluate(() => window.__mock.emit("overlay.show", { kind: "shield", data: {}, generation: 2, max_width: 900, max_height: 600, anchor_width: 0 }));
+  await expect(adblock).toHaveText("Выкл. на этом сайте");
+  expect(errors).toEqual([]);
 });
 
 test("page menu: the browser's entries and the engine's answer differently", async ({ page }) => {
@@ -1188,6 +1524,8 @@ test("the extension menus speak Russian", async ({ page }) => {
   await show("extensions_menu", { ...extensionsMenu, items: [problem], state: { ...EXT_STATE, held: true } });
   await expect(page.locator(".ext-note .text")).toHaveText("Расширения выключены, пока обязательный прокси ждёт перезапуска браузера.");
   await expect(page.locator(".ext-row .hint")).toHaveText("Не запустилось");
+  // Why, in Russian, not in the engine's English.
+  await expect(page.locator(".ext-row .hint")).toHaveAttribute("title", (await words(page, "ru"))["ext.problem"]);
   await show("extensions_menu", { ...extensionsMenu, items: [], state: { ...EXT_STATE, supported: false } });
   await expect(page.locator(".ext-note .text")).toHaveText("Расширения работают только в Windows.");
   await expect(page.locator(".ext-list .empty")).toHaveText("Нет включённых расширений");
@@ -1204,9 +1542,10 @@ test("what an extension calls itself is text in its menus, and only a data: pict
   const row = extRow(page, DARK_READER);
   await expect(row.locator(".label")).toHaveText(hostile);
   await expect(row.locator(".ext-open")).toHaveAttribute("title", hostile);
-  // The engine's own words about a failure are only in the tooltip.
+  // The engine's own words about a failure are never shown: the tooltip
+  // says why in words of the interface.
   await expect(row.locator(".hint")).toHaveText("Didn't start");
-  await expect(row.locator(".hint")).toHaveAttribute("title", hostile);
+  await expect(row.locator(".hint")).toHaveAttribute("title", (await words(page))["ext.problem"]);
   await expect(row.locator("img")).toHaveCount(0);
   await expect(row.locator(".favicon.letter")).toHaveText("<");
   await row.locator('[data-action="more"]').click();

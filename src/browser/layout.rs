@@ -104,7 +104,8 @@ const POPUP_MARGIN: f64 = 6.0;
 /// Space between a popup and the anchor it opens below.
 const POPUP_GAP: f64 = 4.0;
 
-/// Where the popup's top edge goes, before any move above the anchor.
+/// Where the popup's top edge goes when it opens below its anchor (or, for
+/// the address-bar palette, over it).
 fn popup_top(anchor: Rect, align: PopupAlign) -> f64 {
     match align {
         PopupAlign::Cover => anchor.y,
@@ -112,15 +113,35 @@ fn popup_top(anchor: Rect, align: PopupAlign) -> f64 {
     }
 }
 
-/// The height a popup at `anchor` can have where [`popup_rect`] puts it.
-/// The popup is told this before it lays itself out, so that one taller
-/// than the window allows scrolls instead of being cut off at the bottom.
-pub fn popup_room(window_height: f64, anchor: Rect, align: PopupAlign) -> f64 {
+/// The room below the anchor (from its top, for a palette that covers it).
+fn room_below(window_height: f64, anchor: Rect, align: PopupAlign) -> f64 {
     (window_height.max(0.0) - popup_top(anchor, align) - POPUP_MARGIN).max(0.0)
 }
 
+/// The room above the anchor. A palette that covers its anchor never moves
+/// above it.
+fn room_above(anchor: Rect, align: PopupAlign) -> f64 {
+    match align {
+        PopupAlign::Cover => 0.0,
+        _ => (anchor.y - POPUP_GAP - POPUP_MARGIN).max(0.0),
+    }
+}
+
+/// The height a popup at `anchor` can have: the larger of the room below
+/// the anchor and the room above it, as [`popup_rect`] opens a popup that
+/// does not fit below on the side with more room. The popup is told this
+/// before it lays itself out, so that one taller than the window allows
+/// scrolls instead of being cut off, and a context menu opened near the
+/// bottom of the window is laid out whole, to be shown above the point it
+/// was opened at, instead of squeezed into what is left below it.
+pub fn popup_room(window_height: f64, anchor: Rect, align: PopupAlign) -> f64 {
+    room_below(window_height, anchor, align).max(room_above(anchor, align))
+}
+
 /// Computes where a popup of `size` goes for an anchor rectangle, keeping it
-/// inside the window with a small margin.
+/// inside the window with a small margin: below the anchor when it fits
+/// there, else above it when it fits there, else on the side with more room,
+/// cut to that room (the popup was told it, so it scrolls).
 pub fn popup_rect(window: (f64, f64), anchor: Rect, size: (f64, f64), align: PopupAlign) -> Rect {
     const MARGIN: f64 = POPUP_MARGIN;
     const GAP: f64 = POPUP_GAP;
@@ -136,15 +157,19 @@ pub fn popup_rect(window: (f64, f64), anchor: Rect, size: (f64, f64), align: Pop
         MARGIN.min(window_width),
         (window_width - width - MARGIN).max(MARGIN.min(window_width)),
     );
-    let max_height = popup_room(window_height, anchor, align);
+    let below = room_below(window_height, anchor, align);
+    let above = room_above(anchor, align);
     let mut height = size.1.max(1.0);
-    if height > max_height {
-        // Not enough room below: move up if that helps, otherwise shrink.
-        let above = (anchor.y - GAP - MARGIN).max(0.0);
-        if align != PopupAlign::Cover && above > max_height && size.1 <= above {
-            y = anchor.y - GAP - size.1;
+    if height > below {
+        if height <= above {
+            // Whole, above the anchor.
+            y = anchor.y - GAP - height;
+        } else if above > below {
+            // Too tall for either side: the side with more room.
+            height = above.max(1.0);
+            y = anchor.y - GAP - height;
         } else {
-            height = max_height.max(1.0);
+            height = below.max(1.0);
         }
     }
     Rect::new(x.round(), y.max(0.0).round(), width.round(), height.round())
@@ -287,6 +312,68 @@ mod tests {
         // the margin.
         let button = Rect::new(1326.0, 46.0, 32.0, 32.0);
         assert_eq!(popup_room(720.0, button, PopupAlign::End), 632.0);
+    }
+
+    #[test]
+    fn a_context_menu_near_the_bottom_is_shown_whole_above_the_point() {
+        // A right click 100 px above the bottom of a 1366x768 window: 90 px
+        // are left below the point, 658 above it.
+        let window = (1366.0, 768.0);
+        let point = Rect::new(500.0, 668.0, 0.0, 0.0);
+        let room = popup_room(window.1, point, PopupAlign::Start);
+        // The menu is told the room above, so it lays itself out whole...
+        assert_eq!(room, 658.0);
+        // ...and a 270 px menu is shown whole, its bottom just above the
+        // point.
+        let rect = popup_rect(window, point, (373.0, 270.0), PopupAlign::Start);
+        assert_eq!(rect.height, 270.0);
+        assert_eq!(rect.bottom(), 664.0);
+        assert_eq!(rect.y, 394.0);
+    }
+
+    #[test]
+    fn a_context_menu_near_the_top_is_shown_below_the_point() {
+        let window = (1366.0, 768.0);
+        let point = Rect::new(500.0, 150.0, 0.0, 0.0);
+        // More room below (608) than above (140): that is the room.
+        assert_eq!(popup_room(window.1, point, PopupAlign::Start), 608.0);
+        let rect = popup_rect(window, point, (373.0, 270.0), PopupAlign::Start);
+        assert_eq!((rect.y, rect.height), (154.0, 270.0));
+        // A menu that fits below stays below even when it would fit above.
+        let point = Rect::new(500.0, 400.0, 0.0, 0.0);
+        let rect = popup_rect(window, point, (373.0, 270.0), PopupAlign::Start);
+        assert_eq!(rect.y, 404.0);
+    }
+
+    #[test]
+    fn a_popup_too_tall_for_either_side_takes_the_side_with_more_room() {
+        let window = (1366.0, 768.0);
+        // 258 px below the point, 490 above: shown above, cut to 490 px
+        // (the menu was told 490, so it scrolls).
+        let point = Rect::new(500.0, 500.0, 0.0, 0.0);
+        assert_eq!(popup_room(window.1, point, PopupAlign::Start), 490.0);
+        let rect = popup_rect(window, point, (373.0, 2000.0), PopupAlign::Start);
+        assert_eq!((rect.y, rect.height), (6.0, 490.0));
+        // 558 px below, 190 above: below, cut to 558 px.
+        let point = Rect::new(500.0, 200.0, 0.0, 0.0);
+        let rect = popup_rect(window, point, (373.0, 2000.0), PopupAlign::Start);
+        assert_eq!((rect.y, rect.height), (204.0, 558.0));
+    }
+
+    #[test]
+    fn toolbar_popups_and_the_palette_are_told_the_room_below() {
+        // Under a toolbar button there is far more room than above it: the
+        // same room as before, below.
+        let button = Rect::new(1326.0, 46.0, 32.0, 32.0);
+        assert_eq!(popup_room(720.0, button, PopupAlign::End), 632.0);
+        // The palette covers the address bar and never moves above it,
+        // wherever the bar is.
+        let bar = Rect::new(120.0, 46.0, 700.0, 32.0);
+        assert_eq!(popup_room(720.0, bar, PopupAlign::Cover), 668.0);
+        let low = Rect::new(120.0, 600.0, 700.0, 32.0);
+        assert_eq!(popup_room(720.0, low, PopupAlign::Cover), 114.0);
+        let rect = popup_rect((1366.0, 720.0), low, (700.0, 360.0), PopupAlign::Cover);
+        assert_eq!((rect.y, rect.height), (600.0, 114.0));
     }
 
     #[test]
