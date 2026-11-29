@@ -233,9 +233,16 @@ mod tests {
 
     #[test]
     fn explicit_override_wins() {
-        let paths = AppPaths::resolve(Some(Path::new("/custom/root"))).unwrap();
-        assert_eq!(paths.root(), Path::new("/custom/root"));
+        // An absolute path is used as given. (`/custom/root` would not do
+        // here: on Windows it is relative to the current drive.)
+        let absolute = std::env::temp_dir().join("velocity-custom-root");
+        assert!(absolute.is_absolute());
+        let paths = AppPaths::resolve(Some(&absolute)).unwrap();
+        assert_eq!(paths.root(), absolute.as_path());
+        // Anything else is anchored to the working directory, so the data
+        // root never silently moves when the process changes directory.
         let relative = AppPaths::resolve(Some(Path::new("relative-dir"))).unwrap();
         assert!(relative.root().is_absolute());
+        assert!(relative.root().ends_with("relative-dir"));
     }
 }

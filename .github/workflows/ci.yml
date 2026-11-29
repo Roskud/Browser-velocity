@@ -1,9 +1,11 @@
 name: CI
 
-# Builds and tests Velocity Browser. The Windows job is the authoritative one:
-# it builds the release executable with MSVC, runs the unit tests and then the
-# built-in end-to-end self-test against the real WebView2 Runtime, and packages
-# the installer.
+# Builds and tests Velocity Browser. The Windows jobs are the authoritative
+# ones: `windows-checks` lints and unit-tests the real Windows build, and
+# `windows-release` builds the release executable with MSVC, runs the built-in
+# end-to-end self-test against the real WebView2 Runtime and packages the
+# installer. They are separate jobs so that one failing does not hide the
+# result of the other.
 
 on:
   push:
@@ -57,8 +59,8 @@ jobs:
       - name: Tests
         run: npx playwright test --trace off
 
-  windows:
-    name: Windows - build, tests, WebView2 self-test, installer
+  windows-checks:
+    name: Windows - clippy, unit tests
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -71,6 +73,15 @@ jobs:
 
       - name: Unit and integration tests
         run: cargo test --all-targets
+
+  windows-release:
+    name: Windows - release build, WebView2 self-test, installer
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Toolchain
+        run: rustup show
 
       - name: Release build
         run: cargo build --release
@@ -107,20 +118,31 @@ jobs:
         run: |
           $data = Join-Path $env:RUNNER_TEMP 'velocity-selftest-data'
           $report = Join-Path $env:RUNNER_TEMP 'selftest.json'
+          New-Item -ItemType Directory -Force dist | Out-Null
           $process = Start-Process -FilePath .\target\release\velocity.exe `
             -ArgumentList '--user-data-dir', $data, '--self-test', $report, '--log-level', 'debug' `
             -PassThru
-          if (-not $process.WaitForExit(300000)) {
+          $finished = $process.WaitForExit(300000)
+          if (-not $finished) {
             Write-Host "::error::self-test did not finish within 5 minutes"
             $process.Kill()
+            $process.WaitForExit()
           }
           Write-Host "exit code: $($process.ExitCode)"
           Write-Host "===== self-test report ====="
-          if (Test-Path $report) { Get-Content $report } else { Write-Host "(no report written)" }
+          if (Test-Path $report) {
+            Get-Content $report
+            Copy-Item $report dist\selftest-report.json
+          } else {
+            Write-Host "(no report written)"
+          }
           Write-Host "===== browser log (tail) ====="
           $log = Join-Path $data 'logs\velocity.log'
-          if (Test-Path $log) { Get-Content $log -Tail 200 }
-          if ($process.ExitCode -ne 0) { exit 1 }
+          if (Test-Path $log) {
+            Get-Content $log -Tail 300
+            Copy-Item $log dist\selftest-browser.log
+          }
+          if (-not $finished -or $process.ExitCode -ne 0) { exit 1 }
 
       - name: Installer
         shell: pwsh
@@ -133,13 +155,15 @@ jobs:
           & $makensis "/DVERSION=$version" "/DBIN_DIR=$PWD\target\release" "/DOUT_FILE=$PWD\dist\VelocityBrowser-$version-setup.exe" installer\velocity.nsi
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item target\release\velocity.exe dist\velocity.exe
-          Copy-Item (Join-Path $env:RUNNER_TEMP 'selftest.json') dist\selftest-report.json -ErrorAction SilentlyContinue
           Get-ChildItem dist | Format-Table Name, Length
           Get-FileHash dist\*.exe -Algorithm SHA256 | Format-Table Hash, Path
 
+      # Uploaded even when the self-test fails: the report and the browser log
+      # are what explain the failure.
       - name: Upload build
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: velocity-browser-windows-x64
           path: dist/
-          if-no-files-found: error
+          if-no-files-found: warn

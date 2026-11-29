@@ -95,6 +95,7 @@ const CAPABILITIES: &[(&str, &[Who])] = &[
         "app.restart",
         &[
             Who::Chrome,
+            Who::Overlay,
             Who::Page(P::Settings),
             Who::Page(P::Proxy),
             Who::Page(P::Privacy),
@@ -116,6 +117,11 @@ const CAPABILITIES: &[(&str, &[Who])] = &[
         &[Who::Chrome, Who::Overlay, Who::Page(P::Performance)],
     ),
     ("tabs.discard", &[Who::Chrome, Who::Page(P::Performance)]),
+    // "Switch to tab" suggestions of the new tab page's search box.
+    (
+        "tabs.activate",
+        &[Who::Chrome, Who::Overlay, Who::Page(P::NewTab)],
+    ),
     ("tabs.", &[Who::Chrome, Who::Overlay]),
     ("nav.go", &[Who::Chrome, Who::Overlay, Who::Page(P::NewTab)]),
     ("nav.retry", &[Who::Page(P::Error)]),
@@ -155,6 +161,10 @@ const CAPABILITIES: &[(&str, &[Who])] = &[
     ("bookmarks.bar", &[Who::Chrome, Who::Page(P::NewTab)]),
     (
         "bookmarks.folders",
+        &[Who::Overlay, Who::Page(P::Bookmarks)],
+    ),
+    (
+        "bookmarks.children",
         &[Who::Overlay, Who::Page(P::Bookmarks)],
     ),
     ("bookmarks.update", &[Who::Overlay, Who::Page(P::Bookmarks)]),
@@ -584,5 +594,64 @@ mod tests {
         let before = patterns.len();
         patterns.dedup();
         assert_eq!(before, patterns.len(), "duplicate capability entries");
+    }
+
+    /// Command names passed as string literals to `send(...)` / `call(...)`.
+    fn commands_in(source: &str) -> Vec<String> {
+        let mut found = Vec::new();
+        for marker in ["send(", "call("] {
+            let mut rest = source;
+            while let Some(at) = rest.find(marker) {
+                rest = &rest[at + marker.len()..];
+                let Some(body) = rest.trim_start().strip_prefix('"') else {
+                    continue;
+                };
+                if let Some(end) = body.find('"') {
+                    if is_valid_command_name(&body[..end]) {
+                        found.push(body[..end].to_string());
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    /// The UI and the capability table are written separately; this keeps
+    /// them from drifting apart. Every command a UI document sends must be
+    /// one that document is allowed to send, otherwise the feature silently
+    /// does nothing at run time.
+    #[test]
+    fn ui_documents_only_send_commands_they_are_allowed() {
+        use crate::ui::assets;
+        let source =
+            |path: &str| String::from_utf8(assets::embedded(path).unwrap().to_vec()).unwrap();
+        let mut checked = 0;
+        for path in assets::paths().filter(|p| p.ends_with(".js")) {
+            let principals: Vec<Principal> = if path.starts_with("js/chrome/") {
+                vec![Principal::Chrome]
+            } else if path.starts_with("js/overlay/") {
+                vec![Principal::Overlay]
+            } else if let Some(rest) = path.strip_prefix("js/pages/") {
+                let slug = rest.split(['/', '.']).next().unwrap();
+                let page = InternalPage::from_slug(slug)
+                    .unwrap_or_else(|| panic!("{path} does not belong to an internal page"));
+                vec![Principal::Page(page)]
+            } else if path == "js/lib/page.js" {
+                // Shared by every internal page.
+                InternalPage::ALL.into_iter().map(Principal::Page).collect()
+            } else {
+                continue;
+            };
+            for command in commands_in(&source(path)) {
+                for principal in &principals {
+                    assert!(
+                        is_allowed(*principal, &command),
+                        "{path} sends {command}, which {principal:?} may not call"
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 40, "the scan found too few commands ({checked})");
     }
 }
