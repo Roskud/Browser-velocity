@@ -13,6 +13,7 @@
 .diag-line {
   display: flex;
   flex-wrap: wrap;
+  align-items: baseline;
   justify-content: space-between;
   gap: 4px 18px;
 }
@@ -23,4 +24,60 @@
 .page-privacy .textarea {
   width: 100%;
   margin-bottom: 10px;
+}
+/* Where the address came from, under its box. */
+.diag-source {
+  margin: -4px 2px 10px;
+  color: var(--text-3);
+  font-size: var(--font-size-xs);
+}
+/* What the leak checks cannot tell: one quiet line at the end. */
+.diag-limits {
+  margin: -8px 2px 0;
+  color: var(--text-3);
+  font-size: var(--font-size-s);
+  line-height: 1.55;
+}
+
+/* Deleting data: one column; a short name with a line of explanation under
+ * it, the box beside the first line. */
+.page-privacy .checklist {
+  grid-template-columns: 1fr;
+  gap: 0;
+}
+.page-privacy .checklist .check-row {
+  align-items: flex-start;
+  padding: 6px 0;
+}
+.page-privacy .checklist .check {
+  margin-top: 1.5px;
+}
+.check-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.check-hint {
+  color: var(--text-3);
+  font-size: var(--font-size-s);
+  line-height: 1.45;
+}
+/* The button under the box of choices, and the note between them. */
+.page-privacy .group + .tools,
+.page-privacy .group + .section-note + .tools {
+  margin-top: 12px;
+}
+.page-privacy .group + .section-note {
+  margin-top: 10px;
+}
+
+/* Site permissions: a table in a box, like the lists of the other sections. */
+.page-privacy .table-wrap {
+  border: 1px solid var(--line);
+  border-radius: var(--radius-l);
+  background: var(--bg-1);
+  overflow: hidden;
+}
+.perm-table .perm-site {
+  overflow-wrap: anywhere;
 }

@@ -231,9 +231,11 @@ pub fn handle(
                     "unreachable" | "connection_lost" | "timeout" | "bad_response"
                 );
             Some(Ok(json!({
-                "route": summary.label,
+                // Codes and the proxy's name: the page says it in the
+                // user's language.
+                "route": summary.route_value(),
                 "via_proxy": summary.via_proxy,
-                "proxy_error": summary.last_error,
+                "problem": summary.problem_value(),
                 // "Nothing was sent directly" is said only where it is
                 // true: a tab bound to a proxy, a mandatory proxy that is in
                 // force, or tabs held back until the restart.

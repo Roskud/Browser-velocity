@@ -79,7 +79,7 @@ test("protection: switches go to settings, counters come from the host", async (
   // The fixture is a Windows build: blocking is active, no caveat is shown.
   await expect(page.locator(".notice")).toHaveCount(0);
 
-  await page.locator(".row", { hasText: "Block ads and trackers" }).locator(".switch").click();
+  await page.locator(".row", { hasText: "Block ads" }).locator(".switch").click();
   expect(await last(page, "settings.set")).toEqual({ key: "adblock_enabled", value: false });
   await page.locator(".row", { hasText: "Tracking prevention" }).locator("select").selectOption("strict");
   expect(await last(page, "settings.set")).toEqual({ key: "tracking_prevention", value: "strict" });

@@ -15,25 +15,30 @@ export function formatBytes(bytes) {
     unit += 1;
   }
   const digits = unit === 0 || value >= 100 ? 0 : value >= 10 ? 1 : 2;
-  return `${value.toLocaleString(locale, { maximumFractionDigits: digits })}\u00a0${t(units[unit])}`;
+  return withUnit(value.toLocaleString(locale, { maximumFractionDigits: digits }), units[unit]);
 }
 
-/** Milliseconds as a compact latency: "42 ms", "1.3 s". */
+/** A number and its unit, which never part at a line break. */
+function withUnit(value, unitKey) {
+  return `${value}\u00a0${t(unitKey)}`;
+}
+
+/** Milliseconds as a compact latency: "42 ms", "1.3 s" ("42 мс", "1,3 с"). */
 export function formatMs(ms) {
   if (!Number.isFinite(ms)) return "";
-  if (ms < 1000) return `${Math.round(ms)} ms`;
-  return `${(ms / 1000).toLocaleString(locale, { maximumFractionDigits: 1 })} s`;
+  if (ms < 1000) return withUnit(Math.round(ms), "unit.ms");
+  return withUnit((ms / 1000).toLocaleString(locale, { maximumFractionDigits: 1 }), "unit.s");
 }
 
 /** Seconds as a duration: "45 s", "3 min", "2 h 5 min". */
 export function formatDuration(seconds) {
   if (!Number.isFinite(seconds) || seconds < 0) return "";
-  if (seconds < 60) return `${Math.round(seconds)} ${t("unit.s")}`;
+  if (seconds < 60) return withUnit(Math.round(seconds), "unit.s");
   const minutes = Math.round(seconds / 60);
-  if (minutes < 60) return `${minutes} ${t("unit.min")}`;
+  if (minutes < 60) return withUnit(minutes, "unit.min");
   const hours = Math.floor(minutes / 60);
   const rest = minutes % 60;
-  return rest ? `${hours} ${t("unit.h")} ${rest} ${t("unit.min")}` : `${hours} ${t("unit.h")}`;
+  return rest ? `${withUnit(hours, "unit.h")} ${withUnit(rest, "unit.min")}` : withUnit(hours, "unit.h");
 }
 
 const timeFormat = new Intl.DateTimeFormat(locale, { hour: "2-digit", minute: "2-digit" });

@@ -19,6 +19,7 @@ import {
   emptyState,
   notice,
   showError,
+  errorText,
   toast,
   openUrl,
 } from "../lib/page.js";
@@ -33,7 +34,7 @@ const checks = { browser: null, direct: null, webrtc: null };
 
 const main = h("div.content");
 const nav = sidebar(
-  t("page.privacy"),
+  t("pv.sidebar"),
   [
     { id: "protection", icon: "shield", label: t("pv.nav.protection") },
     { id: "data", icon: "database", label: t("pv.nav.data") },
@@ -85,7 +86,7 @@ function protectionView() {
       t("pv.blocking"),
       h(
         "div.group",
-        row(t("set.adblock"), t("pv.adblock.desc"), toggle(state.adblock_enabled, (value) => setSetting("adblock_enabled", value))),
+        row(t("set.adblock"), t("set.adblock.desc"), toggle(state.adblock_enabled, (value) => setSetting("adblock_enabled", value))),
         row(
           t("set.tracking"),
           t("set.tracking.desc"),
@@ -109,11 +110,7 @@ function protectionView() {
             (value) => setSetting("webrtc_policy", value)
           )
         ),
-        row(
-          t("set.notifications"),
-          t("set.notifications.desc"),
-          toggle(state.block_notification_requests, (value) => setSetting("block_notification_requests", value))
-        )
+        row(t("set.notifications"), "", toggle(state.block_notification_requests, (value) => setSetting("block_notification_requests", value)))
       )
     ),
     section(
@@ -170,13 +167,16 @@ function protectionView() {
 // ------------------------------------------------------------------- data --
 
 const DATA_KINDS = ["history", "downloads", "cookies", "cache", "site_storage", "saved_passwords", "autofill"];
+/** Kinds whose name needs a line of explanation under it. */
+const DATA_HINTS = new Set(["downloads", "cookies", "site_storage"]);
 // Tabs bound to a proxy keep their data in a store of their own. Stores that
 // are open are cleared kind by kind like the main one; a store no tab uses
 // can only be removed as a whole, which is a choice of its own.
 const UNUSED_STORES = "proxy_stores";
 const chosen = new Set(["cookies", "cache", UNUSED_STORES]);
 
-function checkRow(key, label) {
+/** A checkbox with a short name and, under it, a line of explanation. */
+function checkRow(key, label, hint) {
   return h(
     "label.check-row",
     h("input.check", {
@@ -187,13 +187,18 @@ function checkRow(key, label) {
         else chosen.delete(key);
       },
     }),
-    h("span", { text: label })
+    h("span.check-text", h("span.check-label", { text: label }), hint ? h("span.check-hint", { text: hint }) : null)
   );
 }
 
+/** What is deleted when Velocity closes, in words for a list. */
+const EXIT_KINDS = { history: "pv.data.kind.history", downloads: "pv.data.kind.downloads", cookies: "pv.data.exit.cookies", cache: "pv.data.kind.cache" };
+
 function dataView() {
   const exit = state.clear_on_exit;
-  const onExit = ["history", "downloads", "cookies", "cache"].filter((key) => exit[key]).map((key) => t(`set.clear.${key}`));
+  const onExit = Object.keys(EXIT_KINDS)
+    .filter((key) => exit[key])
+    .map((key) => t(EXIT_KINDS[key]));
   const unused = state.private ? 0 : state.stores.unused;
   return [
     h("div.page-header", h("h1", { text: t("pv.nav.data") })),
@@ -207,8 +212,8 @@ function dataView() {
           "div.row.stack",
           h(
             "div.checklist",
-            DATA_KINDS.map((kind) => checkRow(kind, t(`pv.data.${kind}`))),
-            unused > 0 ? checkRow(UNUSED_STORES, tn("pv.data.unused_stores", unused)) : null
+            DATA_KINDS.map((kind) => checkRow(kind, t(`pv.data.${kind}`), DATA_HINTS.has(kind) ? t(`pv.data.${kind}.hint`) : "")),
+            unused > 0 ? checkRow(UNUSED_STORES, tn("pv.data.unused_stores", unused), t("pv.data.unused_stores.hint")) : null
           )
         )
       ),
@@ -221,11 +226,11 @@ function dataView() {
             const kinds = DATA_KINDS.filter((kind) => chosen.has(kind));
             const stores = unused > 0 && chosen.has(UNUSED_STORES);
             if (kinds.length === 0 && !stores) return;
-            const names = kinds.map((kind) => t(`pv.data.${kind}`));
-            if (stores) names.push(tn("pv.data.unused_stores", unused));
+            const names = kinds.map((kind) => t(`pv.data.kind.${kind}`));
+            if (stores) names.push(t("pv.data.kind.proxy_stores", { n: unused }));
             const ok = await confirmDialog({
               title: t("pv.data.confirm.title"),
-              text: t("pv.data.confirm.text", { list: names.join("; ") }),
+              text: t("pv.data.confirm.text", { list: names.join(", ") }),
               confirmLabel: t("pv.data.clear_now"),
               danger: true,
             });
@@ -247,7 +252,7 @@ function dataView() {
       )
     ),
     section(
-      t("set.clear"),
+      t("set.clear.label"),
       h("p.section-note", { text: onExit.length ? t("pv.data.on_exit", { list: onExit.join(", ") }) : t("pv.data.on_exit_none") }),
       exit.cookies ? h("p.section-note", { text: t("pv.data.on_exit_stores") }) : null,
       h("button.linkish", { text: t("pv.data.open_settings"), onclick: (event) => openUrl("velocity://settings/privacy", event) })
@@ -264,30 +269,35 @@ function permissionsView() {
     h("p.page-sub", { text: t("pv.perm.intro") }),
     items.length
       ? h(
-          "table.table",
-          h("thead", h("tr", h("th", { text: t("pv.perm.site") }), h("th", { text: t("pv.perm.what") }), h("th", { text: t("pv.perm.decision") }), h("th.tight"))),
+          "div.table-wrap",
           h(
-            "tbody",
-            items.map((item) =>
-              h(
-                "tr",
-                h("td.mono", { text: item.origin }),
-                h("td", { text: t(`permission.kind.${item.kind}`) === `permission.kind.${item.kind}` ? item.kind : t(`permission.kind.${item.kind}`) }),
-                h("td", h("span.badge", { class: item.allow ? "ok" : "danger", text: t(item.allow ? "pv.perm.allowed" : "pv.perm.blocked") })),
+            "table.table.perm-table",
+            h("thead", h("tr", h("th", { text: t("pv.perm.site") }), h("th", { text: t("pv.perm.what") }), h("th", { text: t("pv.perm.decision") }), h("th.tight"))),
+            h(
+              "tbody",
+              items.map((item) =>
                 h(
-                  "td.tight",
-                  h("button.btn.small", {
-                    text: t("pv.perm.forget"),
-                    title: t("pv.perm.forget.hint"),
-                    onclick: async () => {
-                      try {
-                        await call("privacy.permission_remove", { origin: item.origin, kind: item.kind });
-                      } catch (error) {
-                        showError(error);
-                      }
-                      await reload();
-                    },
-                  })
+                  "tr",
+                  // A secure site is named without its scheme, like in the
+                  // address bar; "http://" stays as a warning.
+                  h("td.perm-site", { text: item.origin.replace(/^https:\/\//, ""), title: item.origin }),
+                  h("td", { text: t(`permission.kind.${item.kind}`) === `permission.kind.${item.kind}` ? item.kind : t(`permission.kind.${item.kind}`) }),
+                  h("td", h("span.badge", { class: item.allow ? "ok" : "danger", text: t(item.allow ? "pv.perm.allowed" : "pv.perm.blocked") })),
+                  h(
+                    "td.tight",
+                    h("button.btn.small", {
+                      text: t("pv.perm.forget"),
+                      title: t("pv.perm.forget.hint"),
+                      onclick: async () => {
+                        try {
+                          await call("privacy.permission_remove", { origin: item.origin, kind: item.kind });
+                        } catch (error) {
+                          showError(error);
+                        }
+                        await reload();
+                      },
+                    })
+                  )
                 )
               )
             )
@@ -305,7 +315,7 @@ async function echo(url) {
   const timer = setTimeout(() => controller.abort(), 12000);
   try {
     const response = await fetch(url, { cache: "no-store", credentials: "omit", referrerPolicy: "no-referrer", signal: controller.signal });
-    if (!response.ok) return { error: `HTTP ${response.status}` };
+    if (!response.ok) return { error: t("pv.diag.http_error", { status: response.status }) };
     const body = await response.json();
     return typeof body.ip === "string" ? { ip: body.ip } : { error: t("pv.diag.unusable") };
   } catch (error) {
@@ -341,7 +351,7 @@ async function checkDirectAddress() {
   try {
     checks.direct = { result: await call("privacy.check_direct") };
   } catch (error) {
-    checks.direct = { error: (error && error.message) || String(error) };
+    checks.direct = { error: errorText(error) };
   }
   render();
 }
@@ -367,7 +377,9 @@ async function checkWebRtc() {
     await new Promise((resolve) => setTimeout(resolve, 3500));
     checks.webrtc = { candidates: [...found.values()] };
   } catch (error) {
-    checks.webrtc = { error: (error && error.message) || String(error) };
+    // The engine's own words for it are English and technical.
+    console.warn("WebRTC check:", error);
+    checks.webrtc = { error: t("pv.diag.webrtc.failed") };
   } finally {
     if (connection) connection.close();
   }
@@ -386,7 +398,8 @@ function browserResult() {
     h("div.diag-line", h("span.muted", { text: label }), h("span.mono", { text: entry.ip || entry.error }));
   const v6Leak = check.any.ip && check.any.ip.includes(":") && check.v4.ip;
   return [
-    h("div.diag-box", line(t("pv.diag.ipv4"), check.v4), line(t("pv.diag.any"), check.any), h("div.muted", { text: t("pv.diag.source", { source: check.source }) })),
+    h("div.diag-box", line(t("pv.diag.ipv4"), check.v4), line(t("pv.diag.any"), check.any)),
+    h("div.diag-source", { text: t("pv.diag.source", { source: check.source }) }),
     v6Leak ? notice("warn", t("pv.diag.dual_stack")) : null,
   ];
 }
@@ -397,7 +410,12 @@ function directResult() {
   if (check.running) return spinner();
   if (check.error) return notice("danger", check.error);
   const result = check.result;
-  if (!result.ok) return notice("danger", result.error || result.status);
+  if (!result.ok) {
+    // The check service could not be reached directly; the host's detail
+    // is English and technical.
+    console.warn("direct check:", result.status, result.error);
+    return notice("danger", t("pv.diag.direct_failed"));
+  }
   const direct = result.external_ip;
   const browser = checks.browser && checks.browser.v4 && checks.browser.v4.ip;
   const proxied = ["fixed", "rotation", "pac"].includes(state.diagnostics.proxy_mode);
@@ -455,7 +473,7 @@ function diagnosticsView() {
       notice(diagnostics.dns === "proxy" ? "ok" : "", t(`pv.diag.dns.${diagnostics.dns}`)),
       h("p.section-note", { text: t("pv.diag.dns.note") })
     ),
-    section(t("pv.diag.limits"), h("div.facts", ["scope", "third_party", "anonymity"].map((key) => h("div.fact", icon("info"), h("div", { text: t(`pv.diag.limit.${key}`) }))))),
+    h("p.diag-limits", { text: t("pv.diag.limits_note") }),
   ];
 }
 

@@ -34,6 +34,10 @@
   font-size: 17px;
   font-weight: 650;
 }
+/* On a dialog the icon's square still shows. */
+.dialog .ext-icon {
+  background: var(--bg-3);
+}
 .ext-icon img {
   width: 32px;
   height: 32px;
