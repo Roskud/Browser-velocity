@@ -135,7 +135,7 @@ const defaults = {
     ],
     rules: [
       { id: 1, position: 1, pattern: "work.example", action: "proxy", proxy_id: 8, enabled: true, note: "office" },
-      { id: 2, position: 2, pattern: "*.ads.example", action: "block", proxy_id: null, enabled: true, note: "" },
+      { id: 2, position: 2, pattern: "*.ads.example\ntracker.example", action: "block", proxy_id: null, enabled: true, note: "" },
       { id: 3, position: 3, pattern: "192.168.0.0/16", action: "direct", proxy_id: null, enabled: false, note: "" },
     ],
   },

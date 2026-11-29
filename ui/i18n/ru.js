@@ -485,7 +485,7 @@ export default {
   "pm.rule.add": "Добавить правило",
   "pm.rule.edit": "Изменить правило",
   "pm.rule.pattern": "Сайты",
-  "pm.rule.syntax": "example.com - домен и все его поддомены\n=example.com - только этот узел\n*.example.com, *cdn* - маски\n10.0.0.0/8, 192.168.1.5 - сети и адреса\n<local> - этот компьютер и локальная сеть",
+  "pm.rule.syntax": "Несколько сайтов — по одному в строке или через запятую\nexample.com - домен и все его поддомены\n=example.com - только этот узел\n*.example.com, *cdn* - маски\n10.0.0.0/8, 192.168.1.5 - сети и адреса\n<local> - этот компьютер и локальная сеть",
   "pm.rule.action": "Что делать",
   "pm.rule.action.proxy": "Через прокси",
   "pm.rule.action.direct": "Напрямую",

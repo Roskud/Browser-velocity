@@ -265,6 +265,10 @@ test("site rules: list, toggle, add and inspect a route", async ({ page }) => {
   await expect(rules.nth(0)).toContainText("work.example");
   await expect(rules.nth(0).locator(".rule-target")).toContainText("Amsterdam SOCKS");
   await expect(rules.nth(1).locator(".rule-target.block")).toBeVisible();
+  // A rule may list several domains, each shown on its own line.
+  await expect(rules.nth(1).locator(".rule-pattern")).toHaveCount(2);
+  await expect(rules.nth(1)).toContainText("*.ads.example");
+  await expect(rules.nth(1)).toContainText("tracker.example");
   // What a rule does and does not cover is stated on the page.
   await expect(page.locator(".notice").first()).toContainText("follow the rules for those domains");
 
@@ -273,10 +277,12 @@ test("site rules: list, toggle, add and inspect a route", async ({ page }) => {
 
   await page.getByRole("button", { name: "Add rule" }).click();
   const dialog = page.locator(".dialog");
-  await dialog.locator('input[placeholder="example.com"]').fill("intranet.example");
+  // Several domains at once, one per line - sent as typed; the host
+  // canonicalizes and stores them.
+  await dialog.locator('textarea[placeholder^="example.com"]').fill("youtube.com\n*.googlevideo.com");
   await dialog.locator(".segmented button", { hasText: "Directly" }).click();
   await dialog.getByRole("button", { name: "Save" }).click();
-  expect(await last(page, "proxy.rule_add")).toMatchObject({ rule: { pattern: "intranet.example", action: "direct", proxy_id: null, enabled: true } });
+  expect(await last(page, "proxy.rule_add")).toMatchObject({ rule: { pattern: "youtube.com\n*.googlevideo.com", action: "direct", proxy_id: null, enabled: true } });
 
   await page.locator('input[placeholder="www.example.com"]').fill("git.work.example");
   await page.getByRole("button", { name: "Show route" }).click();

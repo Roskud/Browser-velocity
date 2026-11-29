@@ -94,9 +94,6 @@ pub fn generate(
     let mut ordered: Vec<&SiteRule> = rules.iter().filter(|rule| rule.enabled).collect();
     ordered.sort_by_key(|rule| (rule.position, rule.id));
     for rule in ordered {
-        let Ok(pattern) = Pattern::parse(&rule.pattern) else {
-            continue;
-        };
         let result = match rule.action {
             RuleAction::Direct => "DIRECT".to_string(),
             RuleAction::Block => REFUSE.to_string(),
@@ -109,16 +106,21 @@ pub fn generate(
                 None => REFUSE.to_string(),
             },
         };
-        match condition(&pattern) {
-            Some(test) => out.push_str(&format!(
-                "  if ({test}) return {};  // {}\n",
-                js_string(&result),
-                rule.pattern.replace(['\n', '\r'], " ")
-            )),
-            None => out.push_str(&format!(
-                "  // not expressible in PAC (IPv6 network): {}\n",
-                rule.pattern.replace(['\n', '\r'], " ")
-            )),
+        // A rule may list several patterns; each becomes its own test with
+        // the same result.
+        for text in super::rules::rule_patterns(&rule.pattern) {
+            let Ok(pattern) = Pattern::parse(text) else {
+                continue;
+            };
+            match condition(&pattern) {
+                Some(test) => out.push_str(&format!(
+                    "  if ({test}) return {};  // {text}\n",
+                    js_string(&result),
+                )),
+                None => out.push_str(&format!(
+                    "  // not expressible in PAC (IPv6 network): {text}\n"
+                )),
+            }
         }
     }
     if bypass_local {

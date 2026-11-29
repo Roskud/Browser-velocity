@@ -482,7 +482,7 @@ export default {
   "pm.rule.add": "Add rule",
   "pm.rule.edit": "Edit rule",
   "pm.rule.pattern": "Sites",
-  "pm.rule.syntax": "example.com - the domain and all its subdomains\n=example.com - exactly this host\n*.example.com, *cdn* - wildcards\n10.0.0.0/8, 192.168.1.5 - networks and addresses\n<local> - this computer and the local network",
+  "pm.rule.syntax": "Several sites - one per line, or separated by commas\nexample.com - the domain and all its subdomains\n=example.com - exactly this host\n*.example.com, *cdn* - wildcards\n10.0.0.0/8, 192.168.1.5 - networks and addresses\n<local> - this computer and the local network",
   "pm.rule.action": "What to do",
   "pm.rule.action.proxy": "Through a proxy",
   "pm.rule.action.direct": "Directly",

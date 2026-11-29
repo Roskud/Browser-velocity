@@ -181,7 +181,6 @@ const views = {
       "-",
       { icon: "proxy", label: t("menu.proxy_manager"), command: "open_proxy_manager" },
       { icon: "shield", label: t("menu.privacy"), command: "open_privacy" },
-      { icon: "zap", label: t("menu.performance"), command: "open_performance" },
       { icon: "user", label: t("menu.profiles"), command: "open_profiles" },
       { icon: "plug", label: t("menu.extensions"), command: "open_extensions" },
       "-",

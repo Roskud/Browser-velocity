@@ -13,7 +13,7 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 
 use super::{
     model::{CheckResult, PasswordChange, ProxyDraft, ProxyKind, ProxyProfile, Reliability},
-    rules::{Pattern, RuleAction, SiteRule},
+    rules::{RuleAction, SiteRule},
     upstream::{Credentials, Upstream},
 };
 use crate::{
@@ -666,8 +666,8 @@ fn validate_rule(
     conn: &Connection,
     input: &RuleInput,
 ) -> Result<std::result::Result<ValidRule, RuleError>> {
-    let pattern = match Pattern::parse(&input.pattern) {
-        Ok(pattern) => pattern.canonical(),
+    let pattern = match super::rules::parse_patterns(&input.pattern) {
+        Ok(patterns) => patterns.join("\n"),
         Err(err) => return Ok(Err(err.into())),
     };
     let proxy_id = match input.action {
@@ -1124,6 +1124,39 @@ mod tests {
             enabled: true,
             note: String::new(),
         }
+    }
+
+    #[test]
+    fn a_rule_can_list_several_domains() {
+        let conn = db();
+        let id = insert_rule(
+            &conn,
+            &rule(
+                "youtube.com, *.googlevideo.com\nyoutu.be",
+                RuleAction::Block,
+                None,
+            ),
+        )
+        .unwrap()
+        .unwrap();
+        // Stored canonical, one per line, deduped.
+        let stored = list_rules(&conn).unwrap();
+        assert_eq!(
+            stored[0].pattern,
+            "youtube.com\n*.googlevideo.com\nyoutu.be"
+        );
+        // One bad entry rejects the whole list, leaving the rule unchanged.
+        let outcome = update_rule(
+            &conn,
+            id,
+            &rule("youtube.com\nnot a host", RuleAction::Block, None),
+        )
+        .unwrap();
+        assert!(outcome.is_err());
+        assert_eq!(
+            list_rules(&conn).unwrap()[0].pattern,
+            "youtube.com\n*.googlevideo.com\nyoutu.be"
+        );
     }
 
     #[test]

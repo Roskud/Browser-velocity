@@ -61,6 +61,44 @@ pub enum PatternError {
     Empty,
     #[error("'{0}' is not a host name, IP address, network or wildcard pattern")]
     Invalid(String),
+    #[error("a rule may list at most {0} patterns")]
+    TooMany(usize),
+}
+
+/// The most patterns one rule may list.
+pub const MAX_PATTERNS_PER_RULE: usize = 64;
+
+/// The individual patterns of a rule: it stores them one per line, and a
+/// rule made before this feature holds a single one.
+pub fn rule_patterns(stored: &str) -> impl Iterator<Item = &str> {
+    stored
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+}
+
+/// Parses the patterns a user typed for one rule - several at once, one per
+/// line or separated by commas or spaces - into canonical text, in order
+/// and without repeats. Empty input, too many, or any entry that is not a
+/// pattern is an error.
+pub fn parse_patterns(input: &str) -> Result<Vec<String>, PatternError> {
+    let mut out: Vec<String> = Vec::new();
+    for piece in input.split([',', '\n', '\r']) {
+        if piece.trim().is_empty() {
+            continue;
+        }
+        let canonical = Pattern::parse(piece)?.canonical();
+        if !out.contains(&canonical) {
+            out.push(canonical);
+        }
+        if out.len() > MAX_PATTERNS_PER_RULE {
+            return Err(PatternError::TooMany(MAX_PATTERNS_PER_RULE));
+        }
+    }
+    if out.is_empty() {
+        return Err(PatternError::Empty);
+    }
+    Ok(out)
 }
 
 /// A compiled host pattern.
@@ -312,12 +350,16 @@ pub fn compile(rules: &[SiteRule]) -> Vec<CompiledRule> {
     ordered.sort_by_key(|r| (r.position, r.id));
     ordered
         .into_iter()
-        .filter_map(|rule| {
-            Some(CompiledRule {
-                id: rule.id,
-                pattern: Pattern::parse(&rule.pattern).ok()?,
-                action: rule.action,
-                proxy_id: rule.proxy_id,
+        .flat_map(|rule| {
+            // One compiled rule per pattern the rule lists; they share its
+            // id, action and proxy and keep the rule's place in the order.
+            rule_patterns(&rule.pattern).filter_map(move |pattern| {
+                Some(CompiledRule {
+                    id: rule.id,
+                    pattern: Pattern::parse(pattern).ok()?,
+                    action: rule.action,
+                    proxy_id: rule.proxy_id,
+                })
             })
         })
         .collect()
@@ -542,6 +584,43 @@ mod tests {
         rules[1].enabled = false;
         let compiled = compile(&rules);
         assert_eq!(first_match(&compiled, "api.example.com").unwrap().id, 1);
+    }
+
+    #[test]
+    fn a_rule_may_list_several_patterns() {
+        // One rule, many domains (as YouTube needs). Parsing accepts them
+        // one per line or by comma; the canonical text is stored one per
+        // line, deduped and in order.
+        let patterns =
+            parse_patterns("youtube.com, *.googlevideo.com\nyoutube.com\nyoutu.be").unwrap();
+        assert_eq!(patterns, ["youtube.com", "*.googlevideo.com", "youtu.be"]);
+
+        // Each pattern of the rule matches, under the rule's one id.
+        let listed = rule(1, 1, &patterns.join("\n"), RuleAction::Proxy);
+        let compiled = compile(std::slice::from_ref(&listed));
+        assert_eq!(compiled.len(), 3);
+        for host in ["youtube.com", "www.googlevideo.com", "youtu.be"] {
+            assert_eq!(first_match(&compiled, host).unwrap().id, 1);
+        }
+        assert!(first_match(&compiled, "example.com").is_none());
+
+        // A list with one bad entry is rejected whole; an empty one too.
+        assert!(matches!(
+            parse_patterns("youtube.com\nnot a host"),
+            Err(PatternError::Invalid(_))
+        ));
+        assert!(matches!(
+            parse_patterns("  \n , "),
+            Err(PatternError::Empty)
+        ));
+        let many = (0..=MAX_PATTERNS_PER_RULE)
+            .map(|n| format!("h{n}.example"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(matches!(
+            parse_patterns(&many),
+            Err(PatternError::TooMany(_))
+        ));
     }
 
     #[test]

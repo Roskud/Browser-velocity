@@ -18,7 +18,7 @@ async function openPopup(page, kind, data = {}, overrides = {}) {
 
 test("main menu lists commands and reports its size", async ({ page }) => {
   const errors = await openPopup(page, "main_menu", { zoom: 1.1, show_bookmarks_bar: true, devtools: true });
-  await expect(page.locator(".menu-item")).toHaveCount(18);
+  await expect(page.locator(".menu-item")).toHaveCount(17);
   await expect(page.locator(".menu-zoom .value")).toHaveText("110%");
   const size = await page.evaluate(() => window.__mock.last("overlay.resize"));
   expect(size.generation).toBe(7);

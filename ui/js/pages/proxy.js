@@ -1106,7 +1106,14 @@ function ruleRow(rule, index, count) {
     "div.list-item.rule",
     { class: rule.enabled ? "" : "disabled" },
     h("span.rule-index", { text: String(index + 1) }),
-    h("div.grow", h("div.title.mono", { text: rule.pattern }), rule.note ? h("div.sub", { text: rule.note }) : null),
+    h(
+      "div.grow",
+      h(
+        "div.title.mono.rule-patterns",
+        rule.pattern.split("\n").filter((p) => p).map((p) => h("div.rule-pattern", { text: p }))
+      ),
+      rule.note ? h("div.sub", { text: rule.note }) : null
+    ),
     target,
     toggle(rule.enabled, (enabled) =>
       mutate("proxy.rule_update", {
@@ -1137,7 +1144,12 @@ function ruleRow(rule, index, count) {
 }
 
 async function editRule(rule) {
-  const pattern = h("input.input.mono", { type: "text", value: rule ? rule.pattern : "", placeholder: "example.com", spellcheck: false });
+  const pattern = h("textarea.textarea.mono", {
+    rows: 3,
+    value: rule ? rule.pattern : "",
+    placeholder: "example.com\nyoutube.com\n*.googlevideo.com",
+    spellcheck: false,
+  });
   const note = h("input.input", { type: "text", maxLength: 200, value: rule ? rule.note : "" });
   let action = rule ? rule.action : state.proxies.length ? "proxy" : "direct";
   const proxySelect = select(
