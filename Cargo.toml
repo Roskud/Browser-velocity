@@ -110,3 +110,8 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 opt-level = 1
+
+# webview2-com is built from a copy in vendor/: its wait for WebView2 had no
+# time limit and could starve timer messages (see vendor/webview2-com/VELOCITY.md).
+[patch.crates-io]
+webview2-com = { path = "vendor/webview2-com" }
