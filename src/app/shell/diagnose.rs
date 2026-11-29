@@ -57,6 +57,21 @@ pub fn run(args: &Args) -> i32 {
     });
     tracing::info!(facts = %facts, "diagnose");
 
+    #[cfg(windows)]
+    if crate::webview::win::runtime_version().is_none() {
+        tracing::error!("the WebView2 Runtime is not installed");
+        write_report(
+            &root,
+            &json!({
+                "ok": false,
+                "error": "webview2_runtime_missing",
+                "detail": "The Microsoft Edge WebView2 Runtime is not installed.",
+                "facts": facts,
+            }),
+        );
+        return super::EXIT_NO_RUNTIME;
+    }
+
     let report_dir = root.clone();
     let stuck_facts = facts.clone();
     watchdog::arm(Duration::from_secs(60), move |stage, running| {

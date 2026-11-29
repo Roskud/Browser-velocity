@@ -73,6 +73,8 @@ const SESSION_SAVE_DELAY: Duration = Duration::from_millis(1500);
 /// How often background tabs are checked against the sleep/discard policy.
 const HOUSEKEEPING_INTERVAL: Duration = Duration::from_secs(30);
 /// Delay before the popup WebView is created in the background.
+/// Exit code when the Microsoft Edge WebView2 Runtime is not installed.
+pub const EXIT_NO_RUNTIME: i32 = 3;
 const WARMUP_DELAY: Duration = Duration::from_millis(350);
 /// A spare WebView is prepared this long after the previous one was used,
 /// and this long after start-up, so that it never competes with a page that
@@ -1064,6 +1066,13 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
         match crate::webview::win::runtime_version() {
             Some(version) => tracing::info!(%version, "WebView2 Runtime found"),
             None => {
+                tracing::error!("the WebView2 Runtime is not installed");
+                if let Some(report) = &args.self_test {
+                    // Nobody is there to answer a question: say why and leave.
+                    watchdog::disarm();
+                    selftest::write_missing_runtime_report(report);
+                    return EXIT_NO_RUNTIME;
+                }
                 let open = platform::message_box(
                     crate::PRODUCT_NAME,
                     "Velocity Browser needs the Microsoft Edge WebView2 Runtime, which is not installed \
@@ -1075,7 +1084,7 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
                         "https://developer.microsoft.com/microsoft-edge/webview2/#download-section",
                     );
                 }
-                return 3;
+                return EXIT_NO_RUNTIME;
             }
         }
     }

@@ -143,6 +143,33 @@ jobs:
             Get-Process msedgewebview2 -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
           }
 
+      # The loader honours WEBVIEW2_BROWSER_EXECUTABLE_FOLDER; pointing it at
+      # an empty folder is how a machine without the runtime is simulated.
+      # The browser must say so and exit, not wait or show a dialog.
+      - name: A missing WebView2 Runtime is reported
+        shell: pwsh
+        run: |
+          $empty = Join-Path $env:RUNNER_TEMP 'no-webview2-here'
+          New-Item -ItemType Directory -Force $empty | Out-Null
+          $env:WEBVIEW2_BROWSER_EXECUTABLE_FOLDER = $empty
+          $failed = $false
+          foreach ($case in @('diagnose', 'self-test')) {
+            $data = Join-Path $env:RUNNER_TEMP "velocity-noruntime-$case"
+            $report = Join-Path $env:RUNNER_TEMP "noruntime-$case.json"
+            $arguments = if ($case -eq 'diagnose') { @('--diagnose', '--user-data-dir', $data) }
+                         else { @('--user-data-dir', $data, '--self-test', $report) }
+            $process = Start-Process -FilePath .\target\release\velocity.exe -ArgumentList $arguments -PassThru
+            $finished = $process.WaitForExit(30000)
+            if (-not $finished) { $process.Kill(); $process.WaitForExit() }
+            $file = if ($case -eq 'diagnose') { Join-Path $data 'diagnose.json' } else { $report }
+            $text = if (Test-Path $file) { Get-Content $file -Raw } else { '' }
+            $named = $text -match 'webview2_runtime_missing'
+            Write-Host "===== no runtime, $case : finished=$finished exit=$($process.ExitCode) reported=$named ====="
+            if (-not $finished -or $process.ExitCode -ne 3 -or -not $named) { $failed = $true; Write-Host $text }
+          }
+          Remove-Item Env:WEBVIEW2_BROWSER_EXECUTABLE_FOLDER
+          if ($failed) { Write-Host '::error::a missing WebView2 Runtime was not reported as such'; exit 1 }
+
       - name: End-to-end self-test (real WebView2)
         shell: pwsh
         run: |
@@ -210,3 +237,33 @@ jobs:
           name: velocity-browser-windows-x64
           path: dist/
           if-no-files-found: warn
+
+      # The measurements of this run in one place, at the end of the log.
+      - name: Summary
+        if: always()
+        shell: pwsh
+        run: |
+          $report = 'dist\selftest-report-default.json'
+          if (-not (Test-Path $report)) { Write-Host 'no self-test report'; exit 0 }
+          $r = Get-Content $report -Raw | ConvertFrom-Json
+          Write-Host "== self-test: ok=$($r.ok) passed=$($r.passed) failed=$($r.failed) skipped=$($r.skipped) =="
+          Write-Host "== environment: $($r.environment.os); $($r.environment.engine) $($r.environment.engine_version); build $($r.environment.build) =="
+          Write-Host '== start-up (ms since process start) =='
+          foreach ($m in $r.startup) { Write-Host ("  {0,-24} {1,8:N0}" -f $m.name, $m.at_ms) }
+          Write-Host '== steps (ms, status, name: detail) =='
+          foreach ($step in $r.steps) { Write-Host ("  {0,6} {1} {2}: {3}" -f $step.elapsed_ms, $step.status, $step.name, $step.detail) }
+          Write-Host '== counters =='
+          $r.counters.PSObject.Properties | ForEach-Object { Write-Host ("  {0,-26} {1}" -f $_.Name, $_.Value) }
+          Write-Host '== memory at the end of the run (MB: working set / private) =='
+          Write-Host ("  {0,-34} {1,7:N1} / {2,7:N1}" -f 'velocity.exe', ($r.process.working_set / 1MB), ($r.process.private_bytes / 1MB))
+          foreach ($e in $r.engine_processes) { Write-Host ("  {0,-34} {1,7:N1} / {2,7:N1}" -f "engine: $($e.kind)", ($e.working_set / 1MB), ($e.private_bytes / 1MB)) }
+          $engine = ($r.engine_processes | Measure-Object -Property working_set -Sum).Sum
+          Write-Host ("  {0,-34} {1,7:N1}" -f "engine total ($($r.engine_processes.Count) processes)", ($engine / 1MB))
+          Write-Host "== database worker: $($r.database.jobs) jobs, busy $($r.database.busy_micros) us, longest $($r.database.max_micros) us, slow $($r.database.slow_jobs) =="
+          $log = 'dist\selftest-browser-default.log'
+          if (Test-Path $log) {
+            Write-Host '== request filter registration (from the browser log) =='
+            Select-String -Path $log -Pattern 'request filters settled' | ForEach-Object { Write-Host ('  ' + ($_.Line -replace '^.*request filters settled', '')) }
+          }
+          Write-Host '== files =='
+          Get-ChildItem dist\*.exe | ForEach-Object { Write-Host ("  {0,-36} {1,10:N0} bytes" -f $_.Name, $_.Length) }

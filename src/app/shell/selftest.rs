@@ -348,6 +348,28 @@ pub fn write_stuck_report(
     }
 }
 
+/// The report of a run that could not start because the web engine is not
+/// installed.
+#[cfg(windows)]
+pub fn write_missing_runtime_report(report_path: &std::path::Path) {
+    let report = json!({
+        "ok": false,
+        "error": "webview2_runtime_missing",
+        "detail": "The Microsoft Edge WebView2 Runtime is not installed; the browser cannot start without it.",
+        "environment": {
+            "version": crate::VERSION,
+            "os": super::platform::os_description(),
+            "engine": crate::webview::engine_description(),
+            "engine_version": crate::webview::engine_version(),
+        },
+    });
+    let text = serde_json::to_string_pretty(&report).unwrap_or_default();
+    eprintln!("{text}");
+    if let Err(err) = std::fs::write(report_path, text) {
+        tracing::error!(%err, "cannot write the self-test report");
+    }
+}
+
 fn window(app: &mut App) -> Option<&mut BrowserWindow> {
     let id = app.current_window_id()?;
     app.windows.get_mut(&id)
