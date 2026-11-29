@@ -68,7 +68,7 @@ pub fn set_setting(
     }
     // The proxy settings may call for a restart too; that is not noted down
     // but asked each time, because changing the setting back undoes it.
-    let restart = noted || (key.starts_with("proxy_") && core.restart_wanted());
+    let restart = noted || (key.starts_with("proxy_") && core.proxy.restart_wanted(&core.settings));
     win.mark_dirty();
     core.queue(AppAction::SettingsChanged {
         keys: vec![key.to_string()],

@@ -835,11 +835,13 @@ impl BrowserWindow {
         self.blocked_popups.remove(&id).map(|blocked| blocked.url)
     }
 
-    /// May the page of `id` open another tab right now? Even with a user
-    /// gesture behind each request, a page gets only a few in a row.
+    /// May the page of `id` open another tab right now? Each request has a
+    /// user gesture behind it (the engine grants one window per gesture), so
+    /// this only stops the pathological case - and must leave room for a
+    /// person opening a row of links in new tabs as fast as they can click.
     pub(super) fn popup_allowance(&mut self, id: TabId) -> bool {
         const WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
-        const MAX_IN_WINDOW: usize = 3;
+        const MAX_IN_WINDOW: usize = 20;
         let now = Instant::now();
         let recent = self.popup_times.entry(id).or_default();
         recent.retain(|at| now.duration_since(*at) < WINDOW);
