@@ -177,6 +177,52 @@ test("failures say what happened: the store, the package, the engine", async ({ 
   expect(errors.filter((error) => !/extensions\.(fetch|upload_end)/.test(error))).toEqual([]);
 });
 
+test("while a mandatory proxy waits for the restart, extensions are held back and the page says so", async ({ page }) => {
+  const errors = await open(page);
+  const blocker = page.locator(".ext-card").first();
+  await expect(blocker.locator('[data-action="options"]')).toBeEnabled();
+  await expect(page.locator('[data-action="from-store"]')).toBeEnabled();
+  await expect(page.locator(".notice.warn")).toHaveCount(0);
+
+  // The host lets the page know, and now answers that they are held back.
+  const tell = (list) =>
+    page.evaluate((list) => {
+      window.__mock.fixtures["extensions.list"] = list;
+      window.__mock.emit("extensions.changed", null);
+    }, list);
+  await tell({ ...clone(extensionList), held: true });
+  await expect(page.locator(".notice.warn")).toContainText("Extensions are held back until the browser restarts");
+  // Nothing new is given to the engine, and no page of an extension opens.
+  await expect(page.locator('[data-action="from-store"]')).toBeDisabled();
+  await expect(page.locator('[data-action="from-file"]')).toBeDisabled();
+  await expect(page.locator('[data-action="from-store"]')).toHaveAttribute("title", /none can be added/);
+  await expect(blocker.locator('[data-action="options"]')).toBeDisabled();
+  await expect(blocker.locator('[data-action="popup"]')).toBeDisabled();
+  // What the user chose is not changed by it: the switch still says "on".
+  await expect(blocker.locator(".switch input")).toBeChecked();
+  await expect(blocker).not.toHaveClass(/off/);
+  await page.locator('[data-action="restart-held"]').click();
+  expect(await count(page, "app.restart")).toBe(1);
+
+  // Let go again.
+  await tell(clone(extensionList));
+  await expect(page.locator(".notice.warn")).toHaveCount(0);
+  await expect(page.locator('[data-action="from-store"]')).toBeEnabled();
+  await expect(page.locator('[data-action="from-store"]')).toHaveAttribute("title", "");
+  await expect(blocker.locator('[data-action="options"]')).toBeEnabled();
+  expect(errors).toEqual([]);
+});
+
+test("an install refused because extensions are held back says so", async ({ page }) => {
+  const errors = await open(page, { "extensions.install": { __error: { code: "extension_held", message: "x" } } });
+  await page.locator('[data-action="from-store"]').click();
+  await page.locator(".dialog input").fill("eimadpbcbfnmbkopoojfekhnkhdbieeh");
+  await page.locator('.dialog [data-action="fetch"]').click();
+  await page.locator(".dialog").getByRole("button", { name: "Install" }).click();
+  await expect(page.locator(".page-toast")).toContainText("While extensions are held back, none can be added");
+  expect(errors.filter((error) => !/extensions\.install/.test(error))).toEqual([]);
+});
+
 test("what an extension says about itself is shown as text", async ({ page }) => {
   const list = clone(extensionList);
   list.extensions[0].name = '<img src=x onerror="window.__owned = 1">';

@@ -476,16 +476,22 @@ pub struct SelfTest {
     import_before: Vec<(PathBuf, Vec<u8>)>,
     import_other: Option<rusqlite::Connection>,
     /// The extension step: its progress, the identifier of its extension,
-    /// what the engine last reported, when the current wait began, the
-    /// title of the toolbar document as that document tells it, and whether
-    /// the extension got a script into a web page by asking the engine to.
+    /// what the engine last reported, when the current wait began, what
+    /// the documents that were asked about the extension's marks answered
+    /// (and how many were asked), and whether the extension got a script
+    /// into a web page by asking the engine to.
     extension_phase: u8,
     extension_id: String,
     extension_report:
         Arc<std::sync::Mutex<Option<Result<crate::extensions::EngineReport, String>>>>,
     extension_since: Option<Instant>,
-    extension_toolbar: Arc<std::sync::Mutex<Option<String>>>,
+    extension_answers: Arc<std::sync::Mutex<Vec<(&'static str, String)>>>,
+    extension_asked: usize,
     extension_injected: bool,
+    extension_popup_asked: bool,
+    /// What became of the check that a mandatory proxy waiting for the
+    /// restart holds the extension back.
+    extension_hold: &'static str,
     /// The package of the extension (base64), and the tab that shows the
     /// extensions page while it is installed through that page.
     extension_package: String,
@@ -827,7 +833,10 @@ impl SelfTest {
             extension_id: String::new(),
             extension_report: Arc::new(std::sync::Mutex::new(None)),
             extension_since: None,
-            extension_toolbar: Arc::new(std::sync::Mutex::new(None)),
+            extension_answers: Arc::new(std::sync::Mutex::new(Vec::new())),
+            extension_asked: 0,
+            extension_popup_asked: false,
+            extension_hold: "",
             extension_injected: false,
             extension_package: String::new(),
             extension_tab: None,
@@ -2327,16 +2336,54 @@ const EXTENSION_MANIFEST: &str = r#"{
   ],
   "background": { "service_worker": "worker.js" }
 }"#;
-const EXTENSION_CONTENT_SCRIPT: &str = "document.title = document.title + ' [extension]';\n";
+const EXTENSION_CONTENT_SCRIPT: &str = "document.title = document.title + ' [extension]';\ndocument.documentElement.setAttribute('data-velocity-selftest-extension', '1');\n";
 const EXTENSION_WORKER: &str = r#"chrome.tabs.onUpdated.addListener((tabId, info) => {
   if (info.status !== "complete") return;
   chrome.scripting
-    .executeScript({ target: { tabId }, world: "MAIN", func: () => { document.title = document.title + " [injected]"; } })
+    .executeScript({
+      target: { tabId },
+      world: "MAIN",
+      func: () => {
+        document.title = document.title + " [injected]";
+        document.documentElement.setAttribute("data-velocity-selftest-injected", "1");
+      },
+    })
     .catch(() => {});
 });
 "#;
 const EXTENSION_MARK: &str = "[extension]";
 const EXTENSION_INJECTED_MARK: &str = "[injected]";
+/// What the host asks a document, to learn whether the extension got into
+/// it: its title, and the two attributes the extension's scripts leave. A
+/// document may set its title again and so wipe a mark off it; the
+/// attributes stay.
+const EXTENSION_PROBE: &str = "[document.title, document.documentElement.getAttribute('data-velocity-selftest-extension'), document.documentElement.getAttribute('data-velocity-selftest-injected')]";
+
+/// What a document answered to `EXTENSION_PROBE`.
+struct ExtensionMarks {
+    title: String,
+    by_content_script: bool,
+    by_injection: bool,
+}
+
+impl ExtensionMarks {
+    fn of(answer: &str) -> Option<ExtensionMarks> {
+        let answer: Value = serde_json::from_str(answer).ok()?;
+        let [title, content, injected] = answer.as_array()?.as_slice() else {
+            return None;
+        };
+        let title = title.as_str()?.to_string();
+        Some(ExtensionMarks {
+            by_content_script: !content.is_null() || title.contains(EXTENSION_MARK),
+            by_injection: !injected.is_null() || title.contains(EXTENSION_INJECTED_MARK),
+            title,
+        })
+    }
+
+    fn any(&self) -> bool {
+        self.by_content_script || self.by_injection
+    }
+}
 
 /// The script the self-test runs in the extensions page: it does what the
 /// page does for a file the user chose - sends the package to the host in
@@ -2368,6 +2415,11 @@ const EXTENSION_DRIVER: &str = r#"(async () => {
 /// the browser's own documents (which is what keeps it away from the bridge
 /// to the host) nor in a private window; disabled, it leaves pages alone;
 /// removed, it is gone.
+///
+/// The browser's own documents are judged the way the web page is: each is
+/// loaded while the extension runs (the toolbar and the popup document are
+/// loaded again for that), given longer than the web page needed, and then
+/// asked for the marks directly.
 fn step_extension(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     use crate::extensions::{
         package::Package,
@@ -2438,11 +2490,29 @@ fn step_extension(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         return Poll::Fail("tab disappeared".into());
     };
     test.progress = Some(format!(
-        "phase {}; the first tab shows {url:?} titled {title:?} (loading: {loading}); the extensions page: {:?}; the engine's last word on the extension: {:?}",
+        "phase {}; the first tab shows {url:?} titled {title:?} (loading: {loading}); the extensions page: {:?}; the engine's last word on the extension: {:?}; documents asked about the extension's marks: {}, answers so far: {:?}",
         test.extension_phase,
         test.extension_tab.and_then(|tab| tab_state(app, tab)),
-        app.core.extension_problems.get(&extension)
+        app.core.extension_problems.get(&extension),
+        test.extension_asked,
+        test.extension_answers.lock().map(|answers| answers.clone()).unwrap_or_default()
     ));
+    // Asks a document for the extension's marks; the answer is kept under
+    // the name of the document.
+    let answers = test.extension_answers.clone();
+    let ask = move |what: &'static str| {
+        let answers = answers.clone();
+        move |answer: String| {
+            if let Ok(mut answers) = answers.lock() {
+                answers.push((what, answer));
+            }
+        }
+    };
+    // Every answer, once all the documents that were asked have answered.
+    let answered = |test: &mut SelfTest| -> Option<Vec<(&'static str, String)>> {
+        let mut answers = test.extension_answers.lock().ok()?;
+        (answers.len() >= test.extension_asked).then(|| std::mem::take(&mut *answers))
+    };
     let waited = |since: Option<Instant>, ms: u64| {
         since.is_some_and(|since| since.elapsed() >= Duration::from_millis(ms))
     };
@@ -2546,75 +2616,222 @@ fn step_extension(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             Poll::Pending
         }
         // The extension marks the page - and may get a second script in by
-        // asking the engine, which is given a moment to happen.
+        // asking the engine, which is given a moment to happen. Then the
+        // page is asked for the marks the way the browser's own documents
+        // will be: an answer that could not show them would prove nothing
+        // about those.
         2 => {
             if url != web_page || loading || !title.contains(EXTENSION_MARK) {
                 return Poll::Pending;
             }
-            if title.contains(EXTENSION_INJECTED_MARK) {
-                test.extension_injected = true;
-            } else if !waited(test.extension_since, 1500) {
+            if !title.contains(EXTENSION_INJECTED_MARK) && !waited(test.extension_since, 1500) {
                 test.extension_since.get_or_insert_with(Instant::now);
                 return Poll::Pending;
             }
-            navigate(app, "velocity://settings");
+            let Some(view) = app.windows.values().next().and_then(|win| win.view(id)) else {
+                return Poll::Fail("the tab has no view".into());
+            };
+            view.eval_with_result(EXTENSION_PROBE, ask("the web page"));
+            test.extension_asked = 1;
             test.extension_since = None;
+            test.extension_phase = 20;
+            Poll::Pending
+        }
+        20 => {
+            let Some(answers) = answered(test) else {
+                return Poll::Pending;
+            };
+            let answer = answers.first().map(|(_, answer)| answer.as_str()).unwrap_or("");
+            let Some(marks) = ExtensionMarks::of(answer) else {
+                return Poll::Fail(format!(
+                    "the web page did not say what marks it carries: {answer:?}"
+                ));
+            };
+            if !marks.by_content_script {
+                return Poll::Fail(format!(
+                    "asked directly, the web page does not show the mark its title showed: {answer}"
+                ));
+            }
+            test.extension_injected = marks.by_injection;
+            // The browser's own documents meet the extension as the web
+            // page did, at their loading: the toolbar and the popup
+            // document are loaded again, and the tab goes to an internal
+            // page.
+            let core = &mut app.core;
+            let Some(win) = app.windows.values_mut().next() else {
+                return Poll::Fail("no window".into());
+            };
+            win.reload_ui_documents(core);
+            win.navigate_display(core, id, "velocity://settings", true, false);
             test.extension_phase = 3;
             Poll::Pending
         }
-        // An internal page, loaded and talking to the host - and the
-        // toolbar, which has been there all along. Neither is marked.
+        // An internal page, the toolbar and the popup document: loaded
+        // while the extension runs, talking to the host - and unmarked.
         3 => {
+            use crate::browser::window::ViewRole;
             let Some(win) = app.windows.values().next() else {
                 return Poll::Fail("no window".into());
             };
-            let connected = win
-                .token_of(crate::browser::window::ViewRole::Tab(id))
-                .is_some();
-            if url != "velocity://settings" || loading || !connected {
+            let popup_there =
+                win.overlay_view().is_none() || win.token_of(ViewRole::Overlay).is_some();
+            if url != "velocity://settings"
+                || loading
+                || win.token_of(ViewRole::Tab(id)).is_none()
+                || !win.chrome_ready()
+                || !popup_there
+            {
                 return Poll::Pending;
-            }
-            if test.extension_since.is_none() {
-                test.extension_since = Some(Instant::now());
-                let slot = test.extension_toolbar.clone();
-                win.chrome_view()
-                    .eval_with_result("document.title", move |title| {
-                        if let Ok(mut slot) = slot.lock() {
-                            *slot = Some(title);
-                        }
-                    });
             }
             // Longer than it took the extension to mark the web page.
             if !waited(test.extension_since, 2500) {
+                test.extension_since.get_or_insert_with(Instant::now);
                 return Poll::Pending;
             }
-            let Some(toolbar) = test
-                .extension_toolbar
-                .lock()
-                .ok()
-                .and_then(|slot| slot.clone())
-            else {
-                return Poll::Pending;
+            let Some(view) = win.view(id) else {
+                return Poll::Fail("the tab has no view".into());
             };
-            for (what, text) in [("the internal page", &title), ("the toolbar", &toolbar)] {
-                if text.contains(EXTENSION_MARK) || text.contains(EXTENSION_INJECTED_MARK) {
-                    return Poll::Fail(format!(
-                        "the extension reached {what}: its title is {text:?}"
-                    ));
-                }
+            view.eval_with_result(EXTENSION_PROBE, ask("an internal page"));
+            win.chrome_view()
+                .eval_with_result(EXTENSION_PROBE, ask("the toolbar"));
+            test.extension_asked = 2;
+            if let Some(popup) = win.overlay_view() {
+                popup.eval_with_result(EXTENSION_PROBE, ask("the popup document"));
+                test.extension_asked = 3;
             }
-            if title.is_empty() {
-                return Poll::Fail("the internal page has no title to judge by".into());
-            }
-            // The same web page again, in a private window.
-            app.core.queue(super::state::AppAction::NewWindow {
-                private: true,
-                urls: vec![web_page.clone()],
-            });
             test.extension_since = None;
-            test.extension_phase = 4;
+            test.extension_phase = 30;
             Poll::Pending
         }
+        30 => {
+            let Some(answers) = answered(test) else {
+                return Poll::Pending;
+            };
+            for (what, answer) in &answers {
+                let Some(marks) = ExtensionMarks::of(answer) else {
+                    return Poll::Fail(format!(
+                        "{what} did not say what marks it carries: {answer:?}"
+                    ));
+                };
+                if marks.any() {
+                    return Poll::Fail(format!("the extension reached {what}: {answer}"));
+                }
+                if *what == "an internal page" && marks.title.is_empty() {
+                    return Poll::Fail("the internal page has no title: was it there?".into());
+                }
+            }
+            if title.contains(EXTENSION_MARK) || title.contains(EXTENSION_INJECTED_MARK) {
+                return Poll::Fail(format!(
+                    "the extension reached an internal page: its title is {title:?}"
+                ));
+            }
+            test.extension_popup_asked = answers.len() == 3;
+            // A proxy is made mandatory in this run, whose engine connects
+            // by itself: until the restart the extension must not run, as
+            // pages are not loaded (what it requests by itself would go
+            // around the proxy).
+            let behind_gateway = app.core.proxy.default_gateway_port().is_some();
+            let Some(proxy_id) = test
+                .proxy
+                .as_ref()
+                .map(|fixture| fixture.id)
+                .filter(|_| !behind_gateway)
+            else {
+                // This run's engine is behind the gateway (or there is no
+                // proxy to name): nothing has to wait for a restart.
+                test.extension_hold = "not tried";
+                test.extension_phase = 33;
+                return Poll::Pending;
+            };
+            let core = &mut app.core;
+            let Some(win) = app.windows.values_mut().next() else {
+                return Poll::Fail("no window".into());
+            };
+            for (key, value) in [
+                ("proxy_kill_switch", json!(true)),
+                ("proxy_active_id", json!(proxy_id)),
+                ("proxy_mode", json!("fixed")),
+            ] {
+                if let Err(err) = crate::browser::handlers::set_setting(win, core, key, value) {
+                    return Poll::Fail(format!("cannot set {key}: {err}"));
+                }
+            }
+            test.extension_phase = 31;
+            Poll::Pending
+        }
+        // Held back: the engine is asked what it has.
+        31 => {
+            if !app.core.route_paused {
+                return Poll::Pending;
+            }
+            if !app.core.extensions_held() {
+                return Poll::Fail(
+                    "pages are held back until the restart, and extensions are not".into(),
+                );
+            }
+            sync(app, test.extension_report.clone());
+            test.extension_phase = 32;
+            Poll::Pending
+        }
+        // The engine has it switched off, the user's choice is as it was -
+        // and it comes back with a direct connection.
+        32 => match verdict(report) {
+            Err(err) => Poll::Fail(err),
+            Ok(None) => Poll::Pending,
+            Ok(Some(Some(false))) => {
+                let chosen = app
+                    .core
+                    .extensions_wanted
+                    .iter()
+                    .find(|wanted| wanted.id == extension)
+                    .map(|wanted| wanted.enabled);
+                if chosen != Some(true) {
+                    return Poll::Fail(format!(
+                        "holding the extension back changed what the user chose: enabled is {chosen:?}"
+                    ));
+                }
+                let core = &mut app.core;
+                let Some(win) = app.windows.values_mut().next() else {
+                    return Poll::Fail("no window".into());
+                };
+                if let Err(err) =
+                    crate::browser::handlers::set_setting(win, core, "proxy_mode", json!("direct"))
+                {
+                    return Poll::Fail(format!("cannot set proxy_mode: {err}"));
+                }
+                test.extension_hold = "held";
+                test.extension_phase = 33;
+                Poll::Pending
+            }
+            Ok(Some(state)) => Poll::Fail(format!(
+                "with a mandatory proxy waiting for the restart, the engine has the extension as {state:?} (expected: there, not running)"
+            )),
+        },
+        // Nothing is held back (any more): the engine runs the extension.
+        33 => {
+            if app.core.route_paused || app.core.extensions_held() {
+                return Poll::Pending;
+            }
+            sync(app, test.extension_report.clone());
+            test.extension_phase = 34;
+            Poll::Pending
+        }
+        34 => match verdict(report) {
+            Err(err) => Poll::Fail(err),
+            Ok(None) => Poll::Pending,
+            Ok(Some(Some(true))) => {
+                // The same web page again, in a private window.
+                app.core.queue(super::state::AppAction::NewWindow {
+                    private: true,
+                    urls: vec![web_page.clone()],
+                });
+                test.extension_phase = 4;
+                Poll::Pending
+            }
+            Ok(Some(state)) => Poll::Fail(format!(
+                "with nothing held back, the engine has the extension as {state:?} (expected: running)"
+            )),
+        },
         // A private window: the extension does not run there.
         4 => {
             let Some((private_id, private_title)) = app
@@ -2709,8 +2926,17 @@ fn step_extension(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                 } else {
                     "a script it asked the engine to run in the tab did not run (this engine does not offer that to extensions here)"
                 };
+                let own = if test.extension_popup_asked {
+                    "an internal page, the toolbar and the popup document"
+                } else {
+                    "an internal page and the toolbar"
+                };
+                let hold = match test.extension_hold {
+                    "held" => "while a proxy made mandatory mid-run waited for the restart the engine had it switched off, and running again afterwards",
+                    _ => "(a mandatory proxy waiting for a restart was not tried: this run's engine is behind the gateway)",
+                };
                 Poll::Pass(format!(
-                    "the extensions page sent a package to the host in pieces, was told what it asks for, and installed it while the browser ran; given every website, the extension marked a web page with its content script; {asked}; neither reached an internal page or the toolbar; it did not run in a private window; disabled, it left pages alone; removed, the engine had it no more"
+                    "the extensions page sent a package to the host in pieces, was told what it asks for, and installed it while the browser ran; given every website, the extension marked a web page with its content script; {asked}; {own}, loaded while the extension ran and asked directly, carried neither mark; {hold}; it did not run in a private window; disabled, it left pages alone; removed, the engine had it no more"
                 ))
             }
             Ok(Some(Some(_))) => Poll::Fail("the engine still has the removed extension".into()),

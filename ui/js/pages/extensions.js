@@ -3,7 +3,7 @@
 // The list of installed extensions, and installing one. Installing is two
 // steps with the user between them: the host reads a package and says what
 // it is and what it asks for; only the user's yes installs it.
-import { call, send } from "../lib/bridge.js";
+import { call, on, send } from "../lib/bridge.js";
 import { h, icon, mount } from "../lib/dom.js";
 import { t, has } from "../lib/i18n.js";
 import { formatBytes } from "../lib/format.js";
@@ -11,10 +11,12 @@ import { initPage, confirmDialog, dialog, emptyState, notice, showError, toast, 
 
 await initPage("page.extensions");
 
-let data = { supported: true, running: false, restart_needed: false, extensions: [], piece_bytes: 1048576, max_bytes: 134217728 };
+let data = { supported: true, running: false, restart_needed: false, held: false, extensions: [], piece_bytes: 1048576, max_bytes: 134217728 };
 let busy = null;
 
 const content = h("div.ext-body");
+const fromFile = h("button.btn", { attrs: { "data-action": "from-file" }, onclick: () => filePicker.click() }, icon("upload"), t("ext.add.file"));
+const fromStore = h("button.btn.primary", { attrs: { "data-action": "from-store" }, onclick: () => storeDialog().catch(showError) }, icon("plus"), t("ext.add.store"));
 const filePicker = h("input.hidden", { type: "file", accept: ".crx,.zip,application/zip,application/x-chrome-extension" });
 filePicker.addEventListener("change", () => {
   const file = filePicker.files && filePicker.files[0];
@@ -31,11 +33,7 @@ mount(
       h(
         "div.page-header",
         h("h1", { text: t("page.extensions") }),
-        h(
-          "div.actions",
-          h("button.btn", { attrs: { "data-action": "from-file" }, onclick: () => filePicker.click() }, icon("upload"), t("ext.add.file")),
-          h("button.btn.primary", { attrs: { "data-action": "from-store" }, onclick: () => storeDialog().catch(showError) }, icon("plus"), t("ext.add.store"))
-        )
+        h("div.actions", fromFile, fromStore)
       ),
       h("p.page-sub", { text: t("ext.intro") }),
       content,
@@ -112,7 +110,7 @@ async function act(work) {
 }
 
 function card(extension) {
-  const usable = data.running && extension.enabled && !extension.problem;
+  const usable = data.running && !data.held && extension.enabled && !extension.problem;
   return h(
     "div.ext-card",
     { class: extension.enabled ? "" : "off", attrs: { "data-id": extension.id } },
@@ -157,6 +155,16 @@ function render() {
   if (!data.supported) notices.push(notice("info", t("ext.unsupported")));
   if (data.restart_needed) {
     notices.push(notice("warn", t("ext.restart"), h("button.btn.primary", { text: t("common.restart_now"), onclick: () => send("app.restart") })));
+  }
+  if (data.held) {
+    notices.push(
+      notice("warn", t("ext.held"), h("button.btn.primary", { attrs: { "data-action": "restart-held" }, text: t("common.restart_now"), onclick: () => send("app.restart") }))
+    );
+  }
+  // Nothing is given to the engine while extensions are held back.
+  for (const button of [fromFile, fromStore]) {
+    button.disabled = !!data.held;
+    button.title = data.held ? t("error.extension_held") : "";
   }
   mount(
     content,
@@ -298,5 +306,11 @@ async function offerDialog(offer) {
     return answer;
   });
 }
+
+// A mandatory proxy began or stopped waiting for the restart: extensions are
+// held back with the pages of ordinary tabs, and let go with them.
+on("extensions.changed", () => {
+  if (!busy) reload();
+});
 
 await reload();

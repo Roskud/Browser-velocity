@@ -29,9 +29,21 @@ fn unavailable(why: &str) -> EngineReport {
 }
 
 impl Core {
+    /// Are the extensions in the engine of ordinary tabs held back until
+    /// the restart? They are whenever its pages are (see
+    /// `ProxyService::route_paused`): the settings forbid direct
+    /// connections, the engine of this run still connects the way it was
+    /// started, and what an extension requests by itself - a page does not
+    /// have to be open for that - would go out that way.
+    pub fn extensions_held(&self) -> bool {
+        self.extensions_allowed && self.proxy.route_paused(&self.settings)
+    }
+
     /// Leaves with the context `name` the plan of what its engine should
-    /// run: the extensions in `extensions_wanted`.
+    /// run: the extensions in `extensions_wanted` - none of them, in the
+    /// engine of ordinary tabs, while they are held back.
     pub fn plan_extensions(&mut self, name: &str, then: Option<Then>) {
+        let held = name == DEFAULT_CONTEXT && self.extensions_held();
         let events = self.events.clone();
         let tell = move |report: EngineReport, context: String, given: HashMap<String, String>| {
             let _ = events.send_event(UserEvent::Task(Box::new(move |app| {
@@ -55,7 +67,13 @@ impl Core {
                 HashMap::new(),
             );
         }
-        let wanted: Vec<Wanted> = self.extensions_wanted.clone();
+        let mut wanted: Vec<Wanted> = self.extensions_wanted.clone();
+        if held {
+            // The engine keeps them; they do not run.
+            for extension in &mut wanted {
+                extension.enabled = false;
+            }
+        }
         // A version the engine was not given yet is installed over the one
         // it has.
         let synced = store::read_synced(&context.data_dir);

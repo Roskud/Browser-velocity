@@ -645,6 +645,7 @@ impl App {
     fn sync_restart_notice(&mut self) {
         let paused = self.core.proxy.route_paused(&self.core.settings);
         let newly_paused = paused && !self.core.route_paused;
+        let extensions_follow = paused != self.core.route_paused && self.core.extensions_allowed;
         self.core.route_paused = paused;
         let wanted = self.core.restart_wanted();
         for win in self.windows.values_mut() {
@@ -678,6 +679,15 @@ impl App {
                     }],
                 );
             }
+        }
+        if extensions_follow {
+            // The extensions of ordinary tabs' engine stop with its pages
+            // and start again with them (see `Core::extensions_held`).
+            self.sync_extensions(Box::new(|app, _| {
+                for win in app.windows.values() {
+                    win.broadcast_page_event("extensions.changed", &Value::Null);
+                }
+            }));
         }
     }
 

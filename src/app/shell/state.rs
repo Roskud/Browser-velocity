@@ -390,6 +390,7 @@ impl Core {
             return false;
         };
         self.extensions_allowed
+            && !self.extensions_held()
             && self.extensions_wanted.iter().any(|extension| {
                 extension.id == id
                     && extension.enabled

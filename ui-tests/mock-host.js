@@ -47,6 +47,7 @@ const extensionList = {
   supported: true,
   running: true,
   restart_needed: false,
+  held: false,
   piece_bytes: 1048576,
   max_bytes: 134217728,
   extensions: [

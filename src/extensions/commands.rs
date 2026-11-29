@@ -184,6 +184,9 @@ fn list_of(installed: &[Installed], core_state: &ListState) -> Value {
         // An extension should run, and the engine was started without
         // extensions: it will after a restart.
         "restart_needed": !core_state.allowed && installed.iter().any(|extension| extension.enabled),
+        // Held back with the pages of ordinary tabs, until the restart a
+        // mandatory proxy waits for (see `Core::extensions_held`).
+        "held": core_state.held,
         "piece_bytes": PIECE_BYTES,
         "max_bytes": MAX_PACKAGE_BYTES,
         "extensions": extensions,
@@ -192,6 +195,7 @@ fn list_of(installed: &[Installed], core_state: &ListState) -> Value {
 
 struct ListState {
     allowed: bool,
+    held: bool,
     problems: std::collections::HashMap<String, String>,
 }
 
@@ -199,9 +203,20 @@ impl ListState {
     fn of(core: &Core) -> ListState {
         ListState {
             allowed: core.extensions_allowed,
+            held: core.extensions_held(),
             problems: core.extension_problems.clone(),
         }
     }
+}
+
+/// While extensions are held back nothing new is given to the engine: an
+/// extension is running from the moment the engine has it until the moment
+/// it is switched off there, and that moment would be enough for a request.
+fn held_error() -> CmdError {
+    error(
+        "extension_held",
+        "extensions are held back until the browser is restarted",
+    )
 }
 
 /// Answers with the list after the engines have been told what changed.
@@ -381,6 +396,10 @@ pub fn handle(
         }
         "extensions.install" => {
             let install = parse!(ByTicket);
+            if core.extensions_held() {
+                // The offer stays, for when nothing is held back any more.
+                return Some(Err(held_error()));
+            }
             let Some(pending) = core
                 .extension_pending
                 .take()
@@ -466,6 +485,7 @@ pub fn handle(
             let url = core
                 .extensions_wanted
                 .iter()
+                .filter(|_| !core.extensions_held())
                 .find(|extension| extension.id == open.id && extension.enabled)
                 .and_then(|extension| match open.page.as_str() {
                     "options" => extension.pages.first(),
