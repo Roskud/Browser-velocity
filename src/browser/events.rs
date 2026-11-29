@@ -1,6 +1,6 @@
 //! Reactions of a window to WebView events and browser commands.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde_json::json;
 
@@ -14,11 +14,18 @@ use crate::{
     app::shell::{state::AppAction, Core},
     downloads::{self, DownloadState},
     history::{self, Transition},
-    navigation::{self, classify_web_error, internal, omnibox::http_fallback, InternalPage},
+    navigation::{
+        self, classify_web_error, errors::web_error_status, internal, omnibox::http_fallback,
+        InternalPage,
+    },
     storage::now_ms,
     tabs::{InsertAt, TabId, TabState, DEFAULT_CONTEXT},
     webview::events::{DownloadEvent, ViewEvent, ViewId},
 };
+
+/// How long an aborted navigation waits for a download to claim it before
+/// it is treated as a failed page load.
+const ABORT_GRACE: Duration = Duration::from_millis(400);
 
 impl BrowserWindow {
     /// Entry point for everything a WebView of this window reports.
@@ -154,56 +161,32 @@ impl BrowserWindow {
                 let kind = classify_web_error(error_status);
                 tracing::debug!(error_status, http_status, ?kind, "navigation failed");
                 if std::mem::take(&mut self.nav.entry(id).or_default().became_download) {
-                    // The response was a file: the engine aborts the
-                    // navigation and the tab stays on the page it was
-                    // showing. Put its address back.
-                    self.nav.entry(id).or_default().pending_url = None;
-                    self.finish_navigation(core, id, false);
-                    let committed = self.views.get(&id).map(|view| view.url());
-                    match committed.filter(|url| !url.is_empty()) {
-                        Some(url) => self.apply_url(core, id, &url),
-                        None => {
-                            if let Some(tab) = self.strip.get_mut(id) {
-                                tab.url = String::new();
-                            }
-                        }
-                    }
-                    self.mark_dirty();
-                    self.session_dirty = true;
+                    self.settle_download_navigation(core, id);
                     return;
                 }
-                if !kind.shows_error_page() || internal::is_internal_platform_url(core.flavor, &url)
+                if error_status == web_error_status::CONNECTION_ABORTED
+                    && !internal::is_internal_platform_url(core.flavor, &url)
                 {
-                    // Cancelled navigations and failures of our own pages are
-                    // not replaced by an error page.
-                    self.nav.entry(id).or_default().pending_url = None;
+                    // WebView2 reports a navigation that turns into a
+                    // download as aborted - and does so *before* it announces
+                    // the download. Wait a moment for that announcement
+                    // before calling this a failed page load.
+                    self.nav.entry(id).or_default().aborted = Some((url, error_status));
+                    let events = core.events.clone();
+                    let window = self.window.id();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(ABORT_GRACE);
+                        let _ = events.send_event(crate::app::shell::UserEvent::Task(Box::new(
+                            move |app| {
+                                if let Some(win) = app.windows.get_mut(&window) {
+                                    win.resolve_aborted_navigation(&mut app.core, id);
+                                }
+                            },
+                        )));
+                    });
                     return;
                 }
-                let meta = self.nav.entry(id).or_default();
-                let failed_url = meta
-                    .pending_url
-                    .take()
-                    .filter(|u| !u.is_empty() && !u.starts_with("velocity://"))
-                    .unwrap_or_else(|| core.to_display_url(&url));
-                let upgraded = std::mem::take(&mut meta.https_upgraded);
-                let typed = meta.typed;
-                self.finish_navigation(core, id, false);
-                if upgraded && kind.allows_http_fallback() {
-                    if let Some(fallback) = http_fallback(&failed_url) {
-                        tracing::info!(
-                            "HTTPS upgrade failed; retrying the typed address over HTTP"
-                        );
-                        self.navigate_display(core, id, &fallback, typed, false);
-                        return;
-                    }
-                }
-                self.show_error_page(
-                    core,
-                    id,
-                    &failed_url,
-                    kind.code(),
-                    &format!("status {error_status}"),
-                );
+                self.fail_navigation(core, id, &url, error_status);
             }
             ViewEvent::NavigationDenied { url } => {
                 tracing::debug!(len = url.len(), "navigation denied by policy");
@@ -321,6 +304,73 @@ impl BrowserWindow {
             | ViewEvent::Download(_)
             | ViewEvent::RuntimeUpdated => {}
         }
+    }
+
+    /// A navigation ended because its response is being downloaded: the tab
+    /// stays on the page it was showing and gets that page's address back.
+    fn settle_download_navigation(&mut self, core: &mut Core, id: TabId) {
+        let meta = self.nav.entry(id).or_default();
+        meta.pending_url = None;
+        meta.aborted = None;
+        meta.became_download = false;
+        self.finish_navigation(core, id, false);
+        let committed = self.views.get(&id).map(|view| view.url());
+        match committed.as_deref().filter(|url| !url.is_empty()) {
+            Some(url) => self.apply_url(core, id, url),
+            None => {
+                if let Some(tab) = self.strip.get_mut(id) {
+                    tab.url = String::new();
+                }
+            }
+        }
+        if let Some(tab) = self.strip.get_mut(id) {
+            tab.loading = false;
+        }
+        self.mark_dirty();
+        self.session_dirty = true;
+    }
+
+    /// The grace period for an aborted navigation is over and no download
+    /// claimed it: it was a failed page load after all.
+    pub fn resolve_aborted_navigation(&mut self, core: &mut Core, id: TabId) {
+        if let Some((url, status)) = self.nav.entry(id).or_default().aborted.take() {
+            self.fail_navigation(core, id, &url, status);
+        }
+    }
+
+    /// Handles a failed main-frame navigation: retry over HTTP where that is
+    /// reasonable, otherwise the error page.
+    fn fail_navigation(&mut self, core: &mut Core, id: TabId, url: &str, error_status: i32) {
+        let kind = classify_web_error(error_status);
+        if !kind.shows_error_page() || internal::is_internal_platform_url(core.flavor, url) {
+            // Cancelled navigations and failures of our own pages are not
+            // replaced by an error page.
+            self.nav.entry(id).or_default().pending_url = None;
+            return;
+        }
+        let meta = self.nav.entry(id).or_default();
+        let failed_url = meta
+            .pending_url
+            .take()
+            .filter(|u| !u.is_empty() && !u.starts_with("velocity://"))
+            .unwrap_or_else(|| core.to_display_url(url));
+        let upgraded = std::mem::take(&mut meta.https_upgraded);
+        let typed = meta.typed;
+        self.finish_navigation(core, id, false);
+        if upgraded && kind.allows_http_fallback() {
+            if let Some(fallback) = http_fallback(&failed_url) {
+                tracing::info!("HTTPS upgrade failed; retrying the typed address over HTTP");
+                self.navigate_display(core, id, &fallback, typed, false);
+                return;
+            }
+        }
+        self.show_error_page(
+            core,
+            id,
+            &failed_url,
+            kind.code(),
+            &format!("status {error_status}"),
+        );
     }
 
     /// Updates a tab's URL from a platform URL reported by its WebView.
@@ -444,11 +494,14 @@ impl BrowserWindow {
                 mime,
                 total_bytes,
             } => {
-                // If this view is in the middle of a navigation, that
-                // navigation is what became this download.
+                // A navigation of this view became this download. Depending
+                // on the engine's timing it has either just been reported as
+                // aborted, or is still in flight.
                 if let Some(tab) = self.view_tabs.get(&view).copied() {
                     let meta = self.nav.entry(tab).or_default();
-                    if meta.started.is_some() {
+                    if meta.aborted.is_some() {
+                        self.settle_download_navigation(core, tab);
+                    } else if meta.started.is_some() {
                         meta.became_download = true;
                     }
                 }

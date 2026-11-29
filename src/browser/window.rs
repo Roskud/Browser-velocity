@@ -82,6 +82,9 @@ pub struct NavMeta {
     /// The navigation in flight turned into a download: it will be reported
     /// as aborted, which is not an error and must not replace the page.
     pub became_download: bool,
+    /// A navigation was reported as aborted and it is not yet known whether
+    /// a download is the reason: `(platform URL, error status)`.
+    pub aborted: Option<(String, i32)>,
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq)]

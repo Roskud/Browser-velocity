@@ -296,7 +296,7 @@ const views = {
     const apply = async (cmd, args) => {
       try {
         const result = await call(cmd, args);
-        if (result && result.restart_required) {
+        if (result && (result.restart || result.restart_required)) {
           note.classList.remove("hidden");
           mount(
             note,
@@ -322,17 +322,28 @@ const views = {
         h("span.name", { text: label }),
         meta ? h("span.meta", { text: meta }) : null
       );
-    const proxies = (state.proxies || []).slice().sort((a, b) => Number(b.favorite) - Number(a.favorite));
+    // Favorites first; the popup is a quick switch, the full list lives in
+    // the Proxy Manager.
+    const all = (state.proxies || []).slice().sort((a, b) => Number(b.favorite) - Number(a.favorite));
+    const proxies = all.slice(0, 12);
+    const current = all.find((proxy) => proxy.id === state.current_id) || null;
+    const statusKey = { blocked: "proxy.status.blocked", fallback: "proxy.status.fallback", failover: "proxy.status.failover", restart: "proxy.restart_needed" }[state.status];
+    const detail = [
+      current ? `${current.kind.toUpperCase()} · ${current.host.includes(":") ? `[${current.host}]` : current.host}:${current.port}` : "",
+      statusKey ? t(statusKey) : "",
+    ]
+      .filter(Boolean)
+      .join(" — ");
     const rows = [
       option(t("proxy.direct"), state.mode === "direct", "", () => apply("proxy.set_mode", { mode: "direct" })),
       option(t("proxy.system"), state.mode === "system", "", () => apply("proxy.set_mode", { mode: "system" })),
     ];
-    if (proxies.length > 1) {
+    if (all.length > 1) {
       rows.push(
         option(
           t("proxy.rotation"),
           state.mode === "rotation",
-          tn("proxy.pool", state.rotation_pool_size || proxies.length),
+          tn("proxy.pool", (state.pool || []).length),
           () => apply("proxy.set_mode", { mode: "rotation" })
         )
       );
@@ -350,11 +361,18 @@ const views = {
       h("div.bubble-title", icon("proxy"), t("proxy.title")),
       h(
         "div.proxy-current",
-        h("span.dot", { class: state.status === "error" ? "danger" : state.status === "warn" ? "warn" : "ok" }),
-        h("div.grow", h("div.name", { text: state.label }), h("div.bubble-note", { text: state.detail || "" })),
+        h("span.dot", { class: state.status === "blocked" ? "danger" : state.status === "ok" ? "ok" : "warn" }),
+        h(
+          "div.grow",
+          h("div.name", { text: state.label || t(state.mode === "direct" ? "proxy.direct" : "proxy.title") }),
+          h("div.bubble-note", { text: detail })
+        ),
         state.kill_switch ? h("span.badge.accent", { text: t("proxy.kill_switch_short") }) : null
       ),
       h("div.proxy-list", rows),
+      all.length > proxies.length
+        ? h("div.bubble-note", { text: t("proxy.more_in_manager", { n: all.length - proxies.length }) })
+        : null,
       note,
       h(
         "div.bubble-actions",
