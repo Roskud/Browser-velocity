@@ -228,6 +228,60 @@ jobs:
           Get-ChildItem dist | Format-Table Name, Length
           Get-FileHash dist\*.exe -Algorithm SHA256 | Format-Table Hash, Path
 
+      # The installer itself is exercised, not only compiled: a silent install,
+      # the installed copy passing the end-to-end check from where it was
+      # installed, and a silent uninstall that removes the program but never
+      # the user's data.
+      - name: Install, run the installed browser, uninstall
+        shell: pwsh
+        run: |
+          function Fail([string]$message) { Write-Host "::error::$message"; exit 1 }
+          $setup = Get-ChildItem dist\VelocityBrowser-*-setup.exe | Select-Object -First 1
+          $target = Join-Path $env:LOCALAPPDATA 'Programs\Velocity Browser'
+          $exe = Join-Path $target 'velocity.exe'
+          $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\VelocityBrowser'
+          $shortcut = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Velocity Browser\Velocity Browser.lnk'
+
+          $install = Start-Process -FilePath $setup.FullName -ArgumentList '/S' -PassThru -Wait
+          if ($install.ExitCode -ne 0) { Fail "the installer exited with code $($install.ExitCode)" }
+          if (-not (Test-Path $exe)) { Fail 'velocity.exe was not installed' }
+          if (-not (Test-Path (Join-Path $target 'uninstall.exe'))) { Fail 'no uninstaller was installed' }
+          if (-not (Test-Path (Join-Path $target 'LICENSES-THIRD-PARTY.txt'))) { Fail 'the third-party licenses were not installed' }
+          if (-not (Test-Path $key)) { Fail 'no entry in the list of installed applications' }
+          if (-not (Test-Path $shortcut)) { Fail 'no Start menu shortcut' }
+          $entry = Get-ItemProperty $key
+          Write-Host "installed: $($entry.DisplayName) $($entry.DisplayVersion) in $($entry.InstallLocation)"
+          Get-ChildItem $target | ForEach-Object { Write-Host ("  {0,-28} {1,10:N0} bytes" -f $_.Name, $_.Length) }
+
+          # The installed copy works from where it was installed.
+          $data = Join-Path $env:RUNNER_TEMP 'velocity-installed-selftest'
+          $report = Join-Path $env:RUNNER_TEMP 'selftest-installed.json'
+          $run = Start-Process -FilePath $exe -ArgumentList '--user-data-dir', $data, '--self-test', $report -PassThru
+          if (-not $run.WaitForExit(200000)) { $run.Kill(); Fail 'the installed browser did not finish its self-test' }
+          Get-Process msedgewebview2 -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          if (Test-Path $report) { Copy-Item $report 'dist\selftest-report-installed.json' }
+          if ($run.ExitCode -ne 0) { if (Test-Path $report) { Get-Content $report | Out-Host }; Fail "the installed browser failed its self-test (exit code $($run.ExitCode))" }
+          $result = Get-Content $report -Raw | ConvertFrom-Json
+          Write-Host "installed copy: self-test ok=$($result.ok) passed=$($result.passed) failed=$($result.failed) skipped=$($result.skipped)"
+
+          # Browsing data must survive an uninstall that was not asked to remove it.
+          $userData = Join-Path $env:LOCALAPPDATA 'Velocity Browser'
+          New-Item -ItemType Directory -Force $userData | Out-Null
+          $marker = Join-Path $userData 'ci-marker.txt'
+          Set-Content -Path $marker -Value 'user data'
+
+          Start-Process -FilePath (Join-Path $target 'uninstall.exe') -ArgumentList '/S' -Wait
+          # The uninstaller continues from a temporary copy of itself.
+          $deadline = (Get-Date).AddSeconds(60)
+          while ((Test-Path $exe) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
+          Start-Sleep -Seconds 2
+          if (Test-Path $exe) { Fail 'velocity.exe is still there after the uninstall' }
+          if (Test-Path $key) { Fail 'the entry in the list of installed applications is still there' }
+          if (Test-Path $shortcut) { Fail 'the Start menu shortcut is still there' }
+          if (-not (Test-Path $marker)) { Fail 'a silent uninstall removed user data' }
+          Write-Host 'uninstalled: program, shortcuts and registry entry are gone; user data was kept'
+          Remove-Item -Recurse -Force $userData
+
       # Uploaded even when the self-test fails: the report and the browser log
       # are what explain the failure.
       - name: Upload build
@@ -268,6 +322,13 @@ jobs:
           if (Test-Path $log) {
             Write-Host '== tab switches (from the browser log) =='
             Select-String -Path $log -Pattern 'tab switch' | Select-Object -Last 8 | ForEach-Object { Write-Host ('  ' + ($_.Line -replace '^.*tab switch', '')) }
+            Write-Host '== focus after a switch (from the browser log) =='
+            Select-String -Path $log -Pattern 'tab focused' | Select-Object -Last 6 | ForEach-Object { Write-Host ('  ' + ($_.Line -replace '^.*tab focused', '')) }
+          }
+          $installed = 'dist\selftest-report-installed.json'
+          if (Test-Path $installed) {
+            $i = Get-Content $installed -Raw | ConvertFrom-Json
+            Write-Host "== installed copy (after the installer ran): self-test ok=$($i.ok) passed=$($i.passed) failed=$($i.failed) skipped=$($i.skipped) =="
           }
           Write-Host '== files =='
           Get-ChildItem dist\*.exe | ForEach-Object { Write-Host ("  {0,-36} {1,10:N0} bytes" -f $_.Name, $_.Length) }

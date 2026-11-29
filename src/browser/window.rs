@@ -149,6 +149,11 @@ pub struct BrowserWindow {
     /// Tabs whose views are still shown underneath the active one and are
     /// hidden a moment after a switch (see `activate_tab`).
     hide_later: Vec<TabId>,
+    /// The active tab's view was shown and is still to be given the
+    /// keyboard focus. Moving the focus is a slow call into the engine
+    /// (about 20 ms measured), so it follows the switch instead of being
+    /// part of it - unless something else asked for the focus meanwhile.
+    focus_later: std::cell::Cell<bool>,
     /// A WebView created ahead of need, holding nothing but the engine's
     /// initial empty document. The next tab that needs a view in the default
     /// context takes it instead of waiting for a new one to be created.
@@ -335,6 +340,7 @@ impl BrowserWindow {
             view_tabs: HashMap::new(),
             layout_epoch: 1,
             hide_later: Vec::new(),
+            focus_later: std::cell::Cell::new(false),
             spare: None,
             detached: HashMap::new(),
             page_tokens: HashMap::new(),
@@ -723,7 +729,7 @@ impl BrowserWindow {
             tab.last_active_ms = now_ms();
         }
         let mut shown = false;
-        let mut timing = [0.0f64; 3];
+        let mut timing = [0.0f64; 2];
         if self.ensure_view(core, id) {
             let content = self.layout_now().content();
             let epoch = self.layout_epoch;
@@ -751,9 +757,8 @@ impl BrowserWindow {
                     }
                 }
                 timing[1] = mark.elapsed().as_secs_f64() * 1000.0;
-                let mark = Instant::now();
-                view.focus();
-                timing[2] = mark.elapsed().as_secs_f64() * 1000.0;
+                self.focus_later.set(true);
+                core.focus_pending = true;
                 shown = true;
             }
             if was_sleeping {
@@ -779,10 +784,24 @@ impl BrowserWindow {
             tracing::debug!(
                 place_ms = timing[0],
                 show_ms = timing[1],
-                focus_ms = timing[2],
                 total_ms = total,
                 "tab switch"
             );
+        }
+    }
+
+    /// Gives the keyboard focus to the tab that was just shown, unless
+    /// something else has taken it since.
+    pub fn focus_shown_tab(&self) {
+        if self.focus_later.replace(false) {
+            if let Some(view) = self.active_view() {
+                let started = Instant::now();
+                view.focus();
+                tracing::debug!(
+                    focus_ms = started.elapsed().as_secs_f64() * 1000.0,
+                    "tab focused"
+                );
+            }
         }
     }
 
@@ -1439,6 +1458,7 @@ impl BrowserWindow {
             if first {
                 overlay.raise();
                 overlay.set_visible(true);
+                self.focus_later.set(false);
                 overlay.focus();
             }
         }
@@ -1554,12 +1574,16 @@ impl BrowserWindow {
     }
 
     pub fn focus_content(&self) {
+        self.focus_later.set(false);
         if let Some(view) = self.active_view() {
             view.focus();
         }
     }
 
     pub fn focus_chrome(&self) {
+        // The toolbar wants the focus (address bar): a tab that was just
+        // shown must not take it away a moment later.
+        self.focus_later.set(false);
         self.chrome.focus();
     }
 

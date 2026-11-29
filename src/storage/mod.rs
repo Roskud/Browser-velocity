@@ -95,7 +95,13 @@ pub fn open_memory_connection(schema: &Schema) -> Result<Connection> {
     Ok(conn)
 }
 
-type Job = Box<dyn FnOnce(&mut Connection) + Send + 'static>;
+type Work = Box<dyn FnOnce(&mut Connection) + Send + 'static>;
+
+enum Job {
+    Run(Work),
+    /// Finish: fold the write-ahead log back, close the file, acknowledge.
+    Close(mpsc::SyncSender<()>),
+}
 
 /// Counters describing the work done by a database worker.
 #[derive(Debug, Default)]
@@ -175,9 +181,17 @@ impl Db {
         thread::Builder::new()
             .name("velocity-db".into())
             .spawn(move || {
+                let mut closed = None;
                 while let Ok(job) = rx.recv() {
+                    let work = match job {
+                        Job::Run(work) => work,
+                        Job::Close(done) => {
+                            closed = Some(done);
+                            break;
+                        }
+                    };
                     let started = Instant::now();
-                    job(&mut conn);
+                    work(&mut conn);
                     let elapsed = started.elapsed();
                     worker_stats.record(elapsed);
                     if elapsed >= SLOW_JOB {
@@ -187,9 +201,14 @@ impl Db {
                         );
                     }
                 }
-                // All handles are gone: fold the WAL back into the main file so
-                // the profile directory is left compact.
+                // Closed, or all handles are gone: fold the WAL back into the
+                // main file so the profile directory is left compact, then
+                // let go of the file.
                 let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+                drop(conn);
+                if let Some(done) = closed {
+                    let _ = done.send(());
+                }
             })
             .expect("failed to spawn database worker thread");
         Db {
@@ -216,9 +235,9 @@ impl Db {
     {
         let (tx, rx) = mpsc::sync_channel(1);
         self.tx
-            .send(Box::new(move |conn| {
+            .send(Job::Run(Box::new(move |conn| {
                 let _ = tx.send(f(conn));
-            }))
+            })))
             .map_err(|_| Error::Closed)?;
         rx.recv().map_err(|_| Error::Closed)?
     }
@@ -232,7 +251,7 @@ impl Db {
         F: FnOnce(&mut Connection) -> Result<T> + Send + 'static,
         D: FnOnce(Result<T>) + Send + 'static,
     {
-        let job: Job = Box::new(move |conn| done(f(conn)));
+        let job = Job::Run(Box::new(move |conn| done(f(conn))));
         if self.tx.send(job).is_err() {
             tracing::error!("database worker is gone; dropping job");
         }
@@ -254,11 +273,62 @@ impl Db {
     pub fn flush(&self) {
         let _ = self.call(|_| Ok(()));
     }
+
+    /// Runs what is queued, folds the write-ahead log back into the database
+    /// file and closes it; returns once that is done (or `timeout` has
+    /// passed). Afterwards every handle to this database answers
+    /// [`Error::Closed`]. Without it the worker finishes on its own some
+    /// time after the last handle is dropped - too late for a process that
+    /// is about to exit, or for a caller that wants to remove the file.
+    pub fn close(&self, timeout: std::time::Duration) -> bool {
+        let (tx, rx) = mpsc::sync_channel(1);
+        if self.tx.send(Job::Close(tx)).is_err() {
+            return true; // already closed
+        }
+        rx.recv_timeout(timeout).is_ok()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn close_finishes_queued_work_and_releases_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("velocity.db");
+        let db = Db::open(&path, &PROFILE_SCHEMA).unwrap();
+        let other_handle = db.clone();
+        for i in 0..20 {
+            db.execute("insert setting", move |conn| {
+                conn.execute(
+                    "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, 'x')",
+                    [format!("k{i}")],
+                )?;
+                Ok(())
+            });
+        }
+        assert!(db.close(std::time::Duration::from_secs(10)));
+        // Every handle is closed now, and closing twice is harmless.
+        assert!(matches!(other_handle.call(|_| Ok(())), Err(Error::Closed)));
+        assert!(db.close(std::time::Duration::from_secs(1)));
+        // The queued writes were done first, the write-ahead log is folded
+        // back, and nothing holds the file: the directory can be removed
+        // (on Windows that fails while a file in it is open).
+        let wal = dir.path().join("velocity.db-wal");
+        assert!(!wal.exists() || std::fs::metadata(&wal).unwrap().len() == 0);
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM settings WHERE key LIKE 'k%'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 20);
+        drop(conn);
+        std::fs::remove_dir_all(dir.path()).unwrap();
+    }
 
     #[test]
     fn call_runs_on_worker_and_returns_value() {

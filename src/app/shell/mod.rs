@@ -87,6 +87,8 @@ const FILTER_TURN_GAP: Duration = Duration::from_millis(12);
 /// the new one, is told to hide. Long enough for the new view to have been
 /// put on screen first.
 const HIDE_COVERED_DELAY: Duration = Duration::from_millis(60);
+/// How long after a tab was shown it is given the keyboard focus.
+const FOCUS_SHOWN_DELAY: Duration = Duration::from_millis(4);
 const SPARE_VIEW_DELAY: Duration = Duration::from_millis(800);
 const SPARE_VIEW_STARTUP_DELAY: Duration = Duration::from_millis(2500);
 
@@ -106,6 +108,8 @@ pub struct App {
     filters_due: Option<Instant>,
     /// When to hide the views a tab switch left covered.
     hide_due: Option<Instant>,
+    /// When to give the keyboard focus to a tab that was just shown.
+    focus_due: Option<Instant>,
     /// Session of the previous run, offered for restore after a crash.
     previous_session: Option<Session>,
     self_test: Option<selftest::SelfTest>,
@@ -125,6 +129,7 @@ impl App {
             spare_due: Some(Instant::now() + SPARE_VIEW_STARTUP_DELAY),
             filters_due: None,
             hide_due: None,
+            focus_due: None,
             previous_session,
             self_test: None,
         }
@@ -797,7 +802,10 @@ impl App {
             });
         }
         self.core.before_exit(&self.windows);
-        self.core.db.flush();
+        // Everything queued is written and the files are closed before the
+        // process ends, so nothing is left half-way in a write-ahead log.
+        self.core.db.close(Duration::from_secs(5));
+        self.core.global_db.close(Duration::from_secs(2));
         // Dropping the windows closes their WebViews.
         self.windows.clear();
         self.exit_code = Some(code);
@@ -897,6 +905,15 @@ impl App {
             self.core.metrics.mark("warmup_done");
         }
 
+        if std::mem::take(&mut self.core.focus_pending) && self.focus_due.is_none() {
+            self.focus_due = Some(now + FOCUS_SHOWN_DELAY);
+        }
+        if self.focus_due.is_some_and(|due| now >= due) {
+            self.focus_due = None;
+            for win in self.windows.values() {
+                win.focus_shown_tab();
+            }
+        }
         if std::mem::take(&mut self.core.views_to_hide) {
             // Each switch pushes the moment back, so switching quickly back
             // and forth does not hide and show views for nothing.
@@ -1004,6 +1021,7 @@ impl App {
             self.spare_due,
             self.filters_due,
             self.hide_due,
+            self.focus_due,
             self.core.next_deadline(),
             test_due,
         ]

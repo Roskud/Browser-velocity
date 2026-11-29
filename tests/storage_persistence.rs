@@ -100,9 +100,9 @@ fn everything_survives_a_restart() {
                 Ok(id)
             })
             .unwrap();
-        db.flush();
+        // Closed the way the browser closes it at exit.
+        assert!(db.close(std::time::Duration::from_secs(10)));
         id
-        // The database handle is dropped here, as at exit.
     };
 
     // Second run.
@@ -160,7 +160,8 @@ fn everything_survives_a_restart() {
 fn a_database_of_another_kind_or_version_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let profile = dir.path().join("velocity.db");
-    drop(Db::open(&profile, &PROFILE_SCHEMA).unwrap());
+    let db = Db::open(&profile, &PROFILE_SCHEMA).unwrap();
+    assert!(db.close(std::time::Duration::from_secs(10)));
 
     // The profile database is not the installation-wide one.
     assert!(open_connection(&profile, &GLOBAL_SCHEMA).is_err());

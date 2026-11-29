@@ -118,6 +118,8 @@ pub struct Core {
     pub actions: Vec<AppAction>,
     /// Settings changed in a way that needs a restart to apply.
     pub restart_pending: bool,
+    /// A tab was shown and is still to receive the keyboard focus.
+    pub focus_pending: bool,
     /// A tab switch left the previous tab's view shown underneath the new
     /// one; it is hidden a moment later.
     pub views_to_hide: bool,
@@ -183,6 +185,7 @@ impl Core {
             started: Instant::now(),
             actions: Vec::new(),
             restart_pending: false,
+            focus_pending: false,
             views_to_hide: false,
             filter_work: false,
             spare_wanted: false,

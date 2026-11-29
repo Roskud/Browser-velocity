@@ -180,7 +180,9 @@ fn deleting_a_profile_removes_its_directory_and_nothing_else() {
             Ok(())
         })
         .unwrap();
-        db.flush();
+        // The profile is not running: nothing has its database open (on
+        // Windows an open file would keep its directory from being removed).
+        assert!(db.close(std::time::Duration::from_secs(10)));
         // Engine data of the profile, as the browser would have created it.
         let folder = inst.paths.profile(id).unwrap().webview_dir("default");
         std::fs::create_dir_all(&folder).unwrap();
