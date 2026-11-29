@@ -910,6 +910,31 @@ impl ProxyService {
         });
     }
 
+    /// Fetches and verifies the installer of the latest release (see
+    /// [`crate::update`]), by the same route as ordinary tabs. `done` hears
+    /// the installer's name and bytes, or why it could not be had.
+    pub fn fetch_update(
+        &mut self,
+        timeout: Duration,
+        done: impl FnOnce(Result<(String, Vec<u8>), crate::update::UpdateError>) + Send + 'static,
+    ) {
+        let Some(handle) = self.runtime_handle() else {
+            return done(Err(crate::update::UpdateError::Network));
+        };
+        let shared = self.shared.clone();
+        handle.spawn(async move {
+            let route_for = |host: &str| {
+                let host = rules::normalize_destination(host);
+                match shared.router.peek(Scope::Default, &host) {
+                    Decision::Direct { .. } => Ok(None),
+                    Decision::Proxy { upstream, .. } => Ok(Some(upstream)),
+                    Decision::Block { why } => Err(why.message().to_string()),
+                }
+            };
+            done(crate::update::fetch_and_verify_installer(&route_for, &shared.tls, timeout).await);
+        });
+    }
+
     fn gateway_running(&self) -> bool {
         self.default_gateway_port().is_some()
     }

@@ -24,6 +24,7 @@ pub mod settings;
 pub mod storage;
 pub mod tabs;
 pub mod ui;
+pub mod update;
 pub mod webview;
 
 /// Version of the browser (from Cargo.toml).

@@ -152,6 +152,8 @@ const CAPABILITIES: &[(&str, &[Who])] = &[
         ],
     ),
     ("settings.reset", &[Who::Page(P::Settings)]),
+    // --- updates -------------------------------------------------------------
+    ("update.", &[Who::Page(P::Settings), Who::Page(P::About)]),
     (
         "search.engines",
         &[Who::Overlay, Who::Page(P::Settings), Who::Page(P::NewTab)],

@@ -35,6 +35,46 @@ test("settings: changes go to the host one key at a time", async ({ page }) => {
   expect(errors).toEqual([]);
 });
 
+test("settings: a newer version is shown, checked on demand, installed and turned off", async ({ page }) => {
+  const newer = {
+    current: "0.1.6",
+    latest: "0.1.7",
+    newer: true,
+    notes: "New things.",
+    url: "https://github.com/Roskud/Browser-velocity/releases/tag/v0.1.7",
+    installable: true,
+    error: null,
+  };
+  const errors = await open(page, "settings", {
+    "update.state": newer,
+    "update.check": newer,
+    "update.install": { launched: true },
+    "settings.set": { restart_required: false },
+  });
+  // The General section shows the available version and how to see it.
+  const notice = page.locator(".notice.info", { hasText: "Version 0.1.7 is available" });
+  await expect(notice).toBeVisible();
+  await expect(notice.getByRole("button", { name: "What's new" })).toBeVisible();
+
+  // Check on demand.
+  await page.locator('[data-action="check-update"]').click();
+  expect(await count(page, "update.check")).toBe(1);
+
+  // Turn the notices off - sent as one setting.
+  await page.locator(".row", { hasText: "Tell me about new versions" }).locator(".switch").click();
+  expect(await last(page, "settings.set")).toEqual({ key: "update_notifications_enabled", value: false });
+
+  // Install: the host is asked (the browser would quit to run the installer).
+  await page.locator(".notice.info").getByRole("button", { name: "Update now" }).click();
+  expect(await count(page, "update.install")).toBe(1);
+  expect(errors).toEqual([]);
+});
+
+test("settings: an up-to-date browser says so", async ({ page }) => {
+  await open(page, "settings");
+  await expect(page.locator(".section", { hasText: "Updates" })).toContainText("You have the latest version");
+});
+
 test("settings: a pending restart is announced and reset asks first", async ({ page }) => {
   const { defaults } = require("../mock-host");
   const pending = JSON.parse(JSON.stringify(defaults["settings.get"]));

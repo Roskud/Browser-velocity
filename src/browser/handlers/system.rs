@@ -66,6 +66,7 @@ pub fn handle(
         "extensions" => {
             return crate::extensions::commands::handle(win, core, command, raw, responder)
         }
+        "update" => return crate::update::commands::handle(win, core, command, raw, responder),
         _ => {}
     }
     match command {

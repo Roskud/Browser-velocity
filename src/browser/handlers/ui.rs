@@ -432,6 +432,9 @@ fn infobar_action(win: &mut BrowserWindow, core: &mut Core, id: u64, action: &st
         ("restart-required", "restart") | ("runtime-updated", "restart") => {
             core.queue(AppAction::Restart)
         }
+        ("update-available", "update") => {
+            win.open_internal(core, crate::navigation::InternalPage::Settings)
+        }
         ("proxy-down", "open_proxy") => {
             win.open_internal(core, crate::navigation::InternalPage::Proxy)
         }

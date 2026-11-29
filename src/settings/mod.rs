@@ -157,6 +157,16 @@ pub struct Settings {
     pub hardware_acceleration: bool,
     pub devtools_enabled: bool,
     pub file_urls_enabled: bool,
+
+    // ---- Updates ----------------------------------------------------------
+    /// Tell the user when a newer version is published. On by default; a
+    /// setting written before this existed is read as on.
+    #[serde(default = "yes")]
+    pub update_notifications_enabled: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 pub const DEFAULT_HOMEPAGE: &str = "velocity://newtab";
@@ -210,6 +220,8 @@ impl Default for Settings {
             hardware_acceleration: true,
             devtools_enabled: true,
             file_urls_enabled: true,
+
+            update_notifications_enabled: true,
         }
     }
 }

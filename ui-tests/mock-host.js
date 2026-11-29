@@ -195,6 +195,7 @@ const defaults = {
       password_autosave: false, general_autofill: false, block_notification_requests: false,
       clear_on_exit: { history: false, downloads: false, cookies: false, cache: false },
       hardware_acceleration: true, devtools_enabled: false, file_urls_enabled: false,
+      update_notifications_enabled: true,
     },
     defaults: {},
     restart_keys: ["native_window_frame", "hardware_acceleration"],
@@ -205,6 +206,8 @@ const defaults = {
     download_dir: "C:\\Users\\me\\Downloads",
     language: "en",
   },
+  "update.state": { current: "0.1.6", latest: "0.1.6", newer: false, notes: "", url: "", installable: false, error: null },
+  "update.check": { current: "0.1.6", latest: "0.1.6", newer: false, notes: "", url: "", installable: false, error: null },
   "migration.sources": {
     sources: [
       { id: "a1b2c3d4e5f60718", browser: "Google Chrome", profile: "Мария", sole: false, bookmarks: true, history: true },

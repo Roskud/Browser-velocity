@@ -171,6 +171,10 @@ pub struct Core {
     pub extension_upload: Option<crate::extensions::commands::Upload>,
     /// A package that was read, waiting for the user to say yes or no.
     pub extension_pending: Option<crate::extensions::commands::Pending>,
+    /// What the last check for a newer version found (if one was made).
+    pub update_last: Option<crate::update::UpdateStatus>,
+    /// Whether a check for a newer version has already been made this run.
+    pub update_checked: bool,
 }
 
 /// Maximum number of favicons kept in memory.
@@ -236,6 +240,8 @@ impl Core {
             extensions_wanted: Vec::new(),
             extension_upload: None,
             extension_pending: None,
+            update_last: None,
+            update_checked: false,
         }
     }
 

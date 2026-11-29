@@ -691,6 +691,39 @@ impl App {
         }
     }
 
+    /// Asks GitHub whether a newer version was published; a newer one raises
+    /// a notice in every window. The settings page shows the same result.
+    fn start_update_check(&mut self) {
+        crate::update::commands::begin_check(&mut self.core, |app, status| {
+            app.core.update_checked = true;
+            if status.newer && app.core.settings.update_notifications_enabled {
+                app.raise_update_notice(&status);
+            }
+            for win in app.windows.values() {
+                win.broadcast_page_event("update.changed", &serde_json::Value::Null);
+            }
+        });
+    }
+
+    /// Puts a dismissible "a newer version is available" bar at the top of
+    /// every window, with a button that opens Settings.
+    fn raise_update_notice(&mut self, status: &crate::update::UpdateStatus) {
+        let version = status.latest.clone().unwrap_or_default();
+        for win in self.windows.values_mut() {
+            win.add_infobar(
+                "info",
+                "update-available",
+                "infobar.update_available",
+                json!({ "version": version }),
+                vec![InfobarAction {
+                    id: "update".into(),
+                    label_key: "infobar.update_open".into(),
+                    primary: true,
+                }],
+            );
+        }
+    }
+
     pub fn on_proxy_event(&mut self, event: crate::proxy::service::ProxyEvent) {
         use crate::proxy::service::ProxyEvent;
         if let ProxyEvent::Checked { proxy_id, result } = &event {
@@ -1026,6 +1059,10 @@ impl App {
             self.refresh_bookmarks();
             self.core.load_startup_caches();
             self.core.metrics.mark("warmup_done");
+            // Once per run, quietly ask whether a newer version was published.
+            if self.core.settings.update_notifications_enabled && !self.core.update_checked {
+                self.start_update_check();
+            }
         }
 
         if std::mem::take(&mut self.core.focus_pending) && self.focus_due.is_none() {

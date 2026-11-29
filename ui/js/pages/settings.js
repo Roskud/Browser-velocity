@@ -277,6 +277,84 @@ function importView() {
   ];
 }
 
+// ---- Updates -----------------------------------------------------------------
+//
+// The host checks GitHub for a newer release. The result is shown here; the
+// user can check on demand, turn the notices off, and (on Windows) install.
+
+const updater = { status: null, checking: false, installing: false, failure: null };
+
+async function loadUpdate() {
+  try {
+    updater.status = await call("update.state");
+  } catch (error) {
+    updater.status = null;
+  }
+}
+
+async function checkUpdate() {
+  if (updater.checking || updater.installing) return;
+  updater.checking = true;
+  updater.failure = null;
+  render();
+  try {
+    updater.status = await call("update.check");
+  } catch (error) {
+    updater.failure = error;
+  }
+  updater.checking = false;
+  render();
+}
+
+async function installUpdate() {
+  if (updater.installing) return;
+  updater.installing = true;
+  updater.failure = null;
+  render();
+  try {
+    // On success the browser quits to let the installer run; this call does
+    // not return in that case.
+    await call("update.install");
+  } catch (error) {
+    updater.failure = error;
+    updater.installing = false;
+    render();
+  }
+}
+
+function updateFailureText(error) {
+  const key = error && error.code ? `error.${error.code}` : "";
+  return key && t(key) !== key ? t(key) : (error && error.message) || String(error);
+}
+
+function updateSection() {
+  const s = updater.status || { current: "", newer: false };
+  const body = [row(t("set.update.current"), "", h("span.mono", { text: s.current || "–" }))];
+  if (updater.checking) {
+    body.push(h("p.section-note.update-checking", h("span.spinner"), h("span", { text: " " + t("set.update.checking") })));
+  } else if (updater.failure) {
+    body.push(notice("warn", t("set.update.failed", { reason: updateFailureText(updater.failure) })));
+  } else if (s.newer) {
+    const actions = [];
+    if (s.installable) {
+      actions.push(
+        h("button.btn.primary", {
+          disabled: updater.installing,
+          text: updater.installing ? t("set.update.installing") : t("set.update.install"),
+          onclick: () => installUpdate(),
+        })
+      );
+    }
+    actions.push(h("button.linkish", { text: t("set.update.notes"), onclick: (event) => openUrl(s.url, event) }));
+    body.push(notice("info", t("set.update.available", { version: s.latest || "" }), h("div.update-actions", ...actions)));
+  } else if (s.latest) {
+    body.push(h("p.section-note", { text: t("set.update.up_to_date") }));
+  }
+  body.push(h("div.group", row(t("set.update.notify"), t("set.update.notify.desc"), bool("update_notifications_enabled"))));
+  body.push(h("button.btn", { disabled: updater.checking, attrs: { "data-action": "check-update" }, text: t("set.update.check"), onclick: () => checkUpdate() }));
+  return section(t("set.update"), ...body);
+}
+
 const views = {
   import: importView,
   general: () => [
@@ -322,6 +400,7 @@ const views = {
         )
       )
     ),
+    updateSection(),
   ],
   appearance: () => [
     section(
@@ -531,4 +610,9 @@ async function reload() {
 }
 
 on("settings.changed", () => reload());
+on("update.changed", async () => {
+  await loadUpdate();
+  render();
+});
+await loadUpdate();
 await reload();
