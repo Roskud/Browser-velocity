@@ -2209,19 +2209,35 @@ fn step_site_errors(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             win.navigate_display(core, id, &empty, true, false);
             Poll::Pending
         }
-        _ => {
+        2 => {
             if loading || url != empty {
                 return Poll::Pending;
             }
             match error.as_deref() {
-                Some(code) if code == crate::navigation::errors::HTTP_ERROR_CODE => Poll::Pass(
-                    "a document sent with status 429 stayed on screen as the site sent it; an answer with status 404 and no document at all was replaced by the browser's page saying so".into(),
-                ),
+                Some(code) if code == crate::navigation::errors::HTTP_ERROR_CODE => {
+                    // The tab says "error page" from the moment the page is
+                    // asked for; the page itself arrives a moment later, put
+                    // there by the document it replaces. A navigation
+                    // started in between must not be lost to it.
+                    test.error_phase = 3;
+                    let next = test.server.url("/page1");
+                    win.navigate_display(core, id, &next, true, false);
+                    Poll::Pending
+                }
                 Some(code) => Poll::Fail(format!(
                     "the answer without a document was reported as \"{code}\""
                 )),
                 None => Poll::Pending,
             }
+        }
+        _ => {
+            let next = test.server.url("/page1");
+            if loading || url != next || title != "Velocity Test Page 1" || error.is_some() {
+                return Poll::Pending;
+            }
+            Poll::Pass(
+                "a document sent with status 429 stayed on screen as the site sent it; an answer with status 404 and no document at all was replaced by the browser's page saying so; a navigation started before that page had arrived was not lost to it".into(),
+            )
         }
     }
 }

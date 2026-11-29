@@ -97,6 +97,17 @@ pub struct NavMeta {
     /// A navigation was reported as aborted and it is not yet known whether
     /// a download is the reason: `(platform URL, error status)`.
     pub aborted: Option<(String, i32)>,
+    /// The error page was asked to take the place of the document in this
+    /// tab and has not begun to load yet. It gets there through the
+    /// document itself (so that it replaces the failed entry of the
+    /// history), which happens a moment later.
+    pub error_page_due: bool,
+    /// A navigation started while the error page was still due: `(display
+    /// URL, typed, https upgraded)`. When the page arrives after all, the
+    /// engine drops this navigation for it, and the navigation policy
+    /// refuses the page, which nobody is waiting for any more. The
+    /// navigation is then started again.
+    pub restart_after_error_page: Option<(String, bool, bool)>,
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -1316,6 +1327,8 @@ impl BrowserWindow {
         meta.https_upgraded = https_upgraded;
         meta.pending_url = Some(display_url.to_string());
         meta.cert_error_host = None;
+        meta.restart_after_error_page = std::mem::take(&mut meta.error_page_due)
+            .then(|| (display_url.to_string(), typed, https_upgraded));
         let context = self.context_of(Some(id));
         if held_back(core, &context, display_url) && self.views.contains_key(&id) {
             self.show_paused_page(core, id, display_url);
@@ -1387,6 +1400,9 @@ impl BrowserWindow {
             // Replace the failed entry instead of adding one, so that Back
             // leaves the error instead of retrying it.
             view.navigate_replacing(&url);
+            let meta = self.nav.entry(id).or_default();
+            meta.error_page_due = true;
+            meta.restart_after_error_page = None;
         }
         self.dirty = true;
     }

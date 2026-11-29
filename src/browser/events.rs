@@ -95,6 +95,10 @@ impl BrowserWindow {
             ViewEvent::NavStarting { url } => {
                 let display = core.to_display_url(&url);
                 let meta = self.nav.entry(id).or_default();
+                if internal::is_internal_platform_url(core.flavor, &url) {
+                    // The error page that was due has begun to load.
+                    meta.error_page_due = false;
+                }
                 meta.started = Some(Instant::now());
                 if meta.pending_url.is_none() {
                     meta.pending_url = Some(display);
@@ -111,6 +115,11 @@ impl BrowserWindow {
                 // and so is whatever it was asking the user.
                 self.forget_page_token(id);
                 self.forget_tab_requests(id);
+                // And an error page the previous document was to make room
+                // for can no longer arrive.
+                let meta = self.nav.entry(id).or_default();
+                meta.error_page_due = false;
+                meta.restart_after_error_page = None;
                 self.apply_url(core, id, &url);
                 if let Some(tab) = self.strip.get_mut(id) {
                     tab.loading = true;
@@ -235,6 +244,23 @@ impl BrowserWindow {
             }
             ViewEvent::NavigationDenied { url } => {
                 tracing::debug!(len = url.len(), "navigation denied by policy");
+                // An error page that was still on its way when the tab was
+                // sent somewhere else: the engine dropped the newer
+                // navigation for it, and the policy has just refused it,
+                // since nobody asked for it any more. Without this the tab
+                // would end up with neither.
+                if internal::is_internal_platform_url(core.flavor, &url) {
+                    let meta = self.nav.entry(id).or_default();
+                    if let Some((next, typed, upgraded)) = meta.restart_after_error_page.take() {
+                        tracing::debug!(
+                            "a late error page cancelled the navigation that followed it; starting that navigation again"
+                        );
+                        // The dropped navigation was reported as aborted;
+                        // that is not a failed page load.
+                        meta.aborted = None;
+                        self.navigate_display(core, id, &next, typed, upgraded);
+                    }
+                }
             }
             ViewEvent::NewWindow { url, user_gesture } => {
                 // Popups open as tabs next to their opener, in its context.
