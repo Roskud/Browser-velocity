@@ -20,8 +20,16 @@ impl Core {
                 app.on_proxy_event(event)
             })));
         });
-        self.proxy
-            .start(&self.db, &self.settings, self.vault.clone(), notifier);
+        // The profile directory only seeds the gateway's port numbers, so
+        // they stay the same from run to run.
+        let seed = self.profile_paths.dir().to_string_lossy().into_owned();
+        self.proxy.start(
+            &self.db,
+            &self.settings,
+            self.vault.clone(),
+            notifier,
+            &seed,
+        );
         self.default_network = self.proxy.default_network(&self.settings);
         let permissions = self
             .db

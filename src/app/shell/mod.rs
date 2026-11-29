@@ -522,12 +522,37 @@ impl App {
     }
 
     /// The proxy machinery changed route or lost its proxy.
+    /// Proxies or rules were changed: refresh indicators, and note whether
+    /// the change needs a restart (the first rule, for instance, moves the
+    /// default route onto the gateway).
+    pub fn proxy_configuration_changed(&mut self) {
+        if self.core.proxy.default_network(&self.core.settings) != self.core.default_network {
+            self.core.restart_pending = true;
+        }
+        for win in self.windows.values_mut() {
+            win.mark_dirty();
+            win.broadcast_page_event("proxy.changed", &Value::Null);
+        }
+    }
+
     pub fn on_proxy_event(&mut self, event: crate::proxy::service::ProxyEvent) {
         use crate::proxy::service::ProxyEvent;
+        if let ProxyEvent::Checked { proxy_id, result } = &event {
+            self.core.proxy.on_checked(*proxy_id, result);
+        }
         let current = self.current_window_id();
         for (id, win) in self.windows.iter_mut() {
             win.mark_dirty();
-            win.broadcast_page_event("proxy.changed", &Value::Null);
+            match &event {
+                ProxyEvent::Checked { proxy_id, result } => {
+                    win.broadcast_page_event(
+                        "proxy.checked",
+                        &json!({ "id": proxy_id, "result": result }),
+                    );
+                    continue;
+                }
+                _ => win.broadcast_page_event("proxy.changed", &Value::Null),
+            }
             match &event {
                 ProxyEvent::RouteChanged { reason, from, to } => {
                     win.remove_infobars_tagged("proxy-down");
@@ -548,14 +573,17 @@ impl App {
                         win.toast("info", key, params);
                     }
                 }
-                ProxyEvent::Down { name } => {
-                    let key = if self.core.settings.proxy_is_mandatory() {
-                        "infobar.proxy_down"
-                    } else {
+                ProxyEvent::Down { name, direct } => {
+                    // The two outcomes must never be confused: either
+                    // traffic is blocked, or it is going out directly.
+                    let key = if *direct {
                         "infobar.proxy_down_direct"
+                    } else {
+                        "infobar.proxy_down"
                     };
+                    win.remove_infobars_tagged("proxy-down");
                     win.add_infobar(
-                        "danger",
+                        if *direct { "warn" } else { "danger" },
                         "proxy-down",
                         key,
                         json!({ "name": name }),
@@ -566,7 +594,7 @@ impl App {
                         }],
                     );
                 }
-                ProxyEvent::Checked { .. } => {}
+                ProxyEvent::Changed | ProxyEvent::Checked { .. } => {}
             }
         }
     }

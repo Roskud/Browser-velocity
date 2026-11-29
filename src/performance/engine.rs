@@ -97,6 +97,34 @@ fn process_table() -> Vec<(u32, u32, String)> {
 
 /// Guesses a process role from its executable name (used when the engine
 /// does not report roles itself).
+/// Is `pid` this process's descendant (child, grandchild, ...)?
+///
+/// Decided from a snapshot of the process table. A parent id can outlive its
+/// process and be reused, so this is an identification aid, not a security
+/// boundary on its own.
+pub fn is_descendant_of(pid: u32, ancestor: u32) -> bool {
+    if pid == ancestor {
+        return false;
+    }
+    let table = process_table();
+    let parent_of = |pid: u32| {
+        table
+            .iter()
+            .find(|(candidate, _, _)| *candidate == pid)
+            .map(|(_, parent, _)| *parent)
+    };
+    let mut current = pid;
+    // Engine processes are at most a few levels below the host.
+    for _ in 0..8 {
+        match parent_of(current) {
+            Some(parent) if parent == ancestor => return true,
+            Some(parent) if parent != 0 && parent != current => current = parent,
+            _ => return false,
+        }
+    }
+    false
+}
+
 fn kind_from_name(name: &str) -> &'static str {
     let lower = name.to_ascii_lowercase();
     if lower.contains("webkitwebprocess") {
@@ -192,6 +220,27 @@ mod tests {
         let _ = child.wait();
         assert!(found, "child {} not in {processes:?}", child.id());
         assert!(processes.iter().all(|p| p.pid != std::process::id()));
+    }
+
+    #[test]
+    fn descendants_are_recognized() {
+        let me = std::process::id();
+        assert!(!is_descendant_of(me, me));
+        #[cfg(windows)]
+        let mut child = std::process::Command::new("cmd")
+            .args(["/C", "ping -n 4 127.0.0.1 >NUL"])
+            .spawn()
+            .unwrap();
+        #[cfg(not(windows))]
+        let mut child = std::process::Command::new("sleep")
+            .arg("3")
+            .spawn()
+            .unwrap();
+        assert!(is_descendant_of(child.id(), me));
+        // Our own parent is not our descendant, nor is a made-up pid.
+        assert!(!is_descendant_of(u32::MAX - 7, me));
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     #[test]

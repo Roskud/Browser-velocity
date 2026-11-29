@@ -315,7 +315,7 @@ impl Core {
     }
 
     /// Network mode a context uses.
-    pub fn network_mode(&self, context: &str) -> NetworkMode {
+    pub fn network_mode(&mut self, context: &str) -> NetworkMode {
         if context == DEFAULT_CONTEXT {
             self.default_network.clone()
         } else {
@@ -332,7 +332,9 @@ impl Core {
         let browser_args = build_browser_args(&BrowserArgsConfig {
             network: network.clone(),
             webrtc: self.settings.webrtc_policy,
-            kill_switch: self.settings.proxy_kill_switch,
+            // A tab bound to a proxy is always strict, whatever the kill
+            // switch says for the default route.
+            kill_switch: self.settings.proxy_kill_switch || name != DEFAULT_CONTEXT,
             hardware_acceleration: self.settings.hardware_acceleration,
         })
         .map_err(|err| err.to_string())?;

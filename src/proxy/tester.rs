@@ -1,0 +1,687 @@
+//! Proxy checks.
+//!
+//! A check opens a real connection through the proxy to a check service and
+//! reads its answer. Everything reported is measured or quoted:
+//!
+//! * the three durations are wall-clock measurements of this check;
+//! * the external address is what the check service says it saw;
+//! * the country is shown only if the check service states one, attributed
+//!   to that service. Velocity contains no IP geolocation data and never
+//!   derives a location from an address.
+
+use std::{
+    net::IpAddr,
+    time::{Duration, Instant},
+};
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+use super::{
+    model::{CheckResult, CheckStatus, ProxyKind},
+    upstream::{
+        find_head_end, open_forward, open_tunnel, parse_status_line, BoxIo, ConnectError,
+        ConnectOptions, Target, TlsSettings, Upstream,
+    },
+};
+use crate::storage::now_ms;
+
+/// Largest answer read from a check service.
+const MAX_ANSWER: usize = 64 * 1024;
+
+/// What a check service reported.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct IpReport {
+    pub ip: Option<String>,
+    pub country: Option<String>,
+}
+
+fn clean_ip(text: &str) -> Option<String> {
+    // Some services list forwarded addresses ("a, b"); the first is the
+    // client as they saw it.
+    let first = text.split(',').next()?.trim();
+    first.parse::<IpAddr>().ok().map(|ip| ip.to_string())
+}
+
+/// Accepts a country only in a form a service would plausibly state: a
+/// two-letter code or a short name. Anything else is dropped, not guessed.
+fn clean_country(text: &str) -> Option<String> {
+    let text = text.trim();
+    if text.len() == 2 && text.chars().all(|c| c.is_ascii_alphabetic()) {
+        return Some(text.to_ascii_uppercase());
+    }
+    let plausible_name = (3..=40).contains(&text.chars().count())
+        && text
+            .chars()
+            .all(|c| c.is_alphabetic() || matches!(c, ' ' | '-' | '\'' | '.'));
+    plausible_name.then(|| text.to_string())
+}
+
+/// Extracts the address (and country, if stated) from a check service's
+/// answer. Understands `key=value` lines (Cloudflare's trace format), a JSON
+/// object, and a bare address.
+pub fn parse_ip_report(body: &str) -> IpReport {
+    let body = body.trim().trim_start_matches('\u{feff}');
+    if body.starts_with('{') {
+        let Ok(serde_json::Value::Object(object)) = serde_json::from_str(body) else {
+            return IpReport::default();
+        };
+        let text = |keys: &[&str]| {
+            keys.iter()
+                .find_map(|key| object.get(*key).and_then(|v| v.as_str()))
+        };
+        return IpReport {
+            ip: text(&["ip", "query", "origin", "address", "ip_addr"]).and_then(clean_ip),
+            country: text(&[
+                "country_code",
+                "countryCode",
+                "country_iso",
+                "cc",
+                "country",
+            ])
+            .and_then(clean_country),
+        };
+    }
+    if let Some(ip) = clean_ip(body) {
+        return IpReport {
+            ip: Some(ip),
+            country: None,
+        };
+    }
+    let mut report = IpReport::default();
+    for line in body.lines().take(64) {
+        match line.split_once('=') {
+            Some(("ip", value)) => report.ip = clean_ip(value),
+            Some(("loc", value)) => report.country = clean_country(value),
+            _ => {}
+        }
+    }
+    report
+}
+
+/// Decodes a chunked body. Returns `None` while it is incomplete.
+fn decode_chunked(mut data: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let line_end = data.windows(2).position(|w| w == b"\r\n")?;
+        let size_text = std::str::from_utf8(&data[..line_end]).ok()?;
+        let size = usize::from_str_radix(size_text.split(';').next()?.trim(), 16).ok()?;
+        data = &data[line_end + 2..];
+        if size == 0 {
+            return Some(out);
+        }
+        if data.len() < size + 2 || out.len() + size > MAX_ANSWER {
+            return None;
+        }
+        out.extend_from_slice(&data[..size]);
+        data = &data[size + 2..];
+    }
+}
+
+fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+    head.lines().skip(1).find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.trim().eq_ignore_ascii_case(name).then(|| value.trim())
+    })
+}
+
+/// The body of a response, if `data` (head included) holds all of it.
+fn complete_body(data: &[u8]) -> Option<(u16, Vec<u8>)> {
+    let head_end = find_head_end(data)?;
+    let head = String::from_utf8_lossy(&data[..head_end]).into_owned();
+    let status = parse_status_line(data)?;
+    let body = &data[head_end..];
+    let chunked = header(&head, "transfer-encoding")
+        .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"));
+    if chunked {
+        return decode_chunked(body).map(|decoded| (status, decoded));
+    }
+    match header(&head, "content-length").and_then(|v| v.parse::<usize>().ok()) {
+        Some(length) if body.len() >= length => Some((status, body[..length].to_vec())),
+        _ => None,
+    }
+}
+
+/// What is left when the server closed without a declared length.
+fn body_at_eof(data: &[u8]) -> Option<(u16, Vec<u8>)> {
+    let head_end = find_head_end(data)?;
+    Some((parse_status_line(data)?, data[head_end..].to_vec()))
+}
+
+struct Fetched {
+    status: u16,
+    body: Vec<u8>,
+    connect: Duration,
+    ready: Duration,
+    latency: Duration,
+}
+
+enum FetchError {
+    Connect(ConnectError),
+    Tls(String),
+    /// The exchange broke after the route was established.
+    Exchange(String),
+    BadUrl(String),
+}
+
+async fn fetch(
+    upstream: Option<&Upstream>,
+    url: &url::Url,
+    tls: &TlsSettings,
+    options: &ConnectOptions,
+) -> Result<Fetched, FetchError> {
+    let host = url
+        .host_str()
+        .ok_or_else(|| FetchError::BadUrl("the check address has no host".into()))?
+        .trim_matches(['[', ']'])
+        .to_string();
+    let secure = match url.scheme() {
+        "https" => true,
+        "http" => false,
+        other => {
+            return Err(FetchError::BadUrl(format!(
+                "the check address must be http or https, not {other}"
+            )))
+        }
+    };
+    let port = url
+        .port_or_known_default()
+        .unwrap_or(if secure { 443 } else { 80 });
+    let target = Target::new(host.clone(), port);
+    let origin_form = &url[url::Position::BeforePath..url::Position::AfterQuery];
+    let host_header = &url[url::Position::BeforeHost..url::Position::AfterPort];
+
+    // Plain HTTP through an HTTP(S) proxy is a forwarded request, not a
+    // tunnel: many proxies only allow CONNECT to port 443.
+    let forward = !secure && upstream.is_some_and(|u| u.kind != ProxyKind::Socks5);
+    let (stream, timings) = if forward {
+        open_forward(upstream.expect("checked above"), tls, options).await
+    } else {
+        open_tunnel(upstream, &target, tls, options).await
+    }
+    .map_err(FetchError::Connect)?;
+    let mut stream: BoxIo = if secure {
+        let handshake =
+            tokio::time::timeout(options.handshake_timeout, tls.handshake(stream, &host))
+                .await
+                .map_err(|_| {
+                    FetchError::Tls("the check service did not complete TLS in time".into())
+                })?;
+        Box::new(handshake.map_err(FetchError::Tls)?)
+    } else {
+        stream
+    };
+    let ready = timings.ready;
+
+    let mut request = format!(
+        "GET {} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: Velocity-ProxyCheck/{}\r\n\
+         Accept: */*\r\nConnection: close\r\n",
+        if forward { url.as_str() } else { origin_form },
+        crate::VERSION
+    )
+    .into_bytes();
+    if forward {
+        if let Some(value) = upstream.and_then(|u| u.proxy_authorization()) {
+            request.extend_from_slice(b"Proxy-Authorization: ");
+            request.extend_from_slice(value.expose().as_bytes());
+            request.extend_from_slice(b"\r\n");
+        }
+    }
+    request.extend_from_slice(b"\r\n");
+    let exchange =
+        |err: std::io::Error| FetchError::Exchange(format!("the connection broke: {err}"));
+    let sent_at = Instant::now();
+    let written = stream.write_all(&request).await;
+    zeroize::Zeroize::zeroize(&mut request);
+    written.map_err(exchange)?;
+    stream.flush().await.map_err(exchange)?;
+
+    let mut data = Vec::with_capacity(2048);
+    let mut chunk = [0u8; 4096];
+    let mut latency = None;
+    let (status, body) = loop {
+        let n = stream.read(&mut chunk).await.map_err(exchange)?;
+        if latency.is_none() {
+            latency = Some(sent_at.elapsed());
+        }
+        if n == 0 {
+            break body_at_eof(&data).ok_or_else(|| {
+                FetchError::Exchange("the connection was closed before an answer arrived".into())
+            })?;
+        }
+        data.extend_from_slice(&chunk[..n]);
+        if let Some(done) = complete_body(&data) {
+            break done;
+        }
+        if data.len() > MAX_ANSWER {
+            return Err(FetchError::Exchange("the answer is too large".into()));
+        }
+    };
+    Ok(Fetched {
+        status,
+        body,
+        connect: timings.connect,
+        ready,
+        latency: latency.unwrap_or_default(),
+    })
+}
+
+fn millis(duration: Duration) -> u32 {
+    duration.as_millis().min(u128::from(u32::MAX)) as u32
+}
+
+/// Checks a proxy (or the direct route when `upstream` is `None`) against
+/// `check_url`.
+pub async fn check(
+    upstream: Option<&Upstream>,
+    check_url: &str,
+    tls: &TlsSettings,
+    timeout: Duration,
+) -> CheckResult {
+    let started = Instant::now();
+    let url = match url::Url::parse(check_url) {
+        Ok(url) => url,
+        Err(_) => {
+            return CheckResult::failed(
+                CheckStatus::BadResponse,
+                "the check address is not a valid URL",
+                0,
+            )
+        }
+    };
+    let source = url.host_str().map(str::to_string);
+    let options = ConnectOptions {
+        connect_timeout: timeout.min(Duration::from_secs(10)),
+        handshake_timeout: timeout,
+    };
+    let outcome = tokio::time::timeout(timeout, fetch(upstream, &url, tls, &options)).await;
+    let total_ms = millis(started.elapsed());
+    let failed = |status, error: String| CheckResult::failed(status, error, total_ms);
+    let fetched = match outcome {
+        Err(_) => {
+            return failed(
+                CheckStatus::Timeout,
+                format!("no answer within {} s", timeout.as_secs().max(1)),
+            )
+        }
+        Ok(Err(FetchError::Connect(error))) => return failed(error.check_status(), error.detail),
+        Ok(Err(FetchError::Tls(detail))) => {
+            return failed(
+                CheckStatus::TlsError,
+                format!("secure connection to the check service failed: {detail}"),
+            )
+        }
+        Ok(Err(FetchError::Exchange(detail))) => {
+            return failed(
+                if upstream.is_some() {
+                    CheckStatus::ProtocolError
+                } else {
+                    CheckStatus::TargetUnreachable
+                },
+                detail,
+            )
+        }
+        Ok(Err(FetchError::BadUrl(detail))) => return failed(CheckStatus::BadResponse, detail),
+        Ok(Ok(fetched)) => fetched,
+    };
+    let mut result = CheckResult {
+        checked_at: now_ms(),
+        ok: false,
+        status: CheckStatus::Ok,
+        connect_ms: Some(millis(fetched.connect)),
+        tunnel_ms: Some(millis(fetched.ready)),
+        latency_ms: Some(millis(fetched.latency)),
+        total_ms,
+        external_ip: None,
+        country: None,
+        source,
+        error: None,
+    };
+    match fetched.status {
+        200..=299 => {
+            let report = parse_ip_report(&String::from_utf8_lossy(&fetched.body));
+            result.ok = true;
+            result.external_ip = report.ip;
+            // A country is only meaningful next to the address it was
+            // reported for.
+            result.country = result.external_ip.as_ref().and(report.country);
+            if result.external_ip.is_none() {
+                result.error =
+                    Some("the proxy works, but the check service did not report an address".into());
+            }
+        }
+        407 => {
+            let has_credentials = upstream.is_some_and(|u| u.credentials.is_some());
+            result.status = if has_credentials {
+                CheckStatus::AuthFailed
+            } else {
+                CheckStatus::AuthRequired
+            };
+            result.error = Some(
+                if has_credentials {
+                    "the proxy rejected the user name or password"
+                } else {
+                    "the proxy requires a user name and password"
+                }
+                .into(),
+            );
+        }
+        status => {
+            result.status = CheckStatus::BadResponse;
+            result.error = Some(format!("the check service answered HTTP {status}"));
+        }
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        proxy::{
+            testkit::{self, HttpOrigin, MockProxy, OriginBehavior, ProxyBehavior},
+            upstream::Credentials,
+        },
+        security::Secret,
+    };
+
+    const TRACE: &str = "fl=123f45\nh=check.example\nip=203.0.113.9\nts=1700000000.123\nvisit_scheme=https\nuag=Velocity\ncolo=AMS\nloc=NL\ntls=TLSv1.3\n";
+
+    fn tls() -> TlsSettings {
+        TlsSettings::with_roots(rustls::RootCertStore::empty()).unwrap()
+    }
+
+    fn upstream(kind: ProxyKind, port: u16, credentials: Option<(&str, &str)>) -> Upstream {
+        Upstream {
+            id: 1,
+            name: "test".into(),
+            kind,
+            host: "127.0.0.1".into(),
+            port,
+            credentials: credentials.map(|(u, p)| Credentials {
+                username: u.into(),
+                password: Secret::new(p),
+            }),
+        }
+    }
+
+    const TIMEOUT: Duration = Duration::from_secs(5);
+
+    #[test]
+    fn report_formats() {
+        assert_eq!(
+            parse_ip_report(TRACE),
+            IpReport {
+                ip: Some("203.0.113.9".into()),
+                country: Some("NL".into())
+            }
+        );
+        assert_eq!(
+            parse_ip_report("{\"ip\":\"2001:db8::7\"}"),
+            IpReport {
+                ip: Some("2001:db8::7".into()),
+                country: None
+            }
+        );
+        assert_eq!(
+            parse_ip_report(
+                "{\"ip\":\"198.51.100.4\",\"country\":\"DE\",\"loc\":\"52.52,13.40\",\"org\":\"x\"}"
+            ),
+            IpReport {
+                ip: Some("198.51.100.4".into()),
+                country: Some("DE".into())
+            }
+        );
+        assert_eq!(
+            parse_ip_report(
+                "{\"query\":\"198.51.100.4\",\"countryCode\":\"fr\",\"country\":\"France\"}"
+            )
+            .country
+            .as_deref(),
+            Some("FR")
+        );
+        assert_eq!(
+            parse_ip_report("{\"origin\":\"198.51.100.4, 10.0.0.1\"}")
+                .ip
+                .as_deref(),
+            Some("198.51.100.4")
+        );
+        assert_eq!(
+            parse_ip_report(" 198.51.100.4\n").ip.as_deref(),
+            Some("198.51.100.4")
+        );
+        assert_eq!(
+            parse_ip_report("{\"ip\":\"198.51.100.4\",\"country\":\"United Kingdom\"}")
+                .country
+                .as_deref(),
+            Some("United Kingdom")
+        );
+    }
+
+    #[test]
+    fn nothing_is_made_up_from_unusable_answers() {
+        for body in [
+            "",
+            "<html>Access denied</html>",
+            "ip=not-an-address\nloc=NL\n",
+            "{\"ip\":\"999.1.1.1\"}",
+            "{\"error\":\"rate limited\"}",
+            "[1,2,3]",
+            "{broken",
+        ] {
+            assert_eq!(parse_ip_report(body).ip, None, "{body:?}");
+        }
+        // Countries that are not stated plainly are dropped.
+        for body in [
+            "ip=203.0.113.9\nloc=52.37,4.89\n",
+            "ip=203.0.113.9\nloc=T1\n",
+            "ip=203.0.113.9\nloc=<b>NL</b>\n",
+            "{\"ip\":\"203.0.113.9\",\"country\":12}",
+            "{\"ip\":\"203.0.113.9\",\"country\":\"x\"}",
+        ] {
+            let report = parse_ip_report(body);
+            assert_eq!(report.ip.as_deref(), Some("203.0.113.9"), "{body:?}");
+            assert_eq!(report.country, None, "{body:?}");
+        }
+    }
+
+    #[test]
+    fn chunked_bodies() {
+        assert_eq!(
+            decode_chunked(b"4\r\nip=1\r\n5;ext=1\r\n.2.3.\r\n1\r\n4\r\n0\r\n\r\n").unwrap(),
+            b"ip=1.2.3.4"
+        );
+        assert_eq!(decode_chunked(b"4\r\nip="), None);
+        assert_eq!(decode_chunked(b"zz\r\n"), None);
+        let response =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+        assert_eq!(complete_body(response), Some((200, b"hello".to_vec())));
+        assert_eq!(complete_body(&response[..response.len() - 5]), None);
+        let sized = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhelloEXTRA";
+        assert_eq!(complete_body(sized), Some((200, b"hello".to_vec())));
+        assert_eq!(complete_body(b"HTTP/1.1 200 OK\r\n\r\nstream"), None);
+        assert_eq!(
+            body_at_eof(b"HTTP/1.1 200 OK\r\n\r\nstream"),
+            Some((200, b"stream".to_vec()))
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_check_reports_what_the_service_says() {
+        let origin = HttpOrigin::start(OriginBehavior::text(TRACE)).await;
+        let url = format!("http://127.0.0.1:{}/cdn-cgi/trace", origin.port());
+        let result = check(None, &url, &tls(), TIMEOUT).await;
+        assert!(result.ok, "{result:?}");
+        assert_eq!(result.status, CheckStatus::Ok);
+        assert_eq!(result.external_ip.as_deref(), Some("203.0.113.9"));
+        assert_eq!(result.country.as_deref(), Some("NL"));
+        assert_eq!(result.source.as_deref(), Some("127.0.0.1"));
+        assert!(result.connect_ms.is_some() && result.tunnel_ms.is_some());
+        assert!(result.latency_ms.is_some());
+        assert!(result.checked_at > 0);
+        let seen = origin.requests();
+        assert_eq!(seen[0].path, "/cdn-cgi/trace");
+        assert!(seen[0]
+            .header("user-agent")
+            .unwrap()
+            .starts_with("Velocity-ProxyCheck/"));
+    }
+
+    #[tokio::test]
+    async fn check_through_each_kind_of_proxy() {
+        let origin = HttpOrigin::start(OriginBehavior::text(TRACE)).await;
+        let behavior = || ProxyBehavior {
+            credentials: Some(("alice".into(), "pw".into())),
+            map_all_to: Some(origin.port()),
+            ..ProxyBehavior::default()
+        };
+        let http = MockProxy::http(behavior()).await;
+        let socks = MockProxy::socks5(behavior()).await;
+        for (kind, proxy) in [(ProxyKind::Http, &http), (ProxyKind::Socks5, &socks)] {
+            let up = upstream(kind, proxy.port(), Some(("alice", "pw")));
+            let result = check(Some(&up), "http://check.invalid/trace", &tls(), TIMEOUT).await;
+            assert!(result.ok, "{kind:?}: {result:?}");
+            assert_eq!(result.external_ip.as_deref(), Some("203.0.113.9"));
+            assert_eq!(result.source.as_deref(), Some("check.invalid"));
+            let seen = proxy.requests();
+            assert_eq!(seen.last().unwrap().target, "check.invalid:80", "{kind:?}");
+            assert_eq!(
+                seen.last().unwrap().authorization.as_deref(),
+                Some("alice:pw")
+            );
+        }
+        // The plain-HTTP check went through the HTTP proxy as a forwarded
+        // request, not a CONNECT.
+        assert_eq!(http.requests()[0].method, "GET");
+        // The service never saw the proxy credentials.
+        for request in origin.requests() {
+            assert_eq!(request.header("proxy-authorization"), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn https_check_verifies_the_service_certificate() {
+        let (origin, roots) = HttpOrigin::start_tls(OriginBehavior::text(TRACE), "localhost").await;
+        let proxy = MockProxy::http(ProxyBehavior {
+            map_all_to: Some(origin.port()),
+            ..ProxyBehavior::default()
+        })
+        .await;
+        let up = upstream(ProxyKind::Http, proxy.port(), None);
+        let url = "https://localhost/cdn-cgi/trace";
+
+        let trusted = TlsSettings::with_roots(roots).unwrap();
+        let result = check(Some(&up), url, &trusted, TIMEOUT).await;
+        assert!(result.ok, "{result:?}");
+        assert_eq!(result.external_ip.as_deref(), Some("203.0.113.9"));
+        assert_eq!(proxy.requests()[0].method, "CONNECT");
+        assert_eq!(proxy.requests()[0].target, "localhost:443");
+
+        // An untrusted certificate is a failed check, not a warning.
+        let result = check(Some(&up), url, &tls(), TIMEOUT).await;
+        assert!(!result.ok);
+        assert_eq!(result.status, CheckStatus::TlsError);
+        assert_eq!(result.external_ip, None);
+    }
+
+    #[tokio::test]
+    async fn failures_are_classified() {
+        let origin = HttpOrigin::start(OriginBehavior::text(TRACE)).await;
+        let url = "http://check.invalid/";
+
+        let dead = upstream(ProxyKind::Http, testkit::closed_port().await, None);
+        let result = check(Some(&dead), url, &tls(), TIMEOUT).await;
+        assert_eq!((result.ok, result.status), (false, CheckStatus::Refused));
+        assert!(result.connect_ms.is_none() && result.external_ip.is_none());
+        assert!(result.error.is_some());
+
+        let locked = MockProxy::http(ProxyBehavior {
+            credentials: Some(("alice".into(), "right".into())),
+            map_all_to: Some(origin.port()),
+            ..ProxyBehavior::default()
+        })
+        .await;
+        let wrong = upstream(ProxyKind::Http, locked.port(), Some(("alice", "wrong")));
+        let result = check(Some(&wrong), url, &tls(), TIMEOUT).await;
+        assert_eq!(result.status, CheckStatus::AuthFailed);
+        assert!(!result.error.clone().unwrap().contains("wrong"));
+        let anonymous = upstream(ProxyKind::Http, locked.port(), None);
+        let result = check(Some(&anonymous), url, &tls(), TIMEOUT).await;
+        assert_eq!(result.status, CheckStatus::AuthRequired);
+
+        let socks_locked = MockProxy::socks5(ProxyBehavior {
+            credentials: Some(("bob".into(), "right".into())),
+            ..ProxyBehavior::default()
+        })
+        .await;
+        let wrong = upstream(
+            ProxyKind::Socks5,
+            socks_locked.port(),
+            Some(("bob", "wrong")),
+        );
+        let result = check(Some(&wrong), url, &tls(), TIMEOUT).await;
+        assert_eq!(result.status, CheckStatus::AuthFailed);
+
+        let silent = testkit::silent_server().await;
+        let hanging = upstream(ProxyKind::Socks5, silent.port(), None);
+        let started = Instant::now();
+        let result = check(Some(&hanging), url, &tls(), Duration::from_millis(400)).await;
+        assert_eq!(result.status, CheckStatus::Timeout);
+        assert!(started.elapsed() < Duration::from_secs(3));
+
+        let not_a_proxy = testkit::garbage_server(b"220 smtp.example ESMTP\r\n").await;
+        let wrong_kind = upstream(ProxyKind::Socks5, not_a_proxy.port(), None);
+        let result = check(Some(&wrong_kind), url, &tls(), TIMEOUT).await;
+        assert_eq!(result.status, CheckStatus::ProtocolError);
+
+        // The proxy works but cannot reach the service.
+        let dead_site = testkit::closed_port().await;
+        let working = MockProxy::socks5(ProxyBehavior {
+            map_all_to: Some(dead_site),
+            ..ProxyBehavior::default()
+        })
+        .await;
+        let up = upstream(ProxyKind::Socks5, working.port(), None);
+        let result = check(Some(&up), url, &tls(), TIMEOUT).await;
+        assert_eq!(result.status, CheckStatus::TargetUnreachable);
+    }
+
+    #[tokio::test]
+    async fn unusable_answers_do_not_produce_an_address() {
+        let mut behavior = OriginBehavior::text("Service unavailable");
+        behavior.status = 503;
+        let origin = HttpOrigin::start(behavior).await;
+        let url = format!("http://127.0.0.1:{}/", origin.port());
+        let result = check(None, &url, &tls(), TIMEOUT).await;
+        assert_eq!(
+            (result.ok, result.status),
+            (false, CheckStatus::BadResponse)
+        );
+        assert_eq!(result.external_ip, None);
+
+        // A page that is not an address report: the route works, and that is
+        // all that is claimed.
+        origin.set_behavior(OriginBehavior::text("<html>hello</html>"));
+        let result = check(None, &url, &tls(), TIMEOUT).await;
+        assert!(result.ok);
+        assert_eq!((result.external_ip, result.country), (None, None));
+        assert!(result.error.is_some());
+
+        for bad in ["not a url", "ftp://example.com/", "http:///nohost"] {
+            let result = check(None, bad, &tls(), TIMEOUT).await;
+            assert!(!result.ok, "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn slow_services_time_out() {
+        let mut behavior = OriginBehavior::text(TRACE);
+        behavior.delay = Duration::from_secs(3);
+        let origin = HttpOrigin::start(behavior).await;
+        let url = format!("http://127.0.0.1:{}/", origin.port());
+        let started = Instant::now();
+        let result = check(None, &url, &tls(), Duration::from_millis(300)).await;
+        assert_eq!(result.status, CheckStatus::Timeout);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(result.total_ms >= 300);
+    }
+}

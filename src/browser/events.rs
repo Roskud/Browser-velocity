@@ -153,6 +153,25 @@ impl BrowserWindow {
                 }
                 let kind = classify_web_error(error_status);
                 tracing::debug!(error_status, http_status, ?kind, "navigation failed");
+                if std::mem::take(&mut self.nav.entry(id).or_default().became_download) {
+                    // The response was a file: the engine aborts the
+                    // navigation and the tab stays on the page it was
+                    // showing. Put its address back.
+                    self.nav.entry(id).or_default().pending_url = None;
+                    self.finish_navigation(core, id, false);
+                    let committed = self.views.get(&id).map(|view| view.url());
+                    match committed.filter(|url| !url.is_empty()) {
+                        Some(url) => self.apply_url(core, id, &url),
+                        None => {
+                            if let Some(tab) = self.strip.get_mut(id) {
+                                tab.url = String::new();
+                            }
+                        }
+                    }
+                    self.mark_dirty();
+                    self.session_dirty = true;
+                    return;
+                }
                 if !kind.shows_error_page() || internal::is_internal_platform_url(core.flavor, &url)
                 {
                     // Cancelled navigations and failures of our own pages are
@@ -425,6 +444,14 @@ impl BrowserWindow {
                 mime,
                 total_bytes,
             } => {
+                // If this view is in the middle of a navigation, that
+                // navigation is what became this download.
+                if let Some(tab) = self.view_tabs.get(&view).copied() {
+                    let meta = self.nav.entry(tab).or_default();
+                    if meta.started.is_some() {
+                        meta.became_download = true;
+                    }
+                }
                 let name = file_name(&path);
                 let (insert_url, insert_path) = (url.clone(), path.clone());
                 // Synchronous on purpose: the row id is needed to route the

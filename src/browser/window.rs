@@ -79,6 +79,9 @@ pub struct NavMeta {
     pub cert_error_host: Option<String>,
     /// Display URL the current navigation is heading to.
     pub pending_url: Option<String>,
+    /// The navigation in flight turned into a download: it will be reported
+    /// as aborted, which is not an error and must not replace the page.
+    pub became_download: bool,
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -135,8 +138,8 @@ pub struct BrowserWindow {
     overlay_open: Option<OverlayOpen>,
     overlay_generation: u64,
     pub strip: TabStrip,
-    views: HashMap<TabId, ContentView>,
-    view_tabs: HashMap<ViewId, TabId>,
+    pub(super) views: HashMap<TabId, ContentView>,
+    pub(super) view_tabs: HashMap<ViewId, TabId>,
     /// Closed tabs whose WebView is kept until its downloads finish.
     detached: HashMap<ViewId, ContentView>,
     /// Bridge tokens of internal pages, per tab.

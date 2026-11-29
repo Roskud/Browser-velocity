@@ -1,26 +1,540 @@
 //! IPC commands of the Proxy Manager.
+//!
+//! Who may call what is decided by the capability table before any of this
+//! runs: everything here is reachable only from the Proxy Manager page, with
+//! a few read-only or switching commands also open to the proxy popup.
+//!
+//! Passwords travel in one direction only: from the page (typed by the user)
+//! to the vault. No command returns one, except the export the user asks for
+//! with passwords explicitly included.
 
-use serde_json::Value;
+use rusqlite::Connection;
+use serde::Deserialize;
+use serde_json::{json, Value};
 
+use super::{
+    import::{self, ExportEntry, ExportFormat, ImportOptions, ImportReport, ListFormat},
+    model::{ProxyInput, ProxyKind},
+    pac, service, store,
+    upstream::{Credentials, Upstream},
+};
 use crate::{
     app::shell::{state::Responder, Core},
     browser::{
-        handlers::{Caller, Handled},
+        handlers::{set_setting, Caller, Handled},
         window::BrowserWindow,
     },
-    ui::ipc::CmdError,
+    security::{Secret, SecretVault},
+    ui::ipc::{args, CmdError, CmdResult},
 };
 
+fn invalid(code: &str, message: impl std::fmt::Display) -> CmdError {
+    CmdError::new(code, message.to_string())
+}
+
+/// Runs a change on the database worker, re-reads the proxy configuration in
+/// the same job and applies it on the UI thread before answering.
+fn mutate<F>(core: &Core, responder: Responder, work: F) -> Handled
+where
+    F: FnOnce(&mut Connection, &dyn SecretVault) -> CmdResult + Send + 'static,
+{
+    let vault = core.vault.clone();
+    core.db_then(
+        move |conn| {
+            let reply = work(conn, vault.as_ref());
+            let data = service::load(conn, vault.as_ref())?;
+            Ok((reply, data))
+        },
+        move |app, result| match result {
+            Ok((reply, data)) => {
+                app.core.proxy.set_data(data, &app.core.settings);
+                app.proxy_configuration_changed();
+                responder.send(reply);
+            }
+            Err(err) => responder.send(Err(err.into())),
+        },
+    );
+    None
+}
+
+#[derive(Deserialize)]
+struct Ids {
+    #[serde(default)]
+    ids: Vec<i64>,
+}
+
+#[derive(Deserialize)]
+struct ImportArgs {
+    text: String,
+    /// One of the list formats, or `json` for a Velocity export.
+    format: String,
+    #[serde(default)]
+    kind: ProxyKind,
+    #[serde(default)]
+    group: String,
+}
+
+/// Parses an import request. The format is always the one the user chose.
+fn parse_import(request: &ImportArgs) -> Result<ImportReport, CmdError> {
+    if request.text.len() > 4 * 1024 * 1024 {
+        return Err(invalid("too_large", "the list is too large"));
+    }
+    if request.format == "json" {
+        return import::parse_json(&request.text, &request.group)
+            .map_err(|err| invalid("bad_file", err));
+    }
+    let format: ListFormat = serde_json::from_value(Value::String(request.format.clone()))
+        .map_err(|_| invalid("bad_format", "unknown list format"))?;
+    Ok(import::parse_list(
+        &request.text,
+        &ImportOptions {
+            format,
+            kind: request.kind,
+            group: request.group.clone(),
+        },
+    ))
+}
+
+fn import_summary(report: &ImportReport) -> Value {
+    json!({
+        "accepted": report.accepted.len(),
+        "duplicates": report.duplicates,
+        "truncated": report.truncated,
+        "rejected_count": report.rejected.len(),
+        // Enough to show what is wrong without flooding the page.
+        "rejected": report.rejected.iter().take(50).collect::<Vec<_>>(),
+        "sample": report
+            .accepted
+            .iter()
+            .take(5)
+            .map(|draft| json!({
+                "kind": draft.kind,
+                "host": draft.host,
+                "port": draft.port,
+                "username": draft.username,
+                "has_password": matches!(draft.password, super::model::PasswordChange::Set(_)),
+            }))
+            .collect::<Vec<_>>(),
+    })
+}
+
 pub fn handle(
-    _win: &mut BrowserWindow,
+    win: &mut BrowserWindow,
     core: &mut Core,
     _caller: &Caller,
     command: &str,
-    _raw: &Value,
-    _responder: Responder,
+    raw: &Value,
+    responder: Responder,
 ) -> Handled {
+    macro_rules! parse {
+        ($ty:ty) => {
+            match args::<$ty>(raw) {
+                Ok(value) => value,
+                Err(err) => return Some(Err(err)),
+            }
+        };
+    }
     match command {
-        "proxy.state" => Some(Ok(core.proxy.state(&core.settings))),
+        "proxy.state" => {
+            let mut state = core.proxy.state(&core.settings);
+            if let Some(object) = state.as_object_mut() {
+                object.insert("restart_pending".into(), core.restart_pending.into());
+                object.insert(
+                    "vault".into(),
+                    json!({
+                        "description": core.vault.description(),
+                        "persistent": core.vault.is_persistent(),
+                    }),
+                );
+            }
+            Some(Ok(state))
+        }
+
+        // ---- proxies -----------------------------------------------------
+        "proxy.add" | "proxy.update" => {
+            #[derive(Deserialize)]
+            struct Save {
+                #[serde(default)]
+                id: Option<i64>,
+                proxy: ProxyInput,
+            }
+            let save = parse!(Save);
+            let update = command == "proxy.update";
+            let id = match (update, save.id) {
+                (true, Some(id)) => Some(id),
+                (true, None) => return Some(Err(CmdError::invalid("missing id"))),
+                (false, _) => None,
+            };
+            let mut input = save.proxy;
+            if !update && input.password.is_none() {
+                // A new proxy has no stored password to keep.
+                input.password = Some(String::new());
+            }
+            let draft = match input.validate() {
+                Ok(draft) => draft,
+                Err(err) => return Some(Err(invalid(err.code(), err))),
+            };
+            mutate(core, responder, move |conn, vault| match id {
+                Some(id) => {
+                    if store::update(conn, vault, id, &draft)? {
+                        Ok(json!({ "id": id }))
+                    } else {
+                        Err(CmdError::not_found("the proxy no longer exists"))
+                    }
+                }
+                None => {
+                    if let Some(existing) = store::find_identity(
+                        conn,
+                        draft.kind,
+                        &draft.host,
+                        draft.port,
+                        &draft.username,
+                    )? {
+                        return Err(CmdError::new(
+                            "duplicate",
+                            format!("this proxy is already in the list (#{existing})"),
+                        ));
+                    }
+                    Ok(json!({ "id": store::insert(conn, vault, &draft)? }))
+                }
+            })
+        }
+        "proxy.delete" => {
+            let ids = parse!(Ids).ids;
+            if ids.is_empty() {
+                return Some(Ok(json!({ "deleted": 0 })));
+            }
+            // The selected proxy going away must not leave the mode pointing
+            // at nothing silently: clearing the selection makes the kill
+            // switch (or the direct fallback) explicit in the UI.
+            if core
+                .settings
+                .proxy_active_id
+                .is_some_and(|id| ids.contains(&id))
+            {
+                if let Err(err) = set_setting(win, core, "proxy_active_id", Value::Null) {
+                    return Some(Err(err));
+                }
+            }
+            mutate(core, responder, move |conn, _| {
+                Ok(json!({ "deleted": store::delete(conn, &ids)? }))
+            })
+        }
+        "proxy.set_favorite" => {
+            #[derive(Deserialize)]
+            struct Favorite {
+                ids: Vec<i64>,
+                favorite: bool,
+            }
+            let favorite = parse!(Favorite);
+            mutate(core, responder, move |conn, _| {
+                store::set_favorite(conn, &favorite.ids, favorite.favorite)?;
+                Ok(Value::Null)
+            })
+        }
+        "proxy.set_group" => {
+            #[derive(Deserialize)]
+            struct Group {
+                ids: Vec<i64>,
+                group: String,
+            }
+            let group = parse!(Group);
+            mutate(core, responder, move |conn, _| {
+                store::set_group(conn, &group.ids, &group.group)?;
+                Ok(Value::Null)
+            })
+        }
+        "proxy.move" => {
+            #[derive(Deserialize)]
+            struct Move {
+                id: i64,
+                index: usize,
+            }
+            let mv = parse!(Move);
+            mutate(core, responder, move |conn, _| {
+                store::move_to(conn, mv.id, mv.index)?;
+                Ok(Value::Null)
+            })
+        }
+        "proxy.history" => {
+            #[derive(Deserialize)]
+            struct History {
+                id: i64,
+            }
+            let history = parse!(History);
+            core.db_reply(responder, move |conn| {
+                Ok(json!(store::checks(
+                    conn,
+                    history.id,
+                    store::CHECK_HISTORY
+                )?))
+            });
+            None
+        }
+
+        // ---- import / export ----------------------------------------------
+        "proxy.import_preview" => {
+            let request = parse!(ImportArgs);
+            Some(parse_import(&request).map(|report| import_summary(&report)))
+        }
+        "proxy.import" => {
+            let request = parse!(ImportArgs);
+            let report = match parse_import(&request) {
+                Ok(report) => report,
+                Err(err) => return Some(Err(err)),
+            };
+            let summary = import_summary(&report);
+            mutate(core, responder, move |conn, vault| {
+                let outcome = store::import(conn, vault, &report.accepted)?;
+                let mut reply = summary;
+                if let Some(object) = reply.as_object_mut() {
+                    object.insert("added".into(), outcome.added.into());
+                    object.insert("existing".into(), outcome.existing.into());
+                    object.insert("ids".into(), json!(outcome.ids));
+                }
+                Ok(reply)
+            })
+        }
+        "proxy.export" => {
+            #[derive(Deserialize)]
+            struct Export {
+                #[serde(default)]
+                ids: Vec<i64>,
+                format: ExportFormat,
+                /// Must be set explicitly; the page asks for confirmation
+                /// first.
+                #[serde(default)]
+                include_passwords: bool,
+            }
+            let export = parse!(Export);
+            let upstreams: Vec<_> = core
+                .proxy
+                .profiles()
+                .iter()
+                .filter(|p| export.ids.is_empty() || export.ids.contains(&p.id))
+                .map(|p| (p, core.proxy.upstream(p.id)))
+                .collect();
+            let entries: Vec<ExportEntry<'_>> = upstreams
+                .iter()
+                .map(|(profile, upstream)| ExportEntry {
+                    name: &profile.name,
+                    kind: profile.kind,
+                    host: &profile.host,
+                    port: profile.port,
+                    username: &profile.username,
+                    password: export
+                        .include_passwords
+                        .then(|| {
+                            upstream
+                                .as_ref()
+                                .and_then(|u| u.credentials.as_ref())
+                                .map(|c| &c.password)
+                        })
+                        .flatten()
+                        .filter(|password| !password.is_empty()),
+                    group: &profile.group,
+                    favorite: profile.favorite,
+                })
+                .collect();
+            if export.include_passwords {
+                tracing::info!(count = entries.len(), "proxy list exported with passwords");
+            }
+            Some(Ok(json!({
+                "text": import::export_list(&entries, export.format),
+                "count": entries.len(),
+                "extension": if export.format == ExportFormat::Json { "json" } else { "txt" },
+            })))
+        }
+        "proxy.pac" => {
+            let default = match core.settings.proxy_mode {
+                super::config::ProxyMode::Fixed => core
+                    .settings
+                    .proxy_active_id
+                    .and_then(|id| core.proxy.profile(id)),
+                _ => None,
+            };
+            Some(Ok(json!({
+                "text": pac::generate(
+                    core.proxy.rules(),
+                    core.proxy.profiles(),
+                    default,
+                    core.settings.proxy_bypass_lan,
+                ),
+            })))
+        }
+
+        // ---- switching ----------------------------------------------------
+        "proxy.activate" => {
+            #[derive(Deserialize)]
+            struct Activate {
+                id: i64,
+            }
+            let activate = parse!(Activate);
+            if !core.proxy.exists(activate.id) {
+                return Some(Err(CmdError::not_found("the proxy no longer exists")));
+            }
+            let mut restart = false;
+            for (key, value) in [
+                ("proxy_active_id", json!(activate.id)),
+                ("proxy_mode", json!("fixed")),
+            ] {
+                match set_setting(win, core, key, value) {
+                    Ok(needs) => restart |= needs,
+                    Err(err) => return Some(Err(err)),
+                }
+            }
+            Some(Ok(json!({ "restart": restart })))
+        }
+        "proxy.set_mode" => {
+            #[derive(Deserialize)]
+            struct Mode {
+                mode: Value,
+            }
+            let mode = parse!(Mode);
+            Some(
+                set_setting(win, core, "proxy_mode", mode.mode)
+                    .map(|restart| json!({ "restart": restart })),
+            )
+        }
+        "proxy.rotate_now" => Some(Ok(json!({ "name": core.rotate_proxy() }))),
+
+        // ---- checks -------------------------------------------------------
+        "proxy.test" => {
+            let mut ids = parse!(Ids).ids;
+            if ids.is_empty() {
+                ids = core.proxy.profiles().iter().map(|p| p.id).collect();
+            }
+            let started = core.proxy.check(&ids);
+            win.mark_dirty();
+            Some(Ok(json!({ "started": started })))
+        }
+        "proxy.test_draft" => {
+            #[derive(Deserialize)]
+            struct Draft {
+                /// The proxy being edited, if it is a saved one: its stored
+                /// password is used when none was typed.
+                #[serde(default)]
+                id: Option<i64>,
+                proxy: ProxyInput,
+            }
+            let draft = parse!(Draft);
+            let typed = draft.proxy.password.clone();
+            let valid = match draft.proxy.validate() {
+                Ok(valid) => valid,
+                Err(err) => return Some(Err(invalid(err.code(), err))),
+            };
+            let stored = draft.id.and_then(|id| core.proxy.upstream(id));
+            let credentials = if valid.username.is_empty() {
+                None
+            } else {
+                let password = match typed {
+                    Some(password) => Secret::new(password),
+                    None => stored
+                        .as_ref()
+                        .and_then(|u| u.credentials.as_ref())
+                        .map(|c| c.password.clone())
+                        .unwrap_or_default(),
+                };
+                Some(Credentials {
+                    username: valid.username.clone(),
+                    password,
+                })
+            };
+            let upstream = Upstream {
+                id: draft.id.unwrap_or(0),
+                name: valid.name,
+                kind: valid.kind,
+                host: valid.host,
+                port: valid.port,
+                credentials,
+            };
+            core.proxy.check_route(Some(upstream), move |result| {
+                responder.send(serde_json::to_value(result).map_err(CmdError::internal));
+            });
+            None
+        }
+        "proxy.check_direct" => {
+            // Shows the address sites see without a proxy. Only ever started
+            // by an explicit click; with a mandatory proxy the page warns
+            // first, because this request does not go through it.
+            core.proxy.check_route(None, move |result| {
+                responder.send(serde_json::to_value(result).map_err(CmdError::internal));
+            });
+            None
+        }
+
+        // ---- rules --------------------------------------------------------
+        "proxy.rule_add" | "proxy.rule_update" => {
+            #[derive(Deserialize)]
+            struct Save {
+                #[serde(default)]
+                id: Option<i64>,
+                rule: store::RuleInput,
+            }
+            let save = parse!(Save);
+            let update = command == "proxy.rule_update";
+            if update && save.id.is_none() {
+                return Some(Err(CmdError::invalid("missing id")));
+            }
+            mutate(core, responder, move |conn, _| {
+                let outcome = match save.id.filter(|_| update) {
+                    Some(id) => store::update_rule(conn, id, &save.rule)?.map(|found| (id, found)),
+                    None => store::insert_rule(conn, &save.rule)?.map(|id| (id, true)),
+                };
+                match outcome {
+                    Ok((id, true)) => Ok(json!({ "id": id })),
+                    Ok((_, false)) => Err(CmdError::not_found("the rule no longer exists")),
+                    Err(err) => Err(invalid(err.code(), err)),
+                }
+            })
+        }
+        "proxy.rule_delete" => {
+            #[derive(Deserialize)]
+            struct Delete {
+                id: i64,
+            }
+            let delete = parse!(Delete);
+            mutate(core, responder, move |conn, _| {
+                Ok(json!({ "deleted": store::delete_rule(conn, delete.id)? }))
+            })
+        }
+        "proxy.rule_move" => {
+            #[derive(Deserialize)]
+            struct Move {
+                id: i64,
+                index: usize,
+            }
+            let mv = parse!(Move);
+            mutate(core, responder, move |conn, _| {
+                store::move_rule(conn, mv.id, mv.index)?;
+                Ok(Value::Null)
+            })
+        }
+        "proxy.explain" => {
+            #[derive(Deserialize)]
+            struct Explain {
+                host: String,
+            }
+            let explain = parse!(Explain);
+            // Accept a pasted URL as well as a bare host.
+            let host = match url::Url::parse(explain.host.trim()) {
+                Ok(url) => url.host_str().unwrap_or("").to_string(),
+                Err(_) => explain.host.trim().to_string(),
+            };
+            if host.is_empty() || host.len() > 255 {
+                return Some(Err(CmdError::invalid("enter a host name")));
+            }
+            let mut explained = core.proxy.explain(&host);
+            if let Some(object) = explained.as_object_mut() {
+                // Rules only take effect while the gateway serves this run.
+                object.insert(
+                    "effective".into(),
+                    core.proxy.default_gateway_port().is_some().into(),
+                );
+            }
+            Some(Ok(explained))
+        }
+
         _ => Some(Err(CmdError::new(
             "unknown_command",
             format!("no handler for '{command}'"),

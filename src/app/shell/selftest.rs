@@ -178,7 +178,25 @@ pub struct SelfTest {
     download_dir: PathBuf,
     chrome_height_before: f64,
     finished: bool,
+    /// The stand-in upstream proxy of the proxy steps.
+    proxy: Option<ProxyFixture>,
 }
+
+struct ProxyFixture {
+    mock: crate::proxy::testkit::MockProxy,
+    /// Id of the proxy profile pointing at `mock`.
+    id: i64,
+    tab: TabId,
+    /// Requests the test web server had seen before the failure scenario.
+    hits_before_failure: u64,
+}
+
+/// A host name that exists nowhere: the page can only load if the request
+/// really travels gateway -> proxy, because only the stand-in proxy maps it
+/// to the test server.
+const PROXY_ONLY_HOST: &str = "velocity-selftest.invalid";
+const PROXY_USER: &str = "selftest";
+const PROXY_PASSWORD: &str = "selftest-credential-7c1f";
 
 /// How often the scenario is polled.
 pub const POLL_INTERVAL: Duration = Duration::from_millis(40);
@@ -308,6 +326,16 @@ impl SelfTest {
                     run: step_download,
                 },
                 Step {
+                    name: "tab_proxy_routes_through_the_gateway",
+                    timeout: second(40),
+                    run: step_tab_proxy,
+                },
+                Step {
+                    name: "tab_proxy_failure_is_not_a_direct_connection",
+                    timeout: second(40),
+                    run: step_tab_proxy_down,
+                },
+                Step {
                     name: "private_window_leaves_no_history",
                     timeout: second(40),
                     run: step_private,
@@ -327,6 +355,7 @@ impl SelfTest {
             download_dir,
             chrome_height_before: 0.0,
             finished: false,
+            proxy: None,
         })
     }
 
@@ -799,6 +828,188 @@ fn step_download(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         }
         other => Poll::Fail(format!("download ended as {other:?}: {:?}", row.error)),
     }
+}
+
+/// Opens a tab bound to a proxy and loads a page through it.
+///
+/// The whole path is real: the tab's own WebView environment is pointed at
+/// the Velocity gateway, the gateway reads the proxy's password from the
+/// vault and adds it, and a stand-in HTTP proxy that insists on those
+/// credentials forwards to the test server.
+fn step_tab_proxy(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    use crate::proxy::{
+        model::{ProxyInput, ProxyKind},
+        service, store,
+        testkit::{MockProxy, ProxyBehavior},
+    };
+    if first {
+        let Some(handle) = app.core.proxy.runtime_handle() else {
+            return Poll::Fail("the network runtime did not start".into());
+        };
+        let mock = handle.block_on(MockProxy::http(ProxyBehavior {
+            credentials: Some((PROXY_USER.into(), PROXY_PASSWORD.into())),
+            map_all_to: Some(test.server.port),
+            ..ProxyBehavior::default()
+        }));
+        let draft = match (ProxyInput {
+            name: "Self-test proxy".into(),
+            kind: Some(ProxyKind::Http),
+            host: "127.0.0.1".into(),
+            port: u32::from(mock.port()),
+            username: PROXY_USER.into(),
+            password: Some(PROXY_PASSWORD.into()),
+            ..ProxyInput::default()
+        })
+        .validate()
+        {
+            Ok(draft) => draft,
+            Err(err) => return Poll::Fail(format!("proxy input rejected: {err}")),
+        };
+        let vault = app.core.vault.clone();
+        let stored = app.core.db.call(move |conn| {
+            let id = store::insert(conn, vault.as_ref(), &draft)?;
+            // The password must not be readable in the database.
+            let blob: Option<Vec<u8>> =
+                conn.query_row("SELECT secret FROM proxies WHERE id = ?1", [id], |row| {
+                    row.get(0)
+                })?;
+            let leaked = blob.is_some_and(|blob| {
+                blob.windows(PROXY_PASSWORD.len())
+                    .any(|window| window == PROXY_PASSWORD.as_bytes())
+            });
+            Ok((id, leaked, service::load(conn, vault.as_ref())?))
+        });
+        let (id, leaked, data) = match stored {
+            Ok(stored) => stored,
+            Err(err) => return Poll::Fail(format!("cannot store the proxy: {err}")),
+        };
+        if leaked {
+            return Poll::Fail("the proxy password is readable in the database".into());
+        }
+        app.core.proxy.set_data(data, &app.core.settings);
+        let core = &mut app.core;
+        let Some(win) = app.windows.values_mut().next() else {
+            return Poll::Fail("no window".into());
+        };
+        let tab = win.open_tab(
+            core,
+            &format!("http://{PROXY_ONLY_HOST}/page2"),
+            crate::tabs::InsertAt::End,
+            true,
+            None,
+            &format!("proxy:{id}"),
+        );
+        test.proxy = Some(ProxyFixture {
+            mock,
+            id,
+            tab,
+            hits_before_failure: 0,
+        });
+        return Poll::Pending;
+    }
+    let Some(fixture) = &test.proxy else {
+        return Poll::Fail("no proxy fixture".into());
+    };
+    let Some(win) = app.windows.values_mut().next() else {
+        return Poll::Fail("no window".into());
+    };
+    let Some(tab) = win.strip.get(fixture.tab) else {
+        return Poll::Fail("the proxy tab is gone".into());
+    };
+    if let Some(error) = &tab.error {
+        let problem = app.core.proxy.router().problem_for(PROXY_ONLY_HOST);
+        return Poll::Fail(format!(
+            "the page failed to load through the proxy ({error}; gateway: {problem:?}; \
+             proxy saw {:?})",
+            fixture.mock.requests()
+        ));
+    }
+    if tab.loading || tab.title != "Velocity Test Page 2" {
+        return Poll::Pending;
+    }
+    let seen = fixture.mock.requests();
+    let expected = format!("{PROXY_USER}:{PROXY_PASSWORD}");
+    let Some(request) = seen
+        .iter()
+        .find(|r| r.target == format!("{PROXY_ONLY_HOST}:80"))
+    else {
+        return Poll::Fail(format!("the proxy did not see the request: {seen:?}"));
+    };
+    if request.authorization.as_deref() != Some(expected.as_str()) {
+        return Poll::Fail("the gateway did not present the stored credentials".into());
+    }
+    let traffic = app.core.proxy.router().traffic();
+    let through = traffic
+        .get(&crate::proxy::router::Via::Proxy(fixture.id))
+        .map(|t| t.connections)
+        .unwrap_or(0);
+    if through == 0 {
+        return Poll::Fail("the gateway recorded no connection through the proxy".into());
+    }
+    Poll::Pass(format!(
+        "a tab bound to a proxy loaded http://{PROXY_ONLY_HOST}/ through gateway and proxy \
+         ({through} connection(s)); credentials came from the vault"
+    ))
+}
+
+/// The tab's proxy stops working: the tab must show an error, and the test
+/// server must not be contacted any other way.
+fn step_tab_proxy_down(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    let hits = test.server.hits.load(Ordering::Relaxed);
+    let Some(fixture) = &mut test.proxy else {
+        return Poll::Fail("no proxy fixture".into());
+    };
+    let core = &mut app.core;
+    let Some(win) = app.windows.values_mut().next() else {
+        return Poll::Fail("no window".into());
+    };
+    if first {
+        fixture.mock.set_failing(true);
+        fixture.hits_before_failure = hits;
+        win.navigate_display(
+            core,
+            fixture.tab,
+            &format!("http://{PROXY_ONLY_HOST}/page1"),
+            true,
+            false,
+        );
+        return Poll::Pending;
+    }
+    let Some(tab) = win.strip.get(fixture.tab) else {
+        return Poll::Fail("the proxy tab is gone".into());
+    };
+    if tab.title == "Velocity Test Page 1" {
+        return Poll::Fail("the page loaded although its proxy was down".into());
+    }
+    // What the tab ends up showing differs by engine: the browser's error
+    // page where the engine reports a failed navigation, or the gateway's
+    // own refusal document where it does not.
+    let refused = tab.error.is_some() || tab.title == "Velocity";
+    if tab.loading || !refused {
+        return Poll::Pending;
+    }
+    if hits != fixture.hits_before_failure {
+        return Poll::Fail(format!(
+            "the test server was contacted {} time(s) while the proxy was down",
+            hits - fixture.hits_before_failure
+        ));
+    }
+    let Some(problem) = core.proxy.router().problem_for(PROXY_ONLY_HOST) else {
+        return Poll::Fail("the gateway did not record why the connection failed".into());
+    };
+    let error = tab
+        .error
+        .clone()
+        .unwrap_or_else(|| "gateway refusal page".into());
+    let error = format!("{error}; gateway: {}", problem.code);
+    let tab_id = fixture.tab;
+    win.close_tab(core, tab_id);
+    if let Some(first_tab) = test.first_tab {
+        win.activate_tab(core, first_tab);
+    }
+    Poll::Pass(format!(
+        "error page shown ({error}); nothing reached the server while the proxy was down"
+    ))
 }
 
 fn step_private(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {

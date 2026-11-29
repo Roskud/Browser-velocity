@@ -1,0 +1,251 @@
+//! Exporting the routing rules as a PAC script.
+//!
+//! Velocity itself does not route through a PAC script (the gateway applies
+//! the rules directly, which is what makes credentials and failover work).
+//! The export exists so the same rules can be inspected, verified with any
+//! PAC tester, or used in another program.
+//!
+//! A PAC script cannot carry credentials, so proxies appear by address only.
+
+use std::net::IpAddr;
+
+use super::{
+    model::{format_endpoint, ProxyKind, ProxyProfile},
+    rules::{Pattern, RuleAction, SiteRule},
+};
+
+/// A PAC return value for a proxy.
+fn directive(profile: &ProxyProfile) -> String {
+    let endpoint = format_endpoint(&profile.host, profile.port);
+    match profile.kind {
+        ProxyKind::Http => format!("PROXY {endpoint}"),
+        ProxyKind::Https => format!("HTTPS {endpoint}"),
+        // `SOCKS5` is understood by Chromium and Firefox; `SOCKS` is the
+        // portable fallback.
+        ProxyKind::Socks5 => format!("SOCKS5 {endpoint}; SOCKS {endpoint}"),
+    }
+}
+
+/// An address nothing listens on: the PAC way of refusing a connection.
+const REFUSE: &str = "PROXY 127.0.0.1:9";
+
+fn js_string(text: &str) -> String {
+    // Patterns and addresses are validated ASCII; escape anyway.
+    serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into())
+}
+
+fn netmask(bits: u8) -> String {
+    let mask = if bits == 0 {
+        0
+    } else {
+        u32::MAX << (32 - u32::from(bits))
+    };
+    std::net::Ipv4Addr::from(mask).to_string()
+}
+
+/// The PAC condition matching `pattern`, or `None` where PAC has no
+/// reliable way to express it (IPv6 networks).
+fn condition(pattern: &Pattern) -> Option<String> {
+    Some(match pattern {
+        Pattern::Domain(domain) => format!(
+            "host === {0} || dnsDomainIs(host, {1})",
+            js_string(domain),
+            js_string(&format!(".{domain}"))
+        ),
+        Pattern::Exact(host) => format!("host === {}", js_string(host)),
+        Pattern::Glob(glob) => format!("shExpMatch(host, {})", js_string(glob)),
+        Pattern::Ip(ip) => format!("host === {}", js_string(&ip.to_string())),
+        Pattern::Net(IpAddr::V4(net), bits) => format!(
+            "isIpV4(host) && isInNet(host, {}, {})",
+            js_string(&net.to_string()),
+            js_string(&netmask(*bits))
+        ),
+        Pattern::Net(IpAddr::V6(_), _) => return None,
+        Pattern::Local => "isPlainHostName(host) || host === \"localhost\" || \
+             (isIpV4(host) && (isInNet(host, \"10.0.0.0\", \"255.0.0.0\") || \
+             isInNet(host, \"172.16.0.0\", \"255.240.0.0\") || \
+             isInNet(host, \"192.168.0.0\", \"255.255.0.0\") || \
+             isInNet(host, \"127.0.0.0\", \"255.0.0.0\") || \
+             isInNet(host, \"169.254.0.0\", \"255.255.0.0\")))"
+            .to_string(),
+    })
+}
+
+/// Renders the enabled rules, in order, followed by the default route.
+/// `default_proxy` is the proxy used when no rule matches (`None`: direct).
+pub fn generate(
+    rules: &[SiteRule],
+    proxies: &[ProxyProfile],
+    default_proxy: Option<&ProxyProfile>,
+    bypass_local: bool,
+) -> String {
+    let mut out = String::from(
+        "// Velocity Browser - routing rules exported as a PAC script.\n\
+         // Rules are evaluated top to bottom; the first match decides.\n\
+         // A PAC script cannot contain credentials: proxies that need a user\n\
+         // name and password will ask the program that uses this script.\n\
+         function FindProxyForURL(url, host) {\n  \
+         host = host.toLowerCase();\n  \
+         function isIpV4(h) { return /^\\d{1,3}(\\.\\d{1,3}){3}$/.test(h); }\n",
+    );
+    let mut ordered: Vec<&SiteRule> = rules.iter().filter(|rule| rule.enabled).collect();
+    ordered.sort_by_key(|rule| (rule.position, rule.id));
+    for rule in ordered {
+        let Ok(pattern) = Pattern::parse(&rule.pattern) else {
+            continue;
+        };
+        let result = match rule.action {
+            RuleAction::Direct => "DIRECT".to_string(),
+            RuleAction::Block => REFUSE.to_string(),
+            RuleAction::Proxy => match rule
+                .proxy_id
+                .and_then(|id| proxies.iter().find(|p| p.id == id))
+            {
+                Some(profile) => directive(profile),
+                // Never DIRECT for a rule that asked for a proxy.
+                None => REFUSE.to_string(),
+            },
+        };
+        match condition(&pattern) {
+            Some(test) => out.push_str(&format!(
+                "  if ({test}) return {};  // {}\n",
+                js_string(&result),
+                rule.pattern.replace(['\n', '\r'], " ")
+            )),
+            None => out.push_str(&format!(
+                "  // not expressible in PAC (IPv6 network): {}\n",
+                rule.pattern.replace(['\n', '\r'], " ")
+            )),
+        }
+    }
+    if bypass_local {
+        if let Some(test) = condition(&Pattern::Local) {
+            out.push_str(&format!(
+                "  if ({test}) return \"DIRECT\";  // local addresses\n"
+            ));
+        }
+    }
+    let default = default_proxy
+        .map(directive)
+        .unwrap_or_else(|| "DIRECT".to_string());
+    out.push_str(&format!("  return {};\n}}\n", js_string(&default)));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proxy::model::Reliability;
+
+    fn profile(id: i64, kind: ProxyKind, host: &str, port: u16) -> ProxyProfile {
+        ProxyProfile {
+            id,
+            name: format!("p{id}"),
+            kind,
+            host: host.into(),
+            port,
+            username: "secret-user".into(),
+            has_password: true,
+            group: String::new(),
+            favorite: false,
+            notes: String::new(),
+            position: id,
+            created_at: 0,
+            updated_at: 0,
+            last_check: None,
+            reliability: Reliability::default(),
+        }
+    }
+
+    fn rule(id: i64, pattern: &str, action: RuleAction, proxy_id: Option<i64>) -> SiteRule {
+        SiteRule {
+            id,
+            position: id,
+            pattern: pattern.into(),
+            action,
+            proxy_id,
+            enabled: true,
+            note: String::new(),
+        }
+    }
+
+    #[test]
+    fn rules_in_order_then_default() {
+        let proxies = vec![
+            profile(1, ProxyKind::Http, "p1.example", 8080),
+            profile(2, ProxyKind::Socks5, "2001:db8::2", 1080),
+            profile(3, ProxyKind::Https, "p3.example", 443),
+        ];
+        let mut disabled = rule(9, "disabled.example", RuleAction::Block, None);
+        disabled.enabled = false;
+        let rules = vec![
+            rule(1, "work.example", RuleAction::Proxy, Some(2)),
+            rule(2, "=exact.example", RuleAction::Direct, None),
+            rule(3, "*.ads.example", RuleAction::Block, None),
+            rule(4, "10.0.0.0/8", RuleAction::Proxy, Some(3)),
+            rule(5, "gone.example", RuleAction::Proxy, Some(77)),
+            rule(6, "fd00::/8", RuleAction::Direct, None),
+            disabled,
+        ];
+        let pac = generate(&rules, &proxies, Some(&proxies[0]), true);
+        let lines: Vec<&str> = pac
+            .lines()
+            .filter(|l| l.trim_start().starts_with("if"))
+            .collect();
+        assert_eq!(lines.len(), 6, "{pac}");
+        assert!(
+            lines[0].contains("host === \"work.example\" || dnsDomainIs(host, \".work.example\")")
+        );
+        assert!(lines[0].contains("\"SOCKS5 [2001:db8::2]:1080; SOCKS [2001:db8::2]:1080\""));
+        assert!(lines[1].contains("host === \"exact.example\"") && lines[1].contains("\"DIRECT\""));
+        assert!(lines[2].contains("shExpMatch(host, \"*.ads.example\")"));
+        assert!(lines[2].contains("\"PROXY 127.0.0.1:9\""));
+        assert!(lines[3].contains("isInNet(host, \"10.0.0.0\", \"255.0.0.0\")"));
+        assert!(lines[3].contains("\"HTTPS p3.example:443\""));
+        // A rule whose proxy is gone refuses; it does not become DIRECT.
+        assert!(lines[4].contains("gone.example") && lines[4].contains("\"PROXY 127.0.0.1:9\""));
+        assert!(lines[5].contains("isPlainHostName(host)") && lines[5].contains("\"DIRECT\""));
+        assert!(pac.contains("not expressible in PAC (IPv6 network): fd00::/8"));
+        assert!(!pac.contains("disabled.example"));
+        assert!(pac
+            .trim_end()
+            .ends_with("return \"PROXY p1.example:8080\";\n}"));
+        // No credentials of any kind.
+        assert!(!pac.contains("secret-user"));
+    }
+
+    #[test]
+    fn direct_default_without_rules() {
+        let pac = generate(&[], &[], None, false);
+        assert!(pac.contains("function FindProxyForURL(url, host)"));
+        assert!(pac.trim_end().ends_with("return \"DIRECT\";\n}"));
+        assert_eq!(pac.matches("if (").count(), 0);
+    }
+
+    #[test]
+    fn netmasks() {
+        assert_eq!(netmask(0), "0.0.0.0");
+        assert_eq!(netmask(8), "255.0.0.0");
+        assert_eq!(netmask(12), "255.240.0.0");
+        assert_eq!(netmask(24), "255.255.255.0");
+        assert_eq!(netmask(32), "255.255.255.255");
+    }
+
+    #[test]
+    fn output_is_syntactically_balanced() {
+        let proxies = vec![profile(1, ProxyKind::Http, "p1.example", 8080)];
+        let rules = vec![
+            rule(1, "a.example", RuleAction::Proxy, Some(1)),
+            rule(2, "<local>", RuleAction::Direct, None),
+        ];
+        let pac = generate(&rules, &proxies, None, true);
+        for (open, close) in [('(', ')'), ('{', '}')] {
+            assert_eq!(
+                pac.matches(open).count(),
+                pac.matches(close).count(),
+                "unbalanced {open}{close} in\n{pac}"
+            );
+        }
+        assert_eq!(pac.matches('"').count() % 2, 0);
+    }
+}

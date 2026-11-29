@@ -13,10 +13,14 @@ pub mod config;
 pub mod gateway;
 pub mod import;
 pub mod model;
+pub mod pac;
+#[cfg(windows)]
+pub mod peer;
 pub mod router;
 pub mod rules;
 pub mod service;
 pub mod store;
+pub mod tester;
 #[doc(hidden)]
 pub mod testkit;
 pub mod upstream;

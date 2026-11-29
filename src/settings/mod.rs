@@ -196,7 +196,9 @@ impl Default for Settings {
             proxy_mode: ProxyMode::Direct,
             proxy_active_id: None,
             proxy_pac_url: String::new(),
-            proxy_kill_switch: false,
+            // On by default: someone who picks a proxy expects their traffic
+            // to stop, not to continue without it, when the proxy fails.
+            proxy_kill_switch: true,
             proxy_engine: ProxyEngine::Auto,
             proxy_bypass_lan: true,
             proxy_rotation: RotationSettings::default(),

@@ -346,13 +346,15 @@ enum Opened {
 /// failover as proxies fail. `forward` asks for a stream *to the proxy
 /// itself* where the route is an HTTP(S) proxy (plain-HTTP forwarding)
 /// instead of a tunnel to the target.
-async fn open_route(context: &Context, target: &Target, forward: bool) -> Opened {
+async fn open_route(context: &Context, target: &Target, forward: bool, retry: bool) -> Opened {
     let router = &context.router;
     let scope = context.options.scope;
     let mut tried: HashMap<i64, u8> = HashMap::new();
     let mut last_error: Option<(Arc<Upstream>, ConnectError)> = None;
     for attempt in 0..MAX_ATTEMPTS {
-        let decision = if attempt == 0 {
+        // Only the first decision of a request counts as a connection (for
+        // rotation by connection count).
+        let decision = if attempt == 0 && !retry {
             router.decide(scope, &target.host)
         } else {
             router.peek(scope, &target.host)
@@ -552,7 +554,7 @@ async fn handle_connect(
     leftover: Vec<u8>,
     context: Arc<Context>,
 ) {
-    let (mut stream, via) = match open_route(&context, &target, false).await {
+    let (mut stream, via) = match open_route(&context, &target, false, false).await {
         Opened::Stream { stream, via, .. } => (stream, via),
         Opened::Refused {
             status,
@@ -685,6 +687,10 @@ fn closing_response_head(head: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// How often a forwarded request without a body is sent again when the proxy
+/// drops it unanswered.
+const FORWARD_ATTEMPTS: usize = 3;
+
 async fn handle_plain(
     mut client: TcpStream,
     head_bytes: Vec<u8>,
@@ -719,61 +725,104 @@ async fn handle_plain(
     let origin_form = &url[url::Position::BeforePath..url::Position::AfterQuery];
     // Absolute form without any credentials that were in the URL.
     let absolute_form = format!("http://{host_header}{origin_form}");
+    // A request with nothing after its head can be sent again if a proxy
+    // drops it without answering; one with a body cannot (the body has been
+    // consumed from the browser by then).
+    let replayable = leftover.is_empty()
+        && matches!(head.method, "GET" | "HEAD" | "OPTIONS")
+        && header_value(&head, "content-length").is_none()
+        && header_value(&head, "transfer-encoding").is_none();
 
-    let (mut stream, via, upstream) = match open_route(&context, &target, true).await {
-        Opened::Stream {
-            stream,
-            via,
-            upstream,
-        } => (stream, via, upstream),
-        Opened::Refused {
-            status,
-            code,
-            message,
-        } => {
-            respond(&mut client, status, &code, &message).await;
-            return;
+    let mut attempt = 0;
+    let (stream, via, via_http_proxy, first_head) = loop {
+        let (mut stream, via, upstream) =
+            match open_route(&context, &target, true, attempt > 0).await {
+                Opened::Stream {
+                    stream,
+                    via,
+                    upstream,
+                } => (stream, via, upstream),
+                Opened::Refused {
+                    status,
+                    code,
+                    message,
+                } => {
+                    respond(&mut client, status, &code, &message).await;
+                    return;
+                }
+            };
+        attempt += 1;
+        // Through an HTTP(S) proxy the request keeps its absolute form and
+        // gets the proxy's credentials; everywhere else it is sent in origin
+        // form.
+        let via_http_proxy = upstream
+            .as_ref()
+            .filter(|u| u.kind != ProxyKind::Socks5)
+            .cloned();
+        let authorization = via_http_proxy
+            .as_ref()
+            .and_then(|u| u.proxy_authorization());
+        let mut request = forwarded_request(
+            &head,
+            if via_http_proxy.is_some() {
+                &absolute_form
+            } else {
+                origin_form
+            },
+            &host_header,
+            authorization.as_ref(),
+        );
+        let mut sent = stream.write_all(&request).await;
+        zeroize::Zeroize::zeroize(&mut request);
+        if sent.is_ok() && !leftover.is_empty() {
+            sent = stream.write_all(&leftover).await;
         }
-    };
-    // Through an HTTP(S) proxy the request keeps its absolute form and gets
-    // the proxy's credentials; everywhere else it is sent in origin form.
-    let via_http_proxy = upstream
-        .as_ref()
-        .filter(|u| u.kind != ProxyKind::Socks5)
-        .cloned();
-    let authorization = via_http_proxy
-        .as_ref()
-        .and_then(|u| u.proxy_authorization());
-    let mut request = forwarded_request(
-        &head,
-        if via_http_proxy.is_some() {
-            &absolute_form
-        } else {
-            origin_form
-        },
-        &host_header,
-        authorization.as_ref(),
-    );
-    let sent = stream.write_all(&request).await;
-    zeroize::Zeroize::zeroize(&mut request);
-    if sent.is_err() || (!leftover.is_empty() && stream.write_all(&leftover).await.is_err()) {
+        // For a replayable request the first answer head is awaited here, so
+        // a proxy that accepted the connection and then dropped it can be
+        // replaced before anything has reached the browser.
+        let first_head = match (&sent, replayable) {
+            (Ok(()), true) => Some(read_head(&mut stream, MAX_HEAD_BYTES).await),
+            _ => None,
+        };
+        let dropped = sent.is_err() || matches!(first_head, Some(Err(_)));
+        if !dropped {
+            break (stream, via, via_http_proxy, first_head.and_then(Result::ok));
+        }
         if let Some(upstream) = &via_http_proxy {
             let error = ConnectError::new(
                 FailureKind::Closed,
                 Stage::Proxy,
-                "the proxy closed the connection",
+                "the proxy closed the connection without answering",
             );
             context.router.report(upstream.id, Err(&error));
+            context.router.count_failure(via);
+            if replayable && attempt < FORWARD_ATTEMPTS {
+                continue;
+            }
+            let message = format!(
+                "The proxy \"{}\" is not working: {}.",
+                upstream.name, error.detail
+            );
+            context.router.note_problem(
+                &target.host,
+                HostProblem {
+                    code: error.code().to_string(),
+                    message: message.clone(),
+                    proxy: Some(upstream.name.clone()),
+                },
+            );
+            respond(&mut client, 502, error.code(), &message).await;
+            return;
         }
         respond(
             &mut client,
             502,
-            "proxy_error",
-            "The connection was closed.",
+            "bad_response",
+            "The connection was closed without an answer.",
         )
         .await;
         return;
-    }
+    };
 
     let guard = context
         .router
@@ -795,9 +844,12 @@ async fn handle_plain(
     let target_host = target.host.clone();
     let down = async move {
         // Interim (1xx) responses pass through; the final head is rewritten.
+        let mut ready = first_head;
         let mut pending = Vec::new();
         for _ in 0..8 {
-            let (head, rest) = if let Some(end) = find_head_end(&pending) {
+            let (head, rest) = if let Some(parts) = ready.take() {
+                parts
+            } else if let Some(end) = find_head_end(&pending) {
                 let rest = pending.split_off(end);
                 (std::mem::take(&mut pending), rest)
             } else {
@@ -820,7 +872,7 @@ async fn handle_plain(
                             .write_all(&error_response(
                                 502,
                                 "bad_response",
-                                "The server closed the connection without answering.",
+                                "The connection was closed without an answer.",
                             ))
                             .await;
                         let _ = client_write.shutdown().await;
@@ -868,6 +920,7 @@ async fn handle_plain(
             if let Some(upstream) = &via_http_proxy {
                 router.report(upstream.id, Ok(()));
             }
+            router.clear_problem(&target_host);
             let interim = matches!(status, Some(100..=199)) && status != Some(101);
             let rewritten = if interim || status == Some(101) {
                 None
