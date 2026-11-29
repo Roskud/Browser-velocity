@@ -14,6 +14,8 @@
 //! their own, which no extension is given access to (see
 //! `navigation::internal`).
 
+#[cfg(shell)]
+pub mod commands;
 pub mod crx;
 #[cfg(shell)]
 pub mod engine;
@@ -22,6 +24,7 @@ pub mod manifest;
 pub mod package;
 pub mod permissions;
 pub mod store;
+pub mod webstore;
 pub mod zip;
 
 /// What the engine made of the extensions it was told to have.

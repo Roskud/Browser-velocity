@@ -43,6 +43,34 @@ const snapshot = {
   favicons: {},
 };
 
+const extensionList = {
+  supported: true,
+  running: true,
+  restart_needed: false,
+  piece_bytes: 1048576,
+  max_bytes: 134217728,
+  extensions: [
+    {
+      id: "ddkjiahejlhfcafbddmgiahcphecmpfh", name: "uBlock Origin Lite", version: "2026.1124.1811",
+      description: "An efficient content blocker.", enabled: true, origin: "crx", source: "chrome_web_store", verified: true, manifest_version: 3,
+      assessment: { blockers: [], sites: { kind: "all" }, files: false, warnings: ["web_request", "active_tab", "scripting"], other: ["alarms", "storage"], optional: [], old_manifest: false, overrides_pages: false },
+      options_page: "dashboard.html", popup_page: "popup.html", icon: null, installed_at: 1, updated_at: 1, problem: null,
+    },
+    {
+      id: "aaaabbbbccccddddeeeeffffgggghhhh", name: "Notes helper", version: "1.0",
+      description: "", enabled: false, origin: "zip", source: "", verified: false, manifest_version: 3,
+      assessment: { blockers: [], sites: { kind: "listed", hosts: ["*.example.com", "mail.example"] }, files: false, warnings: ["tabs"], other: ["storage"], optional: ["history"], old_manifest: false, overrides_pages: false },
+      options_page: null, popup_page: null, icon: null, installed_at: 1, updated_at: 1, problem: null,
+    },
+  ],
+};
+const extensionOffer = {
+  ticket: "feedfacefeedfacefeedfacefeedface", id: "eimadpbcbfnmbkopoojfekhnkhdbieeh", name: "Dark Reader", description: "Dark mode for every website.",
+  version: "4.9.135", manifest_version: 3, origin: "crx", source: "chrome_web_store", verified: true, files: 88, bytes: 3217641, icon: null,
+  assessment: { blockers: [], sites: { kind: "all" }, files: false, warnings: ["tabs", "scripting"], other: ["alarms", "storage"], optional: [], old_manifest: false, overrides_pages: false },
+  replaces: null,
+};
+
 const defaults = {
   "chrome.ready": snapshot,
   "page.init": {
@@ -189,6 +217,14 @@ const defaults = {
     bookmarks: { imported: 124, on_bar: 18, folders: 12, already_present: 3, skipped: 2, truncated: false, folder_id: 77, folder: "Imported from Chrome — Мария", folder_on_bar: false },
     history: { imported: 5310, already_present: 40, skipped: 7, truncated: true, limit: 20000 },
   },
+  "extensions.list": extensionList,
+  "extensions.set_enabled": extensionList,
+  "extensions.remove": extensionList,
+  "extensions.install": { ...extensionList, installed: "ddkjiahejlhfcafbddmgiahcphecmpfh" },
+  "extensions.fetch": extensionOffer,
+  "extensions.upload_begin": { upload: "0123456789abcdef0123456789abcdef", piece_bytes: 1048576 },
+  "extensions.upload_piece": { received: 1 },
+  "extensions.upload_end": extensionOffer,
   "history.stats": { urls: 2, visits: 3 },
   "history.query": [
     { visit_id: 31, url_id: 1, url: "https://www.rust-lang.org/learn", title: "Learn Rust", host: "www.rust-lang.org", visit_time: Date.now() - 60000, favicon: null },
@@ -290,4 +326,4 @@ function collectErrors(page) {
   return errors;
 }
 
-module.exports = { installMockHost, collectErrors, snapshot, defaults };
+module.exports = { installMockHost, collectErrors, snapshot, defaults, extensionList, extensionOffer };

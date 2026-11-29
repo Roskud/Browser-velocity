@@ -1,0 +1,206 @@
+// velocity://extensions: the list of extensions and installing one.
+const { test, expect } = require("@playwright/test");
+const { installMockHost, collectErrors, extensionList, extensionOffer } = require("../mock-host");
+
+async function open(page, overrides = {}, lang = "en") {
+  const errors = collectErrors(page);
+  await installMockHost(page, overrides);
+  await page.goto(`/pages/extensions.html?theme=dark&lang=${lang}`);
+  await expect.poll(() => page.evaluate(() => window.__mock.count("extensions.list"))).toBe(1);
+  return errors;
+}
+
+const last = (page, cmd) => page.evaluate((cmd) => window.__mock.last(cmd), cmd);
+const count = (page, cmd) => page.evaluate((cmd) => window.__mock.count(cmd), cmd);
+const clone = (value) => JSON.parse(JSON.stringify(value));
+
+test("the list says what each extension may do and offers what it can", async ({ page }) => {
+  const errors = await open(page);
+  const cards = page.locator(".ext-card");
+  await expect(cards).toHaveCount(2);
+
+  const blocker = cards.nth(0);
+  await expect(blocker.locator(".ext-name")).toHaveText("uBlock Origin Lite");
+  await expect(blocker.locator(".ext-version")).toHaveText("2026.1124.1811");
+  await expect(blocker.locator(".ext-badge")).toHaveText("signature verified");
+  await expect(blocker.locator(".ext-access li").first()).toHaveText("Reads and changes data on all websites");
+  await expect(blocker.locator(".ext-access")).toContainText("Can see, block and change network requests");
+  await expect(blocker.locator(".ext-access")).toContainText("Other permissions: alarms, storage");
+  await expect(blocker.locator(".ext-meta")).toContainText("Chrome Web Store");
+  await expect(blocker.locator(".ext-meta .mono")).toHaveText("ddkjiahejlhfcafbddmgiahcphecmpfh");
+  await blocker.locator('[data-action="options"]').click();
+  expect(await last(page, "extensions.open")).toEqual({ id: "ddkjiahejlhfcafbddmgiahcphecmpfh", page: "options" });
+  await blocker.locator('[data-action="popup"]').click();
+  expect(await last(page, "extensions.open")).toEqual({ id: "ddkjiahejlhfcafbddmgiahcphecmpfh", page: "popup" });
+
+  // An extension from an archive, switched off, with no pages of its own.
+  const notes = cards.nth(1);
+  await expect(notes).toHaveClass(/off/);
+  await expect(notes.locator(".ext-badge")).toHaveText("unsigned");
+  await expect(notes.locator(".ext-access li").first()).toHaveText("Reads and changes data on: *.example.com, mail.example");
+  await expect(notes.locator(".ext-access")).toContainText("May ask later for: history");
+  await expect(notes.locator('[data-action="options"]')).toHaveCount(0);
+  await notes.locator(".switch").click();
+  expect(await last(page, "extensions.set_enabled")).toEqual({ id: "aaaabbbbccccddddeeeeffffgggghhhh", enabled: true });
+
+  // Removing asks first.
+  await blocker.locator('[data-action="remove"]').click();
+  await expect(page.locator(".dialog")).toContainText('Remove the extension "uBlock Origin Lite"?');
+  await page.locator(".dialog").getByRole("button", { name: "Cancel" }).click();
+  expect(await count(page, "extensions.remove")).toBe(0);
+  await blocker.locator('[data-action="remove"]').click();
+  await page.locator(".dialog").getByRole("button", { name: "Remove" }).click();
+  expect(await last(page, "extensions.remove")).toEqual({ id: "ddkjiahejlhfcafbddmgiahcphecmpfh" });
+  expect(errors).toEqual([]);
+});
+
+test("an extension from the store is shown before it is installed, and only a yes installs it", async ({ page }) => {
+  const errors = await open(page);
+  await page.locator('[data-action="from-store"]').click();
+  const address = "https://chromewebstore.google.com/detail/dark-reader/eimadpbcbfnmbkopoojfekhnkhdbieeh";
+  await page.locator(".dialog input").fill(`  ${address} `);
+  await page.locator('.dialog [data-action="fetch"]').click();
+  expect(await last(page, "extensions.fetch")).toEqual({ text: address });
+
+  const offer = page.locator(".dialog .ext-offer");
+  await expect(offer.locator(".ext-name")).toHaveText("Dark Reader");
+  await expect(offer.locator(".ext-version")).toHaveText("4.9.135");
+  await expect(offer.locator(".ext-badge")).toHaveText("signature verified");
+  await expect(offer).toContainText("The extension will be able to:");
+  await expect(offer.locator(".ext-access li").first()).toHaveText("Reads and changes data on all websites");
+  await expect(offer).toContainText("Sees the addresses and titles of open pages");
+  await expect(offer).toContainText("Files: 88");
+  await expect(offer.locator(".mono")).toHaveText("eimadpbcbfnmbkopoojfekhnkhdbieeh");
+  // Nothing was installed by looking.
+  expect(await count(page, "extensions.install")).toBe(0);
+
+  // No: the offer is dropped.
+  await page.locator(".dialog").getByRole("button", { name: "Cancel" }).click();
+  expect(await last(page, "extensions.discard")).toEqual({ ticket: "feedfacefeedfacefeedfacefeedface" });
+  expect(await count(page, "extensions.install")).toBe(0);
+
+  // Yes.
+  await page.locator('[data-action="from-store"]').click();
+  await page.locator(".dialog input").fill("eimadpbcbfnmbkopoojfekhnkhdbieeh");
+  await page.locator('.dialog [data-action="fetch"]').click();
+  await page.locator('.dialog [data-action="install"]').click();
+  expect(await last(page, "extensions.install")).toEqual({ ticket: "feedfacefeedfacefeedfacefeedface" });
+  await expect(page.locator(".page-toast")).toContainText('The extension "Dark Reader" is installed');
+  expect(errors).toEqual([]);
+});
+
+test("an extension that asks to manage the proxy cannot be installed", async ({ page }) => {
+  const offer = clone(extensionOffer);
+  offer.assessment.blockers = ["proxy_permission"];
+  offer.name = "Proxy switcher";
+  const errors = await open(page, { "extensions.fetch": offer });
+  await page.locator('[data-action="from-store"]').click();
+  await page.locator(".dialog input").fill("eimadpbcbfnmbkopoojfekhnkhdbieeh");
+  await page.locator('.dialog [data-action="fetch"]').click();
+  const dialog = page.locator(".dialog");
+  await expect(dialog).toContainText("This extension cannot be installed:");
+  await expect(dialog.locator(".ext-access li.blocker")).toContainText("asks to manage the proxy settings");
+  await expect(dialog.locator('[data-action="install"]')).toHaveCount(0);
+  await dialog.getByRole("button", { name: "Close" }).click();
+  expect(await count(page, "extensions.install")).toBe(0);
+  expect(await count(page, "extensions.discard")).toBe(1);
+  expect(errors).toEqual([]);
+});
+
+test("a package file is sent to the host in pieces, as it is", async ({ page }) => {
+  // Bytes of every value, more than one piece of them.
+  const bytes = Buffer.alloc(3 * 1024 + 7);
+  for (let index = 0; index < bytes.length; index += 1) bytes[index] = (index * 31) % 256;
+  const offer = clone(extensionOffer);
+  offer.verified = false;
+  offer.origin = "zip";
+  offer.source = "";
+  offer.replaces = { version: "4.9.100" };
+  const errors = await open(page, {
+    "extensions.upload_begin": { upload: "0123456789abcdef0123456789abcdef", piece_bytes: 1024 },
+    "extensions.upload_end": offer,
+  });
+  await page.locator('input[type="file"]').setInputFiles({ name: "extension.zip", mimeType: "application/zip", buffer: bytes });
+
+  const dialog = page.locator(".dialog");
+  await expect(dialog).toContainText("Update the extension?");
+  await expect(dialog).toContainText("Version 4.9.100 is installed — it will be replaced.");
+  await expect(dialog.locator(".ext-badge")).toHaveText("unsigned");
+  await expect(dialog.locator(".notice.warn")).toContainText("The package has no signature");
+
+  const calls = await page.evaluate(() => window.__mock.calls.filter((call) => call.cmd.startsWith("extensions.upload")));
+  expect(calls[0]).toEqual({ cmd: "extensions.upload_begin", args: { size: bytes.length } });
+  const pieces = calls.filter((call) => call.cmd === "extensions.upload_piece");
+  expect(pieces).toHaveLength(4);
+  expect(pieces.every((piece) => piece.args.upload === "0123456789abcdef0123456789abcdef")).toBe(true);
+  const sent = Buffer.concat(pieces.map((piece) => Buffer.from(piece.args.data, "base64")));
+  expect(sent.equals(bytes)).toBe(true);
+  expect(calls[calls.length - 1]).toEqual({ cmd: "extensions.upload_end", args: { upload: "0123456789abcdef0123456789abcdef" } });
+
+  await dialog.locator('[data-action="install"]').click();
+  expect(await last(page, "extensions.install")).toEqual({ ticket: "feedfacefeedfacefeedfacefeedface" });
+  expect(errors).toEqual([]);
+});
+
+test("failures say what happened: the store, the package, the engine", async ({ page }) => {
+  const list = clone(extensionList);
+  list.extensions[0].problem = "Manifest is not valid (0x80004004)";
+  list.restart_needed = true;
+  list.running = false;
+  const errors = await open(page, {
+    "extensions.list": list,
+    "extensions.fetch": { __error: { code: "extension_not_in_store", message: "x" } },
+    "extensions.upload_end": { __error: { code: "extension_bad_signature", message: "x" } },
+  });
+  // The engine's own words about an extension it did not take.
+  await expect(page.locator(".ext-card").first().locator(".notice.danger")).toContainText(
+    "The engine did not take the extension: Manifest is not valid (0x80004004)"
+  );
+  // Not running: its pages cannot be opened.
+  await expect(page.locator(".ext-card").first().locator('[data-action="options"]')).toBeDisabled();
+  // A restart is offered.
+  await expect(page.locator(".notice.warn")).toContainText("Extensions will run after the browser restarts");
+  await page.locator(".notice.warn").getByRole("button", { name: "Restart now" }).click();
+  expect(await count(page, "app.restart")).toBe(1);
+
+  await page.locator('[data-action="from-store"]').click();
+  await page.locator(".dialog input").fill("https://chromewebstore.google.com/detail/x/eimadpbcbfnmbkopoojfekhnkhdbieeh");
+  await page.locator('.dialog [data-action="fetch"]').click();
+  await expect(page.locator(".dialog .notice.danger")).toContainText("The store has no such extension");
+  // Still open: the address can be corrected.
+  await expect(page.locator(".dialog input")).toBeVisible();
+  await page.locator(".dialog").getByRole("button", { name: "Cancel" }).click();
+
+  await page.locator('input[type="file"]').setInputFiles({ name: "bad.crx", mimeType: "application/octet-stream", buffer: Buffer.from("Cr24 not really") });
+  await expect(page.locator(".page-toast")).toContainText("The signature of the package does not verify");
+  await expect(page.locator(".dialog")).toHaveCount(0);
+  expect(errors.filter((error) => !/extensions\.(fetch|upload_end)/.test(error))).toEqual([]);
+});
+
+test("what an extension says about itself is shown as text", async ({ page }) => {
+  const list = clone(extensionList);
+  list.extensions[0].name = '<img src=x onerror="window.__owned = 1">';
+  list.extensions[0].description = "<script>window.__owned = 1</script>";
+  list.extensions[0].assessment.other = ["<b>bold</b>"];
+  list.extensions[0].assessment.warnings = ["something_new"];
+  const errors = await open(page, { "extensions.list": list });
+  const card = page.locator(".ext-card").first();
+  await expect(card.locator(".ext-name")).toHaveText('<img src=x onerror="window.__owned = 1">');
+  await expect(card.locator(".ext-description")).toHaveText("<script>window.__owned = 1</script>");
+  await expect(card.locator(".ext-access")).toContainText("<b>bold</b>");
+  // A warning this page has no words for is named by its code.
+  await expect(card.locator(".ext-access")).toContainText("something_new");
+  expect(await page.evaluate(() => window.__owned)).toBeUndefined();
+  expect(await card.locator("img, script, b").count()).toBe(0);
+  expect(errors).toEqual([]);
+});
+
+test("with nothing installed the page says how to add one, in Russian too", async ({ page }) => {
+  const empty = { ...clone(extensionList), extensions: [], supported: false };
+  const errors = await open(page, { "extensions.list": empty }, "ru");
+  await expect(page.locator(".empty-state")).toContainText("Расширений нет");
+  await expect(page.locator(".notice")).toContainText("движок WebView2");
+  await expect(page.locator(".content")).toContainText("Расширения, которые просят управлять настройками прокси, не устанавливаются");
+  await expect(page.locator('[data-action="from-store"]')).toContainText("Из Chrome Web Store");
+  expect(errors).toEqual([]);
+});

@@ -54,6 +54,7 @@ pub enum Command {
     OpenPrivacy,
     OpenPerformance,
     OpenProfiles,
+    OpenExtensions,
     OpenAbout,
     ClearBrowsingData,
     // Proxy
@@ -106,6 +107,7 @@ const NAMED: &[(Command, &str)] = &[
     (Command::OpenPrivacy, "open_privacy"),
     (Command::OpenPerformance, "open_performance"),
     (Command::OpenProfiles, "open_profiles"),
+    (Command::OpenExtensions, "open_extensions"),
     (Command::OpenAbout, "open_about"),
     (Command::ClearBrowsingData, "clear_browsing_data"),
     (Command::ProxySwitcher, "proxy_switcher"),

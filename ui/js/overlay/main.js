@@ -183,6 +183,7 @@ const views = {
       { icon: "shield", label: t("menu.privacy"), command: "open_privacy" },
       { icon: "zap", label: t("menu.performance"), command: "open_performance" },
       { icon: "user", label: t("menu.profiles"), command: "open_profiles" },
+      { icon: "plug", label: t("menu.extensions"), command: "open_extensions" },
       "-",
       { icon: "search", label: t("menu.find"), hint: mod + "F", command: "find" },
       { icon: "printer", label: t("menu.print"), hint: mod + "P", command: "print" },

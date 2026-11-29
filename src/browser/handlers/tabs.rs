@@ -310,6 +310,7 @@ const INTERNAL_SUGGESTIONS: &[(InternalPage, &[&str])] = &[
         &["performance", "производительность"],
     ),
     (InternalPage::Profiles, &["profiles", "профили"]),
+    (InternalPage::Extensions, &["extensions", "расширения"]),
     (InternalPage::About, &["about", "о браузере"]),
 ];
 

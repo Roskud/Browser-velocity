@@ -60,12 +60,13 @@ pub enum InternalPage {
     Privacy,
     Performance,
     Profiles,
+    Extensions,
     About,
     Error,
 }
 
 impl InternalPage {
-    pub const ALL: [InternalPage; 11] = [
+    pub const ALL: [InternalPage; 12] = [
         InternalPage::NewTab,
         InternalPage::Settings,
         InternalPage::History,
@@ -75,6 +76,7 @@ impl InternalPage {
         InternalPage::Privacy,
         InternalPage::Performance,
         InternalPage::Profiles,
+        InternalPage::Extensions,
         InternalPage::About,
         InternalPage::Error,
     ];
@@ -90,6 +92,7 @@ impl InternalPage {
             InternalPage::Privacy => "privacy",
             InternalPage::Performance => "performance",
             InternalPage::Profiles => "profiles",
+            InternalPage::Extensions => "extensions",
             InternalPage::About => "about",
             InternalPage::Error => "error",
         }
@@ -111,6 +114,7 @@ impl InternalPage {
             InternalPage::Privacy => "Privacy & Security",
             InternalPage::Performance => "Performance",
             InternalPage::Profiles => "Profiles",
+            InternalPage::Extensions => "Extensions",
             InternalPage::About => "About Velocity",
             InternalPage::Error => "Page unavailable",
         }

@@ -877,6 +877,39 @@ impl ProxyService {
         });
     }
 
+    /// Fetches a file for the browser itself (see [`super::download`]):
+    /// every host on the way is reached the way the current settings reach
+    /// it for ordinary tabs, or not at all.
+    pub fn download(
+        &mut self,
+        address: url::Url,
+        agent: &'static str,
+        limit: usize,
+        timeout: Duration,
+        done: impl FnOnce(Result<Vec<u8>, super::download::DownloadError>) + Send + 'static,
+    ) {
+        use super::download::{self, DownloadError};
+        let Some(handle) = self.runtime_handle() else {
+            return done(Err(DownloadError::Blocked(
+                "the network runtime is not available".into(),
+            )));
+        };
+        let shared = self.shared.clone();
+        handle.spawn(async move {
+            let route_for = |host: &str| {
+                let host = rules::normalize_destination(host);
+                match shared.router.peek(Scope::Default, &host) {
+                    Decision::Direct { .. } => Ok(None),
+                    Decision::Proxy { upstream, .. } => Ok(Some(upstream)),
+                    Decision::Block { why } => Err(why.message().to_string()),
+                }
+            };
+            done(
+                download::download(&address, &route_for, &shared.tls, agent, limit, timeout).await,
+            );
+        });
+    }
+
     fn gateway_running(&self) -> bool {
         self.default_gateway_port().is_some()
     }

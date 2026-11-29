@@ -167,6 +167,10 @@ pub struct Core {
     pub extension_problems: HashMap<String, String>,
     /// The installed extensions as the engines should have them.
     pub extensions_wanted: Vec<crate::extensions::store::Wanted>,
+    /// A package the extensions page is sending, piece by piece.
+    pub extension_upload: Option<crate::extensions::commands::Upload>,
+    /// A package that was read, waiting for the user to say yes or no.
+    pub extension_pending: Option<crate::extensions::commands::Pending>,
 }
 
 /// Maximum number of favicons kept in memory.
@@ -230,6 +234,8 @@ impl Core {
             extensions_allowed: false,
             extension_problems: HashMap::new(),
             extensions_wanted: Vec::new(),
+            extension_upload: None,
+            extension_pending: None,
         }
     }
 
@@ -355,6 +361,9 @@ impl Core {
         if let Some((page, section)) = internal::parse_display(display) {
             return internal::platform_url(self.flavor, page, &section, &self.ui_query(private));
         }
+        if self.is_offered_extension_page(display) {
+            return display.to_string();
+        }
         if crate::navigation::browser_may_load(display, self.settings.file_urls_enabled) {
             return display.to_string();
         }
@@ -369,6 +378,26 @@ impl Core {
             "",
             &self.ui_query(private),
         )
+    }
+
+    /// Is `url` a page of an extension that the browser itself opens: the
+    /// settings page or the toolbar page of an extension that is installed
+    /// and runs - that address exactly, with nothing appended. Whoever gets
+    /// the browser to open such an address gets no more than the user
+    /// opening that page from the list of extensions.
+    pub fn is_offered_extension_page(&self, url: &str) -> bool {
+        let Some(id) = crate::extensions::id::extension_of_url(url) else {
+            return false;
+        };
+        self.extensions_allowed
+            && self.extensions_wanted.iter().any(|extension| {
+                extension.id == id
+                    && extension.enabled
+                    && extension
+                        .pages
+                        .iter()
+                        .any(|page| crate::extensions::id::page_url(id, page) == url)
+            })
     }
 
     /// Display URL for a platform URL reported by a WebView.

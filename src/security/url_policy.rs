@@ -116,7 +116,21 @@ pub fn decide_navigation(target: &str, ctx: &NavContext<'_>) -> NavDecision {
                 NavDecision::Deny(DenyReason::EnginePage)
             }
         }
-        "edge" | "chrome" | "devtools" | "chrome-extension" | "chrome-untrusted" => {
+        // A page of an extension is opened by the browser, or by another
+        // page of the same extension - never by a website, which could
+        // hand it an address of its own making.
+        "chrome-extension" => {
+            let same_extension =
+                crate::extensions::id::extension_of_url(target).is_some_and(|extension| {
+                    crate::extensions::id::extension_of_url(ctx.current_url) == Some(extension)
+                });
+            if ctx.browser_initiated || same_extension {
+                NavDecision::Allow
+            } else {
+                NavDecision::Deny(DenyReason::EnginePage)
+            }
+        }
+        "edge" | "chrome" | "devtools" | "chrome-untrusted" => {
             if ctx.browser_initiated {
                 NavDecision::Allow
             } else {
@@ -404,6 +418,44 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn pages_of_an_extension_are_opened_by_the_browser_or_by_that_extension() {
+        let own = format!("chrome-extension://{}/options.html", "a".repeat(32));
+        let own_other = format!("chrome-extension://{}/more.html?x=1", "a".repeat(32));
+        let foreign = format!("chrome-extension://{}/options.html", "b".repeat(32));
+        // The browser itself.
+        assert_eq!(decide_navigation(&own, &ctx(WEB, true)), NavDecision::Allow);
+        // A page of the same extension.
+        assert_eq!(
+            decide_navigation(&own_other, &ctx(&own, false)),
+            NavDecision::Allow
+        );
+        // A website, an internal page's content, a page of another
+        // extension: none of them.
+        for current in [WEB, INTERNAL, foreign.as_str(), "about:blank"] {
+            assert_eq!(
+                decide_navigation(&own, &ctx(current, false)),
+                NavDecision::Deny(DenyReason::EnginePage),
+                "{current}"
+            );
+        }
+        // An address that only resembles one.
+        let odd = "chrome-extension://not-an-identifier/x.html";
+        assert_eq!(
+            decide_navigation(odd, &ctx(odd, false)),
+            NavDecision::Deny(DenyReason::EnginePage)
+        );
+        // A page of an extension can go to the web like any page.
+        assert_eq!(
+            decide_navigation(WEB, &ctx(&own, false)),
+            NavDecision::Allow
+        );
+        assert_eq!(
+            decide_navigation(INTERNAL, &ctx(&own, false)),
+            NavDecision::Deny(DenyReason::InternalFromWeb)
+        );
     }
 
     #[test]

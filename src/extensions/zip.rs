@@ -267,8 +267,8 @@ pub fn crc32(bytes: &[u8]) -> u32 {
 
 /// Writes archives for the tests: what packers write, and what they would
 /// not.
-#[cfg(test)]
-pub(crate) mod testkit {
+#[doc(hidden)]
+pub mod testkit {
     use super::*;
 
     #[derive(Clone, Debug)]

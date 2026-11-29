@@ -71,6 +71,9 @@ pub struct Wanted {
     /// Where its files are.
     pub path: PathBuf,
     pub enabled: bool,
+    /// The pages of its own the browser offers to open (its settings, what
+    /// its toolbar button would show), relative to its directory.
+    pub pages: Vec<String>,
 }
 
 /// Where the extensions of a profile are kept.
@@ -140,6 +143,10 @@ pub fn wanted(conn: &Connection, root: &Path) -> storage::Result<Vec<Wanted>> {
         .filter(|extension| is_valid_id(&extension.id) && is_directory_name(&extension.directory))
         .map(|extension| Wanted {
             path: root.join(&extension.id).join(&extension.directory),
+            pages: [extension.options_page, extension.popup_page]
+                .into_iter()
+                .flatten()
+                .collect(),
             id: extension.id,
             directory: extension.directory,
             enabled: extension.enabled,
@@ -402,6 +409,7 @@ mod tests {
         );
         assert!(wanted_now[0].path.join("content.js").is_file());
         assert!(wanted_now[0].enabled);
+        assert_eq!(wanted_now[0].pages, ["options.html", "popup.html"]);
 
         // What a page is told has no directory in it.
         let told = serde_json::to_value(&installed).unwrap();

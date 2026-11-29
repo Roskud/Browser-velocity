@@ -1033,6 +1033,7 @@ impl BrowserWindow {
             Command::OpenPrivacy => self.open_internal(core, InternalPage::Privacy),
             Command::OpenPerformance => self.open_internal(core, InternalPage::Performance),
             Command::OpenProfiles => self.open_internal(core, InternalPage::Profiles),
+            Command::OpenExtensions => self.open_internal(core, InternalPage::Extensions),
             Command::OpenAbout => self.open_internal(core, InternalPage::About),
             Command::ClearBrowsingData => {
                 self.open_display_or_focus(core, "velocity://privacy/clear");

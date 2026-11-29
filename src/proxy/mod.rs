@@ -12,6 +12,7 @@
 //! * [`service`] - the facade the rest of the browser uses.
 
 pub mod config;
+pub mod download;
 pub mod gateway;
 pub mod import;
 pub mod model;

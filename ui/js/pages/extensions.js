@@ -1,0 +1,302 @@
+// velocity://extensions
+//
+// The list of installed extensions, and installing one. Installing is two
+// steps with the user between them: the host reads a package and says what
+// it is and what it asks for; only the user's yes installs it.
+import { call, send } from "../lib/bridge.js";
+import { h, icon, mount } from "../lib/dom.js";
+import { t, has } from "../lib/i18n.js";
+import { formatBytes } from "../lib/format.js";
+import { initPage, confirmDialog, dialog, emptyState, notice, showError, toast, toggle } from "../lib/page.js";
+
+await initPage("page.extensions");
+
+let data = { supported: true, running: false, restart_needed: false, extensions: [], piece_bytes: 1048576, max_bytes: 134217728 };
+let busy = null;
+
+const content = h("div.ext-body");
+const filePicker = h("input.hidden", { type: "file", accept: ".crx,.zip,application/zip,application/x-chrome-extension" });
+filePicker.addEventListener("change", () => {
+  const file = filePicker.files && filePicker.files[0];
+  filePicker.value = "";
+  if (file) installFromFile(file).catch(showError);
+});
+
+mount(
+  document.getElementById("app"),
+  h(
+    "div.main",
+    h(
+      "div.content",
+      h(
+        "div.page-header",
+        h("h1", { text: t("page.extensions") }),
+        h(
+          "div.actions",
+          h("button.btn", { attrs: { "data-action": "from-file" }, onclick: () => filePicker.click() }, icon("upload"), t("ext.add.file")),
+          h("button.btn.primary", { attrs: { "data-action": "from-store" }, onclick: () => storeDialog().catch(showError) }, icon("plus"), t("ext.add.store"))
+        )
+      ),
+      h("p.page-sub", { text: t("ext.intro") }),
+      content,
+      filePicker
+    )
+  )
+);
+
+/** The words for a failure: by its code if there are any, else as it came. */
+function failureText(error) {
+  const key = error && error.code ? `error.${error.code}` : "";
+  return key && has(key) ? t(key) : (error && error.message) || String(error);
+}
+
+/** What an extension may do, as a list of lines: the gravest first. */
+function accessList(assessment) {
+  const lines = [];
+  if (!assessment) return h("ul.ext-access");
+  for (const blocker of assessment.blockers || []) {
+    lines.push(h("li.blocker", { text: t(`ext.block.${blocker}`) }));
+  }
+  const sites = assessment.sites || { kind: "none" };
+  if (sites.kind === "all") {
+    lines.push(h("li.grave", { text: t("ext.sites.all") }));
+  } else if (sites.kind === "listed") {
+    const shown = sites.hosts.slice(0, 6).join(", ");
+    const more = sites.hosts.length > 6 ? t("ext.sites.more", { n: sites.hosts.length - 6 }) : "";
+    lines.push(h("li.grave", { text: t("ext.sites.listed", { hosts: shown }) + more }));
+  } else {
+    lines.push(h("li", { text: t("ext.sites.none") }));
+  }
+  if (assessment.files) lines.push(h("li.grave", { text: t("ext.files") }));
+  for (const code of assessment.warnings || []) {
+    const key = `ext.warn.${code}`;
+    lines.push(h("li.grave", { text: has(key) ? t(key) : code }));
+  }
+  if ((assessment.other || []).length) {
+    lines.push(h("li", { text: t("ext.other", { list: assessment.other.join(", ") }) }));
+  }
+  if ((assessment.optional || []).length) {
+    lines.push(h("li", { text: t("ext.optional", { list: assessment.optional.slice(0, 12).join(", ") }) }));
+  }
+  if (assessment.old_manifest) lines.push(h("li.grave", { text: t("ext.old_manifest") }));
+  if (assessment.overrides_pages) lines.push(h("li", { text: t("ext.overrides_pages") }));
+  return h("ul.ext-access", lines);
+}
+
+function extensionIcon(extension) {
+  return h(
+    "div.ext-icon",
+    extension.icon ? h("img", { src: extension.icon, alt: "" }) : h("span", { text: (extension.name || "?").charAt(0).toUpperCase() })
+  );
+}
+
+function badge(extension) {
+  return extension.verified
+    ? h("span.ext-badge.ok", { text: t("ext.badge.verified"), title: t("ext.badge.verified.title") })
+    : h("span.ext-badge.warn", { text: t("ext.badge.unsigned"), title: t("ext.badge.unsigned.title") });
+}
+
+const sourceText = (extension) =>
+  extension.source === "chrome_web_store" ? t("ext.source.store") : extension.origin === "folder" ? t("ext.source.folder") : t("ext.source.file");
+
+async function act(work) {
+  try {
+    const answer = await work();
+    if (answer && answer.extensions) data = answer;
+  } catch (error) {
+    showError(error);
+    await reload();
+    return;
+  }
+  render();
+}
+
+function card(extension) {
+  const usable = data.running && extension.enabled && !extension.problem;
+  return h(
+    "div.ext-card",
+    { class: extension.enabled ? "" : "off", attrs: { "data-id": extension.id } },
+    extensionIcon(extension),
+    h(
+      "div.grow",
+      h("div.ext-head", h("span.ext-name", { text: extension.name }), h("span.ext-version", { text: extension.version }), badge(extension)),
+      extension.description ? h("div.ext-description", { text: extension.description }) : null,
+      accessList(extension.assessment),
+      h("div.ext-meta", h("span", { text: `${sourceText(extension)} · ` }), h("span.mono", { text: extension.id })),
+      extension.problem ? notice("danger", t("ext.problem", { reason: extension.problem })) : null
+    ),
+    h(
+      "div.ext-actions",
+      toggle(extension.enabled, (enabled) => act(() => call("extensions.set_enabled", { id: extension.id, enabled }))),
+      h(
+        "div.row-buttons",
+        extension.options_page
+          ? h("button.btn.small", { disabled: !usable, attrs: { "data-action": "options" }, text: t("ext.options"), onclick: () => send("extensions.open", { id: extension.id, page: "options" }) })
+          : null,
+        extension.popup_page
+          ? h("button.btn.small", { disabled: !usable, attrs: { "data-action": "popup" }, text: t("ext.popup"), onclick: () => send("extensions.open", { id: extension.id, page: "popup" }) })
+          : null,
+        h("button.btn.small.danger", { attrs: { "data-action": "remove" }, text: t("common.remove"), onclick: () => remove(extension) })
+      )
+    )
+  );
+}
+
+async function remove(extension) {
+  const ok = await confirmDialog({
+    title: t("ext.remove.title"),
+    text: t("ext.remove.text", { name: extension.name }),
+    confirmLabel: t("common.remove"),
+    danger: true,
+  });
+  if (ok) await act(() => call("extensions.remove", { id: extension.id }));
+}
+
+function render() {
+  const notices = [];
+  if (!data.supported) notices.push(notice("info", t("ext.unsupported")));
+  if (data.restart_needed) {
+    notices.push(notice("warn", t("ext.restart"), h("button.btn.primary", { text: t("common.restart_now"), onclick: () => send("app.restart") })));
+  }
+  mount(
+    content,
+    notices,
+    busy ? h("div.ext-progress", h("span.spinner"), h("span", { text: busy })) : null,
+    data.extensions.length === 0 ? emptyState("plug", t("ext.empty.title"), t("ext.empty.text")) : h("div.ext-list", data.extensions.map(card)),
+    h("p.section-note", { text: t("ext.note.ui") }),
+    h("p.section-note", { text: t("ext.note.safety") })
+  );
+}
+
+async function reload() {
+  try {
+    data = await call("extensions.list");
+  } catch (error) {
+    showError(error);
+  }
+  render();
+}
+
+function setBusy(text) {
+  busy = text;
+  render();
+}
+
+/** Base64 of bytes, a part at a time: a long argument list overflows. */
+function base64(bytes) {
+  let binary = "";
+  for (let at = 0; at < bytes.length; at += 0x8000) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(at, at + 0x8000));
+  }
+  return btoa(binary);
+}
+
+/** Sends the file to the host piece by piece and has it read as a package. */
+async function installFromFile(file) {
+  if (file.size === 0 || file.size > data.max_bytes) {
+    toast(t("error.extension_too_large"), "danger");
+    return;
+  }
+  setBusy(t("ext.reading", { percent: 0 }));
+  let offer;
+  try {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const begun = await call("extensions.upload_begin", { size: bytes.length });
+    const piece = begun.piece_bytes;
+    for (let at = 0; at < bytes.length; at += piece) {
+      await call("extensions.upload_piece", { upload: begun.upload, data: base64(bytes.subarray(at, at + piece)) });
+      setBusy(t("ext.reading", { percent: Math.min(99, Math.round(((at + piece) / bytes.length) * 100)) }));
+    }
+    offer = await call("extensions.upload_end", { upload: begun.upload });
+  } catch (error) {
+    setBusy(null);
+    toast(failureText(error), "danger");
+    return;
+  }
+  setBusy(null);
+  await offerDialog(offer);
+}
+
+/** Asks for an address in the store and fetches the package it names. */
+async function storeDialog() {
+  const input = h("input.input.wide", { type: "text", spellcheck: false, placeholder: t("ext.store.placeholder") });
+  const status = h("div.ext-store-status");
+  let offer = null;
+  const fetched = await dialog({
+    title: t("ext.store.title"),
+    iconName: "plus",
+    build: () =>
+      h(
+        "div.form",
+        h("label.field", h("span.field-label", { text: t("ext.store.field") }), input),
+        h("div.hint", { text: t("ext.store.hint") }),
+        status
+      ),
+    buttons: [
+      { label: t("common.cancel"), kind: "ghost", value: false },
+      {
+        label: t("ext.store.fetch"),
+        kind: "primary",
+        action: "fetch",
+        onclick: async () => {
+          const text = input.value.trim();
+          if (!text) return false;
+          mount(status, h("div.ext-progress", h("span.spinner"), h("span", { text: t("ext.store.fetching") })));
+          try {
+            offer = await call("extensions.fetch", { text });
+          } catch (error) {
+            mount(status, notice("danger", failureText(error)));
+            return false;
+          }
+          return true;
+        },
+      },
+    ],
+  });
+  if (fetched && offer) await offerDialog(offer);
+}
+
+/** Shows what a package is and asks; installs on a yes. */
+async function offerDialog(offer) {
+  const blocked = (offer.assessment.blockers || []).length > 0;
+  const install = await dialog({
+    title: t(offer.replaces ? "ext.offer.title.update" : "ext.offer.title"),
+    iconName: "plug",
+    large: true,
+    build: () =>
+      h(
+        "div.ext-offer",
+        h(
+          "div.offer-top",
+          extensionIcon(offer),
+          h(
+            "div.grow",
+            h("div.ext-head", h("span.ext-name", { text: offer.name }), h("span.ext-version", { text: offer.version }), badge(offer)),
+            offer.description ? h("div.ext-description", { text: offer.description }) : null
+          )
+        ),
+        offer.replaces ? notice("info", t("ext.offer.replaces", { version: offer.replaces.version })) : null,
+        h("div.hint", { text: t(blocked ? "ext.offer.blocked" : "ext.offer.asks") }),
+        accessList(offer.assessment),
+        h("div.ext-meta", h("span", { text: t("ext.offer.size", { files: offer.files, size: formatBytes(offer.bytes) }) + " · " }), h("span.mono", { text: offer.id })),
+        offer.verified ? null : notice("warn", t("ext.offer.unsigned"))
+      ),
+    buttons: blocked
+      ? [{ label: t("common.close"), kind: "primary", value: false }]
+      : [
+          { label: t("common.cancel"), kind: "ghost", value: false },
+          { label: t(offer.replaces ? "ext.offer.update" : "ext.offer.install"), kind: "primary", action: "install", value: true },
+        ],
+  });
+  if (!install) {
+    send("extensions.discard", { ticket: offer.ticket });
+    return;
+  }
+  await act(async () => {
+    const answer = await call("extensions.install", { ticket: offer.ticket });
+    toast(t(answer.restart_needed ? "ext.installed.restart" : "ext.installed", { name: offer.name }), "ok");
+    return answer;
+  });
+}
+
+await reload();

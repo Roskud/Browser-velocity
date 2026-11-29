@@ -29,9 +29,48 @@ pub fn id_of_hash(hash: &[u8]) -> String {
         .collect()
 }
 
+/// The scheme of the addresses of an extension's own pages.
+pub const EXTENSION_SCHEME: &str = "chrome-extension";
+
+/// The address of a page of an extension.
+pub fn page_url(id: &str, path: &str) -> String {
+    format!("{EXTENSION_SCHEME}://{id}/{path}")
+}
+
+/// The extension an address belongs to, if it is the address of a page of
+/// an extension: `chrome-extension://<identifier>/...`, spelled exactly so.
+pub fn extension_of_url(url: &str) -> Option<&str> {
+    let rest = url.strip_prefix("chrome-extension://")?;
+    let (id, _path) = rest.split_once('/')?;
+    is_valid_id(id).then_some(id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn addresses_of_extension_pages() {
+        let id = "a".repeat(32);
+        let url = page_url(&id, "options/index.html");
+        assert_eq!(url, format!("chrome-extension://{id}/options/index.html"));
+        assert_eq!(extension_of_url(&url), Some(id.as_str()));
+        assert_eq!(
+            extension_of_url(&format!("chrome-extension://{id}/")),
+            Some(id.as_str())
+        );
+        for other in [
+            format!("chrome-extension://{id}"),
+            format!("CHROME-EXTENSION://{id}/x.html"),
+            format!("chrome-extension://{}/x.html", "A".repeat(32)),
+            format!("chrome-extension://user@{id}/x.html"),
+            format!("chrome-extension://{id}:80/x.html"),
+            format!("https://{id}/x.html"),
+            "chrome-extension:///x.html".to_string(),
+        ] {
+            assert_eq!(extension_of_url(&other), None, "{other}");
+        }
+    }
 
     #[test]
     fn identifiers() {

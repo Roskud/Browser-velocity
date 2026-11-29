@@ -99,6 +99,7 @@ const CAPABILITIES: &[(&str, &[Who])] = &[
             Who::Page(P::Settings),
             Who::Page(P::Proxy),
             Who::Page(P::Privacy),
+            Who::Page(P::Extensions),
         ],
     ),
     // --- browser UI ----------------------------------------------------------
@@ -214,6 +215,8 @@ const CAPABILITIES: &[(&str, &[Who])] = &[
     ("profiles.", &[Who::Page(P::Profiles)]),
     // --- import from another browser --------------------------------------
     ("migration.", &[Who::Page(P::Settings)]),
+    // --- extensions -----------------------------------------------------------
+    ("extensions.", &[Who::Page(P::Extensions)]),
     // --- error page ----------------------------------------------------------
     ("error.", &[Who::Page(P::Error)]),
 ];
@@ -315,6 +318,10 @@ mod tests {
         "profiles.delete",
         "migration.sources",
         "migration.run",
+        "extensions.list",
+        "extensions.install",
+        "extensions.fetch",
+        "extensions.remove",
         "error.info",
         "find.start",
         "contextmenu.select",
@@ -447,6 +454,8 @@ mod tests {
                     "history.clear",
                     "profiles.delete",
                     "downloads.open",
+                    "extensions.install",
+                    "extensions.list",
                 ],
             ),
             (
@@ -475,6 +484,26 @@ mod tests {
                 P::Downloads,
                 &["downloads.list", "downloads.open", "downloads.clear"],
                 &["history.query", "settings.set", "proxy.list"],
+            ),
+            (
+                P::Extensions,
+                &[
+                    "extensions.list",
+                    "extensions.upload_begin",
+                    "extensions.install",
+                    "extensions.fetch",
+                    "extensions.remove",
+                    "extensions.open",
+                    "app.restart",
+                    "tabs.open",
+                ],
+                &[
+                    "settings.set",
+                    "proxy.add",
+                    "history.query",
+                    "migration.run",
+                    "downloads.open",
+                ],
             ),
             (
                 P::About,
