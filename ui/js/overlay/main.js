@@ -333,7 +333,9 @@ const views = {
     const all = (state.proxies || []).slice().sort((a, b) => Number(b.favorite) - Number(a.favorite));
     const proxies = all.slice(0, 12);
     const current = all.find((proxy) => proxy.id === state.current_id) || null;
-    const statusKey = { blocked: "proxy.status.blocked", fallback: "proxy.status.fallback", failover: "proxy.status.failover", restart: "proxy.restart_needed" }[state.status];
+    const statusKey = state.paused
+      ? "proxy.status.paused"
+      : { blocked: "proxy.status.blocked", fallback: "proxy.status.fallback", failover: "proxy.status.failover", restart: "proxy.tip.restart" }[state.status];
     const detail = [
       current ? `${current.kind.toUpperCase()} · ${current.host.includes(":") ? `[${current.host}]` : current.host}:${current.port}` : "",
       statusKey ? t(statusKey) : "",

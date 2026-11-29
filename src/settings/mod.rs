@@ -385,9 +385,15 @@ impl Settings {
     }
 
     /// True when the proxy configuration promises that traffic never leaves
-    /// directly (kill switch active with a proxied mode).
+    /// directly: the kill switch is on and the route is one Velocity itself
+    /// enforces (a fixed proxy or rotation, through the gateway).
+    ///
+    /// Not with a PAC script or the system proxy settings: there the engine
+    /// decides, and it connects directly whenever the script says so or
+    /// cannot be fetched. The kill switch does not apply in those modes, and
+    /// nothing may present them as protected.
     pub fn proxy_is_mandatory(&self) -> bool {
-        self.proxy_kill_switch && self.proxy_mode.is_proxied()
+        self.proxy_kill_switch && matches!(self.proxy_mode, ProxyMode::Fixed | ProxyMode::Rotation)
     }
 }
 
@@ -532,9 +538,25 @@ mod tests {
         );
         let fixed = Settings {
             proxy_mode: ProxyMode::Fixed,
-            ..direct
+            ..direct.clone()
         };
         assert!(fixed.proxy_is_mandatory());
+        let rotation = Settings {
+            proxy_mode: ProxyMode::Rotation,
+            ..direct.clone()
+        };
+        assert!(rotation.proxy_is_mandatory());
+        // The engine follows a PAC script or the system settings by itself
+        // and falls back to a direct connection on its own terms: the kill
+        // switch cannot hold there, so it is not claimed to.
+        for mode in [ProxyMode::Pac, ProxyMode::System] {
+            let native = Settings {
+                proxy_mode: mode,
+                proxy_pac_url: "https://example.com/proxy.pac".into(),
+                ..direct.clone()
+            };
+            assert!(!native.proxy_is_mandatory(), "{mode:?}");
+        }
     }
 
     #[test]

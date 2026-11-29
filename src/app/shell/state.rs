@@ -118,6 +118,9 @@ pub struct Core {
     pub actions: Vec<AppAction>,
     /// Settings changed in a way that needs a restart to apply.
     pub restart_pending: bool,
+    /// Ordinary tabs are not loaded until the browser has been restarted
+    /// (see `ProxyService::route_paused`).
+    pub route_paused: bool,
     /// A tab was shown and is still to receive the keyboard focus.
     pub focus_pending: bool,
     /// A tab switch left the previous tab's view shown underneath the new
@@ -185,6 +188,7 @@ impl Core {
             started: Instant::now(),
             actions: Vec::new(),
             restart_pending: false,
+            route_paused: false,
             focus_pending: false,
             views_to_hide: false,
             filter_work: false,
@@ -392,15 +396,19 @@ impl Core {
             return Ok(());
         }
         let network = self.network_mode(name);
-        let browser_args = build_browser_args(&BrowserArgsConfig {
-            network: network.clone(),
-            webrtc: self.settings.webrtc_policy,
-            // A tab bound to a proxy is always strict, whatever the kill
-            // switch says for the default route.
-            kill_switch: self.settings.proxy_kill_switch || name != DEFAULT_CONTEXT,
-            hardware_acceleration: self.settings.hardware_acceleration,
-        })
-        .map_err(|err| err.to_string())?;
+        let config = if name == DEFAULT_CONTEXT {
+            crate::webview::args::default_context_config(&self.settings, network.clone())
+        } else {
+            BrowserArgsConfig {
+                network: network.clone(),
+                webrtc: self.settings.webrtc_policy,
+                // A tab bound to a proxy is always strict, whatever the
+                // kill switch says for the default route.
+                kill_switch: true,
+                hardware_acceleration: self.settings.hardware_acceleration,
+            }
+        };
+        let browser_args = build_browser_args(&config).map_err(|err| err.to_string())?;
         let gateway_port = match network {
             NetworkMode::Gateway { port } => Some(port),
             _ => None,

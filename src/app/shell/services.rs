@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use tao::window::WindowId;
 
 use super::Core;
-use crate::{browser::window::BrowserWindow, privacy::permissions, settings::Settings, tabs::Tab};
+use crate::{browser::window::BrowserWindow, privacy::permissions, tabs::Tab};
 
 pub use crate::proxy::service::RouteSummary;
 
@@ -135,20 +135,17 @@ impl Core {
         self.proxy.route_summary(&self.settings, host, tab)
     }
 
-    /// Does changing `key` only take effect after a restart, given the
-    /// previous settings?
-    pub fn setting_needs_restart(&self, key: &str, previous: &Settings) -> bool {
-        match key {
-            // Switching between a native mode and the gateway changes the
-            // browser arguments of the default environment.
-            "proxy_mode" | "proxy_engine" | "proxy_pac_url" | "proxy_kill_switch" => {
-                self.proxy.default_network(&self.settings) != self.default_network
-                    || (key == "proxy_kill_switch"
-                        && previous.proxy_is_mandatory() != self.settings.proxy_is_mandatory()
-                        && self.settings.webrtc_policy == crate::settings::WebRtcPolicy::Auto)
-            }
-            _ => false,
-        }
+    /// Do the proxy settings promise something the engine of this run
+    /// cannot deliver (a route, or the WebRTC guard of a mandatory proxy)?
+    /// Unlike other reasons for a restart this one is not noted down but
+    /// asked each time: changing the settings back takes it away.
+    pub fn route_restart_needed(&self) -> bool {
+        self.proxy.restart_needed(&self.settings)
+    }
+
+    /// Is a restart called for, for any reason?
+    pub fn restart_wanted(&self) -> bool {
+        self.restart_pending || self.proxy.restart_wanted(&self.settings)
     }
 
     /// Download indicator of the toolbar.
@@ -218,7 +215,7 @@ impl Core {
             "vault": self.vault.description(),
             "vault_persistent": self.vault.is_persistent(),
             "network": format!("{:?}", self.default_network),
-            "restart_pending": self.restart_pending,
+            "restart_pending": self.restart_wanted(),
             "build": if cfg!(debug_assertions) { "debug" } else { "release" },
             "target": std::env::consts::ARCH,
         })

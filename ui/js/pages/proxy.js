@@ -148,7 +148,9 @@ function reliabilityCell(proxy) {
 function statusNotices() {
   const out = [];
   const gateway = state.gateway;
-  if (state.restart_pending || (gateway.wanted && !gateway.running)) {
+  if (state.paused) {
+    out.push(notice("danger", t("pm.notice.paused"), restartButton()));
+  } else if (state.restart_pending || state.restart_needed || (gateway.wanted && !gateway.running)) {
     out.push(notice("warn", t("pm.notice.restart"), restartButton()));
   }
   if (state.blocked) {

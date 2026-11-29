@@ -24,9 +24,13 @@ try {
 }
 
 const info = await call("error.info", { url: failedUrl, code }).catch(() => ({}));
-const proxyRelated = code === "proxy_blocked" || code === "proxy_auth" || (info.via_proxy && code !== "dns" && code !== "certificate");
+// The tab is held back until the browser has been restarted (the proxy
+// settings forbid direct connections, and the proxy is not in place yet).
+const paused = code === "proxy_restart";
+const proxyRelated = paused || code === "proxy_blocked" || code === "proxy_auth" || (info.via_proxy && code !== "dns" && code !== "certificate");
 
 const ICONS = {
+  proxy_restart: "shield",
   dns: "search",
   offline: "globe",
   certificate: "lock",
@@ -40,7 +44,8 @@ const textKey = has(`neterror.${code}.text`) ? `neterror.${code}.text` : "neterr
 document.title = host || t("page.error");
 
 const retry = h("button.btn.primary", { onclick: () => send("nav.retry", { url: failedUrl }) }, icon("reload"), t("neterror.retry"));
-const actions = [retry];
+// Trying again changes nothing before the restart.
+const actions = paused ? [] : [retry];
 if (info.http_fallback) {
   actions.push(
     h("button.btn", {
@@ -68,7 +73,11 @@ mount(
     h("h1", { text: t(titleKey) }),
     h("p.err-host.selectable", { text: host }),
     h("p.err-text", { text: t(textKey, { host }) }),
-    info.kill_switch_active ? h("p.err-note", icon("shield-check"), t("neterror.kill_switch_note")) : null,
+    paused
+      ? h("p.err-note", icon("reload"), t("neterror.restart_hint"))
+      : info.kill_switch_active
+        ? h("p.err-note", icon("shield-check"), t("neterror.kill_switch_note"))
+        : null,
     h("div.err-actions", actions),
     h(
       "details.err-details",

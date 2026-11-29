@@ -353,6 +353,15 @@ pub struct SelfTest {
     guard_denied: u64,
     guard_rejected: u64,
     guard_refused: bool,
+    /// What the running step was waiting for when it last looked; reported
+    /// if the step runs out of time.
+    progress: Option<String>,
+    /// Progress of the step about a proxy made mandatory mid-run, the
+    /// requests the test server had seen when tabs began to be held back,
+    /// and when that was.
+    pause_phase: u8,
+    pause_hits: u64,
+    pause_since: Option<Instant>,
 }
 
 struct ProxyFixture {
@@ -564,6 +573,11 @@ impl SelfTest {
                     run: step_tab_proxy_down,
                 },
                 Step {
+                    name: "mandatory_proxy_waits_for_the_restart",
+                    timeout: second(40),
+                    run: step_route_pause,
+                },
+                Step {
                     name: "idle_costs_little_processor_time",
                     timeout: second(30),
                     run: step_idle,
@@ -609,6 +623,10 @@ impl SelfTest {
             guard_denied: 0,
             guard_rejected: 0,
             guard_refused: false,
+            progress: None,
+            pause_phase: 0,
+            pause_hits: 0,
+            pause_since: None,
         })
     }
 
@@ -628,6 +646,7 @@ impl SelfTest {
         if first {
             self.entered = true;
             self.step_started = Instant::now();
+            self.progress = None;
         }
         let (name, timeout, run) = {
             let step = &self.steps[self.index];
@@ -642,7 +661,13 @@ impl SelfTest {
             Poll::Pending if elapsed < timeout => return None,
             Poll::Pending => (
                 "fail",
-                format!("timed out after {} ms", elapsed.as_millis()),
+                match self.progress.take() {
+                    Some(progress) => format!(
+                        "timed out after {} ms; last seen: {progress}",
+                        elapsed.as_millis()
+                    ),
+                    None => format!("timed out after {} ms", elapsed.as_millis()),
+                },
             ),
             Poll::Pass(detail) => ("pass", detail),
             Poll::Fail(detail) => ("fail", detail),
@@ -1296,6 +1321,17 @@ fn step_page_menu(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             .map(|menu| menu.rows.iter().map(|row| row.label.clone()).collect())
             .unwrap_or_default()
     };
+    test.progress = Some(format!(
+        "phase {}; page loaded: {loaded}; tab: {:?}; popup: {:?}; menu: {:?}; requests for the page: {}; tabs: {}",
+        test.menu_phase,
+        win.strip
+            .get(tab_id)
+            .map(|tab| (tab.url.clone(), tab.title.clone(), tab.loading)),
+        win.overlay_kind(),
+        menu_open(win),
+        test.server.requests_for("/menu-page"),
+        win.strip.len(),
+    ));
     match test.menu_phase {
         1 => {
             if !loaded {
@@ -2056,6 +2092,154 @@ fn step_tab_proxy_down(test: &mut SelfTest, app: &mut App, first: bool) -> Poll 
     Poll::Pass(format!(
         "error page shown ({error}); nothing reached the server while the proxy was down"
     ))
+}
+
+/// A proxy made mandatory in a run whose engine was started to connect
+/// directly cannot be in force before a restart - and must not look as if it
+/// were. Ordinary tabs give up their pages and stay empty, the window says
+/// so, nothing is requested, and going back to "direct" lifts it all again.
+fn step_route_pause(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    let page = test.server.url("/page1");
+    let other = test.server.url("/page3");
+    let hits = test.server.hits.load(Ordering::Relaxed);
+    let Some(proxy_id) = test.proxy.as_ref().map(|fixture| fixture.id) else {
+        return Poll::Fail("no proxy fixture".into());
+    };
+    let Some(tab_id) = test.first_tab else {
+        return Poll::Fail("no tab".into());
+    };
+    let core = &mut app.core;
+    let Some(win) = app.windows.values_mut().next() else {
+        return Poll::Fail("no window".into());
+    };
+    if first {
+        if core.proxy.default_gateway_port().is_some() {
+            return Poll::Skip(
+                "this run's engine is behind the gateway: a proxy takes over without a restart"
+                    .into(),
+            );
+        }
+        test.pause_phase = 1;
+        win.navigate_input(core, tab_id, &page, true);
+        return Poll::Pending;
+    }
+    let Some((url, title, loading, error)) = win.strip.get(tab_id).map(|tab| {
+        (
+            tab.url.clone(),
+            tab.title.clone(),
+            tab.loading,
+            tab.error.clone(),
+        )
+    }) else {
+        return Poll::Fail("tab disappeared".into());
+    };
+    let held = error.as_deref() == Some(crate::browser::window::PAUSED_CODE);
+    let notice = win
+        .infobars
+        .iter()
+        .find(|bar| bar.tag == "restart-required")
+        .map(|bar| bar.text_key.clone());
+    let chip = core.proxy_summary(None);
+    test.progress = Some(format!(
+        "phase {}; tab {url:?} {title:?} loading={loading} error={error:?}; paused={}; notice={notice:?}; chip={chip}",
+        test.pause_phase, core.route_paused
+    ));
+    let set = |win: &mut BrowserWindow, core: &mut super::state::Core, key: &str, value: Value| {
+        crate::browser::handlers::set_setting(win, core, key, value).map_err(|err| err.to_string())
+    };
+    match test.pause_phase {
+        // A web page is shown. Make the proxy mandatory.
+        1 => {
+            if url != page || loading || title != "Velocity Test Page 1" {
+                return Poll::Pending;
+            }
+            for (key, value) in [
+                ("proxy_kill_switch", json!(true)),
+                ("proxy_active_id", json!(proxy_id)),
+                ("proxy_mode", json!("fixed")),
+            ] {
+                if let Err(err) = set(win, core, key, value) {
+                    return Poll::Fail(format!("cannot set {key}: {err}"));
+                }
+            }
+            test.pause_phase = 2;
+            Poll::Pending
+        }
+        // The page is gone from the tab; the window says why.
+        2 => {
+            if !core.route_paused || !held || loading {
+                return Poll::Pending;
+            }
+            if url != page {
+                return Poll::Fail(format!("the held-back tab lost its address: {url:?}"));
+            }
+            if chip["status"] != "restart"
+                || chip["paused"] != true
+                || chip["proxied"] != false
+                || chip["kill_switch"] != false
+            {
+                return Poll::Fail(format!(
+                    "the route chip presents the proxy as working: {chip}"
+                ));
+            }
+            if notice.as_deref() != Some("infobar.restart_paused") {
+                return Poll::Fail(format!("no notice about the restart: {notice:?}"));
+            }
+            // Try to load something anyway.
+            test.pause_hits = hits;
+            test.pause_since = Some(Instant::now());
+            win.navigate_input(core, tab_id, &other, true);
+            test.pause_phase = 3;
+            Poll::Pending
+        }
+        // Still held back, and the server heard nothing.
+        3 => {
+            if test
+                .pause_since
+                .is_some_and(|since| since.elapsed() < Duration::from_millis(600))
+                || loading
+            {
+                return Poll::Pending;
+            }
+            if !held || url != other || title == "Velocity Test Page 3" {
+                return Poll::Fail(format!(
+                    "a page was loaded while tabs are held back: {url:?} {title:?} error={error:?}"
+                ));
+            }
+            if hits != test.pause_hits {
+                return Poll::Fail(format!(
+                    "{} request(s) reached the server while tabs were held back",
+                    hits - test.pause_hits
+                ));
+            }
+            // Back to a direct connection: nothing is promised any more.
+            if let Err(err) = set(win, core, "proxy_mode", json!("direct")) {
+                return Poll::Fail(format!("cannot set proxy_mode: {err}"));
+            }
+            test.pause_phase = 4;
+            Poll::Pending
+        }
+        4 => {
+            if core.route_paused || notice.is_some() {
+                return Poll::Pending;
+            }
+            if chip["status"] != "ok" {
+                return Poll::Fail(format!("the route chip after going back to direct: {chip}"));
+            }
+            win.navigate_input(core, tab_id, &page, true);
+            test.pause_phase = 5;
+            Poll::Pending
+        }
+        _ => {
+            if url != page || loading || title != "Velocity Test Page 1" || error.is_some() {
+                return Poll::Pending;
+            }
+            Poll::Pass(
+                "a proxy made mandatory mid-run emptied the ordinary tab and kept it empty (no request reached the server), the chip and a notice said a restart is needed; back on a direct connection pages load again"
+                    .into(),
+            )
+        }
+    }
 }
 
 fn step_private(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {

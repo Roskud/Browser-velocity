@@ -308,16 +308,32 @@ function renderProxy(proxy) {
   const signature = JSON.stringify(proxy);
   if (els.proxy.dataset.sig === signature) return;
   els.proxy.dataset.sig = signature;
+  // The chip says what happens, not what is selected: a route that is not in
+  // force, a proxy that is down or traffic that goes out directly all look
+  // different from a working proxy.
+  const special = {
+    restart: {
+      cls: "warn",
+      icon: "reload",
+      label: t(proxy.paused ? "proxy.chip.paused" : "proxy.chip.restart"),
+      tip: t(proxy.paused ? "proxy.tip.paused" : "proxy.tip.restart"),
+    },
+    blocked: { cls: "error", icon: "shield", label: t("proxy.chip.blocked"), tip: t("proxy.status.blocked") },
+    down: { cls: "error", icon: "shield", tip: t("proxy.status.down") },
+    fallback: { cls: "error", icon: "globe", label: t("proxy.direct"), tip: t("proxy.status.fallback") },
+    failover: { cls: "warn", tip: t("proxy.status.failover") },
+  }[proxy.status];
   let cls = "proxy-chip";
-  if (proxy.status === "error") cls += " error";
-  else if (proxy.status === "warn") cls += " warn";
+  if (special) cls += " " + special.cls;
   else if (proxy.proxied) cls += " proxied";
   els.proxy.className = cls;
-  els.proxy.title = proxy.tooltip || t("chrome.proxy");
+  els.proxy.dataset.status = proxy.status || "ok";
+  els.proxy.title = (special && special.tip) || proxy.tooltip || t("chrome.proxy");
+  const iconName = (special && special.icon) || (proxy.kill_switch ? "shield-check" : proxy.proxied ? "proxy" : "globe");
   mount(
     els.proxy,
-    icon(proxy.kill_switch ? "shield-check" : proxy.proxied ? "proxy" : "globe"),
-    h("span.label", { text: proxy.label || t("proxy.direct") }),
+    icon(iconName),
+    h("span.label", { text: (special && special.label) || proxy.label || t("proxy.direct") }),
     proxy.country ? h("span.cc", { text: proxy.country }) : null
   );
 }

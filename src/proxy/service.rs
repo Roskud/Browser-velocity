@@ -27,7 +27,7 @@ use super::{
 };
 use crate::{
     security::SecretVault,
-    settings::Settings,
+    settings::{Settings, WebRtcPolicy},
     storage::Db,
     tabs::{Tab, DEFAULT_CONTEXT},
     webview::args::NetworkMode,
@@ -270,6 +270,14 @@ pub struct ProxyService {
     peer_check: Option<PeerCheck>,
     /// Proxies with a check in flight.
     checking: HashSet<i64>,
+    /// How the engine of the default context reaches the network in this
+    /// run. It is told once, when it starts, and cannot be told again:
+    /// whatever the settings become, this is what the engine does until the
+    /// browser is restarted.
+    engine_network: NetworkMode,
+    /// Whether that engine keeps WebRTC from sending around the proxy. Fixed
+    /// at start as well.
+    engine_webrtc_guarded: bool,
 }
 
 impl Default for ProxyService {
@@ -374,6 +382,8 @@ impl ProxyService {
             #[cfg(not(windows))]
             peer_check: None,
             checking: HashSet::new(),
+            engine_network: NetworkMode::Direct,
+            engine_webrtc_guarded: false,
         }
     }
 
@@ -409,9 +419,13 @@ impl ProxyService {
                 self.apply_settings(settings);
             }
         }
-        if self.wants_gateway(settings) {
+        if self.starts_with_gateway(settings) {
             self.ensure_gateway(DEFAULT_CONTEXT);
         }
+        self.engine_network = self.default_network(settings);
+        self.engine_webrtc_guarded = crate::webview::args::webrtc_is_guarded(
+            &crate::webview::args::default_context_config(settings, self.engine_network.clone()),
+        );
     }
 
     /// Applies proxies and rules loaded by [`load`].
@@ -482,9 +496,9 @@ impl ProxyService {
         self.shared.router.configure(config);
     }
 
-    /// Does this configuration route the default context through the
-    /// gateway?
-    pub fn wants_gateway(&self, settings: &Settings) -> bool {
+    /// Do these settings ask for something only the gateway can do: a proxy
+    /// for everything, or routes per site?
+    pub fn needs_gateway(&self, settings: &Settings) -> bool {
         match settings.proxy_mode {
             ProxyMode::Fixed | ProxyMode::Rotation => true,
             // Per-site rules need the gateway even when the default is a
@@ -496,6 +510,83 @@ impl ProxyService {
             // The engine handles these itself; rules do not apply.
             ProxyMode::System | ProxyMode::Pac => false,
         }
+    }
+
+    /// Is the gateway put in front of the default context when the browser
+    /// starts with these settings?
+    ///
+    /// Also when nothing needs it yet but proxies or rules exist: the engine
+    /// is told how to reach the network once, at start, so only a gateway
+    /// that is already in place lets a proxy be turned on later without a
+    /// restart - and without the time in between in which the settings say
+    /// "proxy" and the engine still connects directly.
+    pub fn starts_with_gateway(&self, settings: &Settings) -> bool {
+        self.needs_gateway(settings)
+            || (settings.proxy_mode == ProxyMode::Direct
+                && (!self.profiles.is_empty() || !self.rules.is_empty()))
+    }
+
+    /// Do the settings promise something the engine of this run cannot
+    /// deliver - a route it cannot take, or a mandatory proxy without the
+    /// WebRTC guard that goes with it? Then they are in force only after a
+    /// restart.
+    pub fn restart_needed(&self, settings: &Settings) -> bool {
+        self.route_mismatch(settings) || self.webrtc_gap(settings)
+    }
+
+    /// Would a restart change how the engine reaches the network, although
+    /// nothing promised is missing? (The engine still guards WebRTC for a
+    /// mandatory proxy that has been turned off since.)
+    pub fn restart_wanted(&self, settings: &Settings) -> bool {
+        self.restart_needed(settings)
+            || (self.engine_webrtc_guarded
+                && settings.webrtc_policy == WebRtcPolicy::Auto
+                && !(settings.proxy_kill_switch && settings.proxy_mode.is_proxied()))
+    }
+
+    /// With the automatic WebRTC policy, a mandatory proxy also keeps WebRTC
+    /// from sending UDP around it - provided the engine was started that
+    /// way. Is that guard promised but missing in this run?
+    fn webrtc_gap(&self, settings: &Settings) -> bool {
+        settings.proxy_is_mandatory()
+            && settings.webrtc_policy == WebRtcPolicy::Auto
+            && !self.engine_webrtc_guarded
+    }
+
+    fn route_mismatch(&self, settings: &Settings) -> bool {
+        match settings.proxy_mode {
+            ProxyMode::System => self.engine_network != NetworkMode::System,
+            ProxyMode::Pac if !settings.proxy_pac_url.is_empty() => {
+                self.engine_network != NetworkMode::PacUrl(settings.proxy_pac_url.clone())
+            }
+            _ => match self.engine_network {
+                // The gateway follows the settings at once.
+                NetworkMode::Gateway { .. } => false,
+                NetworkMode::Direct => self.needs_gateway(settings),
+                // The engine is on the system proxy or a PAC script, and the
+                // settings say something else.
+                NetworkMode::System | NetworkMode::PacUrl(_) => true,
+            },
+        }
+    }
+
+    /// Is the default context held back until the restart?
+    ///
+    /// The settings forbid direct connections and name routes only the
+    /// gateway can provide, but the engine of this run is not behind the
+    /// gateway. It would go on connecting as it was started - directly, for
+    /// one - so ordinary tabs are not loaded at all until the browser has
+    /// been restarted. Tabs bound to a proxy have their own gateway and are
+    /// not affected.
+    ///
+    /// The same holds when the engine is behind the gateway but was started
+    /// without the WebRTC guard a mandatory proxy comes with: pages could
+    /// send UDP from the computer's own address.
+    pub fn route_paused(&self, settings: &Settings) -> bool {
+        (settings.proxy_kill_switch
+            && self.needs_gateway(settings)
+            && !matches!(self.engine_network, NetworkMode::Gateway { .. }))
+            || self.webrtc_gap(settings)
     }
 
     fn runtime(&mut self) -> Option<&tokio::runtime::Runtime> {
@@ -581,16 +672,16 @@ impl ProxyService {
         port
     }
 
-    /// Network mode of the profile's default context: for the running
-    /// gateway if there is one, otherwise what the settings ask for (which
-    /// then takes effect at the next start).
+    /// Network mode the default context's engine is started with under
+    /// these settings. Asked once per run, right after [`Self::start`];
+    /// whether later settings need a restart is [`Self::restart_needed`].
     pub fn default_network(&self, settings: &Settings) -> NetworkMode {
         match settings.proxy_mode {
             ProxyMode::System => NetworkMode::System,
             ProxyMode::Pac if !settings.proxy_pac_url.is_empty() => {
                 NetworkMode::PacUrl(settings.proxy_pac_url.clone())
             }
-            _ if self.wants_gateway(settings) => match self.gateways.get(DEFAULT_CONTEXT) {
+            _ if self.starts_with_gateway(settings) => match self.gateways.get(DEFAULT_CONTEXT) {
                 Some(Some(gateway)) => NetworkMode::Gateway {
                     port: gateway.port(),
                 },
@@ -745,20 +836,20 @@ impl ProxyService {
     /// Short description of the default route as it is right now.
     fn default_label(&self, settings: &Settings) -> (String, &'static str) {
         let status = self.shared.router.status();
+        if self.restart_needed(settings) {
+            // The settings were changed during this run; the engine still
+            // reaches the network the way it was started. Whatever the
+            // settings name is not what happens, so it is not what is shown.
+            return (String::new(), "restart");
+        }
         match settings.proxy_mode {
             ProxyMode::Direct => (String::new(), "ok"),
             ProxyMode::System => ("System".into(), "ok"),
             ProxyMode::Pac => ("PAC".into(), "ok"),
             ProxyMode::Fixed | ProxyMode::Rotation => {
                 if !self.gateway_running() {
-                    // The mode was chosen during this run; the engine still
-                    // uses the network settings it started with.
-                    return (
-                        self.shared
-                            .name(settings.proxy_active_id)
-                            .unwrap_or_default(),
-                        "restart",
-                    );
+                    // Needed, but it could not be started: nothing gets out.
+                    return ("Blocked".into(), "blocked");
                 }
                 if status.blocked {
                     return ("Blocked".into(), "blocked");
@@ -801,22 +892,32 @@ impl ProxyService {
             None => {
                 let (label, status) = self.default_label(settings);
                 let current = self.shared.router.status().current;
+                // Until the restart nothing is proxied, whatever is selected.
+                let in_force = status != "restart";
                 (
                     label,
                     status,
-                    settings.proxy_mode.is_proxied(),
+                    in_force && settings.proxy_mode.is_proxied(),
                     current
+                        .filter(|_| in_force)
                         .and_then(|id| self.profile(id))
                         .and_then(reported_country),
                 )
             }
         };
+        // A tab bound to a proxy never connects any other way. For the
+        // default route, "no direct connections" is shown only while that is
+        // what really happens.
+        let default_route = tab_proxy.is_none();
+        let mandatory = !default_route || (settings.proxy_is_mandatory() && status != "restart");
         json!({
             "label": label,
             "mode": settings.proxy_mode,
             "proxied": proxied,
             "status": status,
-            "kill_switch": settings.proxy_is_mandatory(),
+            "kill_switch": mandatory,
+            // Ordinary tabs are not loaded until the browser is restarted.
+            "paused": default_route && self.route_paused(settings),
             "country": country,
             "tab_proxy": tab_proxy.is_some(),
         })
@@ -840,6 +941,23 @@ impl ProxyService {
             Some(id) => Scope::Pinned(id),
             None => Scope::Default,
         };
+        if scope == Scope::Default && self.restart_needed(settings) {
+            // What the engine does until the restart, not what is selected.
+            let label = if self.route_paused(settings) {
+                "Not loaded until the browser is restarted"
+            } else {
+                match self.engine_network {
+                    NetworkMode::System => "System proxy settings (until the restart)",
+                    NetworkMode::PacUrl(_) => "PAC script (until the restart)",
+                    _ => "Direct (until the restart)",
+                }
+            };
+            return RouteSummary {
+                label: label.to_string(),
+                via_proxy: false,
+                last_error,
+            };
+        }
         let through_gateway = scope != Scope::Default || self.gateway_running();
         if !through_gateway {
             let label = match settings.proxy_mode {
@@ -988,9 +1106,11 @@ impl ProxyService {
             "direct_traffic": traffic.get(&Via::Direct).copied().unwrap_or_default(),
             "gateway": {
                 "running": self.gateway_running(),
-                "wanted": self.wants_gateway(settings),
+                "wanted": self.needs_gateway(settings),
                 "port": self.default_gateway_port(),
             },
+            "restart_needed": self.restart_needed(settings),
+            "paused": self.route_paused(settings),
             "proxies": proxies,
             "groups": groups,
             "rules": self.rules,
@@ -1210,7 +1330,7 @@ mod tests {
             fx.service.runtime.is_none(),
             "no network threads in direct mode"
         );
-        assert!(!fx.service.wants_gateway(&fx.settings));
+        assert!(!fx.service.needs_gateway(&fx.settings));
         let chip = fx.service.chip(&fx.settings, None);
         assert_eq!(chip["proxied"], false);
         assert_eq!(chip["status"], "ok");
@@ -1298,21 +1418,227 @@ mod tests {
     }
 
     #[test]
-    fn switching_to_a_proxy_mode_while_running_is_reported_as_needing_a_restart() {
+    fn a_profile_with_proxies_starts_behind_the_gateway_and_switches_without_a_restart() {
         let mut fx = fixture();
         let id = fx.add_proxy(ProxyKind::Http, 1, None);
         fx.start();
-        let before = fx.service.default_network(&fx.settings);
-        assert_eq!(before, NetworkMode::Direct);
-        // The user picks a proxy during the run.
+        // Nothing asks for the gateway yet - the mode is "direct" - but it
+        // is in place, so that a proxy can be turned on at any moment.
+        assert!(!fx.service.needs_gateway(&fx.settings));
+        assert!(fx.service.starts_with_gateway(&fx.settings));
+        assert!(matches!(
+            fx.service.default_network(&fx.settings),
+            NetworkMode::Gateway { .. }
+        ));
+        assert!(!fx.service.restart_needed(&fx.settings));
+        let chip = fx.service.chip(&fx.settings, None);
+        assert_eq!(chip["status"], "ok");
+        assert_eq!(chip["proxied"], false);
+        assert_eq!(chip["kill_switch"], false);
+
+        // The user picks the proxy during the run, without the kill switch:
+        // the gateway follows at once.
         fx.settings.proxy_mode = ProxyMode::Fixed;
         fx.settings.proxy_active_id = Some(id);
+        fx.settings.proxy_kill_switch = false;
         fx.service.apply_settings(&fx.settings);
-        let after = fx.service.default_network(&fx.settings);
-        assert!(matches!(after, NetworkMode::Gateway { .. }));
-        assert_ne!(before, after);
+        assert!(!fx.service.restart_needed(&fx.settings));
+        assert!(!fx.service.restart_wanted(&fx.settings));
+        assert!(!fx.service.route_paused(&fx.settings));
+        let chip = fx.service.chip(&fx.settings, None);
+        assert_ne!(chip["status"], "restart");
+        assert_eq!(chip["proxied"], true);
+        assert_eq!(chip["kill_switch"], false);
+        assert_eq!(chip["paused"], false);
+        assert_eq!(fx.service.state(&fx.settings)["gateway"]["running"], true);
+    }
+
+    #[test]
+    fn a_mandatory_proxy_needs_the_webrtc_guard_the_engine_was_started_with() {
+        // Started browsing directly, behind the gateway: ordinary WebRTC.
+        let mut fx = fixture();
+        let id = fx.add_proxy(ProxyKind::Http, 1, None);
+        fx.start();
+        assert!(!fx.service.engine_webrtc_guarded);
+
+        // The proxy is made mandatory during the run. Pages would go through
+        // it at once - but WebRTC could still send UDP from the computer's
+        // own address, which a mandatory proxy promises not to happen.
+        fx.settings.proxy_mode = ProxyMode::Fixed;
+        fx.settings.proxy_active_id = Some(id);
+        fx.settings.proxy_kill_switch = true;
+        fx.service.apply_settings(&fx.settings);
+        assert!(fx.service.restart_needed(&fx.settings));
+        assert!(fx.service.route_paused(&fx.settings));
+        let chip = fx.service.chip(&fx.settings, None);
+        assert_eq!(chip["status"], "restart");
+        assert_eq!(chip["kill_switch"], false);
+        assert_eq!(chip["paused"], true);
+
+        // The user's own explicit WebRTC choice is respected: nothing is
+        // promised about WebRTC then, and nothing is held back.
+        for policy in [WebRtcPolicy::Default, WebRtcPolicy::PublicInterfaceOnly] {
+            fx.settings.webrtc_policy = policy;
+            assert!(!fx.service.restart_needed(&fx.settings), "{policy:?}");
+            assert!(!fx.service.route_paused(&fx.settings), "{policy:?}");
+        }
+        fx.settings.webrtc_policy = WebRtcPolicy::Auto;
+
+        // After a restart with these settings the guard is in place, and
+        // switching between proxies needs nothing further.
+        let mut restarted = fixture();
+        let first = restarted.add_proxy(ProxyKind::Http, 1, None);
+        let second = restarted.add_proxy(ProxyKind::Http, 2, None);
+        restarted.settings.proxy_mode = ProxyMode::Fixed;
+        restarted.settings.proxy_active_id = Some(first);
+        restarted.settings.proxy_kill_switch = true;
+        restarted.start();
+        assert!(restarted.service.engine_webrtc_guarded);
+        assert!(!restarted.service.restart_needed(&restarted.settings));
+        restarted.settings.proxy_active_id = Some(second);
+        restarted.settings.proxy_mode = ProxyMode::Rotation;
+        restarted.service.apply_settings(&restarted.settings);
+        assert!(!restarted.service.restart_needed(&restarted.settings));
+        assert!(!restarted.service.route_paused(&restarted.settings));
+
+        // Turning the proxy off again: nothing promised is missing, pages
+        // load; a restart would merely give ordinary WebRTC back.
+        restarted.settings.proxy_mode = ProxyMode::Direct;
+        restarted.service.apply_settings(&restarted.settings);
+        assert!(!restarted.service.restart_needed(&restarted.settings));
+        assert!(!restarted.service.route_paused(&restarted.settings));
+        assert!(restarted.service.restart_wanted(&restarted.settings));
+        assert_eq!(
+            restarted.service.chip(&restarted.settings, None)["status"],
+            "ok"
+        );
+    }
+
+    #[test]
+    fn a_proxy_turned_on_in_a_run_without_the_gateway_is_not_in_force_and_says_so() {
+        // A profile without proxies: the engine is started to connect
+        // directly, and stays so for the whole run.
+        let mut fx = fixture();
+        fx.start();
+        assert_eq!(
+            fx.service.default_network(&fx.settings),
+            NetworkMode::Direct
+        );
+        assert!(!fx.service.restart_needed(&fx.settings));
+
+        // The first proxy is added and chosen; the kill switch is on.
+        let id = fx.add_proxy(ProxyKind::Http, 1, None);
+        fx.reload();
+        fx.settings.proxy_mode = ProxyMode::Fixed;
+        fx.settings.proxy_active_id = Some(id);
+        fx.settings.proxy_kill_switch = true;
+        fx.service.apply_settings(&fx.settings);
+
+        assert!(fx.service.restart_needed(&fx.settings));
+        // Direct connections are forbidden and the engine cannot be made to
+        // use the proxy: ordinary tabs are held back.
+        assert!(fx.service.route_paused(&fx.settings));
+        let chip = fx.service.chip(&fx.settings, None);
+        assert_eq!(chip["status"], "restart");
+        // Nothing claims a proxy, a shield or a country that is not real.
+        assert_eq!(chip["label"], "");
+        assert_eq!(chip["proxied"], false);
+        assert_eq!(chip["kill_switch"], false);
+        assert_eq!(chip["paused"], true);
+        assert_eq!(chip["country"], Value::Null);
+        let state = fx.service.state(&fx.settings);
+        assert_eq!(state["gateway"]["running"], false);
+        assert_eq!(state["restart_needed"], true);
+        assert_eq!(state["paused"], true);
+        let route = fx.service.route_summary(&fx.settings, "example.com", None);
+        assert!(!route.via_proxy);
+        assert!(route.label.contains("restart"), "{}", route.label);
+
+        // Without the kill switch nothing is held back - traffic goes on
+        // directly until the restart, and that is what is shown.
+        fx.settings.proxy_kill_switch = false;
+        fx.service.apply_settings(&fx.settings);
+        assert!(fx.service.restart_needed(&fx.settings));
+        assert!(!fx.service.route_paused(&fx.settings));
+        let chip = fx.service.chip(&fx.settings, None);
+        assert_eq!(chip["status"], "restart");
+        assert_eq!(chip["proxied"], false);
+        assert_eq!(chip["paused"], false);
+        let route = fx.service.route_summary(&fx.settings, "example.com", None);
+        assert!(route.label.starts_with("Direct"), "{}", route.label);
+
+        // Changing the setting back takes the need for a restart away.
+        fx.settings.proxy_mode = ProxyMode::Direct;
+        fx.settings.proxy_kill_switch = true;
+        fx.service.apply_settings(&fx.settings);
+        assert!(!fx.service.restart_needed(&fx.settings));
+        assert!(!fx.service.route_paused(&fx.settings));
+        assert_eq!(fx.service.chip(&fx.settings, None)["status"], "ok");
+    }
+
+    #[test]
+    fn a_first_site_rule_in_a_run_without_the_gateway_needs_a_restart_too() {
+        let mut fx = fixture();
+        fx.start();
+        let id = fx.add_proxy(ProxyKind::Http, 1, None);
+        fx.db
+            .call(move |conn| {
+                Ok(store::insert_rule(
+                    conn,
+                    &RuleInput {
+                        pattern: "work.example".into(),
+                        action: RuleAction::Proxy,
+                        proxy_id: Some(id),
+                        enabled: true,
+                        note: String::new(),
+                    },
+                )?
+                .unwrap())
+            })
+            .unwrap();
+        fx.reload();
+        // The mode is still "direct", but the rule names a route only the
+        // gateway provides, and the engine is not behind it.
+        assert_eq!(fx.settings.proxy_mode, ProxyMode::Direct);
+        assert!(fx.service.restart_needed(&fx.settings));
+        assert!(fx.service.route_paused(&fx.settings));
         assert_eq!(fx.service.chip(&fx.settings, None)["status"], "restart");
-        assert_eq!(fx.service.state(&fx.settings)["gateway"]["running"], false);
+    }
+
+    #[test]
+    fn an_engine_behind_the_gateway_cannot_follow_a_native_mode_without_a_restart() {
+        let mut fx = fixture();
+        let id = fx.add_proxy(ProxyKind::Http, 1, None);
+        fx.settings.proxy_mode = ProxyMode::Fixed;
+        fx.settings.proxy_active_id = Some(id);
+        fx.start();
+        assert!(!fx.service.restart_needed(&fx.settings));
+        for mode in [ProxyMode::System, ProxyMode::Pac] {
+            fx.settings.proxy_mode = mode;
+            fx.settings.proxy_pac_url = "https://example.com/proxy.pac".into();
+            fx.service.apply_settings(&fx.settings);
+            assert!(fx.service.restart_needed(&fx.settings), "{mode:?}");
+            // The kill switch does not apply to these modes: nothing to
+            // hold back, and no shield.
+            assert!(!fx.service.route_paused(&fx.settings), "{mode:?}");
+            let chip = fx.service.chip(&fx.settings, None);
+            assert_eq!(chip["status"], "restart", "{mode:?}");
+            assert_eq!(chip["kill_switch"], false, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn a_pac_script_is_never_shown_as_a_mandatory_proxy() {
+        let mut fx = fixture();
+        fx.settings.proxy_mode = ProxyMode::Pac;
+        fx.settings.proxy_pac_url = "https://example.com/proxy.pac".into();
+        fx.settings.proxy_kill_switch = true;
+        fx.start();
+        assert!(!fx.service.restart_needed(&fx.settings));
+        let chip = fx.service.chip(&fx.settings, None);
+        assert_eq!(chip["status"], "ok");
+        assert_eq!(chip["kill_switch"], false);
+        assert_eq!(chip["paused"], false);
     }
 
     #[test]
@@ -1335,7 +1661,7 @@ mod tests {
             })
             .unwrap();
         fx.start();
-        assert!(fx.service.wants_gateway(&fx.settings));
+        assert!(fx.service.needs_gateway(&fx.settings));
         assert!(matches!(
             fx.service.default_network(&fx.settings),
             NetworkMode::Gateway { .. }
@@ -1519,8 +1845,11 @@ mod tests {
         assert_eq!(state["proxies"][1]["down"], true);
         assert_eq!(state["proxies"][1]["reliability_percent"], 0);
         // The country shown on the chip is the one the service reported.
+        // (Without the kill switch the proxy is in force at once; with it,
+        // the chip would name nothing before the restart.)
         fx.settings.proxy_mode = ProxyMode::Fixed;
         fx.settings.proxy_active_id = Some(good);
+        fx.settings.proxy_kill_switch = false;
         fx.service.apply_settings(&fx.settings);
         assert_eq!(fx.service.chip(&fx.settings, None)["country"], "CA");
 
@@ -1550,17 +1879,19 @@ mod tests {
             (echo, proxy)
         });
         let id = fx.add_proxy(ProxyKind::Http, tab_proxy.port(), None);
-        // The profile itself browses directly.
+        // The profile itself browses directly - through its own gateway,
+        // which is in place because a proxy exists.
         fx.start();
-        assert_eq!(
-            fx.service.default_network(&fx.settings),
-            NetworkMode::Direct
-        );
+        let NetworkMode::Gateway { port: default_port } = fx.service.default_network(&fx.settings)
+        else {
+            panic!("a profile with a proxy starts behind the gateway");
+        };
 
         let context = format!("proxy:{id}");
         let NetworkMode::Gateway { port } = fx.service.context_network(&context) else {
             panic!("a tab proxy always uses a gateway");
         };
+        assert_ne!(port, default_port, "the tab has a gateway of its own");
         assert_eq!(
             fx.service.context_network(&context),
             NetworkMode::Gateway { port },

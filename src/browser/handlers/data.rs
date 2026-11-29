@@ -55,17 +55,20 @@ pub fn set_setting(
     if updated == core.settings {
         return Ok(false);
     }
-    let previous = std::mem::replace(&mut core.settings, updated.clone());
+    core.settings = updated.clone();
     let saved_key = key.to_string();
     core.db.execute("save setting", move |conn| {
         updated
             .save_key(conn, &saved_key)
             .map_err(|err| crate::storage::Error::Invalid(err.to_string()))
     });
-    let restart = RESTART_KEYS.contains(&key) || core.setting_needs_restart(key, &previous);
-    if restart {
+    let noted = RESTART_KEYS.contains(&key);
+    if noted {
         core.restart_pending = true;
     }
+    // The proxy settings may call for a restart too; that is not noted down
+    // but asked each time, because changing the setting back undoes it.
+    let restart = noted || (key.starts_with("proxy_") && core.restart_wanted());
     win.mark_dirty();
     core.queue(AppAction::SettingsChanged {
         keys: vec![key.to_string()],
@@ -78,7 +81,7 @@ fn settings_payload(core: &Core) -> Value {
         "values": core.settings,
         "defaults": Settings::default(),
         "restart_keys": RESTART_KEYS,
-        "restart_pending": core.restart_pending,
+        "restart_pending": core.restart_wanted(),
         "accents": crate::settings::ACCENTS,
         "languages": crate::settings::LANGUAGES,
         "search_engines": SearchEngine::all_builtin(),

@@ -912,4 +912,18 @@ export default {
 
   // ---- Tab switches ----
   "perf.switches": "Tab switches",
+
+  // ---- Route not in force until restart ----
+  "proxy.chip.restart": "Restart needed",
+  "proxy.chip.paused": "Paused until restart",
+  "proxy.chip.blocked": "Blocked",
+  "proxy.tip.restart": "The route you chose is not in use yet: Velocity has to restart first. Until then pages are loaded the way they were before the change.",
+  "proxy.tip.paused": "Direct connections are forbidden, and the proxy can only take over after a restart. Until then ordinary tabs are not loaded.",
+  "proxy.status.down": "This tab's proxy is not responding. The tab does not connect any other way.",
+  "proxy.status.paused": "Ordinary tabs are not loaded until Velocity is restarted",
+  "infobar.restart_paused": "Direct connections are off, and the proxy needs a restart to take over. Ordinary tabs stay empty until Velocity is restarted.",
+  "neterror.proxy_restart.title": "Not loaded until Velocity is restarted",
+  "neterror.proxy_restart.text": "Your proxy settings forbid direct connections, but the proxy can only take over after a restart. So that nothing leaves from your own address in the meantime, {host} was not contacted.",
+  "neterror.restart_hint": "Use “Restart now” in the bar at the top of the window, or in the Proxy Manager.",
+  "pm.notice.paused": "Direct connections are forbidden, but the proxy can only take over after a restart. Until then ordinary tabs are not loaded; tabs bound to a proxy keep working.",
 };

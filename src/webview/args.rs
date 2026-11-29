@@ -140,6 +140,30 @@ fn webrtc_policy_value(config: &BrowserArgsConfig) -> Option<&'static str> {
     }
 }
 
+/// Does an engine started with `config` keep WebRTC from sending UDP around
+/// the proxy?
+pub fn webrtc_is_guarded(config: &BrowserArgsConfig) -> bool {
+    webrtc_policy_value(config) == Some("disable_non_proxied_udp")
+}
+
+/// Engine configuration of a profile's default context under `settings`,
+/// given the network mode it is started with.
+///
+/// "Mandatory proxy" here follows the mode, not the network: the gateway is
+/// also put in front of a profile that browses directly (so that a proxy can
+/// be turned on later), and direct browsing must keep ordinary WebRTC.
+pub fn default_context_config(
+    settings: &crate::settings::Settings,
+    network: NetworkMode,
+) -> BrowserArgsConfig {
+    BrowserArgsConfig {
+        network,
+        webrtc: settings.webrtc_policy,
+        kill_switch: settings.proxy_kill_switch && settings.proxy_mode.is_proxied(),
+        hardware_acceleration: settings.hardware_acceleration,
+    }
+}
+
 /// Builds the additional browser arguments for an environment.
 pub fn build_browser_args(config: &BrowserArgsConfig) -> Result<String, ArgsError> {
     // wry's default also disables SmartScreen (`msSmartScreenProtection`);
@@ -219,6 +243,56 @@ mod tests {
         // No bypass list and no direct fallback entry.
         assert!(!args.contains("--proxy-bypass-list"));
         assert!(!args.contains("direct://"));
+    }
+
+    #[test]
+    fn the_default_context_guards_webrtc_by_mode_not_by_network() {
+        use crate::{proxy::config::ProxyMode, settings::Settings};
+        let gateway = NetworkMode::Gateway { port: 1 };
+        // Browsing directly behind the gateway (proxies exist but none is
+        // in use): ordinary WebRTC, kill switch or not.
+        let direct = Settings::default();
+        assert!(direct.proxy_kill_switch);
+        let config = default_context_config(&direct, gateway.clone());
+        assert!(!webrtc_is_guarded(&config));
+        assert!(!build_browser_args(&config)
+            .unwrap()
+            .contains("--force-webrtc-ip-handling-policy"));
+        // A mandatory proxy: no UDP around it.
+        let fixed = Settings {
+            proxy_mode: ProxyMode::Fixed,
+            ..Settings::default()
+        };
+        let config = default_context_config(&fixed, gateway.clone());
+        assert!(webrtc_is_guarded(&config));
+        assert!(build_browser_args(&config)
+            .unwrap()
+            .contains("--force-webrtc-ip-handling-policy=disable_non_proxied_udp"));
+        // The same proxy without the kill switch promises nothing.
+        let optional = Settings {
+            proxy_kill_switch: false,
+            ..fixed.clone()
+        };
+        assert!(!webrtc_is_guarded(&default_context_config(
+            &optional,
+            gateway.clone()
+        )));
+        // An explicit choice of the user holds in every mode.
+        let explicit = Settings {
+            webrtc_policy: WebRtcPolicy::DisableNonProxiedUdp,
+            ..Settings::default()
+        };
+        assert!(webrtc_is_guarded(&default_context_config(
+            &explicit,
+            NetworkMode::Direct
+        )));
+        let relaxed = Settings {
+            webrtc_policy: WebRtcPolicy::Default,
+            ..fixed
+        };
+        assert!(!webrtc_is_guarded(&default_context_config(
+            &relaxed, gateway
+        )));
     }
 
     #[test]

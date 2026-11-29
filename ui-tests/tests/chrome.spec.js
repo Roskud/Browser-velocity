@@ -103,6 +103,62 @@ test("page titles and URLs are rendered as text, never as markup", async ({ page
   expect(errors).toEqual([]);
 });
 
+test("the route chip says what happens, not what is selected", async ({ page }) => {
+  const errors = await open(page);
+  const chip = page.locator("#proxy-chip");
+  const show = async (proxy) => {
+    const next = JSON.parse(JSON.stringify(snapshot));
+    next.proxy = Object.assign({ label: "", mode: "fixed", proxied: false, status: "ok", kill_switch: false, paused: false, country: null, tooltip: null }, proxy);
+    await page.evaluate((state) => window.__mock.emit("state", state), next);
+  };
+
+  // A proxy that works: its name, its country, the shield of the kill switch.
+  await expect(chip).toHaveClass(/proxied/);
+  await expect(chip).toHaveAttribute("data-status", "ok");
+
+  // Chosen during this run, not in force before a restart: no name, no
+  // country, no "proxied" look.
+  await show({ status: "restart" });
+  await expect(chip).toHaveAttribute("data-status", "restart");
+  await expect(chip).toHaveClass(/warn/);
+  await expect(chip).not.toHaveClass(/proxied/);
+  await expect(chip.locator(".label")).toHaveText("Restart needed");
+  await expect(chip.locator(".cc")).toHaveCount(0);
+  await expect(chip).toHaveAttribute("title", /not in use yet/);
+
+  // The same with direct connections forbidden: ordinary tabs are held back.
+  await show({ status: "restart", paused: true });
+  await expect(chip.locator(".label")).toHaveText("Paused until restart");
+  await expect(chip).toHaveAttribute("title", /ordinary tabs are not loaded/);
+
+  // No proxy available and the kill switch on.
+  await show({ status: "blocked", label: "Blocked", proxied: true, kill_switch: true });
+  await expect(chip).toHaveClass(/error/);
+  await expect(chip.locator(".label")).toHaveText("Blocked");
+  await expect(chip).toHaveAttribute("title", /connections are blocked/);
+
+  // No proxy available and the kill switch off: traffic goes out directly,
+  // and the chip must not look like a proxy.
+  await show({ status: "fallback", label: "Direct", proxied: true });
+  await expect(chip).toHaveClass(/error/);
+  await expect(chip).not.toHaveClass(/proxied/);
+  await expect(chip.locator(".label")).toHaveText("Direct");
+  await expect(chip).toHaveAttribute("title", /connecting directly/);
+
+  // A backup took over.
+  await show({ status: "failover", label: "Backup 2", proxied: true, kill_switch: true, country: "NL" });
+  await expect(chip).toHaveClass(/warn/);
+  await expect(chip.locator(".label")).toHaveText("Backup 2");
+  await expect(chip.locator(".cc")).toHaveText("NL");
+
+  // The proxy of this tab is down.
+  await show({ status: "down", label: "Tab proxy", proxied: true, kill_switch: true });
+  await expect(chip).toHaveClass(/error/);
+  await expect(chip.locator(".label")).toHaveText("Tab proxy");
+  await expect(chip).toHaveAttribute("title", /does not connect any other way/);
+  expect(errors).toEqual([]);
+});
+
 test("state pushed by the host updates the view", async ({ page }) => {
   await open(page);
   const next = JSON.parse(JSON.stringify(snapshot));

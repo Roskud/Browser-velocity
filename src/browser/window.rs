@@ -513,8 +513,17 @@ impl BrowserWindow {
             tracing::error!(%err, context = %context_name, "cannot create network context");
             return false;
         }
-        let platform_url =
-            (!display_url.is_empty()).then(|| core.to_platform_url(&display_url, self.private));
+        let held_back = held_back(core, &context_name, &display_url);
+        let platform_url = if held_back {
+            // Not until the restart: see `ProxyService::route_paused`.
+            if let Some(tab) = self.strip.get_mut(id) {
+                tab.error = Some(PAUSED_CODE.to_string());
+                tab.loading = false;
+            }
+            Some(self.paused_page_url(core, &display_url))
+        } else {
+            (!display_url.is_empty()).then(|| core.to_platform_url(&display_url, self.private))
+        };
         if !self.private && context_name == DEFAULT_CONTEXT {
             if let Some(kinds) = core.pending_exit_clear.take() {
                 // Before any page of this run can be loaded with that data.
@@ -1042,6 +1051,12 @@ impl BrowserWindow {
         meta.https_upgraded = https_upgraded;
         meta.pending_url = Some(display_url.to_string());
         meta.cert_error_host = None;
+        let context = self.context_of(Some(id));
+        if held_back(core, &context, display_url) && self.views.contains_key(&id) {
+            self.show_paused_page(core, id, display_url);
+            self.tab_changed();
+            return;
+        }
         let platform = core.to_platform_url(display_url, self.private);
         if self.views.contains_key(&id) {
             if let Some(view) = self.views.get(&id) {
@@ -1109,6 +1124,52 @@ impl BrowserWindow {
             view.navigate_replacing(&url);
         }
         self.dirty = true;
+    }
+
+    fn paused_page_url(&self, core: &Core, display_url: &str) -> String {
+        let url = internal::error_page_url(core.flavor, display_url, PAUSED_CODE, "");
+        format!("{url}&{}", core.ui_query(self.private))
+    }
+
+    /// Puts the "not until the restart" page into a tab in place of
+    /// `display_url`, which stays the tab's address (and is what the tab
+    /// loads after the restart).
+    fn show_paused_page(&mut self, core: &mut Core, id: TabId, display_url: &str) {
+        let url = self.paused_page_url(core, display_url);
+        if let Some(tab) = self.strip.get_mut(id) {
+            tab.error = Some(PAUSED_CODE.to_string());
+            tab.url = display_url.to_string();
+            tab.loading = false;
+            tab.title = navigation::fallback_title(display_url);
+        }
+        self.nav.entry(id).or_default().pending_url = None;
+        if let Some(view) = self.views.get(&id) {
+            // A navigation of the browser's own, not a script in the page:
+            // the page that is there is exactly what must go.
+            view.navigate(&url);
+        }
+        self.dirty = true;
+    }
+
+    /// The settings now forbid direct connections, and the engine of this
+    /// run is not behind the gateway: every ordinary tab that shows a page
+    /// gives it up, so that nothing of it goes on talking to the network the
+    /// old way. Tabs bound to a proxy keep going through their own gateway.
+    pub fn pause_default_tabs(&mut self, core: &mut Core) {
+        let held: Vec<(TabId, String)> = self
+            .strip
+            .tabs()
+            .iter()
+            .filter(|tab| held_back(core, &tab.context, &tab.url))
+            .map(|tab| (tab.id, tab.url.clone()))
+            .collect();
+        for (id, url) in held {
+            if self.views.contains_key(&id) {
+                self.show_paused_page(core, id, &url);
+            }
+        }
+        // A view prepared for the next tab is blank; nothing to do there.
+        self.tab_changed();
     }
 
     // ------------------------------------------------------------- UI state --
@@ -1729,6 +1790,21 @@ impl BrowserWindow {
     pub fn chrome_height(&self) -> f64 {
         self.chrome_height
     }
+}
+
+/// Error-page code of a tab that is not loaded until the browser has been
+/// restarted (see `ProxyService::route_paused`).
+pub const PAUSED_CODE: &str = "proxy_restart";
+
+/// Is loading `display_url` in a tab of `context` held back until the
+/// restart? Only web pages of ordinary tabs are: the browser's own pages do
+/// not touch the network, and a tab bound to a proxy has its own gateway.
+fn held_back(core: &Core, context: &str, display_url: &str) -> bool {
+    core.route_paused
+        && context == DEFAULT_CONTEXT
+        && !display_url.is_empty()
+        && display_url != "about:blank"
+        && internal::parse_display(display_url).is_none()
 }
 
 fn view_has_downloads(view: &ContentView) -> bool {

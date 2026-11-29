@@ -217,7 +217,9 @@ pub fn handle(
             }
             let info: Info = parse!(raw);
             let host = navigation::host_of(&info.url);
-            let summary = core.route_for_host(&host, caller.tab.and_then(|tab| win.strip.get(tab)));
+            let tab = caller.tab.and_then(|tab| win.strip.get(tab));
+            let tab_has_proxy = tab.is_some_and(|tab| tab.proxy_id().is_some());
+            let summary = core.route_for_host(&host, tab);
             let offer_http = info.url.starts_with("https://")
                 && matches!(
                     info.code.as_str(),
@@ -227,7 +229,13 @@ pub fn handle(
                 "route": summary.label,
                 "via_proxy": summary.via_proxy,
                 "proxy_error": summary.last_error,
-                "kill_switch_active": core.settings.proxy_is_mandatory(),
+                // "Nothing was sent directly" is said only where it is
+                // true: a tab bound to a proxy, a mandatory proxy that is in
+                // force, or tabs held back until the restart.
+                "kill_switch_active": tab_has_proxy
+                    || core.route_paused
+                    || (core.settings.proxy_is_mandatory() && !core.route_restart_needed()),
+                "restart_needed": core.route_restart_needed(),
                 "http_fallback": if offer_http { http_fallback(&info.url) } else { None },
             })))
         }

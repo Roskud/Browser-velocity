@@ -161,6 +161,63 @@ test("about: states what renders pages and where data lives", async ({ page }) =
   expect(errors).toEqual([]);
 });
 
+// ---------------------------------------------------------- error page --
+
+async function openError(page, params, overrides = {}, lang = "en") {
+  const errors = collectErrors(page);
+  await installMockHost(page, overrides);
+  const query = new URLSearchParams(Object.assign({ theme: "dark", lang }, params));
+  await page.goto(`/pages/error.html?${query}`);
+  await expect.poll(() => page.evaluate(() => window.__mock.count("page.init"))).toBe(1);
+  await expect(page.locator("main.err")).toBeVisible();
+  return errors;
+}
+
+test("error page: shows what failed and retries exactly that", async ({ page }) => {
+  const failed = "https://example.com/path?x=1";
+  const errors = await openError(page, { url: failed, code: "dns", detail: "status 13" });
+  await expect(page.locator(".err-host")).toHaveText("example.com");
+  await expect(page.locator(".err-details")).toContainText(failed);
+  await page.locator(".err-actions .btn.primary").click();
+  expect(await last(page, "nav.retry")).toEqual({ url: failed });
+  expect(errors).toEqual([]);
+});
+
+test("error page: a tab held back until the restart offers no retry", async ({ page }) => {
+  const errors = await openError(
+    page,
+    { url: "https://example.com/", code: "proxy_restart" },
+    { "error.info": { route: "Not loaded until the browser is restarted", via_proxy: false, proxy_error: null, kill_switch_active: true, restart_needed: true, http_fallback: null } }
+  );
+  await expect(page.locator("h1")).toHaveText("Not loaded until Velocity is restarted");
+  await expect(page.locator(".err-text")).toContainText("example.com was not contacted");
+  await expect(page.locator(".err-note")).toContainText("Restart now");
+  // Trying again would change nothing; the way out is the Proxy Manager
+  // (or the bar at the top of the window).
+  const actions = page.locator(".err-actions .btn");
+  await expect(actions).toHaveCount(1);
+  await expect(actions).toHaveText("Proxy Manager");
+  expect(await count(page, "nav.retry")).toBe(0);
+  expect(errors).toEqual([]);
+});
+
+test("error page: the failed address and the detail are text, never markup", async ({ page }) => {
+  const hostile = 'https://example.com/<img src=x onerror="window.__pwned = 1">';
+  const errors = await openError(page, { url: hostile, code: "<b>bold</b>", detail: "<script>window.__pwned = 2</script>" });
+  await expect(page.locator(".err-details")).toContainText(hostile);
+  // An unknown code falls back to the generic text.
+  await expect(page.locator(".err-details")).toContainText("unknown");
+  expect(await page.evaluate(() => window.__pwned)).toBeUndefined();
+  expect(await page.locator("img[src='x']").count()).toBe(0);
+  expect(errors).toEqual([]);
+});
+
+test("error page renders in Russian", async ({ page }) => {
+  const errors = await openError(page, { url: "https://example.com/", code: "proxy_restart" }, {}, "ru");
+  await expect(page.locator("h1")).toContainText("до перезапуска");
+  expect(errors).toEqual([]);
+});
+
 for (const name of ["settings", "history", "downloads", "bookmarks", "profiles", "performance", "about"]) {
   test(`${name} renders in Russian without errors`, async ({ page }) => {
     const errors = await open(page, name, {}, "ru");

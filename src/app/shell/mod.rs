@@ -546,23 +546,11 @@ impl App {
                 view.set_file_urls_enabled(self.core.settings.file_urls_enabled);
                 view.set_download_dir(dir.clone());
             }
-            if self.core.restart_pending {
-                win.add_infobar(
-                    "info",
-                    "restart-required",
-                    "infobar.restart_required",
-                    json!({}),
-                    vec![InfobarAction {
-                        id: "restart".into(),
-                        label_key: "common.restart_now".into(),
-                        primary: true,
-                    }],
-                );
-            }
         }
         if keys.iter().any(|k| k.starts_with("proxy_")) {
             self.core.apply_proxy_settings();
         }
+        self.sync_restart_notice();
         self.renew_spare_views();
     }
 
@@ -608,12 +596,53 @@ impl App {
     /// the change needs a restart (the first rule, for instance, moves the
     /// default route onto the gateway).
     pub fn proxy_configuration_changed(&mut self) {
-        if self.core.proxy.default_network(&self.core.settings) != self.core.default_network {
-            self.core.restart_pending = true;
-        }
         for win in self.windows.values_mut() {
             win.mark_dirty();
             win.broadcast_page_event("proxy.changed", &Value::Null);
+        }
+        self.sync_restart_notice();
+    }
+
+    /// Brings what the windows show in line with whether a restart is called
+    /// for: the notice that offers it, and - when the settings forbid direct
+    /// connections but the engine of this run is not behind the gateway -
+    /// ordinary tabs, which are emptied and stay so until the restart.
+    fn sync_restart_notice(&mut self) {
+        let paused = self.core.proxy.route_paused(&self.core.settings);
+        let newly_paused = paused && !self.core.route_paused;
+        self.core.route_paused = paused;
+        let wanted = self.core.restart_wanted();
+        for win in self.windows.values_mut() {
+            if newly_paused {
+                win.pause_default_tabs(&mut self.core);
+            }
+            let (kind, key) = if paused {
+                ("warn", "infobar.restart_paused")
+            } else {
+                ("info", "infobar.restart_required")
+            };
+            let shown = win
+                .infobars
+                .iter()
+                .find(|bar| bar.tag == "restart-required")
+                .map(|bar| bar.text_key.clone());
+            if wanted && shown.as_deref() == Some(key) {
+                continue;
+            }
+            win.remove_infobars_tagged("restart-required");
+            if wanted {
+                win.add_infobar(
+                    kind,
+                    "restart-required",
+                    key,
+                    json!({}),
+                    vec![InfobarAction {
+                        id: "restart".into(),
+                        label_key: "common.restart_now".into(),
+                        primary: true,
+                    }],
+                );
+            }
         }
     }
 

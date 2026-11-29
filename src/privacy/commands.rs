@@ -89,7 +89,12 @@ pub fn handle(
                 "counters": blocked,
                 "diagnostics": {
                     "proxy_mode": core.settings.proxy_mode,
-                    "kill_switch": core.settings.proxy_is_mandatory(),
+                    // Whether a check that goes out directly is confirmed
+                    // first: whenever traffic is meant to leave through a
+                    // proxy and the kill switch is on - also with a PAC
+                    // script, where the switch cannot be enforced.
+                    "kill_switch": core.settings.proxy_kill_switch
+                        && core.settings.proxy_mode.is_proxied(),
                     "dns": dns_path(core),
                     "gateway": core.proxy.default_gateway_port().is_some(),
                 },
