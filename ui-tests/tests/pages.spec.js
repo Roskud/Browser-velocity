@@ -1,5 +1,5 @@
 // The smaller velocity:// pages: settings, history, downloads, bookmarks,
-// profiles, performance, about.
+// profiles, performance.
 const { test, expect } = require("@playwright/test");
 const { installMockHost, collectErrors } = require("../mock-host");
 
@@ -35,7 +35,7 @@ test("settings: changes go to the host one key at a time", async ({ page }) => {
   expect(errors).toEqual([]);
 });
 
-test("settings: a newer version is shown, checked on demand, installed and turned off", async ({ page }) => {
+test("settings: About Velocity shows a newer version, installs it and turns the notices off", async ({ page }) => {
   const newer = {
     current: "0.1.6",
     latest: "0.1.7",
@@ -51,28 +51,35 @@ test("settings: a newer version is shown, checked on demand, installed and turne
     "update.install": { launched: true },
     "settings.set": { restart_required: false },
   });
-  // The General section shows the available version and how to see it.
-  const notice = page.locator(".notice.info", { hasText: "Version 0.1.7 is available" });
-  await expect(notice).toBeVisible();
-  await expect(notice.getByRole("button", { name: "What's new" })).toBeVisible();
-
-  // Check on demand.
-  await page.locator('[data-action="check-update"]').click();
-  expect(await count(page, "update.check")).toBe(1);
+  await page.locator(".nav-item", { hasText: "About Velocity" }).click();
+  await expect(page.locator(".page-header h1")).toHaveText("About Velocity");
+  await expect(page.locator(".about-status")).toHaveText("A new version is available: 0.1.7");
+  await expect(page.getByRole("button", { name: "What's new" })).toBeVisible();
 
   // Turn the notices off - sent as one setting.
   await page.locator(".row", { hasText: "Tell me about new versions" }).locator(".switch").click();
   expect(await last(page, "settings.set")).toEqual({ key: "update_notifications_enabled", value: false });
 
   // Install: the host is asked (the browser would quit to run the installer).
-  await page.locator(".notice.info").getByRole("button", { name: "Update now" }).click();
+  await page.locator('[data-action="install-update"]').click();
   expect(await count(page, "update.install")).toBe(1);
   expect(errors).toEqual([]);
 });
 
-test("settings: an up-to-date browser says so", async ({ page }) => {
-  await open(page, "settings");
-  await expect(page.locator(".section", { hasText: "Updates" })).toContainText("You have the latest version");
+test("settings: About Velocity says the browser is up to date and checks on demand", async ({ page }) => {
+  const errors = await open(page, "settings", { "page.init": { ...require("../mock-host").defaults["page.init"], section: "about" } });
+  await expect(page.locator(".about-status")).toHaveText("Velocity is up to date");
+  await expect(page.locator(".about-hero")).toContainText("Version 0.1.0 (official build), 64-bit");
+  await expect(page.locator(".about-hero")).toContainText("Microsoft Edge WebView2: 157.0.4341.60");
+  await page.locator('[data-action="check-update"]').click();
+  expect(await count(page, "update.check")).toBe(1);
+  // Support details are in words, not internal names.
+  const details = page.locator(".section", { hasText: "Support details" });
+  await expect(details).toContainText("Through Velocity's proxy");
+  await expect(details).toContainText("Encrypted for your Windows account");
+  await expect(details).not.toContainText("Gateway");
+  await expect(details).not.toContainText("DPAPI");
+  expect(errors).toEqual([]);
 });
 
 test("settings: a pending restart is announced and reset asks first", async ({ page }) => {
@@ -86,7 +93,7 @@ test("settings: a pending restart is announced and reset asks first", async ({ p
 
   await page.locator(".nav-item", { hasText: "Advanced" }).click();
   await page.getByRole("button", { name: "Reset" }).click();
-  await expect(page.locator(".dialog")).toContainText("Proxy settings stay as they are");
+  await expect(page.locator(".dialog")).toContainText("Proxies, bookmarks and history are not affected");
   await page.locator(".dialog").getByRole("button", { name: "Cancel" }).click();
   expect(await count(page, "settings.reset")).toBe(0);
 });
@@ -306,13 +313,107 @@ test("performance: shows measurements and can unload a tab", async ({ page }) =>
   expect(errors).toEqual([]);
 });
 
-test("about: states what renders pages and where data lives", async ({ page }) => {
-  const errors = await open(page, "about");
-  await expect(page.locator(".about-hero h1")).toHaveText("Velocity Browser");
-  await expect(page.locator(".content")).toContainText("157.0.4341.60");
-  await expect(page.locator(".content")).toContainText("does not contain a web engine of its own");
-  await expect(page.locator(".content")).toContainText("DPAPI");
+test("about: the old address leads to the section of the settings", async ({ page }) => {
+  await installMockHost(page);
+  await page.goto("/pages/about.html?theme=dark&lang=en");
+  await expect.poll(() => last(page, "tabs.open")).toEqual({ url: "velocity://settings/about", disposition: "current" });
+});
+
+test("settings: search finds rows in every section and marks the words", async ({ page }) => {
+  const errors = await open(page, "settings");
+  const search = page.locator('[data-action="search"]');
+  await search.fill("download");
+  await expect(page.locator(".page-header h1")).toHaveText("Search results");
+  // Rows of Downloads and Tabs are found together; others are left out.
+  await expect(page.locator(".row", { hasText: "Notify when a download starts" })).toBeVisible();
+  await expect(page.locator(".row", { hasText: "Show the Home button" })).toHaveCount(0);
+  await expect(page.locator("mark.found").first()).toBeVisible();
+  // A hit in another page leads there.
+  await search.fill("vpn");
+  await expect(page.locator(".link-row", { hasText: "Proxy" })).toBeVisible();
+  await page.locator(".link-row", { hasText: "Proxy" }).click();
+  expect(await last(page, "tabs.open")).toEqual({ url: "velocity://proxy", disposition: "current" });
+  // The recommended extension is found by what it does.
+  await search.fill("youtube");
+  await expect(page.locator(".row", { hasText: "Voice-over video translation (VOT)" })).toBeVisible();
+  // Nothing found says so; Escape brings the section back.
+  await search.fill("qwertyzzz");
+  await expect(page.locator(".empty-state")).toContainText('No results for "qwertyzzz"');
+  await search.press("Escape");
+  await expect(page.locator(".page-header h1")).toHaveText("General");
   expect(errors).toEqual([]);
+});
+
+test("settings: VOT is installed from Extensions through the page of extensions", async ({ page }) => {
+  const errors = await open(page, "settings");
+  await page.locator(".nav-item", { hasText: "Extensions" }).click();
+  const vot = page.locator(".row", { hasText: "Voice-over video translation (VOT)" });
+  await expect(vot).toContainText("Yandex");
+  await vot.locator('[data-action="install-vot"]').click();
+  expect(await last(page, "extensions.suggest")).toEqual({ id: "dnioaagdjgpcokckfpokpndoblenmfcg" });
+  await expect(page.locator(".link-row", { hasText: "All extensions" })).toContainText("Installed: 2");
+  expect(errors).toEqual([]);
+});
+
+test("settings: an installed VOT is switched on and off here", async ({ page }) => {
+  const { extensionList } = require("../mock-host");
+  const list = JSON.parse(JSON.stringify(extensionList));
+  list.extensions[0].id = "dnioaagdjgpcokckfpokpndoblenmfcg";
+  list.extensions[0].enabled = true;
+  const errors = await open(page, "settings", { "extensions.list": list, "extensions.set_enabled": list });
+  await page.locator(".nav-item", { hasText: "Extensions" }).click();
+  await page.locator(".row", { hasText: "Voice-over video translation (VOT)" }).locator(".switch").click();
+  expect(await last(page, "extensions.set_enabled")).toEqual({ id: "dnioaagdjgpcokckfpokpndoblenmfcg", enabled: false });
+  expect(errors).toEqual([]);
+});
+
+test("settings: a custom search engine asks for its address first", async ({ page }) => {
+  const errors = await open(page, "settings", { "settings.set": { restart_required: false } });
+  await page.locator(".row", { hasText: "Search engine" }).locator("select").selectOption("custom");
+  // Nothing is saved yet: the address is asked for.
+  expect(await count(page, "settings.set")).toBe(0);
+  const field = page.locator('[data-field="custom-search"]');
+  await expect(field).toBeFocused();
+  await field.fill("https://search.example/?q=");
+  await page.locator('[data-action="save-custom-search"]').click();
+  await expect(page.locator(".field-error")).toHaveText("Put %s where the search terms go in the address.");
+  expect(await count(page, "settings.set")).toBe(0);
+  await field.fill("https://search.example/?q=%s");
+  await field.press("Enter");
+  await expect.poll(() => count(page, "settings.set")).toBe(2);
+  const calls = await page.evaluate(() => window.__mock.calls.filter((c) => c.cmd === "settings.set").map((c) => c.args));
+  expect(calls).toEqual([
+    { key: "custom_search_url", value: "https://search.example/?q=%s" },
+    { key: "search_engine", value: "custom" },
+  ]);
+  expect(errors).toEqual([]);
+});
+
+test("settings: translation of pages is offered, into the chosen language, except from the listed ones", async ({ page }) => {
+  const errors = await open(page, "settings", { "settings.set": { restart_required: false } });
+  await page.locator(".row", { hasText: "Offer to translate pages" }).locator(".switch").click();
+  expect(await last(page, "settings.set")).toEqual({ key: "translate_offer", value: false });
+  const target = page.locator(".row", { hasText: "Translate into" }).locator("select");
+  // "The language of Windows" is named.
+  await expect(target.locator("option").first()).toHaveText("Windows language (Russian)");
+  await target.selectOption("uk");
+  expect(await last(page, "settings.set")).toEqual({ key: "translate_target", value: "uk" });
+  // A language turned down from the bar is listed and can be taken off.
+  await expect(page.locator(".chip")).toHaveText("German");
+  await page.locator('.chip [data-lang="de"]').click();
+  expect(await last(page, "settings.set")).toEqual({ key: "translate_never", value: [] });
+  expect(errors).toEqual([]);
+});
+
+test("settings: a value the host refuses is explained in words", async ({ page }) => {
+  const errors = await open(page, "settings", {
+    "settings.set": { __error: { code: "setting_invalid", message: "invalid value for 'homepage': homepage must be an http(s) or velocity:// URL" } },
+  }, "ru");
+  const field = page.locator(".row", { hasText: "Домашняя страница" }).locator("input");
+  await field.fill("ftp://x");
+  await field.press("Enter");
+  await expect(page.locator(".page-toast")).toHaveText("Адрес домашней страницы должен начинаться с https:// или velocity://.");
+  expect(errors.filter((error) => !/settings\.set/.test(error))).toEqual([]);
 });
 
 test("a request larger than the bridge carries is refused at once, not left unanswered", async ({ page }) => {
@@ -399,7 +500,7 @@ test("error page renders in Russian", async ({ page }) => {
   expect(errors).toEqual([]);
 });
 
-for (const name of ["settings", "history", "downloads", "bookmarks", "profiles", "performance", "about"]) {
+for (const name of ["settings", "history", "downloads", "bookmarks", "profiles", "performance"]) {
   test(`${name} renders in Russian without errors`, async ({ page }) => {
     const errors = await open(page, name, {}, "ru");
     await expect(page.locator(".content")).toBeVisible();

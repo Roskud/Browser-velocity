@@ -58,15 +58,179 @@
   margin-top: 8px;
 }
 
-/* Updates section */
-.update-actions {
+/* Search: a bar above the sections, as in other browsers. */
+.settings-bar {
+  position: sticky;
+  top: 0;
+  z-index: 3;
   display: flex;
-  gap: 12px;
-  align-items: center;
-  flex-wrap: wrap;
+  justify-content: center;
+  padding: 16px 32px 12px;
+  background: var(--bg-0);
+  border-bottom: 1px solid transparent;
 }
-.update-checking {
+.main.scrolled .settings-bar {
+  border-bottom-color: var(--line);
+}
+.settings-search {
+  width: min(560px, 100%);
+}
+.settings-search .input {
+  height: 36px;
+  border-radius: 18px;
+  background: var(--bg-1);
+}
+.settings-search .input::-webkit-search-cancel-button {
+  cursor: pointer;
+}
+body.page-settings .content {
+  padding-top: 12px;
+}
+mark.found {
+  border-radius: 3px;
+  background: var(--accent-soft);
+  color: inherit;
+  box-shadow: 0 0 0 1px var(--accent-soft);
+}
+.search-origin {
+  margin: 4px 2px 8px;
+  color: var(--text-3);
+  font-size: var(--font-size-s);
+}
+.search-origin .linkish {
+  font-size: var(--font-size-s);
+  font-weight: 600;
+}
+.search-origin + .section {
+  margin-bottom: 20px;
+}
+
+/* Rows that lead to another page */
+.link-row .control .icon {
+  color: var(--text-3);
+}
+.link-row:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+/* A field with its button on one line */
+.inline-form {
   display: flex;
   align-items: center;
   gap: 8px;
+}
+.inline-form .input.wide {
+  min-width: 0;
+}
+.field-error {
+  color: var(--danger);
+  font-size: var(--font-size-s);
+}
+.row.stack.sub {
+  gap: 8px;
+}
+.with-unit {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* Removable chips (languages not to translate) */
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 28px;
+  padding: 0 2px 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--bg-2);
+}
+.chip .icon-btn {
+  width: 24px;
+  height: 24px;
+}
+
+/* About Velocity */
+.about-hero {
+  gap: 18px;
+  padding: 20px 16px;
+}
+.about-logo {
+  display: grid;
+  flex: none;
+  width: 56px;
+  height: 56px;
+  place-items: center;
+  border-radius: 16px;
+  background: var(--accent-gradient);
+}
+.about-logo .icon {
+  width: 28px;
+  height: 28px;
+  color: #fff;
+}
+.about-name {
+  font-size: 17px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+.about-status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 6px 0 4px;
+  color: var(--text-1);
+}
+.about-status .icon,
+.about-status .spinner {
+  flex: none;
+  width: 16px;
+  height: 16px;
+}
+.about-status.ok .icon {
+  color: var(--ok);
+}
+.about-status.new .icon {
+  color: var(--accent);
+}
+.about-status.warn .icon {
+  color: var(--warn);
+}
+.about-hero .about-version {
+  margin-top: 0;
+}
+.about-actions {
+  align-self: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+.row.detail .text {
+  flex: 0 0 auto;
+}
+.fact-value {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--text-2);
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 760px) {
+  .settings-bar {
+    padding: 12px 16px 10px;
+  }
+  .about-hero {
+    flex-wrap: wrap;
+  }
+  .about-actions {
+    width: 100%;
+    justify-content: flex-start;
+  }
 }

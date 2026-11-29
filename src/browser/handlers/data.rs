@@ -48,10 +48,12 @@ pub fn set_setting(
     key: &str,
     value: Value,
 ) -> Result<bool, CmdError> {
-    let updated = core
-        .settings
-        .with(key, value)
-        .map_err(|err| CmdError::invalid(err.to_string()))?;
+    let updated = core.settings.with(key, value).map_err(|err| match err {
+        crate::settings::SettingsError::InvalidValue { .. } => {
+            CmdError::new("setting_invalid", err.to_string())
+        }
+        other => CmdError::invalid(other.to_string()),
+    })?;
     if updated == core.settings {
         return Ok(false);
     }
@@ -87,6 +89,11 @@ fn settings_payload(core: &Core) -> Value {
         "search_engines": SearchEngine::all_builtin(),
         "download_dir": core.download_dir().to_string_lossy(),
         "language": core.language,
+        // What "the language of Windows" means for translations here.
+        "translate_system": crate::app::shell::state::translate_target(
+            &Settings::default(),
+            &core.language,
+        ),
     })
 }
 

@@ -385,6 +385,64 @@ body.overlay {
   font-variant-numeric: tabular-nums;
 }
 
+/* The site in the active tab and its own rule */
+.proxy-site {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-m);
+}
+.proxy-site-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.proxy-site-head .icon {
+  flex: none;
+  color: var(--text-3);
+}
+.proxy-site-name {
+  min-width: 0;
+  overflow: hidden;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.proxy-site-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.proxy-site-row .grow {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.proxy-site .bubble-note {
+  margin: 0;
+}
+.proxy-site .select.small {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 28px;
+  font-size: var(--font-size-s);
+}
+.proxy-flag {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 3px;
+  color: var(--accent);
+  font-size: var(--font-size-xs);
+  font-weight: 600;
+}
+.proxy-flag .icon {
+  width: 12px;
+  height: 12px;
+}
+
 /* Downloads popup */
 .dl-list {
   display: flex;

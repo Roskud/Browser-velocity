@@ -23,6 +23,7 @@ pub mod security;
 pub mod settings;
 pub mod storage;
 pub mod tabs;
+pub mod translate;
 pub mod ui;
 pub mod update;
 pub mod webview;

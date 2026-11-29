@@ -557,6 +557,16 @@ impl Core {
     }
 }
 
+/// The language pages are translated into: the one chosen, else the
+/// language of Windows, else the language of the interface.
+pub fn translate_target(settings: &crate::settings::Settings, ui_language: &str) -> String {
+    if !settings.translate_target.is_empty() {
+        return settings.translate_target.clone();
+    }
+    crate::translate::primary_language(&system_language())
+        .unwrap_or_else(|| ui_language.to_string())
+}
+
 /// Resolves the "auto" language setting from the system locale.
 pub fn resolve_language(setting: &str) -> String {
     match setting {

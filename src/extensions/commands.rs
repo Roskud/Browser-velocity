@@ -261,6 +261,21 @@ pub fn handle(
         ticket: String,
     }
     match command {
+        // The extension a page of the store asked for, once.
+        "extensions.take_offer" => Some(Ok(json!({ "id": win.store_offer.take() }))),
+        // Settings asks for an extension of the store to be offered: the
+        // page of extensions does that, the way it offers any other.
+        "extensions.suggest" => {
+            let by_id = parse!(ById);
+            if !super::id::is_valid_id(&by_id.id) {
+                return Some(Err(CmdError::invalid("not the identifier of an extension")));
+            }
+            win.store_offer = Some(by_id.id);
+            win.open_internal(core, crate::navigation::InternalPage::Extensions);
+            // An open page of extensions takes the offer now.
+            win.broadcast_page_event("extensions.offer", &Value::Null);
+            Some(Ok(Value::Null))
+        }
         "extensions.list" => {
             let state = ListState::of(core);
             core.db_reply(responder, move |conn| {

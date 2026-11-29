@@ -1073,7 +1073,7 @@ fn attach_downloads(
     // SAFETY: registering event handlers on a live WebView / download.
     unsafe {
         core4.add_DownloadStarting(
-            &DownloadStartingEventHandler::create(Box::new(move |_, args| {
+            &DownloadStartingEventHandler::create(Box::new(move |sender, args| {
                 let Some(args) = args else { return Ok(()) };
                 let operation = args.DownloadOperation()?;
                 let url = com_string(|v| operation.Uri(v));
@@ -1088,6 +1088,24 @@ fn attach_downloads(
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "download".to_string());
+
+                // An extension asked for on a page of the store: installed
+                // the browser's way, not saved (the engine would hold the
+                // file back as one it does not install itself).
+                let page_url = sender
+                    .as_ref()
+                    .map(|view| com_string(|v| view.Source(v)))
+                    .unwrap_or_default();
+                if let Some(package) =
+                    crate::extensions::webstore::store_package(&url, &file_name, &page_url)
+                {
+                    args.SetCancel(true)?;
+                    args.SetHandled(true)?;
+                    sink.send(ViewEvent::Download(DownloadEvent::StorePackage {
+                        id: package.id,
+                    }));
+                    return Ok(());
+                }
                 let dir = shared.download_dir.borrow().clone();
                 let _ = std::fs::create_dir_all(&dir);
                 let path = crate::downloads::unique_path(&dir, &file_name, |p| p.exists());

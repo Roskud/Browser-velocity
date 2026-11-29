@@ -7,6 +7,7 @@ import { call, on, send } from "../lib/bridge.js";
 import { h, icon, mount } from "../lib/dom.js";
 import { t, has } from "../lib/i18n.js";
 import { formatBytes } from "../lib/format.js";
+import { RECOMMENDED } from "../lib/recommended.js";
 import { initPage, confirmDialog, dialog, emptyState, notice, showError, toast, toggle } from "../lib/page.js";
 
 await initPage("page.extensions");
@@ -150,24 +151,14 @@ async function remove(extension) {
   if (ok) await act(() => call("extensions.remove", { id: extension.id }));
 }
 
-// Extensions the page offers to install from the Chrome Web Store in one
-// click. They are third parties, fetched from the store at the user's
-// request and installed through the same flow (and checks) as any other -
-// the privacy note shown with each says what to expect.
-const RECOMMENDED = [
-  {
-    id: "dnioaagdjgpcokckfpokpndoblenmfcg",
-    name: "Voice-over Translation (VOT)",
-    note: "ext.recommended.vot",
-  },
-];
 
-async function installRecommended(item) {
+/** Fetches an extension from the store by its identifier and offers it. */
+async function fetchAndOffer(id) {
   if (busy) return;
   setBusy(t("ext.store.fetching"));
   let offer = null;
   try {
-    offer = await call("extensions.fetch", { text: item.id });
+    offer = await call("extensions.fetch", { text: id });
   } catch (error) {
     setBusy(null);
     toast(failureText(error), "danger");
@@ -175,6 +166,24 @@ async function installRecommended(item) {
   }
   setBusy(null);
   if (offer) await offerDialog(offer);
+}
+
+const installRecommended = (item) => fetchAndOffer(item.id);
+
+// A page of the store asked for an extension: offer it as if its address
+// had been pasted here.
+let offering = false;
+async function takeStoreOffer() {
+  if (offering || data.held || !data.supported) return;
+  offering = true;
+  try {
+    const { id } = await call("extensions.take_offer");
+    if (id) await fetchAndOffer(id);
+  } catch (error) {
+    showError(error);
+  } finally {
+    offering = false;
+  }
 }
 
 function recommendedCard(item) {
@@ -357,5 +366,7 @@ async function offerDialog(offer) {
 on("extensions.changed", () => {
   if (!busy) reload();
 });
+on("extensions.offer", () => takeStoreOffer());
 
 await reload();
+await takeStoreOffer();

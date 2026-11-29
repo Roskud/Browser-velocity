@@ -6,7 +6,7 @@
 
 import { call, send, on } from "../lib/bridge.js";
 import { h, icon, mount, $, favicon, debounce } from "../lib/dom.js";
-import { t, localize } from "../lib/i18n.js";
+import { t, localize, lang } from "../lib/i18n.js";
 import { applyUi, shownTheme, onThemeChange } from "../lib/appearance.js";
 
 const root = document.documentElement;
@@ -520,6 +520,26 @@ const sendFind = debounce(() => send("find.start", { text: els.findInput.value }
 
 // -------------------------------------------------------------- info bars --
 
+/** The name of a language in the language of the interface. */
+function languageName(code) {
+  try {
+    return new Intl.DisplayNames([lang], { type: "language" }).of(code) || code;
+  } catch {
+    return code;
+  }
+}
+
+/** Parameters of a bar, with languages ("..._lang") by their names. */
+function barParams(params) {
+  const named = { ...(params || {}) };
+  for (const [key, value] of Object.entries(named)) {
+    if (key.endsWith("_lang") && typeof value === "string" && value) named[key] = languageName(value);
+  }
+  return named;
+}
+
+const BAR_ICONS = { "infobar.translate": "globe", "infobar.translate_unknown": "globe", "infobar.translated": "globe" };
+
 function renderInfobars() {
   const bars = state.infobars || [];
   const signature = JSON.stringify(bars);
@@ -531,14 +551,14 @@ function renderInfobars() {
       h(
         "div.infobar",
         { class: bar.kind || "info" },
-        icon(bar.kind === "danger" || bar.kind === "warn" ? "alert" : "info"),
-        h("span.text", { text: bar.text_key ? t(bar.text_key, bar.params) : bar.text || "" }),
+        icon(BAR_ICONS[bar.text_key] || (bar.kind === "danger" || bar.kind === "warn" ? "alert" : "info")),
+        h("span.text", { text: bar.text_key ? t(bar.text_key, barParams(bar.params)) : bar.text || "" }),
         h(
           "div.actions",
           (bar.actions || []).map((action) =>
             h("button.btn.small", {
               class: action.primary ? "primary" : "",
-              text: action.label_key ? t(action.label_key) : action.label || "",
+              text: action.label_key ? t(action.label_key, barParams(bar.params)) : action.label || "",
               onclick: () => send("infobar.action", { id: bar.id, action: action.id }),
             })
           )

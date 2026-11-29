@@ -144,6 +144,10 @@ fn valid_section(section: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
+/// The section of the settings that tells about the browser, where
+/// `velocity://about` leads.
+pub const ABOUT_SECTION: &str = "about";
+
 /// Parses a display URL (`velocity://page[/section][?query]`).
 /// Returns the page and its section (may be empty). The scheme is matched
 /// case-insensitively; anything unexpected yields `None`.
@@ -158,6 +162,10 @@ pub fn parse_display(url: &str) -> Option<(InternalPage, String)> {
     let page = InternalPage::from_slug(&slug.to_ascii_lowercase())?;
     if !valid_section(section) {
         return None;
+    }
+    // "About Velocity" is a section of the settings, as in other browsers.
+    if page == InternalPage::About {
+        return Some((InternalPage::Settings, ABOUT_SECTION.to_string()));
     }
     Some((page, section.to_string()))
 }
@@ -436,6 +444,22 @@ mod tests {
         assert_eq!(
             parse_display("velocity://proxy/?x=1"),
             Some((InternalPage::Proxy, String::new()))
+        );
+        // About Velocity is a section of the settings.
+        for about in [
+            "velocity://about",
+            "velocity://About/",
+            "velocity://about/x",
+        ] {
+            assert_eq!(
+                parse_display(about),
+                Some((InternalPage::Settings, "about".into())),
+                "{about}"
+            );
+        }
+        assert_eq!(
+            display_to_platform(WIN, "velocity://about").unwrap(),
+            "https://velocity-internal.localhost/pages/settings.html#about"
         );
         assert_eq!(parse_display("velocity://unknown"), None);
         assert_eq!(parse_display("velocity://settings/../x"), None);

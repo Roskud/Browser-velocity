@@ -100,6 +100,61 @@ pub fn package_address(reference: &Reference, engine_version: Option<&str>) -> u
     address
 }
 
+/// A download that is the package of an extension from the Chrome Web Store,
+/// as its pages start one when the user asks for an extension. Such a
+/// download is not saved as a file: the browser installs the extension the
+/// way it always does, fetching the package itself and showing what it asks
+/// for. The identifier is told when the download says which extension it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StorePackage {
+    pub id: Option<String>,
+}
+
+/// Recognises the download of a package from the store: `url` is where it
+/// comes from, `file_name` the name it would be saved under and `page_url`
+/// the page that started it. Packages are handed out at the address of
+/// [`package_address`] and at the addresses it redirects to; a `.crx` that a
+/// page of the store starts is one too. Anything else is an ordinary file.
+pub fn store_package(url: &str, file_name: &str, page_url: &str) -> Option<StorePackage> {
+    let address = url::Url::parse(url).ok()?;
+    let host = address.host_str().unwrap_or("").to_ascii_lowercase();
+    let https = address.scheme() == "https";
+    let from_store = https
+        && ((host == "clients2.google.com" && address.path().starts_with("/service/update2/crx"))
+            || (host == "clients2.googleusercontent.com" && address.path().starts_with("/crx/")));
+    let page = parse_reference(page_url).ok().map(|reference| reference.id);
+    let crx_name = file_name.to_ascii_lowercase().ends_with(".crx");
+    if !from_store && !(crx_name && page.is_some()) {
+        return None;
+    }
+    // "x=id%3D<id>%26installsource..." in the address of the package.
+    let asked = address
+        .query_pairs()
+        .filter(|(key, _)| key == "x")
+        .find_map(|(_, value)| {
+            url::form_urlencoded::parse(value.as_bytes())
+                .find(|(key, id)| key == "id" && is_valid_id(id))
+                .map(|(_, id)| id.into_owned())
+        });
+    // "<ID>_1_12_10_0.crx", the name the store gives a package.
+    let named = || {
+        let name = address
+            .path_segments()
+            .and_then(|mut segments| segments.next_back())
+            .filter(|segment| segment.to_ascii_lowercase().ends_with(".crx"))
+            .unwrap_or(file_name);
+        let id = name
+            .split(['_', '.'])
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        is_valid_id(&id).then_some(id)
+    };
+    Some(StorePackage {
+        id: asked.or_else(named).or(page),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -172,6 +227,76 @@ mod tests {
             assert!(package_address(&reference, odd)
                 .as_str()
                 .contains("prodversion=140.0.0.0&"));
+        }
+    }
+
+    #[test]
+    fn packages_the_store_hands_out_are_recognised() {
+        const VOT: &str = "dnioaagdjgpcokckfpokpndoblenmfcg";
+        let page = format!("https://chromewebstore.google.com/detail/vot/{VOT}");
+        let asked = package_address(&Reference { id: VOT.into() }, None);
+        // The address of the package, and the one it redirects to.
+        for (url, name) in [
+            (asked.as_str().to_string(), "download.crx".to_string()),
+            (
+                format!("https://clients2.googleusercontent.com/crx/blobs/ARGaeZKH_S8uDHn-w8i/{}_1_12_10_0.crx", VOT.to_uppercase()),
+                format!("{}_1_12_10_0.crx", VOT.to_uppercase()),
+            ),
+        ] {
+            for from in ["", page.as_str(), "https://example.com/"] {
+                assert_eq!(
+                    store_package(&url, &name, from),
+                    Some(StorePackage { id: Some(VOT.into()) }),
+                    "{url} from {from}"
+                );
+            }
+        }
+        // A package without a name that tells: the page that asked for it.
+        assert_eq!(
+            store_package(
+                "https://clients2.googleusercontent.com/crx/blobs/AbC/file.crx",
+                "file.crx",
+                &page
+            ),
+            Some(StorePackage {
+                id: Some(VOT.into())
+            })
+        );
+        assert_eq!(
+            store_package(
+                "https://clients2.googleusercontent.com/crx/blobs/AbC/file.crx",
+                "file.crx",
+                ""
+            ),
+            Some(StorePackage { id: None })
+        );
+        // A .crx started by a page of the store, wherever it comes from.
+        assert_eq!(
+            store_package(
+                &format!("https://cdn.example/{ID}_42113.crx"),
+                &format!("{ID}_42113.crx"),
+                &page
+            ),
+            Some(StorePackage {
+                id: Some(ID.into())
+            })
+        );
+        // Ordinary files stay downloads.
+        let (named_url, named_file) = (
+            format!("https://example.com/{VOT}_1.crx"),
+            format!("{VOT}_1.crx"),
+        );
+        for (url, name, from) in [
+            ("https://example.com/setup.exe", "setup.exe", page.as_str()),
+            ("https://example.com/x.crx", "x.crx", "https://example.com/"),
+            (named_url.as_str(), named_file.as_str(), ""),
+            ("http://clients2.google.com/service/update2/crx?x=id%3Ddnioaagdjgpcokckfpokpndoblenmfcg", "a.crx", ""),
+            ("https://clients2.google.com.evil.example/service/update2/crx", "a.crx", ""),
+            ("https://clients2.google.com/other", "a.crx", ""),
+            ("https://edge.microsoft.com/extensionwebstorebase/v1/crx?x=id%3Dodfafepnkmbhccpbejgmiehpchacaeak", "a.crx", ""),
+            ("not an address", "a.crx", page.as_str()),
+        ] {
+            assert_eq!(store_package(url, name, from), None, "{url} from {from}");
         }
     }
 }

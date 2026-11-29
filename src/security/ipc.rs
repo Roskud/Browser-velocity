@@ -205,6 +205,7 @@ const CAPABILITIES: &[(&str, &[Who])] = &[
     ),
     ("proxy.activate", &[Who::Overlay, Who::Page(P::Proxy)]),
     ("proxy.set_mode", &[Who::Overlay, Who::Page(P::Proxy)]),
+    ("proxy.site_route", &[Who::Overlay, Who::Page(P::Proxy)]),
     ("proxy.rotate_now", &[Who::Overlay, Who::Page(P::Proxy)]),
     ("proxy.test", &[Who::Overlay, Who::Page(P::Proxy)]),
     ("proxy.", &[Who::Page(P::Proxy)]),
@@ -228,6 +229,16 @@ const CAPABILITIES: &[(&str, &[Who])] = &[
     // --- import from another browser --------------------------------------
     ("migration.", &[Who::Page(P::Settings)]),
     // --- extensions -----------------------------------------------------------
+    // Settings shows the recommended extensions and switches them.
+    (
+        "extensions.list",
+        &[Who::Page(P::Extensions), Who::Page(P::Settings)],
+    ),
+    (
+        "extensions.set_enabled",
+        &[Who::Page(P::Extensions), Who::Page(P::Settings)],
+    ),
+    ("extensions.suggest", &[Who::Page(P::Settings)]),
     ("extensions.", &[Who::Page(P::Extensions)]),
     // --- error page ----------------------------------------------------------
     ("error.", &[Who::Page(P::Error)]),
@@ -460,6 +471,10 @@ mod tests {
                     "search.engines",
                     "migration.sources",
                     "migration.run",
+                    // The recommended extension, found and switched here.
+                    "extensions.list",
+                    "extensions.set_enabled",
+                    "extensions.suggest",
                 ],
                 &[
                     "proxy.add",
@@ -467,7 +482,10 @@ mod tests {
                     "profiles.delete",
                     "downloads.open",
                     "extensions.install",
-                    "extensions.list",
+                    "extensions.fetch",
+                    "extensions.remove",
+                    "extensions.upload_begin",
+                    "extensions.take_offer",
                 ],
             ),
             (
@@ -506,6 +524,7 @@ mod tests {
                     "extensions.fetch",
                     "extensions.remove",
                     "extensions.open",
+                    "extensions.take_offer",
                     "app.restart",
                     "tabs.open",
                 ],

@@ -1,7 +1,8 @@
 // velocity://settings
 import { call, on, send } from "../lib/bridge.js";
-import { h, mount } from "../lib/dom.js";
-import { t } from "../lib/i18n.js";
+import { debounce, h, icon, mount } from "../lib/dom.js";
+import { t, has, lang } from "../lib/i18n.js";
+import { VOT } from "../lib/recommended.js";
 import {
   initPage,
   sidebar,
@@ -20,9 +21,10 @@ import {
 
 const info = await initPage("page.settings");
 
-const SECTIONS = ["general", "appearance", "tabs", "downloads", "privacy", "import", "advanced"];
+const SECTIONS = ["general", "appearance", "tabs", "downloads", "privacy", "extensions", "import", "advanced", "about"];
 let current = SECTIONS.includes(info.section) ? info.section : "general";
 let data = null;
+let query = "";
 
 const main = h("div.content");
 const nav = sidebar(
@@ -33,24 +35,70 @@ const nav = sidebar(
     { id: "tabs", icon: "tab", label: t("set.nav.tabs") },
     { id: "downloads", icon: "download", label: t("set.nav.downloads") },
     { id: "privacy", icon: "shield", label: t("set.nav.privacy") },
+    { id: "extensions", icon: "plug", label: t("set.nav.extensions") },
     { id: "import", icon: "upload", label: t("set.nav.import") },
     { id: "advanced", icon: "code", label: t("set.nav.advanced") },
+    "-",
+    { id: "about", icon: "zap", label: t("set.nav.about") },
   ],
   current,
-  (id) => {
-    current = id;
+  (id) => showSection(id)
+);
+
+const searchInput = h("input.input", {
+  type: "search",
+  spellcheck: false,
+  placeholder: t("set.search_placeholder"),
+  attrs: { "aria-label": t("set.search_placeholder"), "data-action": "search" },
+});
+const runSearch = debounce(() => {
+  const next = searchInput.value.trim();
+  if (next === query) return;
+  query = next;
+  render();
+}, 120);
+searchInput.addEventListener("input", runSearch);
+searchInput.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && searchInput.value) {
+    event.preventDefault();
+    searchInput.value = "";
+    query = "";
     render();
   }
-);
-mount(document.getElementById("app"), nav.node, h("div.main", main));
+});
 
-async function set(key, value) {
+const scroller = h("div.main", h("div.settings-bar", h("div.search-box.settings-search", icon("search"), searchInput)), main);
+mount(document.getElementById("app"), nav.node, scroller);
+
+function showSection(id) {
+  current = id;
+  nav.select(id);
+  if (query) {
+    searchInput.value = "";
+    query = "";
+  }
+  render();
+  scroller.scrollTop = 0;
+}
+
+/** Saves a setting; says in words what was wrong if it was not taken. */
+async function save(key, value) {
   try {
     const result = await call("settings.set", { key, value });
     if (result && result.restart_required) toast(t("set.restart_needed"));
+    return true;
   } catch (error) {
-    showError(error);
+    if (error && error.code === "setting_invalid") {
+      toast(has(`set.invalid.${key}`) ? t(`set.invalid.${key}`) : t("error.setting_invalid"), "danger");
+    } else {
+      showError(error);
+    }
+    return false;
   }
+}
+
+async function set(key, value) {
+  await save(key, value);
   await reload();
 }
 
@@ -62,7 +110,7 @@ const choice = (key, options) => select(options, value(key), (chosen) => set(key
 function text(key, placeholder, type) {
   const input = h("input.input.wide", { type: type || "text", value: value(key), placeholder: placeholder || "", spellcheck: false });
   const commit = () => {
-    if (input.value !== value(key)) set(key, input.value.trim());
+    if (input.value.trim() !== value(key)) set(key, input.value.trim());
   };
   input.addEventListener("change", commit);
   input.addEventListener("keydown", (event) => {
@@ -78,7 +126,27 @@ function minutes(key) {
     input.value = number;
     set(key, number);
   });
-  return [input, h("span.unit", { text: t("unit.min") })];
+  return h("div.with-unit", input, h("span.unit", { text: t("unit.min") }));
+}
+
+/** Words that find a row in the search besides the ones it shows. */
+function keywords(node, words) {
+  node.dataset.keywords = words;
+  return node;
+}
+
+/** A row that opens another page of the browser. */
+function linkRow(label, description, url, words) {
+  const node = h(
+    "div.row.clickable.link-row",
+    { attrs: { role: "link", tabindex: "0" }, onclick: (event) => openUrl(url, event) },
+    h("div.text", h("div.label", { text: label }), description ? h("div.desc", { text: description }) : null),
+    h("div.control", icon(url.startsWith("velocity://") ? "chevron-right" : "external"))
+  );
+  node.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") openUrl(url, event);
+  });
+  return words ? keywords(node, words) : node;
 }
 
 // ---- Import from another browser ---------------------------------------------
@@ -277,17 +345,154 @@ function importView() {
   ];
 }
 
-// ---- Updates -----------------------------------------------------------------
+// ---- Search engine -------------------------------------------------------------
 //
-// The host checks GitHub for a newer release. The result is shown here; the
-// user can check on demand, turn the notices off, and (on Windows) install.
+// "Custom" needs an address before it can be chosen: picking it shows the
+// field, and the choice is saved together with a valid address.
+
+const customSearch = { draft: false, problem: null };
+
+function customUrlProblem(url) {
+  if (!url) return "set.search.custom_url.empty";
+  if (!/^https?:\/\//i.test(url)) return "set.search.custom_url.scheme";
+  if (!url.includes("%s")) return "set.search.custom_url.no_query";
+  try {
+    new URL(url.replace(/%s/g, "q"));
+  } catch {
+    return "set.search.custom_url.bad";
+  }
+  return null;
+}
+
+function searchEngineRows() {
+  const custom = customSearch.draft || value("search_engine") === "custom";
+  const engines = [...data.search_engines.map((engine) => [engine.id, engine.name]), ["custom", t("set.search.custom")]];
+  const rows = [
+    row(
+      t("set.search.engine"),
+      t("set.search.engine.desc"),
+      select(engines, custom ? "custom" : value("search_engine"), (chosen) => {
+        customSearch.problem = null;
+        if (chosen === "custom" && !value("custom_search_url")) {
+          customSearch.draft = true;
+          render();
+          const field = main.querySelector('[data-field="custom-search"]');
+          if (field) field.focus();
+          return;
+        }
+        customSearch.draft = false;
+        set("search_engine", chosen);
+      })
+    ),
+  ];
+  if (custom) {
+    const input = h("input.input.wide", {
+      type: "url",
+      value: value("custom_search_url"),
+      placeholder: "https://www.google.com/search?q=%s",
+      spellcheck: false,
+      attrs: { "data-field": "custom-search" },
+    });
+    const apply = async () => {
+      const url = input.value.trim();
+      customSearch.problem = customUrlProblem(url);
+      if (customSearch.problem) {
+        render();
+        return;
+      }
+      const saved = (url === value("custom_search_url") || (await save("custom_search_url", url))) && (value("search_engine") === "custom" || (await save("search_engine", "custom")));
+      if (saved) customSearch.draft = false;
+      await reload();
+      if (saved) toast(t("set.search.custom_saved"), "ok");
+    };
+    input.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") apply();
+    });
+    rows.push(
+      h(
+        "div.row.stack.sub",
+        h("div.text", h("div.label", { text: t("set.search.custom_url") }), h("div.desc", { text: t("set.search.custom_url.desc") })),
+        h("div.inline-form", input, h("button.btn.primary", { text: t("common.save"), attrs: { "data-action": "save-custom-search" }, onclick: apply })),
+        customSearch.problem ? h("div.field-error", { text: t(customSearch.problem) }) : null
+      )
+    );
+  }
+  return rows;
+}
+
+// ---- Translation of pages -------------------------------------------------------
+
+const TRANSLATE_LANGUAGES = ["ru", "en", "uk", "be", "kk", "de", "fr", "es", "it", "pt", "pl", "tr", "zh", "ja", "ko", "ar"];
+
+function languageName(code) {
+  try {
+    const name = new Intl.DisplayNames([lang], { type: "language" }).of(code) || code;
+    return name.charAt(0).toLocaleUpperCase(lang) + name.slice(1);
+  } catch {
+    return code;
+  }
+}
+
+function translationRows() {
+  const target = value("translate_target");
+  const languages = TRANSLATE_LANGUAGES.includes(target) || !target ? TRANSLATE_LANGUAGES : [target, ...TRANSLATE_LANGUAGES];
+  const rows = [
+    keywords(row(t("set.translate.offer"), t("set.translate.offer.desc"), bool("translate_offer")), t("set.translate.keywords")),
+    keywords(
+      row(
+        t("set.translate.target"),
+        "",
+        choice("translate_target", [["", t("set.translate.target.auto", { name: languageName(data.translate_system) })], ...languages.map((code) => [code, languageName(code)])])
+      ),
+      t("set.translate.keywords")
+    ),
+  ];
+  const never = value("translate_never") || [];
+  if (never.length) {
+    rows.push(
+      keywords(
+        h(
+          "div.row.stack",
+          h("div.text", h("div.label", { text: t("set.translate.never") })),
+          h(
+            "div.chips",
+            never.map((code) =>
+              h(
+                "span.chip",
+                h("span", { text: languageName(code) }),
+                h(
+                  "button.icon-btn",
+                  {
+                    title: t("set.translate.never.remove", { name: languageName(code) }),
+                    attrs: { "data-lang": code },
+                    onclick: () => set("translate_never", never.filter((other) => other !== code)),
+                  },
+                  icon("close")
+                )
+              )
+            )
+          )
+        ),
+        t("set.translate.keywords")
+      )
+    );
+  }
+  return rows;
+}
+
+// ---- Updates and the browser itself ------------------------------------------
+//
+// The host checks GitHub for a newer release. The result is shown in "About
+// Velocity", as in other browsers: the user can check on demand, turn the
+// notices off and (on Windows) install.
 
 const updater = { status: null, checking: false, installing: false, failure: null };
+let appInfo = null;
 
 async function loadUpdate() {
   try {
     updater.status = await call("update.state");
-  } catch (error) {
+  } catch {
     updater.status = null;
   }
 }
@@ -322,41 +527,190 @@ async function installUpdate() {
   }
 }
 
-function updateFailureText(error) {
-  const key = error && error.code ? `error.${error.code}` : "";
-  return key && t(key) !== key ? t(key) : (error && error.message) || String(error);
+const REPO = "https://github.com/Roskud/Browser-velocity";
+
+function updateStatus() {
+  const s = updater.status || {};
+  if (updater.installing) return ["busy", h("span.spinner"), t("about.update.installing")];
+  if (updater.checking) return ["busy", h("span.spinner"), t("about.update.checking")];
+  if (updater.failure) return ["warn", icon("alert"), t("about.update.failed")];
+  if (s.newer) return ["new", icon("download"), t("about.update.available", { version: s.latest || "" })];
+  if (s.latest) return ["ok", icon("check"), t("about.update.latest")];
+  return ["", icon("info"), t("about.update.unknown")];
 }
 
-function updateSection() {
-  const s = updater.status || { current: "", newer: false };
-  const body = [h("div.group", row(t("set.update.current"), "", h("span.mono", { text: s.current || "–" })))];
-  if (updater.checking) {
-    body.push(h("p.section-note.update-checking", h("span.spinner"), h("span", { text: " " + t("set.update.checking") })));
-  } else if (updater.failure) {
-    body.push(notice("warn", t("set.update.failed", { reason: updateFailureText(updater.failure) })));
-  } else if (s.newer) {
-    const actions = [];
-    if (s.installable) {
-      actions.push(
-        h("button.btn.primary", {
-          disabled: updater.installing,
-          text: updater.installing ? t("set.update.installing") : t("set.update.install"),
-          onclick: () => installUpdate(),
-        })
-      );
-    }
-    actions.push(h("button.linkish", { text: t("set.update.notes"), onclick: (event) => openUrl(s.url, event) }));
-    body.push(notice("info", t("set.update.available", { version: s.latest || "" }), h("div.update-actions", ...actions)));
-  } else if (s.latest) {
-    body.push(h("p.section-note", { text: t("set.update.up_to_date") }));
-  }
-  body.push(h("div.group", row(t("set.update.notify"), t("set.update.notify.desc"), bool("update_notifications_enabled"))));
-  body.push(h("button.btn", { disabled: updater.checking, attrs: { "data-action": "check-update" }, text: t("set.update.check"), onclick: () => checkUpdate() }));
-  return section(t("set.update"), ...body);
+function versionLine() {
+  const build = appInfo ? appInfo.build : "release";
+  const arch = appInfo ? appInfo.target : "";
+  const bits = has(`about.arch.${arch}`) ? t(`about.arch.${arch}`) : arch;
+  return t("about.version_line", {
+    version: (appInfo && appInfo.version) || info.version,
+    build: t(build === "debug" ? "about.build.debug" : "about.build.release"),
+    bits,
+  }).replace(/,\s*$/, "");
 }
+
+function aboutView() {
+  const s = updater.status || {};
+  const [kind, mark, words] = updateStatus();
+  const actions = [];
+  if (s.newer && s.installable && !updater.checking) {
+    actions.push(
+      h("button.btn.primary", {
+        disabled: updater.installing,
+        attrs: { "data-action": "install-update" },
+        text: t("about.update.install"),
+        onclick: () => installUpdate(),
+      })
+    );
+  }
+  if (s.newer && s.url) {
+    actions.push(h("button.btn", { text: t("about.update.notes"), onclick: (event) => openUrl(s.url, event) }));
+  }
+  if (!s.newer || updater.failure) {
+    actions.push(
+      h("button.btn", {
+        disabled: updater.checking || updater.installing,
+        attrs: { "data-action": "check-update" },
+        text: t("about.update.check"),
+        onclick: () => checkUpdate(),
+      })
+    );
+  }
+  const hero = keywords(
+    h(
+      "div.row.about-hero",
+      h("div.about-logo", icon("zap")),
+      h(
+        "div.text",
+        h("div.about-name", { text: (appInfo && appInfo.name) || "Velocity Browser" }),
+        h("div.about-status", { class: kind }, mark, h("span", { text: words })),
+        updater.failure ? h("div.desc", { text: failureText(updater.failure) }) : null,
+        h("div.desc.about-version", { text: versionLine() }),
+        appInfo && appInfo.engine_version ? h("div.desc.about-version", { text: t("about.engine_line", { version: appInfo.engine_version }) }) : null
+      ),
+      h("div.control.about-actions", actions)
+    ),
+    t("about.keywords")
+  );
+  const network = appInfo && has(`about.network.${appInfo.network}`) ? t(`about.network.${appInfo.network}`) : "";
+  const fact = (label, text) => h("div.row.detail", h("div.text", h("div.label", { text: label })), h("div.fact-value.selectable", { text: text || "—" }));
+  return [
+    appInfo && appInfo.restart_pending ? notice("warn", t("set.restart_pending"), h("button.btn.primary", { text: t("common.restart_now"), onclick: () => send("app.restart") })) : null,
+    section(
+      "",
+      h(
+        "div.group",
+        hero,
+        keywords(row(t("set.update.notify"), t("set.update.notify.desc"), bool("update_notifications_enabled")), t("about.keywords")),
+        linkRow(t("about.help"), "", `${REPO}#readme`, t("about.help.keywords")),
+        linkRow(t("about.report"), "", `${REPO}/issues`, t("about.help.keywords"))
+      )
+    ),
+    section(
+      "",
+      h(
+        "div.group",
+        h(
+          "div.row.about-legal",
+          h(
+            "div.text",
+            h("div.label", { text: (appInfo && appInfo.name) || "Velocity Browser" }),
+            h("div.desc", { text: t("about.legal.text") })
+          )
+        ),
+        linkRow(t("about.licenses"), "", `${REPO}/blob/v${info.version}/THIRD-PARTY-NOTICES.md`, t("about.licenses.keywords"))
+      )
+    ),
+    appInfo
+      ? section(
+          t("about.details"),
+          h(
+            "div.group",
+            fact(t("about.os"), appInfo.os),
+            fact(t("about.profile.name"), appInfo.profile && appInfo.profile.name),
+            fact(t("about.profile.dir"), appInfo.profile_dir),
+            fact(t("about.data_dir"), appInfo.data_dir),
+            fact(t("about.network"), network),
+            fact(t("about.vault"), t(appInfo.vault_persistent ? "about.vault.dpapi" : "about.vault.session"))
+          )
+        )
+      : null,
+  ];
+}
+
+// ---- Extensions ------------------------------------------------------------------
+//
+// The recommended extension can be found, installed and switched here; the
+// page of extensions does the installing, with its usual checks and question.
+
+const extensions = { list: null, failure: false };
+
+async function loadExtensions() {
+  try {
+    extensions.list = await call("extensions.list");
+    extensions.failure = false;
+  } catch {
+    extensions.list = null;
+    extensions.failure = true;
+  }
+}
+
+function votControl() {
+  const list = extensions.list;
+  if (!list) return h("span.muted", { text: extensions.failure ? t("set.ext.unavailable") : t("common.loading") });
+  const installed = (list.extensions || []).find((extension) => extension.id === VOT.id);
+  if (installed) {
+    return toggle(installed.enabled, async (enabled) => {
+      try {
+        const answer = await call("extensions.set_enabled", { id: VOT.id, enabled });
+        if (answer && answer.extensions) extensions.list = answer;
+        if (answer && answer.restart_needed) toast(t("ext.restart"));
+      } catch (error) {
+        showError(error);
+        await loadExtensions();
+      }
+      render();
+    });
+  }
+  return h("button.btn", {
+    disabled: !list.supported || !!list.held,
+    title: list.supported ? "" : t("ext.unsupported"),
+    attrs: { "data-action": "install-vot" },
+    text: t("ext.recommended.install"),
+    onclick: () => send("extensions.suggest", { id: VOT.id }),
+  });
+}
+
+function extensionsView() {
+  if (extensions.list === null && !extensions.failure) loadExtensions().then(render);
+  const count = extensions.list ? (extensions.list.extensions || []).length : null;
+  return [
+    section(
+      t("set.ext.translation"),
+      h("div.group", keywords(row(t("set.ext.vot"), t("ext.recommended.vot"), votControl()), t("set.ext.vot.keywords")))
+    ),
+    section(
+      t("set.nav.extensions"),
+      h(
+        "div.group",
+        linkRow(
+          t("set.ext.manage"),
+          count === null ? t("set.ext.manage.desc") : t("set.ext.manage.count", { n: count }),
+          "velocity://extensions",
+          t("set.ext.manage.keywords")
+        )
+      )
+    ),
+  ];
+}
+
+// ---- The sections ----------------------------------------------------------------
 
 const views = {
   import: importView,
+  about: aboutView,
+  extensions: extensionsView,
   general: () => [
     section(
       t("set.startup"),
@@ -371,24 +725,11 @@ const views = {
             ["homepage", t("set.startup.homepage")],
           ])
         ),
-        row(t("set.homepage"), t("set.homepage.desc"), text("homepage", "velocity://newtab"), "stack"),
+        row(t("set.homepage"), t("set.homepage.desc"), text("homepage", "https://", "url"), "stack"),
         row(t("set.home_button"), "", bool("show_home_button"))
       )
     ),
-    section(
-      t("set.search"),
-      h(
-        "div.group",
-        row(
-          t("set.search.engine"),
-          t("set.search.engine.desc"),
-          choice("search_engine", [...data.search_engines.map((engine) => [engine.id, engine.name]), ["custom", t("set.search.custom")]])
-        ),
-        value("search_engine") === "custom"
-          ? row(t("set.search.custom_url"), t("set.search.custom_url.desc"), text("custom_search_url", "https://example.com/search?q=%s", "url"), "stack sub")
-          : null
-      )
-    ),
+    section(t("set.search"), h("div.group", searchEngineRows())),
     section(
       t("set.language"),
       h(
@@ -397,10 +738,10 @@ const views = {
           t("set.language.ui"),
           t("set.language.desc"),
           choice("language", data.languages.map((code) => [code, t(`set.language.${code}`)]))
-        )
+        ),
+        translationRows()
       )
     ),
-    updateSection(),
   ],
   appearance: () => [
     section(
@@ -428,7 +769,7 @@ const views = {
             data.accents.map((accent) =>
               h("button.swatch", {
                 class: accent === value("accent") ? "active" : "",
-                title: accent,
+                title: has(`set.accent.${accent}`) ? t(`set.accent.${accent}`) : accent,
                 dataset: { accent },
                 onclick: () => set("accent", accent),
               })
@@ -469,15 +810,14 @@ const views = {
     ),
     section(
       t("set.memory"),
-      h("p.section-note", { text: t("set.memory.note") }),
       h(
         "div.group",
         row(t("set.memory.sleep"), t("set.memory.sleep.desc"), minutes("tab_sleep_minutes")),
         row(t("set.memory.discard"), t("set.memory.discard.desc"), minutes("tab_discard_minutes")),
         row(t("set.memory.preload"), t("set.memory.preload.desc"), bool("preload_new_tab")),
-        row(t("set.hw"), t("set.hw.desc"), bool("hardware_acceleration"))
-      ),
-      h("button.linkish", { text: t("set.open_performance"), onclick: (event) => openUrl("velocity://performance", event) })
+        row(t("set.hw"), t("set.hw.desc"), bool("hardware_acceleration")),
+        linkRow(t("page.performance"), t("set.open_performance.desc"), "velocity://performance", t("set.performance.keywords"))
+      )
     ),
   ],
   downloads: () => [
@@ -485,14 +825,18 @@ const views = {
       t("set.downloads"),
       h(
         "div.group",
-        row(t("set.downloads.dir"), t("set.downloads.dir.desc", { dir: data.download_dir }), text("download_dir", data.download_dir), "stack"),
+        h(
+          "div.row.stack",
+          h("div.text", h("div.label", { text: t("set.downloads.dir") }), h("div.desc", { text: t("set.downloads.dir.desc") })),
+          h(
+            "div.inline-form",
+            text("download_dir", data.download_dir),
+            h("button.btn", { attrs: { "data-action": "open-folder" }, text: t("dl.open_folder"), onclick: () => call("downloads.open_dir").catch(showError) })
+          )
+        ),
         row(t("set.downloads.ask"), "", bool("ask_download_location")),
-        row(t("set.downloads.notify"), t("set.downloads.notify.desc"), bool("notify_on_download_start"))
-      ),
-      h(
-        "div.row-buttons",
-        h("button.btn", { attrs: { "data-action": "open-folder" }, text: t("dl.open_folder"), onclick: () => call("downloads.open_dir").catch(showError) }),
-        h("button.linkish", { text: t("set.open_downloads"), onclick: (event) => openUrl("velocity://downloads", event) })
+        row(t("set.downloads.notify"), "", bool("notify_on_download_start")),
+        linkRow(t("set.open_downloads"), "", "velocity://downloads")
       )
     ),
   ],
@@ -534,7 +878,7 @@ const views = {
               ["disable_non_proxied_udp", t("set.webrtc.proxied")],
             ])
           ),
-          row(t("set.notifications"), t("set.notifications.desc"), bool("block_notification_requests"))
+          row(t("set.notifications"), "", bool("block_notification_requests"))
         )
       ),
       section(
@@ -543,10 +887,16 @@ const views = {
       ),
       section(
         t("set.clear"),
-        h("p.section-note", { text: t("set.clear.note") }),
-        h("div.group", h("div.row.stack", h("div.checklist", ["history", "downloads", "cookies", "cache"].map(clearBox))))
+        h(
+          "div.group",
+          h(
+            "div.row.stack",
+            h("div.text", h("div.label", { text: t("set.clear.label") }), h("div.desc", { text: t("set.clear.note") })),
+            h("div.checklist", ["history", "downloads", "cookies", "cache"].map(clearBox))
+          ),
+          linkRow(t("page.privacy"), t("set.open_privacy.desc"), "velocity://privacy", t("set.privacy.keywords"))
+        )
       ),
-      h("button.linkish", { text: t("set.open_privacy"), onclick: (event) => openUrl("velocity://privacy", event) }),
     ];
   },
   advanced: () => [
@@ -589,19 +939,112 @@ const views = {
   ],
 };
 
+// ---- Search ------------------------------------------------------------------------
+//
+// Every section is built and only the rows that mention what was typed are
+// kept, with the words marked. Pages of their own (the proxy manager, data
+// import...) are found by a row that leads there.
+
+const SEARCHED = ["general", "appearance", "tabs", "downloads", "privacy", "extensions", "advanced", "about"];
+
+const ELSEWHERE = [
+  { label: "page.proxy", desc: "set.find.proxy", url: "velocity://proxy", words: "set.find.proxy.keywords" },
+  { label: "set.nav.import", desc: "set.find.import", section: "import", words: "set.find.import.keywords" },
+  { label: "page.bookmarks", desc: "", url: "velocity://bookmarks", words: "set.find.bookmarks.keywords" },
+  { label: "page.history", desc: "", url: "velocity://history", words: "set.find.history.keywords" },
+  { label: "page.profiles", desc: "", url: "velocity://profiles", words: "set.find.profiles.keywords" },
+];
+
+const fold = (text) => String(text || "").toLocaleLowerCase().replace(/ё/g, "е");
+
+/** Marks each place `needle` occurs in the text of `node`. */
+function highlight(node, needle) {
+  const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+  const texts = [];
+  while (walker.nextNode()) texts.push(walker.currentNode);
+  for (const textNode of texts) {
+    const source = textNode.nodeValue;
+    const folded = fold(source);
+    let at = folded.indexOf(needle);
+    if (at < 0) continue;
+    const parts = [];
+    let from = 0;
+    while (at >= 0) {
+      if (at > from) parts.push(document.createTextNode(source.slice(from, at)));
+      parts.push(h("mark.found", { text: source.slice(at, at + needle.length) }));
+      from = at + needle.length;
+      at = folded.indexOf(needle, from);
+    }
+    if (from < source.length) parts.push(document.createTextNode(source.slice(from)));
+    textNode.replaceWith(...parts);
+  }
+}
+
+/** The section with only its rows that match, or null if none does. */
+function filterSection(node, needle) {
+  const title = node.querySelector(":scope > h2");
+  const titleHit = !!title && fold(title.textContent).includes(needle);
+  let found = 0;
+  for (const item of [...node.querySelectorAll(".row")]) {
+    const words = fold(item.textContent + " " + (item.dataset.keywords || ""));
+    if (titleHit || words.includes(needle)) {
+      found += 1;
+      for (const part of item.querySelectorAll(".label, .desc, .about-name, .check-row span")) highlight(part, needle);
+    } else {
+      item.remove();
+    }
+  }
+  if (!found) return null;
+  // Notes and stray controls belong to rows that are gone.
+  for (const child of [...node.children]) {
+    if (child === title) continue;
+    if (!child.querySelector(".row") && !child.classList.contains("row")) child.remove();
+  }
+  if (title) highlight(title, needle);
+  return node;
+}
+
+function searchView() {
+  const needle = fold(query);
+  const found = [];
+  for (const id of SEARCHED) {
+    const nodes = [views[id]()].flat(4).filter((node) => node instanceof Element && node.matches("section.section"));
+    const kept = nodes.map((node) => filterSection(node, needle)).filter(Boolean);
+    if (!kept.length) continue;
+    found.push(h("div.search-origin", h("button.linkish", { text: t(`set.nav.${id}`), onclick: () => showSection(id) })), kept);
+  }
+  const elsewhere = ELSEWHERE.filter((item) => fold(`${t(item.label)} ${item.desc ? t(item.desc) : ""} ${t(item.words)}`).includes(needle));
+  if (elsewhere.length) {
+    const rows = elsewhere.map((item) => {
+      const node = item.url
+        ? linkRow(t(item.label), item.desc ? t(item.desc) : "", item.url)
+        : h(
+            "div.row.clickable.link-row",
+            { onclick: () => showSection(item.section) },
+            h("div.text", h("div.label", { text: t(item.label) }), item.desc ? h("div.desc", { text: t(item.desc) }) : null),
+            h("div.control", icon("chevron-right"))
+          );
+      for (const part of node.querySelectorAll(".label, .desc")) highlight(part, needle);
+      return node;
+    });
+    found.push(h("div.search-origin", h("span", { text: t("set.find.elsewhere") })), section("", h("div.group", rows)));
+  }
+  if (!found.length) return emptyState("search", t("set.find.none", { query }), t("set.find.none.hint"));
+  return found;
+}
+
 function render() {
   if (!data) return;
+  const searching = query.length > 0;
+  nav.select(searching ? null : current);
+  document.body.classList.toggle("searching", searching);
   mount(
     main,
-    h("div.page-header", h("h1", { text: t(`set.nav.${current}`) })),
-    data.restart_pending
-      ? notice(
-          "warn",
-          t("set.restart_pending"),
-          h("button.btn.primary", { text: t("common.restart_now"), onclick: () => send("app.restart") })
-        )
+    h("div.page-header", h("h1", { text: searching ? t("set.find.title") : t(`set.nav.${current}`) })),
+    !searching && data.restart_pending && current !== "about"
+      ? notice("warn", t("set.restart_pending"), h("button.btn.primary", { text: t("common.restart_now"), onclick: () => send("app.restart") }))
       : null,
-    views[current]()
+    searching ? searchView() : views[current]()
   );
 }
 
@@ -619,5 +1062,16 @@ on("update.changed", async () => {
   await loadUpdate();
   render();
 });
+on("extensions.changed", async () => {
+  if (extensions.list === null) return;
+  await loadExtensions();
+  render();
+});
+
+try {
+  appInfo = await call("app.info");
+} catch {
+  appInfo = null;
+}
 await loadUpdate();
 await reload();

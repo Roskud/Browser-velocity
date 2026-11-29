@@ -57,6 +57,8 @@ pub enum Command {
     OpenExtensions,
     OpenAbout,
     ClearBrowsingData,
+    /// Open the page of the active tab translated into the user's language.
+    TranslatePage,
     // Proxy
     ProxySwitcher,
     RotateProxy,
@@ -110,6 +112,7 @@ const NAMED: &[(Command, &str)] = &[
     (Command::OpenExtensions, "open_extensions"),
     (Command::OpenAbout, "open_about"),
     (Command::ClearBrowsingData, "clear_browsing_data"),
+    (Command::TranslatePage, "translate_page"),
     (Command::ProxySwitcher, "proxy_switcher"),
     (Command::RotateProxy, "rotate_proxy"),
     (Command::Escape, "escape"),

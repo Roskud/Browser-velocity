@@ -239,6 +239,33 @@ test("a recommended extension installs from the store in one click", async ({ pa
   expect(errors).toEqual([]);
 });
 
+test("an extension a store page asked for is offered like any other", async ({ page }) => {
+  // The page was opened for it: the offer is taken once, at the start.
+  const errors = await open(page, { "extensions.take_offer": { id: "dnioaagdjgpcokckfpokpndoblenmfcg" } });
+  await expect.poll(() => last(page, "extensions.fetch")).toEqual({ text: "dnioaagdjgpcokckfpokpndoblenmfcg" });
+  await expect(page.locator(".dialog")).toContainText("Dark Reader");
+  await page.locator(".dialog").getByRole("button", { name: "Cancel" }).click();
+  expect(await count(page, "extensions.install")).toBe(0);
+  expect(await count(page, "extensions.take_offer")).toBe(1);
+
+  // The page was already open: the host says there is an offer to take.
+  await page.evaluate(() => {
+    window.__mock.fixtures["extensions.take_offer"] = { id: "ddkjiahejlhfcafbddmgiahcphecmpfh" };
+    window.__mock.emit("extensions.offer", null);
+  });
+  await expect.poll(() => last(page, "extensions.fetch")).toEqual({ text: "ddkjiahejlhfcafbddmgiahcphecmpfh" });
+  await expect(page.locator(".dialog")).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
+test("with no offer waiting, opening the page fetches nothing", async ({ page }) => {
+  const errors = await open(page);
+  await expect.poll(() => count(page, "extensions.take_offer")).toBe(1);
+  expect(await count(page, "extensions.fetch")).toBe(0);
+  await expect(page.locator(".dialog")).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
 test("a recommended extension that is already installed is not offered again", async ({ page }) => {
   const list = clone(extensionList);
   list.extensions[0].id = "dnioaagdjgpcokckfpokpndoblenmfcg";

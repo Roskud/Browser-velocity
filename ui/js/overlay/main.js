@@ -185,6 +185,7 @@ const views = {
       { icon: "plug", label: t("menu.extensions"), command: "open_extensions" },
       "-",
       { icon: "search", label: t("menu.find"), hint: mod + "F", command: "find" },
+      { icon: "globe", label: t("menu.translate"), command: "translate_page", disabled: !data.web_page },
       { icon: "printer", label: t("menu.print"), hint: mod + "P", command: "print" },
       { icon: "code", label: t("menu.devtools"), hint: "F12", command: "devtools", disabled: !data.devtools },
       { icon: "trash", label: t("menu.clear_data"), hint: mod + "Shift+Del", command: "clear_browsing_data" },
@@ -506,6 +507,68 @@ const views = {
         option(proxy.name, state.mode === "fixed" && state.active_id === proxy.id, meta, () => apply("proxy.activate", { id: proxy.id }), dot)
       );
     }
+    // The site in the active tab: sent through a proxy by a rule of its own
+    // in one click, or taken back out of the rules.
+    const siteBlock = (() => {
+      const site = state.site;
+      if (!site || site.bound) return null;
+      const usable = all.filter((proxy) => proxy.enabled !== false);
+      const head = h("div.proxy-site-head", icon("globe"), h("span.proxy-site-name", { text: site.site, title: site.host }));
+      if (!site.rules_apply) {
+        return h("div.proxy-site", head, h("div.bubble-note", { text: t("proxy.site.not_in_mode") }));
+      }
+      const rule = site.rule;
+      if (rule) {
+        const via = all.find((proxy) => proxy.id === rule.proxy_id);
+        const words =
+          rule.action === "proxy"
+            ? t("proxy.site.rule_proxy", { name: via ? via.name : "—" })
+            : rule.action === "direct"
+              ? t("proxy.site.rule_direct")
+              : t("proxy.site.rule_block");
+        return h(
+          "div.proxy-site",
+          head,
+          h(
+            "div.proxy-site-row",
+            h("span.grow.bubble-note", { text: rule.own ? words : `${words} (${rule.pattern})` }),
+            rule.own
+              ? h("button.btn.small", {
+                  attrs: { "data-action": "site-clear" },
+                  text: t("proxy.site.remove"),
+                  onclick: () => apply("proxy.site_route", { site: site.site }),
+                })
+              : null
+          )
+        );
+      }
+      if (!usable.length) {
+        return h("div.proxy-site", head, h("div.bubble-note", { text: t("proxy.site.no_proxies") }));
+      }
+      const preferred = usable.find((proxy) => proxy.id === state.current_id) || usable[0];
+      const chooser =
+        usable.length > 1
+          ? h(
+              "select.select.small",
+              { attrs: { "aria-label": t("proxy.site.choose") } },
+              usable.map((proxy) => h("option", { value: String(proxy.id), selected: proxy.id === preferred.id, text: proxy.name }))
+            )
+          : null;
+      return h(
+        "div.proxy-site",
+        head,
+        h("div.bubble-note", { text: chooser ? t("proxy.site.via") : t("proxy.site.via_one", { name: preferred.name }) }),
+        h(
+          "div.proxy-site-row",
+          chooser || h("span.grow"),
+          h("button.btn.small.primary", {
+            attrs: { "data-action": "site-proxy" },
+            text: t("proxy.site.add"),
+            onclick: () => apply("proxy.site_route", { site: site.site, proxy_id: chooser ? Number(chooser.value) : preferred.id }),
+          })
+        )
+      );
+    })();
     return h(
       "div.bubble.wide",
       h("div.bubble-title", icon("proxy"), t("proxy.title")),
@@ -515,11 +578,12 @@ const views = {
         h(
           "div.grow",
           h("div.name", { text: state.label || t(state.mode === "direct" ? "proxy.direct" : "proxy.title") }),
-          h("div.bubble-note", { text: detail })
-        ),
-        state.kill_switch ? h("span.badge.accent", { text: t("proxy.kill_switch_short") }) : null
+          detail ? h("div.bubble-note", { text: detail }) : null,
+          state.kill_switch ? h("div.proxy-flag", { title: t("proxy.kill_switch_tip") }, icon("lock"), h("span", { text: t("proxy.kill_switch_short") })) : null
+        )
       ),
       pageNote ? h("div.bubble-note.proxy-page", { text: pageNote }) : null,
+      siteBlock,
       h("div.proxy-list", rows),
       all.length > proxies.length
         ? h("div.bubble-note", { text: t("proxy.more_in_manager", { n: all.length - proxies.length }) })

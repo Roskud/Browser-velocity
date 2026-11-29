@@ -214,7 +214,13 @@ impl Core {
             "profile_dir": self.profile_paths.dir().to_string_lossy(),
             "vault": self.vault.description(),
             "vault_persistent": self.vault.is_persistent(),
-            "network": format!("{:?}", self.default_network),
+            // What the page says in its own words: a kind, not a description.
+            "network": match &self.default_network {
+                crate::webview::args::NetworkMode::Direct => "direct",
+                crate::webview::args::NetworkMode::System => "system",
+                crate::webview::args::NetworkMode::Gateway { .. } => "gateway",
+                crate::webview::args::NetworkMode::PacUrl(_) => "pac",
+            },
             "restart_pending": self.restart_wanted(),
             "build": if cfg!(debug_assertions) { "debug" } else { "release" },
             "target": std::env::consts::ARCH,

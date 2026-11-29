@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 use super::{
     import::{self, ExportEntry, ExportFormat, ImportOptions, ImportReport, ListFormat},
     model::{ProxyInput, ProxyKind},
-    pac, service, store,
+    pac, rules, service, store,
     upstream::{Credentials, Upstream},
     vless::{keys, subscription},
 };
@@ -30,6 +30,51 @@ use crate::{
     security::{Secret, SecretVault},
     ui::ipc::{args, CmdError, CmdResult},
 };
+
+/// The site of the page in the active tab, how the rules treat it, and
+/// whether they apply at all in the current mode.
+fn site_of_active_tab(win: &BrowserWindow, core: &Core) -> Value {
+    let Some(tab) = win.strip.active() else {
+        return Value::Null;
+    };
+    if !crate::navigation::is_web_url(&tab.url) {
+        return Value::Null;
+    }
+    let host = rules::normalize_destination(&crate::navigation::host_of(&tab.url));
+    if host.is_empty() {
+        return Value::Null;
+    }
+    let site = rules::site_key(&host).to_string();
+    let stored = core.proxy.rules();
+    let compiled = rules::compile(stored);
+    let rule = rules::first_match(&compiled, &host).map(|matched| {
+        let own = stored
+            .iter()
+            .find(|rule| rule.id == matched.id)
+            .is_some_and(|rule| rules::rule_patterns(&rule.pattern).any(|p| p == site));
+        json!({
+            "id": matched.id,
+            "action": matched.action.as_str(),
+            "proxy_id": matched.proxy_id,
+            "pattern": matched.pattern.canonical(),
+            // The rule names this very site, so it can be taken out of it.
+            "own": own,
+        })
+    });
+    json!({
+        "host": host,
+        "site": site,
+        "rule": rule,
+        // A tab bound to a proxy, the system proxy and PAC ignore the rules.
+        "bound": tab.proxy_id().is_some(),
+        "rules_apply": matches!(
+            core.settings.proxy_mode,
+            crate::proxy::config::ProxyMode::Direct
+                | crate::proxy::config::ProxyMode::Fixed
+                | crate::proxy::config::ProxyMode::Rotation
+        ),
+    })
+}
 
 fn invalid(code: &str, message: impl std::fmt::Display) -> CmdError {
     CmdError::new(code, message.to_string())
@@ -295,6 +340,9 @@ pub fn handle(
                 // The route of the page in the active tab, which a site
                 // rule may have chosen: the route popup says so.
                 object.insert("page".into(), core.proxy_summary(win.strip.active()));
+                // The site in the active tab and the rule it has, for the
+                // route popup to send it through a proxy in one click.
+                object.insert("site".into(), site_of_active_tab(win, core));
                 object.insert(
                     "vault".into(),
                     json!({
@@ -772,6 +820,62 @@ pub fn handle(
                     Err(err) => Err(invalid(err.code(), err)),
                 }
             })
+        }
+        "proxy.site_route" => {
+            #[derive(Deserialize)]
+            struct SiteRoute {
+                site: String,
+                /// The proxy for the site; none takes the site out of the
+                /// rules that name it.
+                #[serde(default)]
+                proxy_id: Option<i64>,
+            }
+            let route = parse!(SiteRoute);
+            let site = match rules::Pattern::parse(&route.site) {
+                Ok(pattern @ (rules::Pattern::Domain(_) | rules::Pattern::Ip(_))) => {
+                    pattern.canonical()
+                }
+                Ok(_) => return Some(Err(CmdError::invalid("not the name of a site"))),
+                Err(err) => return Some(Err(invalid("rule_pattern", err))),
+            };
+            let window = win.id();
+            let tab = win.strip.active().map(|tab| tab.id);
+            let reload_site = site.clone();
+            let vault = core.vault.clone();
+            core.db_then(
+                move |conn| {
+                    let reply = match store::route_site(conn, &site, route.proxy_id)? {
+                        Ok(changed) => Ok(json!({ "changed": changed })),
+                        Err(err) => Err(invalid(err.code(), err)),
+                    };
+                    let data = service::load(conn, vault.as_ref())?;
+                    Ok((reply, data))
+                },
+                move |app, result| match result {
+                    Ok((reply, data)) => {
+                        app.core.proxy.set_data(data, &app.core.settings);
+                        app.proxy_configuration_changed();
+                        // The page is loaded again on its new route, if it
+                        // is still the site the user chose it for.
+                        if reply.is_ok() {
+                            if let (Some(win), Some(tab)) = (app.windows.get_mut(&window), tab) {
+                                let same_site = win.strip.get(tab).is_some_and(|tab| {
+                                    let host = rules::normalize_destination(
+                                        &crate::navigation::host_of(&tab.url),
+                                    );
+                                    rules::site_key(&host) == reload_site
+                                });
+                                if same_site {
+                                    win.reload_tab(&mut app.core, tab, false);
+                                }
+                            }
+                        }
+                        responder.send(reply);
+                    }
+                    Err(err) => responder.send(Err(err.into())),
+                },
+            );
+            None
         }
         "proxy.rule_delete" => {
             #[derive(Deserialize)]

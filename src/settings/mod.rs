@@ -166,6 +166,16 @@ pub struct Settings {
     /// setting written before this existed is read as on.
     #[serde(default = "yes")]
     pub update_notifications_enabled: bool,
+
+    // ---- Translation --------------------------------------------------------
+    /// Offer to translate pages in another language than the user's.
+    #[serde(default = "yes")]
+    pub translate_offer: bool,
+    /// The language pages are translated into; empty for the language of
+    /// Windows.
+    pub translate_target: String,
+    /// Languages the user asked never to be offered a translation from.
+    pub translate_never: Vec<String>,
 }
 
 fn yes() -> bool {
@@ -230,6 +240,9 @@ impl Default for Settings {
             file_urls_enabled: true,
 
             update_notifications_enabled: true,
+            translate_offer: true,
+            translate_target: String::new(),
+            translate_never: Vec::new(),
         }
     }
 }
@@ -371,6 +384,19 @@ impl Settings {
         }
         if self.search_engine == "custom" && self.custom_search_url.is_empty() {
             return Err("a custom search URL is required".into());
+        }
+        if !self.translate_target.is_empty()
+            && crate::translate::primary_language(&self.translate_target).as_deref()
+                != Some(self.translate_target.as_str())
+        {
+            return Err("translate_target must be a language code".into());
+        }
+        if self.translate_never.len() > 100
+            || self.translate_never.iter().any(|lang| {
+                crate::translate::primary_language(lang).as_deref() != Some(lang.as_str())
+            })
+        {
+            return Err("translate_never must list language codes".into());
         }
         if !self.proxy_pac_url.is_empty() && !is_http_url(&self.proxy_pac_url) {
             return Err("PAC URL must be an http(s) URL".into());

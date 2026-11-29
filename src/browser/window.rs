@@ -128,6 +128,9 @@ pub struct Infobar {
     /// What the bar is about, so the same notice is not shown twice.
     #[serde(skip)]
     pub tag: String,
+    /// The tab the bar is about, if it is shown only with that tab.
+    #[serde(skip)]
+    pub tab: Option<TabId>,
 }
 
 /// Popups a tab asked for and did not get.
@@ -204,6 +207,12 @@ pub struct BrowserWindow {
     proxy_export: Option<crate::proxy::commands::PendingExport>,
     /// Bridge tokens of internal pages, per tab.
     page_tokens: HashMap<TabId, String>,
+    /// An extension a page of the store asked for, for the page of
+    /// extensions to offer for installing (`extensions.take_offer`).
+    pub store_offer: Option<String>,
+    /// Sites whose offer of a translation the user turned down in this
+    /// window: it is not made again until the window closes.
+    pub translate_declined: std::collections::HashSet<String>,
     pub nav: HashMap<TabId, NavMeta>,
     chrome_height: f64,
     /// Number of the last state snapshot sent to the toolbar, and the number
@@ -397,6 +406,8 @@ impl BrowserWindow {
             popup_times: HashMap::new(),
             proxy_export: None,
             page_tokens: HashMap::new(),
+            store_offer: None,
+            translate_declined: Default::default(),
             nav: HashMap::new(),
             chrome_height,
             chrome_rev: 0,
@@ -889,8 +900,9 @@ impl BrowserWindow {
             }
         }
         let before = self.infobars.len();
-        self.infobars
-            .retain(|bar| !bar.tag.starts_with(&permission) && bar.tag != popup);
+        self.infobars.retain(|bar| {
+            !bar.tag.starts_with(&permission) && bar.tag != popup && bar.tab != Some(id)
+        });
         if self.infobars.len() != before {
             self.dirty = true;
         }
@@ -1537,7 +1549,11 @@ impl BrowserWindow {
             "privacy": { "protection": core.settings.adblock_enabled },
             "downloads": core.downloads_summary(),
             "profile": { "name": core.profile.name, "color": core.profile.color },
-            "infobars": self.infobars,
+            "infobars": self
+                .infobars
+                .iter()
+                .filter(|bar| bar.tab.is_none() || bar.tab == active.map(|tab| tab.id))
+                .collect::<Vec<_>>(),
             "find": {
                 "open": self.find.open,
                 "text": self.find.text,
@@ -1628,8 +1644,26 @@ impl BrowserWindow {
             params,
             actions,
             tag: tag.to_string(),
+            tab: None,
         });
         self.dirty = true;
+        id
+    }
+
+    /// Adds an info bar shown only while `tab` is the active tab.
+    pub fn add_tab_infobar(
+        &mut self,
+        tab: TabId,
+        kind: &str,
+        tag: &str,
+        text_key: &str,
+        params: Value,
+        actions: Vec<InfobarAction>,
+    ) -> u64 {
+        let id = self.add_infobar(kind, tag, text_key, params, actions);
+        if let Some(bar) = self.infobars.iter_mut().find(|bar| bar.id == id) {
+            bar.tab = Some(tab);
+        }
         id
     }
 

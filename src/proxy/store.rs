@@ -781,6 +781,74 @@ pub fn move_rule(conn: &mut Connection, id: i64, index: usize) -> Result<()> {
     Ok(())
 }
 
+/// Sends `site` (a pattern for a domain or an address) through a proxy with
+/// a rule of its own at the top of the list - so that no broader rule above
+/// it decides for the site - or, without a proxy, takes it out of the rules
+/// that name it. Returns how many rules changed.
+pub fn route_site(
+    conn: &mut Connection,
+    site: &str,
+    proxy_id: Option<i64>,
+) -> Result<std::result::Result<usize, RuleError>> {
+    let existing = list_rules(conn)?;
+    let Some(proxy_id) = proxy_id else {
+        let mut changed = 0;
+        for rule in &existing {
+            let patterns: Vec<&str> = super::rules::rule_patterns(&rule.pattern).collect();
+            if !patterns.contains(&site) {
+                continue;
+            }
+            let rest: Vec<&str> = patterns.into_iter().filter(|p| *p != site).collect();
+            if rest.is_empty() {
+                delete_rule(conn, rule.id)?;
+            } else {
+                let input = RuleInput {
+                    pattern: rest.join("\n"),
+                    action: rule.action,
+                    proxy_id: rule.proxy_id,
+                    enabled: rule.enabled,
+                    note: rule.note.clone(),
+                };
+                if let Err(err) = update_rule(conn, rule.id, &input)? {
+                    return Ok(Err(err));
+                }
+            }
+            changed += 1;
+        }
+        return Ok(Ok(changed));
+    };
+    let input = RuleInput {
+        pattern: site.to_string(),
+        action: RuleAction::Proxy,
+        proxy_id: Some(proxy_id),
+        enabled: true,
+        note: String::new(),
+    };
+    // A rule for this site alone is changed rather than repeated.
+    let own = existing.iter().find(|rule| {
+        let mut patterns = super::rules::rule_patterns(&rule.pattern);
+        patterns.next() == Some(site) && patterns.next().is_none()
+    });
+    let id = match own {
+        Some(rule) => {
+            let input = RuleInput {
+                note: rule.note.clone(),
+                ..input
+            };
+            if let Err(err) = update_rule(conn, rule.id, &input)? {
+                return Ok(Err(err));
+            }
+            rule.id
+        }
+        None => match insert_rule(conn, &input)? {
+            Ok(id) => id,
+            Err(err) => return Ok(Err(err)),
+        },
+    };
+    move_rule(conn, id, 0)?;
+    Ok(Ok(1))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1156,6 +1224,70 @@ mod tests {
         assert_eq!(
             list_rules(&conn).unwrap()[0].pattern,
             "youtube.com\n*.googlevideo.com\nyoutu.be"
+        );
+    }
+
+    #[test]
+    fn a_site_is_sent_through_a_proxy_and_taken_back_out() {
+        let mut conn = db();
+        let vault = MemoryVault::new();
+        let first = insert(&conn, &vault, &draft("a.example", 1080, "", None)).unwrap();
+        let second = insert(&conn, &vault, &draft("b.example", 1080, "", None)).unwrap();
+        // A broader rule that would decide for the site, and a rule that
+        // lists the site among others.
+        insert_rule(&conn, &rule("*.com", RuleAction::Direct, None))
+            .unwrap()
+            .unwrap();
+        let shared = insert_rule(
+            &conn,
+            &rule("github.com\nyoutube.com", RuleAction::Proxy, Some(first)),
+        )
+        .unwrap()
+        .unwrap();
+        let shown = |conn: &Connection| -> Vec<(String, RuleAction, Option<i64>)> {
+            list_rules(conn)
+                .unwrap()
+                .into_iter()
+                .map(|r| (r.pattern, r.action, r.proxy_id))
+                .collect()
+        };
+
+        // The site gets a rule of its own, first in the list.
+        assert_eq!(
+            route_site(&mut conn, "github.com", Some(second)).unwrap(),
+            Ok(1)
+        );
+        assert_eq!(
+            shown(&conn)[0],
+            ("github.com".to_string(), RuleAction::Proxy, Some(second))
+        );
+        // Asked again with another proxy, the same rule changes.
+        assert_eq!(
+            route_site(&mut conn, "github.com", Some(first)).unwrap(),
+            Ok(1)
+        );
+        assert_eq!(shown(&conn).len(), 3);
+        assert_eq!(
+            shown(&conn)[0],
+            ("github.com".to_string(), RuleAction::Proxy, Some(first))
+        );
+
+        // Taken out: its own rule goes, the shared one keeps the others.
+        assert_eq!(route_site(&mut conn, "github.com", None).unwrap(), Ok(2));
+        assert_eq!(
+            shown(&conn),
+            vec![
+                ("*.com".to_string(), RuleAction::Direct, None),
+                ("youtube.com".to_string(), RuleAction::Proxy, Some(first)),
+            ]
+        );
+        assert!(list_rules(&conn).unwrap().iter().any(|r| r.id == shared));
+        // Nothing names it any more.
+        assert_eq!(route_site(&mut conn, "github.com", None).unwrap(), Ok(0));
+        // A proxy that does not exist is refused.
+        assert_eq!(
+            route_site(&mut conn, "github.com", Some(9999)).unwrap(),
+            Err(RuleError::UnknownProxy)
         );
     }
 

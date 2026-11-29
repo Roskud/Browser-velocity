@@ -341,6 +341,12 @@ fn popup_data(win: &BrowserWindow, core: &Core, kind: &str, data: Value) -> Valu
             "devtools": core.settings.devtools_enabled,
             "private": win.private,
             "theme": core.settings.theme,
+            // "Translate page" is offered for web pages that are not a
+            // translation already.
+            "web_page": win.strip.active().is_some_and(|tab| {
+                crate::navigation::is_web_url(&tab.url)
+                    && !crate::translate::is_translated(&tab.url)
+            }),
         }),
         "omnibox" => {
             // Never trust text supplied for the address bar beyond its size.
@@ -422,6 +428,41 @@ fn infobar_action(win: &mut BrowserWindow, core: &mut Core, id: u64, action: &st
         }
         return;
     }
+    if let Some(tab) = tag
+        .strip_prefix("translate:")
+        .and_then(|tab| tab.parse().ok())
+    {
+        let from = bar
+            .params
+            .get("from_lang")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        match action {
+            "translate" => win.translate_tab(core, tab, from.as_deref()),
+            "original" => win.show_original(core, tab),
+            "never" => {
+                if let Some(from) = from {
+                    let mut never = core.settings.translate_never.clone();
+                    if !never.contains(&from) {
+                        never.push(from);
+                    }
+                    if let Err(err) = super::set_setting(win, core, "translate_never", json!(never))
+                    {
+                        tracing::warn!(?err, "cannot remember a language not to translate");
+                    }
+                }
+            }
+            // Not now: not offered again for this site in this window.
+            _ => {
+                if let Some(url) = win.strip.get(tab).map(|tab| tab.url.clone()) {
+                    let host = crate::navigation::host_of(&url);
+                    win.translate_declined
+                        .insert(crate::proxy::rules::site_key(&host).to_string());
+                }
+            }
+        }
+        return;
+    }
     if tag == "export-passwords" {
         // Anything but the explicit "save" drops the request.
         win.finish_export_with_passwords(core, action == "export");
@@ -432,9 +473,14 @@ fn infobar_action(win: &mut BrowserWindow, core: &mut Core, id: u64, action: &st
         ("restart-required", "restart") | ("runtime-updated", "restart") => {
             core.queue(AppAction::Restart)
         }
-        ("update-available", "update") => {
-            win.open_internal(core, crate::navigation::InternalPage::Settings)
-        }
+        ("update-available", "update") => win.open_display_or_focus(
+            core,
+            &format!(
+                "{}/{}",
+                crate::navigation::InternalPage::Settings.display_url(),
+                crate::navigation::internal::ABOUT_SECTION
+            ),
+        ),
         ("proxy-down", "open_proxy") => {
             win.open_internal(core, crate::navigation::InternalPage::Proxy)
         }

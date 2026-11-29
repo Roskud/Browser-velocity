@@ -17,8 +17,10 @@ async function openPopup(page, kind, data = {}, overrides = {}) {
 }
 
 test("main menu lists commands and reports its size", async ({ page }) => {
-  const errors = await openPopup(page, "main_menu", { zoom: 1.1, show_bookmarks_bar: true, devtools: true });
-  await expect(page.locator(".menu-item")).toHaveCount(17);
+  const errors = await openPopup(page, "main_menu", { zoom: 1.1, show_bookmarks_bar: true, devtools: true, web_page: true });
+  await expect(page.locator(".menu-item")).toHaveCount(18);
+  // A web page can be translated from the menu.
+  await expect(page.locator(".menu-item", { hasText: "Translate page" })).toBeEnabled();
   await expect(page.locator(".menu-zoom .value")).toHaveText("110%");
   const size = await page.evaluate(() => window.__mock.last("overlay.resize"));
   expect(size.generation).toBe(7);
@@ -146,6 +148,51 @@ test("proxy switcher has nothing to add for a page on the default route", async 
   await openPopup(page, "proxy");
   await expect(page.locator(".proxy-current")).toBeVisible();
   await expect(page.locator(".proxy-page")).toHaveCount(0);
+});
+
+test("route popup sends the open site through a proxy with a rule of its own", async ({ page }) => {
+  const state = Object.assign({}, defaults["proxy.state"], {
+    site: { host: "www.github.com", site: "github.com", rule: null, bound: false, rules_apply: true },
+  });
+  const errors = await openPopup(page, "proxy", {}, { "proxy.state": state, "proxy.site_route": { changed: 1 } });
+  const block = page.locator(".proxy-site");
+  await expect(block.locator(".proxy-site-name")).toHaveText("github.com");
+  await expect(block).toContainText("Open this site through");
+  // The current proxy is offered first; another can be chosen.
+  await expect(block.locator("select")).toHaveValue("7");
+  await block.locator("select").selectOption("8");
+  await block.locator('[data-action="site-proxy"]').click();
+  expect(await page.evaluate(() => window.__mock.last("proxy.site_route"))).toEqual({ site: "github.com", proxy_id: 8 });
+  expect(errors).toEqual([]);
+});
+
+test("route popup takes the site back out of its own rule", async ({ page }) => {
+  const state = Object.assign({}, defaults["proxy.state"], {
+    site: { host: "github.com", site: "github.com", rule: { id: 4, action: "proxy", proxy_id: 8, pattern: "github.com", own: true }, bound: false, rules_apply: true },
+  });
+  const errors = await openPopup(page, "proxy", {}, { "proxy.state": state, "proxy.site_route": { changed: 1 } });
+  await expect(page.locator(".proxy-site")).toContainText("Opens through Amsterdam SOCKS by a rule");
+  await page.locator('[data-action="site-clear"]').click();
+  expect(await page.evaluate(() => window.__mock.last("proxy.site_route"))).toEqual({ site: "github.com" });
+  expect(errors).toEqual([]);
+});
+
+test("route popup names a broader rule and has nothing to remove", async ({ page }) => {
+  const state = Object.assign({}, defaults["proxy.state"], {
+    site: { host: "github.com", site: "github.com", rule: { id: 4, action: "direct", proxy_id: null, pattern: "*.com", own: false }, bound: false, rules_apply: true },
+  });
+  await openPopup(page, "proxy", {}, { "proxy.state": state });
+  await expect(page.locator(".proxy-site")).toContainText("Opens directly by a rule (*.com)");
+  await expect(page.locator('[data-action="site-clear"]')).toHaveCount(0);
+});
+
+test("route popup says that rules do not apply with the system proxy", async ({ page }) => {
+  const state = Object.assign({}, defaults["proxy.state"], {
+    site: { host: "github.com", site: "github.com", rule: null, bound: false, rules_apply: false },
+  });
+  await openPopup(page, "proxy", {}, { "proxy.state": state });
+  await expect(page.locator(".proxy-site")).toContainText("Site rules do not apply");
+  await expect(page.locator('[data-action="site-proxy"]')).toHaveCount(0);
 });
 
 test("proxy switcher explains when a restart is needed", async ({ page }) => {

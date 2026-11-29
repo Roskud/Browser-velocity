@@ -440,3 +440,29 @@ test("the system theme follows the system, also while the toolbar is open", asyn
   await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
   expect(errors).toEqual([]);
 });
+
+test("a page in another language: the bar offers a translation, naming the languages", async ({ page }) => {
+  for (const [lang, offer, never, done] of [
+    ["en", "This page is in German. Translate it into Russian?", "Never translate German", "This page was translated by Google Translate."],
+    ["ru", "Язык страницы: немецкий. Перевести на русский?", "Никогда не переводить: немецкий", "Страница переведена Google Переводчиком."],
+  ]) {
+    const errors = await open(page, {}, `theme=dark&accent=violet&lang=${lang}&frame=custom&platform=windows`);
+    const next = JSON.parse(JSON.stringify(snapshot));
+    next.infobars = [
+      {
+        id: 21, kind: "info", text_key: "infobar.translate", params: { from_lang: "de", to_lang: "ru" },
+        actions: [{ id: "translate", label_key: "infobar.translate_do", primary: true }, { id: "never", label_key: "infobar.translate_never", primary: false }],
+      },
+    ];
+    await page.evaluate((state) => window.__mock.emit("state", state), next);
+    const bar = page.locator(".infobar");
+    await expect(bar).toContainText(offer);
+    await expect(bar.getByRole("button", { name: never })).toBeVisible();
+    await bar.locator(".btn.primary").click();
+    expect(await page.evaluate(() => window.__mock.last("infobar.action"))).toEqual({ id: 21, action: "translate" });
+    next.infobars = [{ id: 22, kind: "info", text_key: "infobar.translated", params: {}, actions: [{ id: "original", label_key: "infobar.translate_original", primary: false }] }];
+    await page.evaluate((state) => window.__mock.emit("state", state), next);
+    await expect(page.locator(".infobar")).toContainText(done);
+    expect(errors).toEqual([]);
+  }
+});

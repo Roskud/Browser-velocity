@@ -136,6 +136,7 @@ impl BrowserWindow {
                     tab.loading = false;
                 }
                 self.refresh_history_buttons(id);
+                self.offer_translation(core, id);
                 // WebView2 reports the outcome separately (`NavResult`);
                 // other engines only tell us that loading ended.
                 if !cfg!(windows) {
@@ -721,6 +722,19 @@ impl BrowserWindow {
                 }
                 core.queue(AppAction::DownloadsChanged);
             }
+            DownloadEvent::StorePackage { id } => {
+                // Like any download, the navigation that started it ends
+                // here and the tab keeps its page.
+                if let Some(tab) = self.view_tabs.get(&view).copied() {
+                    let meta = self.nav.entry(tab).or_default();
+                    if meta.aborted.is_some() {
+                        self.settle_download_navigation(core, tab);
+                    } else if meta.started.is_some() {
+                        meta.became_download = true;
+                    }
+                }
+                self.offer_store_extension(core, id);
+            }
             DownloadEvent::Progress {
                 key,
                 received_bytes,
@@ -1036,7 +1050,19 @@ impl BrowserWindow {
             Command::OpenPerformance => self.open_internal(core, InternalPage::Performance),
             Command::OpenProfiles => self.open_internal(core, InternalPage::Profiles),
             Command::OpenExtensions => self.open_internal(core, InternalPage::Extensions),
-            Command::OpenAbout => self.open_internal(core, InternalPage::About),
+            Command::TranslatePage => {
+                if let Some(id) = self.strip.active_id() {
+                    self.translate_tab(core, id, None);
+                }
+            }
+            Command::OpenAbout => self.open_display_or_focus(
+                core,
+                &format!(
+                    "{}/{}",
+                    InternalPage::Settings.display_url(),
+                    crate::navigation::internal::ABOUT_SECTION
+                ),
+            ),
             Command::ClearBrowsingData => {
                 self.open_display_or_focus(core, "velocity://privacy/clear");
             }
@@ -1053,6 +1079,162 @@ impl BrowserWindow {
                     self.run_command(core, Command::Stop);
                 }
             }
+        }
+    }
+
+    // ----------------------------------------------------------- translation --
+
+    /// A page has loaded: if it is a translation, the bar says so and leads
+    /// back; if it is in another language than the user's, a translation is
+    /// offered. Finding out reads a sample of the page's text in the page;
+    /// nothing leaves the browser unless the user asks for the translation.
+    fn offer_translation(&mut self, core: &mut Core, id: TabId) {
+        let Some(url) = self.strip.get(id).map(|tab| tab.url.clone()) else {
+            return;
+        };
+        let tag = format!("translate:{id}");
+        self.remove_infobars_tagged(&tag);
+        if crate::translate::is_translated(&url) {
+            self.add_tab_infobar(
+                id,
+                "info",
+                &tag,
+                "infobar.translated",
+                json!({}),
+                vec![InfobarAction {
+                    id: "original".into(),
+                    label_key: "infobar.translate_original".into(),
+                    primary: false,
+                }],
+            );
+            return;
+        }
+        if !core.settings.translate_offer || !crate::navigation::is_web_url(&url) {
+            return;
+        }
+        let host = crate::navigation::host_of(&url);
+        if self
+            .translate_declined
+            .contains(crate::proxy::rules::site_key(&host))
+        {
+            return;
+        }
+        let Some(view) = self.views.get(&id) else {
+            return;
+        };
+        let window = self.id();
+        let events = core.events.clone();
+        view.eval_with_result(crate::translate::DETECT_SCRIPT, move |answer| {
+            let url = url.clone();
+            let _ = events.send_event(crate::app::shell::UserEvent::Task(Box::new(move |app| {
+                let target = crate::app::shell::state::translate_target(
+                    &app.core.settings,
+                    &app.core.language,
+                );
+                if let Some(win) = app.windows.get_mut(&window) {
+                    win.translation_detected(&app.core, id, &url, &answer, &target);
+                }
+            })));
+        });
+    }
+
+    /// The language of the page in `id` has been read: the offer is made
+    /// if the page is still the one that was read and the user wants it.
+    pub fn translation_detected(
+        &mut self,
+        core: &Core,
+        id: TabId,
+        url: &str,
+        answer: &str,
+        target: &str,
+    ) {
+        if self.strip.get(id).map(|tab| tab.url.as_str()) != Some(url) {
+            return;
+        }
+        let Some(page) = crate::translate::PageText::parse(answer) else {
+            return;
+        };
+        let Some(offer) = crate::translate::offer(&page, target) else {
+            return;
+        };
+        if offer
+            .from
+            .as_ref()
+            .is_some_and(|from| core.settings.translate_never.contains(from))
+        {
+            return;
+        }
+        let mut actions = vec![InfobarAction {
+            id: "translate".into(),
+            label_key: "infobar.translate_do".into(),
+            primary: true,
+        }];
+        if offer.from.is_some() {
+            actions.push(InfobarAction {
+                id: "never".into(),
+                label_key: "infobar.translate_never".into(),
+                primary: false,
+            });
+        }
+        let text = if offer.from.is_some() {
+            "infobar.translate"
+        } else {
+            "infobar.translate_unknown"
+        };
+        self.add_tab_infobar(
+            id,
+            "info",
+            &format!("translate:{id}"),
+            text,
+            json!({ "from_lang": offer.from, "to_lang": target }),
+            actions,
+        );
+    }
+
+    /// Opens the page of `id` translated by Google Translate into the
+    /// user's language.
+    pub fn translate_tab(&mut self, core: &mut Core, id: TabId, from: Option<&str>) {
+        let Some(url) = self.strip.get(id).map(|tab| tab.url.clone()) else {
+            return;
+        };
+        let target = crate::app::shell::state::translate_target(&core.settings, &core.language);
+        match crate::translate::translate_url(&url, from, &target) {
+            Some(address) => self.navigate_display(core, id, &address, false, false),
+            None => self.toast("info", "toast.translate_unavailable", json!({})),
+        }
+    }
+
+    /// Goes back from a translation to the page itself, and offers no
+    /// translation of that site again in this window.
+    pub fn show_original(&mut self, core: &mut Core, id: TabId) {
+        let Some(url) = self.strip.get(id).map(|tab| tab.url.clone()) else {
+            return;
+        };
+        if let Some(original) = crate::translate::original_url(&url) {
+            let host = crate::navigation::host_of(&original);
+            self.translate_declined
+                .insert(crate::proxy::rules::site_key(&host).to_string());
+            self.navigate_display(core, id, &original, false, false);
+        }
+    }
+
+    /// Brings up the page of extensions to offer the extension a page of the
+    /// store asked for: the page takes the offer when it is ready, or now if
+    /// it already is.
+    fn offer_store_extension(&mut self, core: &mut Core, id: Option<String>) {
+        if id.is_some() {
+            self.store_offer = id;
+        }
+        let display = InternalPage::Extensions.display_url();
+        let open = self
+            .strip
+            .tabs()
+            .iter()
+            .find(|tab| tab.url == display)
+            .map(|tab| tab.id);
+        self.open_internal(core, InternalPage::Extensions);
+        if let Some(tab) = open {
+            self.page_event(tab, "extensions.offer", &serde_json::Value::Null);
         }
     }
 

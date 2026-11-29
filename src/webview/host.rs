@@ -1043,6 +1043,13 @@ fn attach_basic_downloads<'a>(
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "download".into());
+            if let Some(package) = crate::extensions::webstore::store_package(&url, &suggested, "")
+            {
+                started_sink.send(ViewEvent::Download(DownloadEvent::StorePackage {
+                    id: package.id,
+                }));
+                return false;
+            }
             let dir = shared.download_dir.borrow().clone();
             let _ = std::fs::create_dir_all(&dir);
             *path = crate::downloads::unique_path(&dir, &suggested, |candidate| candidate.exists());
