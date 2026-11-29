@@ -56,7 +56,12 @@ const FALLBACK_SIZE: (f64, f64) = (360.0, 480.0);
 
 /// Measures the page: the width it takes when nothing holds it in (the way
 /// Chromium sizes an extension's window to its page), and the height it has
-/// at the width it is shown with.
+/// at the width it is shown with. The height is that of the page's root
+/// element, of what overflows its body, or of the lowest of its first few
+/// hundred absolutely placed elements - never the root's scrollHeight: in
+/// Chromium that is at least the height of the view, and the view is still
+/// at its largest when it is first measured, so every window came out 600 px
+/// tall.
 pub const MEASURE_SCRIPT: &str = r#"(() => {
   const d = document.documentElement, b = document.body;
   if (!d || !b) return [0, 0];
@@ -66,7 +71,14 @@ pub const MEASURE_SCRIPT: &str = r#"(() => {
   style.setProperty('width', 'max-content', 'important');
   const w = Math.ceil(Math.max(d.getBoundingClientRect().width, b.scrollWidth));
   if (width) style.setProperty('width', width, priority); else style.removeProperty('width');
-  const h = Math.ceil(Math.max(d.scrollHeight, b.scrollHeight));
+  const s = getComputedStyle(b);
+  const margins = (parseFloat(s.marginTop) || 0) + (parseFloat(s.marginBottom) || 0);
+  let low = 0;
+  const all = b.getElementsByTagName('*');
+  for (let i = 0, n = Math.min(all.length, 400); i < n; i++) {
+    if (getComputedStyle(all[i]).position === 'absolute') low = Math.max(low, all[i].getBoundingClientRect().bottom + scrollY);
+  }
+  const h = Math.ceil(Math.max(d.getBoundingClientRect().height, b.scrollHeight + margins, low));
   return [w, h];
 })()"#;
 
