@@ -566,6 +566,11 @@ async fn handle_connect(
         }
     };
     context.router.clear_problem(&target.host);
+    // Registered before the client is told: from the moment it can use the
+    // tunnel, rotation, failover and shutdown know about it.
+    let guard = context
+        .router
+        .open_tunnel(context.options.scope, &target.host, via);
     if client
         .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         .await
@@ -576,9 +581,6 @@ async fn handle_connect(
     if !leftover.is_empty() && stream.write_all(&leftover).await.is_err() {
         return;
     }
-    let guard = context
-        .router
-        .open_tunnel(context.options.scope, &target.host, via);
     guard.touch();
     let (client_read, client_write) = client.into_split();
     let (upstream_read, upstream_write) = tokio::io::split(stream);

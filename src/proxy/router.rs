@@ -1133,6 +1133,23 @@ impl Router {
         if let Ok(mut traffic) = self.traffic.lock() {
             traffic.entry(via).or_default().connections += 1;
         }
+        // The route was decided before the connection was established, and
+        // that takes time: a rotation or a failover may have happened since,
+        // after its own pass over the open connections. Judge the newcomer
+        // the way that pass would have.
+        let compiled = self.compiled();
+        let now = {
+            let dynamic = self.dynamic();
+            Self::decide_with(&compiled, &dynamic, scope, host).via()
+        };
+        match now {
+            Some(current) if current == via => {}
+            Some(_) => tunnel.stale.store(true, Ordering::Relaxed),
+            None => {
+                tunnel.stale.store(true, Ordering::Relaxed);
+                tunnel.close.notify_one();
+            }
+        }
         TunnelGuard {
             router: self.clone(),
             id,
@@ -1435,6 +1452,55 @@ mod tests {
                 why: BlockWhy::PinnedProxyUnavailable
             }
         ));
+    }
+
+    /// A connection is routed when it starts and registered when it is
+    /// established. A route change in between must still reach it.
+    #[test]
+    fn a_connection_established_after_the_route_changed_is_stale_from_the_start() {
+        let router = Router::new();
+        let mut cfg = config(ProxyMode::Fixed, &[1, 2]);
+        cfg.failover.backups = vec![2];
+        cfg.failover.failure_threshold = 1;
+        router.configure(cfg);
+        // Routed through proxy 1...
+        assert_eq!(via(&router, "example.com"), Some(Via::Proxy(1)));
+        // ...which fails over to 2 while the connection is still opening.
+        fail(&router, 1, 1);
+        assert_eq!(via(&router, "example.com"), Some(Via::Proxy(2)));
+        let late = router.open_tunnel(Scope::Default, "example.com", Via::Proxy(1));
+        assert!(late.stale.load(Ordering::Relaxed));
+        // It is closed as soon as it is idle, like any connection on an old
+        // route; one on the current route is left alone.
+        let current = router.open_tunnel(Scope::Default, "example.com", Via::Proxy(2));
+        assert!(!current.stale.load(Ordering::Relaxed));
+        assert_eq!(router.reap_idle_stale(Duration::ZERO), 1);
+    }
+
+    /// With a mandatory proxy and nothing usable left, a connection that
+    /// finishes opening on a route that is no longer allowed is told to
+    /// close at once.
+    #[test]
+    fn a_connection_established_on_a_route_that_is_now_refused_is_closed() {
+        let router = Router::new();
+        let mut cfg = config(ProxyMode::Fixed, &[1]);
+        cfg.failover.failure_threshold = 1;
+        router.configure(cfg);
+        assert_eq!(via(&router, "example.com"), Some(Via::Proxy(1)));
+        fail(&router, 1, 1);
+        assert_eq!(via(&router, "example.com"), None);
+        let late = router.open_tunnel(Scope::Default, "example.com", Via::Proxy(1));
+        assert!(late.stale.load(Ordering::Relaxed));
+        // The permit to close is already there for whoever waits on it.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(2), late.close.notified())
+                .await
+                .expect("told to close");
+        });
     }
 
     /// The user pressing "try again" should not have to wait for the
