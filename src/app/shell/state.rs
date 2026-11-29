@@ -360,6 +360,7 @@ impl Core {
                 .into_iter()
                 .map(|proxy| (proxy.id, proxy.name.clone()))
                 .collect(),
+            private_window: true,
         }
     }
 
@@ -417,7 +418,11 @@ impl Core {
             _ => None,
         };
         let data_dir = self.profile_paths.webview_dir(name);
-        tracing::info!(context = name, args = %browser_args, "creating network context");
+        tracing::info!(
+            context = name,
+            args = %crate::webview::args::args_for_log(&browser_args),
+            "creating network context"
+        );
         self.contexts.insert(
             name.to_string(),
             NetContext::new(name, data_dir, browser_args, gateway_port),

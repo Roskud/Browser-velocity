@@ -302,7 +302,12 @@ impl BrowserWindow {
                 items,
                 target,
             } => {
-                let menu = super::context_menu::build(&target, &core.menu_config(), &items);
+                let mut config = core.menu_config();
+                config.private_window = self
+                    .strip
+                    .get(id)
+                    .is_some_and(|tab| tab.proxy_id().is_none());
+                let menu = super::context_menu::build(&target, &config, &items);
                 if menu.rows.is_empty() || self.strip.active_id() != Some(id) {
                     // Nothing to offer (or not the tab on screen): let the
                     // engine go on without a choice.

@@ -378,9 +378,9 @@ pub fn handle(
                 html: String,
             }
             let import: Import = parse!(raw);
-            if import.html.len() > 20 * 1024 * 1024 {
-                return Some(Err(CmdError::invalid("file is too large")));
-            }
+            // (No size check here: a message the bridge accepted is at most
+            // `MAX_MESSAGE_BYTES` long, and the page reports larger files
+            // itself before sending them.)
             mutate_bookmarks(core, responder, move |conn| {
                 // All or nothing: a broken file must not leave half an import.
                 let tx = conn.transaction().map_err(crate::storage::Error::from)?;

@@ -164,6 +164,25 @@ pub fn default_context_config(
     }
 }
 
+/// The arguments as they may be written to the log: the address of a PAC
+/// script can carry a user name, a password or a token, so only its host is
+/// kept.
+pub fn args_for_log(args: &str) -> String {
+    args.split(' ')
+        .map(|token| match token.strip_prefix("--proxy-pac-url=") {
+            Some(url) => {
+                let host = url::Url::parse(url)
+                    .ok()
+                    .and_then(|url| url.host_str().map(str::to_string))
+                    .unwrap_or_default();
+                format!("--proxy-pac-url=<script on {host}>")
+            }
+            None => token.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Builds the additional browser arguments for an environment.
 pub fn build_browser_args(config: &BrowserArgsConfig) -> Result<String, ArgsError> {
     // wry's default also disables SmartScreen (`msSmartScreenProtection`);
@@ -293,6 +312,25 @@ mod tests {
         assert!(!webrtc_is_guarded(&default_context_config(
             &relaxed, gateway
         )));
+    }
+
+    #[test]
+    fn the_log_does_not_get_the_pac_address() {
+        let args = build_browser_args(&config(NetworkMode::PacUrl(
+            "https://alice:s3cret@pac.example.com/proxy.pac?token=abcdef".into(),
+        )))
+        .unwrap();
+        assert!(args.contains("s3cret"));
+        let logged = args_for_log(&args);
+        assert!(!logged.contains("s3cret"), "{logged}");
+        assert!(!logged.contains("alice"), "{logged}");
+        assert!(!logged.contains("abcdef"), "{logged}");
+        assert!(!logged.contains("proxy.pac"), "{logged}");
+        assert!(logged.contains("--proxy-pac-url=<script on pac.example.com>"));
+        // Everything else is logged as it is.
+        assert!(logged.contains("--disable-features=msWebOOUI,msPdfOOUI"));
+        let plain = build_browser_args(&config(NetworkMode::Gateway { port: 4321 })).unwrap();
+        assert_eq!(args_for_log(&plain), plain);
     }
 
     #[test]

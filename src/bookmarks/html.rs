@@ -165,7 +165,7 @@ pub fn import_html(conn: &Connection, html: &str, parent_id: i64) -> Result<Impo
             .to_ascii_lowercase();
         match name.as_str() {
             "h3" => {
-                let end = find_ci(after_tag, "</h3").unwrap_or(after_tag.len());
+                let end = text_end(after_tag, "</h3");
                 let title = unescape(strip_tags(&after_tag[..end]).trim());
                 let is_toolbar = attribute(tag, "personal_toolbar_folder")
                     .map(|v| v.eq_ignore_ascii_case("true"))
@@ -194,7 +194,7 @@ pub fn import_html(conn: &Connection, html: &str, parent_id: i64) -> Result<Impo
                 }
             }
             "a" => {
-                let end = find_ci(after_tag, "</a").unwrap_or(after_tag.len());
+                let end = text_end(after_tag, "</a");
                 let title = unescape(strip_tags(&after_tag[..end]).trim());
                 match attribute(tag, "href") {
                     Some(url) if is_allowed_url(&url) => {
@@ -218,8 +218,31 @@ pub fn import_html(conn: &Connection, html: &str, parent_id: i64) -> Result<Impo
     Ok(stats)
 }
 
+/// How far after a tag its closing tag is looked for. Titles are short; a
+/// file that never closes its tags must not make every tag scan the rest of
+/// the file.
+const CLOSING_TAG_WINDOW: usize = 8 * 1024;
+
+/// Position of `needle` (ASCII) within the first [`CLOSING_TAG_WINDOW`]
+/// bytes of `haystack`, ignoring ASCII case. Nothing is copied.
 fn find_ci(haystack: &str, needle: &str) -> Option<usize> {
-    haystack.to_ascii_lowercase().find(needle)
+    let window = haystack.len().min(CLOSING_TAG_WINDOW);
+    let bytes = &haystack.as_bytes()[..window];
+    let needle = needle.as_bytes();
+    if needle.is_empty() || needle.len() > bytes.len() {
+        return None;
+    }
+    bytes
+        .windows(needle.len())
+        .position(|candidate| candidate.eq_ignore_ascii_case(needle))
+}
+
+/// Where the text of an element ends: at its closing tag if that is near,
+/// otherwise at the next tag of any kind. A tag that is never closed thus
+/// gets the text that follows it as its title and nothing more - the tags
+/// after it are still read.
+fn text_end(after_tag: &str, closing: &str) -> usize {
+    find_ci(after_tag, closing).unwrap_or_else(|| after_tag.find('<').unwrap_or(after_tag.len()))
 }
 
 fn strip_tags(text: &str) -> String {
@@ -265,6 +288,45 @@ mod tests {
     <DT><A HREF="https://other.example/">Привет</A>
 </DL><p>
 "#;
+
+    #[test]
+    fn closing_tags_are_found_whatever_their_case_and_only_nearby() {
+        assert_eq!(find_ci("Title</A>", "</a"), Some(5));
+        assert_eq!(find_ci("Title</a>", "</a"), Some(5));
+        assert_eq!(find_ci("Заголовок</H3>", "</h3"), Some("Заголовок".len()));
+        assert_eq!(find_ci("no closing tag", "</a"), None);
+        assert_eq!(find_ci("", "</a"), None);
+        // Further away than a title can be long: not looked for.
+        let far = format!("{}</a>", "я".repeat(CLOSING_TAG_WINDOW));
+        assert_eq!(find_ci(&far, "</a"), None);
+
+        // The text of an element: up to its closing tag, inline tags
+        // included - or, if it is never closed, up to the next tag.
+        assert_eq!(text_end("A <b>bold</b> title</A><DT>", "</a"), 19);
+        assert_eq!(text_end("unclosed\n<DT><A HREF=x>next</A>", "</h3"), 9);
+        assert_eq!(text_end("nothing follows", "</a"), 15);
+        assert_eq!(text_end(&far, "</a"), far.find('<').unwrap());
+    }
+
+    #[test]
+    fn a_file_of_unclosed_tags_is_read_in_one_pass() {
+        // Every <A> used to search the whole rest of the file for its </A>,
+        // copying it first: seconds for a file like this, minutes for a
+        // larger one. Now the work per tag is bounded.
+        let conn = conn();
+        let mut html = String::from("<DL>");
+        for n in 0..5_000 {
+            html.push_str(&format!("<DT><A HREF=\"https://example.com/{n}\">t{n}\n"));
+        }
+        let started = std::time::Instant::now();
+        let stats = import_html(&conn, &html, crate::bookmarks::OTHER_ID).unwrap();
+        assert_eq!(stats.bookmarks, 5_000);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "took {:?}",
+            started.elapsed()
+        );
+    }
 
     #[test]
     fn imports_chrome_style_file() {

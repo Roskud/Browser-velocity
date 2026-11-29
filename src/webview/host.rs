@@ -531,6 +531,10 @@ pub struct ContentShared {
     /// The engine's number of the navigation that started last (0: unknown).
     #[cfg_attr(not(windows), allow(dead_code))]
     pub(super) latest_navigation: Cell<u64>,
+    /// Is the policy for launching external applications in place? Links to
+    /// other programs are let through to the engine only if it is.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(super) external_policy: Cell<bool>,
     pub file_urls_enabled: Cell<bool>,
     /// Messages dropped because they came from a document that is not an
     /// internal page.
@@ -595,8 +599,10 @@ impl ContentShared {
                 true
             }
             // WebView2 runs its external-protocol flow next, where the
-            // launch policy (and the engine's own confirmation) applies.
-            NavDecision::External => cfg!(windows),
+            // launch policy (and the engine's own confirmation) applies -
+            // provided the policy could be attached. On a runtime too old
+            // for that, such links go nowhere.
+            NavDecision::External => cfg!(windows) && self.external_policy.get(),
             NavDecision::Deny(_) => {
                 self.denied_navigations
                     .set(self.denied_navigations.get() + 1);
@@ -677,6 +683,7 @@ pub fn create_content_view(
         filter: spec.settings.filter.clone(),
         attribution: Attribution::new(flavor, spec.url.as_deref()),
         latest_navigation: Cell::new(0),
+        external_policy: Cell::new(false),
         file_urls_enabled: Cell::new(spec.settings.file_urls),
         rejected_messages: Cell::new(0),
         denied_navigations: Cell::new(0),

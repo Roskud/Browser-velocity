@@ -46,13 +46,24 @@ Object.defineProperty(window, "__vb_" + token, {
   configurable: false,
 });
 
+// The host drops messages above its size limit without looking at them, so
+// it cannot even say which request it was. The check is made here, where the
+// request can still be answered: a file that is too large is a clear error,
+// not a dialog that waits for ever. (MAX_MESSAGE_BYTES in src/security/ipc.rs;
+// counted in UTF-8 bytes, like the host does.)
+export const MAX_MESSAGE_BYTES = 2 * 1024 * 1024;
+
 function post(message) {
   const text = JSON.stringify(message);
+  // Cheap bound first: UTF-8 is at most three bytes per UTF-16 unit.
+  if (text.length * 3 > MAX_MESSAGE_BYTES && new Blob([text]).size > MAX_MESSAGE_BYTES) {
+    return "too_large";
+  }
   if (window.ipc && typeof window.ipc.postMessage === "function") {
     window.ipc.postMessage(text);
-    return true;
+    return "sent";
   }
-  return false;
+  return "no_host";
 }
 
 /** Calls a host command; resolves with its result or rejects with `{code, message}`. */
@@ -60,10 +71,11 @@ export function call(cmd, args) {
   return new Promise((resolve, reject) => {
     const id = nextId++;
     pending.set(id, { resolve, reject });
-    if (!post({ id, cmd, args: args === undefined ? {} : args, t: token })) {
+    const outcome = post({ id, cmd, args: args === undefined ? {} : args, t: token });
+    if (outcome !== "sent") {
       pending.delete(id);
-      const error = new Error("host bridge unavailable");
-      error.code = "no_host";
+      const error = new Error(outcome === "too_large" ? "the request is too large" : "host bridge unavailable");
+      error.code = outcome;
       reject(error);
     }
   });

@@ -1548,11 +1548,13 @@ fn step_popups(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             }
             win.close_tab(core, opened.0);
             win.activate_tab(core, tab_id);
+            // The notice has done its job; the toolbar is as it was.
+            win.remove_infobars_tagged(&format!("popup-blocked:{tab_id}"));
             test.popup_phase = 3;
             Poll::Pending
         }
         _ => {
-            if win.strip.len() != test.tab_count {
+            if win.strip.len() != test.tab_count || notice.is_some() {
                 return Poll::Pending;
             }
             Poll::Pass(
@@ -1563,20 +1565,47 @@ fn step_popups(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     }
 }
 
-fn step_overlay(_test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+fn step_overlay(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     let core = &mut app.core;
     let Some(win) = app.windows.values_mut().next() else {
         return Poll::Fail("no window".into());
     };
     if first {
+        test.switch_count = 0;
+        test.switch_last = Some(Instant::now());
         win.ensure_overlay(core);
         win.request_popup("main_menu");
         return Poll::Pending;
     }
+    test.progress = Some(format!(
+        "popup: {:?}, shown: {}, requested {} time(s)",
+        win.overlay_kind(),
+        win.overlay_is_shown(),
+        test.switch_count + 1
+    ));
     match win.overlay_kind() {
         Some("main_menu") if win.overlay_is_shown() => {
             win.dismiss_overlay(core);
-            Poll::Pass("the popup document rendered the main menu and was placed".into())
+            Poll::Pass(if test.switch_count == 0 {
+                "the popup document rendered the main menu and was placed".into()
+            } else {
+                format!(
+                    "the popup document rendered the main menu and was placed (asked {} times: a popup closes when the focus moves, as it had just done)",
+                    test.switch_count + 1
+                )
+            })
+        }
+        // A popup closes when the focus goes elsewhere - which can still be
+        // happening when this step begins (the step before may just have
+        // closed a tab). Ask again rather than wait for ever.
+        None if test
+            .switch_last
+            .is_some_and(|asked| asked.elapsed() > Duration::from_millis(1500)) =>
+        {
+            test.switch_count += 1;
+            test.switch_last = Some(Instant::now());
+            win.request_popup("main_menu");
+            Poll::Pending
         }
         _ => Poll::Pending,
     }

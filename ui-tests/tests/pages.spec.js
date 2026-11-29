@@ -161,6 +161,33 @@ test("about: states what renders pages and where data lives", async ({ page }) =
   expect(errors).toEqual([]);
 });
 
+test("a request larger than the bridge carries is refused at once, not left unanswered", async ({ page }) => {
+  const errors = await open(page, "bookmarks");
+  const outcome = await page.evaluate(async () => {
+    const { call, MAX_MESSAGE_BYTES } = await import("/js/lib/bridge.js");
+    const attempt = async (html) => {
+      try {
+        await call("bookmarks.import", { html });
+        return "sent";
+      } catch (error) {
+        return error.code;
+      }
+    };
+    return {
+      // Characters that take three bytes each: counted as the host counts.
+      wide: await attempt("\u20ac".repeat(Math.ceil(MAX_MESSAGE_BYTES / 3) + 16)),
+      ascii: await attempt("x".repeat(MAX_MESSAGE_BYTES + 16)),
+      small: await attempt("x".repeat(1024)),
+    };
+  });
+  expect(outcome.wide).toBe("too_large");
+  expect(outcome.ascii).toBe("too_large");
+  expect(outcome.small).toBe("sent");
+  // Only the small one reached the host.
+  expect(await count(page, "bookmarks.import")).toBe(1);
+  expect(errors).toEqual([]);
+});
+
 // ---------------------------------------------------------- error page --
 
 async function openError(page, params, overrides = {}, lang = "en") {

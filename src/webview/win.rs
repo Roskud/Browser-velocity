@@ -556,6 +556,7 @@ pub fn attach_content(
     );
     log_failure("favicon", attach_favicon(webview, sink.clone()));
     let blocking_shared = shared.clone();
+    let external_shared = shared.clone();
     let shared_filter = shared.filter.clone();
     log_failure(
         "downloads",
@@ -570,7 +571,9 @@ pub fn attach_content(
             settings.block_notification_requests,
         ),
     );
-    log_failure("external protocols", attach_external(webview, sink.clone()));
+    let external = attach_external(webview, sink.clone());
+    external_shared.external_policy.set(external.is_ok());
+    log_failure("external protocols", external);
     log_failure("new windows", attach_new_window(webview, sink.clone()));
     log_failure(
         "context menu",

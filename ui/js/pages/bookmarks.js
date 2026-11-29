@@ -228,11 +228,15 @@ async function importFile() {
   const file = await pickTextFile(".html,.htm,text/html");
   if (!file) return;
   if (file.error) return toast(t("bm.import.too_large"), "danger");
+  // Other browsers embed every site's icon in the export, which makes up
+  // most of the file. The import does not use them.
+  const html = file.text.replace(/\s(?:ICON|ICON_URI)="[^"]*"/gi, "");
   try {
-    const stats = await call("bookmarks.import", { html: file.text });
+    const stats = await call("bookmarks.import", { html });
     toast(t("bm.import.done", { bookmarks: stats.bookmarks, folders: stats.folders, skipped: stats.skipped }), "ok");
   } catch (error) {
-    showError(error);
+    if (error.code === "too_large") toast(t("bm.import.too_large"), "danger");
+    else showError(error);
   }
   await load();
 }

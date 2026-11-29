@@ -76,6 +76,11 @@ fn response(status: u16, content_type: &'static str, body: Cow<'static, [u8]>) -
         headers: vec![
             ("X-Content-Type-Options", "nosniff".into()),
             ("Cache-Control", "no-store".into()),
+            // Nothing of the browser's interface is a resource for other
+            // origins: a web page that pulls in one of these files (as a
+            // script, an image, a style sheet) to see whether it is running
+            // in this browser, or to probe its version, gets nothing.
+            ("Cross-Origin-Resource-Policy", "same-origin".into()),
         ],
         body,
     }
@@ -180,6 +185,10 @@ mod tests {
         assert!(!csp.contains("unsafe-eval"));
         assert_eq!(header(&r, "X-Frame-Options"), Some("DENY"));
         assert_eq!(header(&r, "X-Content-Type-Options"), Some("nosniff"));
+        assert_eq!(
+            header(&r, "Cross-Origin-Resource-Policy"),
+            Some("same-origin")
+        );
     }
 
     #[test]

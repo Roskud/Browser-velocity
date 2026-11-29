@@ -272,7 +272,11 @@ export function pickTextFile(accept) {
     input.addEventListener("change", async () => {
       const file = input.files && input.files[0];
       if (!file) return resolve(null);
-      if (file.size > 20 * 1024 * 1024) return resolve({ name: file.name, error: "too_large" });
+      // Larger files could not be handed to the host in one message anyway;
+      // reading them into memory first would only delay saying so. (Leaves
+      // room for the page to drop what the host does not need, such as the
+      // embedded icons of a bookmark export.)
+      if (file.size > 16 * 1024 * 1024) return resolve({ name: file.name, error: "too_large" });
       resolve({ name: file.name, text: await file.text() });
     });
     input.click();

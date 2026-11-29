@@ -42,6 +42,11 @@ pub struct MenuConfig {
     pub search_engine: String,
     /// Proxies a link can be opened through: (id, name).
     pub proxies: Vec<(i64, String)>,
+    /// Whether "open link in private window" is offered. Not from a tab
+    /// that is bound to a proxy: a private window takes the profile's
+    /// default route, so the link would leave the proxy the tab is tied to
+    /// - quietly, by a click on something that sounds *more* private.
+    pub private_window: bool,
 }
 
 /// One entry to add to the menu. An entry with children is a submenu.
@@ -127,10 +132,12 @@ pub fn entries(target: &ContextTarget, config: &MenuConfig) -> Vec<MenuEntry> {
     let mut out = Vec::new();
     if let Some(url) = target.link_url.as_deref().filter(|url| is_web_url(url)) {
         out.push(entry(text.new_tab, ContextAction::OpenInNewTab(url.into())));
-        out.push(entry(
-            text.private_window,
-            ContextAction::OpenInPrivateWindow(url.into()),
-        ));
+        if config.private_window {
+            out.push(entry(
+                text.private_window,
+                ContextAction::OpenInPrivateWindow(url.into()),
+            ));
+        }
         let proxies: Vec<MenuEntry> = config
             .proxies
             .iter()
@@ -472,7 +479,38 @@ mod tests {
             language: "en".into(),
             search_engine: "DuckDuckGo".into(),
             proxies: vec![(7, "Frankfurt 1".into()), (8, "Amsterdam".into())],
+            private_window: true,
         }
+    }
+
+    #[test]
+    fn a_tab_bound_to_a_proxy_does_not_offer_a_private_window() {
+        let target = ContextTarget {
+            link_url: Some("https://example.com/".into()),
+            ..ContextTarget::default()
+        };
+        let ordinary = entries(&target, &config());
+        assert!(ordinary
+            .iter()
+            .any(|entry| matches!(entry.action, Some(ContextAction::OpenInPrivateWindow(_)))));
+        // A private window uses the default route; the link would leave the
+        // proxy this tab is tied to.
+        let bound = entries(
+            &target,
+            &MenuConfig {
+                private_window: false,
+                ..config()
+            },
+        );
+        assert!(!bound
+            .iter()
+            .any(|entry| matches!(entry.action, Some(ContextAction::OpenInPrivateWindow(_)))));
+        // Everything else stays.
+        assert_eq!(bound.len(), ordinary.len() - 1);
+        assert!(matches!(
+            bound[0].action,
+            Some(ContextAction::OpenInNewTab(_))
+        ));
     }
 
     fn labels_of(entries: &[MenuEntry]) -> Vec<&str> {

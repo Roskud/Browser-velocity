@@ -141,6 +141,32 @@ pub fn args<T: serde::de::DeserializeOwned>(value: &Value) -> Result<T, CmdError
     serde_json::from_value(value).map_err(|err| CmdError::invalid(err.to_string()))
 }
 
+/// The start of every script the host evaluates in a view to deliver a reply
+/// or an event: it does nothing unless the document it finds itself in is
+/// one of the browser's own.
+///
+/// A reply is addressed to a function whose name only the document that
+/// asked knows, and that alone keeps it from a page that has replaced that
+/// document in the meantime. This check does not depend on the name staying
+/// secret: `location` cannot be shadowed or redefined by a page, and no page
+/// can be on these origins.
+fn origin_guard() -> &'static str {
+    static GUARD: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    GUARD.get_or_init(|| {
+        use crate::navigation::{UrlFlavor, INTERNAL_PROTOCOL, UI_PROTOCOL};
+        let mut origins = Vec::new();
+        for flavor in [UrlFlavor::HttpsLocalhost, UrlFlavor::CustomScheme] {
+            for protocol in [INTERNAL_PROTOCOL, UI_PROTOCOL] {
+                origins.push(format!("o!==\"{}\"", flavor.origin(protocol)));
+            }
+        }
+        format!(
+            "var o=location.protocol+\"//\"+location.host;if({})return;",
+            origins.join("&&")
+        )
+    })
+}
+
 fn call_script(token: &str, payload: &Value) -> Option<String> {
     if !is_valid_token(token) {
         return None;
@@ -148,7 +174,8 @@ fn call_script(token: &str, payload: &Value) -> Option<String> {
     // serde_json output is a valid JavaScript expression (JSON is a subset of
     // ECMAScript), and the token is hex, so the script cannot be broken out of.
     Some(format!(
-        "(function(){{var f=window[\"__vb_{token}\"];if(typeof f===\"function\")f({payload});}})()"
+        "(function(){{{}var f=window[\"__vb_{token}\"];if(typeof f===\"function\")f({payload});}})()",
+        origin_guard()
     ))
 }
 
@@ -233,6 +260,32 @@ mod tests {
             assert!(!is_valid_token(hostile));
             assert_eq!(reply_script(hostile, 1, &Ok(json!(1))), None);
             assert_eq!(event_script(hostile, "x", &json!(1)), None);
+        }
+    }
+
+    #[test]
+    fn delivery_scripts_do_nothing_outside_the_browsers_own_documents() {
+        let guard = origin_guard();
+        // Exactly the four origins of the browser's documents, both flavors.
+        for origin in [
+            "https://velocity-internal.localhost",
+            "https://velocity-ui.localhost",
+            "velocity-internal://localhost",
+            "velocity-ui://localhost",
+        ] {
+            assert!(guard.contains(&format!("o!==\"{origin}\"")), "{origin}");
+        }
+        assert_eq!(guard.matches("o!==").count(), 4);
+        assert!(guard.starts_with("var o=location.protocol+\"//\"+location.host;if("));
+        assert!(guard.ends_with(")return;"));
+        // And it comes first in every script, before the function is looked up.
+        for script in [
+            reply_script(TOKEN, 1, &Ok(json!(1))).unwrap(),
+            event_script(TOKEN, "x", &json!(1)).unwrap(),
+        ] {
+            let body = script.strip_prefix("(function(){").unwrap();
+            assert!(body.starts_with(guard), "{script}");
+            assert!(body.find("window[").unwrap() > guard.len() - 1);
         }
     }
 

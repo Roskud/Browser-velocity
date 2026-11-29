@@ -155,8 +155,13 @@ Section "WebView2 Runtime"
     download_runtime:
       DetailPrint "Downloading the WebView2 Runtime bootstrapper from Microsoft..."
       ; PowerShell ships with every supported Windows version; it is used here
-      ; because NSIS has no built-in HTTPS download.
-      nsExec::ExecToLog `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$ProgressPreference='SilentlyContinue'; [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -UseBasicParsing -Uri '${WV2_BOOTSTRAPPER_URL}' -OutFile '$PLUGINSDIR\MicrosoftEdgeWebview2Setup.exe'"`
+      ; because NSIS has no built-in HTTPS download. It is started by its full
+      ; path in the system directory - never by name, which Windows would
+      ; also look up in the folder the installer was started from.
+      ; What was downloaded is run only if Windows confirms that it carries a
+      ; valid signature of Microsoft; otherwise the file is deleted and the
+      ; step fails (exit code 3).
+      nsExec::ExecToLog `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$ProgressPreference='SilentlyContinue'; [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; $$f='$PLUGINSDIR\MicrosoftEdgeWebview2Setup.exe'; Invoke-WebRequest -UseBasicParsing -Uri '${WV2_BOOTSTRAPPER_URL}' -OutFile $$f; $$s=Get-AuthenticodeSignature -LiteralPath $$f; if ($$s.Status -ne 'Valid' -or $$s.SignerCertificate.Subject -notlike '*O=Microsoft Corporation*') { Remove-Item -LiteralPath $$f -Force; exit 3 }"`
       Pop $1
       ${If} $1 == "0"
       ${AndIf} ${FileExists} "$PLUGINSDIR\MicrosoftEdgeWebview2Setup.exe"
