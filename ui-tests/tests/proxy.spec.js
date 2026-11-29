@@ -580,6 +580,8 @@ test("the selected proxy offers no Use button, and a failing one says so", async
   // One badge says it: no second "Not responding".
   await expect(selected.locator(".badge.danger")).toHaveCount(0);
   await expect(page.locator(".proxy-table tbody tr", { hasText: "Backup" }).getByRole("button", { name: "Use" })).toHaveCount(1);
+  // The backup standing in can be made the selected proxy.
+  await expect(page.locator(".proxy-table tbody tr", { hasText: "Amsterdam SOCKS" }).getByRole("button", { name: "Use" })).toHaveCount(1);
 });
 
 test("the host's own error text never reaches the page", async ({ page }) => {

@@ -49,6 +49,13 @@
   gap: 8px;
   margin-top: 6px;
 }
+/* Button icons, not the large icon of the empty state. */
+.empty-state .empty-actions .icon {
+  width: 16px;
+  height: 16px;
+  stroke-width: 1.75;
+  color: inherit;
+}
 .proxy-table tr.current {
   background: var(--accent-softer);
 }

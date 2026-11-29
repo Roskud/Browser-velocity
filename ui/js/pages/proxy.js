@@ -311,8 +311,8 @@ function proxyRow(proxy) {
     h(
       "td.tight.actions",
       // The selected proxy is already chosen, working or not: choosing it
-      // again would change nothing.
-      isSelected || (isCurrent && state.mode === "fixed")
+      // again would change nothing. (A backup standing in for it can be.)
+      isSelected
         ? h("span.icon-btn-space")
         : h("button.icon-btn.use", { title: t("pm.use_hint"), attrs: { "aria-label": t("pm.use") }, onclick: () => activate(proxy) }, icon("plug")),
       h("button.icon-btn", { title: t("pm.test"), onclick: () => test([proxy.id]) }, icon("activity")),
