@@ -188,7 +188,11 @@ impl Default for Settings {
             native_window_frame: false,
             density: Density::Comfortable,
 
-            tab_sleep_minutes: 15,
+            // Background tabs suspend after ten minutes idle - WebView2's
+            // TrySuspend trims their memory and resumes them instantly - and
+            // their renderer is destroyed after two hours. Both are
+            // adjustable in Settings - Tabs - Memory.
+            tab_sleep_minutes: 10,
             tab_discard_minutes: 120,
             preload_new_tab: true,
             confirm_close_multiple: false,

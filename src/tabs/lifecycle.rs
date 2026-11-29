@@ -59,15 +59,31 @@ pub fn decide(
     let idle_ms = now_ms.saturating_sub(tab.last_active_ms).max(0);
     let minutes = |m: u32| i64::from(m) * 60_000;
 
-    // Internal pages (`velocity://`) hold no network connections and no page
-    // state worth keeping alive; they follow the same timers.
-    if policy.discard_minutes > 0 && idle_ms >= minutes(policy.discard_minutes) {
-        // POST results and similar pages cannot be recreated by a reload, but
-        // the model cannot tell; discarding is still what every mainstream
-        // browser does after long inactivity, and it is user-configurable.
+    // Internal pages (`velocity://…`) hold no network connections and no
+    // state a reload cannot recreate - settings are saved as they change -
+    // and they reload instantly. So their renderer is freed as soon as the
+    // tab would otherwise be slept (whichever timer comes first), sooner
+    // than the discard timer that web pages wait for.
+    let internal = tab.url.starts_with("velocity://");
+    let discard_at = if internal {
+        match (policy.sleep_minutes, policy.discard_minutes) {
+            (0, 0) => 0,
+            (0, d) => d,
+            (s, 0) => s,
+            (s, d) => s.min(d),
+        }
+    } else {
+        policy.discard_minutes
+    };
+    if discard_at > 0 && idle_ms >= minutes(discard_at) {
+        // POST results and similar web pages cannot be recreated by a
+        // reload, but the model cannot tell; discarding is still what every
+        // mainstream browser does after long inactivity, and it is
+        // user-configurable.
         return LifecycleAction::Discard;
     }
-    if tab.state == TabState::Live
+    if !internal
+        && tab.state == TabState::Live
         && policy.sleep_minutes > 0
         && idle_ms >= minutes(policy.sleep_minutes)
     {
@@ -128,6 +144,39 @@ mod tests {
         assert_eq!(
             decide(POLICY, &sleeping, idle(), 121 * MIN),
             LifecycleAction::Discard
+        );
+    }
+
+    #[test]
+    fn idle_internal_pages_free_their_renderer_at_the_sleep_mark() {
+        let mut tab = live_tab();
+        tab.url = "velocity://newtab".into();
+        // Before the sleep mark it is kept.
+        assert_eq!(decide(POLICY, &tab, idle(), 14 * MIN), LifecycleAction::Keep);
+        // At the sleep mark an internal page is discarded (not slept): its
+        // renderer is freed far sooner than the 120-minute discard timer,
+        // and it reloads instantly when shown again.
+        assert_eq!(
+            decide(POLICY, &tab, idle(), 15 * MIN),
+            LifecycleAction::Discard
+        );
+        // With sleeping turned off it falls back to the discard timer.
+        let discard_only = LifecyclePolicy {
+            sleep_minutes: 0,
+            discard_minutes: 30,
+        };
+        assert_eq!(
+            decide(discard_only, &tab, idle(), 29 * MIN),
+            LifecycleAction::Keep
+        );
+        assert_eq!(
+            decide(discard_only, &tab, idle(), 30 * MIN),
+            LifecycleAction::Discard
+        );
+        // A web page still sleeps first and is discarded only later.
+        assert_eq!(
+            decide(POLICY, &live_tab(), idle(), 15 * MIN),
+            LifecycleAction::Sleep
         );
     }
 
