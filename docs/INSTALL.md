@@ -43,7 +43,7 @@
 Тихая установка:
 
 ```bash
-VelocityBrowser-0.1.0-setup.exe /S
+VelocityBrowser-0.1.1-setup.exe /S
 ```
 
 При тихой установке отсутствующий WebView2 Runtime скачивается без вопроса.
@@ -67,7 +67,7 @@ velocity.exe --user-data-dir D:\VelocityData
 Сумму скачанного файла показывает команда:
 
 ```bash
-certutil -hashfile VelocityBrowser-0.1.0-setup.exe SHA256
+certutil -hashfile VelocityBrowser-0.1.1-setup.exe SHA256
 ```
 
 Совпадение означает, что файл скачан без искажений и совпадает с
@@ -86,7 +86,7 @@ certutil -hashfile VelocityBrowser-0.1.0-setup.exe SHA256
 
 ## Обновление Velocity
 
-Автоматического обновления в версии 0.1.0 нет. Чтобы обновить браузер,
+Автоматического обновления пока нет. Чтобы обновить браузер,
 запустите установщик новой версии:
 
 1. Он устанавливается поверх предыдущей версии в тот же каталог.

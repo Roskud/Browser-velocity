@@ -88,7 +88,7 @@ pub fn handle(
                 (disposition, opener) => win.open_url(core, &display, disposition, opener),
             }
             if caller.role == ViewRole::Overlay {
-                win.dismiss_overlay(core);
+                win.dismiss_overlay(core, "the popup opened an address");
             }
             done()
         }
@@ -209,7 +209,7 @@ pub fn handle(
             };
             win.navigate_input(core, target, &input, go.typed);
             if caller.role == ViewRole::Overlay {
-                win.dismiss_overlay(core);
+                win.dismiss_overlay(core, "the popup navigated");
             }
             win.focus_content();
             done()

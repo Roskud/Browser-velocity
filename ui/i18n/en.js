@@ -185,6 +185,7 @@ export default {
   "shield.adblock": "Ad blocking",
   "shield.clear_site": "Clear site data",
   "shield.open_privacy": "Privacy settings",
+  "shield.no_site": "This is a page of the browser itself: there is no site here to block anything on.",
   "tracking.off": "Off",
   "tracking.basic": "Basic",
   "tracking.balanced": "Balanced",

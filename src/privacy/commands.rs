@@ -58,11 +58,17 @@ pub fn handle(
             let tab = win.strip.active();
             let url = tab.map(|t| t.url.clone()).unwrap_or_default();
             let display = navigation::display_url(&url);
-            let host = navigation::host_of(&url);
+            // Only a web page has a site to protect or to clear. One of the
+            // browser's own pages has none ("history" is not a host).
+            let host = if navigation::is_web_url(&url) {
+                navigation::host_of(&url)
+            } else {
+                String::new()
+            };
             Some(Ok(json!({
                 "host": host,
                 "security": display.security,
-                "protection": core.filter.protects(&host),
+                "protection": !host.is_empty() && core.filter.protects(&host),
                 "blocked": tab.map(|t| t.blocked).unwrap_or(0),
                 "tracking_level": core.settings.tracking_prevention,
                 "adblock_enabled": core.settings.adblock_enabled,

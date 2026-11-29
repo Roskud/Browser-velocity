@@ -187,6 +187,7 @@ export default {
   "shield.adblock": "Блокировка рекламы",
   "shield.clear_site": "Очистить данные сайта",
   "shield.open_privacy": "Настройки приватности",
+  "shield.no_site": "Это страница самого браузера: сайта, на котором можно что-то блокировать, здесь нет.",
   "tracking.off": "Выключена",
   "tracking.basic": "Базовая",
   "tracking.balanced": "Сбалансированная",

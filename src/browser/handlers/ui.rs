@@ -192,7 +192,18 @@ pub fn handle(
             done()
         }
         "overlay.close" => {
-            win.dismiss_overlay(core);
+            #[derive(Deserialize)]
+            struct Close {
+                #[serde(default)]
+                reason: String,
+            }
+            // Why the popup closed itself is for the log only.
+            let why = match args::<Close>(raw).map(|close| close.reason) {
+                Ok(reason) if reason == "blur" => "the popup lost the focus",
+                Ok(reason) if reason == "escape" => "Escape in the popup",
+                _ => "the popup closed itself",
+            };
+            win.dismiss_overlay(core, why);
             done()
         }
 
@@ -209,7 +220,7 @@ pub fn handle(
             match Command::from_name(&run.name) {
                 Some(command) => {
                     if caller.role == ViewRole::Overlay {
-                        win.dismiss_overlay(core);
+                        win.dismiss_overlay(core, "the popup ran a command");
                     }
                     win.run_command(core, command);
                     done()

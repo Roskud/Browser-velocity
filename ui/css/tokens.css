@@ -52,7 +52,7 @@
 
   --font-ui: "Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI", system-ui, -apple-system,
     "Helvetica Neue", "Noto Sans", sans-serif;
-  --font-mono: "Cascadia Code", "Cascadia Mono", Consolas, "DejaVu Sans Mono", monospace;
+  --font-mono: "Cascadia Mono", Consolas, "DejaVu Sans Mono", monospace;
   --font-size: 13px;
   --font-size-s: 12px;
   --font-size-xs: 11px;

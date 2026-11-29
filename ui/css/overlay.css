@@ -2,6 +2,10 @@
  *
  * The popup WebView is an opaque rectangle sized exactly to its content, so
  * the popup fills the whole document and draws its own border.
+ *
+ * A popup is laid out against the limits the host sends with it (--max-w,
+ * set by the script), never against the viewport: while a popup is being
+ * measured the viewport still has the size of the previous popup.
  */
 body.overlay {
   background: var(--bg-elevated);
@@ -15,13 +19,10 @@ body.overlay {
   display: flex;
   flex-direction: column;
   width: max-content;
-  max-width: 100vw;
+  max-width: var(--max-w, 800px);
   border: 1px solid var(--line-strong);
   border-radius: var(--radius-m);
   background: var(--bg-elevated);
-}
-.popup.fill {
-  width: 100vw;
 }
 .popup-scroll {
   overflow-y: auto;
@@ -224,15 +225,28 @@ body.overlay {
 }
 
 /* ---- Bubbles ------------------------------------------------------------ */
+/* A bubble is as wide as its widest row that cannot wrap - a row of buttons,
+ * whose labels are longer in some languages - within these bounds. The inner
+ * limit is the popup's own, less its border. */
 .bubble {
+  --inner-w: calc(var(--max-w, 800px) - 2px);
   display: flex;
   flex-direction: column;
   gap: 12px;
-  width: 320px;
+  width: max-content;
+  min-width: min(320px, var(--inner-w));
+  max-width: min(440px, var(--inner-w));
   padding: 14px;
 }
 .bubble.wide {
-  width: 360px;
+  min-width: min(360px, var(--inner-w));
+}
+/* Running text wraps inside the bubble instead of widening it. */
+.bubble-note,
+.bubble > .field,
+.bubble > .empty {
+  width: 0;
+  min-width: 100%;
 }
 .bubble-title {
   display: flex;
@@ -255,6 +269,7 @@ body.overlay {
 }
 .bubble-actions {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
   gap: 8px;
 }

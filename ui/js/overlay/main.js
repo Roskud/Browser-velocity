@@ -13,8 +13,9 @@ const popup = document.getElementById("popup");
 let current = null; // { kind, data, limits, cleanup[] }
 let generation = 0;
 
-function close() {
-  send("overlay.close");
+/** Closes the popup. `reason` ("blur", "escape") only goes to the host's log. */
+function close(reason) {
+  send("overlay.close", { reason: reason || "done" });
 }
 
 function runCommand(name) {
@@ -27,15 +28,23 @@ function openPage(url, disposition) {
   close();
 }
 
-/** Reports the popup's natural size to the host. */
+/**
+ * Reports the popup's natural size to the host.
+ *
+ * The popup is measured against the limits the host sent, not against the
+ * viewport: this document's window still has the size the previous popup
+ * needed, and a popup measured inside that comes out clipped.
+ */
 function reportSize() {
   if (!current) return;
   const limits = current.limits;
+  const maxWidth = Math.max(1, Math.floor(limits.max_width));
+  popup.style.setProperty("--max-w", maxWidth + "px");
   popup.style.maxHeight = limits.max_height + "px";
+  popup.style.width = current.fill ? Math.min(Math.ceil(limits.anchor_width), maxWidth) + "px" : "";
   const rect = popup.getBoundingClientRect();
-  const width = current.fill ? limits.anchor_width : Math.ceil(rect.width);
   send("overlay.resize", {
-    width: Math.max(1, Math.min(width, limits.max_width)),
+    width: Math.max(1, Math.min(Math.ceil(rect.width), maxWidth)),
     height: Math.max(1, Math.min(Math.ceil(rect.height), limits.max_height)),
     generation: current.generation,
   });
@@ -452,7 +461,7 @@ const views = {
     return h(
       "div.bubble",
       h("div.bubble-title", icon("shield-check"), t("shield.title")),
-      site.host ? h("div.bubble-note.selectable", { text: site.host }) : null,
+      site.host ? h("div.bubble-note.selectable", { text: site.host }) : h("div.bubble-note", { text: t("shield.no_site") }),
       h(
         "div.bubble-row",
         h("div.grow", t("shield.protection")),
@@ -647,6 +656,7 @@ function teardown() {
   current = null;
   mount(popup);
   popup.className = "popup";
+  popup.style.width = "";
 }
 
 on("overlay.show", async (payload) => {
@@ -685,12 +695,12 @@ on("overlay.hide", teardown);
 
 // Losing focus dismisses the popup.
 window.addEventListener("blur", () => {
-  if (current) close();
+  if (current) close("blur");
 });
 window.addEventListener("keydown", (event) => {
   if (event.key === "Escape") {
     event.preventDefault();
-    close();
+    close("escape");
     return;
   }
   if (event.ctrlKey || event.altKey || event.metaKey || /^F\d+$/.test(event.key)) {

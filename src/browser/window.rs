@@ -897,7 +897,7 @@ impl BrowserWindow {
             && self.views.contains_key(&id)
             && previous.is_some_and(|p| self.views.contains_key(&p));
         if previous != Some(id) {
-            self.close_overlay(core);
+            self.close_overlay(core, "another tab was activated");
             if self.find.open {
                 self.find = FindState::default();
             }
@@ -1598,12 +1598,17 @@ impl BrowserWindow {
         }
         // Clicking the button of the popup that is already open closes it.
         if self.overlay_open.as_ref().map(|o| o.kind.as_str()) == Some(kind) && request.is_none() {
-            self.close_overlay(core);
+            self.close_overlay(core, "its button was pressed again");
             return;
         }
-        self.close_overlay(core);
+        self.close_overlay(core, "another popup takes its place");
         self.ensure_overlay(core);
         self.overlay_generation += 1;
+        tracing::debug!(
+            kind,
+            generation = self.overlay_generation,
+            "popup requested"
+        );
         self.overlay_open = Some(OverlayOpen {
             kind: kind.to_string(),
             anchor,
@@ -1669,6 +1674,9 @@ impl BrowserWindow {
         );
         let first = !open.shown;
         open.shown = true;
+        if first {
+            tracing::debug!(kind = %open.kind, width, height, "popup shown");
+        }
         if let Some(overlay) = &self.overlay {
             overlay.set_bounds(rect);
             if first {
@@ -1742,7 +1750,7 @@ impl BrowserWindow {
         if let Some(view) = self.active_view() {
             view.select_context_menu_item(request, engine_choice);
         }
-        self.close_overlay(core);
+        self.close_overlay(core, "the page menu was answered");
         match custom {
             Some(index) => self.run_page_menu_action(core, request, index),
             None => self.page_menu = None,
@@ -1792,8 +1800,13 @@ impl BrowserWindow {
     }
 
     /// Hides the popup. Returns what was open.
-    pub fn close_overlay(&mut self, _core: &mut Core) -> Option<(String, Option<u64>)> {
+    pub fn close_overlay(
+        &mut self,
+        _core: &mut Core,
+        why: &'static str,
+    ) -> Option<(String, Option<u64>)> {
         let open = self.overlay_open.take()?;
+        tracing::debug!(kind = %open.kind, shown = open.shown, why, "popup closed");
         if open.kind == "page_menu" {
             // The engine is waiting for the menu's outcome. If it was already
             // answered this does nothing; otherwise the menu was dismissed.

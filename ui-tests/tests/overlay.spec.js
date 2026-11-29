@@ -206,3 +206,133 @@ test("losing focus dismisses the popup", async ({ page }) => {
   await page.evaluate(() => window.dispatchEvent(new Event("blur")));
   expect(await page.evaluate(() => window.__mock.count("overlay.close"))).toBe(1);
 });
+
+// ---------------------------------------------------------------- sizing --
+//
+// The host keeps one hidden window for every popup. While a popup is being
+// measured that window still has the size of the previous popup (320x200
+// before the first one), and the host then gives it exactly the size the
+// document reported. So a popup has to report what it needs whatever the
+// window's size is at that moment, and then fit what it reported.
+
+const SIZED_POPUPS = [
+  ["main_menu", { zoom: 1.1, show_bookmarks_bar: true, devtools: true }],
+  ["tab_menu", { id: 2 }],
+  [
+    "page_menu",
+    {
+      request_id: 4,
+      items: [
+        { kind: "command", id: 11, label: "Открыть ссылку в новой вкладке", icon: "tab", custom: 0 },
+        { kind: "separator" },
+        { kind: "command", id: 12, label: "Копировать адрес ссылки", hint: "Ctrl+Shift+C" },
+      ],
+    },
+  ],
+  ["bookmark_folder", { id: 11 }],
+  ["zoom", {}],
+  ["bookmark", {}],
+  ["proxy", {}],
+  ["downloads", {}],
+  ["downloads", {}, { "downloads.list": [] }, "empty"],
+  ["shield", {}],
+  ["shield", {}, { "privacy.site_state": { host: "", security: "internal", protection: false, blocked: 0, tracking_level: "balanced", adblock_enabled: true, route: "Direct" } }, "browser page"],
+  ["site_info", {}],
+  ["profile", {}],
+  ["omnibox", { text: "" }],
+];
+
+/** Shows a popup the way the host does and returns what does not fit. */
+async function showAndMeasure(page, kind, data, overrides, lang, before) {
+  await page.setViewportSize(before);
+  await installMockHost(page, overrides || {});
+  await page.goto(`/overlay.html?theme=dark&lang=${lang}`);
+  await expect.poll(() => page.evaluate(() => window.__mock.count("overlay.ready"))).toBe(1);
+  await page.evaluate(
+    ([kind, data]) =>
+      window.__mock.emit("overlay.show", { kind, data, generation: 3, max_width: 1268, max_height: 600, anchor_width: 640 }),
+    [kind, data]
+  );
+  await expect.poll(() => page.evaluate(() => window.__mock.count("overlay.resize"))).toBeGreaterThan(0);
+  const size = await page.evaluate(() => window.__mock.last("overlay.resize"));
+  // The host gives the window the reported size.
+  await page.setViewportSize({ width: size.width, height: size.height });
+  const problems = await page.evaluate(() => {
+    const popup = document.getElementById("popup");
+    const box = popup.getBoundingClientRect();
+    const found = [];
+    if (box.right > innerWidth + 0.5 || box.bottom > innerHeight + 0.5) {
+      found.push(`the popup is ${box.width}x${box.height} in a window of ${innerWidth}x${innerHeight}`);
+    }
+    for (const element of popup.querySelectorAll("*")) {
+      const rect = element.getBoundingClientRect();
+      if (rect.width === 0 || rect.height === 0) continue;
+      if (rect.left >= box.left - 0.5 && rect.right <= box.right + 0.5) continue;
+      // Sticking out of something that cuts it on purpose (a long name
+      // ending in an ellipsis) is fine, as long as that thing itself fits.
+      let cut = false;
+      for (let parent = element.parentElement; parent && parent !== popup; parent = parent.parentElement) {
+        if (getComputedStyle(parent).overflowX === "visible") continue;
+        const outer = parent.getBoundingClientRect();
+        cut = outer.left >= box.left - 0.5 && outer.right <= box.right + 0.5;
+        break;
+      }
+      if (!cut) {
+        const text = (element.textContent || "").trim().slice(0, 40);
+        found.push(`<${element.tagName.toLowerCase()} class="${element.className}"> "${text}" spans ${rect.left}..${rect.right}, the popup ${box.left}..${box.right}`);
+      }
+    }
+    return found;
+  });
+  return { size, problems };
+}
+
+for (const lang of ["ru", "en"]) {
+  for (const [kind, data, overrides, variant] of SIZED_POPUPS) {
+    const name = variant ? `${kind} (${variant})` : kind;
+    test(`${name} popup fits the size it reports, ${lang}`, async ({ page }) => {
+      const errors = collectErrors(page);
+      // Measured in the window as the host first creates it.
+      const small = await showAndMeasure(page, kind, data, overrides, lang, { width: 320, height: 200 });
+      expect(small.problems).toEqual([]);
+      // And the size does not depend on what the window was before.
+      const large = await showAndMeasure(page, kind, data, overrides, lang, { width: 1280, height: 800 });
+      expect(large.problems).toEqual([]);
+      expect(small.size).toEqual(large.size);
+      expect(errors).toEqual([]);
+    });
+  }
+}
+
+test("a bubble is as wide as its row of buttons needs", async ({ page }) => {
+  // The Russian labels of this row do not fit the usual 320 px.
+  const { size, problems } = await showAndMeasure(page, "profile", {}, {}, "ru", { width: 320, height: 200 });
+  expect(problems).toEqual([]);
+  expect(size.width).toBeGreaterThan(322);
+  const buttons = page.locator(".bubble-actions .btn");
+  await expect(buttons).toHaveCount(2);
+  const tops = await buttons.evaluateAll((nodes) => nodes.map((node) => Math.round(node.getBoundingClientRect().top)));
+  expect(tops[0]).toBe(tops[1]); // one row, not wrapped
+});
+
+test("in a window too narrow for a row of buttons they wrap instead of being cut", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 200 });
+  await installMockHost(page, {});
+  await page.goto("/overlay.html?theme=dark&lang=ru");
+  await expect.poll(() => page.evaluate(() => window.__mock.count("overlay.ready"))).toBe(1);
+  await page.evaluate(() =>
+    window.__mock.emit("overlay.show", { kind: "profile", data: {}, generation: 3, max_width: 260, max_height: 600, anchor_width: 0 })
+  );
+  await expect.poll(() => page.evaluate(() => window.__mock.count("overlay.resize"))).toBeGreaterThan(0);
+  const size = await page.evaluate(() => window.__mock.last("overlay.resize"));
+  expect(size.width).toBeLessThanOrEqual(260);
+  await page.setViewportSize({ width: size.width, height: size.height });
+  const edges = await page.locator(".bubble-actions .btn").evaluateAll((nodes) =>
+    nodes.map((node) => {
+      const rect = node.getBoundingClientRect();
+      return [rect.left >= 0, rect.right <= innerWidth, Math.round(rect.top)];
+    })
+  );
+  expect(edges.every(([left, right]) => left && right)).toBe(true);
+  expect(edges[0][2]).not.toBe(edges[1][2]);
+});

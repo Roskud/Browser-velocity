@@ -297,8 +297,13 @@ impl BrowserWindow {
                 let own_menu = self
                     .page_menu()
                     .is_some_and(|menu| menu.tab == id && menu.opened.elapsed() < SAME_CLICK);
-                if !by_browser && !own_menu && self.overlay_kind().is_some() {
-                    self.dismiss_overlay(core);
+                if self.overlay_kind().is_none() {
+                    return;
+                }
+                if by_browser || own_menu {
+                    tracing::debug!(by_browser, own_menu, "focus report closes no popup");
+                } else {
+                    self.dismiss_overlay(core, "the page got the focus");
                 }
             }
             ViewEvent::CloseRequested => self.close_tab(core, id),
@@ -321,6 +326,12 @@ impl BrowserWindow {
                     .get(id)
                     .is_some_and(|tab| tab.proxy_id().is_none());
                 let menu = super::context_menu::build(&target, &config, &items);
+                tracing::debug!(
+                    request,
+                    rows = menu.rows.len(),
+                    on_screen = self.strip.active_id() == Some(id),
+                    "page menu requested"
+                );
                 if menu.rows.is_empty() || self.strip.active_id() != Some(id) {
                     // Nothing to offer (or not the tab on screen): let the
                     // engine go on without a choice.
@@ -752,8 +763,8 @@ impl BrowserWindow {
     // --------------------------------------------------------------- overlay --
 
     /// Closes the popup and settles whatever request it was answering.
-    pub fn dismiss_overlay(&mut self, core: &mut Core) {
-        if let Some((kind, request)) = self.close_overlay(core) {
+    pub fn dismiss_overlay(&mut self, core: &mut Core, why: &'static str) {
+        if let Some((kind, request)) = self.close_overlay(core, why) {
             if kind == "page_menu" {
                 self.page_menu = None;
                 if let (Some(request), Some(view)) = (request, self.active_view()) {
@@ -956,7 +967,7 @@ impl BrowserWindow {
             Command::RotateProxy => handlers::rotate_proxy_now(self, core),
             Command::Escape => {
                 if self.overlay_kind().is_some() {
-                    self.dismiss_overlay(core);
+                    self.dismiss_overlay(core, "Escape");
                 } else if self.find.open {
                     self.close_find();
                 } else if self.fullscreen {

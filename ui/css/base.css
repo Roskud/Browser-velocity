@@ -90,8 +90,11 @@ textarea {
   cursor: text;
 }
 
+/* Addresses, hashes, codes: shown character for character. A font with
+ * programming ligatures would draw "www" or "://" as one glyph. */
 .mono {
   font-family: var(--font-mono);
+  font-variant-ligatures: none;
   font-size: 12px;
 }
 

@@ -276,7 +276,7 @@ impl App {
             }
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                 if let Some(win) = self.windows.get_mut(&id) {
-                    win.dismiss_overlay(&mut self.core);
+                    win.dismiss_overlay(&mut self.core, "the window was resized");
                     win.layout();
                     win.mark_dirty();
                     win.session_dirty = true;

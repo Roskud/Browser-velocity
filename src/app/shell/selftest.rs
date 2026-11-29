@@ -163,9 +163,20 @@ const COOKIE_NAME: &str = "velocity_selftest=";
 /// Suffix under which a request that carried the cookie is recorded.
 const WITH_COOKIE: &str = "+cookie";
 const COOKIE_PAGE: &str = "<!doctype html><html><head><title>Velocity Cookie Page</title></head><body>cookie</body></html>";
+/// Title of the menu page, followed by the number of its load.
+const MENU_PAGE_TITLE: &str = "Velocity Menu Page ";
+
 /// A page whose upper part is one link and whose lower part is nothing, so
 /// a click lands on a link or on the page itself depending on its height.
-const MENU_PAGE: &str = "<!doctype html><html><head><title>Velocity Menu Page</title></head><body><a href=\"/page2\" style=\"position:fixed;left:0;top:0;right:0;height:40%;display:block\">a link across the top</a></body></html>";
+///
+/// The title carries how often the page has been requested: after a reload
+/// the tab shows a title it cannot have had before, so "the reloaded
+/// document is on screen" can be told from "the reload has not begun yet".
+fn menu_page(load: usize) -> String {
+    format!(
+        "<!doctype html><html><head><title>{MENU_PAGE_TITLE}{load}</title></head><body><a href=\"/page2\" style=\"position:fixed;left:0;top:0;right:0;height:40%;display:block\">a link across the top</a></body></html>"
+    )
+}
 const BLOCKED_HOST: &str = "tracker.localhost";
 const ALLOWED_HOST: &str = "allowed.localhost";
 const LATE_HOST: &str = "late.localhost";
@@ -212,6 +223,8 @@ fn serve(
     }
     let path = request_line.split_whitespace().nth(1).unwrap_or("/");
     let path = path.split('?').next().unwrap_or("/");
+    // How often this path has been requested, this request included.
+    let mut load = 1;
     if let Ok(mut seen) = paths.lock() {
         // A request that carried the cookie is recorded under its own name.
         seen.push(if has_cookie && path.starts_with("/cookie-") {
@@ -219,6 +232,7 @@ fn serve(
         } else {
             path.to_string()
         });
+        load = seen.iter().filter(|seen| seen.as_str() == path).count();
     }
     if path == "/redirect-internal" {
         // A server that answers with a redirect to one of the browser's own
@@ -261,7 +275,7 @@ fn serve(
             "200 OK",
             "text/html; charset=utf-8",
             "",
-            MENU_PAGE.as_bytes().to_vec(),
+            menu_page(load).into_bytes(),
         ),
         "/cookie-main" | "/cookie-proxy" => (
             "200 OK",
@@ -344,11 +358,11 @@ pub struct SelfTest {
     /// Start of the idle measurement: when, and the processor time used
     /// until then by the browser process and by the engine (ms).
     idle_start: Option<(Instant, u64, u64)>,
-    /// Progress of the page-menu step, what its menu looked like and how
-    /// often the page had been requested before the engine's refresh.
+    /// Progress of the page-menu step, what its menu looked like and which
+    /// load of the page was on screen before the engine's refresh.
     menu_phase: u8,
     menu_shape: (usize, usize),
-    menu_reloads: usize,
+    menu_load: usize,
     /// Progress of the content-filter step.
     blocking_phase: u8,
     /// Whether the first check of that step ran before the per-host
@@ -631,7 +645,7 @@ impl SelfTest {
             idle_start: None,
             menu_phase: 0,
             menu_shape: (0, 0),
-            menu_reloads: 0,
+            menu_load: 0,
             blocking_phase: 0,
             blocking_under_catch_all: false,
             clear_phase: 0,
@@ -701,7 +715,7 @@ impl SelfTest {
             let direct = core.settings.proxy_mode == crate::proxy::config::ProxyMode::Direct;
             for win in app.windows.values_mut() {
                 if win.overlay_kind().is_some() {
-                    win.dismiss_overlay(core);
+                    win.dismiss_overlay(core, "self-test");
                 }
                 if !direct {
                     let _ = crate::browser::handlers::set_setting(
@@ -1328,10 +1342,17 @@ fn step_page_menu(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         win.navigate_display(core, tab_id, &url, true, false);
         return Poll::Pending;
     }
-    let loaded = win
+    // Which load of the page the tab shows, once it has finished loading.
+    let shown = win
         .strip
         .get(tab_id)
-        .is_some_and(|tab| !tab.loading && tab.title == "Velocity Menu Page");
+        .filter(|tab| !tab.loading)
+        .and_then(|tab| {
+            tab.title
+                .strip_prefix(MENU_PAGE_TITLE)?
+                .parse::<usize>()
+                .ok()
+        });
     // The link covers the upper 40 % of the page.
     let page_height = (win.logical_size().1 - win.chrome_height()).max(100.0);
     let click = |win: &BrowserWindow, on_link: bool| {
@@ -1352,7 +1373,7 @@ fn step_page_menu(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             .unwrap_or_default()
     };
     test.progress = Some(format!(
-        "phase {}; page loaded: {loaded}; tab: {:?}; popup: {:?}; menu: {:?}; requests for the page: {}; tabs: {}",
+        "phase {}; load on screen: {shown:?}; tab: {:?}; popup: {:?}; menu: {:?}; requests for the page: {}; tabs: {}",
         test.menu_phase,
         win.strip
             .get(tab_id)
@@ -1364,9 +1385,10 @@ fn step_page_menu(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     ));
     match test.menu_phase {
         1 => {
-            if !loaded {
+            let Some(load) = shown else {
                 return Poll::Pending;
-            }
+            };
+            test.menu_load = load;
             if !click(win, false) {
                 return Poll::Fail("the right click could not be sent".into());
             }
@@ -1398,14 +1420,18 @@ fn step_page_menu(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                 ));
             }
             test.menu_shape.1 = rows;
-            test.menu_reloads = test.server.requests_for("/menu-page");
             win.answer_page_menu(core, Some(reload), None);
             test.menu_phase = 3;
             Poll::Pending
         }
-        // The engine carried out its command: the page was requested again.
+        // The engine carried out its command: the page was requested again
+        // and the tab shows that later load, finished. Only then is the next
+        // click sent: one that arrives while the page is being replaced goes
+        // to a document on its way out, and its menu goes with it. (That the
+        // server has seen the request is not enough to wait for: the browser
+        // learns that the reload began a moment later.)
         3 => {
-            if test.server.requests_for("/menu-page") <= test.menu_reloads || !loaded {
+            if !shown.is_some_and(|load| load > test.menu_load) {
                 return Poll::Pending;
             }
             if !click(win, true) {
@@ -1585,7 +1611,7 @@ fn step_overlay(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     ));
     match win.overlay_kind() {
         Some("main_menu") if win.overlay_is_shown() => {
-            win.dismiss_overlay(core);
+            win.dismiss_overlay(core, "self-test");
             Poll::Pass(if test.switch_count == 0 {
                 "the popup document rendered the main menu and was placed".into()
             } else {
