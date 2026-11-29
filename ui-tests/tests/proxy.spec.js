@@ -157,13 +157,29 @@ test("export includes passwords only after an explicit choice", async ({ page })
   await expect(dialog.locator(".export-warning")).toBeHidden();
   await dialog.getByRole("button", { name: "Save to file" }).click();
   expect(await last(page, "proxy.export")).toEqual({ ids: [], format: "host_port", include_passwords: false });
+});
 
+test("an export with passwords is left to the browser: the page gets no text", async ({ page }) => {
+  // With passwords the host answers "confirm in my own bar" and nothing else.
+  const errors = await open(page, { "proxy.export": { confirm: true, count: 3 } });
   await page.getByRole("button", { name: "Export" }).first().click();
-  await page.locator(".dialog").getByText("Include passwords").click();
-  await expect(page.locator(".dialog .export-warning")).toContainText("readable form");
-  await page.locator(".dialog select").selectOption("json");
-  await page.locator(".dialog").getByRole("button", { name: "Save to file" }).click();
+  const dialog = page.locator(".dialog");
+  await expect(dialog.getByRole("button", { name: "Copy" })).toBeEnabled();
+  await dialog.getByText("Include passwords").click();
+  await expect(dialog.locator(".export-warning")).toContainText("readable form");
+  await expect(dialog.locator(".export-warning")).toContainText("writes the file itself");
+  // Nothing to copy: the passwords never come here.
+  await expect(dialog.getByRole("button", { name: "Copy" })).toBeDisabled();
+  await dialog.locator("select").selectOption("json");
+  // The page must not try to save a file of its own.
+  let downloads = 0;
+  page.on("download", () => (downloads += 1));
+  await dialog.getByRole("button", { name: "Save to file" }).click();
   expect(await last(page, "proxy.export")).toEqual({ ids: [], format: "json", include_passwords: true });
+  await expect(page.locator(".page-toast")).toContainText("Confirm the export in the bar");
+  await page.waitForTimeout(200);
+  expect(downloads).toBe(0);
+  expect(errors).toEqual([]);
 });
 
 test("deleting asks first and names the consequences", async ({ page }) => {

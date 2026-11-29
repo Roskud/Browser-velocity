@@ -339,13 +339,42 @@ pub fn delete_range(conn: &mut Connection, from_ms: i64, to_ms: i64) -> Result<u
     Ok(removed)
 }
 
-/// Deletes everything.
+/// Deletes everything - the visits, and what else tells where the user has
+/// been: the list of closed tabs, the session of the previous run (kept for
+/// "restore previous tabs") and the icons of sites, except those of
+/// bookmarked sites, which the bookmarks still show. The session of the
+/// current run stays: those tabs are open.
 pub fn clear(conn: &mut Connection) -> Result<()> {
     let tx = conn.transaction()?;
     tx.execute("DELETE FROM history_visits", [])?;
     tx.execute("DELETE FROM history_urls", [])?;
+    tx.execute("DELETE FROM closed_tabs", [])?;
+    tx.execute("DELETE FROM sessions WHERE kind = 'previous'", [])?;
+    let kept = bookmarked_hosts(&tx)?;
+    let hosts: Vec<String> = {
+        let mut stmt = tx.prepare("SELECT host FROM favicons")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    for host in hosts.iter().filter(|host| !kept.contains(*host)) {
+        tx.execute("DELETE FROM favicons WHERE host = ?1", [host])?;
+    }
     tx.commit()?;
     Ok(())
+}
+
+/// Hosts of all bookmarked addresses.
+pub fn bookmarked_hosts(conn: &Connection) -> Result<std::collections::HashSet<String>> {
+    let mut stmt = conn.prepare("SELECT url FROM bookmarks WHERE url IS NOT NULL")?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+    let mut hosts = std::collections::HashSet::new();
+    for url in rows {
+        let host = crate::navigation::host_of(&url?);
+        if !host.is_empty() {
+            hosts.insert(host);
+        }
+    }
+    Ok(hosts)
 }
 
 /// Number of distinct URLs and of visits.
@@ -644,5 +673,61 @@ mod tests {
         record_visit(&conn, "https://a.example/", "A", 100, Transition::Link).unwrap();
         clear(&mut conn).unwrap();
         assert_eq!(counts(&conn).unwrap(), (0, 0));
+    }
+
+    #[test]
+    fn clear_also_removes_what_else_tells_where_the_user_has_been() {
+        let mut conn = conn();
+        record_visit(
+            &conn,
+            "https://visited.example/",
+            "V",
+            100,
+            Transition::Link,
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO closed_tabs (data, closed_at) VALUES ('{\"url\":\"https://closed.example/\"}', 1);
+             INSERT INTO sessions (kind, data, updated_at) VALUES ('previous', '{\"tabs\":[\"https://before.example/\"]}', 1);
+             INSERT INTO sessions (kind, data, updated_at) VALUES ('current', '{\"tabs\":[\"https://open.example/\"]}', 1);
+             INSERT INTO favicons (host, data, updated_at) VALUES ('visited.example', 'data:x', 1);
+             INSERT INTO favicons (host, data, updated_at) VALUES ('kept.example', 'data:y', 1);
+             INSERT INTO bookmarks (parent_id, position, is_folder, title, url, created_at)
+                 VALUES (2, 0, 0, 'Kept', 'https://kept.example/page', 1);",
+        )
+        .unwrap();
+        assert_eq!(
+            bookmarked_hosts(&conn).unwrap(),
+            std::collections::HashSet::from(["kept.example".to_string()])
+        );
+
+        clear(&mut conn).unwrap();
+
+        let count = |sql: &str| -> i64 { conn.query_row(sql, [], |row| row.get(0)).unwrap() };
+        assert_eq!(counts(&conn).unwrap(), (0, 0));
+        assert_eq!(count("SELECT COUNT(*) FROM closed_tabs"), 0);
+        assert_eq!(
+            count("SELECT COUNT(*) FROM sessions WHERE kind = 'previous'"),
+            0
+        );
+        // The tabs that are open stay open; their session is not history.
+        assert_eq!(
+            count("SELECT COUNT(*) FROM sessions WHERE kind = 'current'"),
+            1
+        );
+        // Icons go with the sites - except for bookmarks, which still show theirs.
+        let icons: Vec<String> = conn
+            .prepare("SELECT host FROM favicons ORDER BY host")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(icons, vec!["kept.example".to_string()]);
+        // The bookmark itself is untouched.
+        assert_eq!(
+            count("SELECT COUNT(*) FROM bookmarks WHERE url IS NOT NULL"),
+            1
+        );
     }
 }

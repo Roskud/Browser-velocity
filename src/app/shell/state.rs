@@ -71,6 +71,9 @@ pub enum AppAction {
     BookmarksChanged,
     /// Downloads changed: refresh download indicators.
     DownloadsChanged,
+    /// The whole history was cleared: what the running browser still
+    /// remembers of it goes too.
+    HistoryCleared,
     /// Hosts were added to the content filter: open views start watching
     /// requests to them.
     FilterDomainsAdded(Vec<String>),

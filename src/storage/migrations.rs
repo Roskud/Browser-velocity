@@ -212,6 +212,17 @@ BEGIN
 END;
 "#,
     },
+    Migration {
+        version: 3,
+        name: "downloads started in a private window are marked",
+        // A file downloaded in a private window stays on disk - the user
+        // asked for it - but the record of it does not outlive the private
+        // windows: it is removed when the last of them closes, and at the
+        // next start in case the browser did not get to that.
+        sql: r#"
+ALTER TABLE downloads ADD COLUMN private INTEGER NOT NULL DEFAULT 0;
+"#,
+    },
 ];
 
 /// Schema of the installation-wide database (`global.db`).

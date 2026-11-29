@@ -105,6 +105,8 @@ export function dialog({ title, iconName, build, buttons, large }) {
         h("button.btn", {
           class: (button.kind || "") + (button.left ? " left" : ""),
           text: button.label,
+          // A name the dialog's own code can find the button by.
+          attrs: button.action ? { "data-action": button.action } : {},
           onclick: async () => {
             if (button.onclick) {
               try {

@@ -234,6 +234,7 @@ pub fn handle(
             let clear = parse!(Clear);
             if clear.history {
                 core.metrics.clear_navigations();
+                core.queue(crate::app::shell::state::AppAction::HistoryCleared);
             }
             let (history, downloads) = (clear.history, clear.downloads);
             if downloads {

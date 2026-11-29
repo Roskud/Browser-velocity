@@ -782,9 +782,15 @@ async function exportDialog(ids) {
   ];
   const passwords = h("input.check", { type: "checkbox" });
   const warning = h("div.export-warning");
-  passwords.addEventListener("change", () =>
-    mount(warning, passwords.checked ? notice("danger", t("pm.export.password_warning")) : null)
-  );
+  // Passwords are never handed to this page. With them included, the browser
+  // asks for confirmation in its own bar and writes the file itself - so
+  // there is nothing to copy here.
+  const copyButton = () => document.querySelector(".dialog [data-action='copy-export']");
+  passwords.addEventListener("change", () => {
+    mount(warning, passwords.checked ? notice("danger", t("pm.export.password_warning")) : null);
+    const copy = copyButton();
+    if (copy) copy.disabled = passwords.checked;
+  });
   const fetchText = async () =>
     call("proxy.export", { ids, format: formatValue, include_passwords: passwords.checked });
   await dialog({
@@ -802,7 +808,9 @@ async function exportDialog(ids) {
       {
         label: t("common.copy"),
         kind: "ghost",
+        action: "copy-export",
         onclick: async () => {
+          if (passwords.checked) return;
           const result = await fetchText();
           await navigator.clipboard.writeText(result.text);
           toast(t("common.copied"), "ok");
@@ -813,6 +821,11 @@ async function exportDialog(ids) {
         kind: "primary",
         onclick: async () => {
           const result = await fetchText();
+          if (result.confirm) {
+            // The browser took it from here.
+            toast(t("pm.export.confirm_in_bar"), "ok");
+            return;
+          }
           saveTextFile(`velocity-proxies.${result.extension}`, result.text, result.extension === "json" ? "application/json" : "text/plain");
         },
       },

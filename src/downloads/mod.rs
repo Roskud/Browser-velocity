@@ -53,9 +53,12 @@ impl DownloadState {
 #[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Danger {
+    /// A type that is only ever displayed or played when opened.
     Safe,
-    /// The file type can run code when opened (programs, scripts, installers,
-    /// shortcuts, macro-enabled documents...).
+    /// Anything else: a type that can run code or reconfigure the system
+    /// when opened (programs, scripts, installers, shortcuts, documents with
+    /// macros or scripts...), or a type the browser does not know. Opening
+    /// one from the download list takes an explicit confirmation.
     Executable,
 }
 
@@ -84,99 +87,26 @@ pub struct Download {
     pub ended_at: Option<i64>,
 }
 
-/// File extensions that execute code (or configure the system) when opened
-/// on Windows.
-const EXECUTABLE_EXTENSIONS: &[&str] = &[
-    "exe",
-    "msi",
-    "msp",
-    "mst",
-    "msix",
-    "msixbundle",
-    "appx",
-    "appxbundle",
-    "appinstaller",
-    "com",
-    "scr",
-    "pif",
-    "cpl",
-    "bat",
-    "cmd",
-    "ps1",
-    "psm1",
-    "psd1",
-    "ps1xml",
-    "vbs",
-    "vbe",
-    "vb",
-    "js",
-    "jse",
-    "ws",
-    "wsf",
-    "wsc",
-    "wsh",
-    "hta",
-    "jar",
-    "jnlp",
-    "lnk",
-    "url",
-    "scf",
-    "inf",
-    "ins",
-    "isp",
-    "reg",
-    "msc",
-    "msh",
-    "msh1",
-    "msh2",
-    "mshxml",
-    "application",
-    "gadget",
-    "dll",
-    "ocx",
-    "sys",
-    "drv",
-    "chm",
-    "hlp",
-    "iso",
-    "img",
-    "vhd",
-    "vhdx",
-    "settingcontent-ms",
-    "website",
-    "docm",
-    "dotm",
-    "xlsm",
-    "xltm",
-    "xlam",
-    "pptm",
-    "potm",
-    "ppam",
-    "ppsm",
-    "sldm",
-    "py",
-    "pyw",
-    "rb",
-    "pl",
-    "sh",
-    "apk",
-    "deb",
-    "rpm",
-    "action",
-    "workflow",
-    "library-ms",
-    "search-ms",
-    "diagcab",
-    "diagcfg",
-    "diagpkg",
-    "cab",
-    "xll",
-    "wll",
-    "xbap",
-    "ade",
-    "adp",
-    "mde",
-    "accde",
+/// File types that are inert when opened: they are shown or played, and
+/// nothing in them runs or configures anything.
+///
+/// The question is asked this way round on purpose. Windows knows hundreds
+/// of file types that execute, script or reconfigure something when opened,
+/// and new ones keep being found; a list of the dangerous ones is never
+/// complete. A list of the harmless ones only has to be right about what is
+/// on it - everything else, known or unknown, with or without an extension,
+/// is opened from the download list only after an explicit confirmation.
+const INERT_EXTENSIONS: &[&str] = &[
+    // Text and data.
+    "txt", "log", "md", "csv", "tsv", "json", "yaml", "yml", "toml",
+    // Documents without macros or scripts.
+    "pdf", "epub", "docx", "xlsx", "pptx", "odt", "ods", "odp",
+    // Images (not SVG: it is a document that can carry script).
+    "jpg", "jpeg", "png", "gif", "webp", "bmp", "tif", "tiff", "ico", "avif", "heic",
+    // Audio and video.
+    "mp3", "wav", "flac", "ogg", "oga", "opus", "m4a", "aac", "mp4", "m4v", "mkv", "webm", "mov",
+    "avi", "mpg", "mpeg", "3gp", // Archives (opening one shows what is inside).
+    "zip", "7z", "rar", "tar", "gz", "tgz", "bz2", "xz", "zst",
 ];
 
 /// Classifies a file by its (final) extension.
@@ -185,13 +115,14 @@ pub fn classify_danger(path: &str) -> Danger {
     // Windows ignores trailing dots and spaces: "evil.exe." runs as evil.exe.
     let name = name.trim_end_matches(['.', ' ']);
     let extension = match name.rsplit_once('.') {
-        Some((_, ext)) => ext.to_ascii_lowercase(),
-        None => return Danger::Safe,
+        Some((stem, ext)) if !stem.is_empty() => ext.to_ascii_lowercase(),
+        // No extension: nothing says what opening it does.
+        _ => return Danger::Executable,
     };
-    if EXECUTABLE_EXTENSIONS.contains(&extension.as_str()) {
-        Danger::Executable
-    } else {
+    if INERT_EXTENSIONS.contains(&extension.as_str()) {
         Danger::Safe
+    } else {
+        Danger::Executable
     }
 }
 
@@ -302,17 +233,20 @@ fn row_to_download(row: &rusqlite::Row<'_>) -> rusqlite::Result<Download> {
 const COLUMNS: &str =
     "id, url, path, mime, total_bytes, received_bytes, state, error, started_at, ended_at";
 
-/// Records a new download and returns its id.
+/// Records a new download and returns its id. `private`: it was started in
+/// a private window, and the record goes when those windows do
+/// ([`forget_private`]).
 pub fn insert(
     conn: &Connection,
     url: &str,
     path: &str,
     mime: &str,
     total_bytes: i64,
+    private: bool,
 ) -> Result<i64> {
     conn.prepare_cached(
-        "INSERT INTO downloads (url, path, mime, total_bytes, received_bytes, state, danger, started_at)
-         VALUES (?1, ?2, ?3, ?4, 0, 'in_progress', ?5, ?6)",
+        "INSERT INTO downloads (url, path, mime, total_bytes, received_bytes, state, danger, started_at, private)
+         VALUES (?1, ?2, ?3, ?4, 0, 'in_progress', ?5, ?6, ?7)",
     )?
     .execute(params![
         url,
@@ -320,9 +254,34 @@ pub fn insert(
         mime,
         total_bytes,
         classify_danger(path).as_str(),
-        now_ms()
+        now_ms(),
+        private
     ])?;
     Ok(conn.last_insert_rowid())
+}
+
+/// Removes the records of downloads started in private windows. With
+/// `also_running` false, transfers still under way keep their record until
+/// they end (the list has to show them); at start-up nothing is running and
+/// everything goes.
+pub fn forget_private(conn: &Connection, also_running: bool) -> Result<usize> {
+    Ok(conn.execute(
+        if also_running {
+            "DELETE FROM downloads WHERE private = 1"
+        } else {
+            "DELETE FROM downloads WHERE private = 1 AND state NOT IN ('in_progress', 'paused')"
+        },
+        [],
+    )?)
+}
+
+/// Was this download started in a private window?
+pub fn is_private(conn: &Connection, id: i64) -> Result<bool> {
+    Ok(conn
+        .prepare_cached("SELECT private FROM downloads WHERE id = ?1")?
+        .query_row([id], |row| row.get::<_, bool>(0))
+        .optional()?
+        .unwrap_or(false))
 }
 
 pub fn update_progress(
@@ -456,21 +415,207 @@ mod tests {
             "installer.msi",
             "page.hta",
             "disk.iso",
+            // Types a list of "dangerous extensions" keeps missing.
+            "desktop.rdp",
+            "app.appref-ms",
+            "component.sct",
+            "sandbox.wsb",
+            "look.theme",
+            "query.iqy",
+            "sheet.slk",
+            "old.doc",
+            "old.xls",
+            "old.ppt",
+            "text.rtf",
+            "page.html",
+            "page.htm",
+            "page.xhtml",
+            "picture.svg",
+            "data.xml",
+            "movie.wmv",
+            "playlist.asx",
+            "font.ttf",
+            "letter.eml",
+            "notes.one",
+            // Unknown types, and no type at all.
+            "data.qqq",
+            "file.",
+            "exe",
+            "no_extension",
+            ".bashrc",
+            "",
         ] {
             assert_eq!(classify_danger(path), Danger::Executable, "{path}");
         }
         for path in [
             "photo.jpg",
+            "PHOTO.JPG",
             "report.pdf",
             "archive.zip",
             "notes.txt",
-            "exe",
-            "no_extension",
             "song.mp3",
+            "clip.mkv",
+            "table.xlsx",
             "my.exe.txt",
             "C:\\dir.exe\\file.txt",
+            "trailing.txt. ",
         ] {
             assert_eq!(classify_danger(path), Danger::Safe, "{path}");
+        }
+    }
+
+    #[test]
+    fn nothing_known_to_run_code_is_on_the_inert_list() {
+        // The other way round: types known to execute, script or configure.
+        for dangerous in [
+            "exe",
+            "msi",
+            "msp",
+            "mst",
+            "msix",
+            "msixbundle",
+            "appx",
+            "appxbundle",
+            "appinstaller",
+            "com",
+            "scr",
+            "pif",
+            "cpl",
+            "bat",
+            "cmd",
+            "ps1",
+            "psm1",
+            "psd1",
+            "ps1xml",
+            "vbs",
+            "vbe",
+            "vb",
+            "js",
+            "jse",
+            "ws",
+            "wsf",
+            "wsc",
+            "wsh",
+            "hta",
+            "jar",
+            "jnlp",
+            "lnk",
+            "url",
+            "scf",
+            "inf",
+            "ins",
+            "isp",
+            "reg",
+            "msc",
+            "msh",
+            "msh1",
+            "msh2",
+            "mshxml",
+            "application",
+            "gadget",
+            "dll",
+            "ocx",
+            "sys",
+            "drv",
+            "chm",
+            "hlp",
+            "iso",
+            "img",
+            "vhd",
+            "vhdx",
+            "settingcontent-ms",
+            "website",
+            "docm",
+            "dotm",
+            "xlsm",
+            "xltm",
+            "xlam",
+            "pptm",
+            "potm",
+            "ppam",
+            "ppsm",
+            "sldm",
+            "py",
+            "pyw",
+            "rb",
+            "pl",
+            "sh",
+            "apk",
+            "deb",
+            "rpm",
+            "action",
+            "workflow",
+            "library-ms",
+            "search-ms",
+            "diagcab",
+            "diagcfg",
+            "diagpkg",
+            "cab",
+            "xll",
+            "wll",
+            "xbap",
+            "ade",
+            "adp",
+            "mde",
+            "accde",
+            "rdp",
+            "appref-ms",
+            "sct",
+            "wsb",
+            "theme",
+            "themepack",
+            "iqy",
+            "slk",
+            "doc",
+            "dot",
+            "xls",
+            "xlt",
+            "ppt",
+            "pot",
+            "pps",
+            "rtf",
+            "html",
+            "htm",
+            "xhtml",
+            "mht",
+            "mhtml",
+            "svg",
+            "xml",
+            "xsl",
+            "wmv",
+            "wma",
+            "asx",
+            "asf",
+            "ttf",
+            "otf",
+            "eml",
+            "msg",
+            "one",
+            "pub",
+            "vsd",
+            "torrent",
+            "php",
+            "lua",
+            "ahk",
+            "command",
+            "dmg",
+            "pkg",
+            "app",
+            "desktop",
+            "scpt",
+            "terminal",
+        ] {
+            assert!(
+                !INERT_EXTENSIONS.contains(&dangerous),
+                "{dangerous} must not open without a confirmation"
+            );
+        }
+        // Lower case, no dots, no duplicates.
+        let mut seen = std::collections::HashSet::new();
+        for inert in INERT_EXTENSIONS {
+            assert_eq!(*inert, inert.to_ascii_lowercase());
+            assert!(!inert.contains('.') && !inert.is_empty());
+            assert!(seen.insert(*inert), "{inert} is listed twice");
         }
     }
 
@@ -540,6 +685,7 @@ mod tests {
             "/d/file.zip",
             "application/zip",
             1000,
+            false,
         )
         .unwrap();
         assert_eq!(active_count(&conn).unwrap(), 1);
@@ -577,6 +723,7 @@ mod tests {
             "/d/setup.exe",
             "",
             -1,
+            false,
         )
         .unwrap();
         finish(&conn, id, DownloadState::Completed, None, None).unwrap();
@@ -593,11 +740,60 @@ mod tests {
     }
 
     #[test]
+    fn records_of_private_downloads_go_with_the_private_windows() {
+        let conn = conn();
+        let normal = insert(
+            &conn,
+            "https://example.com/a.zip",
+            "/d/a.zip",
+            "",
+            -1,
+            false,
+        )
+        .unwrap();
+        let done = insert(&conn, "https://example.com/p.zip", "/d/p.zip", "", -1, true).unwrap();
+        let running = insert(&conn, "https://example.com/q.zip", "/d/q.zip", "", -1, true).unwrap();
+        finish(&conn, done, DownloadState::Completed, None, None).unwrap();
+        assert!(is_private(&conn, done).unwrap());
+        assert!(!is_private(&conn, normal).unwrap());
+        assert!(!is_private(&conn, 9999).unwrap());
+
+        // The last private window closes: finished private downloads are
+        // forgotten, a transfer still under way keeps its entry for now.
+        assert_eq!(forget_private(&conn, false).unwrap(), 1);
+        assert!(get(&conn, done).unwrap().is_none());
+        assert!(get(&conn, running).unwrap().is_some());
+        assert!(get(&conn, normal).unwrap().is_some());
+
+        // The next start: nothing of a private window is left.
+        assert_eq!(forget_private(&conn, true).unwrap(), 1);
+        assert!(get(&conn, running).unwrap().is_none());
+        assert!(get(&conn, normal).unwrap().is_some());
+        assert_eq!(forget_private(&conn, true).unwrap(), 0);
+    }
+
+    #[test]
     fn interrupted_and_cancelled_cannot_be_opened() {
         let conn = conn();
-        let a = insert(&conn, "https://example.com/a.txt", "/d/a.txt", "", -1).unwrap();
+        let a = insert(
+            &conn,
+            "https://example.com/a.txt",
+            "/d/a.txt",
+            "",
+            -1,
+            false,
+        )
+        .unwrap();
         finish(&conn, a, DownloadState::Interrupted, None, Some("network")).unwrap();
-        let b = insert(&conn, "https://example.com/b.txt", "/d/b.txt", "", -1).unwrap();
+        let b = insert(
+            &conn,
+            "https://example.com/b.txt",
+            "/d/b.txt",
+            "",
+            -1,
+            false,
+        )
+        .unwrap();
         finish(&conn, b, DownloadState::Cancelled, None, None).unwrap();
         for id in [a, b] {
             assert_eq!(
@@ -614,8 +810,24 @@ mod tests {
     #[test]
     fn stale_downloads_are_interrupted_at_startup() {
         let conn = conn();
-        insert(&conn, "https://example.com/a.bin", "/d/a.bin", "", -1).unwrap();
-        let done = insert(&conn, "https://example.com/b.bin", "/d/b.bin", "", -1).unwrap();
+        insert(
+            &conn,
+            "https://example.com/a.bin",
+            "/d/a.bin",
+            "",
+            -1,
+            false,
+        )
+        .unwrap();
+        let done = insert(
+            &conn,
+            "https://example.com/b.bin",
+            "/d/b.bin",
+            "",
+            -1,
+            false,
+        )
+        .unwrap();
         finish(&conn, done, DownloadState::Completed, None, None).unwrap();
         assert_eq!(mark_stale_interrupted(&conn).unwrap(), 1);
         let all = list(&conn, "", 10, 0).unwrap();
@@ -642,9 +854,18 @@ mod tests {
             "/d/Report.PDF",
             "",
             -1,
+            false,
         )
         .unwrap();
-        let b = insert(&conn, "https://other.example/x.zip", "/d/x.zip", "", -1).unwrap();
+        let b = insert(
+            &conn,
+            "https://other.example/x.zip",
+            "/d/x.zip",
+            "",
+            -1,
+            false,
+        )
+        .unwrap();
         finish(&conn, a, DownloadState::Completed, None, None).unwrap();
         assert_eq!(list(&conn, "report", 10, 0).unwrap().len(), 1);
         assert_eq!(list(&conn, "", 10, 0).unwrap().len(), 2);

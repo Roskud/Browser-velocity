@@ -736,14 +736,27 @@ pub fn create_content_view(
                 nav_shared.on_navigation(&nav_sink, target)
             });
 
-            let new_window_sink = sink.clone();
-            builder = builder.with_new_window_req_handler(move |url, _features| {
-                new_window_sink.send(ViewEvent::NewWindow {
-                    url,
-                    user_gesture: true,
+            // A page never gets a window of the engine's: what it asks to
+            // open becomes a tab, if anything. On Windows the request is
+            // reported by a handler of our own (`win::attach_new_window`),
+            // which also knows whether a user gesture is behind it; this
+            // engine does not tell, so every request counts as wanted.
+            #[cfg(windows)]
+            {
+                builder =
+                    builder.with_new_window_req_handler(|_url, _features| NewWindowResponse::Deny);
+            }
+            #[cfg(not(windows))]
+            {
+                let new_window_sink = sink.clone();
+                builder = builder.with_new_window_req_handler(move |url, _features| {
+                    new_window_sink.send(ViewEvent::NewWindow {
+                        url,
+                        user_gesture: true,
+                    });
+                    NewWindowResponse::Deny
                 });
-                NewWindowResponse::Deny
-            });
+            }
 
             let title_sink = sink.clone();
             builder = builder.with_document_title_changed_handler(move |title| {
@@ -871,6 +884,15 @@ impl ContentView {
             Ok(literal) => self.eval(&format!("location.replace({literal})")),
             Err(_) => self.navigate(platform_url),
         }
+    }
+
+    /// Leaves the view with nothing but its downloads: the page is replaced
+    /// by a blank one and silenced. For the view of a closed tab that is
+    /// only kept so that a transfer can finish - its page must not go on
+    /// running where nobody can see it.
+    pub fn park(&self) {
+        self.set_muted(true);
+        self.navigate("about:blank");
     }
 
     /// Does this view own downloads that are still running?
@@ -1116,6 +1138,16 @@ impl ContentView {
     /// (CSS pixels), through the engine's own input pipeline. Returns false
     /// where the engine integration cannot do it. For the self-test.
     pub fn synthetic_right_click(&self, x: f64, y: f64) -> bool {
+        self.synthetic_click(x, y, "right")
+    }
+
+    /// Presses and releases the left mouse button at a point of the page:
+    /// a click the engine takes for the user's own.
+    pub fn synthetic_left_click(&self, x: f64, y: f64) -> bool {
+        self.synthetic_click(x, y, "left")
+    }
+
+    fn synthetic_click(&self, x: f64, y: f64, button: &str) -> bool {
         #[cfg(windows)]
         {
             ["mousePressed", "mouseReleased"].iter().all(|kind| {
@@ -1123,14 +1155,14 @@ impl ContentView {
                     &self.webview,
                     "Input.dispatchMouseEvent",
                     &serde_json::json!({
-                        "type": kind, "x": x, "y": y, "button": "right", "clickCount": 1,
+                        "type": kind, "x": x, "y": y, "button": button, "clickCount": 1,
                     }),
                 )
             })
         }
         #[cfg(not(windows))]
         {
-            let _ = (x, y);
+            let _ = (x, y, button);
             false
         }
     }

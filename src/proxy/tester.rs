@@ -98,7 +98,11 @@ pub fn parse_ip_report(body: &str) -> IpReport {
     report
 }
 
-/// Decodes a chunked body. Returns `None` while it is incomplete.
+/// Decodes a chunked body. Returns `None` while it is incomplete - and for
+/// anything that will never be complete: a chunk larger than an answer may
+/// be, a size that is not a number. (The sizes are whatever the server
+/// wrote, up to the largest number there is; nothing is computed with them
+/// before they are known to be small.)
 fn decode_chunked(mut data: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     loop {
@@ -109,11 +113,14 @@ fn decode_chunked(mut data: &[u8]) -> Option<Vec<u8>> {
         if size == 0 {
             return Some(out);
         }
-        if data.len() < size + 2 || out.len() + size > MAX_ANSWER {
+        if size > MAX_ANSWER || out.len() + size > MAX_ANSWER {
             return None;
         }
-        out.extend_from_slice(&data[..size]);
-        data = &data[size + 2..];
+        // The chunk and the line end after it.
+        let chunk = data.get(..size)?;
+        let rest = data.get(size + 2..)?;
+        out.extend_from_slice(chunk);
+        data = rest;
     }
 }
 
@@ -492,6 +499,36 @@ mod tests {
         );
         assert_eq!(decode_chunked(b"4\r\nip="), None);
         assert_eq!(decode_chunked(b"zz\r\n"), None);
+        // Sizes are the server's to choose - up to the largest number there
+        // is. None of these may do more than fail to decode.
+        for hostile in [
+            &b"2\r\nab\r\nffffffffffffffff\r\n"[..],
+            b"ffffffffffffffff\r\n",
+            b"fffffffffffffffe\r\nab",
+            b"7fffffffffffffff\r\nab\r\n",
+            b"fffffffffffffffffffffffff\r\n",
+            b"10001\r\n",
+            b"2\r\na",
+            b"2\r\nab",
+            b"2\r\nab\r",
+            b"-1\r\n",
+            b"+2\r\nab\r\n0\r\n\r\n",
+            b"\r\n",
+            b"",
+        ] {
+            let _ = decode_chunked(hostile);
+        }
+        assert_eq!(decode_chunked(b"2\r\nab\r\nffffffffffffffff\r\n"), None);
+        assert_eq!(decode_chunked(b"ffffffffffffffff\r\nab"), None);
+        // A whole answer that is too large is not decoded either.
+        let mut big = Vec::new();
+        for _ in 0..(MAX_ANSWER / 1024 + 1) {
+            big.extend_from_slice(b"400\r\n");
+            big.extend_from_slice(&[b'x'; 1024]);
+            big.extend_from_slice(b"\r\n");
+        }
+        big.extend_from_slice(b"0\r\n\r\n");
+        assert_eq!(decode_chunked(&big), None);
         let response =
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
         assert_eq!(complete_body(response), Some((200, b"hello".to_vec())));

@@ -71,6 +71,12 @@ const PAGE2: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>V
 const PAGE3: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Velocity Test Page 3</title></head>
 <body><p>page three</p></body></html>"#;
 
+/// A page that opens a window by itself while it loads (nobody asked), and
+/// has a link that opens one when the user clicks it.
+const POPUP_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Velocity Popup Page</title></head>
+<body><a href="/page3" target="_blank" style="position:fixed;left:0;top:0;right:0;height:40%;display:block">opens a new tab when clicked</a>
+<script>window.open("/page2");</script></body></html>"#;
+
 fn hostile_page(internal_url: &str) -> String {
     format!(
         r#"<!doctype html><html><head><meta charset="utf-8"><title>Velocity Hostile Page</title></head>
@@ -281,6 +287,12 @@ fn serve(
             "",
             PAGE3.as_bytes().to_vec(),
         ),
+        "/popup-page" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            "",
+            POPUP_PAGE.as_bytes().to_vec(),
+        ),
         "/hostile" => (
             "200 OK",
             "text/html; charset=utf-8",
@@ -362,6 +374,8 @@ pub struct SelfTest {
     pause_phase: u8,
     pause_hits: u64,
     pause_since: Option<Instant>,
+    /// Progress of the popup step.
+    popup_phase: u8,
 }
 
 struct ProxyFixture {
@@ -533,6 +547,11 @@ impl SelfTest {
                     run: step_page_menu,
                 },
                 Step {
+                    name: "popups_need_a_user_gesture",
+                    timeout: second(30),
+                    run: step_popups,
+                },
+                Step {
                     name: "popup_document",
                     timeout: second(20),
                     run: step_overlay,
@@ -627,6 +646,7 @@ impl SelfTest {
             pause_phase: 0,
             pause_hits: 0,
             pause_since: None,
+            popup_phase: 0,
         })
     }
 
@@ -1438,6 +1458,107 @@ fn step_page_menu(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             Poll::Pass(format!(
                 "a right click opened the browser's own menu: on the page, {rows} rows of the engine's, and its refresh reloaded the page; on a link, {own} entries of the browser's first, and \"open link in new tab\" opened it in a background tab"
             ))
+        }
+    }
+}
+
+/// A window a page opens by itself is not opened: the user is told and
+/// offered it. A window opened by the user's click becomes a tab.
+fn step_popups(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    if !cfg!(windows) {
+        return Poll::Skip(
+            "whether a user gesture is behind a new window is reported by WebView2 only".into(),
+        );
+    }
+    let url = test.server.url("/popup-page");
+    let unasked = test.server.url("/page2");
+    let clicked = test.server.url("/page3");
+    let Some(tab_id) = test.first_tab else {
+        return Poll::Fail("no tab".into());
+    };
+    let core = &mut app.core;
+    let Some(win) = app.windows.values_mut().next() else {
+        return Poll::Fail("no window".into());
+    };
+    if first {
+        test.popup_phase = 1;
+        test.tab_count = win.strip.len();
+        win.navigate_display(core, tab_id, &url, true, false);
+        return Poll::Pending;
+    }
+    let loaded = win
+        .strip
+        .get(tab_id)
+        .is_some_and(|tab| !tab.loading && tab.title == "Velocity Popup Page");
+    let notice = win
+        .infobars
+        .iter()
+        .find(|bar| bar.tag == format!("popup-blocked:{tab_id}"))
+        .map(|bar| bar.params.clone());
+    let urls: Vec<String> = win.strip.tabs().iter().map(|tab| tab.url.clone()).collect();
+    test.progress = Some(format!(
+        "phase {}; page loaded: {loaded}; notice: {notice:?}; tabs: {urls:?}",
+        test.popup_phase
+    ));
+    if urls.contains(&unasked) {
+        return Poll::Fail("the window the page opened by itself became a tab".into());
+    }
+    match test.popup_phase {
+        // The page's own window.open() was refused and reported.
+        1 => {
+            let Some(notice) = notice else {
+                return Poll::Pending;
+            };
+            if !loaded {
+                return Poll::Pending;
+            }
+            if win.strip.len() != test.tab_count {
+                return Poll::Fail(format!("{} tabs after a blocked popup", win.strip.len()));
+            }
+            if notice["count"] != 1 || notice["site"] != "127.0.0.1" {
+                return Poll::Fail(format!("the notice says {notice}"));
+            }
+            // Now a click on the link, as the user would.
+            let page_height = (win.logical_size().1 - win.chrome_height()).max(100.0);
+            let sent = win
+                .view(tab_id)
+                .is_some_and(|view| view.synthetic_left_click(80.0, page_height * 0.2));
+            if !sent {
+                return Poll::Fail("the click could not be sent".into());
+            }
+            test.popup_phase = 2;
+            Poll::Pending
+        }
+        // The clicked link opened in a new tab, in front.
+        2 => {
+            let Some(opened) = win
+                .strip
+                .tabs()
+                .iter()
+                .find(|tab| tab.id != tab_id && tab.url == clicked)
+                .map(|tab| (tab.id, tab.loading, tab.title.clone()))
+            else {
+                return Poll::Pending;
+            };
+            if opened.1 || opened.2 != "Velocity Test Page 3" {
+                return Poll::Pending;
+            }
+            if win.strip.active_id() != Some(opened.0) {
+                return Poll::Fail("the clicked link did not open in front".into());
+            }
+            win.close_tab(core, opened.0);
+            win.activate_tab(core, tab_id);
+            test.popup_phase = 3;
+            Poll::Pending
+        }
+        _ => {
+            if win.strip.len() != test.tab_count {
+                return Poll::Pending;
+            }
+            Poll::Pass(
+                "a window the page opened by itself was not opened and the user was told; a link the user clicked opened in a new tab"
+                    .into(),
+            )
         }
     }
 }

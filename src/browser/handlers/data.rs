@@ -256,6 +256,9 @@ pub fn handle(
                 return Some(Err(CmdError::invalid("unknown range")));
             };
             core.metrics.clear_navigations();
+            if from == 0 {
+                core.queue(AppAction::HistoryCleared);
+            }
             db(core, responder, move |conn| {
                 let removed = if from == 0 {
                     history::clear(conn)?;

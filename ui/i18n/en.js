@@ -418,7 +418,7 @@ export default {
   "pm.export.title_selected#many": "Export {n} proxies",
   "pm.export.title_selected#other": "Export {n} proxies",
   "pm.export.include_passwords": "Include passwords",
-  "pm.export.password_warning": "The exported text will contain the passwords in readable form. Anyone who gets the file or the clipboard contents can use your proxies.",
+  "pm.export.password_warning": "The file will contain the passwords in readable form. Anyone who gets it can use your proxies. Velocity writes the file itself after you confirm in the bar at the top of the window.",
   "pm.export.save": "Save to file",
   "pm.rule.intro": "Send chosen sites through a particular proxy, directly, or nowhere at all. Rules are checked from top to bottom; the first one that matches decides.",
   "pm.rule.scope": "A rule matches the host each connection goes to - including redirects, subdomains and WebSockets. Resources a page loads from other domains (CDNs, APIs, analytics) follow the rules for those domains, not the rule of the page that uses them.",
@@ -926,4 +926,15 @@ export default {
   "neterror.proxy_restart.text": "Your proxy settings forbid direct connections, but the proxy can only take over after a restart. So that nothing leaves from your own address in the meantime, {host} was not contacted.",
   "neterror.restart_hint": "Use “Restart now” in the bar at the top of the window, or in the Proxy Manager.",
   "pm.notice.paused": "Direct connections are forbidden, but the proxy can only take over after a restart. Until then ordinary tabs are not loaded; tabs bound to a proxy keep working.",
+
+  // ---- Blocked pop-ups ----
+  "infobar.popup_blocked": "Pop-up windows blocked on {site}: {count}.",
+  "infobar.popup_open": "Open the last one",
+
+  // ---- Export with passwords ----
+  "pm.export.confirm_in_bar": "Confirm the export in the bar at the top of the window. Velocity writes the file itself; passwords are never handed to a page.",
+  "infobar.export_passwords": "Save {count} proxies together with their passwords, in readable form, to a file in {folder}?",
+  "infobar.export_save": "Save with passwords",
+  "toast.export_saved": "Saved {count} proxies to {path}",
+  "toast.export_failed": "The file could not be written.",
 };

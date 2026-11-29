@@ -107,8 +107,10 @@ impl BrowserWindow {
                 }
             }
             ViewEvent::LoadStarted { url } => {
-                // A new document: the previous page's bridge token is void.
+                // A new document: the previous page's bridge token is void,
+                // and so is whatever it was asking the user.
                 self.forget_page_token(id);
+                self.forget_tab_requests(id);
                 self.apply_url(core, id, &url);
                 if let Some(tab) = self.strip.get_mut(id) {
                     tab.loading = true;
@@ -212,12 +214,21 @@ impl BrowserWindow {
             ViewEvent::NavigationDenied { url } => {
                 tracing::debug!(len = url.len(), "navigation denied by policy");
             }
-            ViewEvent::NewWindow { url, .. } => {
+            ViewEvent::NewWindow { url, user_gesture } => {
                 // Popups open as tabs next to their opener, in its context.
                 // The address is the page's choice: only a web address (or
                 // the blank page) is opened for it.
-                if navigation::is_web_url(&url) || url == "about:blank" {
+                if !(navigation::is_web_url(&url) || url == "about:blank") {
+                    return;
+                }
+                // Without a user gesture behind it - a script that opens
+                // windows while the page loads, or on a timer - nothing is
+                // opened; the user is told and can open it. And even with
+                // gestures, a page gets only a few tabs in a row.
+                if user_gesture && self.popup_allowance(id) {
                     self.open_url(core, &url, Disposition::Foreground, Some(id));
+                } else if navigation::is_web_url(&url) {
+                    self.note_blocked_popup(id, url);
                 }
             }
             ViewEvent::Favicon { data_url } => {
@@ -591,8 +602,9 @@ impl BrowserWindow {
                 let (insert_url, insert_path) = (url.clone(), path.clone());
                 // Synchronous on purpose: the row id is needed to route the
                 // progress events that follow immediately.
+                let private = self.private;
                 let row = core.db.call(move |conn| {
-                    downloads::insert(conn, &insert_url, &insert_path, &mime, total_bytes)
+                    downloads::insert(conn, &insert_url, &insert_path, &mime, total_bytes, private)
                 });
                 match row {
                     Ok(row) => {

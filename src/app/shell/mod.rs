@@ -463,6 +463,7 @@ impl App {
                 }
             }
             AppAction::RestorePreviousSession(id) => self.restore_previous_session(id),
+            AppAction::HistoryCleared => self.on_history_cleared(),
         }
     }
 
@@ -747,8 +748,44 @@ impl App {
             self.begin_exit(0);
             return;
         }
+        let was_private = self.windows.get(&id).is_some_and(|win| win.private);
         self.windows.remove(&id);
         self.focus_order.retain(|other| *other != id);
+        if was_private && !self.windows.values().any(|win| win.private) {
+            // The last private window is gone: so is the record of what was
+            // downloaded in private windows. (A transfer still running keeps
+            // its entry until the next start; the files stay in any case.)
+            self.core.db.execute("forget private downloads", |conn| {
+                downloads::forget_private(conn, false).map(|_| ())
+            });
+            self.core.queue(AppAction::DownloadsChanged);
+        }
+        self.save_session(false);
+    }
+
+    /// The whole history was cleared in the database. What the running
+    /// browser still holds of it is dropped as well: the closed tabs of
+    /// every window, the previous run's session and the offer to restore it,
+    /// and the icons of sites that are neither open nor bookmarked.
+    fn on_history_cleared(&mut self) {
+        self.previous_session = None;
+        let mut open_hosts = std::collections::HashSet::new();
+        for win in self.windows.values_mut() {
+            win.strip.clear_closed();
+            win.remove_infobars_tagged("restore-session");
+            for tab in win.strip.tabs() {
+                open_hosts.insert(crate::navigation::host_of(&tab.url));
+            }
+            win.mark_dirty();
+        }
+        let bookmarked = self
+            .core
+            .db
+            .call(|conn| crate::history::bookmarked_hosts(conn))
+            .unwrap_or_default();
+        self.core
+            .favicons
+            .retain(|host, _| open_hosts.contains(host) || bookmarked.contains(host));
         self.save_session(false);
     }
 
@@ -1215,6 +1252,9 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
         let settings = Settings::load(conn)?;
         let last_session = session::rotate_at_startup(conn)?;
         downloads::mark_stale_interrupted(conn)?;
+        // Private windows do not outlive a run; neither does the record of
+        // what was downloaded in them (the files stay).
+        downloads::forget_private(conn, true)?;
         let closed = session::load_closed_tabs(conn)?;
         Ok((settings, last_session, closed))
     });

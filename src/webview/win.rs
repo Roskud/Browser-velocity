@@ -571,6 +571,7 @@ pub fn attach_content(
         ),
     );
     log_failure("external protocols", attach_external(webview, sink.clone()));
+    log_failure("new windows", attach_new_window(webview, sink.clone()));
     log_failure(
         "context menu",
         attach_context_menu(webview, sink.clone(), extras.menus.clone()),
@@ -1054,7 +1055,10 @@ fn attach_permissions(
     pending: Rc<RefCell<HashMap<u64, PendingPermission>>>,
     block_notifications: bool,
 ) -> WinResult<()> {
-    let next_request = Rc::new(Cell::new(1u64));
+    // Request numbers are unique across all views of the process: a notice
+    // that outlived its view must never be able to answer another view's
+    // request that happens to carry the same number.
+    static NEXT_REQUEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let mut token = 0i64;
     // SAFETY: registering an event handler on a live WebView.
     unsafe {
@@ -1074,8 +1078,7 @@ fn attach_permissions(
                 let origin = com_string(|v| args.Uri(v));
                 let user_initiated = com_bool(|v| args.IsUserInitiated(v));
                 let deferral = args.GetDeferral()?;
-                let request = next_request.get();
-                next_request.set(request + 1);
+                let request = NEXT_REQUEST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 pending.borrow_mut().insert(
                     request,
                     PendingPermission {
@@ -1088,6 +1091,32 @@ fn attach_permissions(
                     origin,
                     kind: permission_kind_name(kind).to_string(),
                     user_initiated,
+                });
+                Ok(())
+            })),
+            &mut token,
+        )
+    }
+}
+
+/// Reports requests for a new window (a link with a target, `window.open`)
+/// together with what wry's own handler does not pass on: whether a user
+/// gesture is behind the request. The engine's popup blocker is off in a
+/// WebView, so telling the two apart is up to the browser.
+///
+/// The request itself is settled by wry's handler (always "handled": popups
+/// open as tabs, never as engine windows); this one only reports.
+fn attach_new_window(webview: &WebView, sink: ViewSink) -> WinResult<()> {
+    let mut token = 0i64;
+    // SAFETY: registering an event handler on a live WebView.
+    unsafe {
+        webview.webview().add_NewWindowRequested(
+            &NewWindowRequestedEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else { return Ok(()) };
+                sink.send(ViewEvent::NewWindow {
+                    url: com_string(|v| args.Uri(v)),
+                    // Unreadable counts as "no gesture": the cautious side.
+                    user_gesture: com_bool(|v| args.IsUserInitiated(v)),
                 });
                 Ok(())
             })),

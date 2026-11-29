@@ -339,6 +339,30 @@ fn infobar_action(win: &mut BrowserWindow, core: &mut Core, id: u64, action: &st
         }
         return;
     }
+    if let Some(tab) = tag
+        .strip_prefix("popup-blocked:")
+        .and_then(|tab| tab.parse().ok())
+    {
+        // Opened only if the user asks for it, and only if the tab that
+        // wanted it is still there; dismissing the notice forgets it.
+        let blocked = win.take_blocked_popup(tab);
+        if action == "open" && win.strip.get(tab).is_some() {
+            if let Some(url) = blocked.filter(|url| crate::navigation::is_web_url(url)) {
+                win.open_url(
+                    core,
+                    &url,
+                    crate::browser::window::Disposition::Foreground,
+                    Some(tab),
+                );
+            }
+        }
+        return;
+    }
+    if tag == "export-passwords" {
+        // Anything but the explicit "save" drops the request.
+        win.finish_export_with_passwords(core, action == "export");
+        return;
+    }
     match (tag, action) {
         ("restore-session", "restore") => core.queue(AppAction::RestorePreviousSession(win.id())),
         ("restart-required", "restart") | ("runtime-updated", "restart") => {

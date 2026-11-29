@@ -159,6 +159,41 @@ test("the route chip says what happens, not what is selected", async ({ page }) 
   expect(errors).toEqual([]);
 });
 
+test("notices the host raises by itself: a blocked pop-up, an export with passwords, a pause until the restart", async ({ page }) => {
+  const errors = await open(page);
+  const hostile = '<img src=x onerror="window.__pwned = 1">.example';
+  const next = JSON.parse(JSON.stringify(snapshot));
+  next.infobars = [
+    { id: 11, kind: "info", text_key: "infobar.popup_blocked", params: { site: hostile, count: 3 }, actions: [{ id: "open", label_key: "infobar.popup_open", primary: false }] },
+    { id: 12, kind: "danger", text_key: "infobar.export_passwords", params: { count: 7, folder: "C:\\Users\\me\\Downloads" }, actions: [{ id: "export", label_key: "infobar.export_save", primary: true }] },
+    { id: 13, kind: "warn", text_key: "infobar.restart_paused", params: {}, actions: [{ id: "restart", label_key: "common.restart_now", primary: true }] },
+  ];
+  await page.evaluate((state) => window.__mock.emit("state", state), next);
+  const bars = page.locator(".infobar");
+  await expect(bars).toHaveCount(3);
+
+  // The site's name is the page's own choice: shown as text.
+  await expect(bars.nth(0)).toContainText(`Pop-up windows blocked on ${hostile}: 3.`);
+  expect(await page.evaluate(() => window.__pwned)).toBeUndefined();
+  await bars.nth(0).getByRole("button", { name: "Open the last one" }).click();
+  expect(await page.evaluate(() => window.__mock.last("infobar.action"))).toEqual({ id: 11, action: "open" });
+
+  // The export is confirmed here, in the browser's own bar - with the
+  // number of proxies and the folder named - and dismissing is a "no".
+  await expect(bars.nth(1)).toHaveClass(/danger/);
+  await expect(bars.nth(1)).toContainText("Save 7 proxies together with their passwords");
+  await expect(bars.nth(1)).toContainText("C:\\Users\\me\\Downloads");
+  await bars.nth(1).locator(".icon-btn").click();
+  expect(await page.evaluate(() => window.__mock.last("infobar.action"))).toEqual({ id: 12, action: "dismiss" });
+  await bars.nth(1).getByRole("button", { name: "Save with passwords" }).click();
+  expect(await page.evaluate(() => window.__mock.last("infobar.action"))).toEqual({ id: 12, action: "export" });
+
+  await expect(bars.nth(2)).toContainText("Ordinary tabs stay empty until Velocity is restarted");
+  await bars.nth(2).getByRole("button", { name: "Restart now" }).click();
+  expect(await page.evaluate(() => window.__mock.last("infobar.action"))).toEqual({ id: 13, action: "restart" });
+  expect(errors).toEqual([]);
+});
+
 test("state pushed by the host updates the view", async ({ page }) => {
   await open(page);
   const next = JSON.parse(JSON.stringify(snapshot));

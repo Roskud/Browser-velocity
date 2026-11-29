@@ -5,8 +5,10 @@
 //! a few read-only or switching commands also open to the proxy popup.
 //!
 //! Passwords travel in one direction only: from the page (typed by the user)
-//! to the vault. No command returns one, except the export the user asks for
-//! with passwords explicitly included.
+//! to the vault. No command returns one - not even to the Proxy Manager
+//! page. An export with passwords is written to a file by the browser
+//! itself, after the user confirmed it in the browser's own notice bar; the
+//! page that asked learns only that it happened.
 
 use rusqlite::Connection;
 use serde::Deserialize;
@@ -30,6 +32,105 @@ use crate::{
 
 fn invalid(code: &str, message: impl std::fmt::Display) -> CmdError {
     CmdError::new(code, message.to_string())
+}
+
+/// An export with passwords that waits for the user's confirmation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingExport {
+    /// Proxies to export; empty for all.
+    pub ids: Vec<i64>,
+    pub format: ExportFormat,
+}
+
+/// Renders the proxy list. Returns the text, the number of entries and the
+/// file extension that suits the format.
+fn export_text(
+    core: &Core,
+    ids: &[i64],
+    format: ExportFormat,
+    include_passwords: bool,
+) -> (String, usize, &'static str) {
+    let upstreams: Vec<_> = core
+        .proxy
+        .profiles()
+        .iter()
+        .filter(|p| ids.is_empty() || ids.contains(&p.id))
+        .map(|p| (p, core.proxy.upstream(p.id)))
+        .collect();
+    let entries: Vec<ExportEntry<'_>> = upstreams
+        .iter()
+        .map(|(profile, upstream)| ExportEntry {
+            name: &profile.name,
+            kind: profile.kind,
+            host: &profile.host,
+            port: profile.port,
+            username: &profile.username,
+            password: include_passwords
+                .then(|| {
+                    upstream
+                        .as_ref()
+                        .and_then(|u| u.credentials.as_ref())
+                        .map(|c| &c.password)
+                })
+                .flatten()
+                .filter(|password| !password.is_empty()),
+            group: &profile.group,
+            favorite: profile.favorite,
+        })
+        .collect();
+    (
+        import::export_list(&entries, format),
+        entries.len(),
+        if format == ExportFormat::Json {
+            "json"
+        } else {
+            "txt"
+        },
+    )
+}
+
+/// Writes the export the user confirmed - passwords included - to a new file
+/// in the download folder. Returns the file's path and the number of
+/// entries. The text never leaves the browser's own code.
+pub fn write_confirmed_export(
+    core: &Core,
+    pending: &PendingExport,
+) -> std::io::Result<(std::path::PathBuf, usize)> {
+    let (mut text, count, extension) = export_text(core, &pending.ids, pending.format, true);
+    let folder = core.download_dir();
+    std::fs::create_dir_all(&folder)?;
+    let stamp = crate::storage::now_ms() / 1000;
+    let mut result = Err(std::io::Error::other("no free file name"));
+    for attempt in 0..20 {
+        let name = if attempt == 0 {
+            format!("velocity-proxies-{stamp}.{extension}")
+        } else {
+            format!("velocity-proxies-{stamp}-{attempt}.{extension}")
+        };
+        let path = folder.join(name);
+        // Never over an existing file.
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                use std::io::Write;
+                result = file.write_all(text.as_bytes()).map(|()| (path, count));
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                result = Err(err);
+                break;
+            }
+        }
+    }
+    zeroize::Zeroize::zeroize(&mut text);
+    if result.is_ok() {
+        tracing::info!(count, "proxy list exported with passwords");
+    }
+    result
 }
 
 /// Runs a change on the database worker, re-reads the proxy configuration in
@@ -319,48 +420,33 @@ pub fn handle(
                 #[serde(default)]
                 ids: Vec<i64>,
                 format: ExportFormat,
-                /// Must be set explicitly; the page asks for confirmation
-                /// first.
                 #[serde(default)]
                 include_passwords: bool,
             }
             let export = parse!(Export);
-            let upstreams: Vec<_> = core
-                .proxy
-                .profiles()
-                .iter()
-                .filter(|p| export.ids.is_empty() || export.ids.contains(&p.id))
-                .map(|p| (p, core.proxy.upstream(p.id)))
-                .collect();
-            let entries: Vec<ExportEntry<'_>> = upstreams
-                .iter()
-                .map(|(profile, upstream)| ExportEntry {
-                    name: &profile.name,
-                    kind: profile.kind,
-                    host: &profile.host,
-                    port: profile.port,
-                    username: &profile.username,
-                    password: export
-                        .include_passwords
-                        .then(|| {
-                            upstream
-                                .as_ref()
-                                .and_then(|u| u.credentials.as_ref())
-                                .map(|c| &c.password)
-                        })
-                        .flatten()
-                        .filter(|password| !password.is_empty()),
-                    group: &profile.group,
-                    favorite: profile.favorite,
-                })
-                .collect();
             if export.include_passwords {
-                tracing::info!(count = entries.len(), "proxy list exported with passwords");
+                // Passwords are not handed to a page, whichever page asks.
+                // The browser asks the user in its own notice bar, and if
+                // the answer is yes, writes the file itself.
+                let (_, count, _) = export_text(core, &export.ids, export.format, false);
+                if count == 0 {
+                    return Some(Err(CmdError::not_found("nothing to export")));
+                }
+                win.ask_export_with_passwords(
+                    core,
+                    PendingExport {
+                        ids: export.ids,
+                        format: export.format,
+                    },
+                    count,
+                );
+                return Some(Ok(json!({ "confirm": true, "count": count })));
             }
+            let (text, count, extension) = export_text(core, &export.ids, export.format, false);
             Some(Ok(json!({
-                "text": import::export_list(&entries, export.format),
-                "count": entries.len(),
-                "extension": if export.format == ExportFormat::Json { "json" } else { "txt" },
+                "text": text,
+                "count": count,
+                "extension": extension,
             })))
         }
         "proxy.pac" => {
@@ -441,7 +527,22 @@ pub fn handle(
                 Ok(valid) => valid,
                 Err(err) => return Some(Err(invalid(err.code(), err))),
             };
-            let stored = draft.id.and_then(|id| core.proxy.upstream(id));
+            // The stored password is used for the proxy it was stored for
+            // and for nothing else: a draft that points somewhere else (or
+            // names another user) is tested with what was typed, or with no
+            // password at all.
+            let stored = draft
+                .id
+                .and_then(|id| core.proxy.upstream(id))
+                .filter(|stored| {
+                    stored.kind == valid.kind
+                        && stored.host.eq_ignore_ascii_case(&valid.host)
+                        && stored.port == valid.port
+                        && stored
+                            .credentials
+                            .as_ref()
+                            .is_some_and(|c| c.username == valid.username)
+                });
             let credentials = if valid.username.is_empty() {
                 None
             } else {

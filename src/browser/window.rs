@@ -117,6 +117,15 @@ pub struct Infobar {
     pub tag: String,
 }
 
+/// Popups a tab asked for and did not get.
+#[derive(Default, Clone, Debug)]
+struct BlockedPopups {
+    /// How many, since the page was loaded.
+    count: u32,
+    /// The address of the latest (already checked to be a web address).
+    url: String,
+}
+
 #[derive(Default, Clone, Debug)]
 pub struct FindState {
     pub open: bool,
@@ -173,6 +182,13 @@ pub struct BrowserWindow {
     spare: Option<ContentView>,
     /// Closed tabs whose WebView is kept until its downloads finish.
     detached: HashMap<ViewId, ContentView>,
+    /// Popups that were not opened because no user gesture was behind them,
+    /// per tab that asked.
+    blocked_popups: HashMap<TabId, BlockedPopups>,
+    /// When the page of a tab last had tabs opened for it.
+    popup_times: HashMap<TabId, Vec<Instant>>,
+    /// An export of proxies with their passwords the user has yet to confirm.
+    proxy_export: Option<crate::proxy::commands::PendingExport>,
     /// Bridge tokens of internal pages, per tab.
     page_tokens: HashMap<TabId, String>,
     pub nav: HashMap<TabId, NavMeta>,
@@ -357,6 +373,9 @@ impl BrowserWindow {
             focus_later: std::cell::Cell::new(false),
             spare: None,
             detached: HashMap::new(),
+            blocked_popups: HashMap::new(),
+            popup_times: HashMap::new(),
+            proxy_export: None,
             page_tokens: HashMap::new(),
             nav: HashMap::new(),
             chrome_height,
@@ -692,15 +711,143 @@ impl BrowserWindow {
             .is_some_and(|view| view.filters_settled())
     }
 
-    /// Destroys a tab's WebView (keeping it alive only if it is downloading).
+    /// Takes a tab's WebView away from it. The view is destroyed - unless it
+    /// is downloading: then it is kept until the transfer is over, but only
+    /// as the owner of that transfer. Its page is replaced by a blank one
+    /// and silenced, so that nothing of a closed tab goes on running, and
+    /// whatever the page was still asking the user (permissions, a blocked
+    /// popup) is withdrawn.
     pub(super) fn remove_view(&mut self, id: TabId) {
+        self.forget_tab_requests(id);
         if let Some(view) = self.views.remove(&id) {
             self.view_tabs.remove(&view.id);
             view.set_visible(false);
             if view_has_downloads(&view) {
+                view.park();
                 self.detached.insert(view.id, view);
             }
         }
+    }
+
+    /// Withdraws what the page of a tab was asking the user: the document
+    /// that asked is gone (replaced, or its view destroyed), and an answer
+    /// given now would be an answer to nobody - or to somebody else.
+    pub(super) fn forget_tab_requests(&mut self, id: TabId) {
+        let permission = format!("permission:{id}:");
+        let popup = format!("popup-blocked:{id}");
+        let pending: Vec<u64> = self
+            .infobars
+            .iter()
+            .filter_map(|bar| bar.tag.strip_prefix(&permission))
+            .filter_map(|request| request.parse().ok())
+            .collect();
+        if let Some(view) = self.views.get(&id) {
+            for request in pending {
+                // Neither granted nor remembered.
+                view.resolve_permission(request, Some(false));
+            }
+        }
+        let before = self.infobars.len();
+        self.infobars
+            .retain(|bar| !bar.tag.starts_with(&permission) && bar.tag != popup);
+        if self.infobars.len() != before {
+            self.dirty = true;
+        }
+        self.blocked_popups.remove(&id);
+    }
+
+    /// A popup a page asked for without a user gesture was not opened. The
+    /// user is told, and can open it after all.
+    pub(super) fn note_blocked_popup(&mut self, id: TabId, url: String) {
+        let site = self
+            .strip
+            .get(id)
+            .map(|tab| navigation::host_of(&tab.url))
+            .unwrap_or_default();
+        let blocked = self.blocked_popups.entry(id).or_default();
+        // Only the latest is offered; the count says how many there were.
+        blocked.count = blocked.count.saturating_add(1);
+        blocked.url = url;
+        let count = blocked.count;
+        let tag = format!("popup-blocked:{id}");
+        self.remove_infobars_tagged(&tag);
+        self.add_infobar(
+            "info",
+            &tag,
+            "infobar.popup_blocked",
+            json!({ "site": site, "count": count }),
+            vec![InfobarAction {
+                id: "open".into(),
+                label_key: "infobar.popup_open".into(),
+                primary: false,
+            }],
+        );
+    }
+
+    /// Asks the user - in the window's notice bar, not in the page that
+    /// made the request - whether proxies are to be written to a file
+    /// together with their passwords.
+    pub fn ask_export_with_passwords(
+        &mut self,
+        core: &Core,
+        pending: crate::proxy::commands::PendingExport,
+        count: usize,
+    ) {
+        self.proxy_export = Some(pending);
+        self.remove_infobars_tagged("export-passwords");
+        self.add_infobar(
+            "danger",
+            "export-passwords",
+            "infobar.export_passwords",
+            json!({ "count": count, "folder": core.download_dir().to_string_lossy() }),
+            vec![InfobarAction {
+                id: "export".into(),
+                label_key: "infobar.export_save".into(),
+                primary: true,
+            }],
+        );
+    }
+
+    /// The user answered the notice of [`Self::ask_export_with_passwords`].
+    pub fn finish_export_with_passwords(&mut self, core: &Core, confirmed: bool) {
+        let Some(pending) = self.proxy_export.take() else {
+            return;
+        };
+        if !confirmed {
+            return;
+        }
+        match crate::proxy::commands::write_confirmed_export(core, &pending) {
+            Ok((path, count)) => self.toast(
+                "ok",
+                "toast.export_saved",
+                json!({ "count": count, "path": path.to_string_lossy() }),
+            ),
+            Err(err) => {
+                tracing::warn!(%err, "cannot write the proxy export");
+                self.toast("error", "toast.export_failed", json!({}));
+            }
+        }
+    }
+
+    /// Takes the popup that was blocked for a tab last, if the user asks for
+    /// it after all.
+    pub(super) fn take_blocked_popup(&mut self, id: TabId) -> Option<String> {
+        self.blocked_popups.remove(&id).map(|blocked| blocked.url)
+    }
+
+    /// May the page of `id` open another tab right now? Even with a user
+    /// gesture behind each request, a page gets only a few in a row.
+    pub(super) fn popup_allowance(&mut self, id: TabId) -> bool {
+        const WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
+        const MAX_IN_WINDOW: usize = 3;
+        let now = Instant::now();
+        let recent = self.popup_times.entry(id).or_default();
+        recent.retain(|at| now.duration_since(*at) < WINDOW);
+        if recent.len() >= MAX_IN_WINDOW {
+            return false;
+        }
+        recent.push(now);
+        true
     }
 
     // ----------------------------------------------------------------- tabs --
@@ -854,14 +1001,8 @@ impl BrowserWindow {
             // Private windows do not remember closed tabs.
             self.strip.clear_closed();
         }
-        if let Some(view) = self.views.remove(&id) {
-            self.view_tabs.remove(&view.id);
-            view.set_visible(false);
-            if view_has_downloads(&view) {
-                // Keep the WebView alive so the transfer can finish.
-                self.detached.insert(view.id, view);
-            }
-        }
+        self.remove_view(id);
+        self.popup_times.remove(&id);
         self.page_tokens.remove(&id);
         self.nav.remove(&id);
         if let Some(next) = outcome.activated {
@@ -930,13 +1071,7 @@ impl BrowserWindow {
         tab.state = TabState::Unloaded;
         tab.loading = false;
         let was_active = self.strip.active_id() == Some(id);
-        if let Some(view) = self.views.remove(&id) {
-            self.view_tabs.remove(&view.id);
-            view.set_visible(false);
-            if view_has_downloads(&view) {
-                self.detached.insert(view.id, view);
-            }
-        }
+        self.remove_view(id);
         self.page_tokens.remove(&id);
         if was_active {
             self.activate_tab(core, id);
@@ -957,9 +1092,7 @@ impl BrowserWindow {
         if view_has_downloads(view) {
             return false;
         }
-        if let Some(view) = self.views.remove(&id) {
-            self.view_tabs.remove(&view.id);
-        }
+        self.remove_view(id);
         self.page_tokens.remove(&id);
         if let Some(tab) = self.strip.get_mut(id) {
             tab.state = TabState::Unloaded;

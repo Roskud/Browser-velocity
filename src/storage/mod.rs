@@ -69,8 +69,12 @@ fn configure(conn: &Connection) -> Result<()> {
          PRAGMA synchronous = NORMAL;
          PRAGMA foreign_keys = ON;
          PRAGMA temp_store = MEMORY;
-         PRAGMA cache_size = -4096;",
+         PRAGMA cache_size = -4096;
+         PRAGMA secure_delete = ON;",
     )?;
+    // (secure_delete: what is deleted - cleared history, the record of a
+    // private download - is overwritten in the file instead of merely being
+    // marked free, so "cleared" also holds for someone who reads the file.)
     conn.set_prepared_statement_cache_capacity(64);
     Ok(())
 }
