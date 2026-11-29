@@ -500,7 +500,7 @@ impl BrowserWindow {
         // A view prepared ahead of need saves the creation of one.
         if context_name == DEFAULT_CONTEXT {
             if let Some(view) = self.spare.take() {
-                view.set_bounds(self.layout_now().content());
+                // (Its place and visibility are set when the tab is shown.)
                 if let Some(url) = &platform_url {
                     view.navigate(url);
                 }
@@ -641,6 +641,13 @@ impl BrowserWindow {
         self.spare.is_some()
     }
 
+    /// Is the spare view there and done with its start-up work?
+    pub fn spare_view_is_idle(&self) -> bool {
+        self.spare
+            .as_ref()
+            .is_some_and(|view| view.filters_settled())
+    }
+
     /// Destroys a tab's WebView (keeping it alive only if it is downloading).
     pub(super) fn remove_view(&mut self, id: TabId) {
         if let Some(view) = self.views.remove(&id) {
@@ -688,7 +695,12 @@ impl BrowserWindow {
         if self.strip.get(id).is_none() {
             return;
         }
+        let started = Instant::now();
         let previous = self.strip.active_id();
+        // A plain switch: both tabs already have their views.
+        let plain_switch = previous != Some(id)
+            && self.views.contains_key(&id)
+            && previous.is_some_and(|p| self.views.contains_key(&p));
         if previous != Some(id) {
             if let Some(view) = previous.and_then(|p| self.views.get(&p)) {
                 view.set_visible(false);
@@ -707,9 +719,10 @@ impl BrowserWindow {
             let was_sleeping = self.strip.get(id).map(|t| t.state) == Some(TabState::Sleeping);
             if let Some(view) = self.views.get(&id) {
                 if was_sleeping {
+                    // Only a sleeping tab was told to give memory back.
                     view.resume();
+                    view.set_low_memory(false);
                 }
-                view.set_low_memory(false);
                 view.set_bounds(content);
                 view.set_visible(true);
                 view.focus();
@@ -722,6 +735,10 @@ impl BrowserWindow {
         }
         self.update_title();
         self.tab_changed();
+        if plain_switch {
+            core.metrics
+                .record_tab_switch(started.elapsed().as_secs_f64() * 1000.0);
+        }
     }
 
     /// Closes a tab. Queues closing the window when it was the last one.

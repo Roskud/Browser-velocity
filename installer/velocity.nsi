@@ -116,7 +116,10 @@ Section "Install"
   !insertmacro WaitForBrowserExit
 
   File "${BIN_DIR}\${EXE}"
-  File /nonfatal "${BIN_DIR}\WebView2Loader.dll"
+  ; Only GNU-toolchain builds have the loader as a separate file.
+  !if /FileExists "${BIN_DIR}\WebView2Loader.dll"
+    File "${BIN_DIR}\WebView2Loader.dll"
+  !endif
   File /oname=LICENSES-THIRD-PARTY.txt "..\THIRD-PARTY-NOTICES.md"
   WriteUninstaller "$INSTDIR\uninstall.exe"
 

@@ -164,6 +164,16 @@ function render(snapshot, tabs) {
       h(
         "div.tiles",
         tile(t("perf.webviews"), formatNumber(counters.webviews_created || 0), counters.webviews_created ? t("perf.webviews.avg", { avg: formatMs(counters.webview_create_avg_ms), max: formatMs(counters.webview_create_max_ms) }) : ""),
+        tile(
+          t("perf.prepared"),
+          formatNumber(counters.prepared_views_used || 0),
+          counters.prepared_views_used ? t("perf.prepared.avg", { avg: formatMs(counters.prepared_view_avg_ms) }) : t("perf.prepared.none")
+        ),
+        tile(
+          t("perf.switches"),
+          formatNumber(counters.tab_switches || 0),
+          counters.tab_switches ? t("perf.webviews.avg", { avg: formatMs(counters.tab_switch_avg_ms), max: formatMs(counters.tab_switch_max_ms) }) : ""
+        ),
         tile(t("perf.slept"), formatNumber(counters.tabs_slept || 0), t("perf.discarded", { n: counters.tabs_discarded || 0 })),
         tile(t("perf.blocked"), formatNumber(counters.blocked_requests || 0)),
         tile(

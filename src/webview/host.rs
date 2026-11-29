@@ -628,6 +628,8 @@ pub struct ContentView {
     webview: WebView,
     pub shared: Rc<ContentShared>,
     _live: LiveView,
+    /// Last visibility given to the engine (each change is a call into it).
+    visible: Cell<bool>,
     #[cfg(windows)]
     pub(super) win: super::win::ContentExtras,
 }
@@ -782,6 +784,7 @@ pub fn create_content_view(
         webview,
         shared,
         _live: LiveView::new(&context.live),
+        visible: Cell::new(spec.visible),
         #[cfg(windows)]
         win,
     })
@@ -933,7 +936,9 @@ impl ContentView {
     }
 
     pub fn set_visible(&self, visible: bool) {
-        let _ = self.webview.set_visible(visible);
+        if self.visible.replace(visible) != visible {
+            let _ = self.webview.set_visible(visible);
+        }
     }
 
     pub fn focus(&self) {

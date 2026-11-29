@@ -279,6 +279,9 @@ pub struct SelfTest {
     blocking_tab: Option<TabId>,
     /// Milliseconds a new tab took with the prepared view and without.
     prepared_view_timing: (f64, f64),
+    /// Average and longest tab switch, in milliseconds.
+    tab_switch_timing: (f64, f64),
+    prepared_phase: u8,
     /// Progress of the content-filter step.
     blocking_phase: u8,
     /// Whether the first check of that step ran before the per-host
@@ -481,6 +484,8 @@ impl SelfTest {
             proxy: None,
             blocking_tab: None,
             prepared_view_timing: (0.0, 0.0),
+            tab_switch_timing: (0.0, 0.0),
+            prepared_phase: 0,
             blocking_phase: 0,
             blocking_under_catch_all: false,
             clear_phase: 0,
@@ -833,7 +838,8 @@ fn step_tabs(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
 
 /// A new tab takes the view that was prepared ahead of need; the one after
 /// it has to create its own. Both are timed (the part that blocks the
-/// window: from the command until the tab has its view and is shown).
+/// window: from the command until the tab has its view and is shown), and
+/// so is switching between the two once they are loaded.
 fn step_prepared_view(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     let core = &mut app.core;
     let Some(win) = app.windows.values_mut().next() else {
@@ -847,36 +853,10 @@ fn step_prepared_view(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         if !win.has_spare_view() {
             return Poll::Fail("no view could be prepared".into());
         }
-        let before = core.metrics.counters();
         test.tab_count = win.strip.len();
-
-        let started = Instant::now();
-        win.run_command(core, Command::NewTab);
-        let with_prepared = started.elapsed();
-        let middle = core.metrics.counters();
-        if middle.prepared_views_used != before.prepared_views_used + 1
-            || middle.webviews_created != before.webviews_created
-        {
-            return Poll::Fail("the new tab did not take the prepared view".into());
-        }
-        if win.has_spare_view() {
-            return Poll::Fail("the prepared view is still there after it was used".into());
-        }
-
-        let started = Instant::now();
-        win.run_command(core, Command::NewTab);
-        let with_created = started.elapsed();
-        let after = core.metrics.counters();
-        if after.webviews_created != middle.webviews_created + 1 {
-            return Poll::Fail("the second tab did not create a view of its own".into());
-        }
-        test.prepared_view_timing = (
-            with_prepared.as_secs_f64() * 1000.0,
-            with_created.as_secs_f64() * 1000.0,
-        );
+        test.prepared_phase = 1;
         return Poll::Pending;
     }
-    // Both tabs must end up showing the new tab page.
     let new_tabs: Vec<TabId> = win
         .strip
         .tabs()
@@ -884,30 +864,83 @@ fn step_prepared_view(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         .map(|tab| tab.id)
         .filter(|id| Some(*id) != test.first_tab)
         .collect();
-    if win.strip.len() == test.tab_count + 2 {
-        let ready = new_tabs.iter().all(|id| {
-            win.strip
-                .get(*id)
-                .is_some_and(|tab| tab.url == "velocity://newtab" && !tab.loading)
-        });
-        if !ready {
-            return Poll::Pending;
+    match test.prepared_phase {
+        // The prepared view has been idle for a moment, as it is in use:
+        // it is made while the window is idle and taken some time later.
+        1 => {
+            if !win.spare_view_is_idle() || test.step_started.elapsed() < Duration::from_millis(700)
+            {
+                return Poll::Pending;
+            }
+            let before = core.metrics.counters();
+            let started = Instant::now();
+            win.run_command(core, Command::NewTab);
+            let with_prepared = started.elapsed();
+            let middle = core.metrics.counters();
+            if middle.prepared_views_used != before.prepared_views_used + 1
+                || middle.webviews_created != before.webviews_created
+            {
+                return Poll::Fail("the new tab did not take the prepared view".into());
+            }
+            if win.has_spare_view() {
+                return Poll::Fail("the prepared view is still there after it was used".into());
+            }
+            let started = Instant::now();
+            win.run_command(core, Command::NewTab);
+            let with_created = started.elapsed();
+            let after = core.metrics.counters();
+            if after.webviews_created != middle.webviews_created + 1 {
+                return Poll::Fail("the second tab did not create a view of its own".into());
+            }
+            test.prepared_view_timing = (
+                with_prepared.as_secs_f64() * 1000.0,
+                with_created.as_secs_f64() * 1000.0,
+            );
+            test.prepared_phase = 2;
+            Poll::Pending
         }
-        for id in new_tabs {
-            win.close_tab(core, id);
+        // Both show the new tab page and have settled: switch between them.
+        2 => {
+            let ready = new_tabs.len() == 2
+                && new_tabs.iter().all(|id| {
+                    win.strip
+                        .get(*id)
+                        .is_some_and(|tab| tab.url == "velocity://newtab" && !tab.loading)
+                        && win.view(*id).is_some_and(|view| view.filters_settled())
+                });
+            if !ready {
+                return Poll::Pending;
+            }
+            const SWITCHES: usize = 6;
+            let (mut total, mut longest) = (0.0f64, 0.0f64);
+            for n in 0..SWITCHES {
+                let started = Instant::now();
+                win.activate_tab(core, new_tabs[n % 2]);
+                let took = started.elapsed().as_secs_f64() * 1000.0;
+                total += took;
+                longest = longest.max(took);
+            }
+            test.tab_switch_timing = (total / SWITCHES as f64, longest);
+            for id in new_tabs {
+                win.close_tab(core, id);
+            }
+            if let Some(first_tab) = test.first_tab {
+                win.activate_tab(core, first_tab);
+            }
+            test.prepared_phase = 3;
+            Poll::Pending
         }
-        if let Some(first_tab) = test.first_tab {
-            win.activate_tab(core, first_tab);
+        _ => {
+            if win.strip.len() != test.tab_count {
+                return Poll::Pending;
+            }
+            let (prepared, created) = test.prepared_view_timing;
+            let (switch_avg, switch_max) = test.tab_switch_timing;
+            Poll::Pass(format!(
+                "a new tab had its view after {prepared:.1} ms with the prepared view, {created:.1} ms when one had to be created; switching between two loaded tabs took {switch_avg:.1} ms on average (longest {switch_max:.1} ms)"
+            ))
         }
-        return Poll::Pending;
     }
-    if win.strip.len() != test.tab_count {
-        return Poll::Pending;
-    }
-    let (prepared, created) = test.prepared_view_timing;
-    Poll::Pass(format!(
-        "a new tab had its view after {prepared:.1} ms with the prepared view, {created:.1} ms when one had to be created; both loaded the new tab page"
-    ))
 }
 
 fn step_overlay(_test: &mut SelfTest, app: &mut App, first: bool) -> Poll {

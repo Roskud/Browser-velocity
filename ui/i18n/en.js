@@ -604,8 +604,8 @@ export default {
   "set.memory.sleep.desc": "A paused tab keeps its page but stops running scripts. 0 turns this off.",
   "set.memory.discard": "Unload inactive tabs after",
   "set.memory.discard.desc": "An unloaded tab frees its memory and reloads when you return to it. 0 turns this off.",
-  "set.memory.preload": "Prepare the next new tab in advance",
-  "set.memory.preload.desc": "New tabs open faster at the cost of some memory.",
+  "set.memory.preload": "Prepare the next tab in advance",
+  "set.memory.preload.desc": "Keeps one empty page view ready in the window you are using, so a new tab appears without waiting for the engine. Costs the memory of one idle engine process.",
   "set.hw": "Hardware acceleration",
   "set.hw.desc": "Turn off only if pages draw incorrectly.",
   "set.open_performance": "Open the performance dashboard",
@@ -904,4 +904,12 @@ export default {
   "pv.data.cleared_partly#other": "Cleared, except {n} proxy tab stores that are still in use. Close their tabs and try again; they are also removed when Velocity next starts if cookies are cleared on exit.",
   "pv.data.on_exit_stores": "With cookies cleared on exit, the separate storage of proxy tabs does not outlive the session either: stores that are open are cleared, the others are removed.",
   "pm.delete.stores": "Tabs bound to a deleted proxy stop loading pages, and the cookies and site data those tabs kept separately are removed.",
+
+  // ---- Prepared view ----
+  "perf.prepared": "Tabs that took a prepared view",
+  "perf.prepared.avg": "handed over in {avg} on average",
+  "perf.prepared.none": "none yet in this session",
+
+  // ---- Tab switches ----
+  "perf.switches": "Tab switches",
 };

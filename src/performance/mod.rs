@@ -56,6 +56,8 @@ struct Inner {
     /// Tabs that took a view prepared ahead of need, and the time handing
     /// it over took (count, total ms).
     prepared_views_used: (u64, f64),
+    /// Switches between tabs that both had a view (count, total ms, max ms).
+    tab_switches: (u64, f64, f64),
 }
 
 /// Cheap, clonable handle to the process-wide metrics.
@@ -84,6 +86,7 @@ impl Metrics {
                 blocked_requests: 0,
                 webview_creations: (0, 0.0, 0.0),
                 prepared_views_used: (0, 0.0),
+                tab_switches: (0, 0.0, 0.0),
             })),
         }
     }
@@ -163,6 +166,16 @@ impl Metrics {
         });
     }
 
+    /// The user switched to a tab whose view already existed; `elapsed_ms`
+    /// is how long the window was busy making it the visible one.
+    pub fn record_tab_switch(&self, elapsed_ms: f64) {
+        self.with(|inner| {
+            inner.tab_switches.0 += 1;
+            inner.tab_switches.1 += elapsed_ms;
+            inner.tab_switches.2 = inner.tab_switches.2.max(elapsed_ms);
+        });
+    }
+
     pub fn count_tab_created(&self) {
         self.with(|inner| inner.tabs_created += 1);
     }
@@ -198,6 +211,13 @@ impl Metrics {
             } else {
                 0.0
             },
+            tab_switches: inner.tab_switches.0,
+            tab_switch_avg_ms: if inner.tab_switches.0 > 0 {
+                inner.tab_switches.1 / inner.tab_switches.0 as f64
+            } else {
+                0.0
+            },
+            tab_switch_max_ms: inner.tab_switches.2,
         })
         .unwrap_or_default()
     }
@@ -216,6 +236,10 @@ pub struct Counters {
     pub prepared_views_used: u64,
     /// Average time handing a prepared view to a tab took.
     pub prepared_view_avg_ms: f64,
+    /// Switches between tabs whose views both existed.
+    pub tab_switches: u64,
+    pub tab_switch_avg_ms: f64,
+    pub tab_switch_max_ms: f64,
 }
 
 /// Memory and CPU of one process, as reported by the operating system.

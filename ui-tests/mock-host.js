@@ -187,7 +187,7 @@ const defaults = {
       { name: "first_tab_created", at_ms: 470 }, { name: "chrome_ready", at_ms: 644 },
     ],
     navigations: [{ host: "www.rust-lang.org", duration_ms: 412, success: true, finished_at: 1 }, { host: "broken.example", duration_ms: 3000, success: false, finished_at: 2 }],
-    counters: { webviews_created: 5, webview_create_avg_ms: 137.7, webview_create_max_ms: 320.7, tabs_slept: 2, tabs_discarded: 1, blocked_requests: 14, tabs_created: 3 },
+    counters: { webviews_created: 5, webview_create_avg_ms: 137.7, webview_create_max_ms: 320.7, prepared_views_used: 2, prepared_view_avg_ms: 3.4, tab_switches: 12, tab_switch_avg_ms: 6.2, tab_switch_max_ms: 14.8, tabs_slept: 2, tabs_discarded: 1, blocked_requests: 14, tabs_created: 3 },
     process: { pid: 1380, cpu_ms: 406, private_bytes: 6807552, working_set: 31907840 },
     engine_processes: [
       { pid: 6964, name: "msedgewebview2.exe", kind: "browser", cpu_ms: 1843, private_bytes: 63889408, working_set: 162148352 },

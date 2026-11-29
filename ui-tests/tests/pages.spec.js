@@ -143,6 +143,10 @@ test("performance: shows measurements and can unload a tab", async ({ page }) =>
   await expect(page.locator(".table").first().locator("tbody tr")).toHaveCount(4);
   await expect(page.locator(".table").first()).toContainText("Engine: page");
   await expect(page.locator(".content")).toContainText("Nothing is estimated");
+  // How often the prepared view saved a tab the creation of one.
+  const prepared = page.locator(".tile", { hasText: "Tabs that took a prepared view" });
+  await expect(prepared.locator(".tile-value")).toHaveText("2");
+  await expect(prepared).toContainText("handed over in 3 ms on average");
   await page.locator(".table").nth(1).getByRole("button", { name: "Unload" }).first().click();
   expect(await last(page, "tabs.discard")).toEqual({ id: 1 });
   expect(errors).toEqual([]);
