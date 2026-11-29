@@ -1,1 +1,59 @@
 /* Styles specific to velocity://settings */
+
+/* Import from another browser */
+.import-sources .import-source {
+  padding: 10px 16px;
+  gap: 12px;
+  border-bottom: 1px solid var(--border);
+  cursor: pointer;
+}
+.import-sources .import-source:last-child {
+  border-bottom: 0;
+}
+.import-sources .import-source.selected {
+  background: var(--accent-soft);
+}
+.import-sources .import-source .grow {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.import-sources .import-source .muted {
+  flex: none;
+  font-size: 12px;
+}
+.import-sources {
+  margin-bottom: 12px;
+}
+.import-sources input[type="radio"] {
+  accent-color: var(--accent);
+  margin: 0;
+}
+.import-kinds {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 40px;
+  padding: 12px 16px;
+}
+.check-row.unavailable {
+  opacity: 0.6;
+}
+.check-row.unavailable .muted {
+  font-size: 12px;
+}
+.import-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 14px 0;
+}
+.import-report > div {
+  margin-top: 4px;
+}
+.import-report .import-links {
+  display: flex;
+  gap: 16px;
+  margin-top: 8px;
+}

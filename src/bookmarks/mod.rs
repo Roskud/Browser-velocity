@@ -161,6 +161,56 @@ pub fn add(
     Ok(conn.last_insert_rowid())
 }
 
+/// A bookmark (`url = Some`) or a folder (`url = None`) for [`append`].
+#[derive(Clone, Copy, Debug)]
+pub struct NewBookmark<'a> {
+    pub title: &'a str,
+    pub url: Option<&'a str>,
+}
+
+/// Appends bookmarks and folders to a folder, in order, and returns their
+/// ids. It does for each what [`add`] does, but looks at the folder once
+/// rather than once per entry - which matters when thousands are added.
+pub fn append(conn: &Connection, parent_id: i64, entries: &[NewBookmark<'_>]) -> Result<Vec<i64>> {
+    require_folder(conn, parent_id)?;
+    if entries
+        .iter()
+        .any(|entry| entry.url.is_some_and(|url| !is_allowed_url(url)))
+    {
+        return Err(BookmarkError::UrlNotAllowed);
+    }
+    let first = child_count(conn, parent_id)?;
+    let now = now_ms();
+    let mut insert = conn.prepare_cached(
+        "INSERT INTO bookmarks (parent_id, position, is_folder, title, url, search_text, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+    )?;
+    let mut ids = Vec::with_capacity(entries.len());
+    for (offset, entry) in entries.iter().enumerate() {
+        let title: String = entry.title.chars().take(512).collect();
+        insert.execute(params![
+            parent_id,
+            first + offset as i64,
+            entry.url.is_none() as i64,
+            title,
+            entry.url,
+            search_text(&title, entry.url),
+            now
+        ])?;
+        ids.push(conn.last_insert_rowid());
+    }
+    Ok(ids)
+}
+
+/// Every address that is bookmarked, wherever in the tree.
+pub fn all_urls(conn: &Connection) -> Result<std::collections::HashSet<String>> {
+    let mut statement = conn.prepare_cached("SELECT url FROM bookmarks WHERE url IS NOT NULL")?;
+    let urls = statement
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(urls)
+}
+
 /// Changes title and/or URL.
 pub fn update(conn: &Connection, id: i64, title: Option<&str>, url: Option<&str>) -> Result<()> {
     let existing = get(conn, id)?;
@@ -337,6 +387,91 @@ mod tests {
             .into_iter()
             .map(|b| b.title)
             .collect()
+    }
+
+    #[test]
+    fn appending_many_keeps_their_order_after_what_is_there() {
+        let conn = conn();
+        add(&conn, BAR_ID, "First", Some("https://first.example/"), None).unwrap();
+        let long = "x".repeat(600);
+        let ids = append(
+            &conn,
+            BAR_ID,
+            &[
+                NewBookmark {
+                    title: "A",
+                    url: Some("https://a.example/"),
+                },
+                NewBookmark {
+                    title: "Folder",
+                    url: None,
+                },
+                NewBookmark {
+                    title: &long,
+                    url: Some("https://long.example/"),
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(ids.len(), 3);
+        let listed = children(&conn, BAR_ID).unwrap();
+        assert_eq!(
+            listed
+                .iter()
+                .map(|b| (b.position, b.is_folder, b.id))
+                .collect::<Vec<_>>(),
+            [
+                (0, false, listed[0].id),
+                (1, false, ids[0]),
+                (2, true, ids[1]),
+                (3, false, ids[2])
+            ]
+        );
+        assert_eq!(listed[3].title.chars().count(), 512);
+        // Found like any other bookmark.
+        assert_eq!(search(&conn, "a.example", 10).unwrap().len(), 1);
+        assert!(all_urls(&conn).unwrap().contains("https://long.example/"));
+        assert_eq!(all_urls(&conn).unwrap().len(), 3);
+        // Into the folder that was just made; an empty list is nothing.
+        append(
+            &conn,
+            ids[1],
+            &[NewBookmark {
+                title: "Inside",
+                url: Some("https://inside.example/"),
+            }],
+        )
+        .unwrap();
+        assert!(append(&conn, ids[1], &[]).unwrap().is_empty());
+        assert_eq!(titles(&conn, ids[1]), ["Inside"]);
+
+        // One address that cannot be bookmarked: none of the list is added.
+        let refused = append(
+            &conn,
+            BAR_ID,
+            &[
+                NewBookmark {
+                    title: "Fine",
+                    url: Some("https://fine.example/"),
+                },
+                NewBookmark {
+                    title: "Script",
+                    url: Some("javascript:alert(1)"),
+                },
+            ],
+        );
+        assert!(matches!(refused, Err(BookmarkError::UrlNotAllowed)));
+        assert_eq!(children(&conn, BAR_ID).unwrap().len(), 4);
+        // A bookmark is not a folder to append to.
+        let refused = append(
+            &conn,
+            ids[0],
+            &[NewBookmark {
+                title: "X",
+                url: None,
+            }],
+        );
+        assert!(matches!(refused, Err(BookmarkError::ParentNotFolder)));
     }
 
     #[test]

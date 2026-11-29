@@ -1282,6 +1282,9 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
         Ok(db) => db,
         Err(err) => return fatal(&format!("Cannot open the profile database: {err}")),
     };
+    // A copy of another browser's database that an import did not get to
+    // remove (a crash, the power) does not stay.
+    crate::migration::remove_leftover_copies(profile_paths.dir());
     let startup = db.call(|conn| {
         let settings = Settings::load(conn)?;
         let last_session = session::rotate_at_startup(conn)?;

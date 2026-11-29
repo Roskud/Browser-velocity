@@ -1,0 +1,825 @@
+//! Taking over bookmarks and history from another browser on this computer.
+//!
+//! The sources are the Chromium family (Chrome, Edge, Yandex Browser, Brave,
+//! Vivaldi, Chromium, Opera, Opera GX) and Firefox:
+//!
+//! * [`discover`] finds their profiles under the directories it is given;
+//! * [`gather`] reads one profile into memory, and [`write`] puts what was
+//!   read into Velocity's own database ([`run_import`] does both):
+//!   - what the other browser has on its bookmarks bar goes onto Velocity's
+//!     bookmarks bar if that is empty, and everything else into a folder
+//!     "Imported from ..." under "Other bookmarks"; if the bar has bookmarks
+//!     already, everything goes into that folder, at the end of the bar;
+//!   - a bookmark whose address is bookmarked in Velocity already is left
+//!     out, so importing the same profile again adds only what is new;
+//!   - history is merged into the history.
+//!
+//! **Only read, never written.** Nothing in the other browser's directories
+//! is created, changed, locked or deleted. Its databases may be open in that
+//! browser right now, so a database is first copied into a directory of
+//! Velocity's own, the copy is read, and the copy is removed again whatever
+//! happens (see [`files`]).
+//!
+//! **Not taken over: saved passwords and cookies.** The other browser keeps
+//! them encrypted for itself (Chromium binds the key to the application,
+//! Firefox keeps it in a key database of its own), and Velocity has no
+//! password store to put them into. The files that hold them are not among
+//! the few names this module ever opens - not even to count what is there.
+//! Extensions, open tabs and settings are not taken over either.
+//!
+//! **Whatever the files contain.** They are someone else's format and may be
+//! damaged: sizes, counts and nesting are capped, a file that makes no sense
+//! ends in an [`ImportError`], and an entry that cannot be used is left out
+//! and counted.
+
+mod chromium;
+#[cfg(shell)]
+pub mod commands;
+mod discover;
+mod files;
+mod firefox;
+mod pages;
+#[doc(hidden)]
+pub mod testkit;
+#[cfg(test)]
+mod tests;
+
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+};
+
+use rusqlite::Connection;
+use serde::Serialize;
+
+pub use discover::{discover, Roots};
+pub use files::{remove_leftover_copies, scratch_dir};
+pub use pages::{chromium_time_to_unix_ms, firefox_time_to_unix_ms};
+
+use crate::{
+    bookmarks::{self, BookmarkError, NewBookmark},
+    history::{self, ImportedPage},
+    storage::{self, now_ms},
+};
+
+/// Most bookmarks and folders taken from one profile.
+pub const MAX_BOOKMARK_ITEMS: usize = 50_000;
+/// Deepest level of Velocity's bookmark tree an imported item is put at (the
+/// two roots are level 0). The bookmarks page does not show anything deeper.
+pub const MAX_BOOKMARK_DEPTH: usize = 64;
+/// Most addresses taken from one profile's history: the most recently
+/// visited ones.
+pub const HISTORY_LIMIT: usize = 20_000;
+
+/// Level of the folders that stand for the other browser's own roots
+/// ("Bookmarks bar", "Other bookmarks", ...) where they are deepest: below
+/// the folder the import creates, which is below one of Velocity's roots.
+const SOURCE_ROOT_DEPTH: usize = 2;
+/// Longest title kept, in characters - what [`bookmarks::add`] keeps.
+const MAX_TITLE_CHARS: usize = 512;
+/// Longest profile name shown and used in the folder title, in characters.
+const MAX_LABEL_CHARS: usize = 60;
+
+/// How a browser keeps its data, which decides how it is read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Family {
+    Chromium,
+    Firefox,
+}
+
+/// A profile of another browser that data can be taken from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Source {
+    pub family: Family,
+    /// The browser's name as it is listed ("Google Chrome").
+    pub browser: &'static str,
+    /// The short name used in the title of the bookmark folder ("Chrome").
+    pub short: &'static str,
+    /// The profile's name: the one the browser shows, or the name of its
+    /// directory.
+    pub profile: String,
+    /// The only profile of this browser that was found: its name then says
+    /// nothing the browser's name does not.
+    pub sole: bool,
+    /// The profile's directory.
+    pub dir: PathBuf,
+    /// The file the bookmarks are read from, if the profile has one.
+    pub bookmarks: Option<PathBuf>,
+    /// The profile has bookmarks only in a form its browser encrypts for
+    /// itself: they cannot be read, and the user is told so.
+    pub bookmarks_encrypted: bool,
+    /// The database the history is read from, if the profile has one.
+    pub history: Option<PathBuf>,
+}
+
+/// The language the names the import makes up are in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Language {
+    English,
+    Russian,
+}
+
+impl Language {
+    /// From the UI language code ("en" / "ru").
+    pub fn from_code(code: &str) -> Language {
+        if code == "ru" {
+            Language::Russian
+        } else {
+            Language::English
+        }
+    }
+}
+
+/// A browser's name as it is shown in `language`. One of them is known
+/// under a name of its own in Russian.
+pub fn browser_name(browser: &'static str, language: Language) -> &'static str {
+    match (browser, language) {
+        ("Yandex Browser", Language::Russian) => "Яндекс Браузер",
+        (name, _) => name,
+    }
+}
+
+/// Title of the folder a profile's bookmarks are put into: a fixed pattern
+/// around the browser's name and, where the browser has several profiles,
+/// the profile's.
+pub fn folder_title(language: Language, browser: &str, profile: Option<&str>) -> String {
+    let from = match language {
+        Language::English => format!("Imported from {browser}"),
+        Language::Russian => format!("Импортировано из {browser}"),
+    };
+    match profile {
+        Some(profile) if !profile.is_empty() => format!("{from} — {profile}"),
+        _ => from,
+    }
+}
+
+/// The folders every browser has under one name or another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KnownFolder {
+    Bar,
+    Menu,
+    Other,
+    Mobile,
+}
+
+impl KnownFolder {
+    pub(crate) fn name(self, language: Language) -> &'static str {
+        match (self, language) {
+            (KnownFolder::Bar, Language::English) => "Bookmarks bar",
+            (KnownFolder::Bar, Language::Russian) => "Панель закладок",
+            (KnownFolder::Menu, Language::English) => "Bookmarks menu",
+            (KnownFolder::Menu, Language::Russian) => "Меню закладок",
+            (KnownFolder::Other, Language::English) => "Other bookmarks",
+            (KnownFolder::Other, Language::Russian) => "Другие закладки",
+            (KnownFolder::Mobile, Language::English) => "Mobile bookmarks",
+            (KnownFolder::Mobile, Language::Russian) => "Мобильные закладки",
+        }
+    }
+}
+
+/// What to take.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Options {
+    pub bookmarks: bool,
+    pub history: bool,
+}
+
+/// One of the two kinds of data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    Bookmarks,
+    History,
+}
+
+impl Part {
+    const fn word(self) -> &'static str {
+        match self {
+            Part::Bookmarks => "bookmarks",
+            Part::History => "history",
+        }
+    }
+}
+
+impl std::fmt::Display for Part {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.word())
+    }
+}
+
+/// Why nothing was imported. An import is all or nothing: when it fails,
+/// Velocity's bookmarks and history are as they were.
+#[derive(Debug, thiserror::Error)]
+pub enum ImportError {
+    #[error("neither bookmarks nor history were chosen")]
+    NothingChosen,
+    #[error("this profile has no {0} to import")]
+    Missing(Part),
+    #[error("the other browser's {0} file could not be read ({1})")]
+    Unreadable(Part, std::io::ErrorKind),
+    #[error("the other browser's {0} file is larger than an import takes")]
+    TooLarge(Part),
+    #[error("the other browser's {0} file is damaged or in a format this version does not know")]
+    Malformed(Part),
+    #[error(transparent)]
+    Storage(#[from] storage::Error),
+}
+
+impl ImportError {
+    /// A stable name of the failure for the UI, which has the words for it.
+    pub fn code(&self) -> &'static str {
+        match self {
+            ImportError::NothingChosen => "migration_nothing_chosen",
+            ImportError::Missing(Part::Bookmarks) => "migration_bookmarks_missing",
+            ImportError::Missing(Part::History) => "migration_history_missing",
+            ImportError::Unreadable(Part::Bookmarks, _) => "migration_bookmarks_unreadable",
+            ImportError::Unreadable(Part::History, _) => "migration_history_unreadable",
+            ImportError::TooLarge(Part::Bookmarks) => "migration_bookmarks_too_large",
+            ImportError::TooLarge(Part::History) => "migration_history_too_large",
+            ImportError::Malformed(Part::Bookmarks) => "migration_bookmarks_malformed",
+            ImportError::Malformed(Part::History) => "migration_history_malformed",
+            ImportError::Storage(_) => "storage",
+        }
+    }
+}
+
+impl From<rusqlite::Error> for ImportError {
+    fn from(err: rusqlite::Error) -> Self {
+        ImportError::Storage(err.into())
+    }
+}
+
+impl From<BookmarkError> for ImportError {
+    fn from(err: BookmarkError) -> Self {
+        match err {
+            BookmarkError::Storage(err) => ImportError::Storage(err),
+            other => ImportError::Storage(storage::Error::Invalid(other.to_string())),
+        }
+    }
+}
+
+/// What an import did.
+#[derive(Serialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct Report {
+    pub browser: String,
+    pub profile: String,
+    /// Present if bookmarks were asked for.
+    pub bookmarks: Option<BookmarkReport>,
+    /// Present if history was asked for.
+    pub history: Option<HistoryReport>,
+}
+
+#[derive(Serialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct BookmarkReport {
+    /// Bookmarks created.
+    pub imported: usize,
+    /// Of them, those put straight onto the bookmarks bar (with what is in
+    /// the folders that were on the other browser's bar).
+    pub on_bar: usize,
+    /// Folders created, not counting the import's own folder.
+    pub folders: usize,
+    /// Bookmarks left out because their address is bookmarked already.
+    pub already_present: usize,
+    /// Bookmarks left out: not a kind of address Velocity bookmarks, or
+    /// nested deeper than the bookmark tree goes.
+    pub skipped: usize,
+    /// The profile had more than [`MAX_BOOKMARK_ITEMS`]; the rest was left.
+    pub truncated: bool,
+    /// The folder "Imported from ..." that was created, if one was needed:
+    /// no empty folder is left behind.
+    pub folder_id: Option<i64>,
+    pub folder: Option<String>,
+    /// That folder is on the bookmarks bar (otherwise it is under "Other
+    /// bookmarks").
+    pub folder_on_bar: bool,
+}
+
+#[derive(Serialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct HistoryReport {
+    /// Addresses the history did not have.
+    pub imported: usize,
+    /// Addresses the history had already; their counts were merged.
+    pub already_present: usize,
+    /// Entries left out because they are not web pages.
+    pub skipped: usize,
+    /// The profile had more than `limit` addresses; the older ones were
+    /// left.
+    pub truncated: bool,
+    pub limit: usize,
+}
+
+/// A bookmark or a folder read from another browser: checked, clipped and
+/// counted, ready to be written.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Item {
+    Folder { title: String, children: Vec<Item> },
+    Link { title: String, url: String },
+}
+
+/// The bookmarks of one profile.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct BookmarkSet {
+    /// What the other browser shows on its bookmarks bar.
+    pub bar: Vec<Item>,
+    /// One folder per other root of that browser that has something in it.
+    pub roots: Vec<Item>,
+    pub skipped: usize,
+    pub truncated: bool,
+}
+
+/// The history of one profile, newest first.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct HistorySet {
+    pub pages: Vec<ImportedPage>,
+    pub skipped: usize,
+    pub truncated: bool,
+}
+
+/// A copy of another browser's database that could not be made sense of.
+/// The reason is for the log; the user is told the file is damaged.
+#[derive(Debug)]
+pub(crate) struct Unusable(pub String);
+
+impl From<rusqlite::Error> for Unusable {
+    fn from(err: rusqlite::Error) -> Self {
+        Unusable(err.to_string())
+    }
+}
+
+/// Keeps count while the bookmarks of a profile are gathered: how many were
+/// taken, how many were left out, and whether there is room for more.
+#[derive(Debug, Default)]
+pub(crate) struct Tally {
+    taken: usize,
+    links: usize,
+    pub skipped: usize,
+    pub truncated: bool,
+}
+
+impl Tally {
+    /// Room for one more bookmark or folder? From the first "no" on, the
+    /// set is marked as cut short and nothing more is taken or counted.
+    fn admit(&mut self) -> bool {
+        if self.truncated || self.taken >= MAX_BOOKMARK_ITEMS {
+            self.truncated = true;
+            return false;
+        }
+        self.taken += 1;
+        true
+    }
+
+    /// A bookmark with this title and address, if it is one Velocity keeps.
+    pub fn link(&mut self, title: &str, url: &str) -> Option<Item> {
+        if self.truncated {
+            return None;
+        }
+        if !bookmarks::is_allowed_url(url) {
+            self.skipped += 1;
+            return None;
+        }
+        if !self.admit() {
+            return None;
+        }
+        self.links += 1;
+        let title = clip(title, MAX_TITLE_CHARS);
+        Some(Item::Link {
+            // A bookmark without a name is shown by its address, as the
+            // import of a bookmark file does it.
+            title: if title.is_empty() {
+                url.to_string()
+            } else {
+                title
+            },
+            url: url.to_string(),
+        })
+    }
+
+    /// Counts a folder that is about to be taken. False if there is no room.
+    pub fn folder(&mut self) -> bool {
+        self.admit()
+    }
+
+    /// The finished set. Folders alone are not worth importing: without a
+    /// single bookmark the set is empty.
+    pub fn finish(self, bar: Vec<Item>, roots: Vec<Item>) -> BookmarkSet {
+        let any = self.links > 0;
+        BookmarkSet {
+            bar: if any { bar } else { Vec::new() },
+            roots: if any { roots } else { Vec::new() },
+            skipped: self.skipped,
+            truncated: self.truncated,
+        }
+    }
+}
+
+/// The first `max` characters of `text`.
+pub(crate) fn clip(text: &str, max: usize) -> String {
+    text.chars().take(max).collect()
+}
+
+/// A name from another browser's files made fit to be shown and to be part
+/// of a folder title: on one line, without control characters, not too long.
+/// (It is still only ever shown as text.)
+pub(crate) fn clean_label(text: &str) -> String {
+    let spaced: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let joined = spaced.split_whitespace().collect::<Vec<_>>().join(" ");
+    clip(&joined, MAX_LABEL_CHARS).trim_end().to_string()
+}
+
+/// The name of a folder as it is kept: on one line, not too long, never
+/// empty.
+pub(crate) fn folder_name(name: &str) -> String {
+    let spaced: String = name
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let title = clip(spaced.trim(), MAX_TITLE_CHARS);
+    if title.is_empty() {
+        "—".to_string()
+    } else {
+        title
+    }
+}
+
+/// Is `name` a table of the database behind `conn`? A view of that name
+/// could run anything its author put into it, and is not read.
+pub(crate) fn require_table(conn: &Connection, name: &str) -> Result<(), Unusable> {
+    let kind: Option<String> = conn
+        .query_row(
+            "SELECT type FROM sqlite_master WHERE name = ?1",
+            [name],
+            |row| row.get(0),
+        )
+        .map(Some)
+        .or_else(|err| match err {
+            rusqlite::Error::QueryReturnedNoRows => Ok(None),
+            other => Err(other),
+        })?;
+    match kind.as_deref() {
+        Some("table") => Ok(()),
+        Some(other) => Err(Unusable(format!("'{name}' is a {other}, not a table"))),
+        None => Err(Unusable(format!("there is no table '{name}'"))),
+    }
+}
+
+/// The sources the latest search found, each under an id of the host's own
+/// making. The page that lists them sends such an id back to say which one
+/// it means: no path crosses the bridge in either direction, and an id that
+/// is not in the latest list means nothing.
+#[derive(Debug, Default)]
+pub struct SourceRegistry {
+    /// Every id given out in this run, by profile directory. A profile
+    /// keeps its id from one search to the next, so a list that is still on
+    /// screen in another tab goes on meaning the same profiles.
+    ids: HashMap<(Family, PathBuf), String>,
+    listed: Vec<(String, Source)>,
+}
+
+impl SourceRegistry {
+    /// Replaces the list with what a search found and returns it with ids.
+    pub fn replace(&mut self, found: Vec<Source>) -> &[(String, Source)] {
+        let mut listed: Vec<(String, Source)> = Vec::with_capacity(found.len());
+        for source in found {
+            let key = (source.family, source.dir.clone());
+            let id = match self.ids.get(&key) {
+                Some(id) => id.clone(),
+                None => {
+                    let id = self.new_id();
+                    self.ids.insert(key, id.clone());
+                    id
+                }
+            };
+            // The same directory twice in one search is one source.
+            if !listed.iter().any(|(listed_id, _)| *listed_id == id) {
+                listed.push((id, source));
+            }
+        }
+        self.listed = listed;
+        &self.listed
+    }
+
+    /// The listed sources with their ids.
+    pub fn listed(&self) -> &[(String, Source)] {
+        &self.listed
+    }
+
+    /// The source the latest list has under `id`.
+    pub fn get(&self, id: &str) -> Option<&Source> {
+        self.listed
+            .iter()
+            .find(|(listed_id, _)| listed_id == id)
+            .map(|(_, source)| source)
+    }
+
+    /// An id that says nothing about the profile it stands for.
+    fn new_id(&self) -> String {
+        let taken = |id: &str| self.ids.values().any(|used| used == id);
+        let mut attempt = 0u64;
+        loop {
+            let mut bytes = [0u8; 8];
+            if getrandom::fill(&mut bytes).is_err() {
+                // No randomness to be had: any number not used yet will do.
+                // An id is not a secret; it only must not be a path.
+                bytes = (self.ids.len() as u64 + attempt).to_le_bytes();
+            }
+            attempt += 1;
+            let id: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+            if !taken(&id) {
+                return id;
+            }
+        }
+    }
+}
+
+/// What [`gather`] read from another browser: everything an import needs,
+/// in memory. That browser's files are not needed any more.
+#[derive(Debug)]
+pub struct Gathered {
+    browser: &'static str,
+    short: &'static str,
+    profile: String,
+    sole: bool,
+    marks: Option<BookmarkSet>,
+    pages: Option<HistorySet>,
+}
+
+/// Reads what `options` asks for from `source`.
+///
+/// `own_dir` is a directory of Velocity's own (the profile directory): the
+/// copy of the other browser's database is made in a sub-directory of it and
+/// removed again before this returns, also when it fails. Nothing of
+/// Velocity's is changed; this can run on any thread.
+pub fn gather(
+    source: &Source,
+    options: Options,
+    own_dir: &Path,
+    language: Language,
+) -> Result<Gathered, ImportError> {
+    if !options.bookmarks && !options.history {
+        return Err(ImportError::NothingChosen);
+    }
+    if options.bookmarks && source.bookmarks.is_none() {
+        return Err(ImportError::Missing(Part::Bookmarks));
+    }
+    if options.history && source.history.is_none() {
+        return Err(ImportError::Missing(Part::History));
+    }
+    // What a run that was cut short may have left.
+    remove_leftover_copies(own_dir);
+    let (marks, pages) = read_source(source, options, own_dir, language)?;
+    Ok(Gathered {
+        browser: source.browser,
+        short: source.short,
+        profile: source.profile.clone(),
+        sole: source.sole,
+        marks,
+        pages,
+    })
+}
+
+/// Writes what was gathered into the profile database behind `conn`, in one
+/// transaction: an import that fails leaves nothing behind.
+pub fn write(
+    conn: &mut Connection,
+    gathered: Gathered,
+    language: Language,
+) -> Result<Report, ImportError> {
+    let now = now_ms();
+    let tx = conn.transaction()?;
+    let bookmarks = match gathered.marks {
+        Some(set) => {
+            let profile = (!gathered.sole).then_some(gathered.profile.as_str());
+            let title = folder_title(language, gathered.short, profile);
+            Some(write_bookmarks(&tx, &title, set, language)?)
+        }
+        None => None,
+    };
+    let history = match gathered.pages {
+        Some(set) => Some(merge_history(&tx, set, now)?),
+        None => None,
+    };
+    tx.commit()?;
+
+    tracing::info!(
+        browser = gathered.short,
+        bookmarks = bookmarks.as_ref().map(|report| report.imported),
+        history = history.as_ref().map(|report| report.imported),
+        "imported data from another browser"
+    );
+    Ok(Report {
+        browser: browser_name(gathered.browser, language).to_string(),
+        profile: gathered.profile,
+        bookmarks,
+        history,
+    })
+}
+
+/// [`gather`] and [`write`] in one go.
+pub fn run_import(
+    conn: &mut Connection,
+    source: &Source,
+    options: Options,
+    own_dir: &Path,
+    language: Language,
+) -> Result<Report, ImportError> {
+    let gathered = gather(source, options, own_dir, language)?;
+    write(conn, gathered, language)
+}
+
+/// Everything the import wants from the other browser, read into memory.
+/// When this returns, that browser's files are not needed any more and the
+/// copy of its database is gone.
+fn read_source(
+    source: &Source,
+    options: Options,
+    own_dir: &Path,
+    language: Language,
+) -> Result<(Option<BookmarkSet>, Option<HistorySet>), ImportError> {
+    let unusable = |part: Part| {
+        move |err: Unusable| {
+            tracing::debug!(reason = %err.0, %part, "another browser's database cannot be used");
+            ImportError::Malformed(part)
+        }
+    };
+    let wanted = |file: &Option<PathBuf>, wanted: bool| file.clone().filter(|_| wanted);
+    let bookmarks_file = wanted(&source.bookmarks, options.bookmarks);
+    let history_file = wanted(&source.history, options.history);
+    match source.family {
+        Family::Chromium => {
+            let marks = match bookmarks_file {
+                Some(file) => Some(chromium::read_bookmarks(&file, language)?),
+                None => None,
+            };
+            let pages = match history_file {
+                Some(file) => {
+                    let copy = files::Snapshot::take(&file, own_dir)
+                        .map_err(|err| err.for_part(Part::History))?;
+                    Some(chromium::read_history(copy.conn()).map_err(unusable(Part::History))?)
+                }
+                None => None,
+            };
+            Ok((marks, pages))
+        }
+        Family::Firefox => {
+            // Bookmarks and history are in the same database: one copy
+            // serves both.
+            let (file, part) = match (&bookmarks_file, &history_file) {
+                (Some(file), _) => (file, Part::Bookmarks),
+                (None, Some(file)) => (file, Part::History),
+                (None, None) => return Ok((None, None)),
+            };
+            let copy = files::Snapshot::take(file, own_dir).map_err(|err| err.for_part(part))?;
+            let marks = match bookmarks_file {
+                Some(_) => Some(
+                    firefox::read_bookmarks(copy.conn(), language)
+                        .map_err(unusable(Part::Bookmarks))?,
+                ),
+                None => None,
+            };
+            let pages = match history_file {
+                Some(_) => {
+                    Some(firefox::read_history(copy.conn()).map_err(unusable(Part::History))?)
+                }
+                None => None,
+            };
+            Ok((marks, pages))
+        }
+    }
+}
+
+/// Puts the bookmarks of a profile into Velocity's tree.
+fn write_bookmarks(
+    conn: &Connection,
+    title: &str,
+    set: BookmarkSet,
+    language: Language,
+) -> Result<BookmarkReport, ImportError> {
+    let mut report = BookmarkReport {
+        skipped: set.skipped,
+        truncated: set.truncated,
+        ..BookmarkReport::default()
+    };
+    // What is bookmarked already is not bookmarked again. Only what was
+    // there before counts: the same address twice in the other browser is
+    // that user's own arrangement and is kept.
+    let known = bookmarks::all_urls(conn)?;
+    let bar = without_known(set.bar, &known, &mut report.already_present);
+    let roots = without_known(set.roots, &known, &mut report.already_present);
+    if bar.is_empty() && roots.is_empty() {
+        return Ok(report);
+    }
+    let bar_is_free = bookmarks::children(conn, bookmarks::BAR_ID)?.is_empty();
+    // What goes into the import's own folder.
+    let mut rest = Vec::new();
+    if bar_is_free {
+        // The other browser's bar becomes this one's.
+        write_items(conn, bookmarks::BAR_ID, &bar, &mut report)?;
+        report.on_bar = report.imported;
+    } else if !bar.is_empty() {
+        rest.push(Item::Folder {
+            title: KnownFolder::Bar.name(language).to_string(),
+            children: bar,
+        });
+    }
+    rest.extend(roots);
+    // One root alone needs no folder of its own inside the import's.
+    if rest.len() == 1 {
+        if let Some(Item::Folder { children, .. }) = rest.pop() {
+            rest = children;
+        }
+    }
+    if rest.is_empty() {
+        return Ok(report);
+    }
+    // Beside what is on the bar already, or out of the way of a bar that
+    // has just been filled.
+    let parent = if bar_is_free {
+        bookmarks::OTHER_ID
+    } else {
+        bookmarks::BAR_ID
+    };
+    let folder = bookmarks::add(conn, parent, title, None, None)?;
+    write_items(conn, folder, &rest, &mut report)?;
+    report.folder_id = Some(folder);
+    report.folder = Some(title.to_string());
+    report.folder_on_bar = !bar_is_free;
+    Ok(report)
+}
+
+/// `items` without the bookmarks whose address is in `known` and without
+/// the folders that are left empty by that. `dropped` counts the bookmarks
+/// left out.
+fn without_known(items: Vec<Item>, known: &HashSet<String>, dropped: &mut usize) -> Vec<Item> {
+    items
+        .into_iter()
+        .filter_map(|item| match item {
+            Item::Link { ref url, .. } if known.contains(url) => {
+                *dropped += 1;
+                None
+            }
+            link @ Item::Link { .. } => Some(link),
+            Item::Folder { title, children } => {
+                let children = without_known(children, known, dropped);
+                (!children.is_empty()).then_some(Item::Folder { title, children })
+            }
+        })
+        .collect()
+}
+
+/// Appends `items` to the folder `parent`, in order, with everything in
+/// them. The nesting is at most [`MAX_BOOKMARK_DEPTH`] deep, so this does
+/// not recurse further than that.
+fn write_items(
+    conn: &Connection,
+    parent: i64,
+    items: &[Item],
+    report: &mut BookmarkReport,
+) -> Result<(), ImportError> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    let entries: Vec<NewBookmark<'_>> = items
+        .iter()
+        .map(|item| match item {
+            Item::Link { title, url } => NewBookmark {
+                title,
+                url: Some(url),
+            },
+            Item::Folder { title, .. } => NewBookmark { title, url: None },
+        })
+        .collect();
+    let ids = bookmarks::append(conn, parent, &entries)?;
+    for (item, id) in items.iter().zip(ids) {
+        match item {
+            Item::Link { .. } => report.imported += 1,
+            Item::Folder { children, .. } => {
+                report.folders += 1;
+                write_items(conn, id, children, report)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Merges the pages into the history.
+fn merge_history(
+    conn: &Connection,
+    mut set: HistorySet,
+    now: i64,
+) -> Result<HistoryReport, ImportError> {
+    // A clock that was wrong in the other browser must not put a visit into
+    // the future, where it would stay on top of the history for good.
+    for page in &mut set.pages {
+        page.last_visit = page.last_visit.min(now);
+    }
+    let stats = history::merge_imported(conn, &set.pages)?;
+    Ok(HistoryReport {
+        imported: stats.added,
+        already_present: stats.merged,
+        skipped: set.skipped + stats.skipped,
+        truncated: set.truncated,
+        limit: HISTORY_LIMIT,
+    })
+}

@@ -1,0 +1,436 @@
+//! Finding the profiles of other browsers on this computer.
+//!
+//! Every browser keeps its profiles at a fixed place under the user's
+//! application-data directories. This module looks at those places and
+//! nowhere else, reads the two small files that name the profiles
+//! (`Local State` of the Chromium family, `profiles.ini` of Firefox), and
+//! checks which of the files an import reads are there. It opens no
+//! bookmark and no history, and nothing that holds passwords or cookies.
+
+use std::{
+    collections::HashMap,
+    fs,
+    path::{Path, PathBuf},
+};
+
+use serde_json::Value;
+
+use super::{chromium::ACCOUNT_FILE, clean_label, files, Family, Source};
+
+/// Most profiles listed for one browser.
+const MAX_PROFILES_PER_BROWSER: usize = 32;
+/// Most entries of a directory looked at.
+const MAX_DIR_ENTRIES: usize = 512;
+/// The largest `Local State` read (it also holds things that have nothing
+/// to do with profiles, and grows).
+const MAX_LOCAL_STATE_BYTES: u64 = 32 * 1024 * 1024;
+/// The largest `profiles.ini` read.
+const MAX_PROFILES_INI_BYTES: u64 = 1024 * 1024;
+
+/// The directories other browsers keep their data under. Each is optional:
+/// a platform has some of them and not the others.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Roots {
+    /// Windows: `%LOCALAPPDATA%`.
+    pub local: Option<PathBuf>,
+    /// Windows: `%APPDATA%`.
+    pub roaming: Option<PathBuf>,
+    /// Linux: `$XDG_CONFIG_HOME` or `~/.config`.
+    pub config: Option<PathBuf>,
+    /// Linux: the home directory.
+    pub home: Option<PathBuf>,
+}
+
+impl Roots {
+    /// The directories of the user this process runs as.
+    pub fn of_this_user() -> Roots {
+        let var = |name: &str| {
+            std::env::var_os(name)
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+        };
+        if cfg!(windows) {
+            Roots {
+                local: var("LOCALAPPDATA"),
+                roaming: var("APPDATA"),
+                ..Roots::default()
+            }
+        } else {
+            let home = var("HOME");
+            Roots {
+                config: var("XDG_CONFIG_HOME").or_else(|| home.as_ref().map(|h| h.join(".config"))),
+                home,
+                ..Roots::default()
+            }
+        }
+    }
+
+    fn get(&self, base: Base) -> Option<&Path> {
+        match base {
+            Base::Local => self.local.as_deref(),
+            Base::Roaming => self.roaming.as_deref(),
+            Base::Config => self.config.as_deref(),
+            Base::Home => self.home.as_deref(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Base {
+    Local,
+    Roaming,
+    Config,
+    Home,
+}
+
+struct Known {
+    browser: &'static str,
+    short: &'static str,
+    family: Family,
+    /// Where its data is, under one of the roots.
+    places: &'static [(Base, &'static [&'static str])],
+}
+
+use Base::{Config, Home, Local, Roaming};
+
+/// The browsers that are looked for, in the order they are listed.
+const KNOWN: &[Known] = &[
+    Known {
+        browser: "Google Chrome",
+        short: "Chrome",
+        family: Family::Chromium,
+        places: &[
+            (Local, &["Google", "Chrome", "User Data"]),
+            (Config, &["google-chrome"]),
+        ],
+    },
+    Known {
+        browser: "Microsoft Edge",
+        short: "Edge",
+        family: Family::Chromium,
+        places: &[
+            (Local, &["Microsoft", "Edge", "User Data"]),
+            (Config, &["microsoft-edge"]),
+        ],
+    },
+    Known {
+        browser: "Yandex Browser",
+        short: "Yandex",
+        family: Family::Chromium,
+        places: &[
+            (Local, &["Yandex", "YandexBrowser", "User Data"]),
+            (Config, &["yandex-browser"]),
+        ],
+    },
+    Known {
+        browser: "Opera",
+        short: "Opera",
+        family: Family::Chromium,
+        places: &[
+            (Roaming, &["Opera Software", "Opera Stable"]),
+            (Config, &["opera"]),
+        ],
+    },
+    Known {
+        browser: "Opera GX",
+        short: "Opera GX",
+        family: Family::Chromium,
+        places: &[(Roaming, &["Opera Software", "Opera GX Stable"])],
+    },
+    Known {
+        browser: "Brave",
+        short: "Brave",
+        family: Family::Chromium,
+        places: &[
+            (Local, &["BraveSoftware", "Brave-Browser", "User Data"]),
+            (Config, &["BraveSoftware", "Brave-Browser"]),
+        ],
+    },
+    Known {
+        browser: "Vivaldi",
+        short: "Vivaldi",
+        family: Family::Chromium,
+        places: &[(Local, &["Vivaldi", "User Data"]), (Config, &["vivaldi"])],
+    },
+    Known {
+        browser: "Chromium",
+        short: "Chromium",
+        family: Family::Chromium,
+        places: &[
+            (Local, &["Chromium", "User Data"]),
+            (Config, &["chromium"]),
+            (Home, &["snap", "chromium", "common", "chromium"]),
+        ],
+    },
+    Known {
+        browser: "Mozilla Firefox",
+        short: "Firefox",
+        family: Family::Firefox,
+        places: &[
+            (Roaming, &["Mozilla", "Firefox"]),
+            (Home, &[".mozilla", "firefox"]),
+            (Config, &["mozilla", "firefox"]),
+            (Home, &["snap", "firefox", "common", ".mozilla", "firefox"]),
+            (
+                Home,
+                &[".var", "app", "org.mozilla.firefox", ".mozilla", "firefox"],
+            ),
+        ],
+    },
+];
+
+/// The profiles of other browsers found under `roots` that have bookmarks
+/// or history an import could read.
+pub fn discover(roots: &Roots) -> Vec<Source> {
+    let mut found = Vec::new();
+    for known in KNOWN {
+        let mut profiles: Vec<Source> = Vec::new();
+        for (base, parts) in known.places {
+            let Some(root) = roots.get(*base) else {
+                continue;
+            };
+            let dir = parts
+                .iter()
+                .fold(root.to_path_buf(), |dir, part| dir.join(part));
+            if !dir.is_dir() {
+                continue;
+            }
+            let here = match known.family {
+                Family::Chromium => chromium_profiles(known, &dir),
+                Family::Firefox => firefox_profiles(known, &dir),
+            };
+            for source in here {
+                if !profiles.iter().any(|listed| listed.dir == source.dir) {
+                    profiles.push(source);
+                }
+            }
+        }
+        profiles.truncate(MAX_PROFILES_PER_BROWSER);
+        let sole = profiles.len() == 1;
+        for profile in &mut profiles {
+            profile.sole = sole;
+        }
+        found.append(&mut profiles);
+    }
+    found
+}
+
+/// The sub-directories of `dir`, by name. A directory that cannot be listed
+/// has none.
+fn sub_directories(dir: &Path) -> Vec<(String, PathBuf)> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut found: Vec<(String, PathBuf)> = entries
+        .take(MAX_DIR_ENTRIES)
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let path = entry.path();
+            let name = entry.file_name().to_str()?.to_string();
+            path.is_dir().then_some((name, path))
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+/// The profiles in a user-data directory of the Chromium family.
+fn chromium_profiles(known: &Known, user_data: &Path) -> Vec<Source> {
+    let names = chromium_profile_names(user_data);
+    let mut profiles = Vec::new();
+    let mut add = |dir: &Path, name: &str| {
+        let bookmarks = dir.join("Bookmarks");
+        let has_bookmarks = bookmarks.is_file() || dir.join(ACCOUNT_FILE).is_file();
+        let history = dir.join("History");
+        let has_history = history.is_file();
+        if !has_bookmarks && !has_history {
+            return;
+        }
+        // Newer versions keep an encrypted copy of the bookmarks beside the
+        // readable file. Should a browser keep only that one, the user is
+        // told why its bookmarks are not offered.
+        let bookmarks_encrypted = !has_bookmarks && has_encrypted_bookmarks(dir);
+        let shown = names.get(name).cloned().unwrap_or_default();
+        profiles.push(Source {
+            family: known.family,
+            browser: known.browser,
+            short: known.short,
+            profile: if shown.is_empty() {
+                clean_label(name)
+            } else {
+                shown
+            },
+            sole: false,
+            dir: dir.to_path_buf(),
+            bookmarks: has_bookmarks.then_some(bookmarks),
+            bookmarks_encrypted,
+            history: has_history.then_some(history),
+        });
+    };
+    // A browser that keeps a single profile right in this directory.
+    add(user_data, "Default");
+    let mut directories = sub_directories(user_data);
+    // The first profile first, then the others in the order of their
+    // numbers ("Profile 2" before "Profile 10").
+    directories.sort_by_key(|(name, _)| (name != "Default", name.len(), name.clone()));
+    for (name, dir) in &directories {
+        // Not profiles of the user's, whatever files they have.
+        if matches!(name.as_str(), "System Profile" | "Guest Profile") {
+            continue;
+        }
+        add(dir, name);
+    }
+    profiles
+}
+
+/// Does the profile directory hold bookmarks in the encrypted form
+/// (`EncryptedBookmarks...`)?
+fn has_encrypted_bookmarks(profile: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(profile) else {
+        return false;
+    };
+    entries
+        .take(4 * MAX_DIR_ENTRIES)
+        .filter_map(Result::ok)
+        .any(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with("EncryptedBookmarks"))
+        })
+}
+
+/// The names the browser shows for its profiles, by directory name.
+fn chromium_profile_names(user_data: &Path) -> HashMap<String, String> {
+    let mut names = HashMap::new();
+    let Ok(bytes) = files::read_limited(&user_data.join("Local State"), MAX_LOCAL_STATE_BYTES)
+    else {
+        return names;
+    };
+    let Ok(state) = serde_json::from_slice::<Value>(&bytes) else {
+        return names;
+    };
+    let Some(cache) = state
+        .get("profile")
+        .and_then(|profile| profile.get("info_cache"))
+        .and_then(Value::as_object)
+    else {
+        return names;
+    };
+    for (directory, info) in cache.iter().take(MAX_DIR_ENTRIES) {
+        if let Some(name) = info.get("name").and_then(Value::as_str) {
+            let name = clean_label(name);
+            if !name.is_empty() {
+                names.insert(directory.clone(), name);
+            }
+        }
+    }
+    names
+}
+
+/// The profiles of a Firefox data directory (the one with `profiles.ini`).
+fn firefox_profiles(known: &Known, base: &Path) -> Vec<Source> {
+    let mut profiles: Vec<Source> = Vec::new();
+    let mut add = |dir: PathBuf, name: Option<String>| {
+        let places = dir.join("places.sqlite");
+        if !places.is_file() || profiles.iter().any(|listed| listed.dir == dir) {
+            return;
+        }
+        let name = name.filter(|name| !name.is_empty()).unwrap_or_else(|| {
+            // "abcd1234.default-release": the part after the random one.
+            let directory = dir
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default();
+            let readable = directory
+                .split_once('.')
+                .map_or(directory, |(_, rest)| rest);
+            clean_label(readable)
+        });
+        profiles.push(Source {
+            family: known.family,
+            browser: known.browser,
+            short: known.short,
+            profile: name,
+            sole: false,
+            dir,
+            bookmarks: Some(places.clone()),
+            bookmarks_encrypted: false,
+            history: Some(places),
+        });
+    };
+    // The profiles the browser knows about, in its order...
+    for listed in read_profiles_ini(base) {
+        let dir = if listed.relative {
+            listed
+                .path
+                .split(['/', '\\'])
+                .filter(|part| !part.is_empty())
+                .fold(base.to_path_buf(), |dir, part| dir.join(part))
+        } else {
+            PathBuf::from(&listed.path)
+        };
+        if dir.is_absolute() {
+            add(dir, Some(clean_label(&listed.name)));
+        }
+    }
+    // ...and those that lie where profiles usually do, should the list be
+    // missing or out of date.
+    for parent in [base.join("Profiles"), base.to_path_buf()] {
+        for (_, dir) in sub_directories(&parent) {
+            add(dir, None);
+        }
+    }
+    profiles
+}
+
+struct ListedProfile {
+    name: String,
+    path: String,
+    relative: bool,
+}
+
+/// The `[Profile...]` sections of `profiles.ini`.
+fn read_profiles_ini(base: &Path) -> Vec<ListedProfile> {
+    let Ok(bytes) = files::read_limited(&base.join("profiles.ini"), MAX_PROFILES_INI_BYTES) else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let mut listed = Vec::new();
+    let mut current: Option<ListedProfile> = None;
+    let finish = |profile: Option<ListedProfile>, listed: &mut Vec<ListedProfile>| {
+        if let Some(profile) = profile.filter(|profile| !profile.path.is_empty()) {
+            if listed.len() < MAX_PROFILES_PER_BROWSER {
+                listed.push(profile);
+            }
+        }
+    };
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(section) = line.strip_prefix('[') {
+            finish(current.take(), &mut listed);
+            if section.to_ascii_lowercase().starts_with("profile") {
+                current = Some(ListedProfile {
+                    name: String::new(),
+                    path: String::new(),
+                    // What the browser assumes when the key is missing.
+                    relative: true,
+                });
+            }
+            continue;
+        }
+        let (Some(profile), Some((key, value))) = (current.as_mut(), line.split_once('=')) else {
+            continue;
+        };
+        let value = value.trim();
+        match key.trim().to_ascii_lowercase().as_str() {
+            "name" => profile.name = value.to_string(),
+            "path" => profile.path = value.to_string(),
+            "isrelative" => profile.relative = value != "0",
+            _ => {}
+        }
+    }
+    finish(current.take(), &mut listed);
+    listed
+}

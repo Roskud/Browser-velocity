@@ -119,6 +119,144 @@ pub fn record_visit(
     Ok(url_id)
 }
 
+/// A page taken over from another browser's history: one entry per address,
+/// with the totals that browser kept for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportedPage {
+    pub url: String,
+    pub title: String,
+    pub visit_count: i64,
+    pub typed_count: i64,
+    /// Unix time in milliseconds.
+    pub last_visit: i64,
+}
+
+/// What [`merge_imported`] did with the pages it was given.
+#[derive(Serialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MergeStats {
+    /// Addresses the history did not have before.
+    pub added: usize,
+    /// Addresses the history had already.
+    pub merged: usize,
+    /// Entries that are not web pages (see [`should_record`]) or have no
+    /// usable time of visit.
+    pub skipped: usize,
+}
+
+/// The largest visit count accepted for one imported address. The counts
+/// are summed per site for the new tab page; a count from a damaged file
+/// must not be able to overflow that sum.
+const MAX_IMPORTED_VISITS: i64 = 1_000_000;
+/// Longest title kept for an imported address, in characters.
+const MAX_IMPORTED_TITLE: usize = 512;
+
+/// Merges pages from another browser into the history.
+///
+/// An address the history does not have is added with the visit count and
+/// time of last visit it comes with, and one visit at that time, so that it
+/// shows on the history page. For an address the history already has, the
+/// larger of the two counts and the later of the two times are kept, a
+/// title is only filled in where there was none, and a visit is added only
+/// if the other browser saw the page later than Velocity did. Merging the
+/// same pages a second time therefore changes nothing.
+///
+/// Everything happens in one transaction - its own, or the caller's if one
+/// is open: either all of the pages are merged or none.
+pub fn merge_imported(conn: &Connection, pages: &[ImportedPage]) -> Result<MergeStats> {
+    // A savepoint is a transaction when none is open and a part of the
+    // open one otherwise.
+    conn.execute_batch("SAVEPOINT history_merge")?;
+    let outcome = merge_pages(conn, pages).and_then(|stats| {
+        conn.execute_batch("RELEASE history_merge")?;
+        Ok(stats)
+    });
+    if outcome.is_err() {
+        let _ = conn.execute_batch("ROLLBACK TO history_merge; RELEASE history_merge");
+    }
+    outcome
+}
+
+fn merge_pages(conn: &Connection, pages: &[ImportedPage]) -> Result<MergeStats> {
+    let mut stats = MergeStats::default();
+    let mut find = conn.prepare_cached(
+        "SELECT id, title, visit_count, typed_count, last_visit FROM history_urls WHERE url = ?1",
+    )?;
+    let mut insert = conn.prepare_cached(
+        "INSERT INTO history_urls (url, title, host, search_text, visit_count, typed_count, last_visit)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+    )?;
+    let mut update = conn.prepare_cached(
+        "UPDATE history_urls SET title = ?2, search_text = ?3, visit_count = ?4,
+             typed_count = ?5, last_visit = ?6
+         WHERE id = ?1",
+    )?;
+    let mut add_visit = conn.prepare_cached(
+        "INSERT INTO history_visits (url_id, visit_time, transition) VALUES (?1, ?2, ?3)",
+    )?;
+    // Rows this call has dealt with: the same address a second time in
+    // `pages` is merged into its row without being counted again.
+    let mut counted = std::collections::HashSet::new();
+    for page in pages {
+        if !should_record(&page.url) || page.last_visit <= 0 {
+            stats.skipped += 1;
+            continue;
+        }
+        let visits = page.visit_count.clamp(1, MAX_IMPORTED_VISITS);
+        let typed = page.typed_count.clamp(0, visits);
+        let title: String = page.title.chars().take(MAX_IMPORTED_TITLE).collect();
+        let own = find
+            .query_row([&page.url], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            })
+            .optional()?;
+        match own {
+            None => {
+                insert.execute(params![
+                    page.url,
+                    title,
+                    crate::navigation::host_of(&page.url),
+                    search_text(&page.url, &title),
+                    visits,
+                    typed,
+                    page.last_visit
+                ])?;
+                let id = conn.last_insert_rowid();
+                add_visit.execute(params![id, page.last_visit, Transition::Link as i64])?;
+                counted.insert(id);
+                stats.added += 1;
+            }
+            Some((id, own_title, own_visits, own_typed, own_last)) => {
+                let title = if own_title.is_empty() {
+                    title
+                } else {
+                    own_title
+                };
+                update.execute(params![
+                    id,
+                    title,
+                    search_text(&page.url, &title),
+                    own_visits.max(visits),
+                    own_typed.max(typed),
+                    own_last.max(page.last_visit)
+                ])?;
+                if page.last_visit > own_last {
+                    add_visit.execute(params![id, page.last_visit, Transition::Link as i64])?;
+                }
+                if counted.insert(id) {
+                    stats.merged += 1;
+                }
+            }
+        }
+    }
+    Ok(stats)
+}
+
 /// Updates the title of an already recorded URL (titles arrive after the
 /// navigation commits).
 pub fn update_title(conn: &Connection, url: &str, title: &str) -> Result<()> {
@@ -296,26 +434,50 @@ pub fn top_sites(conn: &Connection, limit: u32) -> Result<Vec<HistoryUrl>> {
         .map_err(Into::into)
 }
 
-/// Recomputes the aggregate counters of URLs after visits were deleted and
-/// drops URLs that have no visits left.
-fn repair_after_visit_deletion(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "DELETE FROM history_urls
-             WHERE NOT EXISTS (SELECT 1 FROM history_visits v WHERE v.url_id = history_urls.id);
-         UPDATE history_urls SET
-             visit_count = (SELECT COUNT(*) FROM history_visits v WHERE v.url_id = history_urls.id),
-             last_visit = (SELECT MAX(visit_time) FROM history_visits v WHERE v.url_id = history_urls.id),
-             typed_count = (SELECT COUNT(*) FROM history_visits v
-                            WHERE v.url_id = history_urls.id AND v.transition = 1);",
+/// Deletes the visits that `removed` selects (a condition on
+/// `history_visits AS v`) and returns how many there were.
+///
+/// The counters of the addresses that lose visits are recomputed from the
+/// visits they keep, and addresses left without any visit are dropped. The
+/// counters of all other addresses are left alone: an address taken over
+/// from another browser carries a visit count that its single visit row
+/// does not add up to, and deleting something else must not reset it.
+fn delete_visits(
+    conn: &Connection,
+    removed: &str,
+    params: &[&dyn rusqlite::ToSql],
+) -> Result<usize> {
+    // Before the visits go, while it can still be told whose they are.
+    conn.execute(
+        &format!(
+            "UPDATE history_urls SET
+                 visit_count = (SELECT COUNT(*) FROM history_visits v
+                                WHERE v.url_id = history_urls.id AND NOT ({removed})),
+                 typed_count = (SELECT COUNT(*) FROM history_visits v
+                                WHERE v.url_id = history_urls.id AND v.transition = 1
+                                  AND NOT ({removed})),
+                 last_visit = COALESCE((SELECT MAX(v.visit_time) FROM history_visits v
+                                        WHERE v.url_id = history_urls.id AND NOT ({removed})), 0)
+             WHERE id IN (SELECT v.url_id FROM history_visits v WHERE {removed})"
+        ),
+        params,
     )?;
-    Ok(())
+    let deleted = conn.execute(
+        &format!("DELETE FROM history_visits AS v WHERE {removed}"),
+        params,
+    )?;
+    conn.execute(
+        "DELETE FROM history_urls
+             WHERE NOT EXISTS (SELECT 1 FROM history_visits v WHERE v.url_id = history_urls.id)",
+        [],
+    )?;
+    Ok(deleted)
 }
 
 /// Deletes one visit.
 pub fn delete_visit(conn: &mut Connection, visit_id: i64) -> Result<()> {
     let tx = conn.transaction()?;
-    tx.execute("DELETE FROM history_visits WHERE id = ?1", [visit_id])?;
-    repair_after_visit_deletion(&tx)?;
+    delete_visits(&tx, "v.id = ?1", &[&visit_id])?;
     tx.commit()?;
     Ok(())
 }
@@ -330,11 +492,11 @@ pub fn delete_url(conn: &Connection, url_id: i64) -> Result<()> {
 /// visits were removed.
 pub fn delete_range(conn: &mut Connection, from_ms: i64, to_ms: i64) -> Result<usize> {
     let tx = conn.transaction()?;
-    let removed = tx.execute(
-        "DELETE FROM history_visits WHERE visit_time >= ?1 AND visit_time < ?2",
-        params![from_ms, to_ms],
+    let removed = delete_visits(
+        &tx,
+        "v.visit_time >= ?1 AND v.visit_time < ?2",
+        &[&from_ms, &to_ms],
     )?;
-    repair_after_visit_deletion(&tx)?;
     tx.commit()?;
     Ok(removed)
 }
@@ -728,6 +890,354 @@ mod tests {
         assert_eq!(
             count("SELECT COUNT(*) FROM bookmarks WHERE url IS NOT NULL"),
             1
+        );
+    }
+
+    fn imported(url: &str, title: &str, visits: i64, typed: i64, last: i64) -> ImportedPage {
+        ImportedPage {
+            url: url.into(),
+            title: title.into(),
+            visit_count: visits,
+            typed_count: typed,
+            last_visit: last,
+        }
+    }
+
+    fn row(conn: &Connection, url: &str) -> (String, i64, i64, i64) {
+        let found = find_url(conn, url).unwrap().expect(url);
+        (
+            found.title,
+            found.visit_count,
+            found.typed_count,
+            found.last_visit,
+        )
+    }
+
+    #[test]
+    fn imported_pages_arrive_with_their_counts_and_show_as_one_visit() {
+        let conn = conn();
+        let stats = merge_imported(
+            &conn,
+            &[
+                imported("https://a.example/", "A", 41, 7, 5_000),
+                imported("https://b.example/x", "", 1, 0, 3_000),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            stats,
+            MergeStats {
+                added: 2,
+                merged: 0,
+                skipped: 0
+            }
+        );
+        assert_eq!(row(&conn, "https://a.example/"), ("A".into(), 41, 7, 5_000));
+        assert_eq!(
+            find_url(&conn, "https://a.example/").unwrap().unwrap().host,
+            "a.example"
+        );
+        // One visit each, at the time of the last visit: that is what the
+        // history page lists.
+        assert_eq!(counts(&conn).unwrap(), (2, 2));
+        let visits = query_visits(&conn, "", None, 10).unwrap();
+        assert_eq!(
+            visits
+                .iter()
+                .map(|v| (v.url.as_str(), v.visit_time))
+                .collect::<Vec<_>>(),
+            [
+                ("https://a.example/", 5_000),
+                ("https://b.example/x", 3_000)
+            ]
+        );
+        // Found by the address bar and by the search of the history page.
+        assert_eq!(suggest(&conn, "a.exam", 6_000, 5).unwrap().len(), 1);
+        assert_eq!(query_visits(&conn, "b.example", None, 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn merging_keeps_the_larger_count_and_the_later_visit() {
+        let conn = conn();
+        // Velocity's own record: three visits, the last one at 300.
+        for (time, transition) in [
+            (100, Transition::Typed),
+            (200, Transition::Link),
+            (300, Transition::Link),
+        ] {
+            record_visit(&conn, "https://own.example/", "Own title", time, transition).unwrap();
+        }
+        record_visit(
+            &conn,
+            "https://untitled.example/",
+            "",
+            900,
+            Transition::Link,
+        )
+        .unwrap();
+
+        let stats = merge_imported(
+            &conn,
+            &[
+                // Seen more often and later by the other browser.
+                imported("https://own.example/", "Their title", 10, 4, 700),
+                // Seen less often and earlier.
+                imported("https://untitled.example/", "A title at last", 1, 0, 400),
+                imported("https://new.example/", "New", 2, 0, 50),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            stats,
+            MergeStats {
+                added: 1,
+                merged: 2,
+                skipped: 0
+            }
+        );
+        // The larger count, the later time; Velocity's own title stays.
+        assert_eq!(
+            row(&conn, "https://own.example/"),
+            ("Own title".into(), 10, 4, 700)
+        );
+        // Velocity's count and time were the larger and later ones; only
+        // the missing title was filled in.
+        assert_eq!(
+            row(&conn, "https://untitled.example/"),
+            ("A title at last".into(), 1, 0, 900)
+        );
+        assert_eq!(
+            query_visits(&conn, "title at last", None, 10)
+                .unwrap()
+                .len(),
+            1
+        );
+        // The later visit of the other browser is listed, the earlier one
+        // is not: 3 + 1 visits of the first address, still 1 of the second.
+        let times = |url: &str| -> Vec<i64> {
+            let mut times: Vec<i64> = query_visits(&conn, "", None, 50)
+                .unwrap()
+                .into_iter()
+                .filter(|visit| visit.url == url)
+                .map(|visit| visit.visit_time)
+                .collect();
+            times.sort_unstable();
+            times
+        };
+        assert_eq!(times("https://own.example/"), [100, 200, 300, 700]);
+        assert_eq!(times("https://untitled.example/"), [900]);
+        assert_eq!(counts(&conn).unwrap(), (3, 6));
+    }
+
+    #[test]
+    fn merging_the_same_pages_again_changes_nothing() {
+        let conn = conn();
+        record_visit(&conn, "https://own.example/", "Own", 100, Transition::Link).unwrap();
+        let pages = [
+            imported("https://own.example/", "Their", 9, 2, 800),
+            imported("https://a.example/", "A", 5, 1, 600),
+            imported("https://b.example/", "B", 3, 0, 500),
+        ];
+        let first = merge_imported(&conn, &pages).unwrap();
+        assert_eq!((first.added, first.merged), (2, 1));
+        let snapshot = |conn: &Connection| -> Vec<(String, i64, i64, i64)> {
+            pages.iter().map(|page| row(conn, &page.url)).collect()
+        };
+        let (rows, totals) = (snapshot(&conn), counts(&conn).unwrap());
+        assert_eq!(totals, (3, 4));
+
+        let second = merge_imported(&conn, &pages).unwrap();
+        assert_eq!((second.added, second.merged), (0, 3));
+        assert_eq!(snapshot(&conn), rows);
+        assert_eq!(counts(&conn).unwrap(), totals, "no row and no visit twice");
+    }
+
+    #[test]
+    fn an_address_given_twice_is_one_address() {
+        let conn = conn();
+        let stats = merge_imported(
+            &conn,
+            &[
+                imported("https://a.example/", "A", 5, 0, 600),
+                imported("https://a.example/", "A again", 8, 0, 400),
+            ],
+        )
+        .unwrap();
+        assert_eq!((stats.added, stats.merged), (1, 0));
+        assert_eq!(row(&conn, "https://a.example/"), ("A".into(), 8, 0, 600));
+        assert_eq!(counts(&conn).unwrap(), (1, 1));
+    }
+
+    #[test]
+    fn what_is_not_a_web_page_is_not_merged_and_counts_are_kept_sane() {
+        let conn = conn();
+        let long = format!("https://example.com/{}", "a".repeat(3000));
+        let stats = merge_imported(
+            &conn,
+            &[
+                imported("chrome://settings/", "Settings", 3, 0, 100),
+                imported("file:///C:/Users/me/secret.txt", "secret", 1, 0, 100),
+                imported("javascript:alert(1)", "", 1, 0, 100),
+                imported(
+                    "https://velocity-internal.localhost/pages/settings.html",
+                    "x",
+                    1,
+                    0,
+                    100,
+                ),
+                imported(&long, "too long", 1, 0, 100),
+                imported("https://no-time.example/", "never visited", 4, 0, 0),
+                imported("https://huge.example/", "huge", i64::MAX, i64::MAX, 100),
+                imported("https://negative.example/", "negative", -5, -5, 100),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            stats,
+            MergeStats {
+                added: 2,
+                merged: 0,
+                skipped: 6
+            }
+        );
+        assert_eq!(counts(&conn).unwrap(), (2, 2));
+        assert_eq!(
+            row(&conn, "https://huge.example/"),
+            ("huge".into(), 1_000_000, 1_000_000, 100)
+        );
+        assert_eq!(
+            row(&conn, "https://negative.example/"),
+            ("negative".into(), 1, 0, 100)
+        );
+        // The sums of the new tab page still work.
+        assert_eq!(top_sites(&conn, 8).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_merge_that_fails_leaves_nothing_behind() {
+        let conn = conn();
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER refuse_one BEFORE INSERT ON history_urls
+             WHEN NEW.url = 'https://refused.example/'
+             BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        )
+        .unwrap();
+        let result = merge_imported(
+            &conn,
+            &[
+                imported("https://a.example/", "A", 1, 0, 100),
+                imported("https://refused.example/", "R", 1, 0, 100),
+                imported("https://b.example/", "B", 1, 0, 100),
+            ],
+        );
+        assert!(result.is_err());
+        assert_eq!(counts(&conn).unwrap(), (0, 0));
+        // No transaction is left open behind the failure.
+        assert!(conn.is_autocommit());
+        merge_imported(&conn, &[imported("https://a.example/", "A", 1, 0, 100)]).unwrap();
+        assert_eq!(counts(&conn).unwrap(), (1, 1));
+    }
+
+    #[test]
+    fn a_merge_inside_a_transaction_goes_with_that_transaction() {
+        let mut conn = conn();
+        let tx = conn.transaction().unwrap();
+        merge_imported(&tx, &[imported("https://a.example/", "A", 1, 0, 100)]).unwrap();
+        assert!(
+            !tx.is_autocommit(),
+            "the caller's transaction is still open"
+        );
+        tx.rollback().unwrap();
+        assert_eq!(counts(&conn).unwrap(), (0, 0));
+
+        let tx = conn.transaction().unwrap();
+        merge_imported(&tx, &[imported("https://a.example/", "A", 1, 0, 100)]).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(counts(&conn).unwrap(), (1, 1));
+    }
+
+    #[test]
+    fn deleting_visits_leaves_the_counters_of_other_addresses_alone() {
+        let mut conn = conn();
+        merge_imported(
+            &conn,
+            &[
+                imported("https://often.example/", "Often", 50, 20, 1_000),
+                imported("https://also.example/", "Also", 30, 0, 2_000),
+            ],
+        )
+        .unwrap();
+        record_visit(
+            &conn,
+            "https://own.example/",
+            "Own",
+            3_000,
+            Transition::Link,
+        )
+        .unwrap();
+        record_visit(
+            &conn,
+            "https://own.example/",
+            "Own",
+            4_000,
+            Transition::Typed,
+        )
+        .unwrap();
+        // A page that was only ever reloaded has no visit of its own.
+        record_visit(
+            &conn,
+            "https://reloaded.example/",
+            "R",
+            5_000,
+            Transition::Reload,
+        )
+        .unwrap();
+
+        // One visit of an address of Velocity's own is deleted...
+        let visit = query_visits(&conn, "own.example", None, 10).unwrap()[1].visit_id;
+        delete_visit(&mut conn, visit).unwrap();
+        assert_eq!(
+            row(&conn, "https://own.example/"),
+            ("Own".into(), 1, 1, 4_000)
+        );
+        // ...and what came from the other browser still has its counts.
+        assert_eq!(
+            row(&conn, "https://often.example/"),
+            ("Often".into(), 50, 20, 1_000)
+        );
+        assert_eq!(
+            row(&conn, "https://also.example/"),
+            ("Also".into(), 30, 0, 2_000)
+        );
+        // An address without any visit goes, as before.
+        assert!(find_url(&conn, "https://reloaded.example/")
+            .unwrap()
+            .is_none());
+
+        // The same holds for a range. The address that loses its only
+        // visit goes; the other imported one is untouched.
+        assert_eq!(delete_range(&mut conn, 1_500, 2_500).unwrap(), 1);
+        assert!(find_url(&conn, "https://also.example/").unwrap().is_none());
+        assert_eq!(
+            row(&conn, "https://often.example/"),
+            ("Often".into(), 50, 20, 1_000)
+        );
+        assert_eq!(counts(&conn).unwrap(), (2, 2));
+        // An address whose visits are deleted in part is counted anew from
+        // what it keeps.
+        record_visit(
+            &conn,
+            "https://often.example/",
+            "Often",
+            6_000,
+            Transition::Link,
+        )
+        .unwrap();
+        assert_eq!(row(&conn, "https://often.example/").1, 51);
+        assert_eq!(delete_range(&mut conn, 5_500, 6_500).unwrap(), 1);
+        assert_eq!(
+            row(&conn, "https://often.example/"),
+            ("Often".into(), 1, 0, 1_000)
         );
     }
 }

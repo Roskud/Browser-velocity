@@ -212,6 +212,8 @@ const CAPABILITIES: &[(&str, &[Who])] = &[
     ),
     ("profiles.open", &[Who::Overlay, Who::Page(P::Profiles)]),
     ("profiles.", &[Who::Page(P::Profiles)]),
+    // --- import from another browser --------------------------------------
+    ("migration.", &[Who::Page(P::Settings)]),
     // --- error page ----------------------------------------------------------
     ("error.", &[Who::Page(P::Error)]),
 ];
@@ -311,6 +313,8 @@ mod tests {
         "perf.snapshot",
         "profiles.list",
         "profiles.delete",
+        "migration.sources",
+        "migration.run",
         "error.info",
         "find.start",
         "contextmenu.select",
@@ -404,6 +408,7 @@ mod tests {
                     "settings.set",
                     "proxy.list",
                     "downloads.open",
+                    "migration.run",
                 ],
             ),
             (
@@ -422,6 +427,8 @@ mod tests {
                     "profiles.delete",
                     "privacy.clear_data",
                     "tabs.close",
+                    "migration.sources",
+                    "migration.run",
                 ],
             ),
             (
@@ -432,6 +439,8 @@ mod tests {
                     "settings.reset",
                     "app.restart",
                     "search.engines",
+                    "migration.sources",
+                    "migration.run",
                 ],
                 &[
                     "proxy.add",

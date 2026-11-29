@@ -152,6 +152,12 @@ pub struct Core {
     pub filter: Arc<crate::privacy::FilterShared>,
     /// The user's own filter rules, as typed.
     pub custom_rules: String,
+    /// Where other browsers keep their data (see `crate::migration`).
+    pub migration_roots: crate::migration::Roots,
+    /// The profiles of other browsers the latest search found.
+    pub migration: crate::migration::SourceRegistry,
+    /// An import from another browser is under way.
+    pub migration_running: bool,
 }
 
 /// Maximum number of favicons kept in memory.
@@ -209,6 +215,9 @@ impl Core {
             permissions: HashMap::new(),
             filter: Arc::new(crate::privacy::FilterShared::default()),
             custom_rules: String::new(),
+            migration_roots: crate::migration::Roots::of_this_user(),
+            migration: crate::migration::SourceRegistry::default(),
+            migration_running: false,
         }
     }
 

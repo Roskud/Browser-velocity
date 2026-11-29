@@ -11,6 +11,7 @@ import {
   select,
   segmented,
   confirmDialog,
+  emptyState,
   notice,
   showError,
   toast,
@@ -19,7 +20,7 @@ import {
 
 const info = await initPage("page.settings");
 
-const SECTIONS = ["general", "appearance", "tabs", "downloads", "privacy", "advanced"];
+const SECTIONS = ["general", "appearance", "tabs", "downloads", "privacy", "import", "advanced"];
 let current = SECTIONS.includes(info.section) ? info.section : "general";
 let data = null;
 
@@ -32,6 +33,7 @@ const nav = sidebar(
     { id: "tabs", icon: "tab", label: t("set.nav.tabs") },
     { id: "downloads", icon: "download", label: t("set.nav.downloads") },
     { id: "privacy", icon: "shield", label: t("set.nav.privacy") },
+    { id: "import", icon: "upload", label: t("set.nav.import") },
     { id: "advanced", icon: "code", label: t("set.nav.advanced") },
   ],
   current,
@@ -79,7 +81,204 @@ function minutes(key) {
   return [input, h("span.unit", { text: t("unit.min") })];
 }
 
+// ---- Import from another browser ---------------------------------------------
+//
+// The host lists the profiles of other browsers it found, each under an id
+// of its own making; the page shows names and sends an id back. Nothing is
+// read from another browser until the user presses the button.
+
+const migration = {
+  /** null until the first search has answered. */
+  sources: null,
+  searching: false,
+  selected: null,
+  bookmarks: true,
+  history: true,
+  running: false,
+  report: null,
+  failure: null,
+};
+
+async function findBrowsers() {
+  if (migration.searching) return;
+  migration.searching = true;
+  migration.failure = null;
+  render();
+  try {
+    const answer = await call("migration.sources");
+    migration.sources = (answer && answer.sources) || [];
+  } catch (error) {
+    migration.sources = [];
+    migration.failure = error;
+  }
+  if (!migration.sources.some((source) => source.id === migration.selected)) {
+    migration.selected = migration.sources.length ? migration.sources[0].id : null;
+  }
+  migration.searching = false;
+  render();
+}
+
+async function runImport() {
+  const source = (migration.sources || []).find((candidate) => candidate.id === migration.selected);
+  if (!source || migration.running) return;
+  migration.running = true;
+  migration.report = null;
+  migration.failure = null;
+  render();
+  try {
+    migration.report = await call("migration.run", {
+      id: source.id,
+      bookmarks: source.bookmarks && migration.bookmarks,
+      history: source.history && migration.history,
+    });
+  } catch (error) {
+    migration.failure = error;
+  }
+  migration.running = false;
+  render();
+}
+
+/** What a failed import says: the words for its code, if there are any. */
+function failureText(error) {
+  const key = error && error.code ? `error.${error.code}` : "";
+  return key && t(key) !== key ? t(key) : (error && error.message) || String(error);
+}
+
+const sourceName = (source) => (source.sole ? source.browser : `${source.browser} — ${source.profile}`);
+
+function importReport(report) {
+  const lines = [];
+  const marks = report.bookmarks;
+  if (marks) {
+    if (marks.imported > 0) {
+      lines.push(t("set.import.done.bookmarks", { n: marks.imported, folders: marks.folders }));
+      if (marks.on_bar > 0) lines.push(t("set.import.done.on_bar", { n: marks.on_bar }));
+      if (marks.folder) lines.push(t(marks.folder_on_bar ? "set.import.done.folder_bar" : "set.import.done.folder_other", { folder: marks.folder }));
+    } else {
+      lines.push(t(marks.already_present > 0 ? "set.import.done.bookmarks_nothing_new" : "set.import.done.bookmarks_none"));
+    }
+    if (marks.already_present > 0) lines.push(t("set.import.done.bookmarks_known", { n: marks.already_present }));
+    if (marks.skipped > 0) lines.push(t("set.import.done.bookmarks_skipped", { n: marks.skipped }));
+    if (marks.truncated) lines.push(t("set.import.done.bookmarks_truncated"));
+  }
+  const pages = report.history;
+  if (pages) {
+    lines.push(
+      pages.imported > 0 || pages.already_present > 0
+        ? t("set.import.done.history", { n: pages.imported, known: pages.already_present })
+        : t("set.import.done.history_none")
+    );
+    if (pages.skipped > 0) lines.push(t("set.import.done.history_skipped", { n: pages.skipped }));
+    if (pages.truncated) lines.push(t("set.import.done.history_truncated", { limit: pages.limit }));
+  }
+  return notice(
+    "ok",
+    h(
+      "div.import-report",
+      h("b", { text: t("set.import.done", { browser: report.browser }) }),
+      lines.map((line) => h("div", { text: line })),
+      h(
+        "div.import-links",
+        marks ? h("button.linkish", { text: t("set.import.open_bookmarks"), onclick: (event) => openUrl("velocity://bookmarks", event) }) : null,
+        pages ? h("button.linkish", { text: t("set.import.open_history"), onclick: (event) => openUrl("velocity://history", event) }) : null
+      )
+    )
+  );
+}
+
+function importView() {
+  if (migration.sources === null && !migration.searching) {
+    // The first look at this section: see what is there.
+    setTimeout(findBrowsers, 0);
+  }
+  const sources = migration.sources || [];
+  const chosen = sources.find((source) => source.id === migration.selected) || null;
+  const kindBox = (kind) => {
+    const available = !!chosen && chosen[kind];
+    return h(
+      "label.check-row",
+      { class: available ? "" : "unavailable" },
+      h("input.check", {
+        type: "checkbox",
+        checked: available && migration[kind],
+        disabled: !available || migration.running,
+        attrs: { "data-kind": kind },
+        onchange: (event) => {
+          migration[kind] = event.target.checked;
+          render();
+        },
+      }),
+      h("span", { text: t(`set.import.kind.${kind}`) }),
+      chosen && !available
+        ? h("span.muted", { text: t(kind === "bookmarks" && chosen.bookmarks_encrypted ? "set.import.kind.bookmarks.encrypted" : `set.import.kind.${kind}.none`) })
+        : null
+    );
+  };
+  const wanted = !!chosen && ((chosen.bookmarks && migration.bookmarks) || (chosen.history && migration.history));
+  let list;
+  if (migration.sources === null || migration.searching) {
+    list = h("div.group", h("div.row", h("div.probe.pending", h("span.spinner"), h("span", { text: t("set.import.searching") }))));
+  } else if (sources.length === 0) {
+    list = h("div.group", emptyState("search", t("set.import.none"), t("set.import.none.hint")));
+  } else {
+    list = [
+      h(
+        "div.group.import-sources",
+        sources.map((source) =>
+          h(
+            "label.check-row.import-source",
+            { class: source.id === migration.selected ? "selected" : "" },
+            h("input.radio", {
+              type: "radio",
+              name: "import-source",
+              checked: source.id === migration.selected,
+              disabled: migration.running,
+              onchange: () => {
+                migration.selected = source.id;
+                render();
+              },
+            }),
+            h("span.grow", { text: sourceName(source) }),
+            h("span.muted", {
+              text: t(source.bookmarks && source.history ? "set.import.has.both" : source.bookmarks ? "set.import.has.bookmarks" : "set.import.has.history"),
+            })
+          )
+        )
+      ),
+      h("div.group.import-kinds", kindBox("bookmarks"), kindBox("history")),
+    ];
+  }
+  return [
+    section(
+      t("set.import"),
+      h("p.section-note", { text: t("set.import.note") }),
+      list,
+      h(
+        "div.import-actions",
+        h("button.btn.primary", {
+          attrs: { "data-action": "import-run" },
+          disabled: !wanted || migration.running || migration.searching,
+          text: migration.running ? t("set.import.running") : t("set.import.run"),
+          onclick: runImport,
+        }),
+        h("button.btn.ghost", {
+          attrs: { "data-action": "import-refresh" },
+          disabled: migration.searching || migration.running,
+          text: t("set.import.refresh"),
+          onclick: findBrowsers,
+        }),
+        migration.running ? h("span.spinner") : null
+      ),
+      migration.failure ? notice("danger", failureText(migration.failure)) : null,
+      migration.report ? importReport(migration.report) : null,
+      h("p.section-note", { text: t("set.import.where") }),
+      h("p.section-note", { text: t("set.import.file_hint") })
+    ),
+  ];
+}
+
 const views = {
+  import: importView,
   general: () => [
     section(
       t("set.startup"),

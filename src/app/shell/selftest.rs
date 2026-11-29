@@ -466,6 +466,15 @@ pub struct SelfTest {
     bookmark_phase: u8,
     bookmark_asked: Option<Instant>,
     bookmark_asks: u32,
+    /// The import step: its progress, what the search and the import
+    /// answered, the made-up browser's files as they were before, and that
+    /// browser's history database held open the way a running browser
+    /// holds it.
+    import_phase: u8,
+    import_listed: Arc<std::sync::Mutex<Option<Value>>>,
+    import_outcome: Arc<std::sync::Mutex<Option<Result<crate::migration::Report, String>>>>,
+    import_before: Vec<(PathBuf, Vec<u8>)>,
+    import_other: Option<rusqlite::Connection>,
     /// Progress of the content-filter step.
     blocking_phase: u8,
     /// Whether the first check of that step ran before the per-host
@@ -684,6 +693,11 @@ impl SelfTest {
                     run: step_bookmark_bar,
                 },
                 Step {
+                    name: "import_from_another_browser",
+                    timeout: second(30),
+                    run: step_import,
+                },
+                Step {
                     name: "zoom",
                     timeout: second(10),
                     run: step_zoom,
@@ -784,6 +798,11 @@ impl SelfTest {
             bookmark_phase: 0,
             bookmark_asked: None,
             bookmark_asks: 0,
+            import_phase: 0,
+            import_listed: Arc::new(std::sync::Mutex::new(None)),
+            import_outcome: Arc::new(std::sync::Mutex::new(None)),
+            import_before: Vec::new(),
+            import_other: None,
             blocking_phase: 0,
             blocking_under_catch_all: false,
             clear_phase: 0,
@@ -2012,6 +2031,256 @@ fn step_bookmark_bar(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         )
     } else {
         Poll::Pending
+    }
+}
+
+/// Bookmarks and history of another browser are taken over: found where
+/// that browser keeps them, read while its database is held open, written
+/// into this profile, and shown on the bookmarks bar - with nothing of the
+/// other browser's changed and no copy of its data left behind.
+///
+/// The other browser is made up (a profile directory in the layout of
+/// Chrome, written by this step); what is real is everything on this side:
+/// the threads, the file system, the profile database and the toolbar.
+fn step_import(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    use crate::migration::testkit::{write_chromium_bookmarks, write_chromium_history, Mark, Page};
+    const BAR_URL: &str = "https://import-bar.velocity-selftest.invalid/";
+    const FOLDER_URL: &str = "https://import-folder.velocity-selftest.invalid/";
+    const OTHER_URL: &str = "https://import-other.velocity-selftest.invalid/";
+    const VISITED_URL: &str = "https://import-visited.velocity-selftest.invalid/page";
+    let root = app.core.paths.root().join("selftest-other-browser");
+    let profile = root
+        .join("local")
+        .join("Google")
+        .join("Chrome")
+        .join("User Data")
+        .join("Default");
+    let core = &mut app.core;
+    let Some(win) = app.windows.values_mut().next() else {
+        return Poll::Fail("no window".into());
+    };
+    if first {
+        if !core.bookmarks_bar.is_empty() {
+            return Poll::Fail("the bookmarks bar is not empty before the import".into());
+        }
+        let written = write_chromium_bookmarks(
+            &profile,
+            &[
+                Mark::link("Imported bar", BAR_URL),
+                Mark::folder(
+                    "Imported folder",
+                    vec![Mark::link("In the folder", FOLDER_URL)],
+                ),
+                // Not an address this browser bookmarks.
+                Mark::link("Script", "javascript:void(0)"),
+            ],
+            &[Mark::link("Imported other", OTHER_URL)],
+            &[],
+        )
+        .and_then(|()| {
+            write_chromium_history(
+                &profile,
+                &[
+                    Page::new(VISITED_URL, "Imported visit", 7, 1_704_067_200_000),
+                    Page::new("chrome://settings/", "Not a web page", 1, 1_704_067_200_000),
+                ],
+            )
+        });
+        if let Err(err) = written {
+            return Poll::Fail(format!("cannot write the made-up profile: {err}"));
+        }
+        // The other browser is running: it holds its database, exclusively.
+        let held = rusqlite::Connection::open(profile.join("History")).and_then(|conn| {
+            conn.execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN IMMEDIATE;")?;
+            Ok(conn)
+        });
+        match held {
+            Ok(conn) => test.import_other = Some(conn),
+            Err(err) => return Poll::Fail(format!("cannot hold the made-up history open: {err}")),
+        }
+        test.import_before = ["Bookmarks", "History"]
+            .iter()
+            .filter_map(|name| {
+                let path = profile.join(name);
+                std::fs::read(&path).ok().map(|bytes| (path, bytes))
+            })
+            .collect();
+        core.migration_roots = crate::migration::Roots {
+            local: Some(root.join("local")),
+            ..Default::default()
+        };
+        test.import_phase = 0;
+        let slot = test.import_listed.clone();
+        let asked = crate::migration::commands::find_sources(core, move |_, listed| {
+            if let Ok(mut slot) = slot.lock() {
+                *slot = Some(listed);
+            }
+        });
+        return match asked {
+            Ok(()) => Poll::Pending,
+            Err(err) => Poll::Fail(format!("the search could not start: {}", err.message)),
+        };
+    }
+    let on_bar =
+        |core: &super::Core, url: &str| core.bookmarks_bar.iter().any(|item| item["url"] == url);
+    let shown = win.chrome_bookmarks();
+    test.progress = Some(format!(
+        "phase {}; bookmarks on the bar: {}, shown by the toolbar: {shown}; an import is running: {}",
+        test.import_phase,
+        core.bookmarks_bar.len(),
+        core.migration_running
+    ));
+    match test.import_phase {
+        // The list of what was found.
+        0 => {
+            let Some(listed) = test
+                .import_listed
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take())
+            else {
+                return Poll::Pending;
+            };
+            let text = listed.to_string();
+            let sources = listed["sources"].as_array().cloned().unwrap_or_default();
+            let [source] = sources.as_slice() else {
+                return Poll::Fail(format!("expected one profile, the search listed: {text}"));
+            };
+            if source["browser"] != "Google Chrome"
+                || source["bookmarks"] != true
+                || source["history"] != true
+            {
+                return Poll::Fail(format!("the made-up profile is listed as {source}"));
+            }
+            // A page is told names and ids, never where the files are.
+            if text.contains("selftest-other-browser") || text.contains("User Data") {
+                return Poll::Fail(format!("the list given to the page names a path: {text}"));
+            }
+            let id = source["id"].as_str().unwrap_or_default().to_string();
+            let slot = test.import_outcome.clone();
+            let started = crate::migration::commands::start_import(
+                core,
+                &id,
+                crate::migration::Options {
+                    bookmarks: true,
+                    history: true,
+                },
+                move |_, outcome| {
+                    if let Ok(mut slot) = slot.lock() {
+                        *slot = Some(outcome.map_err(|err| format!("{} ({err})", err.code())));
+                    }
+                },
+            );
+            if let Err(err) = started {
+                return Poll::Fail(format!("the import could not start: {}", err.message));
+            }
+            // A path is not a name for a profile, whoever sends it.
+            let by_path = crate::migration::commands::start_import(
+                core,
+                &profile.to_string_lossy(),
+                crate::migration::Options {
+                    bookmarks: true,
+                    history: false,
+                },
+                |_, _| {},
+            );
+            if by_path.is_ok() {
+                return Poll::Fail(
+                    "an import was started for a path given in place of an id".into(),
+                );
+            }
+            test.import_phase = 1;
+            Poll::Pending
+        }
+        // The import itself, and what it left where.
+        1 => {
+            let Some(outcome) = test
+                .import_outcome
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take())
+            else {
+                return Poll::Pending;
+            };
+            let report = match outcome {
+                Ok(report) => report,
+                Err(err) => return Poll::Fail(format!("the import failed: {err}")),
+            };
+            let marks = report.bookmarks.clone().unwrap_or_default();
+            let pages = report.history.clone().unwrap_or_default();
+            if (marks.imported, marks.on_bar, marks.skipped) != (3, 2, 1)
+                || marks.folder_on_bar
+                || marks.folder.is_none()
+                || (pages.imported, pages.skipped) != (1, 1)
+            {
+                return Poll::Fail(format!("unexpected report: {report:?}"));
+            }
+            let visited = core
+                .db
+                .call(|conn| crate::history::find_url(conn, VISITED_URL))
+                .ok()
+                .flatten();
+            if !visited.is_some_and(|row| row.visit_count == 7 && row.title == "Imported visit") {
+                return Poll::Fail(
+                    "the imported visit is not in the history as it was read".into(),
+                );
+            }
+            // The other browser's files are as they were, and no copy of
+            // them is left in this profile.
+            for (path, before) in &test.import_before {
+                if std::fs::read(path).ok().as_ref() != Some(before) {
+                    return Poll::Fail(format!("{} was changed by the import", path.display()));
+                }
+            }
+            if test.import_before.len() != 2 {
+                return Poll::Fail("the made-up profile's files could not be read back".into());
+            }
+            let scratch = crate::migration::scratch_dir(core.profile_paths.dir());
+            let left = std::fs::read_dir(&scratch)
+                .map(|entries| entries.count())
+                .unwrap_or(0);
+            if left != 0 {
+                return Poll::Fail(format!("{left} copy(ies) left in {}", scratch.display()));
+            }
+            test.import_phase = 2;
+            Poll::Pending
+        }
+        // The bar of the other browser is this one's now, and is shown.
+        2 => {
+            if !(on_bar(core, BAR_URL) && core.bookmarks_bar.len() == 2 && shown >= 2) {
+                return Poll::Pending;
+            }
+            // Leave the profile as the following steps expect it.
+            test.import_other = None;
+            let _ = std::fs::remove_dir_all(&root);
+            core.migration_roots = crate::migration::Roots::default();
+            core.db_then(
+                |conn| {
+                    for root in [crate::bookmarks::BAR_ID, crate::bookmarks::OTHER_ID] {
+                        for child in crate::bookmarks::children(conn, root)
+                            .map_err(|err| crate::storage::Error::Invalid(err.to_string()))?
+                        {
+                            crate::bookmarks::remove(conn, child.id)
+                                .map_err(|err| crate::storage::Error::Invalid(err.to_string()))?;
+                        }
+                    }
+                    Ok(())
+                },
+                |app, _| app.core.queue(super::state::AppAction::BookmarksChanged),
+            );
+            test.import_phase = 3;
+            Poll::Pending
+        }
+        _ => {
+            if core.bookmarks_bar.is_empty() && shown == 0 {
+                Poll::Pass(
+                    "a profile in the layout of Chrome was found, its bookmarks and history were read while its database was held open and locked, the bookmarks bar showed what was on that browser's bar, and nothing of that browser's was changed or left copied"
+                        .into(),
+                )
+            } else {
+                Poll::Pending
+            }
+        }
     }
 }
 

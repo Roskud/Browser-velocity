@@ -51,6 +51,105 @@ test("settings: a pending restart is announced and reset asks first", async ({ p
   expect(await count(page, "settings.reset")).toBe(0);
 });
 
+test("settings: import lists the other browsers and names the chosen one by its id", async ({ page }) => {
+  const errors = await open(page, "settings");
+  // Nothing is asked about other browsers until the section is opened.
+  expect(await count(page, "migration.sources")).toBe(0);
+  await page.locator(".nav-item", { hasText: "Import data" }).click();
+  await expect(page.locator(".page-header h1")).toHaveText("Import data");
+  await expect(page.locator(".import-source")).toHaveCount(3);
+  expect(await count(page, "migration.sources")).toBe(1);
+  await expect(page.locator(".import-source").nth(0)).toContainText("Google Chrome — Мария");
+  await expect(page.locator(".import-source").nth(0)).toContainText("bookmarks and history");
+  await expect(page.locator(".import-source").nth(1)).toContainText("history only");
+  // The only profile of a browser goes by the browser's name.
+  await expect(page.locator(".import-source").nth(2).locator(".grow")).toHaveText("Mozilla Firefox");
+  await expect(page.locator(".import-source").nth(0).locator("input")).toBeChecked();
+  await expect(page.locator('[data-kind="bookmarks"]')).toBeChecked();
+  await expect(page.locator('[data-kind="history"]')).toBeChecked();
+
+  // A profile without bookmarks: that box cannot be ticked.
+  await page.locator(".import-source").nth(1).click();
+  await expect(page.locator('[data-kind="bookmarks"]')).toBeDisabled();
+  await expect(page.locator('[data-kind="bookmarks"]')).not.toBeChecked();
+  await expect(page.locator(".check-row.unavailable")).toContainText("this profile has none");
+  await page.locator('[data-action="import-run"]').click();
+  expect(await last(page, "migration.run")).toEqual({ id: "0f1e2d3c4b5a6978", bookmarks: false, history: true });
+
+  // What was done is told in full.
+  const report = page.locator(".notice.ok");
+  await expect(report).toContainText("Import from Google Chrome finished");
+  await expect(report).toContainText("Bookmarks imported: 124, folders: 12.");
+  await expect(report).toContainText("Of them on the bookmarks bar: 18.");
+  await expect(report).toContainText('The folder "Imported from Chrome — Мария" was added to "Other bookmarks".');
+  await expect(report).toContainText("Already among Velocity's bookmarks: 3.");
+  await expect(report).toContainText("Bookmarks left out: 2");
+  await expect(report).toContainText("History addresses added: 5310; already in the history: 40.");
+  await expect(report).toContainText("The latest 20000 addresses were imported");
+  await report.getByRole("button", { name: "Open bookmarks" }).click();
+  expect(await last(page, "tabs.open")).toMatchObject({ url: "velocity://bookmarks" });
+
+  // Nothing with both boxes cleared.
+  await page.locator(".import-source").nth(0).click();
+  await page.locator('[data-kind="bookmarks"]').uncheck();
+  await page.locator('[data-kind="history"]').uncheck();
+  await expect(page.locator('[data-action="import-run"]')).toBeDisabled();
+  await page.locator('[data-kind="bookmarks"]').check();
+  await page.locator('[data-action="import-run"]').click();
+  expect(await last(page, "migration.run")).toEqual({ id: "a1b2c3d4e5f60718", bookmarks: true, history: false });
+
+  await page.locator('[data-action="import-refresh"]').click();
+  await expect.poll(() => count(page, "migration.sources")).toBe(2);
+  // No path of another browser is ever shown or sent.
+  const calls = await page.evaluate(() => JSON.stringify(window.__mock.calls));
+  expect(calls).not.toMatch(/User Data|AppData|places\.sqlite/);
+  expect(errors).toEqual([]);
+});
+
+test("settings: an import that fails says why, and no browser found says so", async ({ page }) => {
+  const errors = await open(page, "settings", {
+    "migration.run": { __error: { code: "migration_history_malformed", message: "the other browser's history file is damaged" } },
+  });
+  await page.locator(".nav-item", { hasText: "Import data" }).click();
+  await page.locator('[data-action="import-run"]').click();
+  await expect(page.locator(".notice.danger")).toContainText("Nothing was imported. Close that browser and try again.");
+  await expect(page.locator(".notice.ok")).toHaveCount(0);
+  // The button is usable again.
+  await expect(page.locator('[data-action="import-run"]')).toBeEnabled();
+  expect(errors.filter((error) => !error.includes("migration.run"))).toEqual([]);
+});
+
+test("settings: bookmarks a browser keeps encrypted are explained, not offered", async ({ page }) => {
+  const errors = await open(page, "settings", {
+    "migration.sources": {
+      sources: [{ id: "00aa11bb22cc33dd", browser: "Google Chrome", profile: "Default", sole: true, bookmarks: false, bookmarks_encrypted: true, history: true }],
+    },
+  });
+  await page.locator(".nav-item", { hasText: "Import data" }).click();
+  await expect(page.locator('[data-kind="bookmarks"]')).toBeDisabled();
+  await expect(page.locator(".check-row.unavailable")).toContainText("keeps them encrypted for itself");
+  await expect(page.locator(".check-row.unavailable")).toContainText("HTML file");
+  await page.locator('[data-action="import-run"]').click();
+  expect(await last(page, "migration.run")).toEqual({ id: "00aa11bb22cc33dd", bookmarks: false, history: true });
+  expect(errors).toEqual([]);
+});
+
+test("settings: without other browsers the import says so, in Russian too", async ({ page }) => {
+  const errors = await open(page, "settings", { "migration.sources": { sources: [] } }, "ru");
+  await page.locator(".nav-item", { hasText: "Перенос данных" }).click();
+  await expect(page.locator(".empty-state")).toContainText("Другие браузеры не найдены");
+  await expect(page.locator('[data-action="import-run"]')).toBeDisabled();
+  await expect(page.locator(".content")).toContainText("Пароли, cookie и расширения не переносятся");
+  expect(errors).toEqual([]);
+});
+
+test("bookmarks: importing from another browser is offered", async ({ page }) => {
+  const errors = await open(page, "bookmarks");
+  await page.locator('[data-action="from-browser"]').click();
+  expect(await last(page, "tabs.open")).toMatchObject({ url: "velocity://settings/import" });
+  expect(errors).toEqual([]);
+});
+
 test("history: grouped by day, searchable, and cleared only on request", async ({ page }) => {
   const errors = await open(page, "history");
   await expect(page.locator(".list-item")).toHaveCount(3);

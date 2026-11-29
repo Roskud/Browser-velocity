@@ -176,6 +176,19 @@ const defaults = {
     download_dir: "C:\\Users\\me\\Downloads",
     language: "en",
   },
+  "migration.sources": {
+    sources: [
+      { id: "a1b2c3d4e5f60718", browser: "Google Chrome", profile: "Мария", sole: false, bookmarks: true, history: true },
+      { id: "0f1e2d3c4b5a6978", browser: "Google Chrome", profile: "Work", sole: false, bookmarks: false, history: true },
+      { id: "1122334455667788", browser: "Mozilla Firefox", profile: "default-release", sole: true, bookmarks: true, history: true },
+    ],
+  },
+  "migration.run": {
+    browser: "Google Chrome",
+    profile: "Мария",
+    bookmarks: { imported: 124, on_bar: 18, folders: 12, already_present: 3, skipped: 2, truncated: false, folder_id: 77, folder: "Imported from Chrome — Мария", folder_on_bar: false },
+    history: { imported: 5310, already_present: 40, skipped: 7, truncated: true, limit: 20000 },
+  },
   "history.stats": { urls: 2, visits: 3 },
   "history.query": [
     { visit_id: 31, url_id: 1, url: "https://www.rust-lang.org/learn", title: "Learn Rust", host: "www.rust-lang.org", visit_time: Date.now() - 60000, favicon: null },

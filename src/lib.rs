@@ -12,6 +12,7 @@ pub mod bookmarks;
 pub mod browser;
 pub mod downloads;
 pub mod history;
+pub mod migration;
 pub mod navigation;
 pub mod performance;
 pub mod privacy;

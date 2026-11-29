@@ -8,6 +8,7 @@ import {
   dialog,
   emptyState,
   link,
+  openUrl,
   pickTextFile,
   saveTextFile,
   select,
@@ -48,6 +49,7 @@ mount(
         h(
           "div.actions",
           h("button.btn", { onclick: importFile }, icon("upload"), t("common.import")),
+          h("button.btn", { attrs: { "data-action": "from-browser" }, onclick: (event) => openUrl("velocity://settings/import", event) }, t("bm.from_browser")),
           h("button.btn", { onclick: exportFile }, icon("download"), t("common.export")),
           h("button.btn", { onclick: () => edit(null, true) }, icon("folder"), t("bm.new_folder")),
           h("button.btn.primary", { onclick: () => edit(null, false) }, icon("plus"), t("bm.add"))

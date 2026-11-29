@@ -1,0 +1,307 @@
+//! Copies of another browser's databases.
+//!
+//! A database of another browser may be open in that browser right now, and
+//! nothing of that browser's is to be touched. So it is never opened where
+//! it lies: it is copied - together with its write-ahead log or its
+//! rollback journal, which say what the latest state is - into a directory
+//! of Velocity's own, the copy is read, and the copy is removed again,
+//! whatever happens.
+//!
+//! A copy taken while the other browser writes can be inconsistent. SQLite
+//! then says so when the copy is read, and the import reports a damaged
+//! file; closing the other browser and trying again helps.
+//!
+//! The copy is someone else's file: its schema is not trusted, and reading
+//! it is given a limited time.
+
+use std::{
+    fs::{self, File},
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+    sync::mpsc,
+    thread,
+    time::Duration,
+};
+
+use rusqlite::{Connection, OpenFlags};
+
+use super::{ImportError, Part};
+
+/// The sub-directory of the profile directory the copies are made in.
+const SCRATCH: &str = "import-tmp";
+/// The largest database copied. Histories of long-used browsers reach
+/// hundreds of megabytes.
+const MAX_DATABASE_BYTES: u64 = 1024 * 1024 * 1024;
+/// The largest write-ahead log or journal copied along with a database.
+const MAX_LOG_BYTES: u64 = 256 * 1024 * 1024;
+/// How long reading a copy may take before it is given up.
+const READ_TIME_LIMIT: Duration = Duration::from_secs(120);
+
+/// Where copies are made: a directory of Velocity's own under `own_dir`.
+pub fn scratch_dir(own_dir: &Path) -> PathBuf {
+    own_dir.join(SCRATCH)
+}
+
+/// Removes what an import that was cut short (a crash, the power) left.
+pub fn remove_leftover_copies(own_dir: &Path) {
+    let _ = fs::remove_dir_all(scratch_dir(own_dir));
+}
+
+/// Why a database could not be copied or opened.
+#[derive(Debug)]
+pub(crate) enum SnapshotError {
+    Unreadable(io::ErrorKind),
+    TooLarge,
+    /// The copy is not a database SQLite can read.
+    Unusable(String),
+}
+
+impl SnapshotError {
+    pub fn for_part(self, part: Part) -> ImportError {
+        match self {
+            SnapshotError::Unreadable(kind) => ImportError::Unreadable(part, kind),
+            SnapshotError::TooLarge => ImportError::TooLarge(part),
+            SnapshotError::Unusable(reason) => {
+                tracing::debug!(%reason, %part, "the copy of another browser's database cannot be opened");
+                ImportError::Malformed(part)
+            }
+        }
+    }
+}
+
+impl From<io::Error> for SnapshotError {
+    fn from(err: io::Error) -> Self {
+        SnapshotError::Unreadable(err.kind())
+    }
+}
+
+/// A private copy of a database, open for reading. Dropping it closes the
+/// copy and removes it.
+pub(crate) struct Snapshot {
+    dir: PathBuf,
+    conn: Option<Connection>,
+    /// Dropping it tells the watch over the time limit that it is over.
+    _reading: Option<mpsc::Sender<()>>,
+}
+
+impl Snapshot {
+    /// Copies the database at `source` into a new directory under
+    /// [`scratch_dir`] and opens the copy.
+    pub fn take(source: &Path, own_dir: &Path) -> Result<Snapshot, SnapshotError> {
+        let mut name = [0u8; 8];
+        let _ = getrandom::fill(&mut name);
+        let name: String = name.iter().map(|byte| format!("{byte:02x}")).collect();
+        let dir = scratch_dir(own_dir).join(name);
+        fs::create_dir_all(&dir)?;
+        // From here on the directory goes away with this value.
+        let mut snapshot = Snapshot {
+            dir,
+            conn: None,
+            _reading: None,
+        };
+        let copy = snapshot.dir.join("database");
+        copy_limited(source, &copy, MAX_DATABASE_BYTES)?;
+        // After the database, so that they cover what it was copied in the
+        // middle of: the changes that have not reached the database file
+        // yet (the write-ahead log), or what a change in progress has
+        // overwritten (the rollback journal).
+        for suffix in ["-wal", "-journal"] {
+            let beside = with_suffix(source, suffix);
+            if !beside.is_file() {
+                continue;
+            }
+            match copy_limited(&beside, &with_suffix(&copy, suffix), MAX_LOG_BYTES) {
+                Ok(()) => {}
+                Err(SnapshotError::TooLarge) => return Err(SnapshotError::TooLarge),
+                // Without it the copy is the database as its file was:
+                // possibly older, possibly inconsistent - which reading it
+                // will tell.
+                Err(_) => {
+                    let _ = fs::remove_file(with_suffix(&copy, suffix));
+                }
+            }
+        }
+        // The copy is Velocity's own file: opening it for writing lets
+        // SQLite fold the log in or roll the journal back. Nothing is
+        // written by the import itself.
+        let conn = Connection::open_with_flags(
+            &copy,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|err| SnapshotError::Unusable(err.to_string()))?;
+        // A file made to keep a query busy for ever does not get to: when
+        // the time is up, whatever runs is interrupted and fails.
+        let (reading, over) = mpsc::channel::<()>();
+        let interrupt = conn.get_interrupt_handle();
+        let watch = thread::Builder::new()
+            .name("velocity-import-watch".into())
+            .spawn(move || {
+                if over.recv_timeout(READ_TIME_LIMIT) == Err(mpsc::RecvTimeoutError::Timeout) {
+                    interrupt.interrupt();
+                }
+            });
+        if watch.is_ok() {
+            snapshot._reading = Some(reading);
+        }
+        // The file is somebody else's: nothing in its schema is trusted,
+        // and the first read tells whether it is a database at all.
+        conn.execute_batch("PRAGMA trusted_schema = OFF; PRAGMA cell_size_check = ON;")
+            .and_then(|()| {
+                conn.query_row("SELECT count(*) FROM sqlite_master", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+            })
+            .and_then(|_| conn.execute_batch("PRAGMA query_only = ON;"))
+            .map_err(|err| SnapshotError::Unusable(err.to_string()))?;
+        snapshot.conn = Some(conn);
+        Ok(snapshot)
+    }
+
+    pub fn conn(&self) -> &Connection {
+        self.conn
+            .as_ref()
+            .expect("an open snapshot has a connection")
+    }
+}
+
+impl Drop for Snapshot {
+    fn drop(&mut self) {
+        // The connection first: an open file cannot be removed on Windows.
+        drop(self.conn.take());
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// Copies at most `limit` bytes of a file that may be growing.
+fn copy_limited(from: &Path, to: &Path, limit: u64) -> Result<(), SnapshotError> {
+    let mut source = File::open(from)?;
+    if source.metadata()?.len() > limit {
+        return Err(SnapshotError::TooLarge);
+    }
+    let mut target = File::create(to)?;
+    let mut buffer = vec![0u8; 256 * 1024];
+    let mut copied = 0u64;
+    loop {
+        let read = source.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        copied += read as u64;
+        if copied > limit {
+            return Err(SnapshotError::TooLarge);
+        }
+        target.write_all(&buffer[..read])?;
+    }
+    target.flush()?;
+    Ok(())
+}
+
+/// Reads a whole file of at most `limit` bytes.
+pub(crate) fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>, SnapshotError> {
+    let mut source = File::open(path)?;
+    if source.metadata()?.len() > limit {
+        return Err(SnapshotError::TooLarge);
+    }
+    let mut bytes = Vec::new();
+    Read::by_ref(&mut source)
+        .take(limit + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(SnapshotError::TooLarge);
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_snapshot_reads_a_copy_and_leaves_nothing_behind() {
+        let other = tempfile::tempdir().unwrap();
+        let own = tempfile::tempdir().unwrap();
+        let source = other.path().join("History");
+        {
+            let conn = Connection::open(&source).unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 CREATE TABLE urls (url TEXT);
+                 INSERT INTO urls VALUES ('https://example.com/');",
+            )
+            .unwrap();
+            // Left open on purpose in a real browser; here the log is
+            // simply still there when the snapshot is taken.
+            let before = fs::read(&source).unwrap();
+            let snapshot = Snapshot::take(&source, own.path()).unwrap();
+            let url: String = snapshot
+                .conn()
+                .query_row("SELECT url FROM urls", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(url, "https://example.com/");
+            // The copy cannot be written through this connection...
+            assert!(snapshot
+                .conn()
+                .execute("INSERT INTO urls VALUES ('x')", [])
+                .is_err());
+            // ...and it lies under Velocity's own directory.
+            let copies: Vec<_> = fs::read_dir(scratch_dir(own.path())).unwrap().collect();
+            assert_eq!(copies.len(), 1);
+            drop(snapshot);
+            assert_eq!(
+                fs::read_dir(scratch_dir(own.path())).unwrap().count(),
+                0,
+                "the copy was left behind"
+            );
+            // The other browser's file is as it was.
+            assert_eq!(fs::read(&source).unwrap(), before);
+        }
+        remove_leftover_copies(own.path());
+        assert!(!scratch_dir(own.path()).exists());
+    }
+
+    #[test]
+    fn what_is_not_a_database_is_reported_and_removed() {
+        let other = tempfile::tempdir().unwrap();
+        let own = tempfile::tempdir().unwrap();
+        let source = other.path().join("History");
+        fs::write(&source, b"this is not a database, whatever its name says").unwrap();
+        let failure = Snapshot::take(&source, own.path())
+            .err()
+            .expect("not a database");
+        assert!(matches!(failure, SnapshotError::Unusable(_)), "{failure:?}");
+        assert_eq!(fs::read_dir(scratch_dir(own.path())).unwrap().count(), 0);
+
+        let missing = Snapshot::take(&other.path().join("nothing"), own.path())
+            .err()
+            .expect("no such file");
+        assert!(matches!(
+            missing,
+            SnapshotError::Unreadable(io::ErrorKind::NotFound)
+        ));
+    }
+
+    #[test]
+    fn files_larger_than_the_limit_are_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("big");
+        fs::write(&file, vec![7u8; 4096]).unwrap();
+        assert!(matches!(
+            read_limited(&file, 4095),
+            Err(SnapshotError::TooLarge)
+        ));
+        assert_eq!(read_limited(&file, 4096).unwrap().len(), 4096);
+        let copy = dir.path().join("copy");
+        assert!(matches!(
+            copy_limited(&file, &copy, 100),
+            Err(SnapshotError::TooLarge)
+        ));
+        copy_limited(&file, &copy, 4096).unwrap();
+        assert_eq!(fs::read(&copy).unwrap().len(), 4096);
+    }
+}
