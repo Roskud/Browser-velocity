@@ -6,7 +6,7 @@
 
 import { call, on } from "../lib/bridge.js";
 import { h, icon, mount } from "../lib/dom.js";
-import { t, tn } from "../lib/i18n.js";
+import { t, tn, has } from "../lib/i18n.js";
 import { formatNumber } from "../lib/format.js";
 import {
   initPage,
@@ -281,7 +281,7 @@ function permissionsView() {
                   // A secure site is named without its scheme, like in the
                   // address bar; "http://" stays as a warning.
                   h("td.perm-site", { text: item.origin.replace(/^https:\/\//, ""), title: item.origin }),
-                  h("td", { text: t(`permission.kind.${item.kind}`) === `permission.kind.${item.kind}` ? item.kind : t(`permission.kind.${item.kind}`) }),
+                  h("td", { text: t(has(`permission.kind.${item.kind}`) ? `permission.kind.${item.kind}` : "permission.kind.other") }),
                   h("td", h("span.badge", { class: item.allow ? "ok" : "danger", text: t(item.allow ? "pv.perm.allowed" : "pv.perm.blocked") })),
                   h(
                     "td.tight",

@@ -1,4 +1,4 @@
-// velocity://newtab - search box, most visited sites and shortcuts.
+// velocity://newtab - search box and most visited sites.
 
 import { call, send } from "../lib/bridge.js";
 import { h, icon, mount, favicon, debounce } from "../lib/dom.js";
@@ -95,12 +95,13 @@ input.addEventListener("blur", () => {
 });
 
 function siteTile(site) {
-  const label = site.title || site.host;
+  // Named by its title, like in other browsers; the address is on hover.
+  const label = site.title || site.host.replace(/^www\./, "");
   const tile = h(
     "a.nt-site",
     { href: "#", title: `${label}\n${site.url}` },
     h("span.nt-site-icon", favicon(site.favicon, site.host)),
-    h("span.nt-site-label", { text: site.host.replace(/^www\./, "") }),
+    h("span.nt-site-label", { text: label }),
     h(
       "button.nt-site-remove",
       {
@@ -134,15 +135,6 @@ async function loadSites() {
   mount(sites, list.map(siteTile));
 }
 
-const shortcuts = [
-  ["history", "history", "velocity://history"],
-  ["bookmark", "bookmarks", "velocity://bookmarks"],
-  ["download", "downloads", "velocity://downloads"],
-  ["proxy", "proxy", "velocity://proxy"],
-  ["shield", "privacy", "velocity://privacy"],
-  ["settings", "settings", "velocity://settings"],
-];
-
 mount(
   app,
   h(
@@ -150,27 +142,17 @@ mount(
     h(
       "div.nt-hero",
       h("div.nt-logo", h("span.nt-mark", icon("zap")), h("span.nt-word", { text: "Velocity" })),
+      h("div.nt-search", h("div.nt-search-box", icon("search"), input), suggestions),
+      // Under the search box, which stays where it is in every window.
       info.private
         ? h(
             "div.nt-private",
             icon("private"),
             h("div", h("strong", { text: t("newtab.private_title") }), h("p", { text: t("newtab.private_text") }))
           )
-        : null,
-      h("div.nt-search", h("div.nt-search-box", icon("search"), input), suggestions)
+        : null
     ),
-    sites,
-    h(
-      "div.nt-shortcuts",
-      shortcuts.map(([iconName, key, url]) =>
-        h(
-          "button.nt-shortcut",
-          { onclick: (event) => openUrl(url, event) },
-          icon(iconName),
-          h("span", { text: t("page." + key) })
-        )
-      )
-    )
+    sites
   )
 );
 

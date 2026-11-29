@@ -24,3 +24,32 @@
   font-variant-numeric: tabular-nums;
   text-align: right;
 }
+/* Six counters: two even rows of three (two columns when narrow). */
+.tiles.counters {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+@media (max-width: 760px) {
+  .tiles.counters {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+/* Tabs of this window: the columns keep their widths, a long title or
+ * address is cut short instead of widening the page. */
+.perf-tabs {
+  table-layout: fixed;
+}
+.perf-tabs th.state {
+  width: 140px;
+}
+.perf-tabs th.action {
+  width: 120px;
+}
+.perf-tabs td.tight {
+  width: auto;
+}
+.perf-tabs .cell-main,
+.perf-tabs .cell-sub {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

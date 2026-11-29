@@ -73,9 +73,14 @@ async function fakeWebRtc(page, candidates) {
 test("protection: switches go to settings, counters come from the host", async ({ page }) => {
   const errors = await open(page, { "settings.set": { restart_required: false } });
   await expect(page.locator(".page-header h1")).toHaveText("Protection");
+  // A short title that fits the sidebar on one line.
+  await expect(page.locator(".sidebar-title")).toHaveText("Privacy");
   await expect(page.locator(".tile", { hasText: "Requests blocked this session" }).locator(".tile-value")).toHaveText("14");
-  await expect(page.locator(".tile", { hasText: "Hosts on the block list" })).toContainText("127");
-  await expect(page.locator(".tile", { hasText: "Hosts on the block list" })).toContainText("125 built in");
+  await expect(page.locator(".tile", { hasText: "Domains on the list" })).toContainText("127");
+  await expect(page.locator(".tile", { hasText: "Domains on the list" })).toContainText("125 built in, the rest are yours");
+  // The same words as in Settings, and no explanation where the name says it all.
+  await expect(page.locator(".row", { hasText: "Block ads" }).locator(".desc")).toHaveText("Hides ads and blocks known tracking services.");
+  await expect(page.locator(".row", { hasText: "send notifications" }).locator(".desc")).toHaveCount(0);
   // The fixture is a Windows build: blocking is active, no caveat is shown.
   await expect(page.locator(".notice")).toHaveCount(0);
 
@@ -106,7 +111,7 @@ test("protection: own rules are saved as typed and survive a refresh from the ho
 
   await page.getByRole("button", { name: "Save" }).click();
   expect(await last(page, "privacy.set_rules")).toEqual({ text: "ads.example.com\n||tracker.example^\n@@||needed.example^\n##.banner" });
-  await expect(page.locator(".tools .hint")).toHaveText("Saved: 2 blocked, 1 allowed, 3 ignored. 128 hosts in total.");
+  await expect(page.locator(".tools .hint")).toHaveText("Saved. Blocked: 2, exceptions: 1, skipped: 3. Domains on the list: 128.");
 });
 
 test("protection: blocking can be switched back on for a site", async ({ page }) => {
@@ -119,27 +124,30 @@ test("protection: blocking can be switched back on for a site", async ({ page })
 test("data: clearing names what goes away and asks before doing it", async ({ page }) => {
   const errors = await open(page, { "privacy.clear_data": { cleared: true } }, "data");
   await expect(page.locator(".page-header h1")).toHaveText("Browsing data");
+  // One column: a short name, and what it means under it.
+  const lefts = await page.locator(".checklist .check").evaluateAll((boxes) => boxes.map((box) => Math.round(box.getBoundingClientRect().left)));
+  expect(new Set(lefts).size).toBe(1);
+  await expect(page.locator(".check-row", { has: page.locator(".check-label", { hasText: /^Cookies$/ }) }).locator(".check-hint")).toHaveText("Signs you out of most sites");
   // Cookies and cache are preselected; add history.
   await page.getByText("Browsing history").click();
   await page.getByRole("button", { name: "Clear selected data" }).click();
   const dialog = page.locator(".dialog");
-  await expect(dialog).toContainText("Browsing history");
-  await expect(dialog).toContainText("Cookies (signs you out of sites)");
-  await expect(dialog).toContainText("cannot be undone");
+  // The kinds are listed as words of a sentence.
+  await expect(dialog).toContainText("This will delete: browsing history, cookies, cached files, storage of proxies with no open tabs (2). This can't be undone.");
   await dialog.getByRole("button", { name: "Cancel" }).click();
   expect(await count(page, "privacy.clear_data")).toBe(0);
 
   await page.getByRole("button", { name: "Clear selected data" }).click();
   // The separate stores of proxy tabs that are not open are named too: they
   // can only be removed as a whole.
-  await expect(page.locator(".dialog")).toContainText("2 stores, removed entirely");
+  await expect(page.locator(".check-row", { hasText: "Storage of 2 proxies with no open tabs" })).toContainText("Removed entirely");
   await page.locator(".dialog").getByRole("button", { name: "Clear selected data" }).click();
   await expect.poll(() => last(page, "privacy.clear_data")).toEqual({ history: true, cookies: true, cache: true, proxy_stores: true });
   await expect(page.locator(".page-toast")).toContainText("Browsing data cleared");
   // Stores that are open are cleared like the main one, and the page says so.
-  await expect(page.locator(".section-note", { hasText: "separate storage of 1 proxy that has tabs open" })).toBeVisible();
+  await expect(page.locator(".section-note", { hasText: "storage of 1 proxy with open tabs" })).toBeVisible();
   // What the profile clears by itself on exit is stated, not guessed.
-  await expect(page.locator(".section", { hasText: "Clear when Velocity closes" })).toContainText("Cookies and site data");
+  await expect(page.locator(".section", { hasText: "Clear when Velocity closes" })).toContainText("Cleared when Velocity closes: cookies and site data.");
   expect(errors).toEqual([]);
 });
 
@@ -147,7 +155,7 @@ test("data: the unused stores are a choice of their own", async ({ page }) => {
   await open(page, { "privacy.clear_data": { cleared: true, stores_cleared: 2, stores_removed: 0, stores_failed: 0 } }, "data");
   await page.getByText("removed entirely").click();
   await page.getByRole("button", { name: "Clear selected data" }).click();
-  await expect(page.locator(".dialog")).not.toContainText("removed entirely");
+  await expect(page.locator(".dialog")).not.toContainText("no open tabs");
   await page.locator(".dialog").getByRole("button", { name: "Clear selected data" }).click();
   await expect.poll(() => last(page, "privacy.clear_data")).toEqual({ cookies: true, cache: true });
 });
@@ -155,7 +163,7 @@ test("data: the unused stores are a choice of their own", async ({ page }) => {
 test("data: without separate stores nothing about them is shown or sent", async ({ page }) => {
   await open(page, { ...state((s) => (s.stores = { open: 0, unused: 0 })), "privacy.clear_data": { cleared: true } }, "data");
   await expect(page.getByText("removed entirely")).toHaveCount(0);
-  await expect(page.getByText("tabs open")).toHaveCount(0);
+  await expect(page.getByText("open tabs")).toHaveCount(0);
   await page.getByRole("button", { name: "Clear selected data" }).click();
   await page.locator(".dialog").getByRole("button", { name: "Clear selected data" }).click();
   await expect.poll(() => last(page, "privacy.clear_data")).toEqual({ cookies: true, cache: true });
@@ -165,7 +173,7 @@ test("data: a store that is still in use is reported, not counted as cleared", a
   await open(page, { "privacy.clear_data": { cleared: true, stores_cleared: 1, stores_removed: 1, stores_failed: 1 } }, "data");
   await page.getByRole("button", { name: "Clear selected data" }).click();
   await page.locator(".dialog").getByRole("button", { name: "Clear selected data" }).click();
-  await expect(page.locator(".page-toast.danger")).toContainText("except 1 proxy tab store that is still in use");
+  await expect(page.locator(".page-toast.danger")).toContainText("the storage of 1 proxy is still in use and wasn't cleared");
 });
 
 test("data: a failed clear is reported, not presented as done", async ({ page }) => {
@@ -180,7 +188,9 @@ test("permissions: stored decisions are listed and can be forgotten one by one",
   await open(page, {}, "permissions");
   const rows = page.locator("tbody tr");
   await expect(rows).toHaveCount(2);
-  await expect(rows.nth(0)).toContainText("https://meet.example");
+  // Named like in the address bar; the full origin is on hover.
+  await expect(rows.nth(0).locator("td").first()).toHaveText("meet.example");
+  await expect(rows.nth(0).locator("td").first()).toHaveAttribute("title", "https://meet.example");
   await expect(rows.nth(0)).toContainText("Camera");
   await expect(rows.nth(0).locator(".badge")).toHaveText("Allowed");
   await expect(rows.nth(1).locator(".badge")).toHaveText("Blocked");
@@ -205,7 +215,7 @@ test("leak checks: the proxied address differs from the direct one", async ({ pa
   await page.getByRole("button", { name: "Check through the browser" }).click();
   const box = page.locator(".diag-box").first();
   await expect(box).toContainText("203.0.113.10");
-  await expect(box).toContainText("As reported by api.ipify.org");
+  await expect(page.locator(".diag-source")).toHaveText("Source: api.ipify.org");
   expect(asked.sort()).toEqual(["api.ipify.org", "api64.ipify.org"]);
 
   // The proxy is mandatory: a request around it needs an explicit yes.
@@ -278,15 +288,38 @@ test("leak checks: only masked local candidates means nothing public was exposed
 
 test("leak checks: the DNS note follows the actual route, and limits are stated", async ({ page }) => {
   await open(page, state((s) => Object.assign(s.diagnostics, { proxy_mode: "direct", kill_switch: false, dns: "local", gateway: false })), "diagnostics");
-  await expect(page.locator(".section", { hasText: "Name lookups (DNS)" })).toContainText("looked up by this computer's own DNS settings");
-  await expect(page.locator(".fact")).toHaveCount(3);
-  await expect(page.locator(".facts")).toContainText("It does not mean you are anonymous");
+  await expect(page.locator(".section", { hasText: "DNS lookups" })).toContainText("looked up by this computer's own DNS settings");
+  await expect(page.locator(".diag-limits")).toContainText("A hidden IP address is not anonymity: accounts, cookies and browser traits still identify you.");
+});
+
+test("leak checks: a failed direct check and a failed WebRTC check are told in words", async ({ page }) => {
+  await page.addInitScript(() => {
+    window.RTCPeerConnection = class {
+      constructor() {
+        throw new Error("RTCPeerConnection is gone");
+      }
+    };
+  });
+  await open(
+    page,
+    {
+      ...state((s) => (s.diagnostics.kill_switch = false)),
+      "privacy.check_direct": { checked_at: 1, ok: false, status: "target_unreachable", external_ip: null, country: null, source: null, error: "connection refused (os error 10061)" },
+    },
+    "diagnostics",
+    "ru"
+  );
+  await page.getByRole("button", { name: "Проверить напрямую" }).click();
+  await expect(page.locator(".notice.danger")).toHaveText("Не удалось напрямую связаться с сервисом проверки.");
+  await page.getByRole("button", { name: "Проверить WebRTC" }).click();
+  await expect(page.locator(".notice.danger").nth(1)).toHaveText("Не удалось выполнить проверку WebRTC.");
+  await expect(page.locator("#app")).not.toContainText(/os error|RTCPeerConnection|target_unreachable/);
 });
 
 test("russian: the page is fully translated", async ({ page }) => {
   const errors = await open(page, {}, "diagnostics", "ru");
   await expect(page.locator(".page-header h1")).toHaveText("Проверка утечек");
-  await expect(page.locator(".facts")).toContainText("Это не означает анонимность");
+  await expect(page.locator(".diag-limits")).toContainText("Скрытый IP-адрес — ещё не анонимность");
   for (const name of ["Защита", "Данные браузера", "Разрешения сайтов"]) {
     await page.locator(".nav-item", { hasText: name }).click();
     await expect(page.locator(".page-header h1")).toHaveText(name);

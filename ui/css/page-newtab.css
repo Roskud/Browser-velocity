@@ -1,6 +1,6 @@
 /* velocity://newtab */
 body.page-newtab {
-  background: radial-gradient(1200px 520px at 50% -10%, var(--accent-softer), transparent 70%), var(--bg-0);
+  background: var(--bg-0);
 }
 .page-newtab #app {
   display: block;
@@ -35,7 +35,6 @@ body.page-newtab {
   border-radius: 14px;
   background: var(--accent-gradient);
   color: #fff;
-  box-shadow: 0 10px 30px var(--accent-soft);
 }
 .nt-mark .icon {
   width: 24px;
@@ -44,13 +43,10 @@ body.page-newtab {
   fill: currentColor;
 }
 .nt-word {
+  color: var(--text-1);
   font-size: 34px;
-  font-weight: 700;
-  letter-spacing: -0.035em;
-  background: var(--accent-gradient);
-  -webkit-background-clip: text;
-  background-clip: text;
-  color: transparent;
+  font-weight: 650;
+  letter-spacing: -0.02em;
 }
 .nt-search {
   position: relative;
@@ -226,29 +222,6 @@ body.page-newtab {
   color: var(--text-1);
 }
 
-.nt-shortcuts {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  gap: 8px;
-}
-.nt-shortcut {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  height: 34px;
-  padding: 0 14px;
-  border: 1px solid var(--line);
-  border-radius: 17px;
-  background: var(--bg-1);
-  color: var(--text-2);
-  transition: background var(--fast), color var(--fast), border-color var(--fast);
-}
-.nt-shortcut:hover {
-  border-color: var(--line-strong);
-  background: var(--bg-2);
-  color: var(--text-1);
-}
 
 .nt-private {
   display: flex;

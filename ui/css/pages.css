@@ -24,12 +24,16 @@ body.page {
 }
 .sidebar-title {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 10px;
   padding: 0 10px 16px;
   font-size: 17px;
   font-weight: 650;
   letter-spacing: -0.01em;
+}
+/* Beside the first line of the title, should it ever take two. */
+.sidebar-title > .icon {
+  margin-top: calc((1.45em - 16px) / 2);
 }
 .sidebar-title .logo {
   width: 22px;
@@ -479,13 +483,20 @@ table.table {
 }
 
 /* ---- Stat tiles --------------------------------------------------------- */
+/* The tiles share the width of the row; in each row the labels, the values
+ * and the notes line up across the tiles, however many lines a label takes. */
 .tiles {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
   gap: 12px;
   margin-bottom: 20px;
 }
 .tile {
+  display: grid;
+  grid-row: span 3;
+  grid-template-rows: subgrid;
+  row-gap: 0;
+  align-content: start;
   padding: 14px 16px;
   border: 1px solid var(--line);
   border-radius: var(--radius-l);
@@ -656,6 +667,10 @@ table.table {
   align-items: center;
   gap: 9px;
   color: var(--text-1);
+}
+/* In a form the gap already spaces the notice. */
+.form > .notice {
+  margin-bottom: 0;
 }
 
 /* Page-level toast */

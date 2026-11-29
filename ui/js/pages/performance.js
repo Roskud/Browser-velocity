@@ -62,7 +62,6 @@ function render(snapshot, tabs) {
     ),
     section(
       t("perf.processes.title"),
-      h("p.section-note", { text: t("perf.processes.note") }),
       h(
         "table.table",
         h(
@@ -71,9 +70,9 @@ function render(snapshot, tabs) {
             "tr",
             h("th", { text: t("perf.col.process") }),
             h("th.num", { text: "PID" }),
-            h("th.num", { text: t("perf.col.memory") }),
-            h("th.num", { text: t("perf.col.private") }),
-            h("th.num", { text: t("perf.col.cpu") })
+            h("th.num", { text: t("perf.col.memory"), title: t("perf.col.memory.hint") }),
+            h("th.num", { text: t("perf.col.private"), title: t("perf.col.private.hint") }),
+            h("th.num", { text: t("perf.col.cpu"), title: t("perf.col.cpu.hint") })
           )
         ),
         h(
@@ -108,14 +107,16 @@ function render(snapshot, tabs) {
       t("perf.tabs.title"),
       h("p.section-note", { text: t("perf.tabs.note") }),
       h(
-        "table.table",
-        h("thead", h("tr", h("th", { text: t("perf.col.tab") }), h("th", { text: t("perf.col.state") }), h("th.tight"))),
+        "table.table.perf-tabs",
+        h("thead", h("tr", h("th", { text: t("perf.col.tab") }), h("th.state", { text: t("perf.col.state") }), h("th.action"))),
         h(
           "tbody",
           tabs.tabs.map((tab) =>
             h(
               "tr",
-              h("td", h("div.cell-main", { text: tab.title || tab.url }), h("div.cell-sub", { text: tab.url })),
+              // One line each: a long title or address is cut short, and
+              // shown whole on hover.
+              h("td", h("div.cell-main", { text: tab.title || tab.url, title: tab.title || tab.url }), h("div.cell-sub", { text: tab.url, title: tab.url })),
               h("td", { text: t(`perf.state.${tab.state}`) === `perf.state.${tab.state}` ? tab.state : t(`perf.state.${tab.state}`) }),
               h(
                 "td.tight",
@@ -162,7 +163,7 @@ function render(snapshot, tabs) {
     section(
       t("perf.counters"),
       h(
-        "div.tiles",
+        "div.tiles.counters",
         tile(t("perf.webviews"), formatNumber(counters.webviews_created || 0), counters.webviews_created ? t("perf.webviews.avg", { avg: formatMs(counters.webview_create_avg_ms), max: formatMs(counters.webview_create_max_ms) }) : ""),
         tile(
           t("perf.prepared"),
@@ -179,7 +180,7 @@ function render(snapshot, tabs) {
         tile(
           t("perf.db"),
           formatNumber(snapshot.database.jobs),
-          t("perf.db.detail", { max: formatMs(snapshot.database.max_micros / 1000), slow: snapshot.database.slow_jobs })
+          t("perf.db.detail", { max: formatMs(snapshot.database.max_micros / 1000) })
         )
       )
     )

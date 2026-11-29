@@ -275,7 +275,7 @@ const defaults = {
     vault: "Windows Data Protection API (DPAPI), bound to your Windows account", vault_persistent: true,
     network: "gateway", restart_pending: false, build: "release", target: "x86_64",
   },
-  "error.info": { route: "Frankfurt 1", via_proxy: true, proxy_error: "connection refused", kill_switch_active: true, http_fallback: null },
+  "error.info": { route: { kind: "proxy", why: null, name: "Frankfurt 1" }, via_proxy: true, problem: null, kill_switch_active: true, restart_needed: false, http_fallback: null },
 };
 
 /**

@@ -1,7 +1,7 @@
 // The smaller velocity:// pages: settings, history, downloads, bookmarks,
 // profiles, performance.
 const { test, expect } = require("@playwright/test");
-const { installMockHost, collectErrors } = require("../mock-host");
+const { installMockHost, collectErrors, defaults } = require("../mock-host");
 
 async function open(page, name, overrides = {}, lang = "en") {
   const errors = collectErrors(page);
@@ -413,11 +413,33 @@ test("profiles: deleting needs the profile's name typed", async ({ page }) => {
   await page.locator(".profile-card", { hasText: "Work" }).getByTitle("Delete").click();
   const dialog = page.locator(".dialog");
   await expect(dialog).toContainText("cannot be undone");
+  // One warning sign, in the notice.
+  await expect(dialog.locator(".icon")).toHaveCount(1);
   await dialog.getByRole("button", { name: "Delete profile" }).click();
   expect(await count(page, "profiles.delete")).toBe(0);
   await dialog.locator("input").fill("Work");
   await dialog.getByRole("button", { name: "Delete profile" }).click();
   expect(await last(page, "profiles.delete")).toEqual({ id: "work-1a2b", confirm_name: "Work" });
+  expect(errors).toEqual([]);
+});
+
+test("profiles: a new profile needs a name, and the host's English never shows", async ({ page }) => {
+  const errors = await open(page, "profiles", { "profiles.create": null }, "ru");
+  await page.locator(".page-header .btn.primary").click();
+  const dialog = page.locator(".dialog");
+  await expect(dialog).toContainText("Профиль создаётся пустым.");
+  // An empty name is answered here, in words, and nothing is sent.
+  await dialog.getByRole("button", { name: "Создать" }).click();
+  expect(await count(page, "profiles.create")).toBe(0);
+  await expect(dialog.locator("input")).toHaveClass(/invalid/);
+  await expect(dialog.locator(".error")).toHaveText("Введите название профиля");
+  // The colours are not named by their codes.
+  await expect(dialog.locator(".swatch[title]")).toHaveCount(0);
+  await dialog.locator("input").fill("Работа");
+  await expect(dialog.locator(".error")).toBeHidden();
+  await dialog.getByRole("button", { name: "Создать" }).click();
+  expect(await last(page, "profiles.create")).toEqual({ name: "Работа", color: "#7c5cff" });
+  await expect(page.locator(".profile-card.current .sub")).toHaveText("Текущий");
   expect(errors).toEqual([]);
 });
 
@@ -427,16 +449,38 @@ test("performance: shows measurements and can unload a tab", async ({ page }) =>
   // Start-up milestones with their measured times.
   await expect(page.locator(".mark")).toHaveCount(5);
   await expect(page.locator(".mark", { hasText: "Toolbar usable" })).toContainText("644 ms");
+  // The number and its unit never part at a line break.
+  await expect(page.locator(".mark", { hasText: "Toolbar usable" }).locator(".mark-value")).toHaveText(/^644\u00a0ms$/);
   // Host process plus the engine's processes by role.
   await expect(page.locator(".table").first().locator("tbody tr")).toHaveCount(4);
   await expect(page.locator(".table").first()).toContainText("Engine: page");
-  await expect(page.locator(".content")).toContainText("Nothing is estimated");
+  await expect(page.locator(".content")).toContainText("Measured during this session.");
   // How often the prepared view saved a tab the creation of one.
-  const prepared = page.locator(".tile", { hasText: "Tabs that took a prepared view" });
+  const prepared = page.locator(".tile", { hasText: "Instant tab starts" });
   await expect(prepared.locator(".tile-value")).toHaveText("2");
-  await expect(prepared).toContainText("handed over in 3 ms on average");
+  await expect(prepared).toContainText("3 ms on average");
+  // The column headers explain themselves on hover, not in a paragraph.
+  await expect(page.locator("th", { hasText: "Private" })).toHaveAttribute("title", "Memory that belongs to this process alone");
   await page.locator(".table").nth(1).getByRole("button", { name: "Unload" }).first().click();
   expect(await last(page, "tabs.discard")).toEqual({ id: 1 });
+  expect(errors).toEqual([]);
+});
+
+test("performance: Russian units, and a long address does not widen the page", async ({ page }) => {
+  await page.setViewportSize({ width: 900, height: 700 });
+  const tabs = JSON.parse(JSON.stringify(defaults["tabs.list"]));
+  tabs.tabs.push({ id: 9, title: "", url: "https://example.com/" + "a".repeat(400), state: "live", context: "default" });
+  const errors = await open(page, "performance", { "tabs.list": tabs }, "ru");
+  await expect(page.locator(".mark", { hasText: "Панель инструментов готова" })).toContainText("644 мс");
+  await expect(page.locator(".content")).not.toContainText(/\d\s(ms|MB|KB)\b/);
+  const overflow = await page.evaluate(() => {
+    const main = document.querySelector(".main");
+    return main.scrollWidth - main.clientWidth;
+  });
+  expect(overflow).toBeLessThanOrEqual(0);
+  // The counters fill two even rows.
+  const tops = await page.locator(".tiles.counters .tile").evaluateAll((tiles) => tiles.map((tile) => Math.round(tile.getBoundingClientRect().top)));
+  expect(new Set(tops).size).toBe(2);
   expect(errors).toEqual([]);
 });
 
@@ -585,8 +629,14 @@ async function openError(page, params, overrides = {}, lang = "en") {
 test("error page: shows what failed and retries exactly that", async ({ page }) => {
   const failed = "https://example.com/path?x=1";
   const errors = await openError(page, { url: failed, code: "dns", detail: "status 13" });
-  await expect(page.locator(".err-host")).toHaveText("example.com");
+  // The site's name is part of the sentence, in bold.
+  await expect(page.locator(".err-text strong")).toHaveText("example.com");
   await expect(page.locator(".err-details")).toContainText(failed);
+  // One line for the code, with the number from the detail.
+  await expect(page.locator(".err-details")).toContainText("Error codeDNS (13)");
+  // The route is named; a site that does not resolve is not the proxy's doing.
+  await expect(page.locator(".err-details")).toContainText("RouteFrankfurt 1");
+  await expect(page.locator(".err-note")).toHaveCount(0);
   await page.locator(".err-actions .btn.primary").click();
   expect(await last(page, "nav.retry")).toEqual({ url: failed });
   expect(errors).toEqual([]);
@@ -596,7 +646,7 @@ test("error page: a tab held back until the restart offers no retry", async ({ p
   const errors = await openError(
     page,
     { url: "https://example.com/", code: "proxy_restart" },
-    { "error.info": { route: "Not loaded until the browser is restarted", via_proxy: false, proxy_error: null, kill_switch_active: true, restart_needed: true, http_fallback: null } }
+    { "error.info": { route: { kind: "paused", why: null, name: null }, via_proxy: false, problem: null, kill_switch_active: true, restart_needed: true, http_fallback: null } }
   );
   await expect(page.locator("h1")).toHaveText("Not loaded until Velocity is restarted");
   await expect(page.locator(".err-text")).toContainText("example.com was not contacted");
@@ -607,6 +657,48 @@ test("error page: a tab held back until the restart offers no retry", async ({ p
   await expect(actions).toHaveCount(1);
   await expect(actions).toHaveText("Proxy Manager");
   expect(await count(page, "nav.retry")).toBe(0);
+  await expect(page.locator(".err-details")).toContainText("Not loaded until the restart");
+  expect(errors).toEqual([]);
+});
+
+test("error page: the route and the reason are words in the user's language, not codes", async ({ page }) => {
+  const info = (route, problem) => ({ "error.info": { route, via_proxy: route.kind === "proxy", problem, kill_switch_active: true, restart_needed: false, http_fallback: null } });
+  let errors = await openError(
+    page,
+    { url: "https://www.youtube.com/watch?v=1", code: "proxy_blocked", detail: "gateway 503" },
+    info({ kind: "block", why: null, name: null }, { code: "kill_switch", proxy: "Frankfurt 1" }),
+    "ru"
+  );
+  await expect(page.locator("h1")).toHaveText("Нет соединения через прокси");
+  const details = page.locator(".err-details");
+  await expect(details).toContainText("МаршрутЗаблокировано");
+  await expect(details).toContainText("ПричинаПрокси «Frankfurt 1» не работает, а прямые соединения запрещены");
+  await expect(details).toContainText("Код ошибкиPROXY_BLOCKED (503)");
+  // The text of the page already says nothing went around the proxy.
+  await expect(page.locator(".err-note")).toHaveCount(0);
+  const text = await page.locator("main.err").innerText();
+  expect(text).not.toMatch(/kill_switch|Blocked|Direct|gateway|status \d/);
+  expect(errors).toEqual([]);
+
+  // A tab's own proxy that rejects the password.
+  errors = await openError(
+    page,
+    { url: "https://example.com/", code: "proxy_auth", detail: "gateway 407" },
+    info({ kind: "proxy", why: "pinned", name: "Frankfurt 1" }, { code: "auth_failed", proxy: "Frankfurt 1" }),
+    "ru"
+  );
+  await expect(page.locator(".err-details")).toContainText("Frankfurt 1 (прокси вкладки)");
+  await expect(page.locator(".err-details")).toContainText("Прокси «Frankfurt 1» отклонил имя пользователя или пароль");
+  await expect(page.locator(".err-note")).toContainText("Velocity не открывает сайты в обход прокси.");
+  expect(errors).toEqual([]);
+
+  // The site's own error says nothing about the proxy: no note about it.
+  errors = await openError(page, { url: "https://example.com/api", code: "http_error", detail: "HTTP 502" }, info({ kind: "direct", why: "rule", name: null }, null), "ru");
+  await expect(page.locator(".err-text")).toHaveText("Сайт example.com не может обработать запрос.");
+  await expect(page.locator(".err-details")).toContainText("Напрямую, по правилу для сайта");
+  await expect(page.locator(".err-details")).toContainText("HTTP_ERROR (502)");
+  await expect(page.locator(".err-details")).not.toContainText("Причина");
+  await expect(page.locator(".err-note")).toHaveCount(0);
   expect(errors).toEqual([]);
 });
 
@@ -614,8 +706,9 @@ test("error page: the failed address and the detail are text, never markup", asy
   const hostile = 'https://example.com/<img src=x onerror="window.__pwned = 1">';
   const errors = await openError(page, { url: hostile, code: "<b>bold</b>", detail: "<script>window.__pwned = 2</script>" });
   await expect(page.locator(".err-details")).toContainText(hostile);
-  // An unknown code falls back to the generic text.
-  await expect(page.locator(".err-details")).toContainText("unknown");
+  // An unknown code falls back to the generic text; the detail is not shown.
+  await expect(page.locator(".err-details")).toContainText("UNKNOWN");
+  await expect(page.locator(".err-details")).not.toContainText("script");
   expect(await page.evaluate(() => window.__pwned)).toBeUndefined();
   expect(await page.locator("img[src='x']").count()).toBe(0);
   expect(errors).toEqual([]);

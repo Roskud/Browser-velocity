@@ -34,18 +34,19 @@
   font-weight: 650;
   letter-spacing: -0.02em;
 }
-.err-host {
-  color: var(--accent);
-  font-weight: 600;
-  word-break: break-all;
-}
 .err-text {
   color: var(--text-2);
   line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+/* The site's name inside the explanation. */
+.err-text strong {
+  color: var(--text-1);
+  font-weight: 600;
 }
 .err-note {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 8px;
   padding: 10px 12px;
   border-radius: var(--radius-m);
@@ -54,6 +55,8 @@
   line-height: 1.5;
 }
 .err-note .icon {
+  flex: none;
+  margin-top: 3px;
   color: var(--accent);
 }
 .err-actions {
@@ -89,5 +92,9 @@
   margin: 0;
   min-width: 0;
   color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+/* An address breaks anywhere; words do not. */
+.err-details dd.mono {
   word-break: break-all;
 }

@@ -35,7 +35,7 @@ function swatches(colors, chosen, onPick) {
         h("button.swatch", {
           class: color === active ? "active" : "",
           style: { background: color },
-          title: color,
+          attrs: { "aria-label": t("prof.color"), "aria-pressed": String(color === active) },
           onclick: (event) => {
             event.preventDefault();
             draw(color);
@@ -56,7 +56,8 @@ function card(profile) {
     h("div.avatar", { style: { background: profile.color }, text: (profile.name || "?").charAt(0).toUpperCase() }),
     h(
       "div.grow",
-      h("div.name", { text: profile.name }),
+      // A long name is cut short; the whole of it shows on hover.
+      h("div.name", { text: profile.name, title: profile.name }),
       h("div.sub", {
         text: isCurrent ? t("prof.current") : profile.running ? t("prof.running") : t("prof.closed"),
       })
@@ -99,6 +100,11 @@ async function load() {
 
 async function editProfile(profile) {
   const name = h("input.input", { type: "text", maxLength: 40, value: profile ? profile.name : "" });
+  const nameError = h("div.error.hidden", { text: t("prof.name_required") });
+  name.addEventListener("input", () => {
+    name.classList.remove("invalid");
+    nameError.classList.add("hidden");
+  });
   let color = profile ? profile.color : data.colors[0];
   await dialog({
     title: t(profile ? "prof.edit" : "prof.new"),
@@ -106,16 +112,23 @@ async function editProfile(profile) {
     build: () =>
       h(
         "div.form",
-        h("label.field", h("span.field-label", { text: t("common.name") }), name),
+        h("label.field", h("span.field-label", { text: t("common.name") }), name, nameError),
         h("div.field", h("span.field-label", { text: t("prof.color") }), swatches(data.colors, color, (picked) => (color = picked))),
         profile ? null : h("div.hint", { text: t("prof.new.hint") })
       ),
     buttons: [
       { label: t("common.cancel"), kind: "ghost", value: false },
       {
-        label: t("common.save"),
+        label: t(profile ? "common.save" : "prof.create"),
         kind: "primary",
         onclick: async () => {
+          // The host refuses an empty name too; saying so here is clearer.
+          if (!name.value.trim()) {
+            name.classList.add("invalid");
+            nameError.classList.remove("hidden");
+            name.focus();
+            return false;
+          }
           if (profile) {
             if (name.value.trim() !== profile.name) await call("profiles.rename", { id: profile.id, name: name.value });
             if (color !== profile.color) await call("profiles.set_color", { id: profile.id, color });
@@ -135,7 +148,8 @@ async function deleteProfile(profile) {
   const typed = h("input.input", { type: "text", autocomplete: "off", spellcheck: false });
   await dialog({
     title: t("prof.delete.title", { name: profile.name }),
-    iconName: "alert",
+    // The warning below carries the icon.
+    iconName: null,
     build: () =>
       h(
         "div.form",
