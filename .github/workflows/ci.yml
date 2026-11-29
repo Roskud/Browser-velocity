@@ -121,7 +121,7 @@ jobs:
         continue-on-error: true
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          foreach ($mode in @('plain', 'child', 'child-inloop', 'hidden-child')) {
+          foreach ($mode in @('plain', 'child-inloop', 'second-user', 'second-timer', 'second-cleared')) {
             $data = Join-Path $env:RUNNER_TEMP "velocity-diagnose-$mode"
             $env:VELOCITY_DIAGNOSE_MODE = $mode
             $process = Start-Process -FilePath .\target\release\velocity.exe `

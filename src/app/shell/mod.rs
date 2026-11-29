@@ -748,7 +748,15 @@ impl App {
     }
 
     /// Runs after each batch of events.
-    fn after_events(&mut self, target: &EventLoopWindowTarget<UserEvent>) {
+    /// Deferred work: queued actions, timers, the self-test.
+    ///
+    /// Runs after ordinary events (`NewEvents`, window and user events), and
+    /// deliberately *not* in `MainEventsCleared`: on Windows that event is
+    /// delivered from inside a `WM_PAINT` handler of the windowing library,
+    /// and a WebView created there never finishes initializing (verified on
+    /// Windows with `--diagnose`; see docs/ARCHITECTURE.md). Anything that
+    /// may create or destroy a WebView belongs here.
+    fn pump(&mut self, target: &EventLoopWindowTarget<UserEvent>) {
         self.process_actions(target);
         let now = Instant::now();
 
@@ -788,6 +796,11 @@ impl App {
         }
 
         self.process_actions(target);
+    }
+
+    /// Pushes pending state to the UI of every window. Cheap, and safe in
+    /// any context: it only evaluates scripts.
+    fn flush_windows(&mut self) {
         for win in self.windows.values_mut() {
             win.flush(&self.core);
         }
@@ -994,11 +1007,18 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
     watchdog::stage("event_loop");
     event_loop.run(move |event, target, control_flow| {
         match event {
+            Event::NewEvents(_) => app.pump(target),
             Event::WindowEvent {
                 window_id, event, ..
-            } => app.on_window_event(window_id, event),
-            Event::UserEvent(event) => app.on_user_event(event),
-            Event::MainEventsCleared => app.after_events(target),
+            } => {
+                app.on_window_event(window_id, event);
+                app.pump(target);
+            }
+            Event::UserEvent(event) => {
+                app.on_user_event(event);
+                app.pump(target);
+            }
+            Event::MainEventsCleared => app.flush_windows(),
             Event::LoopDestroyed => {
                 tracing::info!("exiting");
             }

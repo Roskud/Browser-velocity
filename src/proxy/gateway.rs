@@ -1,0 +1,1729 @@
+//! The loopback proxy the browser engine is pointed at.
+//!
+//! WebView2 can be given one proxy for a whole environment, as a command-line
+//! argument, with no way to supply credentials for SOCKS5 and no way to
+//! change it while running. So the engine is always pointed at this gateway
+//! (`--proxy-server=http://127.0.0.1:<port>`), and the gateway decides per
+//! connection where it really goes:
+//!
+//! * the upstream proxy's credentials are added here, so they never exist
+//!   inside the web engine and no site or page script can see them;
+//! * per-site rules, rotation and failover take effect immediately, for new
+//!   connections, without restarting anything;
+//! * when no allowed route exists the connection is refused - the engine has
+//!   no other way out, so nothing can silently go direct.
+//!
+//! It speaks just enough HTTP to be a proxy: `CONNECT` (everything HTTPS and
+//! WebSocket) is a blind tunnel; plain `http://` requests are forwarded one
+//! per connection.
+
+use std::{
+    collections::HashMap,
+    io,
+    net::{Ipv4Addr, SocketAddr},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::Notify,
+    task::JoinHandle,
+};
+
+use super::{
+    router::{BlockWhy, Decision, HostProblem, Router, Scope, Tunnel, Via},
+    rules::normalize_destination,
+    upstream::{
+        find_head_end, open_forward, open_tunnel, parse_status_line, read_head, BoxIo,
+        ConnectError, ConnectOptions, FailureKind, Stage, Target, TlsSettings, Upstream,
+        MAX_HEAD_BYTES,
+    },
+};
+use crate::proxy::model::ProxyKind;
+
+/// Decides whether a connecting client may use the gateway. The listener is
+/// on the loopback interface, which every local process can reach.
+pub type PeerCheck = Arc<dyn Fn(SocketAddr) -> bool + Send + Sync>;
+
+#[derive(Clone)]
+pub struct GatewayOptions {
+    pub scope: Scope,
+    pub connect: ConnectOptions,
+    /// Time allowed for the browser to send a request head.
+    pub head_timeout: Duration,
+    pub peer_check: Option<PeerCheck>,
+}
+
+impl GatewayOptions {
+    pub fn new(scope: Scope) -> GatewayOptions {
+        GatewayOptions {
+            scope,
+            connect: ConnectOptions {
+                connect_timeout: Duration::from_secs(10),
+                handshake_timeout: Duration::from_secs(30),
+            },
+            head_timeout: Duration::from_secs(30),
+            peer_check: None,
+        }
+    }
+}
+
+struct Context {
+    router: Arc<Router>,
+    tls: TlsSettings,
+    options: GatewayOptions,
+}
+
+/// A running gateway. Stops accepting when dropped; connections in progress
+/// are closed through the router ([`Router::close_all_tunnels`]).
+pub struct Gateway {
+    port: u16,
+    task: JoinHandle<()>,
+}
+
+impl Drop for Gateway {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// How long a connection on an outdated route may sit idle before it is
+/// closed so the next request reconnects through the current route.
+pub const STALE_IDLE: Duration = Duration::from_millis(1500);
+
+/// How long one direction of a tunnel may stay silent after the other
+/// direction has finished.
+const LINGER: Duration = Duration::from_secs(10);
+
+/// Attempts per client request before giving up (each proxy is tried at most
+/// twice, so this bounds how many backups one request can walk through).
+const MAX_ATTEMPTS: usize = 6;
+
+impl Gateway {
+    /// Binds the loopback listener. Synchronous, so the caller can learn the
+    /// port before any runtime is involved. `preferred` is tried first; a
+    /// stable port keeps the engine's arguments identical across runs.
+    pub fn bind(preferred: Option<u16>) -> io::Result<std::net::TcpListener> {
+        let listener = preferred
+            .and_then(|port| std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).ok())
+            .map(Ok)
+            .unwrap_or_else(|| std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)))?;
+        listener.set_nonblocking(true)?;
+        Ok(listener)
+    }
+
+    /// Starts serving on the current tokio runtime.
+    pub fn serve(
+        listener: std::net::TcpListener,
+        router: Arc<Router>,
+        tls: TlsSettings,
+        options: GatewayOptions,
+    ) -> io::Result<Gateway> {
+        let listener = TcpListener::from_std(listener)?;
+        let port = listener.local_addr()?.port();
+        let context = Arc::new(Context {
+            router,
+            tls,
+            options,
+        });
+        let task = tokio::spawn(async move {
+            loop {
+                match listener.accept().await {
+                    Ok((stream, peer)) => {
+                        let context = context.clone();
+                        tokio::spawn(async move {
+                            handle_client(stream, peer, context).await;
+                        });
+                    }
+                    Err(err) => {
+                        // Out of descriptors or similar: back off instead of
+                        // spinning.
+                        tracing::warn!(%err, "gateway accept failed");
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                }
+            }
+        });
+        Ok(Gateway { port, task })
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+}
+
+/// Periodically closes idle connections on outdated routes.
+pub fn spawn_reaper(router: Arc<Router>, idle: Duration) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_millis(500));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            router.reap_idle_stale(idle);
+        }
+    })
+}
+
+/// A parsed request head. Header lines are kept as raw bytes so they can be
+/// forwarded untouched.
+struct RequestHead<'a> {
+    method: &'a str,
+    target: &'a str,
+    /// `(lower-case name, whole line without CRLF)`
+    headers: Vec<(String, &'a [u8])>,
+}
+
+/// Splits a head (without its final blank line) into lines. Every line must
+/// end in exactly CRLF: a bare CR or LF anywhere makes the head ambiguous,
+/// and ambiguous heads are refused rather than forwarded.
+fn split_lines(body: &[u8]) -> Option<Vec<&[u8]>> {
+    let mut lines = Vec::new();
+    let mut start = 0;
+    let mut index = 0;
+    while index < body.len() {
+        match body[index] {
+            b'\r' if body.get(index + 1) == Some(&b'\n') => {
+                lines.push(&body[start..index]);
+                index += 2;
+                start = index;
+            }
+            b'\r' | b'\n' => return None,
+            _ => index += 1,
+        }
+    }
+    lines.push(&body[start..]);
+    Some(lines)
+}
+
+fn parse_request_head(head: &[u8]) -> Option<RequestHead<'_>> {
+    let mut lines = split_lines(head.strip_suffix(b"\r\n\r\n")?)?.into_iter();
+    let request_line = std::str::from_utf8(lines.next()?).ok()?;
+    let mut parts = request_line.split(' ');
+    let (method, target, version) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some()
+        || method.is_empty()
+        || !method.bytes().all(|b| b.is_ascii_alphabetic())
+        || target.is_empty()
+        || !target.bytes().all(|b| b.is_ascii_graphic())
+        || !matches!(version, "HTTP/1.1" | "HTTP/1.0")
+    {
+        return None;
+    }
+    let mut headers = Vec::new();
+    for line in lines {
+        // No folded lines and no nameless lines: anything a server might
+        // read differently from us is refused rather than forwarded.
+        if matches!(line.first(), None | Some(b' ' | b'\t')) {
+            return None;
+        }
+        let colon = line.iter().position(|b| *b == b':')?;
+        let name = &line[..colon];
+        if name.is_empty()
+            || !name
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(b))
+        {
+            return None;
+        }
+        headers.push((String::from_utf8_lossy(name).to_ascii_lowercase(), line));
+    }
+    Some(RequestHead {
+        method,
+        target,
+        headers,
+    })
+}
+
+fn header_value<'a>(head: &'a RequestHead<'_>, name: &str) -> Option<&'a [u8]> {
+    head.headers
+        .iter()
+        .find(|(key, _)| key == name)
+        .map(|(_, line)| {
+            let colon = line.iter().position(|b| *b == b':').unwrap_or(0);
+            line[colon + 1..].trim_ascii()
+        })
+}
+
+/// Splits the authority of a `CONNECT` request.
+fn parse_authority(authority: &str) -> Option<Target> {
+    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+        let (host, tail) = rest.split_once(']')?;
+        (host, tail.strip_prefix(':')?)
+    } else {
+        authority.rsplit_once(':')?
+    };
+    let port: u16 = port.parse().ok().filter(|p| *p != 0)?;
+    let host = normalize_destination(host);
+    let valid = !host.is_empty()
+        && host.len() <= 255
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._:".contains(&b));
+    valid.then(|| Target::new(host, port))
+}
+
+fn escape_html(text: &str) -> String {
+    text.chars()
+        .flat_map(|c| match c {
+            '&' => "&amp;".chars().collect::<Vec<_>>(),
+            '<' => "&lt;".chars().collect(),
+            '>' => "&gt;".chars().collect(),
+            '"' => "&quot;".chars().collect(),
+            '\'' => "&#39;".chars().collect(),
+            c if c.is_control() => vec![' '],
+            c => vec![c],
+        })
+        .collect()
+}
+
+/// An error answer from the gateway itself. The body matters only for plain
+/// HTTP pages (browsers do not show the body of a failed `CONNECT`); it is
+/// static, script-free HTML.
+fn error_response(status: u16, code: &str, message: &str) -> Vec<u8> {
+    let reason = match status {
+        400 => "Bad Request",
+        403 => "Forbidden",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        _ => "Error",
+    };
+    let body = format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>Velocity</title></head>\
+         <body style=\"margin:0;background:#16171d;color:#e7e8ee;font:15px/1.5 system-ui,sans-serif\">\
+         <div style=\"max-width:560px;margin:14vh auto;padding:0 24px\">\
+         <h1 style=\"font-size:20px;font-weight:600\">This connection is not available</h1>\
+         <p>{}</p><p style=\"opacity:.55;font-size:13px\">Velocity proxy gateway · {}</p>\
+         </div></body></html>",
+        escape_html(message),
+        escape_html(code)
+    );
+    format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: text/html; charset=utf-8\r\n\
+         Cache-Control: no-store\r\nConnection: close\r\nX-Velocity-Gateway: {code}\r\n\
+         Content-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
+async fn respond<W: AsyncWrite + Unpin>(client: &mut W, status: u16, code: &str, message: &str) {
+    let _ = client
+        .write_all(&error_response(status, code, message))
+        .await;
+    let _ = client.shutdown().await;
+}
+
+fn status_for(error: &ConnectError) -> u16 {
+    match error.kind {
+        FailureKind::Timeout => 504,
+        FailureKind::Blocked => 403,
+        _ => 502,
+    }
+}
+
+/// What a connection attempt ended with.
+enum Opened {
+    Stream {
+        stream: BoxIo,
+        via: Via,
+        upstream: Option<Arc<Upstream>>,
+    },
+    /// The client has to be told; nothing was opened.
+    Refused {
+        status: u16,
+        code: String,
+        message: String,
+    },
+}
+
+/// Opens the stream for a request according to the router, walking through
+/// failover as proxies fail. `forward` asks for a stream *to the proxy
+/// itself* where the route is an HTTP(S) proxy (plain-HTTP forwarding)
+/// instead of a tunnel to the target.
+async fn open_route(context: &Context, target: &Target, forward: bool) -> Opened {
+    let router = &context.router;
+    let scope = context.options.scope;
+    let mut tried: HashMap<i64, u8> = HashMap::new();
+    let mut last_error: Option<(Arc<Upstream>, ConnectError)> = None;
+    for attempt in 0..MAX_ATTEMPTS {
+        let decision = if attempt == 0 {
+            router.decide(scope, &target.host)
+        } else {
+            router.peek(scope, &target.host)
+        };
+        match decision {
+            Decision::Block { why } => {
+                // When a proxy just failed, its error explains the block
+                // better than the block itself.
+                let (code, message, proxy) = match (&last_error, why) {
+                    (Some((upstream, error)), BlockWhy::KillSwitch) => (
+                        "kill_switch".to_string(),
+                        format!(
+                            "The proxy \"{}\" is not working ({}), and direct connections are \
+                             not allowed while the kill switch is on.",
+                            upstream.name, error.detail
+                        ),
+                        Some(upstream.name.clone()),
+                    ),
+                    _ => (why.code().to_string(), why.message().to_string(), None),
+                };
+                router.note_problem(
+                    &target.host,
+                    HostProblem {
+                        code: code.clone(),
+                        message: message.clone(),
+                        proxy,
+                    },
+                );
+                let status = if matches!(why, BlockWhy::Rule(_)) {
+                    403
+                } else {
+                    503
+                };
+                return Opened::Refused {
+                    status,
+                    code,
+                    message,
+                };
+            }
+            Decision::Direct { .. } => {
+                return match open_tunnel(None, target, &context.tls, &context.options.connect).await
+                {
+                    Ok((stream, _)) => Opened::Stream {
+                        stream,
+                        via: Via::Direct,
+                        upstream: None,
+                    },
+                    Err(error) => {
+                        router.count_failure(Via::Direct);
+                        Opened::Refused {
+                            status: status_for(&error),
+                            code: error.code().to_string(),
+                            message: error.detail,
+                        }
+                    }
+                };
+            }
+            Decision::Proxy { upstream, .. } => {
+                let attempts = tried.entry(upstream.id).or_insert(0);
+                if *attempts >= 2 {
+                    break;
+                }
+                *attempts += 1;
+                let opened = if forward && upstream.kind != ProxyKind::Socks5 {
+                    open_forward(&upstream, &context.tls, &context.options.connect).await
+                } else {
+                    open_tunnel(
+                        Some(&upstream),
+                        target,
+                        &context.tls,
+                        &context.options.connect,
+                    )
+                    .await
+                };
+                match opened {
+                    Ok((stream, _)) => {
+                        // For a forwarded request the proxy has only been
+                        // reached, not yet used; its answer is judged later.
+                        if !(forward && upstream.kind != ProxyKind::Socks5) {
+                            router.report(upstream.id, Ok(()));
+                        }
+                        return Opened::Stream {
+                            stream,
+                            via: Via::Proxy(upstream.id),
+                            upstream: Some(upstream),
+                        };
+                    }
+                    Err(error) => {
+                        router.report(upstream.id, Err(&error));
+                        router.count_failure(Via::Proxy(upstream.id));
+                        if !error.is_proxy_fault() {
+                            router.note_problem(
+                                &target.host,
+                                HostProblem {
+                                    code: error.code().to_string(),
+                                    message: error.detail.clone(),
+                                    proxy: Some(upstream.name.clone()),
+                                },
+                            );
+                            return Opened::Refused {
+                                status: status_for(&error),
+                                code: error.code().to_string(),
+                                message: error.detail,
+                            };
+                        }
+                        last_error = Some((upstream, error));
+                    }
+                }
+            }
+        }
+    }
+    let (code, message, proxy) = match last_error {
+        Some((upstream, error)) => (
+            error.code().to_string(),
+            format!(
+                "The proxy \"{}\" is not working: {}.",
+                upstream.name, error.detail
+            ),
+            Some(upstream.name.clone()),
+        ),
+        None => (
+            "proxy_error".to_string(),
+            "No proxy could be used for this connection.".to_string(),
+            None,
+        ),
+    };
+    router.note_problem(
+        &target.host,
+        HostProblem {
+            code: code.clone(),
+            message: message.clone(),
+            proxy,
+        },
+    );
+    Opened::Refused {
+        status: 502,
+        code,
+        message,
+    }
+}
+
+/// Copies one direction of a tunnel, recording traffic. When the opposite
+/// direction has finished, this one may stay silent for [`LINGER`] at most.
+async fn pump<R, W>(
+    mut reader: R,
+    mut writer: W,
+    tunnel: Arc<Tunnel>,
+    counter: fn(&Tunnel) -> &AtomicU64,
+    peer_done: Arc<Notify>,
+    self_done: Arc<Notify>,
+) where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut buffer = vec![0u8; 32 * 1024];
+    let mut lingering = false;
+    loop {
+        let read = if lingering {
+            match tokio::time::timeout(LINGER, reader.read(&mut buffer)).await {
+                Ok(read) => read,
+                Err(_) => break,
+            }
+        } else {
+            tokio::select! {
+                read = reader.read(&mut buffer) => read,
+                _ = peer_done.notified() => {
+                    lingering = true;
+                    continue;
+                }
+            }
+        };
+        let n = match read {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        if writer.write_all(&buffer[..n]).await.is_err() || writer.flush().await.is_err() {
+            break;
+        }
+        counter(&tunnel).fetch_add(n as u64, Ordering::Relaxed);
+        tunnel.touch();
+    }
+    let _ = writer.shutdown().await;
+    self_done.notify_one();
+}
+
+fn up_counter(tunnel: &Tunnel) -> &AtomicU64 {
+    &tunnel.bytes_up
+}
+
+fn down_counter(tunnel: &Tunnel) -> &AtomicU64 {
+    &tunnel.bytes_down
+}
+
+async fn handle_connect(
+    mut client: TcpStream,
+    target: Target,
+    leftover: Vec<u8>,
+    context: Arc<Context>,
+) {
+    let (mut stream, via) = match open_route(&context, &target, false).await {
+        Opened::Stream { stream, via, .. } => (stream, via),
+        Opened::Refused {
+            status,
+            code,
+            message,
+        } => {
+            respond(&mut client, status, &code, &message).await;
+            return;
+        }
+    };
+    context.router.clear_problem(&target.host);
+    if client
+        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        .await
+        .is_err()
+    {
+        return;
+    }
+    if !leftover.is_empty() && stream.write_all(&leftover).await.is_err() {
+        return;
+    }
+    let guard = context
+        .router
+        .open_tunnel(context.options.scope, &target.host, via);
+    guard.touch();
+    let (client_read, client_write) = client.into_split();
+    let (upstream_read, upstream_write) = tokio::io::split(stream);
+    let (up_done, down_done) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let up = pump(
+        client_read,
+        upstream_write,
+        guard.shared(),
+        up_counter,
+        down_done.clone(),
+        up_done.clone(),
+    );
+    let down = pump(
+        upstream_read,
+        client_write,
+        guard.shared(),
+        down_counter,
+        up_done,
+        down_done,
+    );
+    tokio::select! {
+        _ = async { tokio::join!(up, down) } => {}
+        _ = guard.closed() => {}
+    }
+}
+
+/// Headers that belong to one hop and are never forwarded.
+const HOP_HEADERS: &[&str] = &[
+    "proxy-connection",
+    "proxy-authorization",
+    "proxy-authenticate",
+    "connection",
+    "keep-alive",
+];
+
+/// Builds the head of a forwarded plain-HTTP request.
+fn forwarded_request(
+    head: &RequestHead<'_>,
+    request_target: &str,
+    host_header: &str,
+    proxy_authorization: Option<&crate::security::Secret>,
+) -> Vec<u8> {
+    let upgrade = header_value(head, "upgrade").is_some();
+    // Headers named by `Connection` are hop-by-hop as well.
+    let mut dropped: Vec<String> = HOP_HEADERS.iter().map(|h| h.to_string()).collect();
+    if let Some(value) = header_value(head, "connection") {
+        for token in String::from_utf8_lossy(value).split(',') {
+            let token = token.trim().to_ascii_lowercase();
+            if !token.is_empty() && !(upgrade && token == "upgrade") {
+                dropped.push(token);
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(1024);
+    out.extend_from_slice(format!("{} {} HTTP/1.1\r\n", head.method, request_target).as_bytes());
+    let mut has_host = false;
+    for (name, line) in &head.headers {
+        if dropped.iter().any(|d| d == name) && !(upgrade && name == "upgrade") {
+            continue;
+        }
+        has_host |= name == "host";
+        out.extend_from_slice(line);
+        out.extend_from_slice(b"\r\n");
+    }
+    if !has_host {
+        out.extend_from_slice(format!("Host: {host_header}\r\n").as_bytes());
+    }
+    if let Some(value) = proxy_authorization {
+        out.extend_from_slice(b"Proxy-Authorization: ");
+        out.extend_from_slice(value.expose().as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
+    if upgrade {
+        out.extend_from_slice(b"Connection: Upgrade\r\n");
+    } else {
+        // One request per connection: the response then ends with the
+        // connection, and the next request is routed afresh.
+        out.extend_from_slice(b"Connection: close\r\n");
+    }
+    out.extend_from_slice(b"\r\n");
+    out
+}
+
+/// Rewrites a response head so the browser closes the connection after it.
+/// Returns `None` if the head is not an HTTP/1.x response.
+fn closing_response_head(head: &[u8]) -> Option<Vec<u8>> {
+    parse_status_line(head)?;
+    let body = head.strip_suffix(b"\r\n\r\n")?;
+    let mut out = Vec::with_capacity(head.len() + 24);
+    for (index, line) in body.split(|b| *b == b'\n').enumerate() {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if index > 0 {
+            let name = line
+                .iter()
+                .position(|b| *b == b':')
+                .map(|colon| String::from_utf8_lossy(&line[..colon]).to_ascii_lowercase())
+                .unwrap_or_default();
+            if HOP_HEADERS.contains(&name.as_str()) {
+                continue;
+            }
+        }
+        out.extend_from_slice(line);
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(b"Connection: close\r\n\r\n");
+    Some(out)
+}
+
+async fn handle_plain(
+    mut client: TcpStream,
+    head_bytes: Vec<u8>,
+    leftover: Vec<u8>,
+    context: Arc<Context>,
+) {
+    let Some(head) = parse_request_head(&head_bytes) else {
+        respond(&mut client, 400, "bad_request", "The request is malformed.").await;
+        return;
+    };
+    let url = match url::Url::parse(head.target) {
+        Ok(url) if url.scheme() == "http" && url.host_str().is_some() => url,
+        _ => {
+            respond(
+                &mut client,
+                400,
+                "bad_request",
+                "The gateway only forwards http:// requests and CONNECT tunnels.",
+            )
+            .await;
+            return;
+        }
+    };
+    let host = normalize_destination(url.host_str().unwrap_or(""));
+    let port = url.port_or_known_default().unwrap_or(80);
+    let target = Target::new(host, port);
+    let host_header = match url.port() {
+        Some(port) => crate::proxy::model::format_endpoint(&target.host, port),
+        None if target.host.contains(':') => format!("[{}]", target.host),
+        None => target.host.clone(),
+    };
+    let origin_form = &url[url::Position::BeforePath..url::Position::AfterQuery];
+    // Absolute form without any credentials that were in the URL.
+    let absolute_form = format!("http://{host_header}{origin_form}");
+
+    let (mut stream, via, upstream) = match open_route(&context, &target, true).await {
+        Opened::Stream {
+            stream,
+            via,
+            upstream,
+        } => (stream, via, upstream),
+        Opened::Refused {
+            status,
+            code,
+            message,
+        } => {
+            respond(&mut client, status, &code, &message).await;
+            return;
+        }
+    };
+    // Through an HTTP(S) proxy the request keeps its absolute form and gets
+    // the proxy's credentials; everywhere else it is sent in origin form.
+    let via_http_proxy = upstream
+        .as_ref()
+        .filter(|u| u.kind != ProxyKind::Socks5)
+        .cloned();
+    let authorization = via_http_proxy
+        .as_ref()
+        .and_then(|u| u.proxy_authorization());
+    let mut request = forwarded_request(
+        &head,
+        if via_http_proxy.is_some() {
+            &absolute_form
+        } else {
+            origin_form
+        },
+        &host_header,
+        authorization.as_ref(),
+    );
+    let sent = stream.write_all(&request).await;
+    zeroize::Zeroize::zeroize(&mut request);
+    if sent.is_err() || (!leftover.is_empty() && stream.write_all(&leftover).await.is_err()) {
+        if let Some(upstream) = &via_http_proxy {
+            let error = ConnectError::new(
+                FailureKind::Closed,
+                Stage::Proxy,
+                "the proxy closed the connection",
+            );
+            context.router.report(upstream.id, Err(&error));
+        }
+        respond(
+            &mut client,
+            502,
+            "proxy_error",
+            "The connection was closed.",
+        )
+        .await;
+        return;
+    }
+
+    let guard = context
+        .router
+        .open_tunnel(context.options.scope, &target.host, via);
+    guard.touch();
+    let (client_read, mut client_write) = client.into_split();
+    let (mut upstream_read, upstream_write) = tokio::io::split(stream);
+    let (up_done, down_done) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let up = pump(
+        client_read,
+        upstream_write,
+        guard.shared(),
+        up_counter,
+        down_done.clone(),
+        up_done.clone(),
+    );
+    let router = context.router.clone();
+    let tunnel = guard.shared();
+    let target_host = target.host.clone();
+    let down = async move {
+        // Interim (1xx) responses pass through; the final head is rewritten.
+        let mut pending = Vec::new();
+        for _ in 0..8 {
+            let (head, rest) = if let Some(end) = find_head_end(&pending) {
+                let rest = pending.split_off(end);
+                (std::mem::take(&mut pending), rest)
+            } else {
+                let mut prefixed = super::upstream::Prefixed::new(
+                    std::mem::take(&mut pending),
+                    &mut upstream_read,
+                );
+                match read_head(&mut prefixed, MAX_HEAD_BYTES).await {
+                    Ok(parts) => parts,
+                    Err(_) => {
+                        if let Some(upstream) = &via_http_proxy {
+                            let error = ConnectError::new(
+                                FailureKind::Closed,
+                                Stage::Proxy,
+                                "the proxy closed the connection without answering",
+                            );
+                            router.report(upstream.id, Err(&error));
+                        }
+                        let _ = client_write
+                            .write_all(&error_response(
+                                502,
+                                "bad_response",
+                                "The server closed the connection without answering.",
+                            ))
+                            .await;
+                        let _ = client_write.shutdown().await;
+                        down_done.notify_one();
+                        return;
+                    }
+                }
+            };
+            let status = parse_status_line(&head);
+            if let (Some(upstream), Some(407)) = (&via_http_proxy, status) {
+                // The upstream proxy wants (other) credentials. That is
+                // between Velocity and the proxy: passing the challenge on
+                // would make the browser ask the user and send the answer
+                // to the gateway.
+                let kind = if upstream.credentials.is_some() {
+                    FailureKind::AuthFailed
+                } else {
+                    FailureKind::AuthRequired
+                };
+                let error = ConnectError::new(
+                    kind,
+                    Stage::Proxy,
+                    if kind == FailureKind::AuthFailed {
+                        "the proxy rejected the user name or password"
+                    } else {
+                        "the proxy requires a user name and password"
+                    },
+                );
+                router.report(upstream.id, Err(&error));
+                router.note_problem(
+                    &target_host,
+                    HostProblem {
+                        code: error.code().to_string(),
+                        message: error.detail.clone(),
+                        proxy: Some(upstream.name.clone()),
+                    },
+                );
+                let _ = client_write
+                    .write_all(&error_response(502, error.code(), &error.detail))
+                    .await;
+                let _ = client_write.shutdown().await;
+                down_done.notify_one();
+                return;
+            }
+            if let Some(upstream) = &via_http_proxy {
+                router.report(upstream.id, Ok(()));
+            }
+            let interim = matches!(status, Some(100..=199)) && status != Some(101);
+            let rewritten = if interim || status == Some(101) {
+                None
+            } else {
+                closing_response_head(&head)
+            };
+            let wrote = client_write
+                .write_all(rewritten.as_deref().unwrap_or(&head))
+                .await;
+            if wrote.is_err() {
+                down_done.notify_one();
+                return;
+            }
+            tunnel.touch();
+            pending = rest;
+            if !interim {
+                break;
+            }
+        }
+        if !pending.is_empty() && client_write.write_all(&pending).await.is_err() {
+            down_done.notify_one();
+            return;
+        }
+        pump(
+            upstream_read,
+            client_write,
+            tunnel,
+            down_counter,
+            up_done,
+            down_done,
+        )
+        .await;
+    };
+    tokio::select! {
+        _ = async { tokio::join!(up, down) } => {}
+        _ = guard.closed() => {}
+    }
+}
+
+async fn handle_client(mut client: TcpStream, peer: SocketAddr, context: Arc<Context>) {
+    let _ = client.set_nodelay(true);
+    if let Some(check) = &context.options.peer_check {
+        if !check(peer) {
+            tracing::warn!(%peer, "gateway refused a client that is not this browser");
+            respond(
+                &mut client,
+                403,
+                "forbidden_client",
+                "This proxy is private to Velocity Browser.",
+            )
+            .await;
+            return;
+        }
+    }
+    let head = tokio::time::timeout(
+        context.options.head_timeout,
+        read_head(&mut client, MAX_HEAD_BYTES),
+    )
+    .await;
+    let (head_bytes, leftover) = match head {
+        Ok(Ok(parts)) => parts,
+        // Connections opened speculatively and never used end here.
+        _ => return,
+    };
+    let (is_connect, authority) = match parse_request_head(&head_bytes) {
+        Some(head) => (head.method == "CONNECT", head.target.to_string()),
+        None => {
+            respond(&mut client, 400, "bad_request", "The request is malformed.").await;
+            return;
+        }
+    };
+    if is_connect {
+        match parse_authority(&authority) {
+            Some(target) => handle_connect(client, target, leftover, context).await,
+            None => respond(&mut client, 400, "bad_request", "The request is malformed.").await,
+        }
+    } else {
+        handle_plain(client, head_bytes, leftover, context).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        proxy::{
+            config::ProxyMode,
+            router::{Config, SwitchReason},
+            rules::{compile, RuleAction, SiteRule},
+            testkit::{self, HttpOrigin, MockProxy, OriginBehavior, ProxyBehavior},
+            upstream::Credentials,
+        },
+        security::Secret,
+    };
+    use std::time::Instant;
+
+    fn tls() -> TlsSettings {
+        TlsSettings::with_roots(rustls::RootCertStore::empty()).unwrap()
+    }
+
+    fn upstream(
+        id: i64,
+        kind: ProxyKind,
+        port: u16,
+        credentials: Option<(&str, &str)>,
+    ) -> Arc<Upstream> {
+        Arc::new(Upstream {
+            id,
+            name: format!("proxy-{id}"),
+            kind,
+            host: "127.0.0.1".into(),
+            port,
+            credentials: credentials.map(|(u, p)| Credentials {
+                username: u.into(),
+                password: Secret::new(p),
+            }),
+        })
+    }
+
+    fn config(mode: ProxyMode, proxies: Vec<Arc<Upstream>>) -> Config {
+        let mut cfg = Config {
+            mode,
+            selected: proxies.first().map(|p| p.id),
+            kill_switch: true,
+            // Tests talk to loopback servers; the bypass would route them
+            // around the proxies under test.
+            bypass_local: false,
+            order: proxies.iter().map(|p| p.id).collect(),
+            proxies: proxies.into_iter().map(|p| (p.id, p)).collect(),
+            ..Config::default()
+        };
+        cfg.failover.failure_threshold = 1;
+        cfg
+    }
+
+    fn start(router: &Arc<Router>, scope: Scope) -> Gateway {
+        let mut options = GatewayOptions::new(scope);
+        options.connect = ConnectOptions {
+            connect_timeout: Duration::from_secs(5),
+            handshake_timeout: Duration::from_secs(5),
+        };
+        Gateway::serve(Gateway::bind(None).unwrap(), router.clone(), tls(), options).unwrap()
+    }
+
+    /// Sends raw bytes to the gateway and reads the answer head.
+    async fn request(gateway: &Gateway, raw: &str) -> (TcpStream, String, Vec<u8>) {
+        let mut stream = TcpStream::connect(("127.0.0.1", gateway.port()))
+            .await
+            .unwrap();
+        stream.write_all(raw.as_bytes()).await.unwrap();
+        let (head, rest) = read_head(&mut stream, MAX_HEAD_BYTES).await.unwrap();
+        (stream, String::from_utf8_lossy(&head).into_owned(), rest)
+    }
+
+    async fn connect(gateway: &Gateway, authority: &str) -> (TcpStream, String) {
+        let (stream, head, rest) = request(
+            gateway,
+            &format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n"),
+        )
+        .await;
+        // A successful CONNECT answer has no body; error answers do.
+        assert!(rest.is_empty() || !head.starts_with("HTTP/1.1 200 "));
+        (stream, head)
+    }
+
+    async fn read_all(mut stream: TcpStream, mut body: Vec<u8>) -> Vec<u8> {
+        let _ = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut body)).await;
+        body
+    }
+
+    async fn echo_ok(stream: &mut TcpStream, message: &[u8]) {
+        stream.write_all(message).await.unwrap();
+        let mut reply = vec![0u8; message.len()];
+        tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut reply))
+            .await
+            .expect("echo within time")
+            .unwrap();
+        assert_eq!(reply, message);
+    }
+
+    #[tokio::test]
+    async fn connect_direct() {
+        let echo = testkit::echo_server().await;
+        let router = Router::new();
+        router.configure(config(ProxyMode::Direct, vec![]));
+        let gateway = start(&router, Scope::Default);
+        let (mut stream, head) = connect(&gateway, &format!("127.0.0.1:{}", echo.port())).await;
+        assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+        echo_ok(&mut stream, b"through the gateway").await;
+        assert_eq!(router.open_tunnel_count(), 1);
+        drop(stream);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(router.open_tunnel_count(), 0);
+        let traffic = router.traffic();
+        assert_eq!(traffic[&Via::Direct].connections, 1);
+        assert_eq!(traffic[&Via::Direct].bytes_up, 19);
+        assert_eq!(traffic[&Via::Direct].bytes_down, 19);
+    }
+
+    #[tokio::test]
+    async fn connect_through_an_http_proxy_adds_the_credentials_itself() {
+        let echo = testkit::echo_server().await;
+        let proxy = MockProxy::http(ProxyBehavior {
+            credentials: Some(("alice".into(), "s3cret".into())),
+            map_all_to: Some(echo.port()),
+            ..ProxyBehavior::default()
+        })
+        .await;
+        let router = Router::new();
+        router.configure(config(
+            ProxyMode::Fixed,
+            vec![upstream(
+                1,
+                ProxyKind::Http,
+                proxy.port(),
+                Some(("alice", "s3cret")),
+            )],
+        ));
+        let gateway = start(&router, Scope::Default);
+        // The browser side sends no credentials at all, and asks for a name
+        // that only the proxy can resolve.
+        let (mut stream, head) = connect(&gateway, "secret-site.invalid:443").await;
+        assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+        echo_ok(&mut stream, b"hello").await;
+        let seen = proxy.requests();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].target, "secret-site.invalid:443");
+        assert_eq!(seen[0].authorization.as_deref(), Some("alice:s3cret"));
+        // Nothing about the proxy's credentials came back to the client.
+        assert!(!head.to_ascii_lowercase().contains("proxy-auth"));
+    }
+
+    #[tokio::test]
+    async fn connect_through_socks5_resolves_names_remotely() {
+        let echo = testkit::echo_server().await;
+        let proxy = MockProxy::socks5(ProxyBehavior {
+            credentials: Some(("bob".into(), "pw".into())),
+            map_all_to: Some(echo.port()),
+            ..ProxyBehavior::default()
+        })
+        .await;
+        let router = Router::new();
+        router.configure(config(
+            ProxyMode::Fixed,
+            vec![upstream(
+                1,
+                ProxyKind::Socks5,
+                proxy.port(),
+                Some(("bob", "pw")),
+            )],
+        ));
+        let gateway = start(&router, Scope::Default);
+        let (mut stream, head) = connect(&gateway, "Only-Via-Socks.INVALID:8443").await;
+        assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+        echo_ok(&mut stream, b"socks").await;
+        assert_eq!(proxy.requests()[0].target, "only-via-socks.invalid:8443");
+    }
+
+    #[tokio::test]
+    async fn large_transfers_arrive_intact() {
+        let echo = testkit::echo_server().await;
+        let proxy = MockProxy::http(ProxyBehavior::default()).await;
+        let router = Router::new();
+        router.configure(config(
+            ProxyMode::Fixed,
+            vec![upstream(1, ProxyKind::Http, proxy.port(), None)],
+        ));
+        let gateway = start(&router, Scope::Default);
+        let (stream, _) = connect(&gateway, &format!("127.0.0.1:{}", echo.port())).await;
+        let payload: Vec<u8> = (0..2_000_000u32).map(|i| (i % 251) as u8).collect();
+        let (mut read, mut write) = stream.into_split();
+        let sent = payload.clone();
+        let writer = tokio::spawn(async move {
+            write.write_all(&sent).await.unwrap();
+            write
+        });
+        let mut received = vec![0u8; payload.len()];
+        tokio::time::timeout(Duration::from_secs(20), read.read_exact(&mut received))
+            .await
+            .expect("transfer within time")
+            .unwrap();
+        assert!(received == payload, "payload corrupted in transit");
+        drop(writer.await.unwrap());
+        drop(read);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(router.traffic()[&Via::Proxy(1)].bytes_down, 2_000_000);
+    }
+
+    #[tokio::test]
+    async fn plain_http_direct_is_forwarded_in_origin_form() {
+        let origin = HttpOrigin::start(OriginBehavior::text("hello from origin")).await;
+        let router = Router::new();
+        router.configure(config(ProxyMode::Direct, vec![]));
+        let gateway = start(&router, Scope::Default);
+        let raw = format!(
+            "GET http://user:pw@127.0.0.1:{port}/a/b?x=1 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+             Proxy-Connection: keep-alive\r\nProxy-Authorization: Basic c2VjcmV0OnNlY3JldA==\r\n\
+             Connection: keep-alive, X-Hop\r\nX-Hop: 1\r\nX-Keep: 2\r\nAccept: */*\r\n\r\n",
+            port = origin.port()
+        );
+        let (stream, head, rest) = request(&gateway, &raw).await;
+        assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+        assert!(head.contains("Connection: close\r\n"), "{head}");
+        let body = read_all(stream, rest).await;
+        assert_eq!(body, b"hello from origin");
+
+        let seen = origin.requests();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(
+            (seen[0].method.as_str(), seen[0].path.as_str()),
+            ("GET", "/a/b?x=1")
+        );
+        assert_eq!(seen[0].header("connection"), Some("close"));
+        assert_eq!(seen[0].header("x-keep"), Some("2"));
+        assert_eq!(seen[0].header("accept"), Some("*/*"));
+        // Nothing meant for a proxy reaches the site - in particular no
+        // credentials - and hop-by-hop headers stop here.
+        for name in [
+            "proxy-authorization",
+            "proxy-connection",
+            "x-hop",
+            "keep-alive",
+        ] {
+            assert_eq!(seen[0].header(name), None, "{name} leaked to the site");
+        }
+    }
+
+    #[tokio::test]
+    async fn plain_http_connection_is_closed_even_if_the_server_keeps_it_open() {
+        let mut behavior = OriginBehavior::text("kept alive");
+        behavior.keep_alive = true;
+        let origin = HttpOrigin::start(behavior).await;
+        let router = Router::new();
+        router.configure(config(ProxyMode::Direct, vec![]));
+        let gateway = start(&router, Scope::Default);
+        let raw = format!(
+            "GET http://127.0.0.1:{port}/ HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n",
+            port = origin.port()
+        );
+        let (mut stream, head, mut body) = request(&gateway, &raw).await;
+        // The browser is told to close: it will not send a second request
+        // (for another host) down a connection tied to this one.
+        assert!(head.contains("Connection: close\r\n"), "{head}");
+        assert!(!head.to_ascii_lowercase().contains("keep-alive"));
+        let mut chunk = [0u8; 64];
+        while body.len() < 10 {
+            let n = stream.read(&mut chunk).await.unwrap();
+            assert!(n > 0);
+            body.extend_from_slice(&chunk[..n]);
+        }
+        assert_eq!(body, b"kept alive");
+        // The origin asked for nothing but saw the request mark the
+        // connection as closing.
+        assert_eq!(origin.requests()[0].header("connection"), Some("close"));
+    }
+
+    #[tokio::test]
+    async fn plain_http_through_an_http_proxy_keeps_absolute_form() {
+        let origin = HttpOrigin::start(OriginBehavior::text("via proxy")).await;
+        let proxy = MockProxy::http(ProxyBehavior {
+            credentials: Some(("alice".into(), "pw".into())),
+            map_all_to: Some(origin.port()),
+            ..ProxyBehavior::default()
+        })
+        .await;
+        let router = Router::new();
+        router.configure(config(
+            ProxyMode::Fixed,
+            vec![upstream(
+                1,
+                ProxyKind::Http,
+                proxy.port(),
+                Some(("alice", "pw")),
+            )],
+        ));
+        let gateway = start(&router, Scope::Default);
+        let (stream, head, rest) = request(
+            &gateway,
+            "GET http://plain.invalid/page HTTP/1.1\r\nHost: plain.invalid\r\n\r\n",
+        )
+        .await;
+        assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+        assert_eq!(read_all(stream, rest).await, b"via proxy");
+        let seen = proxy.requests();
+        assert_eq!(seen[0].method, "GET");
+        assert_eq!(seen[0].target, "plain.invalid:80");
+        assert_eq!(seen[0].authorization.as_deref(), Some("alice:pw"));
+        // The site got the request without the proxy's credentials.
+        assert_eq!(origin.requests()[0].header("proxy-authorization"), None);
+        assert_eq!(origin.requests()[0].path, "/page");
+    }
+
+    #[tokio::test]
+    async fn plain_http_through_socks5() {
+        let origin = HttpOrigin::start(OriginBehavior::text("via socks")).await;
+        let proxy = MockProxy::socks5(ProxyBehavior {
+            map_all_to: Some(origin.port()),
+            ..ProxyBehavior::default()
+        })
+        .await;
+        let router = Router::new();
+        router.configure(config(
+            ProxyMode::Fixed,
+            vec![upstream(1, ProxyKind::Socks5, proxy.port(), None)],
+        ));
+        let gateway = start(&router, Scope::Default);
+        let (stream, head, rest) = request(
+            &gateway,
+            "POST http://plain.invalid:8080/submit HTTP/1.1\r\nHost: plain.invalid:8080\r\nContent-Length: 0\r\n\r\n",
+        )
+        .await;
+        assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+        assert_eq!(read_all(stream, rest).await, b"via socks");
+        assert_eq!(proxy.requests()[0].target, "plain.invalid:8080");
+        let seen = origin.requests();
+        assert_eq!(
+            (seen[0].method.as_str(), seen[0].path.as_str()),
+            ("POST", "/submit")
+        );
+        assert_eq!(seen[0].header("host"), Some("plain.invalid:8080"));
+    }
+
+    #[tokio::test]
+    async fn an_upstream_auth_challenge_is_not_passed_to_the_browser() {
+        let proxy = MockProxy::http(ProxyBehavior {
+            credentials: Some(("alice".into(), "right".into())),
+            ..ProxyBehavior::default()
+        })
+        .await;
+        let router = Router::new();
+        router.configure(config(
+            ProxyMode::Fixed,
+            vec![upstream(
+                1,
+                ProxyKind::Http,
+                proxy.port(),
+                Some(("alice", "wrong")),
+            )],
+        ));
+        let gateway = start(&router, Scope::Default);
+        let (_stream, head, _) = request(
+            &gateway,
+            "GET http://plain.invalid/ HTTP/1.1\r\nHost: plain.invalid\r\n\r\n",
+        )
+        .await;
+        assert!(head.starts_with("HTTP/1.1 502 "), "{head}");
+        assert!(head.contains("X-Velocity-Gateway: auth_failed"), "{head}");
+        assert!(!head.to_ascii_lowercase().contains("proxy-authenticate"));
+        // The proxy is known to be unusable now.
+        assert_eq!(router.status().down, vec![1]);
+        assert_eq!(
+            router.problem_for("plain.invalid").map(|p| p.code),
+            Some("auth_failed".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn kill_switch_refuses_instead_of_connecting_directly() {
+        let origin = HttpOrigin::start(OriginBehavior::text("must not be reached")).await;
+        let echo = testkit::echo_server().await;
+        let dead = testkit::closed_port().await;
+        let router = Router::new();
+        let mut cfg = config(
+            ProxyMode::Fixed,
+            vec![upstream(1, ProxyKind::Http, dead, None)],
+        );
+        cfg.failover.failure_threshold = 2;
+        router.configure(cfg);
+        let gateway = start(&router, Scope::Default);
+
+        let (_s, head, _) = request(
+            &gateway,
+            &format!(
+                "GET http://127.0.0.1:{port}/ HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n",
+                port = origin.port()
+            ),
+        )
+        .await;
+        assert!(head.starts_with("HTTP/1.1 503 "), "{head}");
+        assert!(head.contains("X-Velocity-Gateway: kill_switch"), "{head}");
+        let (_s, head) = connect(&gateway, &format!("127.0.0.1:{}", echo.port())).await;
+        assert!(head.starts_with("HTTP/1.1 503 "), "{head}");
+
+        // The site never saw a connection.
+        assert!(origin.requests().is_empty());
+        assert!(router.status().blocked);
+        let problem = router.problem_for("127.0.0.1").unwrap();
+        assert_eq!(problem.code, "kill_switch");
+    }
+
+    #[tokio::test]
+    async fn without_kill_switch_the_gateway_falls_back_to_direct() {
+        let origin = HttpOrigin::start(OriginBehavior::text("direct fallback")).await;
+        let dead = testkit::closed_port().await;
+        let router = Router::new();
+        let mut cfg = config(
+            ProxyMode::Fixed,
+            vec![upstream(1, ProxyKind::Http, dead, None)],
+        );
+        cfg.kill_switch = false;
+        router.configure(cfg);
+        let gateway = start(&router, Scope::Default);
+        let (stream, head, rest) = request(
+            &gateway,
+            &format!(
+                "GET http://127.0.0.1:{port}/ HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n",
+                port = origin.port()
+            ),
+        )
+        .await;
+        assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+        assert_eq!(read_all(stream, rest).await, b"direct fallback");
+        assert!(router.status().direct_fallback);
+    }
+
+    #[tokio::test]
+    async fn failover_happens_within_the_same_request() {
+        let echo = testkit::echo_server().await;
+        let dead = testkit::closed_port().await;
+        let backup = MockProxy::http(ProxyBehavior::default()).await;
+        let router = Router::new();
+        let mut cfg = config(
+            ProxyMode::Fixed,
+            vec![
+                upstream(1, ProxyKind::Http, dead, None),
+                upstream(2, ProxyKind::Http, backup.port(), None),
+            ],
+        );
+        cfg.failover.backups = vec![2];
+        cfg.failover.failure_threshold = 2;
+        router.configure(cfg);
+        let gateway = start(&router, Scope::Default);
+
+        let (mut stream, head) = connect(&gateway, &format!("127.0.0.1:{}", echo.port())).await;
+        assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+        echo_ok(&mut stream, b"survived").await;
+        let status = router.status();
+        assert_eq!(status.current, Some(2));
+        assert!(status.failed_over);
+        assert_eq!(status.down, vec![1]);
+        assert_eq!(backup.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_dead_destination_does_not_trigger_failover() {
+        let dead_site = testkit::closed_port().await;
+        let proxy = MockProxy::http(ProxyBehavior::default()).await;
+        let backup = MockProxy::http(ProxyBehavior::default()).await;
+        let router = Router::new();
+        let mut cfg = config(
+            ProxyMode::Fixed,
+            vec![
+                upstream(1, ProxyKind::Http, proxy.port(), None),
+                upstream(2, ProxyKind::Http, backup.port(), None),
+            ],
+        );
+        cfg.failover.backups = vec![2];
+        router.configure(cfg);
+        let gateway = start(&router, Scope::Default);
+        for _ in 0..3 {
+            let (_s, head) = connect(&gateway, &format!("127.0.0.1:{dead_site}")).await;
+            assert!(head.starts_with("HTTP/1.1 502 "), "{head}");
+            assert!(
+                head.contains("X-Velocity-Gateway: target_unreachable"),
+                "{head}"
+            );
+        }
+        assert_eq!(router.status().current, Some(1));
+        assert!(router.status().down.is_empty());
+        assert!(backup.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn rules_route_block_and_bypass() {
+        let echo = testkit::echo_server().await;
+        let proxy = MockProxy::http(ProxyBehavior {
+            map_all_to: Some(echo.port()),
+            ..ProxyBehavior::default()
+        })
+        .await;
+        let router = Router::new();
+        let mut cfg = config(
+            ProxyMode::Direct,
+            vec![upstream(1, ProxyKind::Http, proxy.port(), None)],
+        );
+        let rule = |id, pattern: &str, action, proxy_id| SiteRule {
+            id,
+            position: id,
+            pattern: pattern.into(),
+            action,
+            proxy_id,
+            enabled: true,
+            note: String::new(),
+        };
+        cfg.rules = compile(&[
+            rule(1, "proxied.invalid", RuleAction::Proxy, Some(1)),
+            rule(2, "*.blocked.invalid", RuleAction::Block, None),
+        ]);
+        router.configure(cfg);
+        let gateway = start(&router, Scope::Default);
+
+        // Subdomains of a proxied site go through the proxy ...
+        let (mut stream, head) = connect(&gateway, "ws.api.proxied.invalid:443").await;
+        assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+        echo_ok(&mut stream, b"ruled").await;
+        assert_eq!(proxy.requests()[0].target, "ws.api.proxied.invalid:443");
+        // ... blocked hosts are refused ...
+        let (_s, head) = connect(&gateway, "ads.blocked.invalid:443").await;
+        assert!(head.starts_with("HTTP/1.1 403 "), "{head}");
+        assert!(
+            head.contains("X-Velocity-Gateway: blocked_by_rule"),
+            "{head}"
+        );
+        // ... and everything else follows the mode (direct here).
+        let (mut stream, head) = connect(&gateway, &format!("127.0.0.1:{}", echo.port())).await;
+        assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+        echo_ok(&mut stream, b"direct").await;
+        assert_eq!(proxy.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_pinned_gateway_uses_only_its_proxy() {
+        let echo = testkit::echo_server().await;
+        let default_proxy = MockProxy::http(ProxyBehavior::default()).await;
+        let tab_proxy = MockProxy::socks5(ProxyBehavior {
+            map_all_to: Some(echo.port()),
+            ..ProxyBehavior::default()
+        })
+        .await;
+        let router = Router::new();
+        router.configure(config(
+            ProxyMode::Fixed,
+            vec![
+                upstream(1, ProxyKind::Http, default_proxy.port(), None),
+                upstream(2, ProxyKind::Socks5, tab_proxy.port(), None),
+            ],
+        ));
+        let default_gateway = start(&router, Scope::Default);
+        let tab_gateway = start(&router, Scope::Pinned(2));
+
+        let (mut stream, head) = connect(&tab_gateway, "tab.invalid:443").await;
+        assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+        echo_ok(&mut stream, b"tab").await;
+        let (mut stream, head) =
+            connect(&default_gateway, &format!("127.0.0.1:{}", echo.port())).await;
+        assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+        echo_ok(&mut stream, b"default").await;
+
+        // Each gateway used its own proxy and only that one.
+        assert_eq!(tab_proxy.requests().len(), 1);
+        assert_eq!(tab_proxy.requests()[0].target, "tab.invalid:443");
+        assert_eq!(default_proxy.requests().len(), 1);
+
+        // The tab's proxy dies: its gateway refuses, it never goes direct
+        // and never borrows the default proxy.
+        tab_proxy.stop();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let (_s, head) = connect(&tab_gateway, &format!("127.0.0.1:{}", echo.port())).await;
+        assert!(head.starts_with("HTTP/1.1 502 "), "{head}");
+        assert_eq!(default_proxy.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn rotation_moves_new_connections_and_retires_idle_ones() {
+        let echo = testkit::echo_server().await;
+        let behavior = || ProxyBehavior {
+            map_all_to: Some(echo.port()),
+            ..ProxyBehavior::default()
+        };
+        let first = MockProxy::http(behavior()).await;
+        let second = MockProxy::http(behavior()).await;
+        let router = Router::new();
+        let mut cfg = config(
+            ProxyMode::Rotation,
+            vec![
+                upstream(1, ProxyKind::Http, first.port(), None),
+                upstream(2, ProxyKind::Http, second.port(), None),
+            ],
+        );
+        cfg.selected = None;
+        router.configure(cfg);
+        let gateway = start(&router, Scope::Default);
+        let _reaper = spawn_reaper(router.clone(), Duration::from_millis(300));
+
+        let (mut idle, _) = connect(&gateway, "idle.invalid:443").await;
+        let (mut busy, _) = connect(&gateway, "busy.invalid:443").await;
+        echo_ok(&mut idle, b"a").await;
+        echo_ok(&mut busy, b"b").await;
+        assert_eq!(first.requests().len(), 2);
+
+        assert_eq!(router.rotate(SwitchReason::Manual), Some(2));
+        // The transfer in progress is not interrupted by the rotation ...
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_millis(1200) {
+            echo_ok(&mut busy, b"still going").await;
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+        // ... while the idle connection has been closed in the meantime.
+        let mut probe = [0u8; 1];
+        let closed = tokio::time::timeout(Duration::from_secs(2), idle.read(&mut probe))
+            .await
+            .expect("the idle connection is closed");
+        assert!(matches!(closed, Ok(0) | Err(_)));
+        // New connections use the new proxy.
+        let (mut fresh, head) = connect(&gateway, "fresh.invalid:443").await;
+        assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+        echo_ok(&mut fresh, b"c").await;
+        assert_eq!(second.requests().len(), 1);
+        assert_eq!(second.requests()[0].target, "fresh.invalid:443");
+        // Once the busy connection falls idle it is retired too.
+        let closed = tokio::time::timeout(Duration::from_secs(3), busy.read(&mut probe))
+            .await
+            .expect("retired once idle");
+        assert!(matches!(closed, Ok(0) | Err(_)));
+    }
+
+    #[tokio::test]
+    async fn malformed_and_non_proxy_requests_are_rejected() {
+        let router = Router::new();
+        router.configure(config(ProxyMode::Direct, vec![]));
+        let gateway = start(&router, Scope::Default);
+        for raw in [
+            // Not a proxy request (what a web page could make another
+            // browser send to this port).
+            "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            "GET /secret HTTP/1.1\r\nHost: evil.example\r\n\r\n",
+            "GET https://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n",
+            "GET ftp://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n",
+            "CONNECT example.com HTTP/1.1\r\n\r\n",
+            "CONNECT example.com:0 HTTP/1.1\r\n\r\n",
+            "CONNECT exa mple.com:443 HTTP/1.1\r\n\r\n",
+            "CONNECT example.com:443 HTTP/2\r\n\r\n",
+            "GET http://example.com/ HTTP/1.1\r\nBroken header\r\n\r\n",
+            "GET http://example.com/ HTTP/1.1\r\nX: 1\r\n folded\r\n\r\n",
+            "GET http://example.com/ HTTP/1.1\r\nX: a\rb\r\n\r\n",
+            "G\u{e9}T http://example.com/ HTTP/1.1\r\n\r\n",
+        ] {
+            let (_s, head, _) = request(&gateway, raw).await;
+            assert!(head.starts_with("HTTP/1.1 400 "), "{raw:?} -> {head}");
+        }
+        assert_eq!(router.open_tunnel_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn the_peer_check_can_refuse_clients() {
+        let echo = testkit::echo_server().await;
+        let router = Router::new();
+        router.configure(config(ProxyMode::Direct, vec![]));
+        let mut options = GatewayOptions::new(Scope::Default);
+        options.peer_check = Some(Arc::new(|_peer| false));
+        let gateway =
+            Gateway::serve(Gateway::bind(None).unwrap(), router.clone(), tls(), options).unwrap();
+        let (_s, head) = connect(&gateway, &format!("127.0.0.1:{}", echo.port())).await;
+        assert!(head.starts_with("HTTP/1.1 403 "), "{head}");
+        assert!(head.contains("X-Velocity-Gateway: forbidden_client"));
+    }
+
+    #[tokio::test]
+    async fn slow_clients_are_dropped() {
+        let router = Router::new();
+        router.configure(config(ProxyMode::Direct, vec![]));
+        let mut options = GatewayOptions::new(Scope::Default);
+        options.head_timeout = Duration::from_millis(200);
+        let gateway =
+            Gateway::serve(Gateway::bind(None).unwrap(), router.clone(), tls(), options).unwrap();
+        let mut stream = TcpStream::connect(("127.0.0.1", gateway.port()))
+            .await
+            .unwrap();
+        stream
+            .write_all(b"CONNECT example.com:443 HTTP/1.1\r\n")
+            .await
+            .unwrap();
+        let mut buffer = [0u8; 16];
+        let read = tokio::time::timeout(Duration::from_secs(3), stream.read(&mut buffer))
+            .await
+            .expect("closed after the head timeout");
+        assert!(matches!(read, Ok(0) | Err(_)));
+    }
+
+    #[test]
+    fn bind_prefers_the_requested_port() {
+        let any = Gateway::bind(None).unwrap();
+        let taken = any.local_addr().unwrap().port();
+        assert!(any.local_addr().unwrap().ip().is_loopback());
+        // The port is in use: another one is chosen instead of failing.
+        let other = Gateway::bind(Some(taken)).unwrap();
+        assert_ne!(other.local_addr().unwrap().port(), taken);
+        drop(any);
+        let again = Gateway::bind(Some(taken)).unwrap();
+        assert_eq!(again.local_addr().unwrap().port(), taken);
+    }
+
+    #[test]
+    fn head_parsing() {
+        let head = parse_request_head(
+            b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nX-Test:  padded \r\n\r\n",
+        )
+        .unwrap();
+        assert_eq!((head.method, head.target), ("CONNECT", "example.com:443"));
+        assert_eq!(header_value(&head, "x-test"), Some(&b"padded"[..]));
+        assert_eq!(header_value(&head, "missing"), None);
+
+        assert_eq!(
+            parse_authority("example.com:443"),
+            Some(Target::new("example.com", 443))
+        );
+        assert_eq!(
+            parse_authority("[2001:db8::1]:8443"),
+            Some(Target::new("2001:db8::1", 8443))
+        );
+        assert_eq!(
+            parse_authority("EXAMPLE.com.:80"),
+            Some(Target::new("example.com", 80))
+        );
+        for bad in [
+            "example.com",
+            ":443",
+            "example.com:x",
+            "a b:1",
+            "[::1:443",
+            "ex/ample:443",
+        ] {
+            assert_eq!(parse_authority(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn error_pages_are_inert() {
+        let page = String::from_utf8(error_response(
+            502,
+            "x",
+            "<script>alert(1)</script> & \"quotes\"",
+        ))
+        .unwrap();
+        assert!(!page.contains("<script>"));
+        assert!(page.contains("&lt;script&gt;alert(1)&lt;/script&gt; &amp; &quot;quotes&quot;"));
+        let (head, body) = page.split_once("\r\n\r\n").unwrap();
+        let length: usize = head
+            .lines()
+            .find_map(|line| line.strip_prefix("Content-Length: "))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(length, body.len());
+    }
+
+    #[test]
+    fn response_heads_are_made_closing() {
+        let rewritten = closing_response_head(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\nKeep-Alive: timeout=5\r\nProxy-Authenticate: Basic\r\n\r\n",
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(rewritten).unwrap(),
+            "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n"
+        );
+        assert!(closing_response_head(b"garbage\r\n\r\n").is_none());
+    }
+}

@@ -1,0 +1,1079 @@
+//! Persistence of proxy profiles, routing rules and check history.
+//!
+//! Passwords never reach SQLite in readable form: the `secret` column holds
+//! only what the OS vault returned (DPAPI on Windows), and nothing in this
+//! module logs or returns a password except [`upstream`], which hands it to
+//! the code that opens connections.
+
+use rusqlite::{params, Connection, OptionalExtension, Row};
+
+use super::{
+    model::{CheckResult, PasswordChange, ProxyDraft, ProxyKind, ProxyProfile, Reliability},
+    rules::{Pattern, RuleAction, SiteRule},
+    upstream::{Credentials, Upstream},
+};
+use crate::{
+    security::{Secret, SecretVault, VaultError},
+    storage::{now_ms, Error, Result},
+};
+
+/// Checks kept per proxy.
+pub const CHECK_HISTORY: i64 = 50;
+/// Checks the reliability figure is computed from.
+pub const RELIABILITY_WINDOW: i64 = 20;
+/// Upper bound on stored proxies (a pasted list can be large; the UI and the
+/// rotation pool stay responsive well beyond this).
+pub const MAX_PROXIES: i64 = 20_000;
+pub const MAX_RULES: i64 = 2_000;
+
+const COLUMNS: &str = "id, name, scheme, host, port, username, secret IS NOT NULL, group_name, \
+                       favorite, notes, position, created_at, updated_at, last_check";
+
+fn profile_from(row: &Row<'_>) -> rusqlite::Result<ProxyProfile> {
+    let scheme: String = row.get(2)?;
+    let last_check: Option<String> = row.get(13)?;
+    Ok(ProxyProfile {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        // Unknown schemes cannot be stored through this module; treat a
+        // foreign value as plain HTTP rather than failing the whole list.
+        kind: ProxyKind::parse(&scheme).unwrap_or_default(),
+        host: row.get(3)?,
+        port: row.get::<_, i64>(4)?.clamp(0, 65535) as u16,
+        username: row.get::<_, Option<String>>(5)?.unwrap_or_default(),
+        has_password: row.get(6)?,
+        group: row.get(7)?,
+        favorite: row.get(8)?,
+        notes: row.get(9)?,
+        position: row.get(10)?,
+        created_at: row.get(11)?,
+        updated_at: row.get(12)?,
+        last_check: last_check.and_then(|text| serde_json::from_str(&text).ok()),
+        reliability: Reliability::default(),
+    })
+}
+
+fn fill_reliability(conn: &Connection, profiles: &mut [ProxyProfile]) -> Result<()> {
+    if profiles.is_empty() {
+        return Ok(());
+    }
+    // One pass over the recent checks of every proxy.
+    let mut stmt = conn.prepare_cached(
+        "SELECT proxy_id, SUM(ok), COUNT(*) FROM (
+             SELECT proxy_id,
+                    json_extract(data, '$.ok') AS ok,
+                    ROW_NUMBER() OVER (PARTITION BY proxy_id ORDER BY checked_at DESC, id DESC) AS n
+             FROM proxy_checks
+         ) WHERE n <= ?1 GROUP BY proxy_id",
+    )?;
+    let rows = stmt.query_map([RELIABILITY_WINDOW], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, i64>(2)?,
+        ))
+    })?;
+    let mut by_id = std::collections::HashMap::new();
+    for row in rows {
+        let (id, ok, total) = row?;
+        by_id.insert(
+            id,
+            Reliability {
+                ok: ok.max(0) as u32,
+                total: total.max(0) as u32,
+            },
+        );
+    }
+    for profile in profiles {
+        if let Some(reliability) = by_id.get(&profile.id) {
+            profile.reliability = *reliability;
+        }
+    }
+    Ok(())
+}
+
+/// All proxies in display order.
+pub fn list(conn: &Connection) -> Result<Vec<ProxyProfile>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {COLUMNS} FROM proxies ORDER BY position, id"
+    ))?;
+    let mut profiles = stmt
+        .query_map([], profile_from)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    fill_reliability(conn, &mut profiles)?;
+    Ok(profiles)
+}
+
+pub fn get(conn: &Connection, id: i64) -> Result<Option<ProxyProfile>> {
+    let mut found = conn
+        .prepare_cached(&format!("SELECT {COLUMNS} FROM proxies WHERE id = ?1"))?
+        .query_row([id], profile_from)
+        .optional()?
+        .into_iter()
+        .collect::<Vec<_>>();
+    fill_reliability(conn, &mut found)?;
+    Ok(found.pop())
+}
+
+pub fn count(conn: &Connection) -> Result<i64> {
+    Ok(conn.query_row("SELECT COUNT(*) FROM proxies", [], |row| row.get(0))?)
+}
+
+fn vault_error(err: VaultError) -> Error {
+    Error::Invalid(err.to_string())
+}
+
+fn protect(vault: &dyn SecretVault, password: &PasswordChange) -> Result<Option<Vec<u8>>> {
+    match password {
+        PasswordChange::Set(secret) => vault.protect(secret).map(Some).map_err(vault_error),
+        PasswordChange::Keep | PasswordChange::Clear => Ok(None),
+    }
+}
+
+fn next_position(conn: &Connection) -> Result<i64> {
+    Ok(conn.query_row(
+        "SELECT COALESCE(MAX(position), 0) + 1 FROM proxies",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
+/// Is there already a proxy with this kind, address and user name?
+pub fn find_identity(
+    conn: &Connection,
+    kind: ProxyKind,
+    host: &str,
+    port: u16,
+    username: &str,
+) -> Result<Option<i64>> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT id FROM proxies
+             WHERE scheme = ?1 AND host = ?2 AND port = ?3 AND COALESCE(username, '') = ?4
+             LIMIT 1",
+        )?
+        .query_row(params![kind.as_str(), host, port, username], |row| {
+            row.get(0)
+        })
+        .optional()?)
+}
+
+/// Stores a new proxy and returns its id.
+pub fn insert(conn: &Connection, vault: &dyn SecretVault, draft: &ProxyDraft) -> Result<i64> {
+    if count(conn)? >= MAX_PROXIES {
+        return Err(Error::Invalid(format!(
+            "the proxy list is full ({MAX_PROXIES} entries)"
+        )));
+    }
+    let secret = protect(vault, &draft.password)?;
+    let now = now_ms();
+    conn.prepare_cached(
+        "INSERT INTO proxies (name, scheme, host, port, username, secret, group_name, favorite,
+                              notes, position, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
+    )?
+    .execute(params![
+        draft.name,
+        draft.kind.as_str(),
+        draft.host,
+        draft.port,
+        (!draft.username.is_empty()).then_some(&draft.username),
+        secret,
+        draft.group,
+        draft.favorite,
+        draft.notes,
+        next_position(conn)?,
+        now,
+    ])?;
+    Ok(conn.last_insert_rowid())
+}
+
+/// Updates a proxy. Returns false if it does not exist.
+pub fn update(
+    conn: &Connection,
+    vault: &dyn SecretVault,
+    id: i64,
+    draft: &ProxyDraft,
+) -> Result<bool> {
+    let secret = protect(vault, &draft.password)?;
+    let username = (!draft.username.is_empty()).then_some(&draft.username);
+    let changed = conn
+        .prepare_cached(
+            "UPDATE proxies SET name = ?2, scheme = ?3, host = ?4, port = ?5, username = ?6,
+                                group_name = ?7, favorite = ?8, notes = ?9, updated_at = ?10
+             WHERE id = ?1",
+        )?
+        .execute(params![
+            id,
+            draft.name,
+            draft.kind.as_str(),
+            draft.host,
+            draft.port,
+            username,
+            draft.group,
+            draft.favorite,
+            draft.notes,
+            now_ms(),
+        ])?;
+    if changed == 0 {
+        return Ok(false);
+    }
+    match &draft.password {
+        PasswordChange::Keep => {
+            // A password without a user name is meaningless; drop it with
+            // the name.
+            if username.is_none() {
+                conn.execute("UPDATE proxies SET secret = NULL WHERE id = ?1", [id])?;
+            }
+        }
+        PasswordChange::Clear => {
+            conn.execute("UPDATE proxies SET secret = NULL WHERE id = ?1", [id])?;
+        }
+        PasswordChange::Set(_) => {
+            conn.execute(
+                "UPDATE proxies SET secret = ?2 WHERE id = ?1",
+                params![id, secret],
+            )?;
+        }
+    }
+    Ok(true)
+}
+
+fn id_list(ids: &[i64]) -> String {
+    // Integers only: safe to splice into SQL.
+    ids.iter()
+        .map(|id| id.to_string())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Deletes proxies (their check history and rules that use them go with
+/// them). Returns how many existed.
+pub fn delete(conn: &Connection, ids: &[i64]) -> Result<usize> {
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    Ok(conn.execute(
+        &format!("DELETE FROM proxies WHERE id IN ({})", id_list(ids)),
+        [],
+    )?)
+}
+
+pub fn set_favorite(conn: &Connection, ids: &[i64], favorite: bool) -> Result<usize> {
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    Ok(conn.execute(
+        &format!(
+            "UPDATE proxies SET favorite = ?1, updated_at = ?2 WHERE id IN ({})",
+            id_list(ids)
+        ),
+        params![favorite, now_ms()],
+    )?)
+}
+
+pub fn set_group(conn: &Connection, ids: &[i64], group: &str) -> Result<usize> {
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    let group: String = group.trim().chars().take(super::model::MAX_GROUP).collect();
+    Ok(conn.execute(
+        &format!(
+            "UPDATE proxies SET group_name = ?1, updated_at = ?2 WHERE id IN ({})",
+            id_list(ids)
+        ),
+        params![group, now_ms()],
+    )?)
+}
+
+/// Names of the groups in use, sorted.
+pub fn groups(conn: &Connection) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT DISTINCT group_name FROM proxies WHERE group_name <> '' ORDER BY group_name COLLATE NOCASE",
+    )?;
+    let names = stmt
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
+    Ok(names)
+}
+
+/// Moves a proxy to `index` in the display order.
+pub fn move_to(conn: &mut Connection, id: i64, index: usize) -> Result<()> {
+    let tx = conn.transaction()?;
+    let mut ids: Vec<i64> = tx
+        .prepare("SELECT id FROM proxies ORDER BY position, id")?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let Some(from) = ids.iter().position(|candidate| *candidate == id) else {
+        return Ok(());
+    };
+    ids.remove(from);
+    ids.insert(index.min(ids.len()), id);
+    {
+        let mut stmt = tx.prepare("UPDATE proxies SET position = ?2 WHERE id = ?1")?;
+        for (position, id) in ids.iter().enumerate() {
+            stmt.execute(params![id, position as i64 + 1])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Result of storing an imported list.
+#[derive(Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct ImportOutcome {
+    pub added: usize,
+    /// Entries that already existed (same kind, address and user name).
+    pub existing: usize,
+    /// Ids of the added proxies.
+    pub ids: Vec<i64>,
+}
+
+/// Stores validated drafts in one transaction, skipping proxies that exist.
+pub fn import(
+    conn: &mut Connection,
+    vault: &dyn SecretVault,
+    drafts: &[ProxyDraft],
+) -> Result<ImportOutcome> {
+    let tx = conn.transaction()?;
+    let mut outcome = ImportOutcome::default();
+    for draft in drafts {
+        if find_identity(&tx, draft.kind, &draft.host, draft.port, &draft.username)?.is_some() {
+            outcome.existing += 1;
+            continue;
+        }
+        outcome.ids.push(insert(&tx, vault, draft)?);
+        outcome.added += 1;
+    }
+    tx.commit()?;
+    Ok(outcome)
+}
+
+/// Why a stored proxy cannot be used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unusable {
+    /// The stored password cannot be decrypted here (another Windows user or
+    /// another machine); it has to be entered again.
+    SecretUnavailable,
+}
+
+fn upstream_from(
+    vault: &dyn SecretVault,
+    profile: &ProxyProfile,
+    secret: Option<Vec<u8>>,
+) -> std::result::Result<Upstream, Unusable> {
+    let credentials = if profile.username.is_empty() {
+        None
+    } else {
+        let password = match secret {
+            Some(blob) => vault
+                .unprotect(&blob)
+                .map_err(|_| Unusable::SecretUnavailable)?,
+            None => Secret::default(),
+        };
+        Some(Credentials {
+            username: profile.username.clone(),
+            password,
+        })
+    };
+    Ok(Upstream {
+        id: profile.id,
+        name: profile.name.clone(),
+        kind: profile.kind,
+        host: profile.host.clone(),
+        port: profile.port,
+        credentials,
+    })
+}
+
+/// Everything needed to connect through proxy `id`, including its password.
+pub fn upstream(
+    conn: &Connection,
+    vault: &dyn SecretVault,
+    id: i64,
+) -> Result<Option<std::result::Result<Upstream, Unusable>>> {
+    let Some(profile) = get(conn, id)? else {
+        return Ok(None);
+    };
+    let secret: Option<Vec<u8>> =
+        conn.query_row("SELECT secret FROM proxies WHERE id = ?1", [id], |row| {
+            row.get(0)
+        })?;
+    Ok(Some(upstream_from(vault, &profile, secret)))
+}
+
+/// All proxies ready for use, with the ones whose password cannot be read.
+pub fn upstreams(
+    conn: &Connection,
+    vault: &dyn SecretVault,
+) -> Result<Vec<(ProxyProfile, std::result::Result<Upstream, Unusable>)>> {
+    let profiles = list(conn)?;
+    let mut secrets = std::collections::HashMap::new();
+    {
+        let mut stmt =
+            conn.prepare_cached("SELECT id, secret FROM proxies WHERE secret IS NOT NULL")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })?;
+        for row in rows {
+            let (id, blob) = row?;
+            secrets.insert(id, blob);
+        }
+    }
+    Ok(profiles
+        .into_iter()
+        .map(|profile| {
+            let usable = upstream_from(vault, &profile, secrets.remove(&profile.id));
+            (profile, usable)
+        })
+        .collect())
+}
+
+/// Stores the result of a check and trims the history.
+pub fn record_check(conn: &Connection, id: i64, result: &CheckResult) -> Result<()> {
+    let data = serde_json::to_string(result).map_err(|err| Error::Invalid(err.to_string()))?;
+    let updated = conn
+        .prepare_cached("UPDATE proxies SET last_check = ?2 WHERE id = ?1")?
+        .execute(params![id, data])?;
+    if updated == 0 {
+        // The proxy was deleted while it was being checked.
+        return Ok(());
+    }
+    conn.prepare_cached(
+        "INSERT INTO proxy_checks (proxy_id, checked_at, data) VALUES (?1, ?2, ?3)",
+    )?
+    .execute(params![id, result.checked_at, data])?;
+    conn.prepare_cached(
+        "DELETE FROM proxy_checks WHERE proxy_id = ?1 AND id NOT IN (
+             SELECT id FROM proxy_checks WHERE proxy_id = ?1
+             ORDER BY checked_at DESC, id DESC LIMIT ?2)",
+    )?
+    .execute(params![id, CHECK_HISTORY])?;
+    Ok(())
+}
+
+/// Recent checks of a proxy, newest first.
+pub fn checks(conn: &Connection, id: i64, limit: i64) -> Result<Vec<CheckResult>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT data FROM proxy_checks WHERE proxy_id = ?1
+         ORDER BY checked_at DESC, id DESC LIMIT ?2",
+    )?;
+    let rows = stmt.query_map(params![id, limit.clamp(1, CHECK_HISTORY)], |row| {
+        row.get::<_, String>(0)
+    })?;
+    let mut results = Vec::new();
+    for row in rows {
+        if let Ok(result) = serde_json::from_str(&row?) {
+            results.push(result);
+        }
+    }
+    Ok(results)
+}
+
+// ------------------------------------------------------------------ rules --
+
+fn rule_from(row: &Row<'_>) -> rusqlite::Result<SiteRule> {
+    let action: String = row.get(3)?;
+    Ok(SiteRule {
+        id: row.get(0)?,
+        position: row.get(1)?,
+        pattern: row.get(2)?,
+        action: RuleAction::parse(&action).unwrap_or(RuleAction::Block),
+        proxy_id: row.get(4)?,
+        enabled: row.get(5)?,
+        note: row.get(6)?,
+    })
+}
+
+/// Rules in evaluation order.
+pub fn list_rules(conn: &Connection) -> Result<Vec<SiteRule>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, position, pattern, action, proxy_id, enabled, note
+         FROM proxy_rules ORDER BY position, id",
+    )?;
+    let rules = stmt
+        .query_map([], rule_from)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rules)
+}
+
+/// Input for creating or changing a rule.
+#[derive(serde::Deserialize, Clone, Debug)]
+pub struct RuleInput {
+    pub pattern: String,
+    pub action: RuleAction,
+    #[serde(default)]
+    pub proxy_id: Option<i64>,
+    #[serde(default = "enabled_by_default")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub note: String,
+}
+
+fn enabled_by_default() -> bool {
+    true
+}
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum RuleError {
+    #[error("{0}")]
+    Pattern(#[from] super::rules::PatternError),
+    #[error("choose the proxy this rule should use")]
+    MissingProxy,
+    #[error("the chosen proxy does not exist")]
+    UnknownProxy,
+    #[error("there are too many rules")]
+    TooMany,
+}
+
+impl RuleError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            RuleError::Pattern(_) => "bad_pattern",
+            RuleError::MissingProxy => "missing_proxy",
+            RuleError::UnknownProxy => "unknown_proxy",
+            RuleError::TooMany => "too_many",
+        }
+    }
+}
+
+/// A validated rule: canonical pattern text, a proxy only where the action
+/// uses one, and a cleaned note.
+type ValidRule = (String, Option<i64>, String);
+
+fn validate_rule(
+    conn: &Connection,
+    input: &RuleInput,
+) -> Result<std::result::Result<ValidRule, RuleError>> {
+    let pattern = match Pattern::parse(&input.pattern) {
+        Ok(pattern) => pattern.canonical(),
+        Err(err) => return Ok(Err(err.into())),
+    };
+    let proxy_id = match input.action {
+        RuleAction::Proxy => match input.proxy_id {
+            None => return Ok(Err(RuleError::MissingProxy)),
+            Some(id) => {
+                let exists: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM proxies WHERE id = ?1)",
+                    [id],
+                    |row| row.get(0),
+                )?;
+                if !exists {
+                    return Ok(Err(RuleError::UnknownProxy));
+                }
+                Some(id)
+            }
+        },
+        RuleAction::Direct | RuleAction::Block => None,
+    };
+    let note: String = input
+        .note
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(200)
+        .collect();
+    Ok(Ok((pattern, proxy_id, note)))
+}
+
+pub fn insert_rule(
+    conn: &Connection,
+    input: &RuleInput,
+) -> Result<std::result::Result<i64, RuleError>> {
+    let total: i64 = conn.query_row("SELECT COUNT(*) FROM proxy_rules", [], |row| row.get(0))?;
+    if total >= MAX_RULES {
+        return Ok(Err(RuleError::TooMany));
+    }
+    let (pattern, proxy_id, note) = match validate_rule(conn, input)? {
+        Ok(valid) => valid,
+        Err(err) => return Ok(Err(err)),
+    };
+    let position: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(position), 0) + 1 FROM proxy_rules",
+        [],
+        |row| row.get(0),
+    )?;
+    conn.prepare_cached(
+        "INSERT INTO proxy_rules (position, pattern, action, proxy_id, enabled, note)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    )?
+    .execute(params![
+        position,
+        pattern,
+        input.action.as_str(),
+        proxy_id,
+        input.enabled,
+        note
+    ])?;
+    Ok(Ok(conn.last_insert_rowid()))
+}
+
+/// Returns `Ok(false)` if the rule does not exist.
+pub fn update_rule(
+    conn: &Connection,
+    id: i64,
+    input: &RuleInput,
+) -> Result<std::result::Result<bool, RuleError>> {
+    let (pattern, proxy_id, note) = match validate_rule(conn, input)? {
+        Ok(valid) => valid,
+        Err(err) => return Ok(Err(err)),
+    };
+    let changed = conn
+        .prepare_cached(
+            "UPDATE proxy_rules SET pattern = ?2, action = ?3, proxy_id = ?4, enabled = ?5, note = ?6
+             WHERE id = ?1",
+        )?
+        .execute(params![
+            id,
+            pattern,
+            input.action.as_str(),
+            proxy_id,
+            input.enabled,
+            note
+        ])?;
+    Ok(Ok(changed > 0))
+}
+
+pub fn delete_rule(conn: &Connection, id: i64) -> Result<bool> {
+    Ok(conn.execute("DELETE FROM proxy_rules WHERE id = ?1", [id])? > 0)
+}
+
+/// Moves a rule to `index` in the evaluation order.
+pub fn move_rule(conn: &mut Connection, id: i64, index: usize) -> Result<()> {
+    let tx = conn.transaction()?;
+    let mut ids: Vec<i64> = tx
+        .prepare("SELECT id FROM proxy_rules ORDER BY position, id")?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let Some(from) = ids.iter().position(|candidate| *candidate == id) else {
+        return Ok(());
+    };
+    ids.remove(from);
+    ids.insert(index.min(ids.len()), id);
+    {
+        let mut stmt = tx.prepare("UPDATE proxy_rules SET position = ?2 WHERE id = ?1")?;
+        for (position, id) in ids.iter().enumerate() {
+            stmt.execute(params![id, position as i64 + 1])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        proxy::model::{CheckStatus, ProxyInput},
+        security::vault::MemoryVault,
+        storage::{open_memory_connection, PROFILE_SCHEMA},
+    };
+
+    fn db() -> Connection {
+        open_memory_connection(&PROFILE_SCHEMA).unwrap()
+    }
+
+    fn draft(host: &str, port: u32, user: &str, password: Option<&str>) -> ProxyDraft {
+        ProxyInput {
+            kind: Some(ProxyKind::Socks5),
+            host: host.into(),
+            port,
+            username: user.into(),
+            password: password.map(str::to_string),
+            ..ProxyInput::default()
+        }
+        .validate()
+        .unwrap()
+    }
+
+    fn check(ok: bool, at: i64) -> CheckResult {
+        CheckResult {
+            checked_at: at,
+            ok,
+            status: if ok {
+                CheckStatus::Ok
+            } else {
+                CheckStatus::Timeout
+            },
+            connect_ms: ok.then_some(40),
+            tunnel_ms: ok.then_some(90),
+            latency_ms: ok.then_some(120),
+            total_ms: 300,
+            external_ip: ok.then(|| "203.0.113.9".to_string()),
+            country: ok.then(|| "NL".to_string()),
+            source: ok.then(|| "check.example".to_string()),
+            error: (!ok).then(|| "no answer".to_string()),
+        }
+    }
+
+    #[test]
+    fn insert_list_get() {
+        let conn = db();
+        let vault = MemoryVault::new();
+        let a = insert(
+            &conn,
+            &vault,
+            &draft("a.example", 1080, "alice", Some("pw")),
+        )
+        .unwrap();
+        let b = insert(&conn, &vault, &draft("b.example", 1081, "", None)).unwrap();
+        let all = list(&conn).unwrap();
+        assert_eq!(all.iter().map(|p| p.id).collect::<Vec<_>>(), vec![a, b]);
+        assert_eq!(all[0].name, "a.example:1080");
+        assert!(all[0].has_password);
+        assert_eq!(all[0].username, "alice");
+        assert!(!all[1].has_password);
+        assert_eq!(all[1].username, "");
+        assert_eq!(get(&conn, b).unwrap().unwrap().host, "b.example");
+        assert!(get(&conn, 999).unwrap().is_none());
+        assert_eq!(count(&conn).unwrap(), 2);
+    }
+
+    #[test]
+    fn password_is_not_stored_in_readable_form() {
+        let conn = db();
+        let vault = MemoryVault::new();
+        let password = "Tr0ub4dor&3-unique-marker";
+        let id = insert(
+            &conn,
+            &vault,
+            &draft("a.example", 1080, "alice", Some(password)),
+        )
+        .unwrap();
+
+        // Nothing in any column of any table contains the password.
+        let blob: Vec<u8> = conn
+            .query_row("SELECT secret FROM proxies WHERE id = ?1", [id], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert!(!blob
+            .windows(password.len())
+            .any(|window| window == password.as_bytes()));
+        let dump: String = conn
+            .query_row(
+                "SELECT name || scheme || host || COALESCE(username, '') || notes || group_name
+                 FROM proxies WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!dump.contains(password));
+        // The UI-facing profile never carries it either.
+        let profile = get(&conn, id).unwrap().unwrap();
+        assert!(!serde_json::to_string(&profile).unwrap().contains(password));
+        // It is recoverable only through the vault.
+        let up = upstream(&conn, &vault, id).unwrap().unwrap().unwrap();
+        assert_eq!(up.credentials.unwrap().password.expose(), password);
+    }
+
+    #[test]
+    fn update_keeps_clears_and_replaces_the_password() {
+        let conn = db();
+        let vault = MemoryVault::new();
+        let id = insert(
+            &conn,
+            &vault,
+            &draft("a.example", 1080, "alice", Some("one")),
+        )
+        .unwrap();
+        let password = |conn: &Connection| {
+            upstream(conn, &vault, id)
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .credentials
+                .map(|c| c.password.expose().to_string())
+        };
+
+        // Keep: editing other fields leaves the password alone.
+        let mut keep = draft("renamed.example", 1085, "alice", None);
+        keep.name = "Renamed".into();
+        assert!(update(&conn, &vault, id, &keep).unwrap());
+        assert_eq!(password(&conn).as_deref(), Some("one"));
+        let profile = get(&conn, id).unwrap().unwrap();
+        assert_eq!((profile.name.as_str(), profile.port), ("Renamed", 1085));
+
+        // Set.
+        assert!(update(
+            &conn,
+            &vault,
+            id,
+            &draft("renamed.example", 1085, "alice", Some("two"))
+        )
+        .unwrap());
+        assert_eq!(password(&conn).as_deref(), Some("two"));
+
+        // Clear.
+        assert!(update(
+            &conn,
+            &vault,
+            id,
+            &draft("renamed.example", 1085, "alice", Some(""))
+        )
+        .unwrap());
+        assert_eq!(password(&conn).as_deref(), Some(""));
+        assert!(!get(&conn, id).unwrap().unwrap().has_password);
+
+        // Removing the user name removes the password with it.
+        assert!(update(
+            &conn,
+            &vault,
+            id,
+            &draft("renamed.example", 1085, "alice", Some("three"))
+        )
+        .unwrap());
+        assert!(update(&conn, &vault, id, &draft("renamed.example", 1085, "", None)).unwrap());
+        assert!(!get(&conn, id).unwrap().unwrap().has_password);
+        assert_eq!(password(&conn), None);
+
+        assert!(!update(&conn, &vault, 999, &keep).unwrap());
+    }
+
+    #[test]
+    fn a_password_from_another_vault_is_reported_not_guessed() {
+        let conn = db();
+        let id = insert(
+            &conn,
+            &MemoryVault::new(),
+            &draft("a.example", 1080, "alice", Some("pw")),
+        )
+        .unwrap();
+        // A different vault instance stands for another user or machine.
+        let other = MemoryVault::new();
+        assert_eq!(
+            upstream(&conn, &other, id).unwrap().unwrap(),
+            Err(Unusable::SecretUnavailable)
+        );
+        let all = upstreams(&conn, &other).unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].1, Err(Unusable::SecretUnavailable));
+    }
+
+    #[test]
+    fn delete_favorite_group_and_order() {
+        let mut conn = db();
+        let vault = MemoryVault::new();
+        let ids: Vec<i64> = (0..4)
+            .map(|i| {
+                insert(
+                    &conn,
+                    &vault,
+                    &draft(&format!("h{i}.example"), 1080, "", None),
+                )
+                .unwrap()
+            })
+            .collect();
+        assert_eq!(set_favorite(&conn, &ids[..2], true).unwrap(), 2);
+        assert_eq!(set_group(&conn, &ids[1..3], " EU ").unwrap(), 2);
+        let all = list(&conn).unwrap();
+        assert_eq!(
+            all.iter().map(|p| p.favorite).collect::<Vec<_>>(),
+            vec![true, true, false, false]
+        );
+        assert_eq!(
+            all.iter().map(|p| p.group.as_str()).collect::<Vec<_>>(),
+            vec!["", "EU", "EU", ""]
+        );
+        assert_eq!(groups(&conn).unwrap(), vec!["EU"]);
+
+        move_to(&mut conn, ids[3], 0).unwrap();
+        move_to(&mut conn, ids[0], 99).unwrap();
+        assert_eq!(
+            list(&conn)
+                .unwrap()
+                .iter()
+                .map(|p| p.id)
+                .collect::<Vec<_>>(),
+            vec![ids[3], ids[1], ids[2], ids[0]]
+        );
+
+        assert_eq!(delete(&conn, &[ids[1], ids[2], 999]).unwrap(), 2);
+        assert_eq!(count(&conn).unwrap(), 2);
+        assert_eq!(delete(&conn, &[]).unwrap(), 0);
+    }
+
+    #[test]
+    fn import_skips_existing_proxies() {
+        let mut conn = db();
+        let vault = MemoryVault::new();
+        insert(
+            &conn,
+            &vault,
+            &draft("a.example", 1080, "alice", Some("pw")),
+        )
+        .unwrap();
+        let drafts = vec![
+            draft("a.example", 1080, "alice", Some("other")),
+            draft("a.example", 1080, "bob", Some("pw")),
+            draft("b.example", 1080, "", None),
+        ];
+        let outcome = import(&mut conn, &vault, &drafts).unwrap();
+        assert_eq!((outcome.added, outcome.existing), (2, 1));
+        assert_eq!(outcome.ids.len(), 2);
+        assert_eq!(count(&conn).unwrap(), 3);
+        // Importing the same list again adds nothing.
+        let again = import(&mut conn, &vault, &drafts).unwrap();
+        assert_eq!((again.added, again.existing), (0, 3));
+    }
+
+    #[test]
+    fn checks_history_and_reliability() {
+        let conn = db();
+        let vault = MemoryVault::new();
+        let id = insert(&conn, &vault, &draft("a.example", 1080, "", None)).unwrap();
+        let other = insert(&conn, &vault, &draft("b.example", 1080, "", None)).unwrap();
+        assert_eq!(get(&conn, id).unwrap().unwrap().reliability.percent(), None);
+
+        // 30 checks: every fourth fails. Only the last 20 count.
+        for i in 0..30 {
+            record_check(&conn, id, &check(i % 4 != 0, 1_000 + i)).unwrap();
+        }
+        let profile = get(&conn, id).unwrap().unwrap();
+        assert_eq!(profile.reliability, Reliability { ok: 15, total: 20 });
+        assert_eq!(profile.last_check.as_ref().unwrap().checked_at, 1_029);
+        assert!(profile.last_check.unwrap().ok);
+        // The other proxy is unaffected.
+        assert_eq!(get(&conn, other).unwrap().unwrap().reliability.total, 0);
+
+        let history = checks(&conn, id, 5).unwrap();
+        assert_eq!(
+            history.iter().map(|c| c.checked_at).collect::<Vec<_>>(),
+            vec![1_029, 1_028, 1_027, 1_026, 1_025]
+        );
+
+        // History is bounded.
+        for i in 30..120 {
+            record_check(&conn, id, &check(true, 1_000 + i)).unwrap();
+        }
+        let stored: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM proxy_checks WHERE proxy_id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, CHECK_HISTORY);
+
+        // Deleting the proxy removes its history; a late result is ignored.
+        delete(&conn, &[id]).unwrap();
+        record_check(&conn, id, &check(true, 9_999)).unwrap();
+        let stored: i64 = conn
+            .query_row("SELECT COUNT(*) FROM proxy_checks", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(stored, 0);
+    }
+
+    fn rule(pattern: &str, action: RuleAction, proxy_id: Option<i64>) -> RuleInput {
+        RuleInput {
+            pattern: pattern.into(),
+            action,
+            proxy_id,
+            enabled: true,
+            note: String::new(),
+        }
+    }
+
+    #[test]
+    fn rules_crud_and_validation() {
+        let mut conn = db();
+        let vault = MemoryVault::new();
+        let proxy = insert(&conn, &vault, &draft("a.example", 1080, "", None)).unwrap();
+
+        let first = insert_rule(
+            &conn,
+            &rule("HTTPS://Example.com/x", RuleAction::Proxy, Some(proxy)),
+        )
+        .unwrap()
+        .unwrap();
+        let second = insert_rule(
+            &conn,
+            &rule("192.168.1.9/16", RuleAction::Direct, Some(proxy)),
+        )
+        .unwrap()
+        .unwrap();
+        let third = insert_rule(&conn, &rule("*.ads.example", RuleAction::Block, None))
+            .unwrap()
+            .unwrap();
+        let rules = list_rules(&conn).unwrap();
+        // Patterns are stored in canonical form; a proxy is kept only where
+        // the action uses it.
+        assert_eq!(
+            rules
+                .iter()
+                .map(|r| (r.pattern.as_str(), r.action, r.proxy_id))
+                .collect::<Vec<_>>(),
+            vec![
+                ("example.com", RuleAction::Proxy, Some(proxy)),
+                ("192.168.0.0/16", RuleAction::Direct, None),
+                ("*.ads.example", RuleAction::Block, None),
+            ]
+        );
+
+        assert_eq!(
+            insert_rule(&conn, &rule("not a host", RuleAction::Direct, None)).unwrap(),
+            Err(RuleError::Pattern(
+                super::super::rules::PatternError::Invalid("not a host".into())
+            ))
+        );
+        assert_eq!(
+            insert_rule(&conn, &rule("example.org", RuleAction::Proxy, None)).unwrap(),
+            Err(RuleError::MissingProxy)
+        );
+        assert_eq!(
+            insert_rule(&conn, &rule("example.org", RuleAction::Proxy, Some(777))).unwrap(),
+            Err(RuleError::UnknownProxy)
+        );
+
+        move_rule(&mut conn, third, 0).unwrap();
+        assert_eq!(
+            list_rules(&conn)
+                .unwrap()
+                .iter()
+                .map(|r| r.id)
+                .collect::<Vec<_>>(),
+            vec![third, first, second]
+        );
+
+        let mut changed = rule("example.net", RuleAction::Block, None);
+        changed.enabled = false;
+        changed.note = "  noisy\n ".into();
+        assert_eq!(update_rule(&conn, first, &changed).unwrap(), Ok(true));
+        let updated = list_rules(&conn)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == first)
+            .unwrap();
+        assert_eq!(
+            (
+                updated.pattern.as_str(),
+                updated.enabled,
+                updated.note.as_str()
+            ),
+            ("example.net", false, "noisy")
+        );
+        assert_eq!(update_rule(&conn, 999, &changed).unwrap(), Ok(false));
+
+        assert!(delete_rule(&conn, second).unwrap());
+        assert!(!delete_rule(&conn, second).unwrap());
+    }
+
+    #[test]
+    fn deleting_a_proxy_removes_the_rules_that_use_it() {
+        let conn = db();
+        let vault = MemoryVault::new();
+        let proxy = insert(&conn, &vault, &draft("a.example", 1080, "", None)).unwrap();
+        insert_rule(&conn, &rule("example.com", RuleAction::Proxy, Some(proxy)))
+            .unwrap()
+            .unwrap();
+        insert_rule(&conn, &rule("example.org", RuleAction::Direct, None))
+            .unwrap()
+            .unwrap();
+        delete(&conn, &[proxy]).unwrap();
+        let rules = list_rules(&conn).unwrap();
+        // A rule must never silently change meaning (e.g. fall back to a
+        // direct connection) because its proxy is gone.
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].pattern, "example.org");
+    }
+}

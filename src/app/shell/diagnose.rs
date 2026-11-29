@@ -8,8 +8,12 @@
 //! The report goes to `diagnose.json` in the data folder (and to the log).
 //! `VELOCITY_DIAGNOSE_MODE` selects variants, combined with dashes:
 //! `child` (child WebView as the browser uses), `hidden` (window shown only
-//! after the WebView exists), `inloop` (WebView created from inside the event
-//! loop instead of before it starts).
+//! after the WebView exists), `inloop` (WebView created on the first loop
+//! iteration instead of before the loop starts), and `second-user` /
+//! `second-timer` / `second-cleared`, which create a second WebView once the
+//! first page has loaded - from a user event, from a timer wake-up, or from
+//! `MainEventsCleared`. The last one is how it was found that WebViews must
+//! not be created in `MainEventsCleared` on Windows.
 
 use std::{path::Path, time::Duration};
 
@@ -88,30 +92,163 @@ fn probe(mode: &str, root: &Path, facts: Value) -> i32 {
     use tao::{
         dpi::LogicalSize,
         event::{Event, StartCause, WindowEvent},
-        event_loop::{ControlFlow, EventLoopBuilder},
-        window::WindowBuilder,
+        event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy},
+        window::{Window, WindowBuilder},
     };
-    use wry::{PageLoadEvent, WebView, WebViewBuilder, WebViewBuilderExtWindows};
+    use wry::{
+        PageLoadEvent, WebView, WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows,
+    };
 
     enum ProbeEvent {
-        Loaded,
+        /// The page of view `0` (first) or `1` (second) finished loading.
+        Loaded(u8),
+        CreateSecond,
     }
 
-    let child = mode.contains("child");
+    /// Where the second WebView is created, once the first page has loaded.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Second {
+        None,
+        /// In the handler of a user event.
+        User,
+        /// On a timer wake-up (`NewEvents`).
+        Timer,
+        /// In `MainEventsCleared`.
+        Cleared,
+    }
+
+    struct Probe {
+        root: std::path::PathBuf,
+        facts: Value,
+        child: bool,
+        proxy: EventLoopProxy<ProbeEvent>,
+        views: Vec<WebView>,
+        environment_ms: u64,
+        first_ms: u64,
+        second_ms: Option<u64>,
+        started: Instant,
+    }
+
+    impl Probe {
+        fn fail(&self, error: String) -> i32 {
+            watchdog::disarm();
+            write_report(
+                &self.root,
+                &json!({ "ok": false, "error": error, "stages": stages(), "facts": self.facts }),
+            );
+            3
+        }
+
+        fn page(&self, index: u8) -> WebViewBuilder<'static> {
+            let loaded = self.proxy.clone();
+            WebViewBuilder::new()
+                .with_html("<!doctype html><title>probe</title><h1>Velocity diagnose</h1>")
+                .with_on_page_load_handler(move |event, _url| {
+                    if matches!(event, PageLoadEvent::Finished) {
+                        let _ = loaded.send_event(ProbeEvent::Loaded(index));
+                    }
+                })
+        }
+
+        fn bounds(y: f64) -> wry::Rect {
+            wry::Rect {
+                position: wry::dpi::LogicalPosition::new(0.0, y).into(),
+                size: wry::dpi::LogicalSize::new(800.0, 300.0).into(),
+            }
+        }
+
+        fn create_first(&mut self, window: &Window) -> Result<(), String> {
+            watchdog::stage("probe_environment");
+            let started = Instant::now();
+            let data_dir = self.root.join("probe-webview");
+            let _ = std::fs::create_dir_all(&data_dir);
+            let environment = crate::webview::win::create_environment(
+                &data_dir,
+                "--disable-features=msWebOOUI,msPdfOOUI",
+                Duration::from_secs(40),
+            )?;
+            self.environment_ms = started.elapsed().as_millis() as u64;
+            watchdog::stage("probe_webview");
+            let started = Instant::now();
+            let builder = self.page(0).with_environment(environment);
+            let webview = if self.child {
+                builder
+                    .with_bounds(Self::bounds(0.0))
+                    .build_as_child(window)
+            } else {
+                builder.build(window)
+            }
+            .map_err(|err| format!("cannot create a WebView: {err}"))?;
+            self.first_ms = started.elapsed().as_millis() as u64;
+            self.views.push(webview);
+            watchdog::stage("probe_page_load");
+            Ok(())
+        }
+
+        fn create_second(&mut self, window: &Window, stage: &'static str) -> Result<(), String> {
+            watchdog::stage(stage);
+            let started = Instant::now();
+            let environment = self
+                .views
+                .first()
+                .map(|view| view.environment())
+                .ok_or("no first WebView")?;
+            let webview = self
+                .page(1)
+                .with_environment(environment)
+                .with_bounds(Self::bounds(300.0))
+                .build_as_child(window)
+                .map_err(|err| format!("cannot create the second WebView: {err}"))?;
+            self.second_ms = Some(started.elapsed().as_millis() as u64);
+            self.views.push(webview);
+            watchdog::stage("probe_second_page_load");
+            Ok(())
+        }
+
+        fn finish(&self) -> i32 {
+            watchdog::stage("probe_done");
+            watchdog::disarm();
+            write_report(
+                &self.root,
+                &json!({
+                    "ok": true,
+                    "environment_ms": self.environment_ms,
+                    "webview_ms": self.first_ms,
+                    "second_webview_ms": self.second_ms,
+                    "total_ms": self.started.elapsed().as_millis() as u64,
+                    "stages": stages(),
+                    "facts": self.facts,
+                }),
+            );
+            0
+        }
+    }
+
     let hidden = mode.contains("hidden");
     let in_loop = mode.contains("inloop");
-    let fail = |root: &Path, facts: &Value, error: String| {
-        watchdog::disarm();
-        write_report(
-            root,
-            &json!({ "ok": false, "error": error, "stages": stages(), "facts": facts }),
-        );
-        3
+    let second = if mode.contains("second-user") {
+        Second::User
+    } else if mode.contains("second-timer") {
+        Second::Timer
+    } else if mode.contains("second-cleared") {
+        Second::Cleared
+    } else {
+        Second::None
     };
 
     watchdog::stage("probe_event_loop");
     let event_loop = EventLoopBuilder::<ProbeEvent>::with_user_event().build();
-    let proxy = event_loop.create_proxy();
+    let mut probe = Probe {
+        root: root.to_path_buf(),
+        facts,
+        child: mode.contains("child") || second != Second::None,
+        proxy: event_loop.create_proxy(),
+        views: Vec::new(),
+        environment_ms: 0,
+        first_ms: 0,
+        second_ms: None,
+        started: Instant::now(),
+    };
     watchdog::stage("probe_window");
     let window = match WindowBuilder::new()
         .with_title("Velocity diagnose")
@@ -120,105 +257,75 @@ fn probe(mode: &str, root: &Path, facts: Value) -> i32 {
         .build(&event_loop)
     {
         Ok(window) => window,
-        Err(err) => return fail(root, &facts, format!("cannot create a window: {err}")),
+        Err(err) => return probe.fail(format!("cannot create a window: {err}")),
     };
-
-    let data_dir = root.join("probe-webview");
-    let _ = std::fs::create_dir_all(&data_dir);
-    // Built on first use: before the loop, or on its first iteration.
-    let create = move |window: &tao::window::Window| -> Result<(WebView, u64, u64), String> {
-        watchdog::stage("probe_environment");
-        let started = Instant::now();
-        let environment = crate::webview::win::create_environment(
-            &data_dir,
-            "--disable-features=msWebOOUI,msPdfOOUI",
-            Duration::from_secs(40),
-        )?;
-        let environment_ms = started.elapsed().as_millis() as u64;
-        watchdog::stage("probe_webview");
-        let started = Instant::now();
-        let loaded = proxy.clone();
-        let builder = WebViewBuilder::new()
-            .with_environment(environment)
-            .with_html("<!doctype html><title>probe</title><h1>Velocity diagnose</h1>")
-            .with_on_page_load_handler(move |event, _url| {
-                if matches!(event, PageLoadEvent::Finished) {
-                    let _ = loaded.send_event(ProbeEvent::Loaded);
-                }
-            });
-        let webview = if child {
-            builder
-                .with_bounds(wry::Rect {
-                    position: wry::dpi::LogicalPosition::new(0.0, 0.0).into(),
-                    size: wry::dpi::LogicalSize::new(800.0, 600.0).into(),
-                })
-                .build_as_child(window)
-        } else {
-            builder.build(window)
-        }
-        .map_err(|err| format!("cannot create a WebView: {err}"))?;
-        let webview_ms = started.elapsed().as_millis() as u64;
-        watchdog::stage("probe_page_load");
-        Ok((webview, environment_ms, webview_ms))
-    };
-
-    let mut created: Option<(WebView, u64, u64)> = None;
     if !in_loop {
-        match create(&window) {
-            Ok(result) => created = Some(result),
-            Err(err) => return fail(root, &facts, err),
+        if let Err(err) = probe.create_first(&window) {
+            return probe.fail(err);
         }
         if hidden {
             window.set_visible(true);
         }
     }
-    let mut create = Some(create);
-    let root = root.to_path_buf();
-    let started = Instant::now();
+
+    // Set when the second view should be created in the matching context.
+    let mut second_due: Option<Instant> = None;
+    let mut second_in_cleared = false;
     event_loop.run(move |event, _target, control_flow| {
-        *control_flow = ControlFlow::Wait;
-        match event {
-            Event::NewEvents(StartCause::Init) if created.is_none() => {
-                if let Some(create) = create.take() {
-                    match create(&window) {
-                        Ok(result) => {
-                            created = Some(result);
-                            if hidden {
-                                window.set_visible(true);
-                            }
-                        }
-                        Err(err) => {
-                            *control_flow = ControlFlow::ExitWithCode(fail(&root, &facts, err));
-                        }
-                    }
+        *control_flow = match second_due {
+            Some(due) => ControlFlow::WaitUntil(due),
+            None => ControlFlow::Wait,
+        };
+        let outcome: Option<Result<(), String>> = match event {
+            Event::NewEvents(StartCause::Init) if probe.views.is_empty() => {
+                let created = probe.create_first(&window);
+                if hidden {
+                    window.set_visible(true);
                 }
+                Some(created)
             }
-            Event::UserEvent(ProbeEvent::Loaded) => {
-                watchdog::stage("probe_done");
-                watchdog::disarm();
-                let (_, environment_ms, webview_ms) = created
-                    .as_ref()
-                    .map_or((None, 0, 0), |c| (Some(()), c.1, c.2));
-                write_report(
-                    &root,
-                    &json!({
-                        "ok": true,
-                        "environment_ms": environment_ms,
-                        "webview_ms": webview_ms,
-                        "page_loaded_after_ms": started.elapsed().as_millis() as u64,
-                        "stages": stages(),
-                        "facts": facts,
-                    }),
-                );
-                *control_flow = ControlFlow::ExitWithCode(0);
+            Event::NewEvents(_) if second_due.is_some_and(|due| Instant::now() >= due) => {
+                second_due = None;
+                *control_flow = ControlFlow::Wait;
+                Some(probe.create_second(&window, "probe_second_webview_on_timer"))
+            }
+            Event::MainEventsCleared if second_in_cleared => {
+                second_in_cleared = false;
+                Some(probe.create_second(&window, "probe_second_webview_in_main_events_cleared"))
+            }
+            Event::UserEvent(ProbeEvent::CreateSecond) => {
+                Some(probe.create_second(&window, "probe_second_webview_in_user_event"))
+            }
+            Event::UserEvent(ProbeEvent::Loaded(0)) => {
+                match second {
+                    Second::None => *control_flow = ControlFlow::ExitWithCode(probe.finish()),
+                    Second::User => {
+                        let _ = probe.proxy.send_event(ProbeEvent::CreateSecond);
+                    }
+                    Second::Timer => {
+                        let due = Instant::now() + Duration::from_millis(50);
+                        second_due = Some(due);
+                        *control_flow = ControlFlow::WaitUntil(due);
+                    }
+                    Second::Cleared => second_in_cleared = true,
+                }
+                None
+            }
+            Event::UserEvent(ProbeEvent::Loaded(_)) => {
+                *control_flow = ControlFlow::ExitWithCode(probe.finish());
+                None
             }
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
                 *control_flow = ControlFlow::ExitWithCode(1);
+                None
             }
-            _ => {}
+            _ => None,
+        };
+        if let Some(Err(err)) = outcome {
+            *control_flow = ControlFlow::ExitWithCode(probe.fail(err));
         }
     })
 }
