@@ -3,19 +3,7 @@
 import { call, send, on } from "./bridge.js";
 import { h, icon, mount } from "./dom.js";
 import { t } from "./i18n.js";
-
-const root = document.documentElement;
-
-function applyUi(ui) {
-  if (!ui) return;
-  let theme = ui.theme;
-  if (theme === "system") {
-    theme = matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
-  }
-  root.dataset.theme = theme === "light" ? "light" : "dark";
-  if (ui.accent) root.dataset.accent = ui.accent;
-  root.dataset.density = ui.density === "compact" ? "compact" : "comfortable";
-}
+import { applyUi } from "./appearance.js";
 
 /**
  * Registers the page with the host and returns its context:

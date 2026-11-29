@@ -253,3 +253,17 @@ for (const name of ["settings", "history", "downloads", "bookmarks", "profiles",
     expect(errors).toEqual([]);
   });
 }
+
+test("pages repaint at once when the theme is changed", async ({ page }) => {
+  const errors = await open(page, "history");
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+  await page.evaluate(() => window.__mock.emit("ui.config", { theme: "light", accent: "violet", density: "comfortable", lang: "en" }));
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+  // "system" follows the system from then on.
+  await page.emulateMedia({ colorScheme: "light" });
+  await page.evaluate(() => window.__mock.emit("ui.config", { theme: "system", accent: "violet", density: "comfortable", lang: "en" }));
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+  await page.emulateMedia({ colorScheme: "dark" });
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+  expect(errors).toEqual([]);
+});

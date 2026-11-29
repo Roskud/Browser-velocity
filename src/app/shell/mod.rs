@@ -274,6 +274,16 @@ impl App {
                 }
                 self.touch_focus(id)
             }
+            // The system switched between its light and dark look. Only a
+            // window that follows the system is told.
+            WindowEvent::ThemeChanged(theme) => {
+                self.core.system_dark = theme == tao::window::Theme::Dark;
+                let appearance = self.core.appearance();
+                tracing::debug!(dark = appearance.dark, "the system's look changed");
+                if let Some(win) = self.windows.get_mut(&id) {
+                    win.apply_appearance(appearance);
+                }
+            }
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                 if let Some(win) = self.windows.get_mut(&id) {
                     win.dismiss_overlay(&mut self.core, "the window was resized");
@@ -526,10 +536,19 @@ impl App {
             self.core.filter_work = true;
         }
         let tracking = keys.iter().any(|k| k == "tracking_prevention");
+        let theme = keys.iter().any(|k| k == "theme");
+        if theme {
+            // The "system" theme comes out as the system looks now.
+            self.core.system_dark = platform::system_prefers_dark();
+        }
+        let look = self.core.appearance();
         let config = self.core.ui_config();
         let dir = self.core.download_dir();
         for win in self.windows.values_mut() {
             win.mark_dirty();
+            if theme {
+                win.apply_appearance(look);
+            }
             if tracking {
                 // The level belongs to the profile, so one view per context
                 // is enough; setting it on each is simply idempotent.

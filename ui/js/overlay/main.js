@@ -8,6 +8,7 @@ import { call, send, on } from "../lib/bridge.js";
 import { h, icon, mount, favicon, debounce } from "../lib/dom.js";
 import { t, tn, localize } from "../lib/i18n.js";
 import { formatBytes, formatMs } from "../lib/format.js";
+import { applyUi, themeMode } from "../lib/appearance.js";
 
 const popup = document.getElementById("popup");
 let current = null; // { kind, data, limits, cleanup[] }
@@ -152,8 +153,35 @@ const views = {
       { icon: "settings", label: t("menu.settings"), command: "open_settings" },
       { icon: "info", label: t("menu.about"), command: "open_about" },
     ]);
-    node.insertBefore(zoomRow, node.children[11]);
-    node.insertBefore(h("div.menu-sep"), zoomRow);
+    // The theme, switched on the spot: the menu stays open and repaints
+    // with everything else.
+    const themeButtons = [
+      ["dark", "moon"],
+      ["light", "sun"],
+      ["system", "monitor"],
+    ].map(([mode, glyph]) => {
+      const label = t("set.theme." + mode);
+      const button = h("button.icon-btn", { title: label, dataset: { mode }, attrs: { "aria-label": label } }, icon(glyph));
+      button.addEventListener("click", async () => {
+        const result = await call("ui.set_theme", { theme: mode }).catch(() => null);
+        if (result) markTheme(result.theme);
+      });
+      return button;
+    });
+    const markTheme = (mode) => {
+      for (const button of themeButtons) {
+        const on = button.dataset.mode === mode;
+        button.classList.toggle("active", on);
+        button.setAttribute("aria-pressed", on ? "true" : "false");
+      }
+    };
+    markTheme(data.theme || themeMode());
+    const themeRow = h("div.menu-zoom.menu-theme", h("span.label", icon("moon"), t("set.theme")), themeButtons);
+    // Zoom and theme form a group of their own, ahead of the page tools.
+    const tools = node.children[14];
+    node.insertBefore(zoomRow, tools);
+    node.insertBefore(themeRow, tools);
+    node.insertBefore(h("div.menu-sep"), tools);
     return node;
   },
 
@@ -692,6 +720,8 @@ on("overlay.show", async (payload) => {
 });
 
 on("overlay.hide", teardown);
+// The user changed the theme, the accent or the density.
+on("ui.config", applyUi);
 
 // Losing focus dismisses the popup.
 window.addEventListener("blur", () => {

@@ -41,6 +41,55 @@ use crate::{
 
 /// Graphite background painted before a document renders (no white flash).
 pub const BACKGROUND: (u8, u8, u8, u8) = (12, 13, 17, 255);
+/// The same for the light theme (no dark flash): `--bg-0` of the light theme
+/// in `ui/css/tokens.css`.
+pub const LIGHT_BACKGROUND: (u8, u8, u8, u8) = (232, 234, 240, 255);
+
+/// How windows and views are to look around what they show.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Appearance {
+    /// What the user chose. It is also the color scheme asked of the engine,
+    /// which pages see as `prefers-color-scheme`; "system" leaves that to
+    /// the operating system.
+    pub theme: crate::settings::Theme,
+    /// Whether that comes out dark at the moment: for "system", what the
+    /// operating system says.
+    pub dark: bool,
+}
+
+impl Appearance {
+    /// The color painted until a document has rendered.
+    pub fn background(self) -> (u8, u8, u8, u8) {
+        if self.dark {
+            BACKGROUND
+        } else {
+            LIGHT_BACKGROUND
+        }
+    }
+}
+
+#[cfg(windows)]
+fn engine_theme(theme: crate::settings::Theme) -> wry::Theme {
+    match theme {
+        crate::settings::Theme::Dark => wry::Theme::Dark,
+        crate::settings::Theme::Light => wry::Theme::Light,
+        crate::settings::Theme::System => wry::Theme::Auto,
+    }
+}
+
+/// Gives a view its background and, on Windows, tells the engine which color
+/// scheme pages are to be offered. The scheme belongs to the engine profile,
+/// so telling it through any view of a profile reaches all of them.
+fn apply_appearance(webview: &WebView, appearance: Appearance) {
+    let _ = webview.set_background_color(appearance.background());
+    #[cfg(windows)]
+    {
+        use wry::WebViewExtWindows;
+        if let Err(err) = webview.set_theme(engine_theme(appearance.theme)) {
+            tracing::debug!(%err, "the engine did not take the color scheme");
+        }
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum HostError {
@@ -311,6 +360,7 @@ pub struct UiSpec {
     pub visible: bool,
     pub flavor: UrlFlavor,
     pub devtools: bool,
+    pub appearance: Appearance,
 }
 
 /// A WebView showing the trusted browser UI.
@@ -335,7 +385,7 @@ pub fn create_ui_view(
             .with_bounds(to_wry_rect(spec.bounds))
             .with_visible(spec.visible)
             .with_focused(false)
-            .with_background_color(BACKGROUND)
+            .with_background_color(spec.appearance.background())
             .with_devtools(spec.devtools)
             .with_hotkeys_zoom(false)
             .with_back_forward_navigation_gestures(false)
@@ -357,6 +407,7 @@ pub fn create_ui_view(
             builder
                 .with_browser_accelerator_keys(false)
                 .with_default_context_menus(false)
+                .with_theme(engine_theme(spec.appearance.theme))
         };
         builder
     })?;
@@ -458,6 +509,12 @@ impl UiView {
         if let Err(err) = self.webview.evaluate_script(script) {
             tracing::debug!(%err, "UI script evaluation failed");
         }
+    }
+
+    /// Follows a change of the theme: the background painted before a
+    /// document renders, and the color scheme the engine offers to pages.
+    pub fn set_appearance(&self, appearance: Appearance) {
+        apply_appearance(&self.webview, appearance);
     }
 
     pub fn set_bounds(&self, bounds: Rect) {
@@ -623,7 +680,7 @@ pub struct ContentSettings {
     pub file_urls: bool,
     pub general_autofill: bool,
     pub password_autosave: bool,
-    pub dark: bool,
+    pub appearance: Appearance,
     pub download_dir: PathBuf,
     pub block_notification_requests: bool,
     /// The content filter shared by every view of the profile.
@@ -707,7 +764,7 @@ pub fn create_content_view(
                 .with_bounds(to_wry_rect(spec.bounds))
                 .with_visible(spec.visible)
                 .with_focused(false)
-                .with_background_color(BACKGROUND)
+                .with_background_color(spec.settings.appearance.background())
                 .with_devtools(spec.settings.devtools)
                 .with_hotkeys_zoom(true)
                 .with_back_forward_navigation_gestures(true)
@@ -791,11 +848,7 @@ pub fn create_content_view(
                 builder = builder
                     .with_browser_accelerator_keys(true)
                     .with_default_context_menus(true)
-                    .with_theme(if spec.settings.dark {
-                        wry::Theme::Dark
-                    } else {
-                        wry::Theme::Light
-                    });
+                    .with_theme(engine_theme(spec.settings.appearance.theme));
             }
             #[cfg(not(windows))]
             {
@@ -970,6 +1023,12 @@ impl ContentView {
         if let Err(err) = self.webview.evaluate_script_with_callback(script, done) {
             tracing::debug!(%err, "script evaluation failed");
         }
+    }
+
+    /// Follows a change of the theme: the background painted before a
+    /// document renders, and the color scheme the engine offers to pages.
+    pub fn set_appearance(&self, appearance: Appearance) {
+        apply_appearance(&self.webview, appearance);
     }
 
     pub fn set_bounds(&self, bounds: Rect) {

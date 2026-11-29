@@ -140,6 +140,29 @@ pub struct NavError {
     pub url: String,
 }
 
+/// Error-page code for an answer that came with an error status and without
+/// any document to show.
+pub const HTTP_ERROR_CODE: &str = "http_error";
+
+/// Did the site itself answer this "failed" navigation?
+///
+/// WebView2 reports a navigation as failed whenever the answer carries an
+/// HTTP error status - "not found", "too many requests" - although the site
+/// usually sends a document with it, and that document is on screen: its own
+/// "not found" page, or a check that the visitor is not a robot. That is the
+/// site's answer, not a failure to reach the site, and it is not replaced by
+/// the browser's error page. The engine marks these with no error of its own
+/// (`UNKNOWN`), or with "credentials required" when the site asked for a
+/// sign-in that was not given.
+pub fn answered_by_the_site(error_status: i32, http_status: i32) -> bool {
+    use web_error_status as s;
+    (400..600).contains(&http_status)
+        && matches!(
+            error_status,
+            s::UNKNOWN | s::VALID_AUTHENTICATION_CREDENTIALS_REQUIRED
+        )
+}
+
 /// Maps a `COREWEBVIEW2_WEB_ERROR_STATUS` value to a [`NavErrorKind`].
 pub fn classify_web_error(status: i32) -> NavErrorKind {
     use web_error_status as s;
@@ -166,6 +189,35 @@ pub fn classify_web_error(status: i32) -> NavErrorKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_answer_with_an_error_status_is_the_sites_answer() {
+        use web_error_status as s;
+        // What Google's "unusual traffic" check, or any "not found" page,
+        // looks like to the engine.
+        assert!(answered_by_the_site(s::UNKNOWN, 429));
+        assert!(answered_by_the_site(s::UNKNOWN, 404));
+        assert!(answered_by_the_site(s::UNKNOWN, 503));
+        assert!(answered_by_the_site(
+            s::VALID_AUTHENTICATION_CREDENTIALS_REQUIRED,
+            401
+        ));
+        // No answer at all: the status of a response that never came is 0.
+        assert!(!answered_by_the_site(s::UNKNOWN, 0));
+        assert!(!answered_by_the_site(s::HOST_NAME_NOT_RESOLVED, 0));
+        // An answer, but the connection or the proxy is what failed.
+        assert!(!answered_by_the_site(s::CONNECTION_RESET, 502));
+        assert!(!answered_by_the_site(
+            s::VALID_PROXY_AUTHENTICATION_REQUIRED,
+            407
+        ));
+        assert!(!answered_by_the_site(s::CERTIFICATE_EXPIRED, 403));
+        // Not error statuses.
+        assert!(!answered_by_the_site(s::UNKNOWN, 200));
+        assert!(!answered_by_the_site(s::UNKNOWN, 304));
+        assert!(!answered_by_the_site(s::UNKNOWN, 999));
+        assert!(!answered_by_the_site(s::UNKNOWN, -1));
+    }
 
     #[test]
     fn gateway_problems_become_the_error_the_user_sees() {

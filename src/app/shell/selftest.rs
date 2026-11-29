@@ -51,6 +51,9 @@ struct TestServer {
     hits: Arc<AtomicU64>,
     /// Paths requested so far.
     paths: Arc<std::sync::Mutex<Vec<String>>>,
+    /// The header lines of the first request for `/page1`: what the browser
+    /// sends a site when the user goes there.
+    navigation_headers: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 const PAGE1: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Velocity Test Page 1</title></head>
@@ -77,6 +80,23 @@ const POPUP_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><ti
 <body><a href="/page3" target="_blank" style="position:fixed;left:0;top:0;right:0;height:40%;display:block">opens a new tab when clicked</a>
 <script>window.open("/page2");</script>
 <script>requestAnimationFrame(function () { requestAnimationFrame(function () { setTimeout(function () { document.title += " (painted)"; }, 50); }); });</script></body></html>"#;
+
+/// A page whose title says which color scheme the engine offers it, and
+/// keeps saying it when that changes.
+const SCHEME_PAGE_TITLE: &str = "Velocity Scheme Page: ";
+const SCHEME_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Velocity Scheme Page</title></head>
+<body><p>color scheme</p><script>
+var dark = matchMedia("(prefers-color-scheme: dark)");
+function say() { document.title = "Velocity Scheme Page: " + (dark.matches ? "dark" : "light"); }
+dark.addEventListener("change", say);
+say();
+</script></body></html>"#;
+
+/// What a site sends when it wants its visitor checked: an error status and
+/// a document of its own.
+const TOO_MANY_TITLE: &str = "Velocity Too Many Requests";
+const TOO_MANY_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Velocity Too Many Requests</title></head>
+<body><h1>Unusual traffic</h1><p>Prove that you are not a robot.</p><button>I am not a robot</button></body></html>"#;
 
 /// What a page the self-test clicks into appends to its title once it has
 /// been on screen for a frame. The engine drops mouse input sent to a
@@ -116,7 +136,9 @@ impl TestServer {
         let port = listener.local_addr()?.port();
         let hits = Arc::new(AtomicU64::new(0));
         let paths = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let navigation_headers = Arc::new(std::sync::Mutex::new(Vec::new()));
         let (thread_hits, thread_paths) = (hits.clone(), paths.clone());
+        let thread_headers = navigation_headers.clone();
         let urls = Arc::new((internal_settings_url, redirect_target));
         thread::Builder::new()
             .name("selftest-http".into())
@@ -125,10 +147,27 @@ impl TestServer {
                     thread_hits.fetch_add(1, Ordering::Relaxed);
                     let urls = urls.clone();
                     let paths = thread_paths.clone();
-                    thread::spawn(move || serve(stream, &urls.0, &urls.1, port, &paths));
+                    let headers = thread_headers.clone();
+                    thread::spawn(move || {
+                        serve(stream, &urls.0, &urls.1, port, &paths, &headers);
+                    });
                 }
             })?;
-        Ok(TestServer { port, hits, paths })
+        Ok(TestServer {
+            port,
+            hits,
+            paths,
+            navigation_headers,
+        })
+    }
+
+    /// The header lines the browser sent with its first navigation to
+    /// `/page1`.
+    fn navigation_headers(&self) -> Vec<String> {
+        self.navigation_headers
+            .lock()
+            .map(|headers| headers.clone())
+            .unwrap_or_default()
     }
 
     fn url(&self, path: &str) -> String {
@@ -203,6 +242,7 @@ fn serve(
     redirect_target: &str,
     port: u16,
     paths: &std::sync::Mutex<Vec<String>>,
+    navigation_headers: &std::sync::Mutex<Vec<String>>,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let mut reader = BufReader::new(match stream.try_clone() {
@@ -218,12 +258,15 @@ fn serve(
     {
         return;
     }
-    // Headers: only whether the test cookie came back is of interest.
+    // Headers: whether the test cookie came back, and - for the report -
+    // what a navigation carries.
     let mut has_cookie = false;
+    let mut header_lines = Vec::new();
     loop {
         let mut line = String::new();
         match reader.by_ref().take(8192).read_line(&mut line) {
             Ok(n) if n > 2 => {
+                header_lines.push(line.trim_end().to_string());
                 let line = line.to_ascii_lowercase();
                 if line.starts_with("cookie:") && line.contains(COOKIE_NAME) {
                     has_cookie = true;
@@ -234,6 +277,13 @@ fn serve(
     }
     let path = request_line.split_whitespace().nth(1).unwrap_or("/");
     let path = path.split('?').next().unwrap_or("/");
+    if path == "/page1" {
+        if let Ok(mut kept) = navigation_headers.lock() {
+            if kept.is_empty() {
+                *kept = header_lines;
+            }
+        }
+    }
     // How often this path has been requested, this request included.
     let mut load = 1;
     if let Ok(mut seen) = paths.lock() {
@@ -312,6 +362,20 @@ fn serve(
             "",
             PAGE3.as_bytes().to_vec(),
         ),
+        "/scheme-page" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            "",
+            SCHEME_PAGE.as_bytes().to_vec(),
+        ),
+        // An error status with a document, and one with nothing at all.
+        "/too-many" => (
+            "429 Too Many Requests",
+            "text/html; charset=utf-8",
+            "Retry-After: 1\r\n",
+            TOO_MANY_PAGE.as_bytes().to_vec(),
+        ),
+        "/no-document" => ("404 Not Found", "text/html; charset=utf-8", "", Vec::new()),
         "/popup-page" => (
             "200 OK",
             "text/html; charset=utf-8",
@@ -380,6 +444,12 @@ pub struct SelfTest {
     /// When the popup step clicked the link, and how often.
     popup_clicked: Option<Instant>,
     popup_clicks: u32,
+    /// Progress of the theme step.
+    theme_phase: u8,
+    /// Progress of the step about error answers, and since when the site's
+    /// own document has been seen on screen.
+    error_phase: u8,
+    error_seen: Option<Instant>,
     /// Number of the last toolbar state sent before the layout step changed
     /// a setting.
     layout_rev: u64,
@@ -601,6 +671,16 @@ impl SelfTest {
                     run: step_zoom,
                 },
                 Step {
+                    name: "theme_follows_the_setting",
+                    timeout: second(20),
+                    run: step_theme,
+                },
+                Step {
+                    name: "site_error_answer_is_shown",
+                    timeout: second(30),
+                    run: step_site_errors,
+                },
+                Step {
                     name: "download",
                     timeout: second(30),
                     run: step_download,
@@ -670,6 +750,9 @@ impl SelfTest {
             menu_clicked: None,
             popup_clicked: None,
             popup_clicks: 0,
+            theme_phase: 0,
+            error_phase: 0,
+            error_seen: None,
             layout_rev: 0,
             blocking_phase: 0,
             blocking_under_catch_all: false,
@@ -796,6 +879,9 @@ impl SelfTest {
             "engine_processes": app.core.engine_processes(),
             "database": app.core.db.stats(),
             "test_server_requests": self.server.hits.load(Ordering::Relaxed),
+            // What a site is sent when the user goes to it (cookies aside:
+            // the profile is new).
+            "navigation_request_headers": self.server.navigation_headers(),
             "uptime_ms": app.core.metrics.uptime_ms(),
         });
         let text = serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into());
@@ -911,7 +997,19 @@ fn step_navigate(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     }
     match win.strip.get(id) {
         Some(tab) if tab.url == url && tab.title == "Velocity Test Page 1" && !tab.loading => {
-            Poll::Pass(format!("loaded {url} with its title"))
+            // The request is the engine's own: the browser adds no header
+            // and no name of its own to what a site is sent.
+            let headers = test.server.navigation_headers();
+            if let Some(own) = headers
+                .iter()
+                .find(|line| line.to_ascii_lowercase().contains("velocity"))
+            {
+                return Poll::Fail(format!("the request names the browser to the site: {own}"));
+            }
+            Poll::Pass(format!(
+                "loaded {url} with its title; the request carried {} headers, none of the browser's own",
+                headers.len()
+            ))
         }
         Some(_) => Poll::Pending,
         None => Poll::Fail("tab disappeared".into()),
@@ -1800,6 +1898,142 @@ fn step_zoom(_test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         Poll::Pass("zoom in and reset".into())
     } else {
         Poll::Fail(format!("zoom is {zoom} after reset"))
+    }
+}
+
+/// Changing the theme takes effect while the browser runs: the toolbar
+/// repaints, and (on WebView2) pages are offered the matching color scheme.
+fn step_theme(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    let url = test.server.url("/scheme-page");
+    let Some(id) = test.first_tab else {
+        return Poll::Fail("no tab".into());
+    };
+    let core = &mut app.core;
+    let Some(win) = app.windows.values_mut().next() else {
+        return Poll::Fail("no window".into());
+    };
+    if first {
+        test.theme_phase = 1;
+        win.navigate_display(core, id, &url, true, false);
+        return Poll::Pending;
+    }
+    // What the page says it is offered, once it is there.
+    let scheme = win
+        .strip
+        .get(id)
+        .filter(|tab| !tab.loading && tab.url == url)
+        .and_then(|tab| tab.title.strip_prefix(SCHEME_PAGE_TITLE))
+        .map(str::to_string);
+    let toolbar = win.chrome_theme().to_string();
+    test.progress = Some(format!(
+        "phase {}; theme setting: {:?}; the toolbar shows: {toolbar:?}; the page is offered: {scheme:?}",
+        test.theme_phase, core.settings.theme
+    ));
+    // The engine is told the color scheme on WebView2 only.
+    let follows =
+        |want: &str| toolbar == want && (!cfg!(windows) || scheme.as_deref() == Some(want));
+    let set = |win: &mut BrowserWindow, core: &mut super::Core, theme: &str| {
+        crate::browser::handlers::set_setting(win, core, "theme", json!(theme))
+            .map(|_| ())
+            .map_err(|err| err.to_string())
+    };
+    let next = match test.theme_phase {
+        // A new profile starts dark.
+        1 if scheme.is_some() && follows("dark") => set(win, core, "light"),
+        2 if follows("light") => set(win, core, "dark"),
+        3 if follows("dark") => {
+            return Poll::Pass(if cfg!(windows) {
+                "the toolbar and the color scheme offered to pages followed the theme from dark to light and back, with no restart".into()
+            } else {
+                "the toolbar followed the theme from dark to light and back, with no restart (the engine is told the color scheme on WebView2 only)".into()
+            });
+        }
+        _ => return Poll::Pending,
+    };
+    match next {
+        Ok(()) => {
+            test.theme_phase += 1;
+            Poll::Pending
+        }
+        Err(err) => Poll::Fail(err),
+    }
+}
+
+/// A site that answers with an error status is shown as it answered: its
+/// own document stays on screen - a "prove you are not a robot" page could
+/// not be passed otherwise. Only an answer without any document is replaced
+/// by the browser's page.
+fn step_site_errors(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    /// The browser's own page, where it used to come, came right after the
+    /// answer; the site's document has to outlast this.
+    const SETTLED: Duration = Duration::from_millis(800);
+    let answered = test.server.url("/too-many");
+    let empty = test.server.url("/no-document");
+    let Some(id) = test.first_tab else {
+        return Poll::Fail("no tab".into());
+    };
+    let core = &mut app.core;
+    let Some(win) = app.windows.values_mut().next() else {
+        return Poll::Fail("no window".into());
+    };
+    if first {
+        test.error_phase = 1;
+        test.error_seen = None;
+        win.navigate_display(core, id, &answered, true, false);
+        return Poll::Pending;
+    }
+    let Some((url, title, loading, error)) = win.strip.get(id).map(|tab| {
+        (
+            tab.url.clone(),
+            tab.title.clone(),
+            tab.loading,
+            tab.error.clone(),
+        )
+    }) else {
+        return Poll::Fail("tab disappeared".into());
+    };
+    test.progress = Some(format!(
+        "phase {}; address: {url}; title: {title:?}; loading: {loading}; error page: {error:?}",
+        test.error_phase
+    ));
+    match test.error_phase {
+        1 => {
+            if url == answered && error.is_some() {
+                return Poll::Fail(format!(
+                    "the document the site sent with status 429 was replaced by the browser's error page ({})",
+                    error.unwrap_or_default()
+                ));
+            }
+            if loading || url != answered || title != TOO_MANY_TITLE {
+                test.error_seen = None;
+                return Poll::Pending;
+            }
+            if test.error_seen.get_or_insert_with(Instant::now).elapsed() < SETTLED {
+                return Poll::Pending;
+            }
+            if !cfg!(windows) {
+                return Poll::Pass(
+                    "a document sent with status 429 stayed on screen as the site sent it (an answer without a document is told apart on WebView2 only)".into(),
+                );
+            }
+            test.error_phase = 2;
+            win.navigate_display(core, id, &empty, true, false);
+            Poll::Pending
+        }
+        _ => {
+            if loading || url != empty {
+                return Poll::Pending;
+            }
+            match error.as_deref() {
+                Some(code) if code == crate::navigation::errors::HTTP_ERROR_CODE => Poll::Pass(
+                    "a document sent with status 429 stayed on screen as the site sent it; an answer with status 404 and no document at all was replaced by the browser's page saying so".into(),
+                ),
+                Some(code) => Poll::Fail(format!(
+                    "the answer without a document was reported as \"{code}\""
+                )),
+                None => Poll::Pending,
+            }
+        }
     }
 }
 

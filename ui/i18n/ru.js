@@ -240,6 +240,8 @@ export default {
   "neterror.proxy_blocked.title": "Заблокировано правилами прокси",
   "neterror.proxy_blocked.text":
     "Нет рабочего маршрута до {host}, а отправлять запрос в обход прокси Velocity не будет.",
+  "neterror.http_error.title": "Сайт ответил ошибкой",
+  "neterror.http_error.text": "{host} ответил ошибкой и не прислал страницу, которую можно показать.",
   "neterror.unknown.title": "Не удаётся отобразить страницу",
   "neterror.unknown.text": "При загрузке {host} что-то пошло не так.",
 

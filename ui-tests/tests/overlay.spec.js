@@ -336,3 +336,29 @@ test("in a window too narrow for a row of buttons they wrap instead of being cut
   expect(edges.every(([left, right]) => left && right)).toBe(true);
   expect(edges[0][2]).not.toBe(edges[1][2]);
 });
+
+// ------------------------------------------------------------------ theme --
+
+test("popups repaint at once when the theme is changed", async ({ page }) => {
+  const errors = await openPopup(page, "profile");
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+  await page.evaluate(() => window.__mock.emit("ui.config", { theme: "light", accent: "violet", density: "comfortable", lang: "en" }));
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+  expect(errors).toEqual([]);
+});
+
+test("the main menu switches the theme and stays open", async ({ page }) => {
+  const errors = await openPopup(page, "main_menu", { zoom: 1, theme: "dark" }, { "ui.set_theme": { theme: "light" } });
+  const buttons = page.locator(".menu-theme .icon-btn");
+  await expect(buttons).toHaveCount(3);
+  await expect(page.locator('.menu-theme .icon-btn[aria-pressed="true"]')).toHaveAttribute("data-mode", "dark");
+
+  await page.locator('.menu-theme .icon-btn[data-mode="light"]').click();
+  expect(await page.evaluate(() => window.__mock.last("ui.set_theme"))).toEqual({ theme: "light" });
+  await expect(page.locator('.menu-theme .icon-btn[aria-pressed="true"]')).toHaveAttribute("data-mode", "light");
+  // The host answers a change of theme with the new look for every document.
+  await page.evaluate(() => window.__mock.emit("ui.config", { theme: "light", accent: "violet", density: "comfortable", lang: "en" }));
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+  expect(await page.evaluate(() => window.__mock.count("overlay.close"))).toBe(0);
+  expect(errors).toEqual([]);
+});

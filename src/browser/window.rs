@@ -199,6 +199,8 @@ pub struct BrowserWindow {
     /// of the snapshot its last height report was measured for.
     chrome_rev: u64,
     chrome_height_rev: u64,
+    /// The theme the toolbar document last said it shows.
+    chrome_theme: String,
     pub fullscreen: bool,
     page_fullscreen: bool,
     pub find: FindState,
@@ -243,6 +245,7 @@ impl BrowserWindow {
         options: WindowOptions,
     ) -> Result<BrowserWindow, String> {
         let native_frame = core.native_frame();
+        let appearance = core.appearance();
         let mut builder = WindowBuilder::new()
             .with_title(crate::PRODUCT_NAME)
             .with_min_inner_size(LogicalSize::new(
@@ -250,7 +253,7 @@ impl BrowserWindow {
                 super::layout::MIN_WINDOW_HEIGHT,
             ))
             .with_decorations(native_frame)
-            .with_background_color(crate::webview::host::BACKGROUND)
+            .with_background_color(appearance.background())
             .with_visible(false);
         match options.placement.filter(WindowPlacement::is_sane) {
             Some(placement) => {
@@ -268,11 +271,7 @@ impl BrowserWindow {
             use tao::platform::windows::{IconExtWindows, WindowBuilderExtWindows};
             builder = builder
                 .with_undecorated_shadow(!native_frame)
-                .with_theme(Some(if core.is_dark() {
-                    tao::window::Theme::Dark
-                } else {
-                    tao::window::Theme::Light
-                }));
+                .with_theme(frame_theme(appearance.theme));
             // Icon resource 1 is embedded by build.rs.
             if let Ok(icon) = tao::window::Icon::from_resource(1, None) {
                 builder = builder.with_window_icon(Some(icon));
@@ -349,6 +348,7 @@ impl BrowserWindow {
                     visible: true,
                     flavor,
                     devtools,
+                    appearance,
                 },
                 sink,
             )
@@ -387,6 +387,7 @@ impl BrowserWindow {
             chrome_height,
             chrome_rev: 0,
             chrome_height_rev: 0,
+            chrome_theme: String::new(),
             fullscreen: false,
             page_fullscreen: false,
             find: FindState::default(),
@@ -516,6 +517,42 @@ impl BrowserWindow {
         if (height - self.chrome_height).abs() > 0.5 {
             self.chrome_height = height;
             self.layout();
+        }
+    }
+
+    /// The theme changed (or, with the "system" theme, the system's look):
+    /// the window frame, the color painted behind documents that have not
+    /// rendered yet, and the color scheme the engine offers to pages follow.
+    /// The UI documents repaint themselves when they are told (`ui.config`).
+    pub fn apply_appearance(&mut self, appearance: crate::webview::host::Appearance) {
+        #[cfg(windows)]
+        self.window.set_theme(frame_theme(appearance.theme));
+        self.window
+            .set_background_color(Some(appearance.background()));
+        self.chrome.set_appearance(appearance);
+        if let Some(overlay) = &self.overlay {
+            overlay.set_appearance(appearance);
+        }
+        let views = self
+            .views
+            .values()
+            .chain(self.spare.iter())
+            .chain(self.detached.values());
+        for view in views {
+            view.set_appearance(appearance);
+        }
+    }
+
+    /// The theme the toolbar document last said it shows ("dark", "light").
+    pub fn chrome_theme(&self) -> &str {
+        &self.chrome_theme
+    }
+
+    /// The toolbar reported which theme it shows.
+    pub fn set_chrome_theme(&mut self, theme: &str) {
+        if matches!(theme, "dark" | "light") && self.chrome_theme != theme {
+            tracing::debug!(theme, "toolbar theme reported");
+            self.chrome_theme = theme.to_string();
         }
     }
 
@@ -1591,6 +1628,7 @@ impl BrowserWindow {
         let document = format!("overlay.html?{}", core.ui_query(self.private));
         let flavor = core.flavor;
         let devtools = core.settings.devtools_enabled;
+        let appearance = core.appearance();
         let created = {
             let parent = self.parent();
             match core.default_context() {
@@ -1604,6 +1642,7 @@ impl BrowserWindow {
                         visible: false,
                         flavor,
                         devtools,
+                        appearance,
                     },
                     sink,
                 )
@@ -1994,6 +2033,16 @@ fn held_back(core: &Core, context: &str, display_url: &str) -> bool {
 
 fn view_has_downloads(view: &ContentView) -> bool {
     view.has_active_downloads()
+}
+
+/// The look asked of the window frame; `None` leaves it to the system.
+#[cfg(windows)]
+fn frame_theme(theme: crate::settings::Theme) -> Option<tao::window::Theme> {
+    match theme {
+        crate::settings::Theme::Dark => Some(tao::window::Theme::Dark),
+        crate::settings::Theme::Light => Some(tao::window::Theme::Light),
+        crate::settings::Theme::System => None,
+    }
 }
 
 fn logical_size(window: &Window) -> (f64, f64) {

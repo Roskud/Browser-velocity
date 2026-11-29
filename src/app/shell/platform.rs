@@ -160,6 +160,40 @@ fn process_exists(pid: u32) -> bool {
     Path::new(&format!("/proc/{pid}")).exists()
 }
 
+/// Does the operating system ask applications for a dark look?
+///
+/// Windows keeps the user's choice ("choose your app mode") in the registry;
+/// a missing value means the light look every Windows before that setting
+/// had. Elsewhere the browser's own dark default stands in.
+#[cfg(windows)]
+pub fn system_prefers_dark() -> bool {
+    use windows::{
+        core::w,
+        Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD},
+    };
+    let mut light: u32 = 1;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    // SAFETY: `light` and `size` outlive the call and describe a buffer of
+    // exactly the size passed.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(std::ptr::from_mut(&mut light).cast()),
+            Some(&mut size),
+        )
+    };
+    status.is_ok() && light == 0
+}
+
+#[cfg(not(windows))]
+pub fn system_prefers_dark() -> bool {
+    true
+}
+
 /// Operating system description for the About page.
 pub fn os_description() -> String {
     #[cfg(windows)]

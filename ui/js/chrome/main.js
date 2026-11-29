@@ -7,6 +7,7 @@
 import { call, send, on } from "../lib/bridge.js";
 import { h, icon, mount, $, favicon, debounce } from "../lib/dom.js";
 import { t, localize } from "../lib/i18n.js";
+import { applyUi, shownTheme, onThemeChange } from "../lib/appearance.js";
 
 const root = document.documentElement;
 const els = {
@@ -504,17 +505,21 @@ function showToast(toast) {
 // ----------------------------------------------------------------- render --
 
 let lastHeight = -1;
+let lastTheme = "";
 
 /**
- * Tells the host how tall the toolbar is, and for which state: `rev` is the
- * number of the state snapshot rendered last, so the host can tell a height
- * that already reflects a change from one measured before it.
+ * Tells the host how tall the toolbar is and which theme it shows, and for
+ * which state: `rev` is the number of the state snapshot rendered last, so
+ * the host can tell a height that already reflects a change from one
+ * measured before it.
  */
 function reportLayout() {
   const height = Math.ceil(els.chrome.getBoundingClientRect().height);
-  if (height === lastHeight) return;
+  const theme = shownTheme();
+  if (height === lastHeight && theme === lastTheme) return;
   lastHeight = height;
-  send("chrome.layout", { height, rev: (state && state.rev) || 0, visible: document.visibilityState === "visible" });
+  lastTheme = theme;
+  send("chrome.layout", { height, theme, rev: (state && state.rev) || 0, visible: document.visibilityState === "visible" });
 }
 
 function render() {
@@ -661,6 +666,9 @@ on("favicon", ({ id, data }) => {
   if (node && tab) renderTabIcon(node, tab);
 });
 on("toast", showToast);
+// The user changed the theme, the accent or the density.
+on("ui.config", applyUi);
+onThemeChange(reportLayout);
 on("ui.popup", ({ kind }) => {
   const anchors = {
     omnibox: [els.omnibox, "cover"],

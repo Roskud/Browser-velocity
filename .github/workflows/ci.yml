@@ -332,6 +332,8 @@ jobs:
           foreach ($m in $r.startup) { Write-Host ("  {0,-24} {1,8:N0}" -f $m.name, $m.at_ms) }
           Write-Host '== steps (ms, status, name: detail) =='
           foreach ($step in $r.steps) { Write-Host ("  {0,6} {1} {2}: {3}" -f $step.elapsed_ms, $step.status, $step.name, $step.detail) }
+          Write-Host '== what a site is sent with a navigation (request headers) =='
+          foreach ($header in $r.navigation_request_headers) { Write-Host "  $header" }
           Write-Host '== counters =='
           $r.counters.PSObject.Properties | ForEach-Object { Write-Host ("  {0,-26} {1}" -f $_.Name, $_.Value) }
           Write-Host '== memory at the end of the run (MB: working set / private) =='

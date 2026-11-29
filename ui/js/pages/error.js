@@ -27,7 +27,8 @@ const info = await call("error.info", { url: failedUrl, code }).catch(() => ({})
 // The tab is held back until the browser has been restarted (the proxy
 // settings forbid direct connections, and the proxy is not in place yet).
 const paused = code === "proxy_restart";
-const proxyRelated = paused || code === "proxy_blocked" || code === "proxy_auth" || (info.via_proxy && code !== "dns" && code !== "certificate");
+// A site's own error answer says nothing about the route it came by.
+const proxyRelated = paused || code === "proxy_blocked" || code === "proxy_auth" || (info.via_proxy && !["dns", "certificate", "http_error"].includes(code));
 
 const ICONS = {
   proxy_restart: "shield",

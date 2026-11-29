@@ -105,6 +105,8 @@ const CAPABILITIES: &[(&str, &[Who])] = &[
     ("chrome.", &[Who::Chrome]),
     ("window.", &[Who::Chrome]),
     ("overlay.", &[Who::Chrome, Who::Overlay]),
+    // The theme switch of the main menu: this one setting, nothing else.
+    ("ui.set_theme", &[Who::Overlay]),
     ("command.run", &[Who::Chrome, Who::Overlay]),
     ("find.", &[Who::Chrome]),
     ("infobar.", &[Who::Chrome]),

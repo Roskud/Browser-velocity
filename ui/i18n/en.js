@@ -238,6 +238,8 @@ export default {
   "neterror.proxy_blocked.title": "Blocked by the proxy rules",
   "neterror.proxy_blocked.text":
     "No working route to {host} is available, and Velocity will not send this request around your proxy.",
+  "neterror.http_error.title": "The site answered with an error",
+  "neterror.http_error.text": "{host} answered with an error and sent no page to show.",
   "neterror.unknown.title": "This page can't be displayed",
   "neterror.unknown.text": "Something went wrong while loading {host}.",
 

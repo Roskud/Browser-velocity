@@ -267,3 +267,46 @@ test("keyboard shortcuts are forwarded to the host", async ({ page }) => {
   expect(keys).toContainEqual({ vk: 84, ctrl: true, shift: false, alt: false });
   expect(keys).toContainEqual({ vk: 116, ctrl: false, shift: false, alt: false });
 });
+
+// ------------------------------------------------------------------ theme --
+
+test("the toolbar repaints at once when the theme is changed", async ({ page }) => {
+  const errors = await open(page);
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+  const darkBackground = await page.evaluate(() => getComputedStyle(document.body).backgroundColor);
+
+  await page.evaluate(() => window.__mock.emit("ui.config", { theme: "light", accent: "blue", density: "compact", lang: "en" }));
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+  await expect(page.locator("html")).toHaveAttribute("data-accent", "blue");
+  await expect(page.locator("html")).toHaveAttribute("data-density", "compact");
+  expect(await page.evaluate(() => getComputedStyle(document.body).backgroundColor)).not.toBe(darkBackground);
+  // The host is told which theme the toolbar shows now.
+  await expect.poll(() => page.evaluate(() => window.__mock.last("chrome.layout").theme)).toBe("light");
+
+  await page.evaluate(() => window.__mock.emit("ui.config", { theme: "dark", accent: "violet", density: "comfortable", lang: "en" }));
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+  await expect.poll(() => page.evaluate(() => window.__mock.last("chrome.layout").theme)).toBe("dark");
+  expect(errors).toEqual([]);
+});
+
+test("the system theme follows the system, also while the toolbar is open", async ({ page }) => {
+  await page.emulateMedia({ colorScheme: "light" });
+  const errors = await open(page, undefined, "theme=system&accent=violet&lang=en&frame=custom&platform=windows");
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+
+  await page.emulateMedia({ colorScheme: "dark" });
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+  await expect.poll(() => page.evaluate(() => window.__mock.last("chrome.layout").theme)).toBe("dark");
+
+  // An explicit choice stops following the system...
+  await page.evaluate(() => window.__mock.emit("ui.config", { theme: "light", accent: "violet", density: "comfortable", lang: "en" }));
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+  await page.emulateMedia({ colorScheme: "dark" });
+  await page.emulateMedia({ colorScheme: "light" });
+  await page.emulateMedia({ colorScheme: "dark" });
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+  // ...and choosing "system" again picks it up where it is.
+  await page.evaluate(() => window.__mock.emit("ui.config", { theme: "system", accent: "violet", density: "comfortable", lang: "en" }));
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+  expect(errors).toEqual([]);
+});

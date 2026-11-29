@@ -5,7 +5,10 @@
   "use strict";
   var params = new URLSearchParams(location.search);
   var root = document.documentElement;
+  // "system" follows the operating system; js/lib/appearance.js keeps
+  // following it after this first paint.
   var theme = params.get("theme") || "dark";
+  root.dataset.themeMode = theme === "light" || theme === "system" ? theme : "dark";
   if (theme === "system") {
     theme = matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
   }

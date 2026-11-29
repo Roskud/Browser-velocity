@@ -100,6 +100,9 @@ pub fn handle(
                 /// Whether the engine considers the toolbar document visible.
                 #[serde(default = "yes")]
                 visible: bool,
+                /// The theme the document shows: "dark" or "light".
+                #[serde(default)]
+                theme: String,
             }
             fn yes() -> bool {
                 true
@@ -117,6 +120,7 @@ pub fn handle(
                 );
                 win.set_chrome_layout(layout.height, layout.rev);
             }
+            win.set_chrome_theme(&layout.theme);
             done()
         }
         "chrome.key" | "overlay.key" => {
@@ -222,6 +226,24 @@ pub fn handle(
             done()
         }
 
+        // ---- appearance --------------------------------------------------
+        // The theme switch of the main menu. It can set this one setting and
+        // nothing else: the popup has no general access to the settings.
+        "ui.set_theme" => {
+            #[derive(Deserialize)]
+            struct SetTheme {
+                theme: crate::settings::Theme,
+            }
+            let set: SetTheme = match args(raw) {
+                Ok(v) => v,
+                Err(err) => return Some(Err(err)),
+            };
+            Some(
+                super::set_setting(win, core, "theme", json!(set.theme))
+                    .map(|_| json!({ "theme": core.settings.theme })),
+            )
+        }
+
         // ---- commands ----------------------------------------------------
         "command.run" => {
             #[derive(Deserialize)]
@@ -309,6 +331,7 @@ fn popup_data(win: &BrowserWindow, core: &Core, kind: &str, data: Value) -> Valu
             "show_bookmarks_bar": core.settings.show_bookmarks_bar,
             "devtools": core.settings.devtools_enabled,
             "private": win.private,
+            "theme": core.settings.theme,
         }),
         "omnibox" => {
             // Never trust text supplied for the address bar beyond its size.

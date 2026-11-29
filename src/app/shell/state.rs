@@ -121,6 +121,9 @@ pub struct Core {
     pub actions: Vec<AppAction>,
     /// Settings changed in a way that needs a restart to apply.
     pub restart_pending: bool,
+    /// Whether the operating system asks applications for a dark look. It
+    /// decides how the "system" theme comes out.
+    pub system_dark: bool,
     /// Ordinary tabs are not loaded until the browser has been restarted
     /// (see `ProxyService::route_paused`).
     pub route_paused: bool,
@@ -191,6 +194,7 @@ impl Core {
             started: Instant::now(),
             actions: Vec::new(),
             restart_pending: false,
+            system_dark: super::platform::system_prefers_dark(),
             route_paused: false,
             focus_pending: false,
             views_to_hide: false,
@@ -261,10 +265,17 @@ impl Core {
         });
     }
 
-    pub fn is_dark(&self) -> bool {
-        // "System" is resolved by the UI documents themselves; web content
-        // follows dark unless the user explicitly chose light.
-        self.settings.theme != Theme::Light
+    /// How windows and views are to look: the theme the user chose and
+    /// whether it comes out dark right now.
+    pub fn appearance(&self) -> crate::webview::host::Appearance {
+        crate::webview::host::Appearance {
+            theme: self.settings.theme,
+            dark: match self.settings.theme {
+                Theme::Dark => true,
+                Theme::Light => false,
+                Theme::System => self.system_dark,
+            },
+        }
     }
 
     /// Query string that carries the UI configuration to a UI document.
@@ -377,7 +388,7 @@ impl Core {
             file_urls: self.settings.file_urls_enabled,
             general_autofill: self.settings.general_autofill,
             password_autosave: self.settings.password_autosave,
-            dark: self.is_dark(),
+            appearance: self.appearance(),
             download_dir: self.download_dir(),
             block_notification_requests: self.settings.block_notification_requests,
             filter: self.filter.clone(),
