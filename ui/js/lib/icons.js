@@ -150,7 +150,9 @@ export const ICONS = {
   "zoom-in": [lens, "M16 16l4 4", "M11 8.500v5", "M8.500 11h5"],
   "zoom-out": [lens, "M16 16l4 4", "M8.500 11h5"],
   window: ["M4 5h16v14H4z", "M4 9h16"],
-  tab: "M3.500 18.500V8.500a2 2 0 0 1 2-2h4.700l1.600 2.500h6.700a2 2 0 0 1 2 2v7.500z",
+  // A window whose first tab is open onto the page (not a folder).
+  tab: ["M3.500 5.500h17v13h-17z", "M10 5.500v4h10.500"],
+  fullscreen: ["M4 9V4h5", "M15 4h5v5", "M20 15v5h-5", "M9 20H4v-5"],
   moon: "M19.500 14.200A8 8 0 0 1 9.800 4.500a8 8 0 1 0 9.700 9.700z",
   sun: [
     "M12 8.500a3.500 3.500 0 1 0 0 7 3.500 3.500 0 0 0 0-7z",

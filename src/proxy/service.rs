@@ -59,11 +59,9 @@ pub type Notifier = Arc<dyn Fn(ProxyEvent) + Send + Sync>;
 /// How a host is reached, for display.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteSummary {
-    /// The same in English words (for logs and the site information popup).
-    pub label: String,
     /// What happens to a connection: "direct", "proxy", "block", "system",
-    /// "pac" or "paused" (held back until the restart). The page puts it
-    /// into words in the user's language.
+    /// "pac" or "paused" (held back until the restart). The UI puts it into
+    /// words in the user's language.
     pub kind: &'static str,
     /// Why, where it matters: "rule", "local", "fallback", "failover",
     /// "pinned" or "restart" (in force only until the restart).
@@ -76,8 +74,8 @@ pub struct RouteSummary {
 }
 
 impl RouteSummary {
-    /// The route for the page that shows it: codes and the proxy's name,
-    /// never English text.
+    /// The route for the page or popup that shows it: codes and the proxy's
+    /// name, never English text.
     pub fn route_value(&self) -> Value {
         json!({ "kind": self.kind, "why": self.why, "name": self.name })
     }
@@ -87,6 +85,27 @@ impl RouteSummary {
         match &self.problem {
             Some(problem) => json!({ "code": problem.code, "proxy": problem.proxy }),
             None => Value::Null,
+        }
+    }
+}
+
+/// The default route in a few words for the route chip and the proxy
+/// popup. `kind` says what it is - "proxy" (the proxy's `name`), "pool" (a
+/// proxy per site, `pool` of them), "direct", "system", "pac", "blocked", or
+/// "" while the route waits for a restart - and the UI puts it into words
+/// in the user's language.
+struct DefaultLabel {
+    kind: &'static str,
+    name: String,
+    pool: usize,
+}
+
+impl DefaultLabel {
+    fn of(kind: &'static str) -> Self {
+        Self {
+            kind,
+            name: String::new(),
+            pool: 0,
         }
     }
 }
@@ -965,38 +984,43 @@ impl ProxyService {
         self.default_gateway_port().is_some()
     }
 
-    /// Short description of the default route as it is right now.
-    fn default_label(&self, settings: &Settings) -> (String, &'static str) {
+    /// Short description of the default route as it is right now, and its
+    /// status.
+    fn default_label(&self, settings: &Settings) -> (DefaultLabel, &'static str) {
         let status = self.shared.router.status();
         if self.restart_needed(settings) {
             // The settings were changed during this run; the engine still
             // reaches the network the way it was started. Whatever the
             // settings name is not what happens, so it is not what is shown.
-            return (String::new(), "restart");
+            return (DefaultLabel::of(""), "restart");
         }
         match settings.proxy_mode {
-            ProxyMode::Direct => (String::new(), "ok"),
-            ProxyMode::System => ("System".into(), "ok"),
-            ProxyMode::Pac => ("PAC".into(), "ok"),
+            ProxyMode::Direct => (DefaultLabel::of("direct"), "ok"),
+            ProxyMode::System => (DefaultLabel::of("system"), "ok"),
+            ProxyMode::Pac => (DefaultLabel::of("pac"), "ok"),
             ProxyMode::Fixed | ProxyMode::Rotation => {
-                if !self.gateway_running() {
-                    // Needed, but it could not be started: nothing gets out.
-                    return ("Blocked".into(), "blocked");
-                }
-                if status.blocked {
-                    return ("Blocked".into(), "blocked");
+                if !self.gateway_running() || status.blocked {
+                    // Needed, but it could not be started, or no proxy is
+                    // left: nothing gets out.
+                    return (DefaultLabel::of("blocked"), "blocked");
                 }
                 if status.direct_fallback {
-                    return ("Direct".into(), "fallback");
+                    return (DefaultLabel::of("direct"), "fallback");
                 }
                 let sticky = settings.proxy_mode == ProxyMode::Rotation
                     && settings.proxy_rotation.sticky_per_site;
-                let name = if sticky {
-                    format!("{} proxies", status.pool.len())
+                let label = if sticky {
+                    DefaultLabel {
+                        pool: status.pool.len(),
+                        ..DefaultLabel::of("pool")
+                    }
                 } else {
-                    self.shared.name(status.current).unwrap_or_default()
+                    DefaultLabel {
+                        name: self.shared.name(status.current).unwrap_or_default(),
+                        ..DefaultLabel::of("proxy")
+                    }
                 };
-                (name, if status.failed_over { "failover" } else { "ok" })
+                (label, if status.failed_over { "failover" } else { "ok" })
             }
         }
     }
@@ -1083,7 +1107,10 @@ impl ProxyService {
                 let profile = self.profile(id);
                 let down = self.shared.router.status().down.contains(&id);
                 (
-                    profile.map(|p| p.name.clone()).unwrap_or_default(),
+                    DefaultLabel {
+                        name: profile.map(|p| p.name.clone()).unwrap_or_default(),
+                        ..DefaultLabel::of("proxy")
+                    },
                     if profile.is_none() || self.unusable.contains(&id) {
                         "blocked"
                     } else if down {
@@ -1098,7 +1125,18 @@ impl ProxyService {
             None => match active.and_then(|tab| self.page_route(settings, tab)) {
                 Some(page) => {
                     via = Some(page.via);
-                    (page.label, page.status, page.proxied, page.country)
+                    let kind = if page.proxied {
+                        "proxy"
+                    } else if page.status == "blocked" {
+                        "blocked"
+                    } else {
+                        "direct"
+                    };
+                    let label = DefaultLabel {
+                        name: page.label,
+                        ..DefaultLabel::of(kind)
+                    };
+                    (label, page.status, page.proxied, page.country)
                 }
                 None => {
                     let (label, status) = self.default_label(settings);
@@ -1127,7 +1165,10 @@ impl ProxyService {
         let mandatory = !default_route
             || (settings.proxy_is_mandatory() && status != "restart" && !page_is_direct);
         json!({
-            "label": label,
+            // The proxy's name; `label_kind` says what to show without one.
+            "label": label.name,
+            "label_kind": label.kind,
+            "pool_size": label.pool,
             "mode": settings.proxy_mode,
             "proxied": proxied,
             "status": status,
@@ -1158,8 +1199,7 @@ impl ProxyService {
             Some(id) => Scope::Pinned(id),
             None => Scope::Default,
         };
-        let summary = |label: &str, kind, why, via_proxy, problem| RouteSummary {
-            label: label.to_string(),
+        let summary = |kind, why, via_proxy, problem| RouteSummary {
             kind,
             why,
             name: None,
@@ -1169,61 +1209,48 @@ impl ProxyService {
         if scope == Scope::Default && self.restart_needed(settings) {
             // What the engine does until the restart, not what is selected.
             return if self.route_paused(settings) {
-                summary(
-                    "Not loaded until the browser is restarted",
-                    "paused",
-                    None,
-                    false,
-                    problem,
-                )
+                summary("paused", None, false, problem)
             } else {
-                let (label, kind) = match self.engine_network {
-                    NetworkMode::System => ("System proxy settings (until the restart)", "system"),
-                    NetworkMode::PacUrl(_) => ("PAC script (until the restart)", "pac"),
-                    _ => ("Direct (until the restart)", "direct"),
+                let kind = match self.engine_network {
+                    NetworkMode::System => "system",
+                    NetworkMode::PacUrl(_) => "pac",
+                    _ => "direct",
                 };
-                summary(label, kind, Some("restart"), false, problem)
+                summary(kind, Some("restart"), false, problem)
             };
         }
         let through_gateway = scope != Scope::Default || self.gateway_running();
         if !through_gateway {
-            let (label, kind) = match settings.proxy_mode {
-                ProxyMode::System => ("System proxy settings", "system"),
-                ProxyMode::Pac => ("PAC script", "pac"),
-                _ => ("Direct", "direct"),
+            let kind = match settings.proxy_mode {
+                ProxyMode::System => "system",
+                ProxyMode::Pac => "pac",
+                _ => "direct",
             };
-            return summary(
-                label,
-                kind,
-                None,
-                settings.proxy_mode == ProxyMode::Pac,
-                problem,
-            );
+            return summary(kind, None, settings.proxy_mode == ProxyMode::Pac, problem);
         }
         match self.shared.router.peek(scope, &host) {
             Decision::Direct { why } => {
-                let (label, why) = match why {
-                    Why::Rule(_) => ("Direct (site rule)", Some("rule")),
-                    Why::Local => ("Direct (local address)", Some("local")),
-                    Why::DirectFallback => ("Direct (no proxy available)", Some("fallback")),
-                    _ => ("Direct", None),
+                let why = match why {
+                    Why::Rule(_) => Some("rule"),
+                    Why::Local => Some("local"),
+                    Why::DirectFallback => Some("fallback"),
+                    _ => None,
                 };
-                summary(label, "direct", why, false, problem)
+                summary("direct", why, false, problem)
             }
             Decision::Proxy { upstream, why } => {
-                let (label, why) = match why {
-                    Why::Rule(_) => (format!("{} (site rule)", upstream.name), Some("rule")),
-                    Why::Failover => (format!("{} (backup)", upstream.name), Some("failover")),
-                    Why::Pinned => (format!("{} (this tab)", upstream.name), Some("pinned")),
-                    _ => (upstream.name.clone(), None),
+                let why = match why {
+                    Why::Rule(_) => Some("rule"),
+                    Why::Failover => Some("failover"),
+                    Why::Pinned => Some("pinned"),
+                    _ => None,
                 };
                 RouteSummary {
                     name: Some(upstream.name.clone()),
-                    ..summary(&label, "proxy", why, true, problem)
+                    ..summary("proxy", why, true, problem)
                 }
             }
             Decision::Block { why } => summary(
-                "Blocked",
                 "block",
                 None,
                 false,
@@ -1342,7 +1369,9 @@ impl ProxyService {
             "check_url": settings.proxy_check_url,
             "rotation": settings.proxy_rotation,
             "failover": settings.proxy_failover,
-            "label": label,
+            "label": label.name,
+            "label_kind": label.kind,
+            "pool_size": label.pool,
             "status": state,
             "failed_over": status.failed_over,
             "blocked": status.blocked,
@@ -1591,6 +1620,13 @@ mod tests {
             fx.service.default_network(&fx.settings),
             NetworkMode::System
         );
+        // The chip is told what the route is, not given English words.
+        let chip = fx.service.chip(&fx.settings, None);
+        assert_eq!(
+            (&chip["label"], &chip["label_kind"]),
+            (&json!(""), &json!("system"))
+        );
+        assert_eq!(fx.service.state(&fx.settings)["label_kind"], "system");
         fx.settings.proxy_mode = ProxyMode::Pac;
         fx.settings.proxy_pac_url = "https://config.example/proxy.pac".into();
         assert_eq!(
@@ -1640,6 +1676,7 @@ mod tests {
         assert_eq!(state["proxies"][0]["has_password"], true);
         let chip = fx.service.chip(&fx.settings, None);
         assert_eq!(chip["label"], format!("proxy-{}", proxy.port()));
+        assert_eq!(chip["label_kind"], "proxy");
         assert_eq!(chip["proxied"], true);
         // Nothing the UI can see contains the password.
         for value in [&state, &chip, &fx.service.explain("example.invalid")] {
@@ -1788,6 +1825,7 @@ mod tests {
         assert_eq!(chip["status"], "restart");
         // Nothing claims a proxy, a shield or a country that is not real.
         assert_eq!(chip["label"], "");
+        assert_eq!(chip["label_kind"], "");
         assert_eq!(chip["proxied"], false);
         assert_eq!(chip["kill_switch"], false);
         assert_eq!(chip["paused"], true);
@@ -1798,8 +1836,11 @@ mod tests {
         assert_eq!(state["paused"], true);
         let route = fx.service.route_summary(&fx.settings, "example.com", None);
         assert!(!route.via_proxy);
-        assert!(route.label.contains("restart"), "{}", route.label);
         assert_eq!(route.kind, "paused");
+        assert_eq!(
+            route.route_value(),
+            json!({ "kind": "paused", "why": null, "name": null })
+        );
 
         // Without the kill switch nothing is held back - traffic goes on
         // directly until the restart, and that is what is shown.
@@ -1812,7 +1853,6 @@ mod tests {
         assert_eq!(chip["proxied"], false);
         assert_eq!(chip["paused"], false);
         let route = fx.service.route_summary(&fx.settings, "example.com", None);
-        assert!(route.label.starts_with("Direct"), "{}", route.label);
         assert_eq!((route.kind, route.why), ("direct", Some("restart")));
 
         // Changing the setting back takes the need for a restart away.
@@ -1923,7 +1963,7 @@ mod tests {
             .service
             .route_summary(&fx.settings, "git.work.example", None);
         assert!(summary.via_proxy);
-        assert!(summary.label.contains("site rule"));
+        assert_eq!((summary.kind, summary.why), ("proxy", Some("rule")));
         assert_eq!(
             summary.route_value(),
             json!({ "kind": "proxy", "why": "rule", "name": summary.name })
@@ -2115,13 +2155,16 @@ mod tests {
         );
         assert_eq!(fx.service.chip(&fx.settings, None)["status"], "blocked");
         let summary = fx.service.route_summary(&fx.settings, "site.invalid", None);
-        assert_eq!(summary.label, "Blocked");
         assert_eq!(summary.kind, "block");
+        assert_eq!(fx.service.chip(&fx.settings, None)["label_kind"], "blocked");
         // The page gets the reason as a code and the proxy's name, never
         // the gateway's English sentence.
         let problem = summary.problem_value();
         assert_eq!(problem["code"], "kill_switch");
-        assert_eq!(problem["proxy"], format!("proxy-{}", proxy.port()));
+        // The proxy is named when this request was the one that found it
+        // down; otherwise there is no name, never a sentence.
+        let name = format!("proxy-{}", proxy.port());
+        assert!(problem["proxy"].is_null() || problem["proxy"] == name.as_str());
         assert!(problem.get("message").is_none());
         // The site was not contacted while blocked.
         let requests_while_up = origin.requests().len();

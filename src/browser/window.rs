@@ -16,7 +16,8 @@ use tao::{
 };
 
 use super::layout::{
-    popup_rect, PopupAlign, Rect, WindowLayout, BOOKMARKS_BAR_HEIGHT, CHROME_BASE_HEIGHT,
+    popup_rect, popup_room, PopupAlign, Rect, WindowLayout, BOOKMARKS_BAR_HEIGHT,
+    CHROME_BASE_HEIGHT,
 };
 use crate::{
     app::shell::{state::AppAction, Core, UserEvent},
@@ -233,8 +234,9 @@ pub struct BrowserWindow {
     dirty: bool,
     /// Tabs changed in a way the session file should record.
     pub session_dirty: bool,
-    /// Download rows by (view, engine key).
-    pub downloads: HashMap<(ViewId, u64), i64>,
+    /// Download rows and file names by (view, engine key). The name is
+    /// kept for the notice of a download that fails.
+    pub downloads: HashMap<(ViewId, u64), (i64, String)>,
     pub closing: bool,
 }
 
@@ -970,14 +972,19 @@ impl BrowserWindow {
             return;
         }
         match crate::proxy::commands::write_confirmed_export(core, &pending) {
+            // The folder was named when the user was asked; the notice
+            // names the file.
             Ok((path, count)) => self.toast(
                 "ok",
                 "toast.export_saved",
-                json!({ "count": count, "path": path.to_string_lossy() }),
+                json!({
+                    "count": count,
+                    "file": path.file_name().map(|name| name.to_string_lossy()),
+                }),
             ),
             Err(err) => {
                 tracing::warn!(%err, "cannot write the proxy export");
-                self.toast("error", "toast.export_failed", json!({}));
+                self.toast("danger", "toast.export_failed", json!({}));
             }
         }
     }
@@ -1825,9 +1832,10 @@ impl BrowserWindow {
                 "data": open.data,
                 "generation": open.generation,
                 "max_width": (size.0 - 12.0).max(200.0),
-                // All the room below the button, so a tall menu scrolls only
-                // when the window itself is too short to hold it.
-                "max_height": (size.1 - open.anchor.y - 12.0).max(160.0),
+                // All the room below the button - exactly what the popup
+                // will be given - so a tall menu scrolls only when the
+                // window itself is too short to hold it, and is never cut.
+                "max_height": popup_room(size.1, open.anchor, open.align).max(160.0),
                 "anchor_width": anchor_width,
             }),
         );

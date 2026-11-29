@@ -60,6 +60,7 @@ body.chrome {
   display: flex;
   align-items: center;
   gap: 6px;
+  flex: none;
   height: calc(var(--tabstrip-height) - 8px);
   margin: 0 6px 0 0;
   padding: 0 10px;
@@ -68,17 +69,30 @@ body.chrome {
   color: var(--accent);
   font-size: var(--font-size-s);
   font-weight: 600;
+  white-space: nowrap;
   align-self: center;
 }
+/* In a narrow window the badge is its icon; the words are its tooltip. */
+@media (max-width: 900px) {
+  .private-badge {
+    padding: 0 8px;
+  }
+  .private-badge span {
+    display: none;
+  }
+}
 
-/* The tab container fills the strip; its empty part is the window drag area. */
+/* The tabs take the room they need and no more; the strip after the new-tab
+   button is the window's drag area. With more tabs than fit at their
+   narrowest the list is cut here (the active one is scrolled into view), so
+   no tab is ever drawn over the new-tab button or the window buttons. */
 .tabs {
   display: flex;
   align-items: flex-end;
-  flex: 1 1 auto;
+  flex: 0 1 auto;
   min-width: 0;
   height: 100%;
-  padding-right: 24px;
+  overflow: hidden;
 }
 .tabs > * {
   app-region: no-drag;
@@ -90,13 +104,16 @@ body.chrome {
   align-items: center;
   gap: 8px;
   flex: 0 1 220px;
-  min-width: 44px;
+  min-width: 32px;
   max-width: 240px;
   height: calc(var(--tabstrip-height) - 6px);
-  padding: 0 8px 0 12px;
+  padding: 0 6px;
   border-radius: var(--radius-m) var(--radius-m) 0 0;
   color: var(--text-2);
   container-type: inline-size;
+  /* A size container has no width of its own content: this is the width
+     the strip asks for, so it is as wide as its tabs want to be. */
+  contain-intrinsic-inline-size: 220px;
   transition: background var(--fast) var(--ease), color var(--fast) var(--ease);
 }
 .tab::before {
@@ -141,6 +158,10 @@ body.chrome {
   flex: 0 0 44px;
   padding: 0;
   justify-content: center;
+  contain-intrinsic-inline-size: 44px;
+}
+.tab.pinned .tab-icon {
+  margin: 0;
 }
 .tab.pinned .tab-title,
 .tab.pinned .tab-close {
@@ -166,6 +187,7 @@ body.chrome {
   justify-content: center;
   width: 16px;
   height: 16px;
+  margin-left: 6px;
   flex: none;
 }
 .tab-title {
@@ -217,6 +239,7 @@ body.chrome {
   justify-content: center;
   width: 20px;
   height: 20px;
+  margin: 0 2px 0 auto;
   padding: 0;
   border: 0;
   border-radius: 6px;
@@ -238,32 +261,47 @@ body.chrome {
   background: var(--bg-4);
   color: var(--text-1);
 }
+/* A narrow tab: no title; only the active one keeps its close button. */
 @container (max-width: 76px) {
-  .tab-close {
+  .tab-close,
+  .tab-title,
+  .tab.active:not(.pinned) .tab-audio {
     display: none;
   }
-  .tab-title {
-    display: none;
+  .tab.active:not(.pinned) .tab-close {
+    display: flex;
   }
 }
-@container (max-width: 76px) {
-  .tab.active .tab-close {
-    display: flex;
+/* Narrower still: one thing, centred - the icon, or on the active tab its
+   close button, as in other browsers. */
+@container (max-width: 51px) {
+  .tab:not(.pinned) .tab-icon,
+  .tab.active:not(.pinned) .tab-close {
+    margin: 0 auto;
+  }
+  .tab:not(.pinned) .tab-audio,
+  .tab.active:not(.pinned) .tab-icon {
+    display: none;
   }
 }
 
 .new-tab {
   width: 28px;
   height: 28px;
-  margin: 0 4px 4px 6px;
+  /* Centred on the tabs in either density; the margin after it is room to
+     drag the window by, however many tabs. */
+  margin: 0 30px calc((var(--tabstrip-height) - 34px) / 2) 4px;
   flex: none;
+  app-region: no-drag;
 }
 
 /* Window controls */
 .window-controls {
   display: flex;
+  flex: none;
   align-self: flex-start;
   height: calc(var(--tabstrip-height) - 4px);
+  margin-left: auto;
   app-region: no-drag;
 }
 :root[data-frame="native"] .window-controls,
@@ -471,21 +509,28 @@ body.chrome {
 .has-count {
   position: relative;
 }
+/* The number of blocked requests sits on the lower right corner of the
+   shield, not over it. */
 .count {
   position: absolute;
-  top: 1px;
+  bottom: 2px;
   right: 0;
-  min-width: 15px;
-  height: 15px;
-  padding: 0 4px;
-  border-radius: 8px;
+  min-width: 13px;
+  height: 13px;
+  padding: 0 3px;
+  border-radius: 7px;
   background: var(--accent);
+  box-shadow: 0 0 0 2px var(--bg-1);
   color: var(--text-on-accent);
   font-size: 9px;
   font-weight: 700;
-  line-height: 15px;
+  line-height: 13px;
   text-align: center;
+  font-variant-numeric: tabular-nums;
   pointer-events: none;
+}
+.has-count:has(.count) > .icon {
+  transform: translate(-3px, -3px);
 }
 
 .profile-btn {
@@ -509,17 +554,31 @@ body.chrome {
   box-shadow: 0 0 0 3px var(--accent-soft);
 }
 
-.download-ring {
-  position: absolute;
-  inset: 3px;
-  border-radius: 50%;
-  pointer-events: none;
-}
 #btn-downloads {
   position: relative;
 }
 #btn-downloads.busy {
   color: var(--accent);
+}
+#btn-downloads.busy .icon {
+  width: 14px;
+  height: 14px;
+}
+/* Progress of the downloads: a ring around the arrow (set by the script as
+   --dl, 0..1). Of unknown size, a quarter of the ring turns. */
+#btn-downloads.busy::after {
+  content: "";
+  position: absolute;
+  inset: 5px;
+  border-radius: 50%;
+  background: conic-gradient(var(--accent) calc(var(--dl, 0) * 1turn), var(--bg-4) 0);
+  -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 2px), #000 calc(100% - 2px));
+  mask: radial-gradient(farthest-side, transparent calc(100% - 2px), #000 calc(100% - 2px));
+  pointer-events: none;
+}
+#btn-downloads.busy.unknown::after {
+  background: conic-gradient(var(--accent) 0.25turn, var(--bg-4) 0);
+  animation: spin 1s linear infinite;
 }
 
 /* Loading progress: indeterminate shimmer along the bottom of the toolbar. */
@@ -617,10 +676,15 @@ body.chrome {
 .bm-other {
   margin-left: 6px;
 }
+/* Lined up with the first bookmark of a filled bar. */
 .bm-empty {
+  min-width: 0;
+  overflow: hidden;
+  padding: 0 8px;
   color: var(--text-3);
   font-size: var(--font-size-s);
-  padding: 0 4px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* ---- Find bar ----------------------------------------------------------- */
@@ -679,23 +743,28 @@ body.chrome {
   border-bottom: 1px solid var(--line);
   font-size: var(--font-size-s);
 }
-.infobar .icon {
+/* Only the leading icon carries the colour of the bar; its close button
+   stays grey. */
+.infobar > .icon {
   color: var(--accent);
 }
-.infobar.warn .icon {
+.infobar.warn > .icon {
   color: var(--warn);
 }
-.infobar.danger .icon {
+.infobar.danger > .icon {
   color: var(--danger);
 }
 .infobar .text {
-  flex: 1 1 auto;
+  flex: 1 1 0;
   min-width: 0;
   color: var(--text-1);
 }
 .infobar .actions {
   display: flex;
   gap: 6px;
+  flex: none;
+}
+.infobar > .icon-btn {
   flex: none;
 }
 
@@ -709,8 +778,8 @@ body.chrome {
   align-items: center;
   gap: 8px;
   max-width: min(520px, 70vw);
-  height: calc(var(--toolbar-height) - 12px);
-  padding: 0 14px;
+  min-height: calc(var(--toolbar-height) - 12px);
+  padding: 6px 14px;
   border: 1px solid var(--line-strong);
   border-radius: var(--radius-m);
   background: var(--bg-elevated);
@@ -719,6 +788,13 @@ body.chrome {
   font-size: var(--font-size-s);
   transform: translateX(-50%);
   animation: toast-in var(--medium) var(--ease);
+}
+/* One line; a long name ends in an ellipsis instead of wrapping. */
+.toast > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .toast .icon {
   color: var(--accent);

@@ -8,6 +8,7 @@ import { call, send, on } from "../lib/bridge.js";
 import { h, icon, mount, $, favicon, debounce } from "../lib/dom.js";
 import { t, localize, lang } from "../lib/i18n.js";
 import { applyUi, shownTheme, onThemeChange } from "../lib/appearance.js";
+import { routeName } from "../lib/route.js";
 
 const root = document.documentElement;
 const els = {
@@ -188,6 +189,20 @@ function renderTabs() {
       favicons.delete(id);
     }
   }
+  revealActiveTab();
+}
+
+// With more tabs than fit, the strip is cut; the active tab is kept in view.
+function revealActiveTab() {
+  const node = tabNodes.get(state.active);
+  if (!node || drag || els.tabs.scrollWidth <= els.tabs.clientWidth) {
+    if (els.tabs.scrollLeft && els.tabs.scrollWidth <= els.tabs.clientWidth) els.tabs.scrollLeft = 0;
+    return;
+  }
+  const outer = els.tabs.getBoundingClientRect();
+  const inner = node.getBoundingClientRect();
+  if (inner.left < outer.left) els.tabs.scrollLeft -= outer.left - inner.left;
+  else if (inner.right > outer.right) els.tabs.scrollLeft += inner.right - outer.right;
 }
 
 // Tab activation and drag-to-reorder share one pointer gesture.
@@ -349,7 +364,7 @@ function renderProxy(proxy) {
   mount(
     els.proxy,
     icon(iconName),
-    h("span.label", { text: (special && special.label) || proxy.label || t("proxy.direct") }),
+    h("span.label", { text: (special && special.label) || routeName(proxy) || t("proxy.direct") }),
     proxy.country ? h("span.cc", { text: proxy.country }) : null
   );
 }
@@ -388,17 +403,15 @@ function renderToolbar() {
     blocked > 0 ? h("span.count", { text: blocked > 99 ? "99+" : String(blocked) }) : null
   );
 
+  // A ring around the arrow fills up with the progress of all downloads;
+  // of unknown size, a quarter of it turns.
   const downloads = state.downloads || {};
-  els.downloads.classList.toggle("busy", downloads.active > 0);
-  if (downloads.active > 0 && typeof downloads.progress === "number") {
-    const angle = Math.round(downloads.progress * 360);
-    els.downloads.style.setProperty(
-      "background",
-      `conic-gradient(var(--accent-soft) ${angle}deg, transparent ${angle}deg)`
-    );
-  } else {
-    els.downloads.style.removeProperty("background");
-  }
+  const busy = downloads.active > 0;
+  const known = busy && typeof downloads.progress === "number";
+  els.downloads.classList.toggle("busy", busy);
+  els.downloads.classList.toggle("unknown", busy && !known);
+  if (known) els.downloads.style.setProperty("--dl", String(Math.min(1, Math.max(0, downloads.progress))));
+  else els.downloads.style.removeProperty("--dl");
 
   const profile = state.profile || {};
   els.profile.textContent = (profile.name || "?").trim().charAt(0);
@@ -581,7 +594,9 @@ function showToast(toast) {
   clearTimeout(toastTimer);
   els.toast.className = "toast " + (toast.kind || "info");
   const iconName = { ok: "check", warn: "alert", danger: "alert" }[toast.kind] || "info";
-  mount(els.toast, icon(iconName), h("span", { text: toast.text_key ? t(toast.text_key, toast.params) : toast.text || "" }));
+  const text = toast.text_key ? t(toast.text_key, toast.params) : toast.text || "";
+  // One line; what an ellipsis cuts off is in the tooltip.
+  mount(els.toast, icon(iconName), h("span", { text, title: text }));
   toastTimer = setTimeout(() => els.toast.classList.add("hidden"), toast.duration_ms || 4000);
 }
 
@@ -626,7 +641,9 @@ function render() {
   if (state.window.private) {
     els.privateBadge.classList.remove("hidden");
     if (!els.privateBadge.firstChild) {
+      // In a narrow window only the icon is shown; the words stay in the tooltip.
       mount(els.privateBadge, icon("private"), h("span", { text: t("chrome.private") }));
+      els.privateBadge.title = t("chrome.private");
     }
   }
   setIcon($("#wc-max"), state.window.maximized ? "win-restore" : "win-maximize");
@@ -747,7 +764,10 @@ function wire() {
   window.addEventListener("contextmenu", (event) => {
     if (!event.target.closest("input")) event.preventDefault();
   });
-  new ResizeObserver(reportLayout).observe(els.chrome);
+  new ResizeObserver(() => {
+    if (state) revealActiveTab();
+    reportLayout();
+  }).observe(els.chrome);
   // A wider or narrower window fits a different number of bookmarks.
   new ResizeObserver(() => {
     fitBookmarks();

@@ -99,11 +99,31 @@ pub enum PopupAlign {
     Cover,
 }
 
+/// Room a popup keeps from the edges of the window.
+const POPUP_MARGIN: f64 = 6.0;
+/// Space between a popup and the anchor it opens below.
+const POPUP_GAP: f64 = 4.0;
+
+/// Where the popup's top edge goes, before any move above the anchor.
+fn popup_top(anchor: Rect, align: PopupAlign) -> f64 {
+    match align {
+        PopupAlign::Cover => anchor.y,
+        _ => anchor.bottom() + POPUP_GAP,
+    }
+}
+
+/// The height a popup at `anchor` can have where [`popup_rect`] puts it.
+/// The popup is told this before it lays itself out, so that one taller
+/// than the window allows scrolls instead of being cut off at the bottom.
+pub fn popup_room(window_height: f64, anchor: Rect, align: PopupAlign) -> f64 {
+    (window_height.max(0.0) - popup_top(anchor, align) - POPUP_MARGIN).max(0.0)
+}
+
 /// Computes where a popup of `size` goes for an anchor rectangle, keeping it
 /// inside the window with a small margin.
 pub fn popup_rect(window: (f64, f64), anchor: Rect, size: (f64, f64), align: PopupAlign) -> Rect {
-    const MARGIN: f64 = 6.0;
-    const GAP: f64 = 4.0;
+    const MARGIN: f64 = POPUP_MARGIN;
+    const GAP: f64 = POPUP_GAP;
     let (window_width, window_height) = (window.0.max(0.0), window.1.max(0.0));
     let width = size.0.clamp(1.0, (window_width - 2.0 * MARGIN).max(1.0));
     let mut x = match align {
@@ -111,15 +131,12 @@ pub fn popup_rect(window: (f64, f64), anchor: Rect, size: (f64, f64), align: Pop
         PopupAlign::End => anchor.right() - width,
         PopupAlign::Center => anchor.x + (anchor.width - width) / 2.0,
     };
-    let mut y = match align {
-        PopupAlign::Cover => anchor.y,
-        _ => anchor.bottom() + GAP,
-    };
+    let mut y = popup_top(anchor, align);
     x = x.clamp(
         MARGIN.min(window_width),
         (window_width - width - MARGIN).max(MARGIN.min(window_width)),
     );
-    let max_height = (window_height - y - MARGIN).max(0.0);
+    let max_height = popup_room(window_height, anchor, align);
     let mut height = size.1.max(1.0);
     if height > max_height {
         // Not enough room below: move up if that helps, otherwise shrink.
@@ -245,6 +262,31 @@ mod tests {
         let rect = popup_rect(window, anchor, (200.0, 300.0), PopupAlign::Start);
         assert_eq!(rect.bottom(), 556.0);
         assert_eq!(rect.height, 300.0);
+    }
+
+    #[test]
+    fn a_popup_is_told_exactly_the_room_it_gets() {
+        // A maximized window on a 1366x768 screen: the menu button, the
+        // address bar (covered by its palette) and a context menu.
+        let window = (1366.0, 720.0);
+        for (anchor, align) in [
+            (Rect::new(1326.0, 46.0, 32.0, 32.0), PopupAlign::End),
+            (Rect::new(120.0, 46.0, 700.0, 32.0), PopupAlign::Cover),
+            (Rect::new(400.0, 300.0, 0.0, 0.0), PopupAlign::Start),
+        ] {
+            let room = popup_room(window.1, anchor, align);
+            // A popup that tall is shown whole...
+            let rect = popup_rect(window, anchor, (300.0, room), align);
+            assert_eq!(rect.height, room.round(), "{align:?}");
+            // ...and that is all a taller one gets: telling it more would
+            // have it cut off instead of scrolling.
+            let tall = popup_rect(window, anchor, (300.0, 5000.0), align);
+            assert_eq!(tall.height, room.round(), "{align:?}");
+        }
+        // Below the menu button: the window less the button, the gap and
+        // the margin.
+        let button = Rect::new(1326.0, 46.0, 32.0, 32.0);
+        assert_eq!(popup_room(720.0, button, PopupAlign::End), 632.0);
     }
 
     #[test]
