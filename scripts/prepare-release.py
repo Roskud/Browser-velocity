@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""Prepares the files and the notes of a GitHub release from one CI build.
+
+usage: prepare-release.py <version> <owner/repository> <commit> <run url> <dist dir> <out dir>
+
+`dist dir` is the artifact of the `windows-release` job: the executable, the
+installer and the reports of the end-to-end self-test that ran against them.
+The release is made of exactly those files. Nothing is published that was not
+tested: the script refuses (exit code 1) unless both self-test reports - of
+the built executable and of the copy the installer installed - are there and
+without a failed step.
+
+Writes into `out dir`: the files to attach, `SHA256SUMS.txt` and, next to the
+directory, `<out dir>.notes.md`. The notes carry the section of this version
+from `CHANGELOG.md`, when there is one.
+"""
+
+import hashlib
+import json
+import pathlib
+import re
+import shutil
+import sys
+
+
+def fail(message: str) -> None:
+    print(f"::error::{message}")
+    sys.exit(1)
+
+
+def report(dist: pathlib.Path, name: str) -> dict:
+    path = dist / name
+    if not path.is_file():
+        fail(f"{name} is missing: this build was not put through the self-test")
+    data = json.loads(path.read_text(encoding="utf-8-sig"))
+    if data.get("ok") is not True or data.get("failed") != 0 or not data.get("passed"):
+        fail(
+            f"{name}: the self-test did not pass "
+            f"({data.get('passed')} passed, {data.get('failed')} failed)"
+        )
+    return data
+
+
+def changelog_section(text: str, version: str) -> str:
+    """The body of the `## <version>` section of the changelog, or nothing."""
+    lines, inside = [], False
+    for line in text.splitlines():
+        if line.startswith("## "):
+            if inside:
+                break
+            inside = line[3:].strip() == version
+        elif inside:
+            lines.append(line)
+    return "\n".join(lines).strip()
+
+
+def unwrapped(text: str) -> str:
+    """Joins the lines of wrapped paragraphs and list items.
+
+    A release description, unlike a Markdown file, is shown with every line
+    break kept, so text wrapped at 80 columns would be broken mid-sentence.
+    """
+    out: list[str] = []
+    fenced = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            fenced = not fenced
+            out.append(line)
+            continue
+        begins = (
+            not stripped
+            or stripped.startswith(("#", "|", ">", "- ", "* ", "+ "))
+            or re.match(r"\d+[.)] ", stripped) is not None
+        )
+        previous = out[-1].strip() if out else ""
+        if fenced or begins or not previous or previous.startswith(("#", "|", "```")):
+            out.append(line)
+        else:
+            out[-1] = f"{out[-1]} {stripped}"
+    return "\n".join(out)
+
+
+def main() -> None:
+    if len(sys.argv) != 7:
+        fail(__doc__.strip().splitlines()[2])
+    version, repository, commit, run_url = sys.argv[1:5]
+    dist, out = pathlib.Path(sys.argv[5]), pathlib.Path(sys.argv[6])
+    root = pathlib.Path(__file__).resolve().parent.parent
+
+    built = report(dist, "selftest-report-default.json")
+    installed = report(dist, "selftest-report-installed.json")
+    if built.get("version") != version or installed.get("version") != version:
+        fail(
+            f"the reports are for version {built.get('version')} / {installed.get('version')}, "
+            f"not for {version}"
+        )
+
+    setup = f"VelocityBrowser-{version}-setup.exe"
+    for name in (setup, "velocity.exe"):
+        if not (dist / name).is_file():
+            fail(f"{name} is not in the build")
+
+    out.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(dist / setup, out / setup)
+    shutil.copyfile(dist / "velocity.exe", out / "velocity.exe")
+    shutil.copyfile(root / "THIRD-PARTY-NOTICES.md", out / "LICENSES-THIRD-PARTY.txt")
+
+    names = [setup, "velocity.exe", "LICENSES-THIRD-PARTY.txt"]
+    sums = []
+    for name in names:
+        digest = hashlib.sha256((out / name).read_bytes()).hexdigest()
+        sums.append(f"{digest}  {name}")
+    (out / "SHA256SUMS.txt").write_text("\n".join(sums) + "\n", encoding="utf-8")
+
+    def steps(data: dict) -> str:
+        total = data["passed"] + data["failed"] + data.get("skipped", 0)
+        return f"{data['passed']} из {total}"
+
+    def size(name: str) -> str:
+        return f"{(out / name).stat().st_size / (1024 * 1024):.2f} МБ"
+
+    # Where the checks ran, as the browser itself reported it.
+    environment = built.get("environment", {})
+    engine = " ".join(
+        part for part in (environment.get("engine"), environment.get("engine_version")) if part
+    )
+    where = ", ".join(part for part in (environment.get("os"), engine) if part)
+    where = f" ({where})" if where else ""
+    exe_size, setup_size = size("velocity.exe"), size(setup)
+    built_steps, installed_steps = steps(built), steps(installed)
+    checksums = "\n".join(sums)
+    blob = f"https://github.com/{repository}/blob/{commit}"
+    changelog = root / "CHANGELOG.md"
+    changes = ""
+    if changelog.is_file():
+        changes = unwrapped(changelog_section(changelog.read_text(encoding="utf-8"), version))
+    changes = f"## Что в этой версии\n\n{changes}\n\n" if changes else ""
+
+    notes = f"""Velocity Browser {version} для Windows 10 и 11 (x64).
+
+## Что скачать
+
+| Файл | Что это |
+| --- | --- |
+| `{setup}` ({setup_size}) | Установщик. Права администратора не нужны: ставит программу для текущего пользователя и создаёт ярлыки. |
+| `velocity.exe` ({exe_size}) | Браузер одним файлом: запускается без установки. |
+| `LICENSES-THIRD-PARTY.txt` | Лицензии сторонних компонентов. |
+| `SHA256SUMS.txt` | Контрольные суммы файлов. |
+
+## Перед запуском
+
+- Нужен Microsoft Edge WebView2 Runtime. В Windows 11 он есть изначально; если его нет, установщик предложит скачать его с сайта Microsoft.
+- Файлы **не подписаны** сертификатом подписи кода, поэтому Windows SmartScreen предупредит о неизвестном издателе («Подробнее» → «Выполнить в любом случае»). Убедиться, что файл тот самый, можно по контрольной сумме ниже.
+- Автоматического обновления нет: новая версия ставится запуском её установщика поверх прежней, данные сохраняются.
+- Установка, обновление и удаление: [docs/INSTALL.md]({blob}/docs/INSTALL.md).
+
+{changes}## Чем проверена эта сборка
+
+Именно эти файлы собраны и проверены в [одном запуске CI]({run_url}){where}:
+
+- сквозной самотест на настоящем WebView2 — пройдено шагов: {built_steps}. Среди них навигация и вкладки, загрузка файла, блокировка трекера и всплывающих окон, вкладка через прокси с паролем из защищённого хранилища, отказ прокси без перехода на прямое соединение, очистка данных, приватное окно, недоступность команд браузера и внутренних страниц для сайтов;
+- установщик: тихая установка, тот же самотест для установленной копии (пройдено шагов: {installed_steps}), удаление с сохранением данных пользователя;
+- модульные и интеграционные тесты на Windows и Linux, тесты интерфейса.
+
+Проверка автоматическая, на виртуальной машине. Ручного прогона на компьютерах пользователей не было; известные ограничения перечислены в [README]({blob}/README.md#известные-ограничения).
+
+## Контрольные суммы SHA-256
+
+```
+{checksums}
+```
+
+Собрано из коммита `{commit}`.
+"""
+    pathlib.Path(str(out) + ".notes.md").write_text(notes, encoding="utf-8")
+    print(f"prepared {len(names) + 1} files in {out} for version {version}")
+
+
+if __name__ == "__main__":
+    main()

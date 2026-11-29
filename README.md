@@ -71,10 +71,13 @@ Velocity не делает пользователя анонимным. Прок
 он есть изначально; установщик проверяет его наличие и, если его нет,
 скачивает загрузчик с сайта Microsoft.
 
-Сборка `VelocityBrowser-<версия>-setup.exe` и отдельный `velocity.exe`
-публикуются как артефакт `velocity-browser-windows-x64` каждого запуска CI
-(вкладка Actions репозитория). Подробности, обновление и удаление —
-[docs/INSTALL.md](docs/INSTALL.md).
+Готовые сборки лежат на странице
+[Releases](https://github.com/Roskud/Browser-velocity/releases/latest):
+установщик `VelocityBrowser-<версия>-setup.exe` и `velocity.exe` — браузер
+одним файлом, который запускается без установки. Файлы не подписаны
+сертификатом подписи кода, поэтому Windows SmartScreen предупредит о
+неизвестном издателе; контрольные суммы лежат там же, в `SHA256SUMS.txt`.
+Подробности, обновление и удаление — [docs/INSTALL.md](docs/INSTALL.md).
 
 ## Сборка из исходников
 
@@ -181,6 +184,7 @@ GitHub Actions. Ручного прогона на пользовательск�
 - [docs/PERFORMANCE.md](docs/PERFORMANCE.md) — отчёт о производительности
 - [docs/TESTING.md](docs/TESTING.md) — что и как проверяется
 - [docs/INSTALL.md](docs/INSTALL.md) — установка, обновление, удаление
+- [CHANGELOG.md](CHANGELOG.md) — история версий
 - [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) — сторонние компоненты и их лицензии
 
 ## Лицензии сторонних компонентов

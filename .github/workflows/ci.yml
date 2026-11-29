@@ -6,6 +6,11 @@ name: CI
 # end-to-end self-test against the real WebView2 Runtime and packages the
 # installer. They are separate jobs so that one failing does not hide the
 # result of the other.
+#
+# A release is published by hand: Actions -> CI -> Run workflow with
+# "publish_release" ticked. The `release` job then runs after every other job
+# of the same run has passed and publishes the files that run built and
+# tested, as the GitHub release v<version from Cargo.toml>.
 
 on:
   push:
@@ -15,10 +20,17 @@ on:
       - "**.md"
   pull_request:
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Publish the tested build as the GitHub release v<version from Cargo.toml>"
+        type: boolean
+        default: false
 
+# A newer push replaces a run that is still going. A run that publishes a
+# release is in a group of its own: nothing cancels it and it cancels nothing.
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.ref }}${{ inputs.publish_release && '-release' || '' }}
+  cancel-in-progress: ${{ !inputs.publish_release }}
 
 permissions:
   contents: read
@@ -340,3 +352,54 @@ jobs:
           }
           Write-Host '== files =='
           Get-ChildItem dist\*.exe | ForEach-Object { Write-Host ("  {0,-36} {1,10:N0} bytes" -f $_.Name, $_.Length) }
+
+  # Runs only when asked for by hand and only if every job above passed in
+  # this very run, so what is published is exactly what was tested: the
+  # files are taken from this run's artifact, not built again.
+  release:
+    name: Publish the release
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_release
+    needs: [core, ui, windows-checks, windows-release]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: The build of this run
+        uses: actions/download-artifact@v4
+        with:
+          name: velocity-browser-windows-x64
+          path: dist
+      - name: Publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -u
+          version="$(python3 -c "import tomllib; print(tomllib.load(open('Cargo.toml', 'rb'))['package']['version'])")"
+          tag="v$version"
+
+          # A published version is never replaced, and a tag that already
+          # exists must be of the commit this build was made from.
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "::error::Release $tag already exists. To publish a new one, raise the version in Cargo.toml."
+            exit 1
+          fi
+          tagged="$(git ls-remote origin "refs/tags/$tag" "refs/tags/$tag^{}" | sort -k2 | tail -n 1 | cut -f1)"
+          if [ -n "$tagged" ] && [ "$tagged" != "$GITHUB_SHA" ]; then
+            echo "::error::Tag $tag already exists and is of commit $tagged, not of $GITHUB_SHA which this build was made from."
+            exit 1
+          fi
+
+          # Refuses unless the self-test reports of this build are clean.
+          python3 scripts/prepare-release.py "$version" "$GITHUB_REPOSITORY" "$GITHUB_SHA" \
+            "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" dist release
+          ls -l release
+          cat release/SHA256SUMS.txt
+
+          gh release create "$tag" release/* --target "$GITHUB_SHA" \
+            --title "Velocity Browser $version" --notes-file release.notes.md
+          url="$(gh release view "$tag" --json url --jq .url)"
+          echo "published: $url"
+          echo "Published [Velocity Browser $version]($url)" >> "$GITHUB_STEP_SUMMARY"
