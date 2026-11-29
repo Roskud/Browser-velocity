@@ -317,6 +317,23 @@ pub fn write_synced(engine_dir: &Path, synced: &std::collections::HashMap<String
     }
 }
 
+/// The record to keep while an engine carries out a plan: the record as it
+/// was, and every extension the plan gives it - so that, should the
+/// engine's answer never come (the view it was asked through went away),
+/// they are still known as the browser's to take away later. One the
+/// record did not have is written down with no directory: it is given to
+/// the engine again next time, until the engine has said it has it.
+pub fn synced_ahead<'a>(
+    previous: &std::collections::HashMap<String, String>,
+    given: impl IntoIterator<Item = &'a str>,
+) -> std::collections::HashMap<String, String> {
+    let mut ahead = previous.clone();
+    for id in given {
+        ahead.entry(id.to_string()).or_default();
+    }
+    ahead
+}
+
 /// The record of an engine after it answered a plan: which of the
 /// extensions it was `given` (identifier to directory) it has now - and,
 /// from the `previous` record, those it would not let go of or take again.
@@ -619,6 +636,34 @@ mod tests {
         assert_eq!(
             synced_after(&map(&[("a", "1.0")]), &map(&[("a", "2.0")]), &report),
             map(&[("a", "1.0")])
+        );
+
+        // Written down before the engine is asked: a new one with no
+        // directory (so it is given again until the engine has it), one
+        // already known as it was.
+        let ahead = synced_ahead(&map(&[("a", "1.0")]), ["a", "b"]);
+        assert_eq!(ahead, map(&[("a", "1.0"), ("b", "")]));
+        // The engine's answer never came: "b" is still in the record, so an
+        // uninstall later takes it away from the engine. Once the engine
+        // has it, the record says where from.
+        let report = EngineReport {
+            present: vec![("a".into(), true), ("b".into(), true)],
+            ..Default::default()
+        };
+        assert_eq!(
+            synced_after(&ahead, &map(&[("a", "1.0"), ("b", "2.0")]), &report),
+            map(&[("a", "1.0"), ("b", "2.0")])
+        );
+        // The engine would not take the new one: it stays written down, with
+        // no directory, and is offered again.
+        let report = EngineReport {
+            present: vec![("a".into(), true)],
+            refused: vec![refused("b")],
+            ..Default::default()
+        };
+        assert_eq!(
+            synced_after(&ahead, &map(&[("a", "1.0"), ("b", "2.0")]), &report),
+            map(&[("a", "1.0"), ("b", "")])
         );
 
         // Something the engine refused that the browser never gave it, and

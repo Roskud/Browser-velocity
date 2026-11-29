@@ -86,6 +86,11 @@ impl Core {
             .iter()
             .map(|extension| (extension.id.clone(), extension.directory.clone()))
             .collect();
+        // Written down before the engine has them (see store::synced_ahead).
+        let ahead = store::synced_ahead(&synced, given.keys().map(String::as_str));
+        if ahead != synced {
+            store::write_synced(&context.data_dir, &ahead);
+        }
         // Only what this browser gave the engine is ever taken from it.
         let given_before = synced.into_keys().collect();
         let owner = name.to_string();
