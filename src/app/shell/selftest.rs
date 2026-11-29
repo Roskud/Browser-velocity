@@ -2668,6 +2668,18 @@ fn step_extension(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                 if let Some((_, why)) = report.refused.iter().find(|(id, _)| *id == extension) {
                     return Err(format!("the engine did not take the extension: {why}"));
                 }
+                // Nothing else is the browser's: the engine's own extensions
+                // are not to be touched.
+                if let Some((other, why)) = report.refused.iter().find(|(id, _)| *id != extension) {
+                    return Err(format!(
+                        "the engine was asked to change {other}, which the browser never gave it, and refused: {why}"
+                    ));
+                }
+                if let Some(other) = report.removed.iter().find(|id| **id != extension) {
+                    return Err(format!(
+                        "the engine was made to remove {other}, which the browser never gave it"
+                    ));
+                }
                 Ok(Some(
                     report
                         .present
@@ -3056,8 +3068,14 @@ fn step_extension(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             test.extension_phase = 7;
             Poll::Pending
         }
-        // Removed: the engine has it no more.
-        7 => match verdict(report) {
+        // Removed: the engine has it no more - and what it has of its own is
+        // still there.
+        7 => {
+            let engines_own = report
+                .as_ref()
+                .and_then(|report| report.as_ref().ok())
+                .map_or(0, |report| report.engines_own.len());
+            match verdict(report) {
             Err(err) => Poll::Fail(err),
             Ok(None) => Poll::Pending,
             Ok(Some(None)) => {
@@ -3075,12 +3093,18 @@ fn step_extension(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                     "held" => "while a proxy made mandatory mid-run waited for the restart the engine had it switched off, and running again afterwards",
                     _ => "(a mandatory proxy waiting for a restart was not tried: this run's engine is behind the gateway)",
                 };
+                let left = match engines_own {
+                    0 => String::new(),
+                    1 => "; the one extension of the engine's own it listed was left as it was".into(),
+                    n => format!("; the {n} extensions of the engine's own it listed were left as they were"),
+                };
                 Poll::Pass(format!(
-                    "the extensions page sent a package to the host in pieces, was told what it asks for, and installed it while the browser ran; given every website, the extension marked a web page with its content script; {asked}; {own}, loaded while the extension ran and asked directly, carried neither mark; {hold}; it did not run in a private window; disabled, it left pages alone; removed, the engine had it no more"
+                    "the extensions page sent a package to the host in pieces, was told what it asks for, and installed it while the browser ran; given every website, the extension marked a web page with its content script; {asked}; {own}, loaded while the extension ran and asked directly, carried neither mark; {hold}; it did not run in a private window; disabled, it left pages alone; removed, the engine had it no more{left}"
                 ))
             }
             Ok(Some(Some(_))) => Poll::Fail("the engine still has the removed extension".into()),
-        },
+            }
+        }
         // Without an engine that runs extensions: the package went through
         // the page and the host, and is removed again.
         _ => {

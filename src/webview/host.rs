@@ -250,6 +250,11 @@ pub struct ExtensionPlan {
     /// Identifiers to install again although the engine has them: their
     /// files are new.
     pub renew: Vec<String>,
+    /// What the browser gave this engine before (its record, see
+    /// [`crate::extensions::store::read_synced`]): the only extensions taken
+    /// away from it when they are not wanted. The engine lists extensions of
+    /// its own as well, and those are not the browser's to remove.
+    pub given_before: Vec<String>,
     /// Called once, from inside the engine's message handling: it must only
     /// pass the report on.
     pub done: Box<dyn FnOnce(crate::extensions::EngineReport)>,
@@ -293,6 +298,7 @@ impl NetContext {
                 let ExtensionPlan {
                     wanted,
                     renew,
+                    given_before,
                     done,
                 } = plan;
                 let told = self.extension_plan_told.clone();
@@ -303,6 +309,7 @@ impl NetContext {
                     ExtensionPlan {
                         wanted,
                         renew,
+                        given_before,
                         done: Box::new(move |report| {
                             // (Unless a later plan was told meanwhile,
                             // after this one had been given up.)

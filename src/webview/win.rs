@@ -1789,12 +1789,14 @@ impl ExtensionSync {
 
 /// Brings the extensions of the profile behind `webview` in line with the
 /// plan: installs what is wanted and missing (or named in `renew`), removes
-/// what is there and not wanted, and enables or disables the rest. The
-/// plan's `done` is called once, with what the engine made of it.
+/// what the browser gave the engine and does not want any more, and enables
+/// or disables the rest. The engine's own extensions are left as they are.
+/// The plan's `done` is called once, with what the engine made of it.
 pub fn sync_extensions(webview: &WebView, plan: super::host::ExtensionPlan) {
     let super::host::ExtensionPlan {
         wanted,
         renew,
+        given_before,
         done,
     } = plan;
     let sync = Rc::new(ExtensionSync {
@@ -1853,9 +1855,15 @@ pub fn sync_extensions(webview: &WebView, plan: super::host::ExtensionPlan) {
                     have.push((id, enabled, extension));
                 }
             }
-            // What is there and not wanted goes.
+            // What is there and not wanted goes - if the browser put it
+            // there. The engine lists extensions of its own as well (its PDF
+            // viewer, for one): they stay as they are.
             for (id, _, extension) in &have {
                 if wanted.iter().any(|wanted| wanted.id == *id) {
+                    continue;
+                }
+                if !given_before.contains(id) {
+                    sync.report.borrow_mut().engines_own.push(id.clone());
                     continue;
                 }
                 let (removing, id) = (sync.clone(), id.clone());

@@ -86,10 +86,13 @@ impl Core {
             .iter()
             .map(|extension| (extension.id.clone(), extension.directory.clone()))
             .collect();
+        // Only what this browser gave the engine is ever taken from it.
+        let given_before = synced.into_keys().collect();
         let owner = name.to_string();
         context.plan_extensions(ExtensionPlan {
             wanted,
             renew,
+            given_before,
             done: Box::new(move |report| tell(report, owner, given)),
         });
     }
@@ -171,6 +174,7 @@ impl App {
             present = report.present.len(),
             refused = report.refused.len(),
             removed = report.removed.len(),
+            engines_own = report.engines_own.len(),
             unavailable = report.unavailable.as_deref().unwrap_or(""),
             "the engine was told its extensions"
         );
@@ -179,12 +183,11 @@ impl App {
         }
         if report.unavailable.is_none() {
             if let Some(engine) = self.core.contexts.get(context) {
-                let synced: HashMap<String, String> = report
-                    .present
-                    .iter()
-                    .filter_map(|(id, _)| Some((id.clone(), given.get(id)?.clone())))
-                    .collect();
-                store::write_synced(&engine.data_dir, &synced);
+                let previous = store::read_synced(&engine.data_dir);
+                store::write_synced(
+                    &engine.data_dir,
+                    &store::synced_after(&previous, given, report),
+                );
             }
         }
         if context == DEFAULT_CONTEXT {

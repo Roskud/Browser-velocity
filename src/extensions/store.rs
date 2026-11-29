@@ -317,6 +317,33 @@ pub fn write_synced(engine_dir: &Path, synced: &std::collections::HashMap<String
     }
 }
 
+/// The record of an engine after it answered a plan: which of the
+/// extensions it was `given` (identifier to directory) it has now - and,
+/// from the `previous` record, those it would not let go of or take again.
+/// The record is what the browser may take away from the engine later: an
+/// extension the engine refused to remove is still the browser's to remove,
+/// and one it refused to take again in a new version still has the old one
+/// there.
+pub fn synced_after(
+    previous: &std::collections::HashMap<String, String>,
+    given: &std::collections::HashMap<String, String>,
+    report: &super::EngineReport,
+) -> std::collections::HashMap<String, String> {
+    let mut synced: std::collections::HashMap<String, String> = report
+        .present
+        .iter()
+        .filter_map(|(id, _)| Some((id.clone(), given.get(id)?.clone())))
+        .collect();
+    for (id, _) in &report.refused {
+        if let Some(directory) = previous.get(id) {
+            synced
+                .entry(id.clone())
+                .or_insert_with(|| directory.clone());
+        }
+    }
+    synced
+}
+
 /// Removes directories under `root` that no installed extension refers to:
 /// replaced versions and removed extensions whose files were in use. Only
 /// directories of the two shapes this module creates are touched. Returns
@@ -543,6 +570,69 @@ mod tests {
         fs::write(dir.path().join(SYNCED_FILE), b"[1, 2").unwrap();
         assert!(read_synced(dir.path()).is_empty());
         assert!(read_synced(&dir.path().join("missing")).is_empty());
+    }
+
+    #[test]
+    fn the_record_keeps_what_the_engine_would_not_let_go_of() {
+        use crate::extensions::EngineReport;
+        let map = |pairs: &[(&str, &str)]| -> std::collections::HashMap<String, String> {
+            pairs
+                .iter()
+                .map(|(id, dir)| (id.to_string(), dir.to_string()))
+                .collect()
+        };
+        let refused = |id: &str| (id.to_string(), "Unspecified error (0x80004005)".to_string());
+
+        // Taken: recorded with the directory it was given from.
+        let given = map(&[("a", "1.0-new")]);
+        let report = EngineReport {
+            present: vec![("a".into(), true)],
+            ..Default::default()
+        };
+        assert_eq!(synced_after(&map(&[]), &given, &report), given);
+
+        // Removed when it was no longer wanted: gone from the record.
+        let report = EngineReport {
+            removed: vec!["a".into()],
+            ..Default::default()
+        };
+        assert!(synced_after(&map(&[("a", "1.0")]), &map(&[]), &report).is_empty());
+
+        // The engine would not remove it: it is still the browser's to
+        // remove, the next time.
+        let report = EngineReport {
+            refused: vec![refused("a")],
+            ..Default::default()
+        };
+        assert_eq!(
+            synced_after(&map(&[("a", "1.0")]), &map(&[]), &report),
+            map(&[("a", "1.0")])
+        );
+
+        // A new version was refused: the old one is what the record says the
+        // engine has, so the new one is tried again and an uninstall still
+        // reaches it.
+        let report = EngineReport {
+            refused: vec![refused("a")],
+            ..Default::default()
+        };
+        assert_eq!(
+            synced_after(&map(&[("a", "1.0")]), &map(&[("a", "2.0")]), &report),
+            map(&[("a", "1.0")])
+        );
+
+        // Something the engine refused that the browser never gave it, and
+        // the engine's own extensions, never enter the record.
+        let report = EngineReport {
+            present: vec![("a".into(), true)],
+            refused: vec![refused("b")],
+            engines_own: vec!["mhjfbmdgcfjbbpaeojofohoefgiehjai".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            synced_after(&map(&[]), &map(&[("a", "1.0")]), &report),
+            map(&[("a", "1.0")])
+        );
     }
 
     #[test]

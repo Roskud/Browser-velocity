@@ -36,6 +36,9 @@ pub struct EngineReport {
     pub refused: Vec<(String, String)>,
     /// Extensions it had that are not wanted any more.
     pub removed: Vec<String>,
+    /// Extensions it listed that the browser never gave it - its own, such
+    /// as its PDF viewer. They are left as they are.
+    pub engines_own: Vec<String>,
     /// It could not be asked at all (extensions are not allowed in this
     /// run, or this engine has none).
     pub unavailable: Option<String>,
