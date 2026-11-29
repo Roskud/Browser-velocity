@@ -24,6 +24,10 @@ pub enum StoreError {
     Blocked(Vec<Blocker>),
     #[error("the files of the extension could not be written ({0})")]
     Io(io::ErrorKind),
+    #[error(
+        "an extension of this identifier is installed whose identity was established differently"
+    )]
+    AnotherIdentity,
     #[error(transparent)]
     Storage(#[from] storage::Error),
 }
@@ -206,13 +210,24 @@ pub fn install(
     let now = now_ms();
     let recorded = (|| -> Result<Option<String>, StoreError> {
         let tx = conn.transaction()?;
-        let previous: Option<String> = tx
+        let previous: Option<(String, bool)> = tx
             .query_row(
-                "SELECT directory FROM extensions WHERE id = ?1",
+                "SELECT directory, verified FROM extensions WHERE id = ?1",
                 [&package.id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get::<_, i64>(1)? != 0)),
             )
             .optional()?;
+        // Identifiers of signed and unsigned packages never meet (see
+        // `Package::assemble`). Should they ever: a package does not take
+        // the place - and with it the stored data - of an extension whose
+        // identity was established in another way.
+        if previous
+            .as_ref()
+            .is_some_and(|(_, verified)| *verified != package.verified)
+        {
+            return Err(StoreError::AnotherIdentity);
+        }
+        let previous = previous.map(|(directory, _)| directory);
         tx.execute(
             "INSERT INTO extensions (id, name, version, description, enabled, directory, origin,
                  source, verified, manifest_version, assessment, options_page, popup_page, icon,

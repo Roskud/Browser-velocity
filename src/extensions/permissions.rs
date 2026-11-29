@@ -132,6 +132,15 @@ fn read_pattern(pattern: &str) -> Pattern {
     match host {
         "" => Pattern::Other,
         "*" => Pattern::AllSites,
+        // A host this reader cannot name (an escape, a name that is not
+        // ASCII) is a host to the engine all the same, and which one is
+        // anybody's guess: it counts as every site, never as none.
+        _ if !host.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '*' | '_' | '[' | ']' | ':')
+        }) =>
+        {
+            Pattern::AllSites
+        }
         // Every site under a top-level domain is as good as every site.
         _ if host
             .strip_prefix("*.")
@@ -139,13 +148,7 @@ fn read_pattern(pattern: &str) -> Pattern {
         {
             Pattern::AllSites
         }
-        _ if host.chars().all(|c| {
-            c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '*' | '_' | '[' | ']' | ':')
-        }) =>
-        {
-            Pattern::Host(host.to_string())
-        }
-        _ => Pattern::Other,
+        _ => Pattern::Host(host.to_string()),
     }
 }
 
@@ -286,6 +289,9 @@ mod tests {
             &["https://*:8443/*"],
             &["*://*.com/*"],
             &["wss://*/*"],
+            // A host that cannot be named here is not "no site".
+            &["https://%6dail.example.com/*"],
+            &["https://\u{431}\u{430}\u{43d}\u{43a}.\u{440}\u{444}/*"],
         ] {
             assert_eq!(sites(all), SiteAccess::All, "{all:?}");
         }

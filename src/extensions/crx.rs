@@ -55,6 +55,8 @@ pub struct Crx<'a> {
 const MAGIC: &[u8; 4] = b"Cr24";
 const SIGNED_PREFIX: &[u8] = b"CRX3 SignedData\0";
 /// Most proofs looked at: real packages have two or three.
+/// The engine itself reads no header larger than this.
+const MAX_HEADER_BYTES: usize = 256 * 1024;
 const MAX_PROOFS: usize = 8;
 
 /// Does `bytes` begin like a `.crx` package?
@@ -217,6 +219,11 @@ pub fn open(bytes: &[u8]) -> Result<Crx<'_>, CrxError> {
         _ => return Err(CrxError::Damaged("an unknown version of the format")),
     }
     let header_length = word(4)? as usize;
+    // Real headers are a kilobyte or two. Every field of one is looked at,
+    // so its size is limited before that, not after.
+    if header_length > MAX_HEADER_BYTES {
+        return Err(CrxError::Damaged("the header is too large"));
+    }
     let header = rest
         .get(8..8usize.saturating_add(header_length))
         .ok_or(CrxError::Damaged("the header is cut short"))?;
@@ -613,5 +620,18 @@ mod tests {
         bytes.extend_from_slice(&(header.len() as u32).to_le_bytes());
         bytes.extend_from_slice(&header);
         assert_eq!(open(&bytes), Err(CrxError::UnsupportedKey));
+    }
+
+    #[test]
+    fn a_header_larger_than_any_real_one_is_refused_before_it_is_read() {
+        let mut bytes = b"Cr24".to_vec();
+        bytes.extend_from_slice(&3u32.to_le_bytes());
+        let header = [0x12u8, 0x00].repeat(MAX_HEADER_BYTES / 2 + 1);
+        bytes.extend_from_slice(&(header.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&header);
+        assert!(matches!(
+            open(&bytes),
+            Err(CrxError::Damaged("the header is too large"))
+        ));
     }
 }

@@ -90,18 +90,31 @@ fn shown(text: &str) -> String {
     joined.chars().take(MAX_TEXT_CHARS).collect()
 }
 
-fn strings(value: Option<&Value>) -> Vec<String> {
-    value
-        .and_then(Value::as_array)
-        .map(|list| {
-            list.iter()
-                .take(MAX_LIST)
-                .filter_map(Value::as_str)
-                .map(|item| item.trim().to_string())
-                .filter(|item| !item.is_empty() && item.len() <= 512)
-                .collect()
-        })
-        .unwrap_or_default()
+/// A list of the manifest that is judged entry by entry. The engine is
+/// handed the whole manifest, so there is no entry here that may go
+/// unjudged: a list too long, an entry too long or one that is not text
+/// refuses the manifest rather than being skipped.
+fn strings(value: Option<&Value>) -> Result<Vec<String>, ManifestError> {
+    let Some(list) = value.and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    if list.len() > MAX_LIST {
+        return Err(ManifestError::Invalid("a list too long to judge"));
+    }
+    let mut items = Vec::with_capacity(list.len());
+    for item in list {
+        let item = item
+            .as_str()
+            .ok_or(ManifestError::Invalid("a list entry that is not text"))?
+            .trim();
+        if item.len() > 512 {
+            return Err(ManifestError::Invalid("a list entry too long to judge"));
+        }
+        if !item.is_empty() {
+            items.push(item.to_string());
+        }
+    }
+    Ok(items)
 }
 
 /// Is this entry of a permission list a site pattern rather than the name of
@@ -219,8 +232,8 @@ impl Manifest {
         // Version 2 lists sites among the permissions; version 3 lists them
         // apart. Content scripts name theirs themselves.
         let mut permissions = Vec::new();
-        let mut hosts = strings(document.get("host_permissions"));
-        for item in strings(document.get("permissions")) {
+        let mut hosts = strings(document.get("host_permissions"))?;
+        for item in strings(document.get("permissions"))? {
             if is_host_pattern(&item) {
                 hosts.push(item);
             } else {
@@ -228,13 +241,16 @@ impl Manifest {
             }
         }
         if let Some(scripts) = document.get("content_scripts").and_then(Value::as_array) {
-            for script in scripts.iter().take(MAX_LIST) {
-                hosts.extend(strings(script.get("matches")));
+            if scripts.len() > MAX_LIST {
+                return Err(ManifestError::Invalid("a list too long to judge"));
+            }
+            for script in scripts {
+                hosts.extend(strings(script.get("matches"))?);
             }
         }
         let mut optional_permissions = Vec::new();
-        let mut optional_hosts = strings(document.get("optional_host_permissions"));
-        for item in strings(document.get("optional_permissions")) {
+        let mut optional_hosts = strings(document.get("optional_host_permissions"))?;
+        for item in strings(document.get("optional_permissions"))? {
             if is_host_pattern(&item) {
                 optional_hosts.push(item);
             } else {
@@ -643,5 +659,47 @@ mod tests {
         assert_eq!(compare_versions("1.0", "1"), Equal);
         assert_eq!(compare_versions("2024.1.1", "2024.1.1.1"), Less);
         assert_eq!(compare_versions("3", "2.99.99.99"), Greater);
+    }
+
+    #[test]
+    fn nothing_in_a_judged_list_goes_unjudged() {
+        // The engine is handed the whole manifest: an entry this reader
+        // would skip is an entry nobody judged.
+        let with = |field: &str, list: serde_json::Value| {
+            let mut document = serde_json::json!({
+                "manifest_version": 3, "name": "x", "version": "1"
+            });
+            document[field] = list;
+            Manifest::parse(document.to_string().as_bytes())
+        };
+        let padded = |last: &str| {
+            let mut list: Vec<String> = vec!["storage".into(); MAX_LIST];
+            list.push(last.into());
+            serde_json::json!(list)
+        };
+        for field in [
+            "permissions",
+            "optional_permissions",
+            "host_permissions",
+            "optional_host_permissions",
+        ] {
+            assert!(with(field, padded("proxy")).is_err(), "{field}");
+            let long = format!("https://*/{}", "*".repeat(600));
+            assert!(with(field, serde_json::json!([long])).is_err(), "{field}");
+            assert!(
+                with(field, serde_json::json!([{ "proxy": true }])).is_err(),
+                "{field}"
+            );
+            assert!(
+                with(field, serde_json::json!(vec!["storage"; MAX_LIST])).is_ok(),
+                "{field}"
+            );
+        }
+        let scripts: Vec<serde_json::Value> = (0..=MAX_LIST)
+            .map(|_| serde_json::json!({ "matches": ["https://a.example/*"], "js": ["a.js"] }))
+            .collect();
+        assert!(with("content_scripts", serde_json::json!(scripts)).is_err());
+        let matches = serde_json::json!([{ "matches": padded("<all_urls>"), "js": ["a.js"] }]);
+        assert!(with("content_scripts", matches).is_err());
     }
 }

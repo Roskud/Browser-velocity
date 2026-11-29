@@ -123,6 +123,7 @@ impl<'a> Archive<'a> {
         let mut entries = Vec::with_capacity(count);
         let mut at = 0usize;
         let mut total = 0u64;
+        let mut packed = 0u64;
         for _ in 0..count {
             let header = directory
                 .get(at..at + CENTRAL_LEN)
@@ -173,6 +174,18 @@ impl<'a> Archive<'a> {
                 total += u64::from(size);
                 if total > limits.max_total_bytes {
                     return Err(ZipError::TooLarge(limits.max_total_bytes));
+                }
+                // What is read is limited as well as what comes out: the
+                // packed data of all files has to fit into the archive (so
+                // no two files share theirs), and packing does not make a
+                // file larger by more than a little.
+                packed += u64::from(compressed_size);
+                if packed > bytes.len() as u64 {
+                    return Err(ZipError::Damaged("files that share their data"));
+                }
+                let roomy = u64::from(size) + u64::from(size) / 8 + 64;
+                if u64::from(compressed_size) > roomy {
+                    return Err(ZipError::Damaged("a file packed larger than it is"));
                 }
             }
             entries.push(Entry {
@@ -491,14 +504,42 @@ mod tests {
         // ...or to be longer than what is there.
         let mut bytes = good.clone();
         bytes[directory + 20..directory + 24].copy_from_slice(&0x00FF_FFFFu32.to_le_bytes());
-        let archive = open(&bytes).unwrap();
-        assert!(matches!(
-            archive.read(&archive.entries()[0]),
-            Err(ZipError::Damaged(_))
-        ));
+        assert!(matches!(open(&bytes), Err(ZipError::Damaged(_))));
         // The second file is still readable from the good archive.
         let archive = open(&good).unwrap();
         assert_eq!(archive.read(&archive.entries()[1]).unwrap(), b"world");
+    }
+
+    #[test]
+    fn files_cannot_share_their_data_or_be_packed_larger_than_they_are() {
+        // Many entries over one stream that unpacks to nothing: each read
+        // would inflate all of it again. The directory is refused.
+        let stream: Vec<u8> = [0u8, 0, 0, 0xFF, 0xFF]
+            .repeat(4000)
+            .into_iter()
+            .chain([3, 0])
+            .collect();
+        let shared = File {
+            method: Some(METHOD_DEFLATED),
+            declared_size: Some(0),
+            declared_crc: Some(0),
+            ..File::stored("a.js", &stream)
+        };
+        let one = archive(std::slice::from_ref(&shared));
+        assert!(matches!(open(&one), Err(ZipError::Damaged(_))));
+        // The same data named by two entries: more packed data than file.
+        let big = vec![7u8; 4096];
+        let good = archive(&[File::stored("a.bin", &big), File::stored("b.bin", b"x")]);
+        let eocd = good.len() - 22;
+        let directory = u32_at(&good, eocd + 16).unwrap() as usize;
+        let second = directory + 46 + "a.bin".len();
+        let mut bytes = good.clone();
+        // The second entry points at the first one's data, 20 times over
+        // would not fit; here its packed size alone exceeds what is left.
+        bytes[second + 20..second + 24].copy_from_slice(&(good.len() as u32).to_le_bytes());
+        bytes[second + 24..second + 28].copy_from_slice(&(good.len() as u32).to_le_bytes());
+        assert!(matches!(open(&bytes), Err(ZipError::Damaged(_))));
+        assert!(open(&good).is_ok());
     }
 
     #[test]
@@ -523,8 +564,7 @@ mod tests {
         };
         for file in [wrong_crc, grows, shrinks, garbage] {
             let bytes = archive(std::slice::from_ref(&file));
-            let archive = open(&bytes).unwrap();
-            let outcome = archive.read(&archive.entries()[0]);
+            let outcome = open(&bytes).and_then(|archive| archive.read(&archive.entries()[0]));
             assert!(
                 matches!(outcome, Err(ZipError::Damaged(_))),
                 "{}: {outcome:?}",

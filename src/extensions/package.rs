@@ -132,17 +132,31 @@ pub struct Package {
 
 /// Names Windows reserves for devices, whatever follows a dot.
 fn is_reserved_device(component: &str) -> bool {
+    // Spaces before the dot do not count for Windows ("nul .js" is NUL),
+    // and the superscript digits are port numbers to it as well.
     let stem = component
         .split('.')
         .next()
         .unwrap_or("")
+        .trim_end_matches(' ')
         .to_ascii_uppercase();
-    matches!(
+    let mut letters = stem.chars();
+    let port = matches!(
+        (
+            letters.next(),
+            letters.next(),
+            letters.next(),
+            letters.next(),
+            letters.next()
+        ),
+        (Some('C'), Some('O'), Some('M'), Some(digit), None)
+            | (Some('L'), Some('P'), Some('T'), Some(digit), None)
+            if digit.is_ascii_digit() || matches!(digit, '\u{b9}' | '\u{b2}' | '\u{b3}')
+    );
+    port || matches!(
         stem.as_str(),
         "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-    ) || (stem.len() == 4
-        && (stem.starts_with("COM") || stem.starts_with("LPT"))
-        && stem.as_bytes()[3].is_ascii_digit())
+    )
 }
 
 /// A name from a package as a path that may be created under the directory
@@ -342,37 +356,62 @@ impl Package {
         };
         let manifest = Manifest::parse(file("manifest.json").ok_or(ManifestError::Missing)?)?;
 
-        // The key that fixes the identifier: the one the signature proves,
-        // else the manifest's own, else one derived from the name - so that
-        // installing the same unsigned extension again replaces it.
+        // The key that fixes the identifier. Only a signature proves a key:
+        // a package with one has the identifier of that key. A package
+        // without has an identifier of the browser's own making, derived
+        // from the key its manifest names (keys are public: anybody can
+        // name anybody's) or, failing that, from its name - so that
+        // installing the same unsigned extension again replaces it, and so
+        // that it can never be, or replace, the extension whose key it
+        // names.
         let standard = base64::engine::general_purpose::STANDARD;
+        let derived = |domain: &[u8], material: &[u8]| {
+            let mut seed = domain.to_vec();
+            seed.extend_from_slice(material);
+            ring::digest::digest(&ring::digest::SHA256, &seed)
+                .as_ref()
+                .to_vec()
+        };
         let (key_bytes, verified) = match (&proven_key, &manifest.key) {
             (Some(key), _) => (key.clone(), true),
-            (None, Some(key)) => (
-                standard
+            (None, Some(key)) => {
+                let named = standard
                     .decode(key.trim_end_matches('='))
                     .or_else(|_| standard.decode(key))
                     .or_else(|_| {
                         base64::engine::general_purpose::STANDARD_NO_PAD
                             .decode(key.trim_end_matches('='))
                     })
-                    .map_err(|_| PackageError::BadKey)?,
-                false,
-            ),
-            (None, None) => {
-                let mut seed = b"velocity: an extension without a key\0".to_vec();
-                seed.extend_from_slice(manifest.name.as_bytes());
+                    .map_err(|_| PackageError::BadKey)?;
+                if named.is_empty() {
+                    return Err(PackageError::BadKey);
+                }
                 (
-                    ring::digest::digest(&ring::digest::SHA256, &seed)
-                        .as_ref()
-                        .to_vec(),
+                    derived(b"velocity: an unsigned extension naming a key\0", &named),
+                    false,
+                )
+            }
+            (None, None) => {
+                // The name as the extension's own default language has it:
+                // the placeholder alone ("__MSG_extName__") is the same in
+                // any number of unrelated extensions.
+                let mut material = manifest.name.as_bytes().to_vec();
+                if let Some(message) = Manifest::message_key(&manifest.name) {
+                    let own = manifest
+                        .locale_files(&[])
+                        .iter()
+                        .filter_map(|path| file(path))
+                        .find_map(|messages| message_from(messages, message))
+                        .unwrap_or_default();
+                    material.push(0);
+                    material.extend_from_slice(own.as_bytes());
+                }
+                (
+                    derived(b"velocity: an extension without a key\0", &material),
                     false,
                 )
             }
         };
-        if key_bytes.is_empty() {
-            return Err(PackageError::BadKey);
-        }
         let id = id_of_key(&key_bytes);
         let key = standard.encode(&key_bytes);
 
@@ -602,7 +641,16 @@ mod tests {
         // With a key of its own.
         let manifest = MANIFEST.replacen('{', "{ \"key\": \"QSBrZXkgb2YgaXRzIG93bg==\",", 1);
         let with_key = Package::from_bytes(&archive(&files(&manifest)), &["en"]).unwrap();
-        assert_eq!(with_key.id, id_of_key(b"A key of its own"));
+        // The key it names is not proven, so the identifier is not that
+        // key's: it is one of the browser's making, the same every time.
+        assert_ne!(with_key.id, id_of_key(b"A key of its own"));
+        assert!(is_valid_id(&with_key.id));
+        assert_eq!(
+            with_key.id,
+            Package::from_bytes(&archive(&files(&manifest)), &["ru"])
+                .unwrap()
+                .id
+        );
         assert!(!with_key.verified);
         assert_eq!(with_key.origin, Origin::Zip);
         // Without: the same name gives the same identifier, another name
@@ -679,6 +727,38 @@ mod tests {
     }
 
     #[test]
+    fn an_unsigned_archive_cannot_have_the_identifier_of_a_signed_extension() {
+        // A signed package and an archive that names the same key.
+        let signer = crate::extensions::crx::testkit::Signer::rsa();
+        let signed = Package::from_bytes(
+            &crate::extensions::crx::testkit::package(&archive(&files(MANIFEST)), &signer, &[]),
+            &["en"],
+        )
+        .unwrap();
+        assert!(signed.verified);
+        let key = base64::engine::general_purpose::STANDARD.encode(signer.public_key());
+        let manifest = MANIFEST.replacen('{', &format!("{{ \"key\": \"{key}\","), 1);
+        let copy = Package::from_bytes(&archive(&files(&manifest)), &["en"]).unwrap();
+        assert!(!copy.verified);
+        assert_ne!(copy.id, signed.id);
+    }
+
+    #[test]
+    fn archives_without_a_key_are_told_apart_by_their_own_name() {
+        // Two unrelated extensions that use the same placeholder.
+        let other = |name: &str| {
+            let mut all = files(MANIFEST);
+            all[6] = File::new(
+                "_locales/en/messages.json",
+                format!("{{\"name\": {{\"message\": \"{name}\"}}}}").as_bytes(),
+            );
+            Package::from_bytes(&archive(&all), &["ru"]).unwrap().id
+        };
+        assert_ne!(other("One thing"), other("Another thing"));
+        assert_eq!(other("One thing"), other("One thing"));
+    }
+
+    #[test]
     fn names_that_cannot_be_files_refuse_the_package() {
         for name in [
             "../outside.js",
@@ -693,6 +773,10 @@ mod tests {
             "con.js",
             "lib/NUL",
             "lib/com7.txt",
+            "lib/nul .js",
+            "aux  .txt",
+            "com\u{b9}.js",
+            "LPT\u{b3}",
             "wild*.js",
             "q?.js",
             "tab\tname.js",
@@ -776,9 +860,13 @@ mod tests {
         assert_eq!(package.name, "Пример расширения");
         assert_eq!(package.file_count(), 8);
         assert_eq!(package.left_out, 2);
-        // It kept the key it was written with, and so its identifier.
-        let original = Package::from_bytes(&archive(&files(MANIFEST)), &["en"]).unwrap();
-        assert_eq!(package.id, original.id);
+        // A folder is unsigned: its identifier is derived, and stable.
+        assert!(is_valid_id(&package.id));
+        assert_eq!(
+            package.id,
+            Package::from_folder(&folder, &["en"]).unwrap().id
+        );
+        assert!(!package.verified);
         // A folder without a manifest is not an extension.
         assert!(matches!(
             Package::from_folder(dir.path(), &["en"]),

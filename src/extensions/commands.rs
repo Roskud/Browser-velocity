@@ -66,6 +66,7 @@ fn store_error(err: StoreError) -> CmdError {
     match err {
         StoreError::Blocked(_) => error("extension_blocked", err),
         StoreError::Io(_) => error("extension_write_failed", err),
+        StoreError::AnotherIdentity => error("extension_another_identity", err),
         StoreError::Storage(err) => err.into(),
     }
 }
@@ -365,6 +366,18 @@ pub fn handle(
                 Ok(reference) => reference,
                 Err(err) => return Some(Err(error(err.code(), err))),
             };
+            // With the system's proxy settings or a PAC script the engine
+            // finds its own way out, and this downloader does not know it:
+            // it would connect directly, which is not how the tabs go.
+            if matches!(
+                core.settings.proxy_mode,
+                crate::proxy::config::ProxyMode::System | crate::proxy::config::ProxyMode::Pac
+            ) {
+                return Some(Err(error(
+                    "download_route_unknown",
+                    "with the system proxy settings or a PAC script the browser cannot fetch a package the way tabs go",
+                )));
+            }
             let version = crate::webview::engine_version();
             let address = webstore::package_address(&reference, version.as_deref());
             let reader = Reader::new(core);
