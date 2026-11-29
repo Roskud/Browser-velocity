@@ -713,7 +713,9 @@ impl BrowserWindow {
                     Ok(row) => {
                         self.downloads.insert((view, key), row);
                         core.downloads_live.insert(row, (0, total_bytes));
-                        self.toast("info", "toast.download_started", json!({ "name": name }));
+                        if core.settings.notify_on_download_start {
+                            self.toast("info", "toast.download_started", json!({ "name": name }));
+                        }
                     }
                     Err(err) => tracing::error!(%err, "cannot record download"),
                 }

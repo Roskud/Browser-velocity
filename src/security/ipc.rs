@@ -177,6 +177,16 @@ const CAPABILITIES: &[(&str, &[Who])] = &[
     ("bookmarks.remove", &[Who::Overlay, Who::Page(P::Bookmarks)]),
     ("bookmarks.", &[Who::Page(P::Bookmarks)]),
     // --- downloads -----------------------------------------------------------
+    // Opening the downloads folder is also offered in Settings.
+    (
+        "downloads.open_dir",
+        &[
+            Who::Chrome,
+            Who::Overlay,
+            Who::Page(P::Downloads),
+            Who::Page(P::Settings),
+        ],
+    ),
     (
         "downloads.",
         &[Who::Chrome, Who::Overlay, Who::Page(P::Downloads)],

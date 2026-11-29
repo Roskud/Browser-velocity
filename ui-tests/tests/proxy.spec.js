@@ -292,6 +292,23 @@ test("site rules: list, toggle, add and inspect a route", async ({ page }) => {
   expect(errors).toEqual([]);
 });
 
+test("a rule with many domains shows a few and expands on demand", async ({ page }) => {
+  const state = JSON.parse(JSON.stringify(defaults["proxy.state"]));
+  state.rules[1].pattern = "a.example\nb.example\nc.example\nd.example\ne.example";
+  await open(page, { "proxy.state": state });
+  await page.locator(".nav-item", { hasText: "Site rules" }).click();
+  const rule = page.locator(".list-item.rule").nth(1);
+  // Only the first three are shown, with a control for the rest.
+  await expect(rule.locator(".rule-pattern")).toHaveCount(3);
+  const more = rule.locator(".rule-more");
+  await expect(more).toHaveText("show 2 more");
+  await more.click();
+  await expect(rule.locator(".rule-pattern")).toHaveCount(5);
+  await expect(rule.locator(".rule-more")).toHaveText("collapse");
+  await rule.locator(".rule-more").click();
+  await expect(rule.locator(".rule-pattern")).toHaveCount(3);
+});
+
 test("rotation settings are saved as a whole object", async ({ page }) => {
   await open(page, { "settings.set": { restart_required: false }, "proxy.rotate_now": { name: "Amsterdam SOCKS" } });
   await page.locator(".nav-item", { hasText: "Rotation" }).click();

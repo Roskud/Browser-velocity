@@ -210,6 +210,21 @@ test("history: grouped by day, searchable, and cleared only on request", async (
   expect(errors).toEqual([]);
 });
 
+test("downloads: the folder opens from the page and from Settings, and the start notice can be turned off", async ({ page }) => {
+  let errors = await open(page, "downloads");
+  await page.locator('[data-action="open-folder"]').click();
+  expect(await count(page, "downloads.open_dir")).toBe(1);
+  expect(errors).toEqual([]);
+
+  errors = await open(page, "settings", { "settings.set": { restart_required: false } });
+  await page.locator(".nav-item", { hasText: "Downloads" }).click();
+  await page.locator('[data-action="open-folder"]').click();
+  expect(await count(page, "downloads.open_dir")).toBe(1);
+  await page.locator(".row", { hasText: "Notify when a download starts" }).locator(".switch").click();
+  expect(await last(page, "settings.set")).toEqual({ key: "notify_on_download_start", value: false });
+  expect(errors).toEqual([]);
+});
+
 test("downloads: a file that can run programs is opened only after a yes", async ({ page }) => {
   const errors = await open(page, "downloads", {
     "downloads.list": [

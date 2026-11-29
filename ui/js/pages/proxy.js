@@ -1102,18 +1102,33 @@ function ruleRow(rule, index, count) {
       : rule.action === "direct"
         ? h("span.rule-target.direct", icon("globe"), h("span", { text: t("pm.rule.action.direct") }))
         : h("span.rule-target.block", icon("close"), h("span", { text: t("pm.rule.action.block") }));
+  // A rule may list many domains. Only the first few are shown; the rest
+  // open on demand, so a long rule does not take over the list.
+  const patterns = rule.pattern.split("\n").filter((p) => p);
+  const SHOWN = 3;
+  const patternsBox = h("div.title.mono.rule-patterns");
+  let expanded = false;
+  const drawPatterns = () => {
+    const nodes = (expanded ? patterns : patterns.slice(0, SHOWN)).map((p) => h("div.rule-pattern", { text: p }));
+    if (patterns.length > SHOWN) {
+      nodes.push(
+        h("button.rule-more", {
+          text: expanded ? t("pm.rule.collapse") : t("pm.rule.more", { count: patterns.length - SHOWN }),
+          onclick: () => {
+            expanded = !expanded;
+            drawPatterns();
+          },
+        })
+      );
+    }
+    mount(patternsBox, ...nodes);
+  };
+  drawPatterns();
   return h(
     "div.list-item.rule",
     { class: rule.enabled ? "" : "disabled" },
     h("span.rule-index", { text: String(index + 1) }),
-    h(
-      "div.grow",
-      h(
-        "div.title.mono.rule-patterns",
-        rule.pattern.split("\n").filter((p) => p).map((p) => h("div.rule-pattern", { text: p }))
-      ),
-      rule.note ? h("div.sub", { text: rule.note }) : null
-    ),
+    h("div.grow", patternsBox, rule.note ? h("div.sub", { text: rule.note }) : null),
     target,
     toggle(rule.enabled, (enabled) =>
       mutate("proxy.rule_update", {

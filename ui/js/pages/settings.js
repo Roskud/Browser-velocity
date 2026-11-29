@@ -329,7 +329,7 @@ function updateFailureText(error) {
 
 function updateSection() {
   const s = updater.status || { current: "", newer: false };
-  const body = [row(t("set.update.current"), "", h("span.mono", { text: s.current || "–" }))];
+  const body = [h("div.group", row(t("set.update.current"), "", h("span.mono", { text: s.current || "–" })))];
   if (updater.checking) {
     body.push(h("p.section-note.update-checking", h("span.spinner"), h("span", { text: " " + t("set.update.checking") })));
   } else if (updater.failure) {
@@ -486,9 +486,14 @@ const views = {
       h(
         "div.group",
         row(t("set.downloads.dir"), t("set.downloads.dir.desc", { dir: data.download_dir }), text("download_dir", data.download_dir), "stack"),
-        row(t("set.downloads.ask"), "", bool("ask_download_location"))
+        row(t("set.downloads.ask"), "", bool("ask_download_location")),
+        row(t("set.downloads.notify"), t("set.downloads.notify.desc"), bool("notify_on_download_start"))
       ),
-      h("button.linkish", { text: t("set.open_downloads"), onclick: (event) => openUrl("velocity://downloads", event) })
+      h(
+        "div.row-buttons",
+        h("button.btn", { attrs: { "data-action": "open-folder" }, text: t("dl.open_folder"), onclick: () => call("downloads.open_dir").catch(showError) }),
+        h("button.linkish", { text: t("set.open_downloads"), onclick: (event) => openUrl("velocity://downloads", event) })
+      )
     ),
   ],
   privacy: () => {

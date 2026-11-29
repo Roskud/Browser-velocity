@@ -196,6 +196,7 @@ const defaults = {
       clear_on_exit: { history: false, downloads: false, cookies: false, cache: false },
       hardware_acceleration: true, devtools_enabled: false, file_urls_enabled: false,
       update_notifications_enabled: true,
+      notify_on_download_start: true,
     },
     defaults: {},
     restart_keys: ["native_window_frame", "hardware_acceleration"],

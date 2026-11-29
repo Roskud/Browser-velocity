@@ -368,3 +368,17 @@ pre.pac {
 .field.port {
   max-width: 110px;
 }
+
+/* A rule's domain list, with a collapsed/expanded control */
+.rule-patterns { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; }
+.rule-more {
+  margin-top: 2px;
+  padding: 0;
+  background: none;
+  border: none;
+  color: var(--accent, #7c5cff);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.rule-more:hover { text-decoration: underline; }

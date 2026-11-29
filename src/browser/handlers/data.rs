@@ -463,6 +463,13 @@ pub fn handle(
                 open_download(conn, open.id, open.confirmed, show)
             })
         }
+        "downloads.open_dir" => {
+            let dir = core.download_dir().to_path_buf();
+            if let Err(err) = crate::app::shell::platform::open_path(&dir) {
+                return Some(Err(CmdError::internal(err)));
+            }
+            Some(Ok(Value::Null))
+        }
         "downloads.cancel" | "downloads.pause" | "downloads.resume" => {
             #[derive(Deserialize)]
             struct Id {

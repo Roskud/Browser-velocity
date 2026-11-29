@@ -42,7 +42,13 @@ mount(
               }
               await load();
             },
-          })
+          }),
+          h(
+            "button.btn",
+            { attrs: { "data-action": "open-folder" }, onclick: () => call("downloads.open_dir").catch(showError) },
+            icon("folder"),
+            t("dl.open_folder")
+          )
         )
       ),
       h("div.tools", h("div.search-box.grow", icon("search"), search)),

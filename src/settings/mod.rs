@@ -128,6 +128,9 @@ pub struct Settings {
     /// Empty = the system Downloads folder.
     pub download_dir: String,
     pub ask_download_location: bool,
+    /// Show a short notice when a download starts.
+    #[serde(default = "yes")]
+    pub notify_on_download_start: bool,
 
     // ---- Privacy ---------------------------------------------------------
     pub tracking_prevention: TrackingLevel,
@@ -200,6 +203,7 @@ impl Default for Settings {
 
             download_dir: String::new(),
             ask_download_location: false,
+            notify_on_download_start: true,
 
             tracking_prevention: TrackingLevel::Balanced,
             adblock_enabled: true,
