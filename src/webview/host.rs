@@ -1453,6 +1453,37 @@ impl ContentView {
         self.eval("(function(){try{window.getSelection().removeAllRanges()}catch(e){}})()");
     }
 
+    /// Puts cookies another browser had into this view's engine profile.
+    /// `None` where the engine offers no way to (the development shell).
+    pub fn add_cookies(&self, cookies: &[crate::migration::Cookie]) -> Option<(usize, usize)> {
+        #[cfg(windows)]
+        {
+            let added = super::win::add_cookies(&self.webview, cookies);
+            Some((added.added, added.refused))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = cookies;
+            None
+        }
+    }
+
+    /// The cookies this view's engine profile would send to `uri`, as
+    /// (name, value) pairs (the self-test reads back an import with it).
+    pub fn read_cookies(
+        &self,
+        uri: &str,
+        done: impl FnOnce(std::result::Result<Vec<(String, String)>, String>) + 'static,
+    ) {
+        #[cfg(windows)]
+        super::win::read_cookies(&self.webview, uri, done);
+        #[cfg(not(windows))]
+        {
+            let _ = uri;
+            done(Err("the engine offers no cookie store here".into()));
+        }
+    }
+
     /// Answers a pending site permission request.
     pub fn resolve_permission(&self, request: u64, allow: Option<bool>) {
         #[cfg(windows)]

@@ -35,6 +35,7 @@
 mod chromium;
 #[cfg(shell)]
 pub mod commands;
+mod cookies;
 mod discover;
 mod files;
 mod firefox;
@@ -52,6 +53,7 @@ use std::{
 use rusqlite::Connection;
 use serde::Serialize;
 
+pub use cookies::{Cookie, CookieSet, SameSite};
 pub use discover::{discover, Roots};
 pub use files::{remove_leftover_copies, scratch_dir};
 pub use pages::{chromium_time_to_unix_ms, firefox_time_to_unix_ms};
@@ -110,6 +112,12 @@ pub struct Source {
     pub bookmarks_encrypted: bool,
     /// The database the history is read from, if the profile has one.
     pub history: Option<PathBuf>,
+    /// The database the cookies (the sites the user is signed in to) are
+    /// read from, if the profile has one.
+    pub cookies: Option<PathBuf>,
+    /// The browser's `Local State`, which holds the key its cookies are
+    /// encrypted with (the Chromium family).
+    pub local_state: Option<PathBuf>,
 }
 
 /// The language the names the import makes up are in.
@@ -182,6 +190,7 @@ impl KnownFolder {
 pub struct Options {
     pub bookmarks: bool,
     pub history: bool,
+    pub cookies: bool,
 }
 
 /// One of the two kinds of data.
@@ -189,6 +198,7 @@ pub struct Options {
 pub enum Part {
     Bookmarks,
     History,
+    Cookies,
 }
 
 impl Part {
@@ -196,6 +206,7 @@ impl Part {
         match self {
             Part::Bookmarks => "bookmarks",
             Part::History => "history",
+            Part::Cookies => "cookies",
         }
     }
 }
@@ -210,7 +221,7 @@ impl std::fmt::Display for Part {
 /// Velocity's bookmarks and history are as they were.
 #[derive(Debug, thiserror::Error)]
 pub enum ImportError {
-    #[error("neither bookmarks nor history were chosen")]
+    #[error("nothing was chosen to import")]
     NothingChosen,
     #[error("this profile has no {0} to import")]
     Missing(Part),
@@ -231,12 +242,16 @@ impl ImportError {
             ImportError::NothingChosen => "migration_nothing_chosen",
             ImportError::Missing(Part::Bookmarks) => "migration_bookmarks_missing",
             ImportError::Missing(Part::History) => "migration_history_missing",
+            ImportError::Missing(Part::Cookies) => "migration_cookies_missing",
             ImportError::Unreadable(Part::Bookmarks, _) => "migration_bookmarks_unreadable",
             ImportError::Unreadable(Part::History, _) => "migration_history_unreadable",
+            ImportError::Unreadable(Part::Cookies, _) => "migration_cookies_unreadable",
             ImportError::TooLarge(Part::Bookmarks) => "migration_bookmarks_too_large",
             ImportError::TooLarge(Part::History) => "migration_history_too_large",
+            ImportError::TooLarge(Part::Cookies) => "migration_cookies_too_large",
             ImportError::Malformed(Part::Bookmarks) => "migration_bookmarks_malformed",
             ImportError::Malformed(Part::History) => "migration_history_malformed",
+            ImportError::Malformed(Part::Cookies) => "migration_cookies_malformed",
             ImportError::Storage(_) => "storage",
         }
     }
@@ -266,6 +281,31 @@ pub struct Report {
     pub bookmarks: Option<BookmarkReport>,
     /// Present if history was asked for.
     pub history: Option<HistoryReport>,
+    /// Present if cookies were asked for. Filled in once the web engine has
+    /// taken them (see [`CookieReport`]).
+    pub cookies: Option<CookieReport>,
+}
+
+/// What came of the cookies: they go into the web engine's own store, not
+/// into Velocity's database, and are counted here.
+#[derive(Serialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct CookieReport {
+    /// Cookies the engine took.
+    pub imported: usize,
+    /// Cookies the other browser encrypts so that only it can read them
+    /// (app-bound encryption of newer Chrome and Edge), or that did not
+    /// decrypt.
+    pub unreadable: usize,
+    /// Cookies that were not usable, or that the engine refused.
+    pub skipped: usize,
+    /// The profile had more than the import takes; the rest was left.
+    pub truncated: bool,
+    /// Why no cookies were read at all, as a code the page has words for
+    /// ("migration_cookies_unreadable": the browser keeps its file locked
+    /// while it runs). The rest of the import is not held back by it.
+    pub error: Option<String>,
+    /// The engine cannot take cookies here (not Windows).
+    pub unsupported: bool,
 }
 
 #[derive(Serialize, Clone, Debug, Default, PartialEq, Eq)]
@@ -543,6 +583,16 @@ pub struct Gathered {
     sole: bool,
     marks: Option<BookmarkSet>,
     pages: Option<HistorySet>,
+    /// The cookies, or why none were read: they do not hold back the rest.
+    cookies: Option<Result<CookieSet, ImportError>>,
+}
+
+impl Gathered {
+    /// Takes the cookies out, for the web engine: they are not written to
+    /// Velocity's database with the rest.
+    pub fn take_cookies(&mut self) -> Option<Result<CookieSet, ImportError>> {
+        self.cookies.take()
+    }
 }
 
 /// Reads what `options` asks for from `source`.
@@ -557,7 +607,7 @@ pub fn gather(
     own_dir: &Path,
     language: Language,
 ) -> Result<Gathered, ImportError> {
-    if !options.bookmarks && !options.history {
+    if !options.bookmarks && !options.history && !options.cookies {
         return Err(ImportError::NothingChosen);
     }
     if options.bookmarks && source.bookmarks.is_none() {
@@ -566,9 +616,23 @@ pub fn gather(
     if options.history && source.history.is_none() {
         return Err(ImportError::Missing(Part::History));
     }
+    if options.cookies && source.cookies.is_none() {
+        return Err(ImportError::Missing(Part::Cookies));
+    }
     // What a run that was cut short may have left.
     remove_leftover_copies(own_dir);
     let (marks, pages) = read_source(source, options, own_dir, language)?;
+    let cookies = options
+        .cookies
+        .then(|| read_cookies(source, own_dir))
+        .map(|read| {
+            read.inspect_err(|err| {
+                tracing::info!(
+                    code = err.code(),
+                    "the other browser's cookies were not read"
+                )
+            })
+        });
     Ok(Gathered {
         browser: source.browser,
         short: source.short,
@@ -576,6 +640,7 @@ pub fn gather(
         sole: source.sole,
         marks,
         pages,
+        cookies,
     })
 }
 
@@ -613,7 +678,33 @@ pub fn write(
         profile: gathered.profile,
         bookmarks,
         history,
+        cookies: None,
     })
+}
+
+/// Reads the cookies of `source` from a private copy of its database. A
+/// browser of the Chromium family keeps its database locked while it runs:
+/// then this fails, and the user is asked to close it.
+fn read_cookies(source: &Source, own_dir: &Path) -> Result<CookieSet, ImportError> {
+    let Some(file) = &source.cookies else {
+        return Err(ImportError::Missing(Part::Cookies));
+    };
+    let copy = files::Snapshot::take(file, own_dir).map_err(|err| err.for_part(Part::Cookies))?;
+    let unusable = |err: Unusable| {
+        tracing::debug!(reason = %err.0, "another browser's cookie database cannot be used");
+        ImportError::Malformed(Part::Cookies)
+    };
+    match source.family {
+        Family::Firefox => cookies::read_firefox(copy.conn()).map_err(unusable),
+        Family::Chromium => {
+            let key = source
+                .local_state
+                .as_deref()
+                .and_then(|path| files::read_limited(path, cookies::MAX_LOCAL_STATE_BYTES).ok())
+                .and_then(|bytes| cookies::os_crypt_key(&bytes));
+            cookies::read_chromium(copy.conn(), key.as_ref()).map_err(unusable)
+        }
+    }
 }
 
 /// [`gather`] and [`write`] in one go.

@@ -114,14 +114,18 @@ test("settings: import lists the other browsers and names the chosen one by its 
   await expect(page.locator(".import-source").nth(0).locator("input")).toBeChecked();
   await expect(page.locator('[data-kind="bookmarks"]')).toBeChecked();
   await expect(page.locator('[data-kind="history"]')).toBeChecked();
+  // Sign-ins to sites come too, unless the box is cleared.
+  await expect(page.locator('[data-kind="cookies"]')).toBeChecked();
 
   // A profile without bookmarks: that box cannot be ticked.
   await page.locator(".import-source").nth(1).click();
   await expect(page.locator('[data-kind="bookmarks"]')).toBeDisabled();
   await expect(page.locator('[data-kind="bookmarks"]')).not.toBeChecked();
-  await expect(page.locator(".check-row.unavailable")).toContainText("this profile has none");
+  await expect(page.locator(".check-row.unavailable").first()).toContainText("this profile has none");
+  // Nor the cookies of a profile that has none.
+  await expect(page.locator('[data-kind="cookies"]')).toBeDisabled();
   await page.locator('[data-action="import-run"]').click();
-  expect(await last(page, "migration.run")).toEqual({ id: "0f1e2d3c4b5a6978", bookmarks: false, history: true });
+  expect(await last(page, "migration.run")).toEqual({ id: "0f1e2d3c4b5a6978", bookmarks: false, history: true, cookies: false });
 
   // What was done is told in full.
   const report = page.locator(".notice.ok");
@@ -133,6 +137,8 @@ test("settings: import lists the other browsers and names the chosen one by its 
   await expect(report).toContainText("Bookmarks left out: 2");
   await expect(report).toContainText("History addresses added: 5310; already in the history: 40.");
   await expect(report).toContainText("The latest 20000 addresses were imported");
+  await expect(report).toContainText("Cookies imported: 812 — you stay signed in to those sites.");
+  await expect(report).toContainText("Cookies left out: 3.");
   await report.getByRole("button", { name: "Open bookmarks" }).click();
   expect(await last(page, "tabs.open")).toMatchObject({ url: "velocity://bookmarks" });
 
@@ -140,16 +146,46 @@ test("settings: import lists the other browsers and names the chosen one by its 
   await page.locator(".import-source").nth(0).click();
   await page.locator('[data-kind="bookmarks"]').uncheck();
   await page.locator('[data-kind="history"]').uncheck();
+  await page.locator('[data-kind="cookies"]').uncheck();
   await expect(page.locator('[data-action="import-run"]')).toBeDisabled();
   await page.locator('[data-kind="bookmarks"]').check();
   await page.locator('[data-action="import-run"]').click();
-  expect(await last(page, "migration.run")).toEqual({ id: "a1b2c3d4e5f60718", bookmarks: true, history: false });
+  expect(await last(page, "migration.run")).toEqual({ id: "a1b2c3d4e5f60718", bookmarks: true, history: false, cookies: false });
 
   await page.locator('[data-action="import-refresh"]').click();
   await expect.poll(() => count(page, "migration.sources")).toBe(2);
   // No path of another browser is ever shown or sent.
   const calls = await page.evaluate(() => JSON.stringify(window.__mock.calls));
   expect(calls).not.toMatch(/User Data|AppData|places\.sqlite/);
+  expect(errors).toEqual([]);
+});
+
+test("settings: cookies the other browser keeps to itself, or keeps locked, are explained", async ({ page }) => {
+  const { defaults } = require("../mock-host");
+  const report = JSON.parse(JSON.stringify(defaults["migration.run"]));
+  report.cookies = { imported: 20, unreadable: 340, skipped: 0, truncated: false, error: null, unsupported: false };
+  const errors = await open(page, "settings", { "migration.run": report }, "ru");
+  await page.locator(".nav-item", { hasText: "Перенос данных" }).click();
+  await page.locator('[data-action="import-run"]').click();
+  const done = page.locator(".notice.ok");
+  await expect(done).toContainText("Cookie перенесено: 20");
+  await expect(done).toContainText("Не удалось прочитать cookie: 340. Google Chrome шифрует их так, что прочитать может только он сам");
+
+  report.cookies = { imported: 0, unreadable: 0, skipped: 0, truncated: false, error: "migration_cookies_unreadable", unsupported: false };
+  await page.evaluate((r) => (window.__mock.fixtures["migration.run"] = r), report);
+  await page.locator('[data-action="import-run"]').click();
+  await expect(page.locator(".notice.ok")).toContainText("Закройте Google Chrome и повторите перенос.");
+  expect(errors).toEqual([]);
+});
+
+test("settings: in a private window sign-ins are not offered for import", async ({ page }) => {
+  const { defaults } = require("../mock-host");
+  const errors = await open(page, "settings", { "page.init": { ...defaults["page.init"], private: true } });
+  await page.locator(".nav-item", { hasText: "Import data" }).click();
+  await expect(page.locator('[data-kind="cookies"]')).toBeDisabled();
+  await expect(page.locator(".check-row.unavailable", { hasText: "cookies" })).toContainText("not available in a private window");
+  await page.locator('[data-action="import-run"]').click();
+  expect((await last(page, "migration.run")).cookies).toBe(false);
   expect(errors).toEqual([]);
 });
 
@@ -174,10 +210,10 @@ test("settings: bookmarks a browser keeps encrypted are explained, not offered",
   });
   await page.locator(".nav-item", { hasText: "Import data" }).click();
   await expect(page.locator('[data-kind="bookmarks"]')).toBeDisabled();
-  await expect(page.locator(".check-row.unavailable")).toContainText("keeps them encrypted for itself");
-  await expect(page.locator(".check-row.unavailable")).toContainText("HTML file");
+  await expect(page.locator(".check-row.unavailable").first()).toContainText("keeps them encrypted for itself");
+  await expect(page.locator(".check-row.unavailable").first()).toContainText("HTML file");
   await page.locator('[data-action="import-run"]').click();
-  expect(await last(page, "migration.run")).toEqual({ id: "00aa11bb22cc33dd", bookmarks: false, history: true });
+  expect(await last(page, "migration.run")).toEqual({ id: "00aa11bb22cc33dd", bookmarks: false, history: true, cookies: false });
   expect(errors).toEqual([]);
 });
 
@@ -186,7 +222,7 @@ test("settings: without other browsers the import says so, in Russian too", asyn
   await page.locator(".nav-item", { hasText: "Перенос данных" }).click();
   await expect(page.locator(".empty-state")).toContainText("Другие браузеры не найдены");
   await expect(page.locator('[data-action="import-run"]')).toBeDisabled();
-  await expect(page.locator(".content")).toContainText("Пароли, cookie и расширения не переносятся");
+  await expect(page.locator(".content")).toContainText("Пароли и расширения не переносятся");
   expect(errors).toEqual([]);
 });
 

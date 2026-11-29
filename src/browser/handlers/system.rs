@@ -62,7 +62,9 @@ pub fn handle(
             return crate::privacy::commands::handle(win, core, caller, command, raw, responder)
         }
         "perf" => return crate::performance::commands::handle(win, core, command, raw, responder),
-        "migration" => return crate::migration::commands::handle(core, command, raw, responder),
+        "migration" => {
+            return crate::migration::commands::handle(win, core, caller, command, raw, responder)
+        }
         "extensions" => {
             return crate::extensions::commands::handle(win, core, command, raw, responder)
         }

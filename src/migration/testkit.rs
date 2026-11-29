@@ -452,3 +452,112 @@ pub fn write_profiles_ini(base: &Path, profiles: &[(&str, &str)]) -> Outcome {
     ini.push_str("[General]\nStartWithLastProfile=1\nVersion=2\n");
     fs::write(base.join("profiles.ini"), ini).map_err(text)
 }
+
+/// A cookie as a fixture writes it: in the clear (Firefox keeps every value
+/// so; a Chromium profile written here has no encrypted ones).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FixtureCookie {
+    pub host: String,
+    pub name: String,
+    pub value: String,
+    pub path: String,
+    /// Seconds since the Unix epoch; 0 for a session cookie.
+    pub expires_unix_s: i64,
+    pub secure: bool,
+    pub http_only: bool,
+}
+
+impl FixtureCookie {
+    pub fn new(host: &str, name: &str, value: &str) -> FixtureCookie {
+        FixtureCookie {
+            host: host.into(),
+            name: name.into(),
+            value: value.into(),
+            path: "/".into(),
+            expires_unix_s: 4_000_000_000,
+            secure: true,
+            http_only: true,
+        }
+    }
+}
+
+/// Writes `cookies.sqlite` into a Firefox profile directory, with the
+/// columns of `moz_cookies` Firefox has.
+pub fn write_firefox_cookies(profile: &Path, cookies: &[FixtureCookie]) -> Outcome {
+    fs::create_dir_all(profile).map_err(text)?;
+    let conn = Connection::open(profile.join("cookies.sqlite")).map_err(text)?;
+    conn.execute_batch(
+        "CREATE TABLE moz_cookies (
+             id INTEGER PRIMARY KEY, originAttributes TEXT NOT NULL DEFAULT '',
+             name TEXT, value TEXT, host TEXT, path TEXT, expiry INTEGER,
+             lastAccessed INTEGER, creationTime INTEGER, isSecure INTEGER,
+             isHttpOnly INTEGER, inBrowserElement INTEGER DEFAULT 0,
+             sameSite INTEGER DEFAULT 0, rawSameSite INTEGER DEFAULT 0,
+             schemeMap INTEGER DEFAULT 0, isPartitionedAttributeSet INTEGER DEFAULT 0);",
+    )
+    .map_err(text)?;
+    for cookie in cookies {
+        conn.execute(
+            "INSERT INTO moz_cookies (name, value, host, path, expiry, lastAccessed,
+                 creationTime, isSecure, isHttpOnly, sameSite)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, ?6, ?7, 1)",
+            params![
+                cookie.name,
+                cookie.value,
+                cookie.host,
+                cookie.path,
+                cookie.expires_unix_s,
+                cookie.secure as i64,
+                cookie.http_only as i64
+            ],
+        )
+        .map_err(text)?;
+    }
+    Ok(())
+}
+
+/// Writes `Network/Cookies` into a Chromium profile directory, with the
+/// columns of the `cookies` table of current versions; values in the clear.
+pub fn write_chromium_cookies(profile: &Path, cookies: &[FixtureCookie]) -> Outcome {
+    let network = profile.join("Network");
+    fs::create_dir_all(&network).map_err(text)?;
+    let conn = Connection::open(network.join("Cookies")).map_err(text)?;
+    conn.execute_batch(
+        "CREATE TABLE meta(key LONGVARCHAR NOT NULL UNIQUE PRIMARY KEY, value LONGVARCHAR);
+         INSERT INTO meta VALUES ('version', '24'), ('last_compatible_version', '24');
+         CREATE TABLE cookies(
+             creation_utc INTEGER NOT NULL, host_key TEXT NOT NULL, top_frame_site_key TEXT NOT NULL,
+             name TEXT NOT NULL, value TEXT NOT NULL, encrypted_value BLOB NOT NULL,
+             path TEXT NOT NULL, expires_utc INTEGER NOT NULL, is_secure INTEGER NOT NULL,
+             is_httponly INTEGER NOT NULL, last_access_utc INTEGER NOT NULL,
+             has_expires INTEGER NOT NULL, is_persistent INTEGER NOT NULL,
+             priority INTEGER NOT NULL, samesite INTEGER NOT NULL, source_scheme INTEGER NOT NULL,
+             source_port INTEGER NOT NULL, last_update_utc INTEGER NOT NULL,
+             source_type INTEGER NOT NULL, has_cross_site_ancestor INTEGER NOT NULL);",
+    )
+    .map_err(text)?;
+    for cookie in cookies {
+        let persistent = cookie.expires_unix_s > 0;
+        let expires = if persistent {
+            chromium_time(cookie.expires_unix_s * 1000)
+        } else {
+            0
+        };
+        conn.execute(
+            "INSERT INTO cookies VALUES
+                 (0, ?1, '', ?2, ?3, X'', ?4, ?5, ?6, ?7, 0, ?8, ?8, 1, 1, 2, 443, 0, 0, 0)",
+            params![
+                cookie.host,
+                cookie.name,
+                cookie.value,
+                cookie.path,
+                expires,
+                cookie.secure as i64,
+                cookie.http_only as i64,
+                persistent as i64
+            ],
+        )
+        .map_err(text)?;
+    }
+    Ok(())
+}

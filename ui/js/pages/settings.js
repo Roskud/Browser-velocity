@@ -162,6 +162,9 @@ const migration = {
   selected: null,
   bookmarks: true,
   history: true,
+  // Sign-ins to sites: they go into the engine of ordinary tabs, which a
+  // private window does not use.
+  cookies: !info.private,
   running: false,
   report: null,
   failure: null,
@@ -198,6 +201,7 @@ async function runImport() {
       id: source.id,
       bookmarks: source.bookmarks && migration.bookmarks,
       history: source.history && migration.history,
+      cookies: !!source.cookies && migration.cookies && !info.private,
     });
   } catch (error) {
     migration.failure = error;
@@ -239,6 +243,20 @@ function importReport(report) {
     if (pages.skipped > 0) lines.push(t("set.import.done.history_skipped", { n: pages.skipped }));
     if (pages.truncated) lines.push(t("set.import.done.history_truncated", { limit: pages.limit }));
   }
+  const cookies = report.cookies;
+  if (cookies) {
+    if (cookies.unsupported) {
+      lines.push(t("set.import.done.cookies_unsupported"));
+    } else if (cookies.error) {
+      const key = `set.import.done.${cookies.error}`;
+      lines.push(has(key) ? t(key, { browser: report.browser }) : t("set.import.done.cookies_failed"));
+    } else {
+      lines.push(cookies.imported > 0 ? t("set.import.done.cookies", { n: cookies.imported }) : t("set.import.done.cookies_none"));
+      if (cookies.unreadable > 0) lines.push(t("set.import.done.cookies_unreadable", { n: cookies.unreadable, browser: report.browser }));
+      if (cookies.skipped > 0) lines.push(t("set.import.done.cookies_skipped", { n: cookies.skipped }));
+      if (cookies.truncated) lines.push(t("set.import.done.cookies_truncated"));
+    }
+  }
   return notice(
     "ok",
     h(
@@ -262,7 +280,7 @@ function importView() {
   const sources = migration.sources || [];
   const chosen = sources.find((source) => source.id === migration.selected) || null;
   const kindBox = (kind) => {
-    const available = !!chosen && chosen[kind];
+    const available = !!chosen && chosen[kind] && !(kind === "cookies" && info.private);
     return h(
       "label.check-row",
       { class: available ? "" : "unavailable" },
@@ -278,11 +296,21 @@ function importView() {
       }),
       h("span", { text: t(`set.import.kind.${kind}`) }),
       chosen && !available
-        ? h("span.muted", { text: t(kind === "bookmarks" && chosen.bookmarks_encrypted ? "set.import.kind.bookmarks.encrypted" : `set.import.kind.${kind}.none`) })
+        ? h("span.muted", {
+            text: t(
+              kind === "bookmarks" && chosen.bookmarks_encrypted
+                ? "set.import.kind.bookmarks.encrypted"
+                : kind === "cookies" && info.private
+                  ? "set.import.kind.cookies.private"
+                  : `set.import.kind.${kind}.none`
+            ),
+          })
         : null
     );
   };
-  const wanted = !!chosen && ((chosen.bookmarks && migration.bookmarks) || (chosen.history && migration.history));
+  const wanted =
+    !!chosen &&
+    ((chosen.bookmarks && migration.bookmarks) || (chosen.history && migration.history) || (chosen.cookies && migration.cookies && !info.private));
   let list;
   if (migration.sources === null || migration.searching) {
     list = h("div.group", h("div.row", h("div.probe.pending", h("span.spinner"), h("span", { text: t("set.import.searching") }))));
@@ -313,7 +341,7 @@ function importView() {
           )
         )
       ),
-      h("div.group.import-kinds", kindBox("bookmarks"), kindBox("history")),
+      h("div.group.import-kinds", kindBox("bookmarks"), kindBox("history"), kindBox("cookies")),
     ];
   }
   return [
