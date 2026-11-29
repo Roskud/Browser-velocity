@@ -6,6 +6,7 @@ pub mod platform;
 mod selftest;
 pub mod services;
 pub mod state;
+mod waker;
 pub mod watchdog;
 
 use std::{
@@ -66,15 +67,17 @@ pub enum UserEvent {
     Task(Box<dyn FnOnce(&mut App) + Send>),
     /// A later launch of the browser handed us its request.
     Instance(InstanceRequest),
+    /// A deadline of the application has been reached (see `waker`).
+    Wake,
 }
 
 /// How long tab changes are batched before the session file is rewritten.
 const SESSION_SAVE_DELAY: Duration = Duration::from_millis(1500);
 /// How often background tabs are checked against the sleep/discard policy.
 const HOUSEKEEPING_INTERVAL: Duration = Duration::from_secs(30);
-/// Delay before the popup WebView is created in the background.
 /// Exit code when the Microsoft Edge WebView2 Runtime is not installed.
 pub const EXIT_NO_RUNTIME: i32 = 3;
+/// Delay before the popup WebView is created in the background.
 const WARMUP_DELAY: Duration = Duration::from_millis(350);
 /// A spare WebView is prepared this long after the previous one was used,
 /// and this long after start-up, so that it never competes with a page that
@@ -110,6 +113,8 @@ pub struct App {
     hide_due: Option<Instant>,
     /// When to give the keyboard focus to a tab that was just shown.
     focus_due: Option<Instant>,
+    /// Wakes the event loop at the nearest deadline.
+    waker: Option<waker::Waker>,
     /// Session of the previous run, offered for restore after a crash.
     previous_session: Option<Session>,
     self_test: Option<selftest::SelfTest>,
@@ -130,6 +135,7 @@ impl App {
             filters_due: None,
             hide_due: None,
             focus_due: None,
+            waker: None,
             previous_session,
             self_test: None,
         }
@@ -325,6 +331,13 @@ impl App {
                 }
             }
             UserEvent::Task(task) => task(self),
+            // Nothing to do here: `pump` runs after every event and does
+            // whatever has become due.
+            UserEvent::Wake => {
+                if let Some(waker) = &self.waker {
+                    waker.fired();
+                }
+            }
             UserEvent::Instance(request) => self.on_instance_request(request),
         }
     }
@@ -1196,6 +1209,10 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
     core.start_services();
     core.sweep_proxy_stores();
     let mut app = App::new(core, instance, last_session);
+    let wake = app.core.events.clone();
+    app.waker = Some(waker::Waker::start(move || {
+        let _ = wake.send_event(UserEvent::Wake);
+    }));
     app.open_startup_windows(&event_loop);
     if let Some(win) = app
         .current_window_id()
@@ -1236,5 +1253,8 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
             _ => {}
         }
         *control_flow = app.control_flow();
+        if let (ControlFlow::WaitUntil(deadline), Some(waker)) = (*control_flow, &app.waker) {
+            waker.arm(deadline);
+        }
     })
 }

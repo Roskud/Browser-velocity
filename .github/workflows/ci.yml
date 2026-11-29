@@ -313,6 +313,8 @@ jobs:
           foreach ($e in $r.engine_processes) { Write-Host ("  {0,-34} {1,7:N1} / {2,7:N1}" -f "engine: $($e.kind)", ($e.working_set / 1MB), ($e.private_bytes / 1MB)) }
           $engine = ($r.engine_processes | Measure-Object -Property working_set -Sum).Sum
           Write-Host ("  {0,-34} {1,7:N1}" -f "engine total ($($r.engine_processes.Count) processes)", ($engine / 1MB))
+          $engineCpu = ($r.engine_processes | Measure-Object -Property cpu_ms -Sum).Sum
+          Write-Host ("== processor time over the whole run ({0:N1} s): velocity.exe {1} ms, engine {2} ms ==" -f ($r.uptime_ms / 1000), $r.process.cpu_ms, $engineCpu)
           Write-Host "== database worker: $($r.database.jobs) jobs, busy $($r.database.busy_micros) us, longest $($r.database.max_micros) us, slow $($r.database.slow_jobs) =="
           $log = 'dist\selftest-browser-default.log'
           if (Test-Path $log) {

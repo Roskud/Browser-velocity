@@ -284,6 +284,9 @@ pub struct SelfTest {
     switch_count: usize,
     switch_last: Option<Instant>,
     prepared_phase: u8,
+    /// Start of the idle measurement: when, and the processor time used
+    /// until then by the browser process and by the engine (ms).
+    idle_start: Option<(Instant, u64, u64)>,
     /// Progress of the content-filter step.
     blocking_phase: u8,
     /// Whether the first check of that step ran before the per-host
@@ -486,6 +489,11 @@ impl SelfTest {
                     run: step_tab_proxy_down,
                 },
                 Step {
+                    name: "idle_costs_little_processor_time",
+                    timeout: second(30),
+                    run: step_idle,
+                },
+                Step {
                     name: "private_window_leaves_no_history",
                     timeout: second(40),
                     run: step_private,
@@ -512,6 +520,7 @@ impl SelfTest {
             switch_count: 0,
             switch_last: None,
             prepared_phase: 0,
+            idle_start: None,
             blocking_phase: 0,
             blocking_under_catch_all: false,
             clear_phase: 0,
@@ -1534,6 +1543,58 @@ fn step_clear_data(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             )
         }
     }
+}
+
+/// How long the idle measurement lasts.
+const IDLE_WINDOW: Duration = Duration::from_secs(3);
+
+fn engine_cpu_ms(app: &App) -> u64 {
+    app.core
+        .engine_processes()
+        .iter()
+        .map(|process| process.usage.cpu_ms)
+        .sum()
+}
+
+/// With pages loaded and nothing happening, the browser should be doing
+/// next to nothing. Measures the processor time used by the browser's own
+/// process and by the web engine's processes over a few idle seconds.
+///
+/// The browser's own share is also a check: an event loop that spins, a
+/// timer that never rests or a polling thread would show up here. (The
+/// self-test itself polls a few times per second during the measurement,
+/// which is included in the figure.)
+fn step_idle(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    let own = || crate::performance::current_process_usage().map(|usage| usage.cpu_ms);
+    if first {
+        let Some(own) = own() else {
+            return Poll::Skip("processor time of the process is not available".into());
+        };
+        test.idle_start = Some((Instant::now(), own, engine_cpu_ms(app)));
+        return Poll::Pending;
+    }
+    let Some((started, own_before, engine_before)) = test.idle_start else {
+        return Poll::Fail("the measurement was not started".into());
+    };
+    let elapsed = started.elapsed();
+    if elapsed < IDLE_WINDOW {
+        return Poll::Pending;
+    }
+    let own_used = own().unwrap_or(own_before).saturating_sub(own_before);
+    let engine_used = engine_cpu_ms(app).saturating_sub(engine_before);
+    let wall_ms = elapsed.as_millis() as u64;
+    let detail = format!(
+        "over {:.1} s of idling the browser process used {own_used} ms of processor time ({:.1} % of one core), the web engine {engine_used} ms ({:.1} %)",
+        elapsed.as_secs_f64(),
+        own_used as f64 * 100.0 / wall_ms as f64,
+        engine_used as f64 * 100.0 / wall_ms as f64,
+    );
+    // A tenth of a core for an idle window is far more than the event loop
+    // and the self-test's own polling can account for.
+    if own_used * 10 > wall_ms {
+        return Poll::Fail(format!("{detail} - the browser process is busy while idle"));
+    }
+    Poll::Pass(detail)
 }
 
 /// The tab's proxy stops working: the tab must show an error, and the test

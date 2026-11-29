@@ -524,6 +524,7 @@ impl BrowserWindow {
                 core.metrics
                     .record_prepared_view_used(started.elapsed().as_secs_f64() * 1000.0);
                 core.spare_wanted = true;
+                tracing::debug!("spare view taken by a tab");
                 self.install_view(id, view, zoom, &display_url);
                 return true;
             }
@@ -625,6 +626,7 @@ impl BrowserWindow {
                 core.metrics
                     .record_webview_creation(started.elapsed().as_secs_f64() * 1000.0);
                 core.filter_work = true;
+                tracing::debug!("spare view prepared");
                 self.spare = Some(view);
             }
             Err(err) => tracing::debug!(%err, "cannot prepare a spare view"),
@@ -651,7 +653,9 @@ impl BrowserWindow {
     /// Lets go of the spare view (settings it was created with changed, or
     /// the window is not the one in use).
     pub fn drop_spare_view(&mut self) {
-        self.spare = None;
+        if self.spare.take().is_some() {
+            tracing::debug!("spare view dropped");
+        }
     }
 
     pub fn has_spare_view(&self) -> bool {
