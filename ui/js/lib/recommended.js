@@ -5,7 +5,7 @@
 
 export const VOT = {
   id: "dnioaagdjgpcokckfpokpndoblenmfcg",
-  name: "Voice-over Translation (VOT)",
+  name: "Voice Over Translation",
   note: "ext.recommended.vot",
 };
 

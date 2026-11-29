@@ -3,7 +3,7 @@ import { call } from "../lib/bridge.js";
 import { h, icon, mount, favicon, debounce } from "../lib/dom.js";
 import { t, tn } from "../lib/i18n.js";
 import { dayKey, dayLabel, formatTime } from "../lib/format.js";
-import { initPage, dialog, emptyState, link, select, showError, toast } from "../lib/page.js";
+import { initPage, dialog, emptyState, link, menuButton, select, showError, toast } from "../lib/page.js";
 
 await initPage("page.history");
 
@@ -35,7 +35,7 @@ mount(
       h(
         "div.page-header",
         h("h1", { text: t("page.history") }),
-        h("div.actions", h("button.btn.danger", { onclick: clearDialog }, icon("trash"), t("hist.clear")))
+        h("div.actions", h("button.btn", { attrs: { "data-action": "clear" }, onclick: clearDialog }, icon("trash"), t("hist.clear")))
       ),
       h("div.tools", h("div.search-box.grow", icon("search"), search), summary),
       list,
@@ -56,43 +56,33 @@ function visitRow(visit) {
     ),
     h(
       "div.row-actions",
-      h(
-        "button.icon-btn",
+      menuButton(t("common.more"), () => [
         {
-          title: t("hist.delete_site"),
-          onclick: async () => {
-            try {
-              await call("history.delete_url", { id: visit.url_id });
-              visits = visits.filter((other) => other.url_id !== visit.url_id);
-              render();
-              refreshStats();
-            } catch (error) {
-              showError(error);
-            }
-          },
+          label: t("hist.delete_visit"),
+          action: "delete-visit",
+          onclick: () => forget("history.delete_visit", visit.visit_id, (other) => other.visit_id !== visit.visit_id),
         },
-        icon("globe")
-      ),
-      h(
-        "button.icon-btn",
         {
-          title: t("hist.delete_visit"),
-          onclick: async () => {
-            try {
-              await call("history.delete_visit", { id: visit.visit_id });
-              visits = visits.filter((other) => other.visit_id !== visit.visit_id);
-              render();
-              refreshStats();
-            } catch (error) {
-              showError(error);
-            }
-          },
+          label: t("hist.delete_site"),
+          action: "delete-site",
+          onclick: () => forget("history.delete_url", visit.url_id, (other) => other.url_id !== visit.url_id),
         },
-        icon("close")
-      )
+      ])
     )
   );
   return row;
+}
+
+/** Deletes visits through `command` and drops them from the list. */
+async function forget(command, id, keep) {
+  try {
+    await call(command, { id });
+    visits = visits.filter(keep);
+    render();
+    refreshStats();
+  } catch (error) {
+    showError(error);
+  }
 }
 
 function render() {
@@ -120,7 +110,12 @@ function render() {
     mount(list, nodes);
   }
   more.hidden = exhausted || visits.length === 0;
-  summary.textContent = tn("hist.summary", stats.visits, { urls: stats.urls });
+  showStats();
+}
+
+function showStats() {
+  summary.hidden = !stats.visits;
+  summary.textContent = stats.visits ? tn("hist.summary", stats.visits) : "";
 }
 
 async function load(reset) {
@@ -142,7 +137,7 @@ async function load(reset) {
 async function refreshStats() {
   try {
     stats = await call("history.stats");
-    summary.textContent = tn("hist.summary", stats.visits, { urls: stats.urls });
+    showStats();
   } catch (error) {
     showError(error);
   }

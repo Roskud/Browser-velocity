@@ -23,9 +23,15 @@ test("the list says what each extension may do and offers what it can", async ({
   await expect(blocker.locator(".ext-name")).toHaveText("uBlock Origin Lite");
   await expect(blocker.locator(".ext-version")).toHaveText("2026.1124.1811");
   await expect(blocker.locator(".ext-badge")).toHaveText("signature verified");
+  // What it may do is shown on request, like the details of other browsers.
+  await expect(blocker.locator(".ext-access")).toBeHidden();
+  await blocker.locator('[data-action="details"]').click();
+  await expect(blocker.locator(".ext-access")).toBeVisible();
+  await expect(blocker.locator('[data-action="details"]')).toHaveAttribute("aria-expanded", "true");
   await expect(blocker.locator(".ext-access li").first()).toHaveText("Reads and changes data on all websites");
   await expect(blocker.locator(".ext-access")).toContainText("Can see, block and change network requests");
-  await expect(blocker.locator(".ext-access")).toContainText("Other permissions: alarms, storage");
+  // Permissions that need no warning are not listed by their API names.
+  await expect(blocker.locator(".ext-access")).not.toContainText("alarms");
   await expect(blocker.locator(".ext-meta")).toContainText("Chrome Web Store");
   await expect(blocker.locator(".ext-meta .mono")).toHaveText("ddkjiahejlhfcafbddmgiahcphecmpfh");
   await blocker.locator('[data-action="options"]').click();
@@ -37,15 +43,22 @@ test("the list says what each extension may do and offers what it can", async ({
   const notes = cards.nth(1);
   await expect(notes).toHaveClass(/off/);
   await expect(notes.locator(".ext-badge")).toHaveText("unsigned");
+  await notes.locator('[data-action="details"]').click();
   await expect(notes.locator(".ext-access li").first()).toHaveText("Reads and changes data on: *.example.com, mail.example");
-  await expect(notes.locator(".ext-access")).toContainText("May ask later for: history");
+  // What it may ask for later is said in words, not by its API name.
+  await expect(notes.locator(".ext-access li.later")).toContainText("May ask for more later:");
+  await expect(notes.locator(".ext-access li.later")).toContainText("Can read the browsing history the engine keeps");
+  await expect(notes.locator(".ext-access")).not.toContainText("storage");
   await expect(notes.locator('[data-action="options"]')).toHaveCount(0);
   await notes.locator(".switch").click();
   expect(await last(page, "extensions.set_enabled")).toEqual({ id: "aaaabbbbccccddddeeeeffffgggghhhh", enabled: true });
 
   // Removing asks first.
+  await expect(blocker.locator('[data-action="remove"]')).toHaveText("Remove");
+  await expect(blocker.locator('[data-action="remove"]')).not.toHaveClass(/danger/);
   await blocker.locator('[data-action="remove"]').click();
-  await expect(page.locator(".dialog")).toContainText('Remove the extension "uBlock Origin Lite"?');
+  await expect(page.locator(".dialog-head")).toHaveText('Remove "uBlock Origin Lite"?');
+  await expect(page.locator(".dialog-body")).toHaveText("The extension and its files will be deleted.");
   await page.locator(".dialog").getByRole("button", { name: "Cancel" }).click();
   expect(await count(page, "extensions.remove")).toBe(0);
   await blocker.locator('[data-action="remove"]').click();
@@ -57,6 +70,9 @@ test("the list says what each extension may do and offers what it can", async ({
 test("an extension from the store is shown before it is installed, and only a yes installs it", async ({ page }) => {
   const errors = await open(page);
   await page.locator('[data-action="from-store"]').click();
+  // The address field is as tall as any other field.
+  expect(await page.locator(".dialog input").evaluate((node) => node.offsetHeight)).toBe(32);
+  await expect(page.locator('.dialog [data-action="fetch"]')).toHaveText("Next");
   const address = "https://chromewebstore.google.com/detail/dark-reader/eimadpbcbfnmbkopoojfekhnkhdbieeh";
   await page.locator(".dialog input").fill(`  ${address} `);
   await page.locator('.dialog [data-action="fetch"]').click();
@@ -66,7 +82,7 @@ test("an extension from the store is shown before it is installed, and only a ye
   await expect(offer.locator(".ext-name")).toHaveText("Dark Reader");
   await expect(offer.locator(".ext-version")).toHaveText("4.9.135");
   await expect(offer.locator(".ext-badge")).toHaveText("signature verified");
-  await expect(offer).toContainText("The extension will be able to:");
+  await expect(offer).toContainText("It will be able to:");
   await expect(offer.locator(".ext-access li").first()).toHaveText("Reads and changes data on all websites");
   await expect(offer).toContainText("Sees the addresses and titles of open pages");
   await expect(offer).toContainText("Files: 88");
@@ -152,14 +168,15 @@ test("failures say what happened: the store, the package, the engine", async ({ 
     "extensions.fetch": { __error: { code: "extension_not_in_store", message: "x" } },
     "extensions.upload_end": { __error: { code: "extension_bad_signature", message: "x" } },
   });
-  // The engine's own words about an extension it did not take.
-  await expect(page.locator(".ext-card").first().locator(".notice.danger")).toContainText(
-    "The engine did not take the extension: Manifest is not valid (0x80004004)"
-  );
+  // A plain sentence about an extension the engine did not take; its own
+  // words are only in the tooltip.
+  const problem = page.locator(".ext-card").first().locator(".notice.danger");
+  await expect(problem).toHaveText("This extension couldn't be started. Remove it and install it again.");
+  await expect(problem.locator("[title]")).toHaveAttribute("title", "Manifest is not valid (0x80004004)");
   // Not running: its pages cannot be opened.
   await expect(page.locator(".ext-card").first().locator('[data-action="options"]')).toBeDisabled();
   // A restart is offered.
-  await expect(page.locator(".notice.warn")).toContainText("Extensions will run after the browser restarts");
+  await expect(page.locator(".notice.warn")).toContainText("Restart the browser to turn on extensions.");
   await page.locator(".notice.warn").getByRole("button", { name: "Restart now" }).click();
   expect(await count(page, "app.restart")).toBe(1);
 
@@ -177,6 +194,16 @@ test("failures say what happened: the store, the package, the engine", async ({ 
   expect(errors.filter((error) => !/extensions\.(fetch|upload_end)/.test(error))).toEqual([]);
 });
 
+test("a failure the page has no words for says so plainly, not in the host's words", async ({ page }) => {
+  const errors = await open(page, { "extensions.fetch": { __error: { code: "internal", message: "Gateway { port: 1 } failed: os error 10061" } } }, "ru");
+  await page.locator('[data-action="from-store"]').click();
+  await page.locator(".dialog input").fill("eimadpbcbfnmbkopoojfekhnkhdbieeh");
+  await page.locator('.dialog [data-action="fetch"]').click();
+  await expect(page.locator(".dialog .notice.danger")).toHaveText("Не удалось выполнить действие. Попробуйте ещё раз.");
+  await expect(page.locator(".dialog")).not.toContainText("os error");
+  expect(errors.filter((error) => !/extensions\.fetch/.test(error))).toEqual([]);
+});
+
 test("while a mandatory proxy waits for the restart, extensions are held back and the page says so", async ({ page }) => {
   const errors = await open(page);
   const blocker = page.locator(".ext-card").first();
@@ -191,7 +218,7 @@ test("while a mandatory proxy waits for the restart, extensions are held back an
       window.__mock.emit("extensions.changed", null);
     }, list);
   await tell({ ...clone(extensionList), held: true });
-  await expect(page.locator(".notice.warn")).toContainText("Extensions are held back until the browser restarts");
+  await expect(page.locator(".notice.warn")).toContainText("Extensions are paused until you restart the browser");
   // Nothing new is given to the engine, and no page of an extension opens.
   await expect(page.locator('[data-action="from-store"]')).toBeDisabled();
   await expect(page.locator('[data-action="from-file"]')).toBeDisabled();
@@ -219,16 +246,16 @@ test("an install refused because extensions are held back says so", async ({ pag
   await page.locator(".dialog input").fill("eimadpbcbfnmbkopoojfekhnkhdbieeh");
   await page.locator('.dialog [data-action="fetch"]').click();
   await page.locator(".dialog").getByRole("button", { name: "Install" }).click();
-  await expect(page.locator(".page-toast")).toContainText("While extensions are held back, none can be added");
+  await expect(page.locator(".page-toast")).toContainText("While extensions are paused, none can be added");
   expect(errors.filter((error) => !/extensions\.install/.test(error))).toEqual([]);
 });
 
 test("a recommended extension installs from the store in one click", async ({ page }) => {
   const errors = await open(page);
-  const vot = page.locator(".ext-recommended", { hasText: "Voice-over Translation" });
+  const vot = page.locator(".ext-recommended", { hasText: "Voice Over Translation" });
   await expect(vot).toBeVisible();
   // The privacy note is shown before anything is fetched.
-  await expect(vot).toContainText("Yandex");
+  await expect(vot).toContainText("Yandex and VOT project servers");
   expect(await count(page, "extensions.fetch")).toBe(0);
   await vot.locator('[data-action="install-recommended"]').click();
   expect(await last(page, "extensions.fetch")).toEqual({ text: "dnioaagdjgpcokckfpokpndoblenmfcg" });
@@ -266,6 +293,36 @@ test("with no offer waiting, opening the page fetches nothing", async ({ page })
   expect(errors).toEqual([]);
 });
 
+test("a recommended extension being fetched says so on its own button", async ({ page }) => {
+  const errors = collectErrors(page);
+  await installMockHost(page);
+  // The store does not answer yet.
+  await page.addInitScript(() => {
+    const post = window.ipc.postMessage;
+    window.ipc.postMessage = (text) => {
+      const message = JSON.parse(text);
+      if (message.cmd === "extensions.fetch") {
+        window.__mock.token = message.t;
+        window.__mock.calls.push({ cmd: message.cmd, args: message.args });
+        return;
+      }
+      post(text);
+    };
+  });
+  await page.goto("/pages/extensions.html?theme=dark&lang=en");
+  const install = page.locator('[data-action="install-recommended"]');
+  await install.click();
+  await expect(install).toBeDisabled();
+  await expect(install).toHaveText("Downloading…");
+  await expect(install.locator(".spinner")).toBeVisible();
+  // Nothing else is started meanwhile, and no line of progress elsewhere.
+  await expect(page.locator('[data-action="from-store"]')).toBeDisabled();
+  await expect(page.locator('[data-action="from-file"]')).toBeDisabled();
+  await expect(page.locator(".ext-progress")).toHaveCount(0);
+  expect(await count(page, "extensions.fetch")).toBe(1);
+  expect(errors).toEqual([]);
+});
+
 test("a recommended extension that is already installed is not offered again", async ({ page }) => {
   const list = clone(extensionList);
   list.extensions[0].id = "dnioaagdjgpcokckfpokpndoblenmfcg";
@@ -278,13 +335,17 @@ test("what an extension says about itself is shown as text", async ({ page }) =>
   const list = clone(extensionList);
   list.extensions[0].name = '<img src=x onerror="window.__owned = 1">';
   list.extensions[0].description = "<script>window.__owned = 1</script>";
-  list.extensions[0].assessment.other = ["<b>bold</b>"];
+  list.extensions[0].assessment.sites = { kind: "listed", hosts: ["<b>bold</b>"] };
+  list.extensions[0].assessment.optional = ["constructor", "<i>x</i>"];
   list.extensions[0].assessment.warnings = ["something_new"];
   const errors = await open(page, { "extensions.list": list });
   const card = page.locator(".ext-card").first();
+  await card.locator('[data-action="details"]').click();
   await expect(card.locator(".ext-name")).toHaveText('<img src=x onerror="window.__owned = 1">');
   await expect(card.locator(".ext-description")).toHaveText("<script>window.__owned = 1</script>");
   await expect(card.locator(".ext-access")).toContainText("<b>bold</b>");
+  // Optional permissions this page has no words for are summed up in words.
+  await expect(card.locator(".ext-access")).toContainText("May ask for more permissions later");
   // A warning this page has no words for is named by its code.
   await expect(card.locator(".ext-access")).toContainText("something_new");
   expect(await page.evaluate(() => window.__owned)).toBeUndefined();
@@ -296,8 +357,8 @@ test("with nothing installed the page says how to add one, in Russian too", asyn
   const empty = { ...clone(extensionList), extensions: [], supported: false };
   const errors = await open(page, { "extensions.list": empty }, "ru");
   await expect(page.locator(".empty-state")).toContainText("Расширений нет");
-  await expect(page.locator(".notice")).toContainText("движок WebView2");
-  await expect(page.locator(".content")).toContainText("Расширения, которые просят управлять настройками прокси, не устанавливаются");
+  await expect(page.locator(".notice")).toContainText("Расширения работают только в Windows.");
+  await expect(page.locator(".ext-footnote")).toContainText("Расширения, которые управляют прокси, не устанавливаются.");
   await expect(page.locator('[data-action="from-store"]')).toContainText("Из Chrome Web Store");
   expect(errors).toEqual([]);
 });

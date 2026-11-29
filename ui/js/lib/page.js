@@ -2,7 +2,7 @@
 
 import { call, send, on } from "./bridge.js";
 import { h, icon, mount } from "./dom.js";
-import { t } from "./i18n.js";
+import { t, has } from "./i18n.js";
 import { applyUi } from "./appearance.js";
 
 /**
@@ -62,11 +62,102 @@ export function toast(text, kind) {
   }, 4200);
 }
 
+/**
+ * The words for a failed host call: by its code when there are any. The
+ * host's own message is English and can be an OS or engine string, so it
+ * goes to the console, not to the user.
+ */
+export function errorText(error) {
+  const key = error && error.code ? `error.${error.code}` : "";
+  if (key && has(key)) return t(key);
+  console.warn("failed:", (error && error.code) || "", (error && error.message) || String(error));
+  return t("error.generic");
+}
+
 /** Reports a failed host call to the user. */
 export function showError(error) {
-  const code = error && error.code ? `error.${error.code}` : "";
-  const translated = code && t(code) !== code ? t(code) : (error && error.message) || String(error);
-  toast(translated, "danger");
+  toast(errorText(error), "danger");
+}
+
+let openMenu = null;
+
+/** Closes the menu opened by `popupMenu`, if any. */
+export function closeMenu() {
+  if (!openMenu) return;
+  const { node, anchor, onDown, onKey } = openMenu;
+  openMenu = null;
+  node.remove();
+  anchor.classList.remove("active");
+  anchor.setAttribute("aria-expanded", "false");
+  window.removeEventListener("mousedown", onDown, true);
+  window.removeEventListener("keydown", onKey, true);
+  window.removeEventListener("scroll", closeMenu, true);
+  window.removeEventListener("resize", closeMenu);
+}
+
+/**
+ * A small menu under `anchor` (a button). `items`: `[{label, icon, action,
+ * onclick}]`. A second click on the anchor, a click elsewhere, Escape or
+ * scrolling closes it.
+ */
+export function popupMenu(anchor, items) {
+  if (openMenu && openMenu.anchor === anchor) {
+    closeMenu();
+    return;
+  }
+  closeMenu();
+  const buttons = items.map((item) =>
+    h(
+      "button.page-menu-item",
+      {
+        attrs: { role: "menuitem", "data-action": item.action || null },
+        onclick: () => {
+          closeMenu();
+          item.onclick();
+        },
+      },
+      item.icon ? icon(item.icon) : null,
+      h("span", { text: item.label })
+    )
+  );
+  const node = h("div.page-menu", { attrs: { role: "menu" } }, buttons);
+  document.body.appendChild(node);
+  const box = anchor.getBoundingClientRect();
+  const left = Math.max(8, Math.min(box.right - node.offsetWidth, window.innerWidth - node.offsetWidth - 8));
+  let top = box.bottom + 4;
+  if (top + node.offsetHeight > window.innerHeight - 8) top = Math.max(8, box.top - node.offsetHeight - 4);
+  node.style.left = `${left}px`;
+  node.style.top = `${top}px`;
+
+  const onDown = (event) => {
+    if (!node.contains(event.target) && !anchor.contains(event.target)) closeMenu();
+  };
+  const onKey = (event) => {
+    if (event.key === "Escape") {
+      event.stopPropagation();
+      closeMenu();
+      anchor.focus();
+    } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      const at = buttons.indexOf(document.activeElement);
+      const step = event.key === "ArrowDown" ? 1 : -1;
+      buttons[(at + step + buttons.length) % buttons.length].focus();
+    }
+  };
+  openMenu = { node, anchor, onDown, onKey };
+  anchor.classList.add("active");
+  anchor.setAttribute("aria-expanded", "true");
+  window.addEventListener("mousedown", onDown, true);
+  window.addEventListener("keydown", onKey, true);
+  window.addEventListener("scroll", closeMenu, true);
+  window.addEventListener("resize", closeMenu);
+}
+
+/** An icon button that opens `popupMenu` with what `items()` returns. */
+export function menuButton(title, items) {
+  const button = h("button.icon-btn", { title, attrs: { "aria-haspopup": "menu", "aria-expanded": "false", "data-action": "more" } }, icon("more"));
+  button.addEventListener("click", () => popupMenu(button, items()));
+  return button;
 }
 
 /**

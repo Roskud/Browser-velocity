@@ -4,10 +4,10 @@ import { lang, t } from "./i18n.js";
 
 const locale = lang === "ru" ? "ru-RU" : "en-US";
 
-/** 1536 -> "1.5 KB" */
+/** 1536 -> "1.5 KB" ("1,5 КБ"); the number and the unit never part. */
 export function formatBytes(bytes) {
   if (!Number.isFinite(bytes) || bytes < 0) return "";
-  const units = ["B", "KB", "MB", "GB", "TB"];
+  const units = ["unit.b", "unit.kb", "unit.mb", "unit.gb", "unit.tb"];
   let value = bytes;
   let unit = 0;
   while (value >= 1024 && unit < units.length - 1) {
@@ -15,7 +15,7 @@ export function formatBytes(bytes) {
     unit += 1;
   }
   const digits = unit === 0 || value >= 100 ? 0 : value >= 10 ? 1 : 2;
-  return `${value.toLocaleString(locale, { maximumFractionDigits: digits })} ${units[unit]}`;
+  return `${value.toLocaleString(locale, { maximumFractionDigits: digits })}\u00a0${t(units[unit])}`;
 }
 
 /** Milliseconds as a compact latency: "42 ms", "1.3 s". */
@@ -62,15 +62,16 @@ function startOfDay(date) {
   return new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
 }
 
-/** "Today", "Yesterday" or a full date, for grouping lists by day. */
+/** "Today", "Yesterday" or a date ("Thursday, November 26"), for grouping lists by day. */
 export function dayLabel(ms) {
   const today = startOfDay(new Date());
   const day = startOfDay(new Date(ms));
   const diff = Math.round((today - day) / 86400000);
   if (diff === 0) return t("time.today");
   if (diff === 1) return t("time.yesterday");
-  if (diff < 7) return dayFormat.format(new Date(ms));
-  return formatDate(ms);
+  const text = diff < 7 ? dayFormat.format(new Date(ms)) : formatDate(ms);
+  // Russian weekdays come in lower case; a heading starts with a capital.
+  return text.charAt(0).toLocaleUpperCase(locale) + text.slice(1);
 }
 
 /** Identifier of the local day a timestamp falls on (for grouping). */

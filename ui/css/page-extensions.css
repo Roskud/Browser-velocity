@@ -16,8 +16,11 @@
   border-radius: var(--radius-l);
   background: var(--bg-1);
 }
-.ext-card.off {
-  opacity: 0.75;
+/* A switched-off extension: its name and picture fade, its controls do not. */
+.ext-card.off .ext-icon,
+.ext-card.off .ext-name,
+.ext-card.off .ext-description {
+  opacity: 0.55;
 }
 .ext-icon {
   display: grid;
@@ -114,32 +117,56 @@
 .ext-access li.blocker::before {
   color: var(--danger);
 }
+/* What it may ask for later: a lead line and its own short list. */
+.ext-access li.later > ul {
+  margin: 2px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.ext-access li.later > ul > li::before {
+  content: "–";
+}
 .ext-actions {
   display: flex;
   flex: none;
-  flex-direction: column;
-  align-items: flex-end;
-  gap: 8px;
+  align-items: flex-start;
+  padding-top: 2px;
 }
-.ext-actions .row-buttons {
+.ext-foot {
   display: flex;
   flex-wrap: wrap;
-  justify-content: flex-end;
-  gap: 6px;
+  gap: 8px;
+  margin-top: 12px;
+}
+.ext-foot .btn.active {
+  background: var(--bg-4);
+}
+.ext-details {
+  margin-top: 4px;
 }
 .ext-card .notice {
-  margin-top: 10px;
+  margin: 10px 0 0;
 }
-.ext-offer .ext-head {
-  margin-bottom: 4px;
+.ext-offer {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
 }
 .ext-offer .offer-top {
   display: flex;
   gap: 14px;
-  align-items: flex-start;
+  align-items: center;
 }
-.ext-offer .hint {
-  margin-top: 10px;
+.ext-offer .notice {
+  margin: 0;
+}
+.ext-offer .hint,
+.ext-offer .ext-access,
+.ext-offer .ext-meta {
+  margin-top: 0;
+}
+.ext-offer .hint + .ext-access {
+  margin-top: -6px;
 }
 .ext-progress {
   display: flex;
@@ -149,17 +176,45 @@
   color: var(--text-2);
 }
 
-/* Recommended extensions */
-.ext-recommended-block { margin-top: 20px; }
-.ext-subhead { font-size: 13px; text-transform: uppercase; letter-spacing: 0.04em; opacity: 0.65; margin: 8px 0; }
+/* Recommended extensions: cards like the ones of the list, under a
+ * heading like the other section headings. */
+.ext-recommended-block {
+  margin: 24px 0;
+}
+.ext-subhead {
+  margin: 0 0 10px 2px;
+  color: var(--text-2);
+  font-size: var(--font-size-s);
+  font-weight: 650;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
 .ext-recommended {
   display: flex;
   gap: 16px;
   align-items: center;
   padding: 14px 16px;
-  border: 1px solid var(--line, rgba(255,255,255,0.1));
-  border-radius: 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-l);
+  background: var(--bg-1);
 }
-.ext-recommended .grow { min-width: 0; }
-.ext-recommended .ext-name { font-weight: 600; }
-.ext-recommended .section-note { margin: 4px 0 0; }
+.ext-recommended .grow {
+  flex: 1;
+  min-width: 0;
+}
+.ext-recommended .btn {
+  flex: none;
+}
+/* Fetching: the button says so and stays readable. */
+.ext-recommended .btn.busy:disabled {
+  opacity: 1;
+  color: var(--text-2);
+}
+
+/* The limits of extensions here, in small print under everything. */
+.ext-footnote {
+  margin: 24px 2px 0;
+  color: var(--text-3);
+  font-size: var(--font-size-s);
+  line-height: 1.5;
+}

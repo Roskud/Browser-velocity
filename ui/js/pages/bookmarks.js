@@ -8,6 +8,7 @@ import {
   dialog,
   emptyState,
   link,
+  menuButton,
   openUrl,
   pickTextFile,
   saveTextFile,
@@ -48,11 +49,14 @@ mount(
         h("h1", { text: t("page.bookmarks") }),
         h(
           "div.actions",
-          h("button.btn", { onclick: importFile }, icon("upload"), t("common.import")),
-          h("button.btn", { attrs: { "data-action": "from-browser" }, onclick: (event) => openUrl("velocity://settings/import", event) }, t("bm.from_browser")),
-          h("button.btn", { onclick: exportFile }, icon("download"), t("common.export")),
-          h("button.btn", { onclick: () => edit(null, true) }, icon("folder"), t("bm.new_folder")),
-          h("button.btn.primary", { onclick: () => edit(null, false) }, icon("plus"), t("bm.add"))
+          h("button.btn", { attrs: { "data-action": "new-folder" }, onclick: () => edit(null, true) }, icon("folder"), t("bm.new_folder")),
+          h("button.btn.primary", { attrs: { "data-action": "add" }, onclick: () => edit(null, false) }, icon("plus"), t("bm.add")),
+          // Moving bookmarks in and out is rarer: it waits behind "more".
+          menuButton(t("common.more"), () => [
+            { label: t("bm.import_file"), action: "import", onclick: importFile },
+            { label: t("bm.export_file"), action: "export", onclick: exportFile },
+            { label: t("bm.from_browser"), action: "from-browser", onclick: () => openUrl("velocity://settings/import") },
+          ])
         )
       ),
       h("div.tools", h("div.search-box.grow", icon("search"), search)),
@@ -72,11 +76,13 @@ function find(nodes, id, trail) {
   return null;
 }
 
-function folders(nodes, depth, out) {
+/** Every folder as `[id, "Bookmarks bar › Work"]`: a nested one by its path. */
+function folders(nodes, trail, out) {
   for (const node of nodes) {
     if (!node.is_folder) continue;
-    out.push([node.id, "  ".repeat(depth) + rootName(node)]);
-    folders(node.children || [], depth + 1, out);
+    const path = [...trail, rootName(node)];
+    out.push([node.id, path.join(" › ")]);
+    folders(node.children || [], path, out);
   }
   return out;
 }
@@ -137,8 +143,9 @@ function render() {
   );
   const current = path[path.length - 1];
   const items = found || (current ? current.children || [] : []);
-  // Inside "Bookmarks bar" also offer the other root, so both are reachable.
-  const extra = !found && current && current.id === 1 ? tree.filter((node) => node.id === 2) : [];
+  // Inside "Bookmarks bar" also offer the other root, so both are reachable
+  // (once there is anything in it).
+  const extra = !found && current && current.id === 1 ? tree.filter((node) => node.id === 2 && (node.children || []).length > 0) : [];
   if (items.length === 0 && extra.length === 0) {
     mount(list, found ? emptyState("search", t("bm.no_match"), "") : emptyState("bookmark", t("bm.empty.title"), t("bm.empty.text")));
   } else {
@@ -173,9 +180,9 @@ async function edit(item, isFolder) {
   const title = h("input.input", { type: "text", maxLength: 300, value: item ? item.title : "" });
   const url = h("input.input", { type: "url", value: item && item.url ? item.url : "", placeholder: "https://", spellcheck: false });
   let parent = item ? item.parent_id : folder;
-  const options = folders(tree, 0, []).filter(([id]) => !item || id !== item.id);
+  const options = folders(tree, [], []).filter(([id]) => !item || id !== item.id);
   await dialog({
-    title: t(item ? "bm.edit" : isFolder ? "bm.new_folder" : "bm.add"),
+    title: t(item ? (isFolder ? "bm.edit_folder" : "bm.edit_bookmark") : isFolder ? "bm.new_folder" : "bm.add"),
     iconName: isFolder ? "folder" : "bookmark",
     build: () =>
       h(
@@ -212,7 +219,7 @@ async function remove(item) {
   if (item.is_folder && count > 0) {
     const ok = await confirmDialog({
       title: t("bm.delete_folder.title"),
-      text: t("bm.delete_folder.text", { name: item.title, n: count }),
+      text: t("bm.delete_folder.text", { name: rootName(item) }),
       confirmLabel: t("common.delete"),
       danger: true,
     });

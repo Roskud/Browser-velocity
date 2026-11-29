@@ -8,12 +8,15 @@ import { h, icon, mount } from "../lib/dom.js";
 import { t, has } from "../lib/i18n.js";
 import { formatBytes } from "../lib/format.js";
 import { RECOMMENDED } from "../lib/recommended.js";
-import { initPage, confirmDialog, dialog, emptyState, notice, showError, toast, toggle } from "../lib/page.js";
+import { initPage, confirmDialog, dialog, emptyState, errorText, notice, showError, toast, toggle } from "../lib/page.js";
 
 await initPage("page.extensions");
 
 let data = { supported: true, running: false, restart_needed: false, held: false, extensions: [], piece_bytes: 1048576, max_bytes: 134217728 };
+/** Work in progress: `{text, id}`; `id` names the recommended extension being fetched. */
 let busy = null;
+/** Cards whose details are open. */
+const expanded = new Set();
 
 const content = h("div.ext-body");
 const fromFile = h("button.btn", { attrs: { "data-action": "from-file" }, onclick: () => filePicker.click() }, icon("upload"), t("ext.add.file"));
@@ -43,12 +46,6 @@ mount(
   )
 );
 
-/** The words for a failure: by its code if there are any, else as it came. */
-function failureText(error) {
-  const key = error && error.code ? `error.${error.code}` : "";
-  return key && has(key) ? t(key) : (error && error.message) || String(error);
-}
-
 /** What an extension may do, as a list of lines: the gravest first. */
 function accessList(assessment) {
   const lines = [];
@@ -69,17 +66,95 @@ function accessList(assessment) {
   if (assessment.files) lines.push(h("li.grave", { text: t("ext.files") }));
   for (const code of assessment.warnings || []) {
     const key = `ext.warn.${code}`;
+    // A warning this page has no words for is still shown, by its code.
     lines.push(h("li.grave", { text: has(key) ? t(key) : code }));
   }
-  if ((assessment.other || []).length) {
-    lines.push(h("li", { text: t("ext.other", { list: assessment.other.join(", ") }) }));
-  }
-  if ((assessment.optional || []).length) {
-    lines.push(h("li", { text: t("ext.optional", { list: assessment.optional.slice(0, 12).join(", ") }) }));
+  const later = askedLater(assessment);
+  if (later.length) {
+    lines.push(h("li.later", h("span", { text: t("ext.optional") }), h("ul", later.map((text) => h("li", { text })))));
+  } else if ((assessment.optional || []).length) {
+    lines.push(h("li", { text: t("ext.optional.generic") }));
   }
   if (assessment.old_manifest) lines.push(h("li.grave", { text: t("ext.old_manifest") }));
   if (assessment.overrides_pages) lines.push(h("li", { text: t("ext.overrides_pages") }));
   return h("ul.ext-access", lines);
+}
+
+// What an optional permission would let the extension do, in the words of
+// the warnings: the table of src/extensions/permissions.rs (WARNINGS).
+const OPTIONAL_WARNINGS = {
+  debugger: "debugger",
+  nativeMessaging: "native_messaging",
+  desktopCapture: "capture",
+  tabCapture: "capture",
+  pageCapture: "capture",
+  contentSettings: "content_settings",
+  privacy: "privacy",
+  management: "management",
+  webRequest: "web_request",
+  webRequestBlocking: "web_request",
+  declarativeNetRequest: "web_request",
+  declarativeNetRequestWithHostAccess: "web_request",
+  declarativeNetRequestFeedback: "web_request",
+  declarativeWebRequest: "web_request",
+  cookies: "cookies",
+  history: "history",
+  topSites: "history",
+  sessions: "history",
+  browsingData: "browsing_data",
+  tabs: "tabs",
+  webNavigation: "tabs",
+  activeTab: "active_tab",
+  scripting: "scripting",
+  userScripts: "scripting",
+  downloads: "downloads",
+  "downloads.open": "downloads",
+  clipboardRead: "clipboard",
+  bookmarks: "bookmarks",
+  geolocation: "geolocation",
+  identity: "identity",
+  "identity.email": "identity",
+};
+
+/**
+ * What the extension may ask for while it runs, beyond what it already has,
+ * as lines of the list. Permissions that need no warning are left out.
+ */
+function askedLater(assessment) {
+  const granted = new Set(assessment.warnings || []);
+  const hadAll = assessment.sites && assessment.sites.kind === "all";
+  const warnings = [];
+  const hosts = [];
+  let all = false;
+  let files = false;
+  for (const entry of assessment.optional || []) {
+    if (entry === "<all_urls>") {
+      all = true;
+      continue;
+    }
+    const at = entry.indexOf("://");
+    if (at > 0) {
+      const scheme = entry.slice(0, at).toLowerCase();
+      if (scheme === "file") files = true;
+      if (!["*", "http", "https", "ws", "wss", "ftp"].includes(scheme)) continue;
+      const host = entry.slice(at + 3).split("/")[0].replace(/:[\d*]+$/, "").toLowerCase();
+      if (host === "*" || /^\*\.[^.]+$/.test(host)) all = true;
+      else if (host) hosts.push(host);
+      continue;
+    }
+    const code = Object.hasOwn(OPTIONAL_WARNINGS, entry) ? OPTIONAL_WARNINGS[entry] : null;
+    if (code && !granted.has(code) && !warnings.includes(code)) warnings.push(code);
+  }
+  const lines = [];
+  if (all && !hadAll) {
+    lines.push(t("ext.sites.all"));
+  } else if (hosts.length && !hadAll) {
+    const more = hosts.length > 6 ? t("ext.sites.more", { n: hosts.length - 6 }) : "";
+    lines.push(t("ext.sites.listed", { hosts: hosts.slice(0, 6).join(", ") }) + more);
+  }
+  if (files && !assessment.files) lines.push(t("ext.files"));
+  for (const code of warnings) lines.push(t(`ext.warn.${code}`));
+  return lines;
 }
 
 function extensionIcon(extension) {
@@ -112,6 +187,27 @@ async function act(work) {
 
 function card(extension) {
   const usable = data.running && !data.held && extension.enabled && !extension.problem;
+  const open = expanded.has(extension.id);
+  // What it may do and where it came from: shown on request.
+  const details = h(
+    "div.ext-details",
+    { class: open ? "" : "hidden" },
+    accessList(extension.assessment),
+    h("div.ext-meta", h("span", { text: `${sourceText(extension)} · ` }), h("span.mono", { text: extension.id }))
+  );
+  const more = h("button.btn.small", {
+    class: open ? "active" : "",
+    attrs: { "data-action": "details", "aria-expanded": String(open) },
+    text: t("ext.details"),
+    onclick: () => {
+      const now = !expanded.has(extension.id);
+      if (now) expanded.add(extension.id);
+      else expanded.delete(extension.id);
+      details.classList.toggle("hidden", !now);
+      more.classList.toggle("active", now);
+      more.setAttribute("aria-expanded", String(now));
+    },
+  });
   return h(
     "div.ext-card",
     { class: extension.enabled ? "" : "off", attrs: { "data-id": extension.id } },
@@ -120,55 +216,59 @@ function card(extension) {
       "div.grow",
       h("div.ext-head", h("span.ext-name", { text: extension.name }), h("span.ext-version", { text: extension.version }), badge(extension)),
       extension.description ? h("div.ext-description", { text: extension.description }) : null,
-      accessList(extension.assessment),
-      h("div.ext-meta", h("span", { text: `${sourceText(extension)} · ` }), h("span.mono", { text: extension.id })),
-      extension.problem ? notice("danger", t("ext.problem", { reason: extension.problem })) : null
-    ),
-    h(
-      "div.ext-actions",
-      toggle(extension.enabled, (enabled) => act(() => call("extensions.set_enabled", { id: extension.id, enabled }))),
+      // The engine's own words are kept for the curious, in the tooltip.
+      extension.problem ? notice("danger", h("span", { text: t("ext.problem"), title: extension.problem })) : null,
+      details,
       h(
-        "div.row-buttons",
+        "div.ext-foot",
+        more,
         extension.options_page
           ? h("button.btn.small", { disabled: !usable, attrs: { "data-action": "options" }, text: t("ext.options"), onclick: () => send("extensions.open", { id: extension.id, page: "options" }) })
           : null,
         extension.popup_page
           ? h("button.btn.small", { disabled: !usable, attrs: { "data-action": "popup" }, text: t("ext.popup"), onclick: () => send("extensions.open", { id: extension.id, page: "popup" }) })
           : null,
-        h("button.btn.small.danger", { attrs: { "data-action": "remove" }, text: t("common.remove"), onclick: () => remove(extension) })
+        h("button.btn.small", { attrs: { "data-action": "remove" }, text: t("ext.remove"), onclick: () => remove(extension) })
       )
+    ),
+    h(
+      "div.ext-actions",
+      toggle(extension.enabled, (enabled) => act(() => call("extensions.set_enabled", { id: extension.id, enabled })))
     )
   );
 }
 
 async function remove(extension) {
   const ok = await confirmDialog({
-    title: t("ext.remove.title"),
-    text: t("ext.remove.text", { name: extension.name }),
-    confirmLabel: t("common.remove"),
+    title: t("ext.remove.title", { name: extension.name }),
+    text: t("ext.remove.text"),
+    confirmLabel: t("ext.remove"),
     danger: true,
   });
   if (ok) await act(() => call("extensions.remove", { id: extension.id }));
 }
 
 
-/** Fetches an extension from the store by its identifier and offers it. */
-async function fetchAndOffer(id) {
+/**
+ * Fetches an extension from the store by its identifier and offers it.
+ * `inline`: the button that asked for it shows the progress.
+ */
+async function fetchAndOffer(id, inline) {
   if (busy) return;
-  setBusy(t("ext.store.fetching"));
+  setBusy({ text: t("ext.store.fetching"), id: inline ? id : null });
   let offer = null;
   try {
     offer = await call("extensions.fetch", { text: id });
   } catch (error) {
     setBusy(null);
-    toast(failureText(error), "danger");
+    toast(errorText(error), "danger");
     return;
   }
   setBusy(null);
   if (offer) await offerDialog(offer);
 }
 
-const installRecommended = (item) => fetchAndOffer(item.id);
+const installRecommended = (item) => fetchAndOffer(item.id, true);
 
 // A page of the store asked for an extension: offer it as if its address
 // had been pasted here.
@@ -187,11 +287,17 @@ async function takeStoreOffer() {
 }
 
 function recommendedCard(item) {
+  const installing = !!busy && busy.id === item.id;
   return h(
     "div.ext-recommended",
     { attrs: { "data-id": item.id } },
-    h("div.grow", h("div.ext-name", { text: item.name }), h("p.section-note", { text: t(item.note) })),
-    h("button.btn", { disabled: !!data.held, attrs: { "data-action": "install-recommended" }, text: t("ext.recommended.install"), onclick: () => installRecommended(item).catch(showError) })
+    h("div.grow", h("div.ext-name", { text: item.name }), h("p.ext-description", { text: t(item.note) })),
+    h(
+      "button.btn",
+      { class: installing ? "busy" : "", disabled: !!data.held || !!busy, attrs: { "data-action": "install-recommended" }, onclick: () => installRecommended(item).catch(showError) },
+      installing ? h("span.spinner") : null,
+      t(installing ? "ext.recommended.installing" : "ext.recommended.install")
+    )
   );
 }
 
@@ -206,19 +312,19 @@ function render() {
       notice("warn", t("ext.held"), h("button.btn.primary", { attrs: { "data-action": "restart-held" }, text: t("common.restart_now"), onclick: () => send("app.restart") }))
     );
   }
-  // Nothing is given to the engine while extensions are held back.
+  // Nothing is given to the engine while extensions are held back, and one
+  // package at a time.
   for (const button of [fromFile, fromStore]) {
-    button.disabled = !!data.held;
+    button.disabled = !!data.held || !!busy;
     button.title = data.held ? t("error.extension_held") : "";
   }
   mount(
     content,
     notices,
-    busy ? h("div.ext-progress", h("span.spinner"), h("span", { text: busy })) : null,
+    busy && !busy.id ? h("div.ext-progress", h("span.spinner"), h("span", { text: busy.text })) : null,
     data.extensions.length === 0 ? emptyState("plug", t("ext.empty.title"), t("ext.empty.text")) : h("div.ext-list", data.extensions.map(card)),
     recommendedSection(),
-    h("p.section-note", { text: t("ext.note.ui") }),
-    h("p.section-note", { text: t("ext.note.safety") })
+    h("p.ext-footnote", { text: `${t("ext.note.ui")} ${t("ext.note.safety")}` })
   );
 }
 
@@ -239,8 +345,8 @@ async function reload() {
   render();
 }
 
-function setBusy(text) {
-  busy = text;
+function setBusy(value) {
+  busy = value;
   render();
 }
 
@@ -259,7 +365,7 @@ async function installFromFile(file) {
     toast(t("error.extension_too_large"), "danger");
     return;
   }
-  setBusy(t("ext.reading", { percent: 0 }));
+  setBusy({ text: t("ext.reading", { percent: 0 }), id: null });
   let offer;
   try {
     const bytes = new Uint8Array(await file.arrayBuffer());
@@ -267,12 +373,12 @@ async function installFromFile(file) {
     const piece = begun.piece_bytes;
     for (let at = 0; at < bytes.length; at += piece) {
       await call("extensions.upload_piece", { upload: begun.upload, data: base64(bytes.subarray(at, at + piece)) });
-      setBusy(t("ext.reading", { percent: Math.min(99, Math.round(((at + piece) / bytes.length) * 100)) }));
+      setBusy({ text: t("ext.reading", { percent: Math.min(99, Math.round(((at + piece) / bytes.length) * 100)) }), id: null });
     }
     offer = await call("extensions.upload_end", { upload: begun.upload });
   } catch (error) {
     setBusy(null);
-    toast(failureText(error), "danger");
+    toast(errorText(error), "danger");
     return;
   }
   setBusy(null);
@@ -281,7 +387,7 @@ async function installFromFile(file) {
 
 /** Asks for an address in the store and fetches the package it names. */
 async function storeDialog() {
-  const input = h("input.input.wide", { type: "text", spellcheck: false, placeholder: t("ext.store.placeholder") });
+  const input = h("input.input", { type: "text", spellcheck: false, placeholder: t("ext.store.placeholder") });
   const status = h("div.ext-store-status");
   let offer = null;
   const fetched = await dialog({
@@ -307,7 +413,7 @@ async function storeDialog() {
           try {
             offer = await call("extensions.fetch", { text });
           } catch (error) {
-            mount(status, notice("danger", failureText(error)));
+            mount(status, notice("danger", errorText(error)));
             return false;
           }
           return true;

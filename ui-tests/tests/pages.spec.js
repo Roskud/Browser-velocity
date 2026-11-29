@@ -192,8 +192,49 @@ test("settings: without other browsers the import says so, in Russian too", asyn
 
 test("bookmarks: importing from another browser is offered", async ({ page }) => {
   const errors = await open(page, "bookmarks");
+  // Import and export wait behind "more"; the title keeps its room.
+  await expect(page.locator('[data-action="from-browser"]')).toHaveCount(0);
+  await page.locator('.page-header [data-action="more"]').click();
+  await expect(page.locator(".page-menu")).toBeVisible();
+  await expect(page.locator(".page-menu-item")).toHaveText(["Import bookmarks…", "Export bookmarks…", "Import from another browser…"]);
   await page.locator('[data-action="from-browser"]').click();
   expect(await last(page, "tabs.open")).toMatchObject({ url: "velocity://settings/import" });
+  await expect(page.locator(".page-menu")).toHaveCount(0);
+  // Escape closes the menu without choosing.
+  await page.locator('.page-header [data-action="more"]').click();
+  await page.keyboard.press("Escape");
+  await expect(page.locator(".page-menu")).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
+test("bookmarks: the title is not squeezed by the buttons, in Russian and in a narrow window", async ({ page }) => {
+  for (const width of [1280, 900, 700]) {
+    await page.setViewportSize({ width, height: 700 });
+    const errors = await open(page, "bookmarks", {}, "ru");
+    const title = page.locator(".page-header h1");
+    await expect(title).toHaveText("Закладки");
+    const fits = await title.evaluate((node) => node.scrollWidth <= node.clientWidth);
+    expect(fits, `at ${width}px`).toBe(true);
+    // Nothing covers it.
+    const box = await title.boundingBox();
+    for (const button of await page.locator(".page-header .actions > *").all()) {
+      const other = await button.boundingBox();
+      const overlaps = other.x < box.x + box.width && box.x < other.x + other.width && other.y < box.y + box.height && box.y < other.y + other.height;
+      expect(overlaps, `at ${width}px`).toBe(false);
+    }
+    expect(errors).toEqual([]);
+  }
+});
+
+test("bookmarks: a profile without bookmarks shows how to add one", async ({ page }) => {
+  const errors = await open(page, "bookmarks", {
+    "bookmarks.tree": [
+      { id: 1, parent_id: null, position: 0, is_folder: true, title: "Bookmarks bar", url: null, created_at: 1, children: [] },
+      { id: 2, parent_id: null, position: 1, is_folder: true, title: "Other bookmarks", url: null, created_at: 1, children: [] },
+    ],
+  });
+  await expect(page.locator(".empty-state")).toContainText("This folder is empty");
+  await expect(page.locator(".list-item")).toHaveCount(0);
   expect(errors).toEqual([]);
 });
 
@@ -201,15 +242,26 @@ test("history: grouped by day, searchable, and cleared only on request", async (
   const errors = await open(page, "history");
   await expect(page.locator(".list-item")).toHaveCount(3);
   await expect(page.locator(".day-heading").first()).toHaveText("Today");
-  await expect(page.locator(".tools .muted")).toContainText("3 visits");
+  await expect(page.locator(".tools .muted")).toHaveText("3 visits");
+  // Everything is loaded: there is nothing earlier to show.
+  await expect(page.getByRole("button", { name: "Show earlier" })).toBeHidden();
   await page.getByPlaceholder("Search history").fill("rust");
   await expect.poll(() => last(page, "history.query")).toMatchObject({ text: "rust" });
 
+  // A row's actions are in its menu.
   await page.locator(".list-item").first().hover();
-  await page.locator(".list-item").first().getByTitle("Remove this visit").click();
+  await page.locator(".list-item").first().getByTitle("More").click();
+  await expect(page.locator(".page-menu-item")).toHaveText(["Remove from history", "Remove all visits to this page"]);
+  await page.locator('.page-menu [data-action="delete-visit"]').click();
   expect(await last(page, "history.delete_visit")).toEqual({ id: 31 });
   await expect(page.locator(".list-item")).toHaveCount(2);
+  await page.locator(".list-item").first().hover();
+  await page.locator(".list-item").first().getByTitle("More").click();
+  await page.locator('.page-menu [data-action="delete-site"]').click();
+  expect(await last(page, "history.delete_url")).toEqual({ id: 2 });
 
+  // Clearing is an ordinary button; only the dialog's is red.
+  await expect(page.locator('.page-header [data-action="clear"]')).not.toHaveClass(/danger/);
   await page.getByRole("button", { name: "Clear history" }).click();
   await page.locator(".dialog select").selectOption("week");
   await page.locator(".dialog").getByRole("button", { name: "Clear history" }).click();
@@ -230,6 +282,79 @@ test("downloads: the folder opens from the page and from Settings, and the start
   await page.locator(".row", { hasText: "Notify when a download starts" }).locator(".switch").click();
   expect(await last(page, "settings.set")).toEqual({ key: "notify_on_download_start", value: false });
   expect(errors).toEqual([]);
+});
+
+test("history: a long history offers earlier pages; an empty one shows no counts", async ({ page }) => {
+  const visit = (index) => ({ visit_id: 1000 - index, url_id: index, url: `https://site${index}.example/`, title: `Site ${index}`, host: `site${index}.example`, visit_time: Date.now() - index * 60000, favicon: null });
+  let errors = await open(page, "history", { "history.query": Array.from({ length: 150 }, (_, index) => visit(index)), "history.stats": { urls: 400, visits: 900 } });
+  await expect(page.getByRole("button", { name: "Show earlier" })).toBeVisible();
+  await expect(page.locator(".tools .muted")).toHaveText("900 visits");
+  expect(errors).toEqual([]);
+
+  errors = await open(page, "history", { "history.query": [], "history.stats": { urls: 0, visits: 0 } }, "ru");
+  await expect(page.locator(".empty-state")).toContainText("История пока пуста");
+  await expect(page.locator(".tools .muted")).toBeHidden();
+  await expect(page.getByRole("button", { name: "Показать более ранние" })).toBeHidden();
+  expect(errors).toEqual([]);
+});
+
+test("history: days are named with a capital letter", async ({ page }) => {
+  const day = 86400000;
+  const errors = await open(page, "history", {
+    "history.query": [
+      { visit_id: 2, url_id: 2, url: "https://a.example/", title: "A", host: "a.example", visit_time: Date.now() - 3 * day, favicon: null },
+      { visit_id: 1, url_id: 1, url: "https://b.example/", title: "B", host: "b.example", visit_time: Date.now() - 10 * day, favicon: null },
+    ],
+  }, "ru");
+  for (const heading of await page.locator(".day-heading").allTextContents()) {
+    expect(heading.charAt(0), heading).toBe(heading.charAt(0).toUpperCase());
+  }
+  expect(errors).toEqual([]);
+});
+
+test("downloads: sizes, reasons and states in Russian", async ({ page }) => {
+  const errors = await open(page, "downloads", {
+    "downloads.list": [
+      { id: 1, url: "https://example.com/a.zip", path: "C:\\Users\\me\\Downloads\\a.zip", mime: "", total_bytes: 87031808, received_bytes: 31457280, state: "in_progress", danger: "safe", error: null, started_at: 1, ended_at: null },
+      { id: 2, url: "https://example.com/stream", path: "C:\\Users\\me\\Downloads\\stream.bin", mime: "", total_bytes: -1, received_bytes: 5242880, state: "in_progress", danger: "safe", error: null, started_at: 1, ended_at: null },
+      { id: 3, url: "https://example.com/b.iso", path: "C:\\Users\\me\\Downloads\\b.iso", mime: "", total_bytes: 6203355136, received_bytes: 1610612736, state: "paused", danger: "safe", error: null, started_at: 1, ended_at: null },
+      { id: 4, url: "https://example.com/v.mp4", path: "C:\\Users\\me\\Downloads\\v.mp4", mime: "", total_bytes: 1000, received_bytes: 10, state: "interrupted", danger: "safe", error: "interrupt_reason_12", started_at: 1, ended_at: 2 },
+      { id: 5, url: "https://example.com/c.csv", path: "C:\\Users\\me\\Downloads\\c.csv", mime: "", total_bytes: 1000, received_bytes: 10, state: "interrupted", danger: "safe", error: "interrupt_reason_999", started_at: 1, ended_at: 2 },
+      { id: 6, url: "https://example.com/d.txt", path: "C:\\Users\\me\\Downloads\\d.txt", mime: "", total_bytes: 1000, received_bytes: 10, state: "interrupted", danger: "safe", error: "browser_closed", started_at: 1, ended_at: 2 },
+    ],
+  }, "ru");
+  const rows = page.locator(".list-item.download");
+  await expect(rows.nth(0)).toContainText("30\u00a0МБ из 83\u00a0МБ");
+  await expect(rows.nth(1)).toContainText("Получено 5\u00a0МБ");
+  await expect(rows.nth(1).locator(".bar")).toHaveClass(/indeterminate/);
+  await expect(rows.nth(0).locator(".bar")).not.toHaveClass(/indeterminate/);
+  await expect(rows.nth(2)).toContainText("Приостановлено · 1,5\u00a0ГБ из 5,78\u00a0ГБ");
+  // The engine's reason, in words, and in red.
+  await expect(rows.nth(3).locator(".danger-text")).toHaveText("Ошибка: сбой сети");
+  const colors = await rows.nth(3).locator(".sub").evaluateAll((nodes) => nodes.map((node) => getComputedStyle(node).color));
+  expect(colors[1]).not.toBe(colors[0]);
+  await expect(rows.nth(4).locator(".danger-text")).toHaveText("Ошибка");
+  await expect(rows.nth(5).locator(".danger-text")).toHaveText("Ошибка: браузер был закрыт");
+  await expect(page.locator(".content")).not.toContainText("interrupt_reason");
+  await expect(page.locator(".content")).not.toContainText(/\b[KMG]B\b/);
+  expect(errors).toEqual([]);
+});
+
+test("downloads: clearing is offered only when something has finished, and a failed removal is not reported as done", async ({ page }) => {
+  let errors = await open(page, "downloads", {
+    "downloads.list": [
+      { id: 1, url: "https://example.com/a.zip", path: "C:\\Users\\me\\Downloads\\a.zip", mime: "", total_bytes: 100, received_bytes: 50, state: "in_progress", danger: "safe", error: null, started_at: 1, ended_at: null },
+    ],
+  });
+  await expect(page.locator('[data-action="clear"]')).toBeHidden();
+  expect(errors).toEqual([]);
+
+  errors = await open(page, "downloads", { "downloads.remove": { __error: { code: "file_missing", message: "the file is no longer there" } } });
+  await expect(page.locator('[data-action="clear"]')).toBeVisible();
+  await page.locator('.list-item.download [data-action="remove"]').click();
+  await expect(page.locator(".page-toast")).toHaveText("The file was moved or deleted.");
+  await expect(page.locator(".page-toast")).toHaveClass(/danger/);
+  expect(errors.filter((error) => !/downloads\.remove/.test(error))).toEqual([]);
 });
 
 test("downloads: a file that can run programs is opened only after a yes", async ({ page }) => {
@@ -255,13 +380,15 @@ test("downloads: a file that can run programs is opened only after a yes", async
 
 test("bookmarks: folders, editing and a guarded folder delete", async ({ page }) => {
   const errors = await open(page, "bookmarks", { "bookmarks.add": { id: 99 } });
-  // Bookmarks bar: one bookmark, one folder, plus the other root.
-  await expect(page.locator(".list-item")).toHaveCount(3);
+  // Bookmarks bar: one bookmark and one folder (the other root is empty).
+  await expect(page.locator(".list-item")).toHaveCount(2);
   await page.getByRole("button", { name: "Work" }).click();
   await expect(page.locator(".crumbs")).toContainText("Work");
   await expect(page.locator(".list-item")).toHaveCount(1);
 
   await page.getByRole("button", { name: "Add bookmark" }).click();
+  // Nested folders are named by their path.
+  await expect(page.locator(".dialog select option")).toHaveText(["Bookmarks bar", "Bookmarks bar › Work", "Other bookmarks"]);
   await page.locator('.dialog input[type="text"]').fill("Example");
   await page.locator('.dialog input[type="url"]').fill("https://example.com/");
   await page.locator(".dialog").getByRole("button", { name: "Save" }).click();
@@ -270,7 +397,7 @@ test("bookmarks: folders, editing and a guarded folder delete", async ({ page })
   await page.locator(".crumbs").getByRole("button", { name: "Bookmarks bar" }).click();
   await page.locator(".list-item", { hasText: "Work" }).hover();
   await page.locator(".list-item", { hasText: "Work" }).getByTitle("Delete").click();
-  await expect(page.locator(".dialog")).toContainText("everything in it");
+  await expect(page.locator(".dialog-body")).toHaveText('The folder "Work" and everything in it will be deleted.');
   await page.locator(".dialog").getByRole("button", { name: "Cancel" }).click();
   expect(await count(page, "bookmarks.remove")).toBe(0);
   expect(errors).toEqual([]);
