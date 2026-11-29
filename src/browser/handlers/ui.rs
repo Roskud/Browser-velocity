@@ -21,6 +21,7 @@ const POPUP_KINDS: &[&str] = &[
     "main_menu",
     "tab_menu",
     "bookmark_folder",
+    "bookmark_menu",
     "bookmark",
     "proxy",
     "shield",
@@ -106,6 +107,9 @@ pub fn handle(
                 /// The language the document is in: "en" or "ru".
                 #[serde(default)]
                 lang: String,
+                /// How many bookmarks the bookmarks bar shows.
+                #[serde(default)]
+                bookmarks: u32,
             }
             fn yes() -> bool {
                 true
@@ -125,6 +129,7 @@ pub fn handle(
             }
             win.set_chrome_theme(&layout.theme);
             win.set_chrome_language(&layout.lang);
+            win.set_chrome_bookmarks(layout.bookmarks);
             done()
         }
         "chrome.key" | "overlay.key" => {
@@ -348,9 +353,15 @@ fn popup_data(win: &BrowserWindow, core: &Core, kind: &str, data: Value) -> Valu
                 .collect();
             json!({ "text": text })
         }
-        "tab_menu" | "bookmark_folder" => {
+        "tab_menu" | "bookmark_menu" => {
             json!({ "id": data.get("id").and_then(Value::as_u64).unwrap_or(0) })
         }
+        // A folder of bookmarks; `skip` leaves out the first children (the
+        // ones that fit on the bookmarks bar).
+        "bookmark_folder" => json!({
+            "id": data.get("id").and_then(Value::as_u64).unwrap_or(0),
+            "skip": data.get("skip").and_then(Value::as_u64).unwrap_or(0).min(10_000),
+        }),
         _ => json!({}),
     }
 }

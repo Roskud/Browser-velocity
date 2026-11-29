@@ -65,6 +65,15 @@ pub struct RouteSummary {
     pub last_error: Option<String>,
 }
 
+/// The route of one page where it differs from the default route.
+struct PageRoute {
+    label: String,
+    status: &'static str,
+    proxied: bool,
+    country: Option<String>,
+    via: &'static str,
+}
+
 /// Everything loaded from the database, ready to be applied on the UI
 /// thread.
 pub struct ProxyData {
@@ -869,9 +878,83 @@ impl ProxyService {
         }
     }
 
-    /// The route chip of the toolbar.
+    /// Where the page shown in `tab` goes when that differs from the default
+    /// route: a site rule decides for its host, a local address is reached
+    /// without the proxy, or - with a proxy per site - the host has a proxy
+    /// of its own. `None` when the default label already says it, and for
+    /// tabs that show no web page.
+    fn page_route(&self, settings: &Settings, tab: &Tab) -> Option<PageRoute> {
+        if !crate::navigation::is_web_url(&tab.url)
+            || self.restart_needed(settings)
+            || !self.gateway_running()
+        {
+            // Without the gateway the engine reaches the network by itself
+            // and no rule is consulted.
+            return None;
+        }
+        let host = rules::normalize_destination(&crate::navigation::host_of(&tab.url));
+        let through = |upstream: &Upstream, via: &'static str, status: &'static str| PageRoute {
+            label: upstream.name.clone(),
+            status: if self.shared.router.status().down.contains(&upstream.id) {
+                "down"
+            } else {
+                status
+            },
+            proxied: true,
+            country: self.profile(upstream.id).and_then(reported_country),
+            via,
+        };
+        let direct = |via: &'static str| PageRoute {
+            label: String::new(),
+            status: "ok",
+            proxied: false,
+            country: None,
+            via,
+        };
+        match self.shared.router.peek(Scope::Default, &host) {
+            Decision::Proxy {
+                upstream,
+                why: Why::Rule(_),
+            } => Some(through(&upstream, "rule", "ok")),
+            // With a proxy per site the default label only counts the pool.
+            Decision::Proxy {
+                upstream,
+                why: Why::Rotation,
+            } if settings.proxy_rotation.sticky_per_site => Some(through(&upstream, "site", "ok")),
+            Decision::Direct { why: Why::Rule(_) } => Some(direct("rule")),
+            Decision::Direct { why: Why::Local }
+                if matches!(settings.proxy_mode, ProxyMode::Fixed | ProxyMode::Rotation) =>
+            {
+                Some(direct("local"))
+            }
+            Decision::Block {
+                why: router::BlockWhy::Rule(_),
+            } => Some(PageRoute {
+                label: String::new(),
+                status: "blocked",
+                proxied: false,
+                country: None,
+                via: "rule",
+            }),
+            Decision::Block {
+                why: router::BlockWhy::RuleProxyUnavailable(_),
+            } => Some(PageRoute {
+                label: String::new(),
+                status: "blocked",
+                proxied: false,
+                country: None,
+                via: "rule_proxy_missing",
+            }),
+            _ => None,
+        }
+    }
+
+    /// The route chip of the toolbar: how the page of the active tab is
+    /// reached. Resources a page loads from other hosts follow the rules of
+    /// those hosts; the chip speaks for the page itself.
     pub fn chip(&self, settings: &Settings, active: Option<&Tab>) -> Value {
         let tab_proxy = active.and_then(Tab::proxy_id);
+        let mut via = None;
         let (label, status, proxied, country) = match tab_proxy {
             Some(id) => {
                 let profile = self.profile(id);
@@ -889,27 +972,37 @@ impl ProxyService {
                     profile.and_then(reported_country),
                 )
             }
-            None => {
-                let (label, status) = self.default_label(settings);
-                let current = self.shared.router.status().current;
-                // Until the restart nothing is proxied, whatever is selected.
-                let in_force = status != "restart";
-                (
-                    label,
-                    status,
-                    in_force && settings.proxy_mode.is_proxied(),
-                    current
-                        .filter(|_| in_force)
-                        .and_then(|id| self.profile(id))
-                        .and_then(reported_country),
-                )
-            }
+            None => match active.and_then(|tab| self.page_route(settings, tab)) {
+                Some(page) => {
+                    via = Some(page.via);
+                    (page.label, page.status, page.proxied, page.country)
+                }
+                None => {
+                    let (label, status) = self.default_label(settings);
+                    let current = self.shared.router.status().current;
+                    // Until the restart nothing is proxied, whatever is
+                    // selected.
+                    let in_force = status != "restart";
+                    (
+                        label,
+                        status,
+                        in_force && settings.proxy_mode.is_proxied(),
+                        current
+                            .filter(|_| in_force)
+                            .and_then(|id| self.profile(id))
+                            .and_then(reported_country),
+                    )
+                }
+            },
         };
         // A tab bound to a proxy never connects any other way. For the
         // default route, "no direct connections" is shown only while that is
-        // what really happens.
+        // what really happens - and never next to a page that is itself
+        // reached directly.
         let default_route = tab_proxy.is_none();
-        let mandatory = !default_route || (settings.proxy_is_mandatory() && status != "restart");
+        let page_is_direct = via.is_some() && !proxied && status == "ok";
+        let mandatory = !default_route
+            || (settings.proxy_is_mandatory() && status != "restart" && !page_is_direct);
         json!({
             "label": label,
             "mode": settings.proxy_mode,
@@ -920,6 +1013,11 @@ impl ProxyService {
             "paused": default_route && self.route_paused(settings),
             "country": country,
             "tab_proxy": tab_proxy.is_some(),
+            // Why the page's route differs from the default one: "rule" (a
+            // site rule), "rule_proxy_missing" (a rule whose proxy is gone),
+            // "local" (a local address) or "site" (the proxy of this site in
+            // a rotation with a proxy per site).
+            "via": via,
         })
     }
 
@@ -1676,6 +1774,139 @@ mod tests {
             .route_summary(&fx.settings, "git.work.example", None);
         assert!(summary.via_proxy);
         assert!(summary.label.contains("site rule"));
+    }
+
+    fn add_rule(fx: &Fixture, pattern: &str, action: RuleAction, proxy_id: Option<i64>) {
+        let rule = RuleInput {
+            pattern: pattern.into(),
+            action,
+            proxy_id,
+            enabled: true,
+            note: String::new(),
+        };
+        fx.db
+            .call(move |conn| Ok(store::insert_rule(conn, &rule)?.unwrap()))
+            .unwrap();
+    }
+
+    #[test]
+    fn the_chip_follows_the_site_rule_of_the_open_page() {
+        // Direct by default; one site through a proxy, one blocked, one
+        // through a proxy that has since been deleted.
+        let mut fx = fixture();
+        let id = fx.add_proxy(ProxyKind::Http, 1, None);
+        add_rule(&fx, "video.example", RuleAction::Proxy, Some(id));
+        add_rule(&fx, "ads.example", RuleAction::Block, None);
+        fx.start();
+        assert_eq!(fx.settings.proxy_mode, ProxyMode::Direct);
+
+        // What the user saw: the page goes through the proxy of its rule,
+        // and the chip said "Direct".
+        let ruled = Tab::new(1, "https://www.video.example/watch?v=1");
+        let chip = fx.service.chip(&fx.settings, Some(&ruled));
+        assert_eq!(chip["label"], "proxy-1");
+        assert_eq!(chip["proxied"], true);
+        assert_eq!(chip["status"], "ok");
+        assert_eq!(chip["via"], "rule");
+        assert_eq!(chip["kill_switch"], false);
+
+        // A page without a rule, a page of the browser and no page at all
+        // show the default route.
+        for tab in [
+            Some(Tab::new(2, "https://other.example/")),
+            Some(Tab::new(3, "velocity://settings")),
+            None,
+        ] {
+            let chip = fx.service.chip(&fx.settings, tab.as_ref());
+            assert_eq!(chip["label"], "", "{tab:?}");
+            assert_eq!(chip["proxied"], false, "{tab:?}");
+            assert_eq!(chip["status"], "ok", "{tab:?}");
+            assert_eq!(chip["via"], Value::Null, "{tab:?}");
+        }
+
+        let blocked = Tab::new(4, "http://ads.example/banner");
+        let chip = fx.service.chip(&fx.settings, Some(&blocked));
+        assert_eq!(chip["status"], "blocked");
+        assert_eq!(chip["proxied"], false);
+        assert_eq!(chip["via"], "rule");
+
+        // The rule's proxy stops answering: the page does not load any
+        // other way, and the chip does not pretend otherwise.
+        fx.service.shared.router.mark_checked(id, false, "refused");
+        let chip = fx.service.chip(&fx.settings, Some(&ruled));
+        assert_eq!(chip["label"], "proxy-1");
+        assert_eq!(chip["status"], "down");
+        assert_eq!(chip["via"], "rule");
+    }
+
+    #[test]
+    fn the_chip_shows_a_page_that_a_rule_or_a_local_address_keeps_off_the_proxy() {
+        let mut fx = fixture();
+        let id = fx.add_proxy(ProxyKind::Http, 1, None);
+        add_rule(&fx, "bank.example", RuleAction::Direct, None);
+        fx.settings.proxy_mode = ProxyMode::Fixed;
+        fx.settings.proxy_active_id = Some(id);
+        fx.settings.proxy_kill_switch = true;
+        fx.settings.proxy_bypass_lan = true;
+        fx.start();
+
+        // The default route: the proxy, with no direct connections.
+        let other = Tab::new(1, "https://other.example/");
+        let chip = fx.service.chip(&fx.settings, Some(&other));
+        assert_eq!(chip["label"], "proxy-1");
+        assert_eq!(chip["proxied"], true);
+        assert_eq!(chip["kill_switch"], true);
+        assert_eq!(chip["via"], Value::Null);
+
+        // A site the rule opens directly is not shown as proxied, and not
+        // with the mark of "no direct connections" either.
+        let ruled = Tab::new(2, "https://online.bank.example/login");
+        let chip = fx.service.chip(&fx.settings, Some(&ruled));
+        assert_eq!(chip["label"], "");
+        assert_eq!(chip["proxied"], false);
+        assert_eq!(chip["status"], "ok");
+        assert_eq!(chip["via"], "rule");
+        assert_eq!(chip["kill_switch"], false);
+
+        // Neither is a local address that bypasses the proxy.
+        let local = Tab::new(3, "http://192.168.1.1/");
+        let chip = fx.service.chip(&fx.settings, Some(&local));
+        assert_eq!(chip["proxied"], false);
+        assert_eq!(chip["via"], "local");
+        assert_eq!(chip["kill_switch"], false);
+
+        // A tab bound to its own proxy ignores the rules, as its
+        // connections do.
+        let mut bound = Tab::new(4, "https://online.bank.example/login");
+        bound.context = format!("proxy:{id}");
+        let chip = fx.service.chip(&fx.settings, Some(&bound));
+        assert_eq!(chip["label"], "proxy-1");
+        assert_eq!(chip["proxied"], true);
+        assert_eq!(chip["tab_proxy"], true);
+        assert_eq!(chip["via"], Value::Null);
+    }
+
+    #[test]
+    fn the_chip_names_a_rule_whose_proxy_is_gone() {
+        let mut fx = fixture();
+        let id = fx.add_proxy(ProxyKind::Http, 1, None);
+        add_rule(&fx, "video.example", RuleAction::Proxy, Some(id));
+        fx.start();
+        // The password of the rule's proxy can no longer be read: the proxy
+        // is unusable, and the rule blocks rather than letting the site out
+        // some other way.
+        let mut data = {
+            let vault = fx.vault.clone();
+            fx.db.call(move |conn| load(conn, vault.as_ref())).unwrap()
+        };
+        data.upstreams.remove(&id);
+        data.unusable.insert(id);
+        fx.service.set_data(data, &fx.settings);
+        let ruled = Tab::new(1, "https://video.example/");
+        let chip = fx.service.chip(&fx.settings, Some(&ruled));
+        assert_eq!(chip["status"], "blocked");
+        assert_eq!(chip["via"], "rule_proxy_missing");
+        assert_eq!(chip["proxied"], false);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 // Popup document: address-bar palette, menus, bubbles.
 const { test, expect } = require("@playwright/test");
-const { installMockHost, collectErrors } = require("../mock-host");
+const { installMockHost, collectErrors, defaults } = require("../mock-host");
 
 async function openPopup(page, kind, data = {}, overrides = {}) {
   const errors = collectErrors(page);
@@ -93,6 +93,23 @@ test("proxy switcher shows the route and switches proxies", async ({ page }) => 
   expect(errors).toEqual([]);
 });
 
+test("proxy switcher says when a site rule decides the route of the open page", async ({ page }) => {
+  const state = Object.assign({}, defaults["proxy.state"], {
+    page: { label: "Amsterdam SOCKS", proxied: true, status: "ok", via: "rule" },
+  });
+  const errors = await openPopup(page, "proxy", {}, { "proxy.state": state });
+  await expect(page.locator(".proxy-page")).toHaveText(/through the proxy “Amsterdam SOCKS” - a site rule says so/);
+  // The list still shows and switches the default route.
+  await expect(page.locator(".proxy-option.active")).toContainText("Frankfurt 1");
+  expect(errors).toEqual([]);
+});
+
+test("proxy switcher has nothing to add for a page on the default route", async ({ page }) => {
+  await openPopup(page, "proxy");
+  await expect(page.locator(".proxy-current")).toBeVisible();
+  await expect(page.locator(".proxy-page")).toHaveCount(0);
+});
+
 test("proxy switcher explains when a restart is needed", async ({ page }) => {
   await openPopup(page, "proxy", {}, { "proxy.set_mode": { restart_required: true } });
   await page.locator(".proxy-option", { hasText: "Direct" }).click();
@@ -111,6 +128,98 @@ test("tab menu can move a tab into a proxy container", async ({ page }) => {
   await openPopup(page, "tab_menu", { id: 2 });
   await page.locator(".menu-item", { hasText: "Amsterdam SOCKS" }).click();
   expect(await page.evaluate(() => window.__mock.last("tabs.set_proxy"))).toEqual({ id: 2, proxy_id: 8 });
+});
+
+const PIXEL = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+
+test("a folder of bookmarks opens the folders inside it in place", async ({ page }) => {
+  const children = [
+    { id: 30, title: "Projects", url: null, is_folder: true, favicon: null },
+    { id: 20, title: "Tracker", url: "https://tracker.example/", is_folder: false, favicon: PIXEL },
+    { id: 21, title: "Wiki", url: "https://wiki.example/", is_folder: false, favicon: null },
+  ];
+  const errors = await openPopup(page, "bookmark_folder", { id: 11 }, { "bookmarks.children": children });
+  const last = (cmd) => page.evaluate((name) => window.__mock.last(name), cmd);
+  await expect(page.locator(".menu-item")).toHaveCount(3);
+  await expect(page.locator(".menu-item img.favicon")).toHaveCount(1);
+  await expect(page.locator(".menu-item .favicon.letter")).toHaveCount(1);
+  expect(await last("bookmarks.children")).toEqual({ id: 11 });
+
+  // Into the folder and back.
+  const sizes = await page.evaluate(() => window.__mock.count("overlay.resize"));
+  await page.locator(".menu-item", { hasText: "Projects" }).click();
+  await expect(page.locator(".bm-back")).toHaveText("Projects");
+  expect(await last("bookmarks.children")).toEqual({ id: 30 });
+  await expect.poll(() => page.evaluate(() => window.__mock.count("overlay.resize"))).toBeGreaterThan(sizes);
+  await page.locator(".bm-back").click();
+  await expect(page.locator(".bm-back")).toHaveCount(0);
+  expect(await last("bookmarks.children")).toEqual({ id: 11 });
+  expect(await page.evaluate(() => window.__mock.count("overlay.close"))).toBe(0);
+
+  await page.locator(".menu-item", { hasText: "Tracker" }).click();
+  expect(await last("tabs.open")).toEqual({ url: "https://tracker.example/", disposition: "current" });
+  expect(await page.evaluate(() => window.__mock.count("overlay.close"))).toBe(1);
+  await page.locator(".menu-item", { hasText: "Wiki" }).click({ button: "middle" });
+  expect(await last("tabs.open")).toEqual({ url: "https://wiki.example/", disposition: "background" });
+  expect(errors).toEqual([]);
+});
+
+test("the chevron of the bookmarks bar lists only what did not fit on the bar", async ({ page }) => {
+  await openPopup(page, "bookmark_folder", { id: 1, skip: 1 });
+  await expect(page.locator(".menu-item")).toHaveCount(1);
+  await expect(page.locator(".menu-item .label")).toHaveText("Wiki");
+});
+
+test("a long folder of bookmarks scrolls inside the popup", async ({ page }) => {
+  const children = Array.from({ length: 80 }, (_, index) => ({
+    id: 200 + index,
+    title: `A bookmark with quite a long title, number ${index}, that would make the menu very wide`,
+    url: `https://site${index}.example/`,
+    is_folder: false,
+    favicon: null,
+  }));
+  await openPopup(page, "bookmark_folder", { id: 11 }, { "bookmarks.children": children });
+  const size = await page.evaluate(() => window.__mock.last("overlay.resize"));
+  expect(size.height).toBeLessThanOrEqual(600);
+  expect(size.width).toBeLessThanOrEqual(362);
+  const scrolls = await page.evaluate(() => {
+    const menu = document.querySelector(".bm-menu");
+    return menu.scrollHeight > menu.clientHeight && menu.scrollWidth <= menu.clientWidth;
+  });
+  expect(scrolls).toBe(true);
+});
+
+test("the menu of a bookmark opens, edits and removes it", async ({ page }) => {
+  const errors = await openPopup(page, "bookmark_menu", { id: 20 });
+  const last = (cmd) => page.evaluate((name) => window.__mock.last(name), cmd);
+  expect(await last("bookmarks.item")).toEqual({ id: 20 });
+  await page.getByText("Open in new tab").click();
+  expect(await last("tabs.open")).toEqual({ url: "https://tracker.example/", disposition: "foreground" });
+  await page.getByText("Open in background tab").click();
+  expect(await last("tabs.open")).toEqual({ url: "https://tracker.example/", disposition: "background" });
+  await page.getByText("All bookmarks").click();
+  expect(await last("tabs.open")).toEqual({ url: "velocity://bookmarks", disposition: "foreground" });
+  await page.locator(".menu-item.danger").click();
+  expect(await last("bookmarks.remove")).toEqual({ id: 20 });
+
+  // "Edit" turns the menu into the editor of that bookmark.
+  await page.getByText("Edit…").click();
+  const name = page.locator(".bubble input.input");
+  await expect(name).toHaveValue("Tracker");
+  await expect(page.locator(".bubble select.select")).toHaveValue("11");
+  await name.fill("Bug tracker");
+  await page.locator(".bubble select.select").selectOption("2");
+  await page.getByText("Done").click();
+  expect(await last("bookmarks.update")).toEqual({ id: 20, title: "Bug tracker", parent_id: 2 });
+  expect(errors).toEqual([]);
+});
+
+test("the menu of a folder on the bar leads to the bookmarks manager", async ({ page }) => {
+  await openPopup(page, "bookmark_menu", { id: 11 }, {
+    "bookmarks.item": { id: 11, parent_id: 1, position: 1, is_folder: true, title: "Work", url: null, created_at: 1 },
+  });
+  await expect(page.locator(".menu-item")).toHaveCount(1);
+  await expect(page.locator(".menu-item")).toHaveText("All bookmarks");
 });
 
 test("bookmark bubble edits and removes the bookmark", async ({ page }) => {
@@ -230,6 +339,7 @@ const SIZED_POPUPS = [
     },
   ],
   ["bookmark_folder", { id: 11 }],
+  ["bookmark_menu", { id: 20 }],
   ["zoom", {}],
   ["bookmark", {}],
   ["proxy", {}],

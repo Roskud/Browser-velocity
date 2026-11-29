@@ -4,7 +4,7 @@
 Microsoft Edge WebView2 (Chromium); вокруг него — собственная оболочка:
 вкладки, адресная строка, менеджер прокси, защита приватности, профили.
 
-Версия 0.1.2. Что именно проверено и где — в разделе [«Что проверено»](#что-проверено).
+Версия 0.1.3. Что именно проверено и где — в разделе [«Что проверено»](#что-проверено).
 
 ## Возможности
 
@@ -102,7 +102,7 @@ cargo build --release
 Готовый файл: `target\release\velocity.exe`. Установщик (нужен NSIS 3):
 
 ```bash
-makensis /DVERSION=0.1.2 /DBIN_DIR=target\release installer\velocity.nsi
+makensis /DVERSION=0.1.3 /DBIN_DIR=target\release installer\velocity.nsi
 ```
 
 ## Использование

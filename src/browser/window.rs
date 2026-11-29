@@ -202,6 +202,8 @@ pub struct BrowserWindow {
     /// The theme the toolbar document last said it shows, and its language.
     chrome_theme: String,
     chrome_language: String,
+    /// How many bookmarks the toolbar document last said its bar shows.
+    chrome_bookmarks: u32,
     pub fullscreen: bool,
     page_fullscreen: bool,
     pub find: FindState,
@@ -390,6 +392,7 @@ impl BrowserWindow {
             chrome_height_rev: 0,
             chrome_theme: String::new(),
             chrome_language: String::new(),
+            chrome_bookmarks: 0,
             fullscreen: false,
             page_fullscreen: false,
             find: FindState::default(),
@@ -600,6 +603,20 @@ impl BrowserWindow {
             tracing::debug!(theme, "toolbar theme reported");
             self.chrome_theme = theme.to_string();
         }
+    }
+
+    /// The toolbar said how many bookmarks its bar shows.
+    pub fn set_chrome_bookmarks(&mut self, shown: u32) {
+        if shown != self.chrome_bookmarks {
+            tracing::debug!(shown, "bookmarks bar reported");
+            self.chrome_bookmarks = shown;
+        }
+    }
+
+    /// How many bookmarks the bookmarks bar shows, as the toolbar document
+    /// last reported it.
+    pub fn chrome_bookmarks(&self) -> u32 {
+        self.chrome_bookmarks
     }
 
     /// Number of the last state snapshot sent to the toolbar.
@@ -1499,6 +1516,7 @@ impl BrowserWindow {
                 "show_home_button": core.settings.show_home_button,
             },
             "bookmarks_bar": core.bookmarks_bar,
+            "bookmarks_other": core.bookmarks_other,
             "proxy": core.proxy_summary(active),
             "privacy": { "protection": core.settings.adblock_enabled },
             "downloads": core.downloads_summary(),

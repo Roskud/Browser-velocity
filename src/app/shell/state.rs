@@ -114,6 +114,9 @@ pub struct Core {
     pub favicons: HashMap<String, String>,
     /// Cached children of the bookmarks bar.
     pub bookmarks_bar: Vec<Value>,
+    /// Are there bookmarks outside the bar? Then the bar offers the folder
+    /// that holds them.
+    pub bookmarks_other: bool,
     /// Network mode of the default context for this run.
     pub default_network: NetworkMode,
     pub started: Instant,
@@ -190,6 +193,7 @@ impl Core {
             language,
             favicons: HashMap::new(),
             bookmarks_bar: Vec::new(),
+            bookmarks_other: false,
             default_network,
             started: Instant::now(),
             actions: Vec::new(),

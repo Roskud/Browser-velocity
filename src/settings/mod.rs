@@ -109,6 +109,8 @@ pub struct Settings {
     // ---- Appearance ------------------------------------------------------
     pub theme: Theme,
     pub accent: String,
+    /// The row of bookmarks under the address bar. Shown unless the user
+    /// hides it: a bookmark added with the star lands there.
     pub show_bookmarks_bar: bool,
     pub native_window_frame: bool,
     pub density: Density,
@@ -172,7 +174,7 @@ impl Default for Settings {
 
             theme: Theme::Dark,
             accent: "violet".into(),
-            show_bookmarks_bar: false,
+            show_bookmarks_bar: true,
             native_window_frame: false,
             density: Density::Comfortable,
 
@@ -441,14 +443,15 @@ mod tests {
     fn save_and_reload_single_key() {
         let conn = conn();
         let settings = Settings::default()
-            .with("show_bookmarks_bar", json!(true))
+            .with("show_bookmarks_bar", json!(false))
             .unwrap()
             .with("theme", json!("light"))
             .unwrap();
         settings.save_key(&conn, "show_bookmarks_bar").unwrap();
         settings.save_key(&conn, "theme").unwrap();
         let loaded = Settings::load(&conn).unwrap();
-        assert!(loaded.show_bookmarks_bar);
+        assert!(Settings::default().show_bookmarks_bar);
+        assert!(!loaded.show_bookmarks_bar);
         assert_eq!(loaded.theme, Theme::Light);
     }
 

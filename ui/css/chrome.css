@@ -597,6 +597,26 @@ body.chrome {
   width: 14px;
   height: 14px;
 }
+/* The bookmarks themselves: as many as fit; the rest are hidden by the
+   script and reached through the chevron. */
+.bm-list {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+}
+.bm-item .favicon {
+  flex: none;
+}
+.bm-more {
+  padding: 0 6px;
+}
+.bm-other {
+  margin-left: 6px;
+}
 .bm-empty {
   color: var(--text-3);
   font-size: var(--font-size-s);

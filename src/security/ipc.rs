@@ -169,6 +169,7 @@ const CAPABILITIES: &[(&str, &[Who])] = &[
         "bookmarks.children",
         &[Who::Overlay, Who::Page(P::Bookmarks)],
     ),
+    ("bookmarks.item", &[Who::Overlay, Who::Page(P::Bookmarks)]),
     ("bookmarks.update", &[Who::Overlay, Who::Page(P::Bookmarks)]),
     ("bookmarks.remove", &[Who::Overlay, Who::Page(P::Bookmarks)]),
     ("bookmarks.", &[Who::Page(P::Bookmarks)]),

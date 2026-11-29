@@ -457,6 +457,15 @@ pub struct SelfTest {
     /// Number of the last toolbar state sent before the layout step changed
     /// a setting.
     layout_rev: u64,
+    /// The bookmarks bar step: 0 while the bar is being hidden, 1 while it
+    /// is being shown again; and the toolbar's height without the bar.
+    layout_phase: u8,
+    layout_hidden: f64,
+    /// The star step: 0 until the bookmark is on the bar, 1 until it is
+    /// gone again; when the popup was last asked for, and how often.
+    bookmark_phase: u8,
+    bookmark_asked: Option<Instant>,
+    bookmark_asks: u32,
     /// Progress of the content-filter step.
     blocking_phase: u8,
     /// Whether the first check of that step ran before the per-host
@@ -670,6 +679,11 @@ impl SelfTest {
                     run: step_layout_feedback,
                 },
                 Step {
+                    name: "bookmark_lands_on_the_bar",
+                    timeout: second(30),
+                    run: step_bookmark_bar,
+                },
+                Step {
                     name: "zoom",
                     timeout: second(10),
                     run: step_zoom,
@@ -765,6 +779,11 @@ impl SelfTest {
             error_phase: 0,
             error_seen: None,
             layout_rev: 0,
+            layout_phase: 0,
+            layout_hidden: 0.0,
+            bookmark_phase: 0,
+            bookmark_asked: None,
+            bookmark_asks: 0,
             blocking_phase: 0,
             blocking_under_catch_all: false,
             clear_phase: 0,
@@ -1838,6 +1857,12 @@ fn step_layout_feedback(test: &mut SelfTest, app: &mut App, first: bool) -> Poll
         return Poll::Fail("no window".into());
     };
     use crate::browser::layout::{BOOKMARKS_BAR_HEIGHT, CHROME_BASE_HEIGHT};
+    let show_bar =
+        |win: &mut crate::browser::window::BrowserWindow, core: &mut super::Core, show: bool| {
+            crate::browser::handlers::set_setting(win, core, "show_bookmarks_bar", json!(show))
+                .map(|_| ())
+                .map_err(|err| err.to_string())
+        };
     if first {
         // Every state the toolbar has been sent so far is from before the
         // change. A height it reports for one of those says nothing about
@@ -1845,19 +1870,23 @@ fn step_layout_feedback(test: &mut SelfTest, app: &mut App, first: bool) -> Poll
         // the height after an info bar went away may.
         test.layout_rev = win.chrome_rev();
         test.chrome_height_before = win.chrome_height();
-        return match crate::browser::handlers::set_setting(
-            win,
-            core,
-            "show_bookmarks_bar",
-            json!(true),
-        ) {
-            Ok(_) => Poll::Pending,
-            Err(err) => Poll::Fail(err.to_string()),
+        // The bar is shown unless the user hides it, so it is hidden first:
+        // the toolbar must give the room back, and take it again.
+        test.layout_phase = if core.settings.show_bookmarks_bar {
+            0
+        } else {
+            1
+        };
+        test.layout_hidden = test.chrome_height_before;
+        return match show_bar(win, core, test.layout_phase == 1) {
+            Ok(()) => Poll::Pending,
+            Err(err) => Poll::Fail(err),
         };
     }
     let (height, rev) = win.chrome_layout();
     test.progress = Some(format!(
-        "toolbar height {height} px, measured for state {rev}; states up to {} are from before the change (height then: {} px); state sent last: {}; bookmarks bar setting: {}; info bars: {}; find bar: {}",
+        "phase {}: toolbar height {height} px, measured for state {rev}; states up to {} are from before the change (height then: {} px); state sent last: {}; bookmarks bar setting: {}; info bars: {}; find bar: {}",
+        test.layout_phase,
         test.layout_rev,
         test.chrome_height_before,
         win.chrome_rev(),
@@ -1872,22 +1901,115 @@ fn step_layout_feedback(test: &mut SelfTest, app: &mut App, first: bool) -> Poll
     // With nothing else in the toolbar its height is known exactly: the two
     // constants the window layout starts from must be what the style sheet
     // makes of them.
-    if win.infobars.is_empty() && !win.find.open {
-        let expected = CHROME_BASE_HEIGHT + BOOKMARKS_BAR_HEIGHT;
-        return if (height - expected).abs() <= 1.0 {
-            Poll::Pass(format!(
-                "toolbar grew from {} to {height} px after enabling the bookmarks bar",
-                test.chrome_height_before
-            ))
+    let exact = win.infobars.is_empty() && !win.find.open;
+    if test.layout_phase == 0 {
+        let hidden = if exact {
+            (height - CHROME_BASE_HEIGHT).abs() <= 1.0
         } else {
-            Poll::Pending
+            height < test.chrome_height_before - 10.0
+        };
+        if !hidden {
+            return Poll::Pending;
+        }
+        test.layout_hidden = height;
+        test.layout_phase = 1;
+        test.layout_rev = win.chrome_rev();
+        return match show_bar(win, core, true) {
+            Ok(()) => Poll::Pending,
+            Err(err) => Poll::Fail(err),
         };
     }
-    if height > test.chrome_height_before + 10.0 {
+    let shown = if exact {
+        (height - (CHROME_BASE_HEIGHT + BOOKMARKS_BAR_HEIGHT)).abs() <= 1.0
+    } else {
+        height > test.layout_hidden + 10.0
+    };
+    if shown {
         Poll::Pass(format!(
-            "toolbar grew from {} to {height} px after enabling the bookmarks bar",
-            test.chrome_height_before
+            "the toolbar is {} px without the bookmarks bar and {height} px with it",
+            test.layout_hidden
         ))
+    } else {
+        Poll::Pending
+    }
+}
+
+/// The star: the page of the active tab is bookmarked through the popup the
+/// star opens (as Ctrl+D does), the bookmark shows on the bookmarks bar of
+/// the toolbar, and removing it empties the bar again.
+fn step_bookmark_bar(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    let core = &mut app.core;
+    let Some(win) = app.windows.values_mut().next() else {
+        return Poll::Fail("no window".into());
+    };
+    let url = win
+        .strip
+        .active()
+        .map(|tab| tab.url.clone())
+        .unwrap_or_default();
+    if first {
+        if !crate::navigation::is_web_url(&url) {
+            return Poll::Fail(format!("the active tab shows no web page: {url}"));
+        }
+        if !core.settings.show_bookmarks_bar {
+            return Poll::Fail("the bookmarks bar is hidden".into());
+        }
+        test.bookmark_phase = 0;
+        test.bookmark_asks = 1;
+        test.bookmark_asked = Some(Instant::now());
+        win.ensure_overlay(core);
+        win.request_popup("bookmark");
+        return Poll::Pending;
+    }
+    let on_bar = core
+        .bookmarks_bar
+        .iter()
+        .find(|item| item["url"] == url.as_str())
+        .and_then(|item| item["id"].as_i64());
+    let shown = win.chrome_bookmarks();
+    test.progress = Some(format!(
+        "phase {}: bookmark of {url} on the bar: {}; the toolbar shows {shown} bookmark(s); popup: {:?}, asked {} time(s)",
+        test.bookmark_phase,
+        on_bar.is_some(),
+        win.overlay_kind(),
+        test.bookmark_asks,
+    ));
+    if test.bookmark_phase == 0 {
+        return match on_bar {
+            Some(id) if shown >= 1 => {
+                win.dismiss_overlay(core, "self-test");
+                test.bookmark_phase = 1;
+                core.db_then(
+                    move |conn| {
+                        crate::bookmarks::remove(conn, id)
+                            .map_err(|err| crate::storage::Error::Invalid(err.to_string()))
+                    },
+                    |app, _| app.core.queue(super::state::AppAction::BookmarksChanged),
+                );
+                Poll::Pending
+            }
+            Some(_) => Poll::Pending,
+            // A popup closes when the focus goes elsewhere, which can happen
+            // before it has done its work. Asking again is harmless: a page
+            // that is bookmarked already is not bookmarked twice.
+            None if win.overlay_kind().is_none()
+                && test
+                    .bookmark_asked
+                    .is_some_and(|asked| asked.elapsed() > Duration::from_millis(1500)) =>
+            {
+                test.bookmark_asks += 1;
+                test.bookmark_asked = Some(Instant::now());
+                win.request_popup("bookmark");
+                Poll::Pending
+            }
+            None => Poll::Pending,
+        };
+    }
+    if on_bar.is_none() && shown == 0 {
+        Poll::Pass(
+            "the star put the page on the bookmarks bar, the toolbar showed it, and removing the bookmark emptied the bar"
+                .into(),
+        )
     } else {
         Poll::Pending
     }

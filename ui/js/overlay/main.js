@@ -105,6 +105,45 @@ function enableRowKeys(container, selector) {
   current.cleanup.push(() => window.removeEventListener("keydown", handler));
 }
 
+/** The bubble that renames a bookmark, moves it to a folder or removes it. */
+function bookmarkEditor(bookmark, folders, created) {
+  const name = h("input.input", { type: "text", value: bookmark.title || "", spellcheck: false });
+  const folder = h(
+    "select.select",
+    folders.map((f) =>
+      h("option", { value: String(f.id), selected: f.id === bookmark.parent_id, text: " ".repeat(f.depth * 2) + f.title })
+    )
+  );
+  const save = () => {
+    send("bookmarks.update", { id: bookmark.id, title: name.value, parent_id: Number(folder.value) });
+    close();
+  };
+  name.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") save();
+  });
+  setTimeout(() => {
+    name.focus();
+    name.select();
+  }, 0);
+  return h(
+    "div.bubble",
+    h("div.bubble-title", icon("star", "filled"), t(created ? "bookmark.added" : "bookmark.edit")),
+    h("div.field", h("label", { text: t("bookmark.name") }), name),
+    h("div.field", h("label", { text: t("bookmark.folder") }), folder),
+    h(
+      "div.bubble-actions",
+      h("button.btn.ghost", {
+        text: t("bookmark.remove"),
+        onclick: () => {
+          send("bookmarks.remove", { id: bookmark.id });
+          close();
+        },
+      }),
+      h("button.btn.primary", { text: t("common.done"), onclick: save })
+    )
+  );
+}
+
 const isMac = false;
 const mod = isMac ? "⌘" : "Ctrl+";
 
@@ -261,17 +300,96 @@ const views = {
     return menu(items);
   },
 
+  // A folder of bookmarks as a menu. Folders inside it open in place, with a
+  // row that leads back; `skip` leaves out the first bookmarks (those that
+  // fit on the bookmarks bar).
   async bookmark_folder(data) {
-    const children = await call("bookmarks.children", { id: data.id });
-    if (children.length === 0) return h("div.menu", h("div.empty", { text: t("bookmarks.folder_empty") }));
-    return menu(
-      children.map((item) => ({
-        label: item.title || item.url || "",
-        icon: item.is_folder ? "folder" : "globe",
-        disabled: item.is_folder,
-        action: () => openPage(item.url, "current"),
-      }))
-    );
+    const box = h("div.menu.bm-menu");
+    const trail = []; // the folders entered from the first one
+    let shown = false;
+    const row = (item) => {
+      const button = h(
+        "button.menu-item",
+        { title: item.url || item.title || "" },
+        item.is_folder ? icon("folder") : favicon(item.favicon, item.title || item.url),
+        h("span.label", { text: item.title || item.url || "" }),
+        item.is_folder ? icon("chevron-right", "into") : null
+      );
+      button.addEventListener("click", (event) => {
+        if (item.is_folder) {
+          trail.push({ id: item.id, title: item.title });
+          show(item.id, 0);
+        } else {
+          openPage(item.url, event.ctrlKey ? "background" : "current");
+        }
+      });
+      button.addEventListener("auxclick", (event) => {
+        if (event.button === 1 && !item.is_folder) openPage(item.url, "background");
+      });
+      return button;
+    };
+    const show = async (id, skip) => {
+      const children = (await call("bookmarks.children", { id })).slice(skip);
+      const rows = [];
+      if (trail.length) {
+        const back = h(
+          "button.menu-item.bm-back",
+          {},
+          icon("chevron-left"),
+          h("span.label", { text: trail[trail.length - 1].title || t("bookmark.folder") })
+        );
+        back.addEventListener("click", () => {
+          trail.pop();
+          const parent = trail[trail.length - 1];
+          show(parent ? parent.id : data.id, parent ? 0 : data.skip || 0);
+        });
+        rows.push(back, h("div.menu-sep"));
+      }
+      if (children.length === 0) rows.push(h("div.empty", { text: t("bookmarks.folder_empty") }));
+      else rows.push(...children.map(row));
+      mount(box, rows);
+      if (shown) reportSize();
+    };
+    await show(data.id, data.skip || 0);
+    shown = true;
+    return box;
+  },
+
+  // The menu of one bookmark of the bookmarks bar.
+  async bookmark_menu(data) {
+    const item = await call("bookmarks.item", { id: data.id }).catch(() => null);
+    if (!item) return null;
+    const manage = { icon: "bookmark", label: t("bookmarks.manage"), action: () => openPage("velocity://bookmarks") };
+    if (item.is_folder) {
+      // A folder is emptied and deleted in the bookmarks manager, where the
+      // question about its contents is asked.
+      return menu([manage]);
+    }
+    return menu([
+      { icon: "tab", label: t("bookmarks.open_new_tab"), action: () => openPage(item.url, "foreground") },
+      { icon: "external", label: t("bookmarks.open_background"), action: () => openPage(item.url, "background") },
+      "-",
+      {
+        icon: "edit",
+        label: t("bookmarks.edit"),
+        action: async () => {
+          const folders = await call("bookmarks.folders");
+          mount(popup, bookmarkEditor(item, folders, false));
+          reportSize();
+        },
+      },
+      {
+        icon: "trash",
+        label: t("bookmark.remove"),
+        danger: true,
+        action: () => {
+          send("bookmarks.remove", { id: item.id });
+          close();
+        },
+      },
+      "-",
+      manage,
+    ]);
   },
 
   async zoom() {
@@ -296,41 +414,7 @@ const views = {
 
   async bookmark() {
     const [bookmark, folders] = await Promise.all([call("tabs.bookmark"), call("bookmarks.folders")]);
-    const name = h("input.input", { type: "text", value: bookmark.title || "", spellcheck: false });
-    const folder = h(
-      "select.select",
-      folders.map((f) =>
-        h("option", { value: String(f.id), selected: f.id === bookmark.parent_id, text: " ".repeat(f.depth * 2) + f.title })
-      )
-    );
-    const save = () => {
-      send("bookmarks.update", { id: bookmark.id, title: name.value, parent_id: Number(folder.value) });
-      close();
-    };
-    name.addEventListener("keydown", (event) => {
-      if (event.key === "Enter") save();
-    });
-    setTimeout(() => {
-      name.focus();
-      name.select();
-    }, 0);
-    return h(
-      "div.bubble",
-      h("div.bubble-title", icon("star", "filled"), t(bookmark.created ? "bookmark.added" : "bookmark.edit")),
-      h("div.field", h("label", { text: t("bookmark.name") }), name),
-      h("div.field", h("label", { text: t("bookmark.folder") }), folder),
-      h(
-        "div.bubble-actions",
-        h("button.btn.ghost", {
-          text: t("bookmark.remove"),
-          onclick: () => {
-            send("bookmarks.remove", { id: bookmark.id });
-            close();
-          },
-        }),
-        h("button.btn.primary", { text: t("common.done"), onclick: save })
-      )
-    );
+    return bookmarkEditor(bookmark, folders, bookmark.created);
   },
 
   async proxy() {
@@ -379,6 +463,25 @@ const views = {
     ]
       .filter(Boolean)
       .join(" — ");
+    // The list below chooses the route of every site without a rule of its
+    // own; the page in the active tab may have one, and then it is said.
+    const page = state.page || {};
+    const pageNote =
+      page.via === "rule_proxy_missing"
+        ? t("proxy.page.rule_proxy_missing")
+        : page.via === "rule"
+          ? page.status === "blocked"
+            ? t("proxy.page.rule_block")
+            : page.status === "down"
+              ? t("proxy.page.rule_down", { name: page.label })
+              : page.proxied
+                ? t("proxy.page.rule_proxy", { name: page.label })
+                : t("proxy.page.rule_direct")
+          : page.via === "local"
+            ? t("proxy.page.local")
+            : page.via === "site"
+              ? t("proxy.page.site", { name: page.label })
+              : "";
     const rows = [
       option(t("proxy.direct"), state.mode === "direct", "", () => apply("proxy.set_mode", { mode: "direct" })),
       option(t("proxy.system"), state.mode === "system", "", () => apply("proxy.set_mode", { mode: "system" })),
@@ -414,6 +517,7 @@ const views = {
         ),
         state.kill_switch ? h("span.badge.accent", { text: t("proxy.kill_switch_short") }) : null
       ),
+      pageNote ? h("div.bubble-note.proxy-page", { text: pageNote }) : null,
       h("div.proxy-list", rows),
       all.length > proxies.length
         ? h("div.bubble-note", { text: t("proxy.more_in_manager", { n: all.length - proxies.length }) })

@@ -32,7 +32,7 @@ test("renders tabs, toolbar and route chip from the host snapshot", async ({ pag
   await expect(page.locator("#proxy-chip")).toContainText("Frankfurt 1");
   await expect(page.locator("#proxy-chip .cc")).toHaveText("DE");
   await expect(page.locator("#btn-shield .count")).toHaveText("3");
-  await expect(page.locator("#bookmarks-bar .bm-item")).toHaveCount(2);
+  await expect(page.locator("#bookmarks-bar .bm-list .bm-item")).toHaveCount(2);
 
   // The document reports its height so the host can lay out the page below it.
   const layout = await page.evaluate(() => window.__mock.last("chrome.layout"));
@@ -103,6 +103,83 @@ test("page titles and URLs are rendered as text, never as markup", async ({ page
   expect(errors).toEqual([]);
 });
 
+test("the bookmarks bar shows what fits and keeps the rest behind a chevron", async ({ page }) => {
+  const errors = await open(page);
+  const bar = page.locator("#bookmarks-bar");
+  const shown = () => bar.locator(".bm-list .bm-item:not(.hidden)").count();
+  const lastOpened = () => page.evaluate(() => window.__mock.last("overlay.open"));
+
+  // Two bookmarks fit: no chevron, and no folder for bookmarks kept elsewhere.
+  await expect(bar).toBeVisible();
+  expect(await shown()).toBe(2);
+  await expect(bar.locator(".bm-more")).toBeHidden();
+  await expect(bar.locator(".bm-other")).toHaveCount(0);
+
+  // Forty do not. Whole bookmarks are shown, none is cut in half, and the
+  // chevron stands for exactly the ones that are not.
+  const next = JSON.parse(JSON.stringify(snapshot));
+  next.bookmarks_bar = Array.from({ length: 40 }, (_, index) => ({
+    id: 100 + index,
+    title: `Bookmark number ${index}`,
+    url: `https://site${index}.example/`,
+    is_folder: false,
+    favicon: null,
+  }));
+  next.bookmarks_other = true;
+  await page.evaluate((state) => window.__mock.emit("state", state), next);
+  await expect(bar.locator(".bm-more")).toBeVisible();
+  const wide = await shown();
+  expect(wide).toBeGreaterThan(2);
+  expect(wide).toBeLessThan(40);
+  const uncut = () =>
+    page.evaluate(() => {
+      const list = document.querySelector(".bm-list");
+      const visible = Array.from(list.children).filter((node) => !node.classList.contains("hidden"));
+      const last = visible[visible.length - 1].getBoundingClientRect();
+      const more = document.querySelector(".bm-more").getBoundingClientRect();
+      const other = document.querySelector(".bm-other").getBoundingClientRect();
+      return last.right <= list.getBoundingClientRect().right + 0.5 && last.right <= more.left + 0.5 && more.right <= other.left + 0.5 && other.right <= window.innerWidth;
+    });
+  expect(await uncut()).toBe(true);
+
+  await bar.locator(".bm-more").click();
+  expect(await lastOpened()).toMatchObject({ kind: "bookmark_folder", align: "end", data: { id: 1, skip: wide } });
+  await bar.locator(".bm-other").click();
+  expect(await lastOpened()).toMatchObject({ kind: "bookmark_folder", align: "end", data: { id: 2 } });
+
+  // A narrower window fits fewer, a wider one more.
+  await page.setViewportSize({ width: 720, height: 400 });
+  await expect.poll(shown).toBeLessThan(wide);
+  const narrow = await shown();
+  expect(narrow).toBeGreaterThan(0);
+  expect(await uncut()).toBe(true);
+  await bar.locator(".bm-more").click();
+  expect((await lastOpened()).data).toEqual({ id: 1, skip: narrow });
+  await page.setViewportSize({ width: 1600, height: 400 });
+  await expect.poll(shown).toBeGreaterThan(wide);
+
+  // A click opens the bookmark here, the middle button in the background,
+  // the right button asks for its menu.
+  const first = bar.locator(".bm-list .bm-item").first();
+  await first.click();
+  expect(await page.evaluate(() => window.__mock.last("tabs.open"))).toEqual({ url: "https://site0.example/", disposition: "current" });
+  await first.click({ button: "middle" });
+  expect(await page.evaluate(() => window.__mock.last("tabs.open"))).toEqual({ url: "https://site0.example/", disposition: "background" });
+  await first.click({ button: "right" });
+  expect(await lastOpened()).toMatchObject({ kind: "bookmark_menu", data: { id: 100 } });
+
+  // Nothing on the bar, something elsewhere: the folder is still offered.
+  next.bookmarks_bar = [];
+  await page.evaluate((state) => window.__mock.emit("state", state), next);
+  await expect(bar.locator(".bm-other")).toBeVisible();
+  await expect(bar.locator(".bm-empty")).toHaveCount(0);
+  // Nothing anywhere: the bar says how a bookmark gets there.
+  next.bookmarks_other = false;
+  await page.evaluate((state) => window.__mock.emit("state", state), next);
+  await expect(bar.locator(".bm-empty")).toContainText("Ctrl+D");
+  expect(errors).toEqual([]);
+});
+
 test("the route chip says what happens, not what is selected", async ({ page }) => {
   const errors = await open(page);
   const chip = page.locator("#proxy-chip");
@@ -156,6 +233,59 @@ test("the route chip says what happens, not what is selected", async ({ page }) 
   await expect(chip).toHaveClass(/error/);
   await expect(chip.locator(".label")).toHaveText("Tab proxy");
   await expect(chip).toHaveAttribute("title", /does not connect any other way/);
+  expect(errors).toEqual([]);
+});
+
+test("the route chip follows the rule for the site of the open page", async ({ page }) => {
+  const errors = await open(page);
+  const chip = page.locator("#proxy-chip");
+  const show = async (proxy) => {
+    const next = JSON.parse(JSON.stringify(snapshot));
+    next.proxy = Object.assign({ label: "", mode: "direct", proxied: false, status: "ok", kill_switch: false, paused: false, country: null, via: null }, proxy);
+    await page.evaluate((state) => window.__mock.emit("state", state), next);
+  };
+
+  // Direct by default, and no rule for this page.
+  await show({});
+  await expect(chip.locator(".label")).toHaveText("Direct");
+  await expect(chip).not.toHaveClass(/proxied/);
+  await expect(chip).toHaveAttribute("data-via", "");
+  await expect(chip).toHaveAttribute("title", "Network route");
+
+  // The same default, but a rule sends this site through a proxy: the chip
+  // names the proxy and says why.
+  await show({ label: "dc01.example:3071", proxied: true, country: "DE", via: "rule" });
+  await expect(chip).toHaveClass(/proxied/);
+  await expect(chip.locator(".label")).toHaveText("dc01.example:3071");
+  await expect(chip.locator(".cc")).toHaveText("DE");
+  await expect(chip).toHaveAttribute("data-via", "rule");
+  await expect(chip).toHaveAttribute("title", /through the proxy “dc01.example:3071” - a site rule says so/);
+
+  // A proxy by default, and a rule that opens this site directly.
+  await show({ mode: "fixed", via: "rule" });
+  await expect(chip).not.toHaveClass(/proxied/);
+  await expect(chip.locator(".label")).toHaveText("Direct");
+  await expect(chip).toHaveAttribute("title", /reached directly - a site rule says so/);
+
+  // A rule that blocks the site, a rule whose proxy is gone or down.
+  await show({ status: "blocked", via: "rule" });
+  await expect(chip).toHaveClass(/error/);
+  await expect(chip.locator(".label")).toHaveText("Blocked");
+  await expect(chip).toHaveAttribute("title", /blocked by a site rule/);
+  await show({ status: "blocked", via: "rule_proxy_missing" });
+  await expect(chip).toHaveAttribute("title", /proxy from the rule for this site is not available/);
+  await show({ status: "down", label: "Rule proxy", proxied: true, via: "rule" });
+  await expect(chip).toHaveClass(/error/);
+  await expect(chip.locator(".label")).toHaveText("Rule proxy");
+  await expect(chip).toHaveAttribute("title", /“Rule proxy” from the rule for this site is not responding/);
+
+  // A local address next to a proxy, and the proxy of one site in a rotation.
+  await show({ mode: "fixed", via: "local" });
+  await expect(chip.locator(".label")).toHaveText("Direct");
+  await expect(chip).toHaveAttribute("title", /Local addresses are reached directly/);
+  await show({ mode: "rotation", label: "Pool 2", proxied: true, via: "site" });
+  await expect(chip.locator(".label")).toHaveText("Pool 2");
+  await expect(chip).toHaveAttribute("title", /every site has a proxy of its own/);
   expect(errors).toEqual([]);
 });
 

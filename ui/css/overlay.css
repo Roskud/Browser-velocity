@@ -85,6 +85,24 @@ body.overlay {
 .menu-item .check-mark {
   color: var(--accent);
 }
+/* A folder of bookmarks: long lists scroll, long names are cut. */
+.bm-menu {
+  max-width: min(360px, var(--max-w, 800px));
+  min-height: 0;
+  overflow-y: auto;
+}
+.bm-menu .menu-item {
+  flex: none;
+}
+.bm-menu .menu-item .label {
+  white-space: nowrap;
+}
+.menu-item .into {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  color: var(--text-3);
+}
 .menu-sep {
   height: 1px;
   margin: 5px 4px;

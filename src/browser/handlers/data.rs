@@ -285,8 +285,37 @@ pub fn handle(
                 id: i64,
             }
             let id: Id = parse!(raw);
+            // With the icons of the sites, as the bookmarks bar has them.
+            core.db_then(
+                move |conn| Ok(bookmarks::children(conn, id.id).map_err(bookmark_error)),
+                move |app, result| {
+                    let reply = match result {
+                        Ok(Ok(children)) => to_value(children).map(|mut list| {
+                            for item in list.as_array_mut().into_iter().flatten() {
+                                let favicon = item["url"]
+                                    .as_str()
+                                    .and_then(|url| app.core.favicon_for_url(url))
+                                    .cloned();
+                                item["favicon"] = json!(favicon);
+                            }
+                            list
+                        }),
+                        Ok(Err(err)) => Err(err),
+                        Err(err) => Err(err.into()),
+                    };
+                    responder.send(reply);
+                },
+            );
+            None
+        }
+        "bookmarks.item" => {
+            #[derive(Deserialize)]
+            struct Id {
+                id: i64,
+            }
+            let id: Id = parse!(raw);
             db(core, responder, move |conn| {
-                to_value(bookmarks::children(conn, id.id).map_err(bookmark_error)?)
+                to_value(bookmarks::get(conn, id.id).map_err(bookmark_error)?)
             })
         }
         "bookmarks.folders" => db(core, responder, |conn| {

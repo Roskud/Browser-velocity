@@ -32,6 +32,7 @@ const snapshot = {
     { id: 10, title: "Docs", url: "https://docs.rs/", is_folder: false, favicon: null },
     { id: 11, title: "Work", url: null, is_folder: true, favicon: null },
   ],
+  bookmarks_other: false,
   proxy: { label: "Frankfurt 1", mode: "fixed", proxied: true, status: "ok", kill_switch: true, country: "DE", tooltip: null },
   privacy: { protection: true },
   downloads: { active: 0, progress: null },
@@ -71,9 +72,10 @@ const defaults = {
     { id: 2, title: "Other bookmarks", depth: 0 },
   ],
   "bookmarks.children": [
-    { id: 20, title: "Tracker", url: "https://tracker.example/", is_folder: false },
-    { id: 21, title: "Wiki", url: "https://wiki.example/", is_folder: false },
+    { id: 20, title: "Tracker", url: "https://tracker.example/", is_folder: false, favicon: null },
+    { id: 21, title: "Wiki", url: "https://wiki.example/", is_folder: false, favicon: null },
   ],
+  "bookmarks.item": { id: 20, parent_id: 11, position: 0, is_folder: false, title: "Tracker", url: "https://tracker.example/", created_at: 1 },
   "proxy.state": {
     mode: "fixed",
     active_id: 7,

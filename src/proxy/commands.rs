@@ -240,6 +240,9 @@ pub fn handle(
             let mut state = core.proxy.state(&core.settings);
             if let Some(object) = state.as_object_mut() {
                 object.insert("restart_pending".into(), core.restart_wanted().into());
+                // The route of the page in the active tab, which a site
+                // rule may have chosen: the route popup says so.
+                object.insert("page".into(), core.proxy_summary(win.strip.active()));
                 object.insert(
                     "vault".into(),
                     json!({

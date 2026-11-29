@@ -305,6 +305,20 @@ function renderSiteInfo(display) {
   mount(els.siteInfo, icon(info.icon), label ? h("span", { text: label }) : null);
 }
 
+// Why the page in the active tab goes its own way: a rule for its site, a
+// local address, or its own proxy in a rotation with a proxy per site.
+function pageRouteNote(proxy) {
+  if (proxy.via === "rule_proxy_missing") return t("proxy.page.rule_proxy_missing");
+  if (proxy.via === "rule") {
+    if (proxy.status === "blocked") return t("proxy.page.rule_block");
+    if (proxy.status === "down") return t("proxy.page.rule_down", { name: proxy.label });
+    return proxy.proxied ? t("proxy.page.rule_proxy", { name: proxy.label }) : t("proxy.page.rule_direct");
+  }
+  if (proxy.via === "local") return t("proxy.page.local");
+  if (proxy.via === "site") return t("proxy.page.site", { name: proxy.label });
+  return "";
+}
+
 function renderProxy(proxy) {
   const signature = JSON.stringify(proxy);
   if (els.proxy.dataset.sig === signature) return;
@@ -329,7 +343,8 @@ function renderProxy(proxy) {
   else if (proxy.proxied) cls += " proxied";
   els.proxy.className = cls;
   els.proxy.dataset.status = proxy.status || "ok";
-  els.proxy.title = (special && special.tip) || proxy.tooltip || t("chrome.proxy");
+  els.proxy.dataset.via = proxy.via || "";
+  els.proxy.title = pageRouteNote(proxy) || (special && special.tip) || proxy.tooltip || t("chrome.proxy");
   const iconName = (special && special.icon) || (proxy.kill_switch ? "shield-check" : proxy.proxied ? "proxy" : "globe");
   mount(
     els.proxy,
@@ -393,40 +408,88 @@ function renderToolbar() {
 
 // ---------------------------------------------------------- bookmarks bar --
 
+// The two folders every profile has: what is on the bar, and everything else.
+const BAR_FOLDER = 1;
+const OTHER_FOLDER = 2;
+
+function bookmarkButton(item) {
+  const button = h(
+    "button.bm-item",
+    { title: item.url ? `${item.title}\n${item.url}` : item.title },
+    item.is_folder ? icon("folder") : favicon(item.favicon, item.title || item.url),
+    h("span.label", { text: item.title || item.url || "" })
+  );
+  button.addEventListener("click", (event) => {
+    if (item.is_folder) {
+      openPopup("bookmark_folder", button, "start", { id: item.id });
+    } else {
+      send("tabs.open", { url: item.url, disposition: event.ctrlKey ? "background" : "current" });
+    }
+  });
+  button.addEventListener("auxclick", (event) => {
+    if (event.button === 1 && !item.is_folder) send("tabs.open", { url: item.url, disposition: "background" });
+  });
+  button.addEventListener("contextmenu", (event) => {
+    event.preventDefault();
+    send("overlay.open", {
+      kind: "bookmark_menu",
+      anchor: { x: event.clientX, y: event.clientY, width: 0, height: 0 },
+      align: "start",
+      data: { id: item.id },
+    });
+  });
+  return button;
+}
+
 function renderBookmarks() {
   const visible = !!state.settings.show_bookmarks_bar;
   els.bookmarks.classList.toggle("hidden", !visible);
   if (!visible) return;
   const items = state.bookmarks_bar || [];
-  const signature = JSON.stringify(items);
+  const other = !!state.bookmarks_other;
+  const signature = JSON.stringify([items, other]);
   if (els.bookmarks.dataset.sig === signature) return;
   els.bookmarks.dataset.sig = signature;
-  if (items.length === 0) {
+  if (items.length === 0 && !other) {
     mount(els.bookmarks, h("span.bm-empty", { text: t("bookmarks.bar_empty") }));
     return;
   }
-  mount(
-    els.bookmarks,
-    items.map((item) => {
-      const button = h(
-        "button.bm-item",
-        { title: item.url ? `${item.title}\n${item.url}` : item.title },
-        item.is_folder ? icon("folder") : favicon(item.favicon, item.title || item.url),
-        h("span.label", { text: item.title || item.url || "" })
-      );
-      button.addEventListener("click", (event) => {
-        if (item.is_folder) {
-          openPopup("bookmark_folder", button, "start", { id: item.id });
-        } else {
-          send("tabs.open", { url: item.url, disposition: event.ctrlKey ? "background" : "current" });
-        }
-      });
-      button.addEventListener("auxclick", (event) => {
-        if (event.button === 1 && !item.is_folder) send("tabs.open", { url: item.url, disposition: "background" });
-      });
-      return button;
-    })
+  // Bookmarks that do not fit are reached through the chevron; bookmarks
+  // kept outside the bar, through their folder at the end of it.
+  const more = h("button.bm-item.bm-more.hidden", { title: t("bookmarks.more"), "aria-label": t("bookmarks.more") }, icon("more"));
+  more.addEventListener("click", () =>
+    openPopup("bookmark_folder", more, "end", { id: BAR_FOLDER, skip: Number(more.dataset.skip) || 0 })
   );
+  const rest = other
+    ? h("button.bm-item.bm-other", { title: t("bookmarks.other") }, icon("folder"), h("span.label", { text: t("bookmarks.other") }))
+    : null;
+  if (rest) rest.addEventListener("click", () => openPopup("bookmark_folder", rest, "end", { id: OTHER_FOLDER }));
+  mount(els.bookmarks, h("div.bm-list", items.map(bookmarkButton)), more, rest);
+  fitBookmarks();
+}
+
+// Shows as many bookmarks as the bar has room for; the chevron stands for
+// the rest and knows how many it stands for.
+function fitBookmarks() {
+  const list = els.bookmarks.querySelector(".bm-list");
+  const more = els.bookmarks.querySelector(".bm-more");
+  if (!list || !more) return;
+  const items = Array.from(list.children);
+  for (const item of items) item.classList.remove("hidden");
+  more.classList.add("hidden");
+  if (list.scrollWidth <= list.clientWidth) return;
+  // The chevron takes room of its own, so the list is measured with it.
+  more.classList.remove("hidden");
+  const limit = list.clientWidth;
+  let skip = items.length;
+  for (let index = 0; index < items.length; index += 1) {
+    if (items[index].offsetLeft + items[index].offsetWidth > limit) {
+      skip = index;
+      break;
+    }
+  }
+  for (let index = skip; index < items.length; index += 1) items[index].classList.add("hidden");
+  more.dataset.skip = String(skip);
 }
 
 // --------------------------------------------------------------- find bar --
@@ -506,6 +569,7 @@ function showToast(toast) {
 
 let lastHeight = -1;
 let lastTheme = "";
+let lastBookmarks = -1;
 
 /**
  * Tells the host how tall the toolbar is and which theme it shows, and for
@@ -516,15 +580,22 @@ let lastTheme = "";
 function reportLayout() {
   const height = Math.ceil(els.chrome.getBoundingClientRect().height);
   const theme = shownTheme();
-  if (height === lastHeight && theme === lastTheme) return;
+  // How many bookmarks the bar shows right now (not counting those behind
+  // the chevron): the host's end-to-end check of the bar reads it.
+  const bookmarks = els.bookmarks.classList.contains("hidden")
+    ? 0
+    : els.bookmarks.querySelectorAll(".bm-list > .bm-item:not(.hidden)").length;
+  if (height === lastHeight && theme === lastTheme && bookmarks === lastBookmarks) return;
   lastHeight = height;
   lastTheme = theme;
+  lastBookmarks = bookmarks;
   send("chrome.layout", {
     height,
     theme,
     lang: root.lang,
     rev: (state && state.rev) || 0,
     visible: document.visibilityState === "visible",
+    bookmarks,
   });
 }
 
@@ -657,6 +728,11 @@ function wire() {
     if (!event.target.closest("input")) event.preventDefault();
   });
   new ResizeObserver(reportLayout).observe(els.chrome);
+  // A wider or narrower window fits a different number of bookmarks.
+  new ResizeObserver(() => {
+    fitBookmarks();
+    reportLayout();
+  }).observe(els.bookmarks);
 }
 
 // Host events.

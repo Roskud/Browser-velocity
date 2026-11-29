@@ -589,11 +589,15 @@ impl App {
     pub fn refresh_bookmarks(&mut self) {
         self.core.db_then(
             |conn| {
-                bookmarks::children(conn, bookmarks::BAR_ID)
-                    .map_err(|e| crate::storage::Error::Invalid(e.to_string()))
+                let invalid =
+                    |e: bookmarks::BookmarkError| crate::storage::Error::Invalid(e.to_string());
+                let bar = bookmarks::children(conn, bookmarks::BAR_ID).map_err(invalid)?;
+                let other = bookmarks::children(conn, bookmarks::OTHER_ID).map_err(invalid)?;
+                Ok((bar, !other.is_empty()))
             },
             |app, result| {
-                let Ok(items) = result else { return };
+                let Ok((items, other)) = result else { return };
+                app.core.bookmarks_other = other;
                 app.core.bookmarks_bar = items
                     .into_iter()
                     .map(|item| {
