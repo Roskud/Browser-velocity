@@ -15,6 +15,8 @@ const root = document.documentElement;
 const els = {
   chrome: $("#chrome"),
   tabs: $("#tabs"),
+  tabsLeft: $("#tabs-left"),
+  tabsRight: $("#tabs-right"),
   newTab: $("#new-tab"),
   privateBadge: $("#private-badge"),
   back: $("#btn-back"),
@@ -198,20 +200,64 @@ function renderTabs() {
       favicons.delete(id);
     }
   }
-  revealActiveTab();
+  fitTabScroll();
+  // Only a tab made active, or one opened or closed, moves the strip: a
+  // title that changes elsewhere leaves it where the user scrolled it.
+  if (state.active !== revealed.id || state.tabs.length !== revealed.count) revealActiveTab();
 }
 
-// With more tabs than fit, the strip is cut; the active tab is kept in view.
+// ------------------------------------------------------------ tab scroll --
+
+/** The active tab and the number of tabs when the strip last showed it. */
+let revealed = { id: null, count: 0 };
+
+function tabsOverflow() {
+  return els.tabs.scrollWidth > els.tabs.clientWidth + 1;
+}
+
+// With more tabs than fit at their narrowest, the strip scrolls, as in
+// Edge: a button at each end, each disabled at its own end of the strip.
+// While the buttons are shown, the tabs would have their room too: they
+// go only when the tabs fit in it. Nothing is moved otherwise, so a strip
+// being scrolled is not stopped by a state that arrives meanwhile.
+function fitTabScroll() {
+  const shownNow = !els.tabsLeft.classList.contains("hidden");
+  const room = shownNow ? els.tabsLeft.offsetWidth + els.tabsRight.offsetWidth : 0;
+  const needed = els.tabs.scrollWidth > els.tabs.clientWidth + room + 1;
+  if (needed !== shownNow) {
+    els.tabsLeft.classList.toggle("hidden", !needed);
+    els.tabsRight.classList.toggle("hidden", !needed);
+    if (!needed) els.tabs.scrollLeft = 0;
+  }
+  updateTabScroll();
+}
+
+function updateTabScroll() {
+  const end = els.tabs.scrollWidth - els.tabs.clientWidth;
+  els.tabsLeft.disabled = els.tabs.scrollLeft <= 0;
+  els.tabsRight.disabled = els.tabs.scrollLeft >= end - 1;
+}
+
+// A button pages through the tabs: the strip's width less one narrow tab,
+// so the tab at the edge stays in view.
+function pageTabs(direction) {
+  const step = Math.max(els.tabs.clientWidth - 48, 48);
+  const smooth = !matchMedia("(prefers-reduced-motion: reduce)").matches;
+  els.tabs.scrollBy({ left: direction * step, behavior: smooth ? "smooth" : "auto" });
+}
+
+// The active tab is brought into view (not while a tab is dragged: the
+// strip is then the user's).
 function revealActiveTab() {
   const node = tabNodes.get(state.active);
-  if (!node || drag || els.tabs.scrollWidth <= els.tabs.clientWidth) {
-    if (els.tabs.scrollLeft && els.tabs.scrollWidth <= els.tabs.clientWidth) els.tabs.scrollLeft = 0;
-    return;
-  }
+  if (!node || drag) return;
+  revealed = { id: state.active, count: state.tabs.length };
+  if (!tabsOverflow()) return;
   const outer = els.tabs.getBoundingClientRect();
   const inner = node.getBoundingClientRect();
   if (inner.left < outer.left) els.tabs.scrollLeft -= outer.left - inner.left;
   else if (inner.right > outer.right) els.tabs.scrollLeft += inner.right - outer.right;
+  updateTabScroll();
 }
 
 // Tab activation and drag-to-reorder share one pointer gesture.
@@ -227,6 +273,10 @@ function beginTabPointer(event, node, id) {
     id,
     node,
     startX: event.clientX,
+    lastX: event.clientX,
+    // Where the strip was scrolled: the rectangles below are as it was then.
+    scroll: els.tabs.scrollLeft,
+    frame: 0,
     moved: false,
     siblings,
     rects: siblings.map((other) => other.getBoundingClientRect()),
@@ -242,7 +292,36 @@ function beginTabPointer(event, node, id) {
 
 function moveTabPointer(event) {
   if (!drag) return;
-  const dx = event.clientX - drag.startX;
+  drag.lastX = event.clientX;
+  dragTabTo(event.clientX);
+  scrollWhileDragging();
+}
+
+// A tab held at an end of a strip that scrolls makes it scroll on, a little
+// faster the further past the end, until the pointer moves back or the
+// strip reaches its end.
+function scrollWhileDragging() {
+  if (!drag || !drag.moved || drag.frame || !tabsOverflow()) return;
+  const step = () => {
+    if (!drag) return;
+    drag.frame = 0;
+    const box = els.tabs.getBoundingClientRect();
+    const edge = 24;
+    let speed = 0;
+    if (drag.lastX < box.left + edge) speed = -Math.min(18, 4 + (box.left + edge - drag.lastX) / 3);
+    else if (drag.lastX > box.right - edge) speed = Math.min(18, 4 + (drag.lastX - box.right + edge) / 3);
+    const before = els.tabs.scrollLeft;
+    if (speed) els.tabs.scrollLeft += speed;
+    if (els.tabs.scrollLeft === before) return;
+    dragTabTo(drag.lastX);
+    drag.frame = requestAnimationFrame(step);
+  };
+  drag.frame = requestAnimationFrame(step);
+}
+
+function dragTabTo(clientX) {
+  // How far the tab has come along the strip, counting what it scrolled.
+  const dx = clientX - drag.startX + (els.tabs.scrollLeft - drag.scroll);
   if (!drag.moved) {
     if (Math.abs(dx) < 5) return;
     drag.moved = true;
@@ -276,7 +355,8 @@ function moveTabPointer(event) {
 
 function endTabPointer() {
   if (!drag) return;
-  const { node, id, moved, from, to, siblings, pointerId } = drag;
+  const { node, id, moved, from, to, siblings, pointerId, frame } = drag;
+  if (frame) cancelAnimationFrame(frame);
   node.removeEventListener("pointermove", moveTabPointer);
   node.removeEventListener("pointerup", endTabPointer);
   node.removeEventListener("pointercancel", endTabPointer);
@@ -290,6 +370,9 @@ function endTabPointer() {
     const pinnedCount = state.tabs.filter((tab) => tab.pinned).length;
     const base = node.classList.contains("pinned") ? 0 : pinnedCount;
     send("tabs.move", { id, index: base + to });
+  } else if (state && state.active !== revealed.id) {
+    // The tab was made active while the button was down: into view now.
+    revealActiveTab();
   }
 }
 
@@ -916,6 +999,8 @@ function render() {
 
 function wire() {
   setIcon(els.newTab, "plus");
+  setIcon(els.tabsLeft, "chevron-left");
+  setIcon(els.tabsRight, "chevron-right");
   setIcon(els.back, "back");
   setIcon(els.forward, "forward");
   setIcon(els.home, "home");
@@ -977,15 +1062,23 @@ function wire() {
       else send("window.drag");
     }
   });
-  // Mouse wheel over the tab strip switches tabs.
-  els.tabs.addEventListener(
+  // The mouse wheel over the tab strip scrolls the tabs when they do not
+  // fit; as in Edge, it does not switch tabs. A touchpad's sideways swipe
+  // scrolls them too.
+  strip.addEventListener(
     "wheel",
     (event) => {
-      if (Math.abs(event.deltaY) < 20) return;
-      run(event.deltaY > 0 ? "next_tab" : "prev_tab");
+      if (!tabsOverflow()) return;
+      const delta = Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY;
+      if (!delta) return;
+      event.preventDefault();
+      els.tabs.scrollLeft += event.deltaMode === WheelEvent.DOM_DELTA_LINE ? delta * 40 : delta;
     },
-    { passive: true }
+    { passive: false }
   );
+  els.tabs.addEventListener("scroll", updateTabScroll, { passive: true });
+  els.tabsLeft.addEventListener("click", () => pageTabs(-1));
+  els.tabsRight.addEventListener("click", () => pageTabs(1));
 
   // Find bar.
   els.findInput.addEventListener("input", sendFind);
@@ -1029,7 +1122,12 @@ function wire() {
   window.addEventListener("keydown", hideToast, true);
   els.omnibox.addEventListener("focus", hideToast);
   new ResizeObserver(() => {
-    if (state) revealActiveTab();
+    if (state) {
+      // A narrower window may need the tabs to scroll; the active one
+      // stays in view.
+      fitTabScroll();
+      revealActiveTab();
+    }
     // A narrower window leaves the address bar less room.
     fitToolbar();
     placeToast();

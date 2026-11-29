@@ -84,8 +84,9 @@ body.chrome {
 
 /* The tabs take the room they need and no more; the strip after the new-tab
    button is the window's drag area. With more tabs than fit at their
-   narrowest the list is cut here (the active one is scrolled into view), so
-   no tab is ever drawn over the new-tab button or the window buttons. */
+   narrowest the list scrolls (by the buttons at its ends and the mouse
+   wheel; the active tab is brought into view), so no tab is ever drawn over
+   the new-tab button or the window buttons. */
 .tabs {
   display: flex;
   align-items: flex-end;
@@ -93,6 +94,20 @@ body.chrome {
   min-width: 0;
   height: 100%;
   overflow: hidden;
+}
+/* The buttons that scroll the tabs, one at each end, as in Edge: centred
+   on the tabs like the new-tab button. (No side margins: the script counts
+   their width as the room they take from the tabs.) */
+.tab-scroll {
+  flex: none;
+  width: 26px;
+  height: 28px;
+  margin-bottom: calc((var(--tabstrip-height) - 34px) / 2);
+  app-region: no-drag;
+}
+.tab-scroll .icon {
+  width: 14px;
+  height: 14px;
 }
 .tabs > * {
   app-region: no-drag;

@@ -578,6 +578,164 @@ test("many tabs never cover the new-tab button or the window buttons, and the ac
   expect(errors).toEqual([]);
 });
 
+/** A state with `count` tabs, the first two pinned. */
+function manyTabs(count, active) {
+  const next = JSON.parse(JSON.stringify(snapshot));
+  next.tabs = Array.from({ length: count }, (_, i) => ({
+    id: 100 + i, title: `Tab number ${i + 1}`, url: `https://s${i}.example/`, loading: false,
+    pinned: i < 2, audible: false, muted: false, state: "live", context: "default",
+  }));
+  next.active = 100 + active;
+  return next;
+}
+
+/** Which tabs are in view, and the state of the scroll buttons. */
+function stripView(page) {
+  return page.evaluate(() => {
+    const tabs = document.getElementById("tabs");
+    const box = tabs.getBoundingClientRect();
+    const ids = Array.from(document.querySelectorAll(".tab"))
+      .filter((tab) => {
+        const r = tab.getBoundingClientRect();
+        return r.right > box.left + 1 && r.left < box.right - 1;
+      })
+      .map((tab) => Number(tab.dataset.id));
+    const button = (id) => {
+      const node = document.getElementById(id);
+      return node && node.getClientRects().length ? (node.disabled ? "disabled" : "on") : "none";
+    };
+    const active = document.querySelector(".tab.active").getBoundingClientRect();
+    return {
+      ids,
+      scroll: tabs.scrollLeft,
+      overflows: tabs.scrollWidth > tabs.clientWidth + 1,
+      left: button("tabs-left"),
+      right: button("tabs-right"),
+      activeInView: active.left >= box.left - 0.5 && active.right <= box.right + 0.5,
+      strip: [box.left, box.right],
+      plus: document.getElementById("new-tab").getBoundingClientRect().left,
+    };
+  });
+}
+
+test("with more tabs than fit, the strip scrolls with buttons at its ends and the wheel, as in Edge", async ({ page }) => {
+  const errors = await open(page);
+  const commands = () => page.evaluate(() => window.__mock.calls.filter((c) => c.cmd === "command.run").map((c) => c.args.name));
+
+  // A few tabs: no buttons, and the wheel does nothing (it switches no tab).
+  const box = await page.locator("#tabs").boundingBox();
+  await page.mouse.move(box.x + 40, box.y + box.height / 2);
+  await page.mouse.wheel(0, 300);
+  expect((await stripView(page)).left).toBe("none");
+  expect((await stripView(page)).right).toBe("none");
+  expect(await commands()).toEqual([]);
+
+  for (const [width, count, active] of [[1366, 60, 50], [900, 40, 39]]) {
+    await page.setViewportSize({ width, height: 400 });
+    await page.evaluate((state) => window.__mock.emit("state", state), manyTabs(count, active));
+    await expect(page.locator(".tab")).toHaveCount(count);
+    let view = await stripView(page);
+    const where = `${count} tabs at ${width} px`;
+    // Both buttons are there; the active tab is in view; nothing reaches
+    // the new-tab button.
+    expect(view.overflows, where).toBe(true);
+    expect([view.left === "none", view.right === "none"], where).toEqual([false, false]);
+    expect(view.activeInView, where).toBe(true);
+    expect(view.strip[1], where).toBeLessThanOrEqual(view.plus);
+
+    // The wheel scrolls the strip back, and switches no tab.
+    const strip = await page.locator("#tabs").boundingBox();
+    await page.mouse.move(strip.x + strip.width / 2, strip.y + strip.height / 2);
+    await page.mouse.wheel(0, -400);
+    await expect.poll(async () => (await stripView(page)).scroll).toBeLessThan(view.scroll);
+    expect(await commands(), where).toEqual([]);
+    // A state that changes nothing about the tabs leaves the strip where
+    // the user put it.
+    const scrolled = (await stripView(page)).scroll;
+    const same = manyTabs(count, active);
+    same.tabs[active].title = "A new title";
+    await page.evaluate((state) => window.__mock.emit("state", state), same);
+    await expect(page.locator(".tab.active .tab-title")).toHaveText("A new title");
+    expect((await stripView(page)).scroll).toBe(scrolled);
+
+    // The left button pages to the start, where it is disabled.
+    for (let i = 0; i < 40; i += 1) {
+      const before = (await stripView(page)).scroll;
+      if (before <= 0) break;
+      await page.locator("#tabs-left").click({ force: true });
+      await expect.poll(async () => (await stripView(page)).scroll).toBeLessThan(before);
+    }
+    await expect.poll(async () => [(await stripView(page)).left, (await stripView(page)).right]).toEqual(["disabled", "on"]);
+    view = await stripView(page);
+    expect(view.ids[0]).toBe(100);
+    // The right one pages on (a page, or to the end), and a state that
+    // arrives meanwhile does not stop it.
+    await page.locator("#tabs-right").click();
+    await page.evaluate((state) => window.__mock.emit("state", state), same);
+    await expect.poll(async () => (await stripView(page)).scroll).toBeGreaterThan(400);
+
+    // Another tab made active (Ctrl+Tab, a new tab) is brought into view.
+    await page.evaluate((state) => window.__mock.emit("state", state), manyTabs(count, count - 2));
+    await expect.poll(async () => (await stripView(page)).activeInView).toBe(true);
+    await page.evaluate((state) => window.__mock.emit("state", state), manyTabs(count, 0));
+    await expect.poll(async () => (await stripView(page)).activeInView).toBe(true);
+    expect((await stripView(page)).scroll).toBe(0);
+  }
+  expect(errors).toEqual([]);
+});
+
+test("a tab is dragged into place in a strip that scrolls, also past its visible end", async ({ page }) => {
+  const errors = await open(page);
+  await page.setViewportSize({ width: 900, height: 400 });
+  await page.evaluate((state) => window.__mock.emit("state", state), manyTabs(40, 20));
+  await expect(page.locator(".tab")).toHaveCount(40);
+  await expect.poll(async () => (await stripView(page)).activeInView).toBe(true);
+  const tabBox = (id) => page.locator(`.tab[data-id="${id}"]`).boundingBox();
+  const lastMove = () => page.evaluate(() => window.__mock.last("tabs.move"));
+
+  // One place to the right, in the middle of a scrolled strip.
+  const view = await stripView(page);
+  expect(view.scroll).toBeGreaterThan(0);
+  const from = await tabBox(view.ids[3]);
+  const to = await tabBox(view.ids[4]);
+  await page.mouse.move(from.x + from.width / 2, from.y + from.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(to.x + to.width * 0.75, to.y + to.height / 2, { steps: 8 });
+  await page.mouse.up();
+  await expect.poll(lastMove).toEqual({ id: view.ids[3], index: view.ids[3] - 100 + 1 });
+
+  // Held at the left end of the strip, the strip scrolls on to its start,
+  // and the tab goes first after the pinned ones.
+  const grab = await tabBox(view.ids[5]);
+  const strip = await page.locator("#tabs").boundingBox();
+  await page.mouse.move(grab.x + grab.width / 2, grab.y + grab.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(strip.x + 4, grab.y + grab.height / 2, { steps: 10 });
+  await expect.poll(async () => (await stripView(page)).scroll, { timeout: 5000 }).toBe(0);
+  await page.mouse.up();
+  await expect.poll(lastMove).toEqual({ id: view.ids[5], index: 2 });
+
+  // A tab cut by the strip's end, clicked: the host makes it active while
+  // the button is still down, and it comes into view once released.
+  const cut = await page.evaluate(() => {
+    const box = document.getElementById("tabs").getBoundingClientRect();
+    const tab = Array.from(document.querySelectorAll(".tab")).find((node) => {
+      const r = node.getBoundingClientRect();
+      return r.left < box.right - 4 && r.right > box.right + 4;
+    });
+    return tab ? Number(tab.dataset.id) : null;
+  });
+  expect(cut).not.toBeNull();
+  const edge = await page.locator("#tabs").boundingBox();
+  const cutBox = await tabBox(cut);
+  await page.mouse.move((cutBox.x + edge.x + edge.width) / 2, cutBox.y + cutBox.height / 2);
+  await page.mouse.down();
+  await page.evaluate((state) => window.__mock.emit("state", state), manyTabs(40, cut - 100));
+  await page.mouse.up();
+  await expect.poll(async () => (await stripView(page)).activeInView).toBe(true);
+  expect(errors).toEqual([]);
+});
+
 test("toolbar details: grey close buttons on bars, a ring for downloads, one-line toasts, a compact private badge", async ({ page }) => {
   const errors = await open(page, {}, "theme=dark&accent=violet&lang=ru&frame=custom&platform=windows");
   const next = JSON.parse(JSON.stringify(snapshot));
