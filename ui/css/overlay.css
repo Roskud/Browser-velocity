@@ -35,6 +35,10 @@ body.overlay {
   flex-direction: column;
   min-width: 250px;
   padding: 6px;
+  /* A menu taller than the popup's height scrolls instead of being clipped,
+     so its last items (Settings, About) are always reachable. */
+  min-height: 0;
+  overflow-y: auto;
 }
 .menu-item {
   display: flex;

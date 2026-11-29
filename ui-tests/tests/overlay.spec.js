@@ -31,6 +31,38 @@ test("main menu lists commands and reports its size", async ({ page }) => {
   expect(errors).toEqual([]);
 });
 
+test("a menu taller than a short window scrolls instead of hiding its last items", async ({ page }) => {
+  const errors = collectErrors(page);
+  await installMockHost(page);
+  await page.goto("/overlay.html?theme=dark&lang=en");
+  await expect.poll(() => page.evaluate(() => window.__mock.count("overlay.ready"))).toBe(1);
+  // A short window: less room than the menu needs.
+  await page.evaluate(() =>
+    window.__mock.emit("overlay.show", {
+      kind: "main_menu",
+      data: { zoom: 1, show_bookmarks_bar: true, devtools: true },
+      generation: 3,
+      max_width: 900,
+      max_height: 300,
+      anchor_width: 0,
+    })
+  );
+  await expect.poll(() => page.evaluate(() => window.__mock.count("overlay.resize"))).toBeGreaterThan(0);
+  // The menu scrolls, and its last items are present and reachable.
+  const state = await page.evaluate(() => {
+    const menu = document.querySelector(".menu");
+    return { scrollable: menu.scrollHeight > menu.clientHeight + 2, clamped: menu.clientHeight <= 300 };
+  });
+  expect(state.scrollable).toBe(true);
+  expect(state.clamped).toBe(true);
+  await expect(page.locator(".menu-item", { hasText: "Settings" })).toHaveCount(1);
+  await expect(page.locator(".menu-item", { hasText: "About" })).toHaveCount(1);
+  // The host is told a height no greater than the window allows.
+  const size = await page.evaluate(() => window.__mock.last("overlay.resize"));
+  expect(size.height).toBeLessThanOrEqual(300);
+  expect(errors).toEqual([]);
+});
+
 test("the main menu leads to the extensions", async ({ page }) => {
   await openPopup(page, "main_menu", {});
   await page.locator(".menu-item", { hasText: "Extensions" }).click();

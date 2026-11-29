@@ -1791,7 +1791,9 @@ impl BrowserWindow {
                 "data": open.data,
                 "generation": open.generation,
                 "max_width": (size.0 - 12.0).max(200.0),
-                "max_height": (size.1 - open.anchor.y - 12.0).clamp(160.0, 640.0),
+                // All the room below the button, so a tall menu scrolls only
+                // when the window itself is too short to hold it.
+                "max_height": (size.1 - open.anchor.y - 12.0).max(160.0),
                 "anchor_width": anchor_width,
             }),
         );

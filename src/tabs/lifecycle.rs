@@ -152,7 +152,10 @@ mod tests {
         let mut tab = live_tab();
         tab.url = "velocity://newtab".into();
         // Before the sleep mark it is kept.
-        assert_eq!(decide(POLICY, &tab, idle(), 14 * MIN), LifecycleAction::Keep);
+        assert_eq!(
+            decide(POLICY, &tab, idle(), 14 * MIN),
+            LifecycleAction::Keep
+        );
         // At the sleep mark an internal page is discarded (not slept): its
         // renderer is freed far sooner than the 120-minute discard timer,
         // and it reloads instantly when shown again.
