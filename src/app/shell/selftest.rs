@@ -406,6 +406,9 @@ fn serve(
     let _ = stream.flush();
 }
 
+/// Cookies the engine was asked for, as (name, value) pairs.
+type CookiesRead = Result<Vec<crate::webview::host::StoredCookie>, String>;
+
 pub struct SelfTest {
     report_path: PathBuf,
     server: TestServer,
@@ -474,6 +477,9 @@ pub struct SelfTest {
     import_listed: Arc<std::sync::Mutex<Option<Value>>>,
     import_outcome: Arc<std::sync::Mutex<Option<Result<crate::migration::Report, String>>>>,
     import_before: Vec<(PathBuf, Vec<u8>)>,
+    import_cookie: Arc<std::sync::Mutex<Option<CookiesRead>>>,
+    import_cookie_checked: Option<String>,
+    import_cookie_value: String,
     import_other: Option<rusqlite::Connection>,
     /// The extension step: its progress, the identifier of its extension,
     /// what the engine last reported, when the current wait began, what
@@ -828,6 +834,9 @@ impl SelfTest {
             import_listed: Arc::new(std::sync::Mutex::new(None)),
             import_outcome: Arc::new(std::sync::Mutex::new(None)),
             import_before: Vec::new(),
+            import_cookie: Arc::new(std::sync::Mutex::new(None)),
+            import_cookie_checked: None,
+            import_cookie_value: String::new(),
             import_other: None,
             extension_phase: 0,
             extension_id: String::new(),
@@ -2080,8 +2089,16 @@ fn step_bookmark_bar(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
 /// Chrome, written by this step); what is real is everything on this side:
 /// the threads, the file system, the profile database and the toolbar.
 fn step_import(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
-    use crate::migration::testkit::{write_chromium_bookmarks, write_chromium_history, Mark, Page};
+    #[cfg(not(windows))]
+    use crate::migration::testkit::write_chromium_cookies;
+    use crate::migration::testkit::{
+        write_chromium_bookmarks, write_chromium_history, FixtureCookie, Mark, Page,
+    };
+    #[cfg(windows)]
+    use crate::migration::testkit::{write_chromium_cookies_sealed, write_local_state_key};
     const BAR_URL: &str = "https://import-bar.velocity-selftest.invalid/";
+    const COOKIE_HOST: &str = "import-cookie.velocity-selftest.invalid";
+    const COOKIE_DOMAIN: &str = ".velocity-selftest.invalid";
     const FOLDER_URL: &str = "https://import-folder.velocity-selftest.invalid/";
     const OTHER_URL: &str = "https://import-other.velocity-selftest.invalid/";
     const VISITED_URL: &str = "https://import-visited.velocity-selftest.invalid/page";
@@ -2122,6 +2139,36 @@ fn step_import(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                     Page::new("chrome://settings/", "Not a web page", 1, 1_704_067_200_000),
                 ],
             )
+        })
+        .and_then(|()| {
+            // Sign-ins to a site: a cookie of the host alone, one of the
+            // domain and its subdomains, and a "__Host-" one - with a value
+            // of this run, so that an earlier run proves nothing.
+            let mut random = [0u8; 8];
+            let _ = getrandom::fill(&mut random);
+            test.import_cookie_value = random.iter().map(|b| format!("{b:02x}")).collect();
+            let value = test.import_cookie_value.as_str();
+            let cookies = [
+                FixtureCookie::new(COOKIE_HOST, "velocity_host", value),
+                FixtureCookie::new(COOKIE_DOMAIN, "velocity_domain", value),
+                FixtureCookie::new(COOKIE_HOST, "__Host-velocity", value),
+            ];
+            // On Windows the values are encrypted as Chrome encrypts them,
+            // with a key wrapped by DPAPI for this user in Local State.
+            #[cfg(windows)]
+            {
+                let mut key = [0u8; 32];
+                let _ = getrandom::fill(&mut key);
+                let user_data = profile.parent().unwrap_or(&profile).to_path_buf();
+                crate::security::vault::protect_foreign(&key)
+                    .ok_or_else(|| "DPAPI did not wrap the made-up key".to_string())
+                    .and_then(|wrapped| write_local_state_key(&user_data, &wrapped))
+                    .and_then(|()| write_chromium_cookies_sealed(&profile, &cookies, &key))
+            }
+            #[cfg(not(windows))]
+            {
+                write_chromium_cookies(&profile, &cookies)
+            }
         });
         if let Err(err) = written {
             return Poll::Fail(format!("cannot write the made-up profile: {err}"));
@@ -2135,12 +2182,12 @@ fn step_import(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             Ok(conn) => test.import_other = Some(conn),
             Err(err) => return Poll::Fail(format!("cannot hold the made-up history open: {err}")),
         }
-        test.import_before = ["Bookmarks", "History"]
+        test.import_before = ["Bookmarks", "History", "Network/Cookies"]
             .iter()
-            .filter_map(|name| {
-                let path = profile.join(name);
-                std::fs::read(&path).ok().map(|bytes| (path, bytes))
-            })
+            .map(|name| profile.join(name))
+            // The key is read from Local State, beside the profiles.
+            .chain(cfg!(windows).then(|| profile.parent().unwrap_or(&profile).join("Local State")))
+            .filter_map(|path| std::fs::read(&path).ok().map(|bytes| (path, bytes)))
             .collect();
         core.migration_roots = crate::migration::Roots {
             local: Some(root.join("local")),
@@ -2193,16 +2240,28 @@ fn step_import(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             if text.contains("selftest-other-browser") || text.contains("User Data") {
                 return Poll::Fail(format!("the list given to the page names a path: {text}"));
             }
+            if source["cookies"] != true {
+                return Poll::Fail(format!(
+                    "the made-up profile's cookies are not offered: {source}"
+                ));
+            }
             let id = source["id"].as_str().unwrap_or_default().to_string();
             let slot = test.import_outcome.clone();
+            // The cookies go into the engine profile of the active tab - an
+            // ordinary one, as the page of settings is.
+            let (window, tab) = (win.id(), win.strip.active_id());
             let started = crate::migration::commands::start_import(
                 core,
                 &id,
                 crate::migration::Options {
                     bookmarks: true,
                     history: true,
+                    cookies: true,
                 },
-                move |_, outcome| {
+                move |app, outcome| {
+                    let outcome = outcome.map(|imported| {
+                        crate::migration::commands::put_cookies(app, window, tab, imported)
+                    });
                     if let Ok(mut slot) = slot.lock() {
                         *slot = Some(outcome.map_err(|err| format!("{} ({err})", err.code())));
                     }
@@ -2218,6 +2277,7 @@ fn step_import(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                 crate::migration::Options {
                     bookmarks: true,
                     history: false,
+                    cookies: false,
                 },
                 |_, _| {},
             );
@@ -2269,7 +2329,7 @@ fn step_import(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                     return Poll::Fail(format!("{} was changed by the import", path.display()));
                 }
             }
-            if test.import_before.len() != 2 {
+            if test.import_before.len() != if cfg!(windows) { 4 } else { 3 } {
                 return Poll::Fail("the made-up profile's files could not be read back".into());
             }
             let scratch = crate::migration::scratch_dir(core.profile_paths.dir());
@@ -2279,7 +2339,77 @@ fn step_import(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             if left != 0 {
                 return Poll::Fail(format!("{left} copy(ies) left in {}", scratch.display()));
             }
+            // The cookie: taken by the engine on Windows, which is then
+            // asked for it back; elsewhere the engine has no way in.
+            let cookies = report.cookies.clone().unwrap_or_default();
+            if cfg!(windows) {
+                // All three decrypted; the engine may refuse "__Host-".
+                if cookies.imported + cookies.skipped != 3
+                    || cookies.imported < 2
+                    || (cookies.unreadable, cookies.app_bound) != (0, 0)
+                    || cookies.error.is_some()
+                {
+                    return Poll::Fail(format!("unexpected cookie report: {cookies:?}"));
+                }
+                let Some(view) = win.strip.active_id().and_then(|tab| win.view(tab)) else {
+                    return Poll::Fail("no view to read the cookie back from".into());
+                };
+                let slot = test.import_cookie.clone();
+                view.read_cookies(&format!("https://{COOKIE_HOST}/"), move |read| {
+                    if let Ok(mut slot) = slot.lock() {
+                        *slot = Some(read);
+                    }
+                });
+            } else if !cookies.unsupported {
+                return Poll::Fail(format!("unexpected cookie report: {cookies:?}"));
+            }
             test.import_phase = 2;
+            Poll::Pending
+        }
+        // The cookie is where the sites of ordinary tabs will look for it.
+        2 if cfg!(windows) && test.import_cookie_checked.is_none() => {
+            let Some(read) = test
+                .import_cookie
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take())
+            else {
+                return Poll::Pending;
+            };
+            let stored = match read {
+                Ok(stored) => stored,
+                Err(err) => {
+                    return Poll::Fail(format!("the engine could not list its cookies: {err}"))
+                }
+            };
+            let value = test.import_cookie_value.clone();
+            let find = |name: &str| stored.iter().find(|c| c.name == name && c.value == value);
+            let (Some(host), Some(domain)) = (find("velocity_host"), find("velocity_domain"))
+            else {
+                let names: Vec<&str> = stored.iter().map(|c| c.name.as_str()).collect();
+                return Poll::Fail(format!(
+                    "the engine does not have the imported cookies of this run: {names:?}"
+                ));
+            };
+            if !(host.secure && host.http_only && domain.secure && domain.http_only) {
+                return Poll::Fail(format!(
+                    "the imported cookies lost Secure or HttpOnly: {host:?} {domain:?}"
+                ));
+            }
+            if domain.domain.trim_start_matches('.') != COOKIE_DOMAIN.trim_start_matches('.') {
+                return Poll::Fail(format!("the domain cookie is kept for {}", domain.domain));
+            }
+            // How the engine keeps a cookie of the host alone, and whether
+            // it took "__Host-": said in the report, for the documentation.
+            test.import_cookie_checked = Some(format!(
+                "host-only cookie kept for \"{}\", __Host- cookie {}",
+                host.domain,
+                if find("__Host-velocity").is_some() {
+                    "kept"
+                } else {
+                    "refused"
+                }
+            ));
             Poll::Pending
         }
         // The bar of the other browser is this one's now, and is shown.
@@ -2310,10 +2440,15 @@ fn step_import(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         }
         _ => {
             if core.bookmarks_bar.is_empty() && shown == 0 {
-                Poll::Pass(
-                    "a profile in the layout of Chrome was found, its bookmarks and history were read while its database was held open and locked, the bookmarks bar showed what was on that browser's bar, and nothing of that browser's was changed or left copied"
-                        .into(),
-                )
+                Poll::Pass(if cfg!(windows) {
+                    format!(
+                        "a profile in the layout of Chrome was found, its bookmarks and history were read while its database was held open and locked, its cookies (encrypted with a key wrapped by DPAPI, bound to their domain) were decrypted, went into the engine and were read back from it ({}), the bookmarks bar showed what was on that browser's bar, and nothing of that browser's was changed or left copied",
+                        test.import_cookie_checked.clone().unwrap_or_default()
+                    )
+                } else {
+                    "a profile in the layout of Chrome was found, its bookmarks and history were read while its database was held open and locked, its cookie was read (this engine takes none), the bookmarks bar showed what was on that browser's bar, and nothing of that browser's was changed or left copied"
+                        .into()
+                })
             } else {
                 Poll::Pending
             }

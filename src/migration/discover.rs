@@ -251,6 +251,11 @@ fn chromium_profiles(known: &Known, user_data: &Path) -> Vec<Source> {
         // readable file. Should a browser keep only that one, the user is
         // told why its bookmarks are not offered.
         let bookmarks_encrypted = !has_bookmarks && has_encrypted_bookmarks(dir);
+        // Newer versions keep the cookies under "Network".
+        let cookies = [dir.join("Network").join("Cookies"), dir.join("Cookies")]
+            .into_iter()
+            .find(|file| file.is_file());
+        let local_state = Some(user_data.join("Local State")).filter(|file| file.is_file());
         let shown = names.get(name).cloned().unwrap_or_default();
         profiles.push(Source {
             family: known.family,
@@ -266,6 +271,8 @@ fn chromium_profiles(known: &Known, user_data: &Path) -> Vec<Source> {
             bookmarks: has_bookmarks.then_some(bookmarks),
             bookmarks_encrypted,
             history: has_history.then_some(history),
+            cookies,
+            local_state,
         });
     };
     // A browser that keeps a single profile right in this directory.
@@ -348,6 +355,7 @@ fn firefox_profiles(known: &Known, base: &Path) -> Vec<Source> {
                 .map_or(directory, |(_, rest)| rest);
             clean_label(readable)
         });
+        let cookies = Some(dir.join("cookies.sqlite")).filter(|file| file.is_file());
         profiles.push(Source {
             family: known.family,
             browser: known.browser,
@@ -355,6 +363,8 @@ fn firefox_profiles(known: &Known, base: &Path) -> Vec<Source> {
             profile: name,
             sole: false,
             dir,
+            cookies,
+            local_state: None,
             bookmarks: Some(places.clone()),
             bookmarks_encrypted: false,
             history: Some(places),

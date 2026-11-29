@@ -73,6 +73,8 @@ fn a_profile_written_by_a_real_browser_is_imported() {
         let options = Options {
             bookmarks: source.bookmarks.is_some(),
             history: source.history.is_some(),
+            // Never the sign-ins of whoever runs this.
+            cookies: false,
         };
         let mut conn = open_memory_connection(&PROFILE_SCHEMA).unwrap();
         let report = run_import(&mut conn, source, options, own.path(), Language::English)

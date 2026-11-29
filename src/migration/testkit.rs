@@ -452,3 +452,188 @@ pub fn write_profiles_ini(base: &Path, profiles: &[(&str, &str)]) -> Outcome {
     ini.push_str("[General]\nStartWithLastProfile=1\nVersion=2\n");
     fs::write(base.join("profiles.ini"), ini).map_err(text)
 }
+
+/// A cookie as a fixture writes it: in the clear (Firefox keeps every value
+/// so; a Chromium profile written here has no encrypted ones).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FixtureCookie {
+    pub host: String,
+    pub name: String,
+    pub value: String,
+    pub path: String,
+    /// Seconds since the Unix epoch; 0 for a session cookie.
+    pub expires_unix_s: i64,
+    pub secure: bool,
+    pub http_only: bool,
+}
+
+impl FixtureCookie {
+    pub fn new(host: &str, name: &str, value: &str) -> FixtureCookie {
+        FixtureCookie {
+            host: host.into(),
+            name: name.into(),
+            value: value.into(),
+            path: "/".into(),
+            expires_unix_s: 4_000_000_000,
+            secure: true,
+            http_only: true,
+        }
+    }
+}
+
+/// Writes `cookies.sqlite` into a Firefox profile directory, with the
+/// columns of `moz_cookies` Firefox has.
+pub fn write_firefox_cookies(profile: &Path, cookies: &[FixtureCookie]) -> Outcome {
+    fs::create_dir_all(profile).map_err(text)?;
+    let conn = Connection::open(profile.join("cookies.sqlite")).map_err(text)?;
+    conn.execute_batch(
+        "CREATE TABLE moz_cookies (
+             id INTEGER PRIMARY KEY, originAttributes TEXT NOT NULL DEFAULT '',
+             name TEXT, value TEXT, host TEXT, path TEXT, expiry INTEGER,
+             lastAccessed INTEGER, creationTime INTEGER, isSecure INTEGER,
+             isHttpOnly INTEGER, inBrowserElement INTEGER DEFAULT 0,
+             sameSite INTEGER DEFAULT 0, rawSameSite INTEGER DEFAULT 0,
+             schemeMap INTEGER DEFAULT 0, isPartitionedAttributeSet INTEGER DEFAULT 0);",
+    )
+    .map_err(text)?;
+    for cookie in cookies {
+        conn.execute(
+            "INSERT INTO moz_cookies (name, value, host, path, expiry, lastAccessed,
+                 creationTime, isSecure, isHttpOnly, sameSite)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, ?6, ?7, 1)",
+            params![
+                cookie.name,
+                cookie.value,
+                cookie.host,
+                cookie.path,
+                cookie.expires_unix_s,
+                cookie.secure as i64,
+                cookie.http_only as i64
+            ],
+        )
+        .map_err(text)?;
+    }
+    Ok(())
+}
+
+/// Writes `Network/Cookies` into a Chromium profile directory, with the
+/// columns of the `cookies` table of current versions; values in the clear.
+pub fn write_chromium_cookies(profile: &Path, cookies: &[FixtureCookie]) -> Outcome {
+    let network = profile.join("Network");
+    fs::create_dir_all(&network).map_err(text)?;
+    let conn = Connection::open(network.join("Cookies")).map_err(text)?;
+    conn.execute_batch(
+        "CREATE TABLE meta(key LONGVARCHAR NOT NULL UNIQUE PRIMARY KEY, value LONGVARCHAR);
+         INSERT INTO meta VALUES ('version', '24'), ('last_compatible_version', '24');
+         CREATE TABLE cookies(
+             creation_utc INTEGER NOT NULL, host_key TEXT NOT NULL, top_frame_site_key TEXT NOT NULL,
+             name TEXT NOT NULL, value TEXT NOT NULL, encrypted_value BLOB NOT NULL,
+             path TEXT NOT NULL, expires_utc INTEGER NOT NULL, is_secure INTEGER NOT NULL,
+             is_httponly INTEGER NOT NULL, last_access_utc INTEGER NOT NULL,
+             has_expires INTEGER NOT NULL, is_persistent INTEGER NOT NULL,
+             priority INTEGER NOT NULL, samesite INTEGER NOT NULL, source_scheme INTEGER NOT NULL,
+             source_port INTEGER NOT NULL, last_update_utc INTEGER NOT NULL,
+             source_type INTEGER NOT NULL, has_cross_site_ancestor INTEGER NOT NULL);",
+    )
+    .map_err(text)?;
+    for cookie in cookies {
+        let persistent = cookie.expires_unix_s > 0;
+        let expires = if persistent {
+            chromium_time(cookie.expires_unix_s * 1000)
+        } else {
+            0
+        };
+        conn.execute(
+            "INSERT INTO cookies VALUES
+                 (0, ?1, '', ?2, ?3, X'', ?4, ?5, ?6, ?7, 0, ?8, ?8, 1, 1, 2, 443, 0, 0, 0)",
+            params![
+                cookie.host,
+                cookie.name,
+                cookie.value,
+                cookie.path,
+                expires,
+                cookie.secure as i64,
+                cookie.http_only as i64,
+                persistent as i64
+            ],
+        )
+        .map_err(text)?;
+    }
+    Ok(())
+}
+
+/// Encrypts a cookie value as Chromium does (`v10`: AES-256-GCM, a 12-byte
+/// nonce before the text and the tag after it).
+pub fn seal_v10(key: &[u8; 32], nonce: &[u8; 12], value: &[u8]) -> Vec<u8> {
+    use ring::aead;
+    let unbound = aead::UnboundKey::new(&aead::AES_256_GCM, key).expect("a 32-byte key");
+    let sealing = aead::LessSafeKey::new(unbound);
+    let mut buffer = value.to_vec();
+    let tag = sealing
+        .seal_in_place_separate_tag(
+            aead::Nonce::assume_unique_for_key(*nonce),
+            aead::Aad::empty(),
+            &mut buffer,
+        )
+        .expect("sealing cannot fail");
+    let mut out = b"v10".to_vec();
+    out.extend_from_slice(nonce);
+    out.extend_from_slice(&buffer);
+    out.extend_from_slice(tag.as_ref());
+    out
+}
+
+/// Writes `Network/Cookies` as current Chromium versions do: every value
+/// encrypted with `key`, bound to its domain (version 24).
+pub fn write_chromium_cookies_sealed(
+    profile: &Path,
+    cookies: &[FixtureCookie],
+    key: &[u8; 32],
+) -> Outcome {
+    write_chromium_cookies(profile, &[])?;
+    let conn = Connection::open(profile.join("Network").join("Cookies")).map_err(text)?;
+    for (index, cookie) in cookies.iter().enumerate() {
+        let digest = ring::digest::digest(&ring::digest::SHA256, cookie.host.as_bytes());
+        let mut bound = digest.as_ref().to_vec();
+        bound.extend_from_slice(cookie.value.as_bytes());
+        let mut nonce = [0u8; 12];
+        nonce[..8].copy_from_slice(&(index as u64).to_le_bytes());
+        let sealed = seal_v10(key, &nonce, &bound);
+        let expires = if cookie.expires_unix_s > 0 {
+            chromium_time(cookie.expires_unix_s * 1000)
+        } else {
+            0
+        };
+        conn.execute(
+            "INSERT INTO cookies VALUES
+                 (0, ?1, '', ?2, '', ?3, ?4, ?5, ?6, ?7, 0, ?8, ?8, 1, 1, 2, 443, 0, 0, 0)",
+            params![
+                cookie.host,
+                cookie.name,
+                sealed,
+                cookie.path,
+                expires,
+                cookie.secure as i64,
+                cookie.http_only as i64,
+                (cookie.expires_unix_s > 0) as i64
+            ],
+        )
+        .map_err(text)?;
+    }
+    Ok(())
+}
+
+/// Writes `Local State` with the cookie key as Chromium keeps it: wrapped
+/// (`wrapped` is what DPAPI made of it), prefixed with "DPAPI", in base64.
+pub fn write_local_state_key(user_data: &Path, wrapped: &[u8]) -> Outcome {
+    use base64::Engine as _;
+    fs::create_dir_all(user_data).map_err(text)?;
+    let mut prefixed = b"DPAPI".to_vec();
+    prefixed.extend_from_slice(wrapped);
+    let document = json!({
+        "os_crypt": {
+            "encrypted_key": base64::engine::general_purpose::STANDARD.encode(prefixed)
+        }
+    });
+    fs::write(user_data.join("Local State"), document.to_string()).map_err(text)
+}

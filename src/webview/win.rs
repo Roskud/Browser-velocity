@@ -1061,6 +1061,138 @@ fn attach_favicon(webview: &WebView, sink: ViewSink) -> WinResult<()> {
     }
 }
 
+/// What became of cookies handed to the engine.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CookiesAdded {
+    pub added: usize,
+    pub refused: usize,
+}
+
+/// Puts cookies into the cookie store of the engine profile `webview` is in
+/// (every tab of that profile sees them). A cookie that cannot even be made
+/// is counted as refused; the engine does not say whether it kept the ones
+/// it was given. `SameSite=None` without `Secure`, which the engine would
+/// not have, and a cookie without the attribute are written as `Lax`.
+pub fn add_cookies(webview: &WebView, cookies: &[crate::migration::Cookie]) -> CookiesAdded {
+    use crate::migration::SameSite;
+    let mut outcome = CookiesAdded::default();
+    // SAFETY: plain calls on the live WebView of this thread.
+    let manager = unsafe {
+        webview
+            .webview()
+            .cast::<ICoreWebView2_2>()
+            .and_then(|core| core.CookieManager())
+    };
+    let manager = match manager {
+        Ok(manager) => manager,
+        Err(err) => {
+            tracing::warn!(%err, "the engine offers no cookie manager");
+            outcome.refused = cookies.len();
+            return outcome;
+        }
+    };
+    for cookie in cookies {
+        let same_site = match cookie.same_site {
+            SameSite::Strict => COREWEBVIEW2_COOKIE_SAME_SITE_KIND_STRICT,
+            // The engine refuses "none" on a cookie that is not secure.
+            SameSite::None if cookie.secure => COREWEBVIEW2_COOKIE_SAME_SITE_KIND_NONE,
+            _ => COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX,
+        };
+        // Seconds since 1970; a session cookie lives until the browser is
+        // closed, like it did in the other browser.
+        let expires = cookie.expires_unix_s.map_or(-1.0, |seconds| seconds as f64);
+        let path = if cookie.path.starts_with('/') {
+            cookie.path.as_str()
+        } else {
+            "/"
+        };
+        // SAFETY: as above; the strings live through each call.
+        let added = unsafe {
+            manager
+                .CreateCookie(
+                    &HSTRING::from(cookie.name.as_str()),
+                    &HSTRING::from(cookie.value.as_str()),
+                    &HSTRING::from(cookie.host.as_str()),
+                    &HSTRING::from(path),
+                )
+                .and_then(|made| {
+                    made.SetIsSecure(cookie.secure)?;
+                    made.SetIsHttpOnly(cookie.http_only)?;
+                    made.SetSameSite(same_site)?;
+                    made.SetExpires(expires)?;
+                    manager.AddOrUpdateCookie(&made)
+                })
+        };
+        match added {
+            Ok(()) => outcome.added += 1,
+            Err(_) => outcome.refused += 1,
+        }
+    }
+    outcome
+}
+
+/// Reads back the cookies the engine profile of `webview` would send to
+/// `uri`; `done` runs on this thread, at most once (and not at all if the
+/// engine never answers).
+pub fn read_cookies(
+    webview: &WebView,
+    uri: &str,
+    done: impl FnOnce(std::result::Result<Vec<super::host::StoredCookie>, String>) + 'static,
+) {
+    type Answer = std::result::Result<Vec<super::host::StoredCookie>, String>;
+    type Waiting = RefCell<Option<Box<dyn FnOnce(Answer)>>>;
+    let done: Rc<Waiting> = Rc::new(RefCell::new(Some(Box::new(done))));
+    let finish = {
+        let done = done.clone();
+        move |answer: Answer| {
+            if let Some(done) = done.borrow_mut().take() {
+                done(answer);
+            }
+        }
+    };
+    let finish = Rc::new(finish);
+    let answered = finish.clone();
+    let handler = GetCookiesCompletedHandler::create(Box::new(move |result, list| {
+        let read = || -> std::result::Result<Vec<super::host::StoredCookie>, String> {
+            result.map_err(|err| err.message())?;
+            let Some(list) = list else {
+                return Ok(Vec::new());
+            };
+            let mut cookies = Vec::new();
+            let mut count = 0u32;
+            // SAFETY: reading a list the engine handed to this callback.
+            unsafe {
+                list.Count(&mut count).map_err(|err| err.message())?;
+                for index in 0..count {
+                    let cookie = list.GetValueAtIndex(index).map_err(|err| err.message())?;
+                    cookies.push(super::host::StoredCookie {
+                        name: com_string(|v| cookie.Name(v)),
+                        value: com_string(|v| cookie.Value(v)),
+                        domain: com_string(|v| cookie.Domain(v)),
+                        secure: com_bool(|v| cookie.IsSecure(v)),
+                        http_only: com_bool(|v| cookie.IsHttpOnly(v)),
+                    });
+                }
+            }
+            Ok(cookies)
+        };
+        answered(read());
+        Ok(())
+    }));
+    // SAFETY: plain calls on the live WebView of this thread; the handler
+    // keeps what it needs.
+    let asked = unsafe {
+        webview
+            .webview()
+            .cast::<ICoreWebView2_2>()
+            .and_then(|core| core.CookieManager())
+            .and_then(|manager| manager.GetCookies(&HSTRING::from(uri), &handler))
+    };
+    if let Err(err) = asked {
+        finish(Err(err.message()));
+    }
+}
+
 fn attach_downloads(
     webview: &WebView,
     shared: Rc<ContentShared>,

@@ -11,8 +11,9 @@ use rusqlite::Connection;
 
 use super::{
     testkit::{
-        chromium_bookmarks, write_chromium_bookmarks, write_chromium_history,
-        write_firefox_profile, write_local_state, write_profiles_ini, FirefoxProfile, Mark, Page,
+        chromium_bookmarks, write_chromium_bookmarks, write_chromium_cookies,
+        write_chromium_history, write_firefox_cookies, write_firefox_profile, write_local_state,
+        write_profiles_ini, FirefoxProfile, FixtureCookie, Mark, Page,
     },
     *,
 };
@@ -24,14 +25,22 @@ use crate::{
 const ALL: Options = Options {
     bookmarks: true,
     history: true,
+    cookies: false,
 };
 const BOOKMARKS: Options = Options {
     bookmarks: true,
     history: false,
+    cookies: false,
 };
 const HISTORY: Options = Options {
     bookmarks: false,
     history: true,
+    cookies: false,
+};
+const COOKIES: Options = Options {
+    bookmarks: false,
+    history: false,
+    cookies: true,
 };
 
 fn conn() -> Connection {
@@ -1255,15 +1264,17 @@ fn sources_are_named_by_ids_that_are_not_paths() {
     assert_eq!(registry.listed().len(), 1);
 }
 
-/// Passwords and cookies are not taken over - and the files that hold them
-/// are not opened, not even to look. The import opens files by name, so the
-/// way to keep that true is for those names not to occur in its code.
+/// Passwords are not taken over - and the files that hold them are not
+/// opened, not even to look. The import opens files by name, so the way to
+/// keep that true is for those names not to occur in its code. (Cookies are
+/// taken over at the user's request; see `cookies.rs`.)
 #[test]
-fn the_files_that_hold_passwords_and_cookies_are_never_named() {
+fn the_files_that_hold_passwords_are_never_named() {
     let sources = [
         ("mod.rs", include_str!("mod.rs")),
         ("chromium.rs", include_str!("chromium.rs")),
         ("firefox.rs", include_str!("firefox.rs")),
+        ("cookies.rs", include_str!("cookies.rs")),
         ("discover.rs", include_str!("discover.rs")),
         ("files.rs", include_str!("files.rs")),
         ("commands.rs", include_str!("commands.rs")),
@@ -1272,11 +1283,9 @@ fn the_files_that_hold_passwords_and_cookies_are_never_named() {
     // Spelled in pieces, so that this list is not itself a mention.
     let secret_files = [
         ["Login", " Data"].concat(),
-        ["Cook", "ies"].concat(),
         ["logins", ".json"].concat(),
         ["key4", ".db"].concat(),
         ["key3", ".db"].concat(),
-        ["cookies", ".sqlite"].concat(),
         ["Web", " Data"].concat(),
         ["signons", ".sqlite"].concat(),
     ];
@@ -1285,6 +1294,121 @@ fn the_files_that_hold_passwords_and_cookies_are_never_named() {
             assert!(!text.contains(name.as_str()), "{file} names {name}");
         }
     }
+}
+
+#[test]
+fn cookies_of_firefox_and_chromium_are_read_for_the_engine() {
+    let computer = Computer::new();
+    // Firefox: values in the clear, next to places.sqlite.
+    let base = computer.roaming("Mozilla/Firefox");
+    let dir = base.join("Profiles/abcd1234.default-release");
+    write_firefox_profile(&dir, &FirefoxProfile::default()).unwrap();
+    write_profiles_ini(&base, &[("Main", "Profiles/abcd1234.default-release")]).unwrap();
+    write_firefox_cookies(
+        &dir,
+        &[
+            FixtureCookie::new(".example.com", "SID", "firefox-session"),
+            FixtureCookie {
+                expires_unix_s: 0,
+                ..FixtureCookie::new("shop.example", "cart", "a=1")
+            },
+        ],
+    )
+    .unwrap();
+    let firefox = computer.source("Firefox");
+    assert_eq!(firefox.cookies, Some(dir.join("cookies.sqlite")));
+    let before = files_under(&dir);
+    let mut gathered = gather(&firefox, COOKIES, &computer.own, Language::English).unwrap();
+    let set = gathered.take_cookies().unwrap().unwrap();
+    assert_eq!(set.cookies.len(), 1);
+    let sid = &set.cookies[0];
+    assert_eq!(
+        (sid.host.as_str(), sid.name.as_str(), sid.value.as_str()),
+        (".example.com", "SID", "firefox-session")
+    );
+    assert!(sid.secure && sid.http_only);
+    assert_eq!(sid.expires_unix_s, Some(4_000_000_000));
+    // Firefox keeps no session cookies in its file: one without a time is
+    // left out, not made one.
+    assert_eq!(set.skipped, 1);
+    // The other browser's files are as they were, and no copy is left.
+    assert_eq!(files_under(&dir), before);
+    assert!(fs::read_dir(scratch_dir(&computer.own))
+        .map(|mut entries| entries.next().is_none())
+        .unwrap_or(true));
+
+    // Chromium: the database under "Network", found beside the history.
+    let chrome = computer.chrome("Default");
+    write_chromium_history(
+        &chrome,
+        &[Page::new("https://a.example/", "A", 1, 1_700_000_000_000)],
+    )
+    .unwrap();
+    write_chromium_cookies(
+        &chrome,
+        &[FixtureCookie::new(".example.org", "token", "chrome-value")],
+    )
+    .unwrap();
+    let source = computer.source("Chrome");
+    assert_eq!(source.cookies, Some(chrome.join("Network").join("Cookies")));
+    let mut gathered = gather(&source, COOKIES, &computer.own, Language::English).unwrap();
+    let set = gathered.take_cookies().unwrap().unwrap();
+    assert_eq!(set.cookies.len(), 1);
+    assert_eq!(set.cookies[0].value, "chrome-value");
+    assert_eq!(set.cookies[0].expires_unix_s, Some(4_000_000_000));
+}
+
+#[test]
+fn cookies_that_cannot_be_read_do_not_hold_back_the_rest() {
+    let computer = Computer::new();
+    let chrome = computer.chrome("Default");
+    write_chromium_history(
+        &chrome,
+        &[Page::new("https://a.example/", "A", 1, 1_700_000_000_000)],
+    )
+    .unwrap();
+    // A cookie database that is not one.
+    fs::create_dir_all(chrome.join("Network")).unwrap();
+    fs::write(chrome.join("Network").join("Cookies"), b"not a database").unwrap();
+    let source = computer.source("Chrome");
+    let options = Options {
+        history: true,
+        cookies: true,
+        ..Options::default()
+    };
+    let mut gathered = gather(&source, options, &computer.own, Language::English).unwrap();
+    let cookies = gathered.take_cookies().unwrap();
+    assert!(matches!(
+        cookies,
+        Err(ImportError::Malformed(Part::Cookies))
+    ));
+    // The history is imported all the same.
+    let mut conn = conn();
+    let report = write(&mut conn, gathered, Language::English).unwrap();
+    assert_eq!(report.history.unwrap().imported, 1);
+    assert_eq!(report.cookies, None, "filled in once the engine took them");
+
+    // A profile without cookies: asking for them is refused at once.
+    let empty = computer.chrome("Profile 2");
+    write_chromium_history(
+        &empty,
+        &[Page::new("https://b.example/", "B", 1, 1_700_000_000_000)],
+    )
+    .unwrap();
+    let source = computer
+        .sources()
+        .into_iter()
+        .find(|source| source.dir == empty)
+        .unwrap();
+    assert_eq!(source.cookies, None);
+    assert!(matches!(
+        gather(&source, COOKIES, &computer.own, Language::English),
+        Err(ImportError::Missing(Part::Cookies))
+    ));
+    assert_eq!(
+        ImportError::Missing(Part::Cookies).code(),
+        "migration_cookies_missing"
+    );
 }
 
 #[test]

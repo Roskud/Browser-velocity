@@ -213,9 +213,9 @@ const defaults = {
   "update.check": { current: "0.1.6", latest: "0.1.6", newer: false, notes: "", url: "", installable: false, error: null },
   "migration.sources": {
     sources: [
-      { id: "a1b2c3d4e5f60718", browser: "Google Chrome", profile: "Мария", sole: false, bookmarks: true, history: true },
-      { id: "0f1e2d3c4b5a6978", browser: "Google Chrome", profile: "Work", sole: false, bookmarks: false, history: true },
-      { id: "1122334455667788", browser: "Mozilla Firefox", profile: "default-release", sole: true, bookmarks: true, history: true },
+      { id: "a1b2c3d4e5f60718", browser: "Google Chrome", profile: "Мария", sole: false, bookmarks: true, history: true, cookies: true },
+      { id: "0f1e2d3c4b5a6978", browser: "Google Chrome", profile: "Work", sole: false, bookmarks: false, history: true, cookies: false },
+      { id: "1122334455667788", browser: "Mozilla Firefox", profile: "default-release", sole: true, bookmarks: true, history: true, cookies: true },
     ],
   },
   "migration.run": {
@@ -223,6 +223,7 @@ const defaults = {
     profile: "Мария",
     bookmarks: { imported: 124, on_bar: 18, folders: 12, already_present: 3, skipped: 2, truncated: false, folder_id: 77, folder: "Imported from Chrome — Мария", folder_on_bar: false },
     history: { imported: 5310, already_present: 40, skipped: 7, truncated: true, limit: 20000 },
+    cookies: { imported: 812, app_bound: 0, unreadable: 0, skipped: 3, truncated: false, error: null, unsupported: false },
   },
   "extensions.take_offer": { id: null },
   "extensions.list": extensionList,

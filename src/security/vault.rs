@@ -75,6 +75,27 @@ pub trait SecretVault: Send + Sync {
     fn is_persistent(&self) -> bool;
 }
 
+/// Unwraps a DPAPI blob of another program of the same Windows user (see
+/// [`crate::migration`]); always `None` elsewhere.
+pub fn unprotect_foreign(data: &[u8]) -> Option<Vec<u8>> {
+    #[cfg(windows)]
+    {
+        dpapi::unprotect_foreign(data)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = data;
+        None
+    }
+}
+
+/// Wraps bytes with DPAPI as another program of this Windows user would
+/// (the self-test plays the other browser with it).
+#[cfg(windows)]
+pub fn protect_foreign(data: &[u8]) -> Option<Vec<u8>> {
+    dpapi::protect_foreign(data)
+}
+
 /// The vault for the current platform.
 pub fn platform_vault() -> Arc<dyn SecretVault> {
     #[cfg(windows)]
@@ -195,6 +216,55 @@ mod dpapi {
         slice.zeroize();
         let _ = LocalFree(Some(HLOCAL(out.pbData as *mut _)));
         copy
+    }
+
+    /// Unwraps a DPAPI blob another program of this Windows user made, with
+    /// no entropy of Velocity's: the key a browser of the Chromium family
+    /// keeps its cookies under. `None` for another user's blob, or anything
+    /// that is not one.
+    pub fn unprotect_foreign(data: &[u8]) -> Option<Vec<u8>> {
+        if data.is_empty() {
+            return None;
+        }
+        let input = blob(data);
+        let mut output = CRYPT_INTEGER_BLOB::default();
+        // SAFETY: the input blob points at a live buffer for the duration of
+        // the call; the output blob is released by `take`.
+        unsafe {
+            CryptUnprotectData(
+                &input,
+                None,
+                None,
+                None,
+                None,
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+            .ok()?;
+            Some(take(output))
+        }
+    }
+
+    /// Wraps bytes with DPAPI for this Windows user and no entropy - the way
+    /// a browser of the Chromium family wraps its cookie key (the self-test
+    /// makes such a key with it).
+    pub fn protect_foreign(data: &[u8]) -> Option<Vec<u8>> {
+        let input = blob(data);
+        let mut output = CRYPT_INTEGER_BLOB::default();
+        // SAFETY: as in `unprotect_foreign`.
+        unsafe {
+            CryptProtectData(
+                &input,
+                None,
+                None,
+                None,
+                None,
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+            .ok()?;
+            Some(take(output))
+        }
     }
 
     impl SecretVault for DpapiVault {
