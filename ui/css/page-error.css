@@ -56,7 +56,7 @@
 }
 .err-note .icon {
   flex: none;
-  margin-top: 3px;
+  margin-top: calc((1.5em - 16px) / 2);
   color: var(--accent);
 }
 .err-actions {

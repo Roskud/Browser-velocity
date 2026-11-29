@@ -34,7 +34,7 @@
 /* What the leak checks cannot tell: one quiet line at the end. */
 .diag-limits {
   margin: -8px 2px 0;
-  color: var(--text-3);
+  color: var(--text-2);
   font-size: var(--font-size-s);
   line-height: 1.55;
 }
