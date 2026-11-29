@@ -505,6 +505,22 @@ body.chrome {
   font-weight: 700;
   letter-spacing: 0.04em;
 }
+/* In a narrow window the chip is its picture alone, a round button; the
+   script puts the route's name into its tooltip. */
+.proxy-chip.compact {
+  justify-content: center;
+  width: 28px;
+  padding: 0;
+}
+.proxy-chip.compact .label,
+.proxy-chip.compact .cc {
+  display: none;
+}
+
+/* A button that gave way in a narrow window (the script decides which). */
+.toolbar .folded {
+  display: none;
+}
 
 /* Extensions: the pinned ones, then the button of the menu with all of
    them. A pin keeps its size; the script hides the last ones when the
@@ -530,28 +546,29 @@ body.chrome {
 .has-count {
   position: relative;
 }
-/* The number of blocked requests sits on the lower right corner of the
-   shield, not over it. */
+/* The number of blocked requests sits in the upper right corner of the
+   button, above the shield: the shield moves down a little, and neither its
+   outline nor its check mark is covered, however long the number. */
 .count {
   position: absolute;
-  bottom: 2px;
+  top: -3px;
   right: 0;
-  min-width: 13px;
-  height: 13px;
+  min-width: 12px;
+  height: 12px;
   padding: 0 3px;
-  border-radius: 7px;
+  border-radius: 6px;
   background: var(--accent);
-  box-shadow: 0 0 0 2px var(--bg-1);
+  box-shadow: 0 0 0 1.5px var(--bg-1);
   color: var(--text-on-accent);
   font-size: 9px;
   font-weight: 700;
-  line-height: 13px;
+  line-height: 12px;
   text-align: center;
   font-variant-numeric: tabular-nums;
   pointer-events: none;
 }
 .has-count:has(.count) > .icon {
-  transform: translate(-3px, -3px);
+  transform: translateY(1px);
 }
 
 .profile-btn {
@@ -790,10 +807,13 @@ body.chrome {
 }
 
 /* ---- Toast -------------------------------------------------------------- */
+/* A notice. It never takes a click meant for the toolbar: clicks go through
+   it, and it goes at the first click or key press anyway. The script puts it
+   on a free stretch of the toolbar's rows (left and top), off the address. */
 .toast {
   position: absolute;
-  top: calc(var(--tabstrip-height) + 6px);
-  left: 50%;
+  top: 0;
+  left: 0;
   z-index: 60;
   display: flex;
   align-items: center;
@@ -807,7 +827,7 @@ body.chrome {
   box-shadow: var(--shadow-2);
   color: var(--text-1);
   font-size: var(--font-size-s);
-  transform: translateX(-50%);
+  pointer-events: none;
   animation: toast-in var(--medium) var(--ease);
 }
 /* One line; a long name ends in an ellipsis instead of wrapping. */
@@ -832,10 +852,10 @@ body.chrome {
 @keyframes toast-in {
   from {
     opacity: 0;
-    transform: translate(-50%, -6px);
+    transform: translateY(-4px);
   }
   to {
     opacity: 1;
-    transform: translate(-50%, 0);
+    transform: none;
   }
 }

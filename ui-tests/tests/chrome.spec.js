@@ -861,6 +861,240 @@ test("pinned extensions never squeeze the address bar below 280 px: the last one
   expect(errors).toEqual([]);
 });
 
+// ----------------------------------------------------------- narrow window --
+
+// Lets the toolbar react to a new window size: its resize observer runs
+// before the next frame is drawn.
+function settle(page) {
+  return page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+}
+
+// What the toolbar shows and what gave way, measured in the page.
+function toolbarFit(page) {
+  return page.evaluate(() => {
+    const box = (selector) => document.querySelector(selector).getBoundingClientRect();
+    const gone = (selector) => document.querySelector(selector).getClientRects().length === 0;
+    const toolbar = document.getElementById("toolbar");
+    const pins = Array.from(document.querySelectorAll(".ext-pin"));
+    return {
+      width: innerWidth,
+      overflow: toolbar.scrollWidth - toolbar.clientWidth,
+      menu: [box("#btn-menu").left, box("#btn-menu").right],
+      profile: [box("#btn-profile").left, box("#btn-profile").right],
+      nav: ["#btn-back", "#btn-forward", "#btn-reload"].every((selector) => !gone(selector) && box(selector).right <= innerWidth),
+      omnibox: box("#omnibox").width,
+      // In the order they give way.
+      given: {
+        pins: pins.every((pin) => pin.getClientRects().length === 0),
+        chip: gone("#proxy-chip .label") && gone("#proxy-chip .cc"),
+        home: gone("#btn-home"),
+        puzzle: gone("#btn-extensions"),
+        downloads: gone("#btn-downloads"),
+        shield: gone("#btn-shield"),
+      },
+      chipShown: !gone("#proxy-chip .icon"),
+      chipTitle: document.getElementById("proxy-chip").title,
+    };
+  });
+}
+
+test("in a narrow window the menu, the profile and a usable address bar stay; the rest gives way in order", async ({ page }) => {
+  const errors = await open(page, {}, "theme=dark&accent=violet&lang=ru&frame=custom&platform=windows");
+  const many = Array.from({ length: 3 }, (_, index) => ({
+    id: String.fromCharCode(97 + index).repeat(32), name: `Extension ${index + 1}`, pinned: true, popup: true, options: false, problem: false,
+  }));
+  for (const home of [true, false]) {
+    const state = withExtensions({ items: many });
+    state.settings.show_home_button = home;
+    state.proxy = { ...state.proxy, label: "Нидерланды — Амстердам 2", country: "NL" };
+    await page.setViewportSize({ width: 1366, height: 400 });
+    await page.evaluate((next) => window.__mock.emit("state", next), state);
+    await settle(page);
+    let fit = await toolbarFit(page);
+    expect(Object.values(fit.given).filter(Boolean)).toEqual(home ? [] : [true]);
+
+    for (const width of [683, 600, 520, 480]) {
+      await page.setViewportSize({ width, height: 400 });
+      await settle(page);
+      fit = await toolbarFit(page);
+      const where = `${width} px, home button ${home ? "on" : "off"}`;
+      expect(fit.overflow, where).toBeLessThanOrEqual(0);
+      // The main menu and the profile are whole and inside the window,
+      // back, forward and reload too, and the address bar keeps room for a
+      // site's name.
+      expect(fit.menu[0], where).toBeGreaterThanOrEqual(0);
+      expect(fit.menu[1], where).toBeLessThanOrEqual(width);
+      expect(fit.profile[1], where).toBeLessThanOrEqual(fit.menu[0]);
+      expect(fit.nav, where).toBe(true);
+      expect(fit.omnibox, where).toBeGreaterThanOrEqual(200);
+      // Things give way in order: nothing goes while one before it is there.
+      const order = home ? ["pins", "chip", "home", "puzzle", "downloads", "shield"] : ["pins", "chip", "puzzle", "downloads", "shield"];
+      const given = order.map((name) => fit.given[name]);
+      expect(given.indexOf(false) === -1 || given.slice(given.indexOf(false)).every((on) => !on), `${where}: ${JSON.stringify(fit.given)}`).toBe(true);
+      // The route chip keeps its picture, and names the route in its tooltip.
+      expect(fit.chipShown, where).toBe(true);
+      if (fit.given.chip) expect(fit.chipTitle, where).toContain("Нидерланды — Амстердам 2");
+    }
+    // At the least width, the route chip is its picture and at least the
+    // home button and the puzzle button have given way.
+    expect(fit.given.chip).toBe(true);
+    expect(fit.given.puzzle).toBe(true);
+    if (home) expect(fit.given.home).toBe(true);
+
+    // What gave way is still there: a popup the host asks for opens under
+    // the main menu's button, and the chip still opens its own.
+    const menuButton = await page.locator("#btn-menu").boundingBox();
+    for (const kind of ["downloads", "extensions_menu"].filter((kind) => (kind === "downloads" ? fit.given.downloads : fit.given.puzzle))) {
+      await page.evaluate((name) => window.__mock.emit("ui.popup", { kind: name }), kind);
+      const opened = await page.evaluate(() => window.__mock.last("overlay.open"));
+      expect(opened.kind).toBe(kind);
+      expect(opened.anchor.x).toBeCloseTo(menuButton.x, 0);
+    }
+    await page.locator("#proxy-chip").click();
+    expect((await page.evaluate(() => window.__mock.last("overlay.open"))).kind).toBe("proxy");
+
+    // Wider again: everything comes back.
+    await page.setViewportSize({ width: 1366, height: 400 });
+    await expect.poll(async () => Object.values((await toolbarFit(page)).given).filter(Boolean).length).toBe(home ? 0 : 1);
+  }
+  expect(errors).toEqual([]);
+});
+
+test("what gives way in a narrow window stays in the main menu", async ({ page }) => {
+  const errors = collectErrors(page);
+  await installMockHost(page);
+  await page.goto("/overlay.html?theme=dark&lang=ru");
+  await expect.poll(() => page.evaluate(() => window.__mock.count("overlay.ready"))).toBe(1);
+  await page.evaluate(() =>
+    window.__mock.emit("overlay.show", { kind: "main_menu", data: { zoom: 1, show_bookmarks_bar: true, devtools: true, web_page: true }, generation: 2, max_width: 900, max_height: 700, anchor_width: 0 })
+  );
+  for (const label of ["Загрузки", "Расширения", "Приватность и безопасность", "Менеджер прокси", "Профили"]) {
+    await expect(page.locator(".menu-item", { hasText: label })).toHaveCount(1);
+  }
+  expect(errors).toEqual([]);
+});
+
+// ----------------------------------------------------------------- toasts --
+
+const LONG_URL = "https://www.rust-lang.org/learn/get-started/installation/windows/visual-studio-build-tools?lang=ru&from=search#msvc-prerequisites";
+const DOWNLOAD_TOAST = { kind: "info", text_key: "toast.download_started", params: { name: "VirtualBox-7.1.4-165100-Win.exe" } };
+const ZOOM_TOAST = { kind: "info", text_key: "toast.zoom", params: { percent: 110 } };
+
+/** Where the toast is, against the address's own text and the toolbar. */
+function toastPlace(page) {
+  return page.evaluate(() => {
+    const toast = document.getElementById("toast");
+    const range = document.createRange();
+    range.selectNodeContents(document.getElementById("url"));
+    const url = document.getElementById("url").getBoundingClientRect();
+    const text = range.getBoundingClientRect();
+    const box = toast.getBoundingClientRect();
+    const crosses = (other) => !(box.right <= other.left || box.left >= other.right || box.bottom <= other.top || box.top >= other.bottom);
+    // The text as far as it is shown (the address bar cuts a long one).
+    const shownText = { left: text.left, top: text.top, bottom: text.bottom, right: Math.min(text.right, url.right) };
+    const buttons = Array.from(document.querySelectorAll("#toolbar button")).filter((node) => node.getClientRects().length > 0);
+    return {
+      visible: !toast.classList.contains("hidden") && toast.getClientRects().length > 0,
+      pointerEvents: getComputedStyle(toast).pointerEvents,
+      overAddress: crosses(shownText),
+      overHost: crosses(document.querySelector("#url .host").getBoundingClientRect()),
+      overButtons: buttons.filter((node) => crosses(node.getBoundingClientRect())).map((node) => node.id || node.className),
+      overTabs: Array.from(document.querySelectorAll("#tabs .tab")).filter((node) => crosses(node.getBoundingClientRect())).length,
+      inWindow: box.left >= 0 && box.right <= innerWidth && box.top >= 0,
+    };
+  });
+}
+
+test("a toast never takes a click meant for the toolbar, and goes at the first click or key", async ({ page }) => {
+  const state = JSON.parse(JSON.stringify(snapshot));
+  state.nav.display = { full: LONG_URL, short: LONG_URL.slice(8), host_start: 0, host_end: 17, security: "secure" };
+  const errors = await open(page, { "chrome.ready": state }, "theme=dark&accent=violet&lang=ru&frame=custom&platform=windows");
+  const toast = page.locator("#toast");
+  const opened = () => page.evaluate(() => window.__mock.count("overlay.open"));
+
+  // Each way ends the notice at once, long before its own time is up.
+  const atOnce = { timeout: 500 };
+
+  // A click in the middle of the address bar opens the address bar, though
+  // a notice was just shown, and the notice goes.
+  await page.evaluate((t) => window.__mock.emit("toast", t), DOWNLOAD_TOAST);
+  await expect(toast).toBeVisible();
+  expect((await toastPlace(page)).pointerEvents).toBe("none");
+  const omnibox = await page.locator("#omnibox").boundingBox();
+  await page.mouse.click(omnibox.x + omnibox.width / 2, omnibox.y + omnibox.height / 2);
+  await expect.poll(opened).toBe(1);
+  expect((await page.evaluate(() => window.__mock.last("overlay.open"))).kind).toBe("omnibox");
+  await expect(toast).toBeHidden(atOnce);
+
+  // A button under a notice still works; any button press ends the notice.
+  await page.evaluate((t) => window.__mock.emit("toast", t), DOWNLOAD_TOAST);
+  await expect(toast).toBeVisible();
+  await page.mouse.down({ button: "right" });
+  await page.mouse.up({ button: "right" });
+  await expect(toast).toBeHidden(atOnce);
+
+  // So does a key pressed in the toolbar, the address bar taking focus,
+  // and the address bar opened by the host (Ctrl+L on the page).
+  await page.evaluate((t) => window.__mock.emit("toast", t), ZOOM_TOAST);
+  await expect(toast).toBeVisible();
+  await page.keyboard.press("Shift");
+  await expect(toast).toBeHidden(atOnce);
+  await page.evaluate(() => document.activeElement && document.activeElement.blur());
+  await page.evaluate((t) => window.__mock.emit("toast", t), ZOOM_TOAST);
+  await expect(toast).toBeVisible();
+  await page.evaluate(() => document.getElementById("omnibox").focus());
+  await expect(toast).toBeHidden(atOnce);
+  await page.evaluate((t) => window.__mock.emit("toast", t), ZOOM_TOAST);
+  await expect(toast).toBeVisible();
+  await page.evaluate(() => window.__mock.emit("ui.popup", { kind: "omnibox" }));
+  await expect(toast).toBeHidden(atOnce);
+  expect(errors).toEqual([]);
+});
+
+test("a toast sits where it covers neither the address nor the toolbar's buttons", async ({ page }) => {
+  for (const [width, height] of [[1366, 768], [900, 700]]) {
+    await page.setViewportSize({ width, height });
+    for (const [url, bar, notice] of [
+      [null, true, ZOOM_TOAST],
+      [null, true, DOWNLOAD_TOAST],
+      [LONG_URL, true, DOWNLOAD_TOAST],
+      [LONG_URL, false, DOWNLOAD_TOAST],
+      [LONG_URL, false, ZOOM_TOAST],
+    ]) {
+      const state = JSON.parse(JSON.stringify(snapshot));
+      if (url) state.nav.display = { full: url, short: url.slice(8), host_start: 0, host_end: 17, security: "secure" };
+      state.settings.show_bookmarks_bar = bar;
+      const errors = await open(page, { "chrome.ready": state }, "theme=dark&accent=violet&lang=ru&frame=custom&platform=windows");
+      await page.evaluate((t) => window.__mock.emit("toast", t), notice);
+      const where = `${width} px, ${url ? "a long address" : "a short address"}, ${bar ? "with" : "without"} the bookmarks bar, ${notice.text_key}`;
+      const place = await toastPlace(page);
+      expect(place.visible, where).toBe(true);
+      expect(place.inWindow, where).toBe(true);
+      expect(place.overAddress, where).toBe(false);
+      expect(place.overHost, where).toBe(false);
+      expect(place.overButtons, where).toEqual([]);
+      // Only with no free stretch anywhere (a narrow window, a long
+      // address and no bookmarks bar) does it sit over tabs.
+      if (!(width === 900 && url && !bar)) expect(place.overTabs, where).toBe(0);
+      expect(errors).toEqual([]);
+    }
+  }
+});
+
+test("a zoom notice lasts two seconds", async ({ page }) => {
+  const errors = await open(page);
+  // The page's time stands still but for the steps below.
+  await page.clock.install();
+  await page.clock.pauseAt(new Date(Date.now() + 1000));
+  await page.evaluate((t) => window.__mock.emit("toast", t), ZOOM_TOAST);
+  await expect(page.locator("#toast")).toHaveText("Zoom: 110%");
+  await page.clock.runFor(1800);
+  await expect(page.locator("#toast")).toBeVisible();
+  await page.clock.runFor(300);
+  await expect(page.locator("#toast")).toBeHidden({ timeout: 500 });
+  expect(errors).toEqual([]);
+});
+
 // ---------------------------------------------------------- address bar --
 
 test("a host in Unicode letters is emphasized up to its end, never into the path", async ({ page }) => {
@@ -885,6 +1119,79 @@ test("a host in Unicode letters is emphasized up to its end, never into the path
   await expect(page.locator("#url .host")).toHaveText("пример.рф:8443");
   await show({ full: "velocity://settings/privacy", short: "velocity://settings/privacy", host_start: 0, host_end: 19, security: "internal" });
   await expect(page.locator("#url .host")).toHaveText("velocity://settings");
+  expect(errors).toEqual([]);
+});
+
+// ------------------------------------------------------------- route chip --
+
+test("the route chip draws routes of its own; shields stay with the protection button", async ({ page }) => {
+  const errors = await open(page);
+  const glyphs = (selector) => page.locator(`${selector} svg path`).evaluateAll((paths) => paths.map((path) => path.getAttribute("d")));
+  const show = async (proxy) => {
+    const next = JSON.parse(JSON.stringify(snapshot));
+    next.proxy = Object.assign({ label: "Frankfurt 1", label_kind: "proxy", pool_size: 0, mode: "fixed", proxied: true, status: "ok", kill_switch: false, paused: false, country: "DE", via: null }, proxy);
+    for (const protection of [true, false]) {
+      next.privacy = { protection };
+      await page.evaluate((state) => window.__mock.emit("state", state), next);
+      await expect(page.locator("#btn-shield svg")).toHaveCount(1);
+      shields.push(...(await glyphs("#btn-shield")));
+    }
+    return glyphs("#proxy-chip");
+  };
+  const shields = [];
+  const locked = await show({ kill_switch: true });
+  const open_ = await show({});
+  const blocked = await show({ status: "blocked", label_kind: "blocked", kill_switch: true });
+  const down = await show({ status: "down", kill_switch: true });
+  const backup = await show({ status: "failover", label: "Backup 2", kill_switch: true });
+  for (const chip of [locked, open_, blocked, down, backup]) {
+    expect(chip.length).toBeGreaterThan(0);
+    expect(chip.filter((d) => shields.includes(d))).toEqual([]);
+  }
+  // No direct connections, a proxy that may fall back, a route that does
+  // not work: three different pictures. A backup that took over is still
+  // a locked route.
+  expect(locked).not.toEqual(open_);
+  expect(blocked).not.toEqual(locked);
+  expect(blocked).not.toEqual(open_);
+  expect(down).toEqual(blocked);
+  expect(backup).toEqual(locked);
+  expect(errors).toEqual([]);
+});
+
+// ----------------------------------------------------------------- shield --
+
+test("the count of blocked requests sits above the shield's corner and never covers the shield", async ({ page }) => {
+  const errors = await open(page);
+  for (const [blocked, protection, text] of [[3, true, "3"], [42, true, "42"], [150, true, "99+"], [150, false, "99+"]]) {
+    const next = JSON.parse(JSON.stringify(snapshot));
+    next.nav.blocked = blocked;
+    next.privacy = { protection };
+    await page.evaluate((state) => window.__mock.emit("state", state), next);
+    await expect(page.locator("#btn-shield .count")).toHaveText(text);
+    const geometry = await page.evaluate(() => {
+      const button = document.getElementById("btn-shield");
+      const svg = button.querySelector("svg");
+      const matrix = svg.getScreenCTM();
+      // The shield's outline as drawn: its box, widened by half the stroke.
+      const outline = svg.querySelector("path").getBBox();
+      const half = (parseFloat(getComputedStyle(svg).strokeWidth) / 2) * matrix.a;
+      const topLeft = new DOMPoint(outline.x, outline.y).matrixTransform(matrix);
+      const bottomRight = new DOMPoint(outline.x + outline.width, outline.y + outline.height).matrixTransform(matrix);
+      const count = button.querySelector(".count");
+      const ring = parseFloat(getComputedStyle(count).boxShadow.split(" ").pop());
+      const badge = count.getBoundingClientRect();
+      return {
+        glyph: { left: topLeft.x - half, top: topLeft.y - half, right: bottomRight.x + half, bottom: bottomRight.y + half },
+        badge: { left: badge.left - ring, top: badge.top - ring, right: badge.right + ring, bottom: badge.bottom + ring },
+        button: button.getBoundingClientRect().toJSON(),
+      };
+    });
+    // Above the shield, with its ring, and in the button's upper right part.
+    expect(geometry.badge.bottom).toBeLessThanOrEqual(geometry.glyph.top + 0.01);
+    expect((geometry.badge.left + geometry.badge.right) / 2).toBeGreaterThan((geometry.glyph.left + geometry.glyph.right) / 2);
+    expect(geometry.badge.right).toBeLessThanOrEqual(geometry.button.right + 1.6);
+  }
   expect(errors).toEqual([]);
 });
 

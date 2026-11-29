@@ -5,6 +5,10 @@
 const ring = "M12 3.5a8.5 8.5 0 1 0 0 17 8.5 8.5 0 0 0 0-17z";
 const dotAt = (x, y) => `M${x} ${y - 1}a1 1 0 1 0 0 2 1 1 0 0 0 0-2z`;
 const lens = "M11 4.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13z";
+// The road of the route glyphs: from its start in the lower left, through
+// two bends, to the upper right, where each one draws its own end.
+const routeStart = "M5.5 16.75a2.25 2.25 0 1 0 0 4.5 2.25 2.25 0 0 0 0-4.5z";
+const routeRoad = (end) => `M7.75 19h5.75a3 3 0 0 0 0-6h-5a3 3 0 0 1 0-6H${end}`;
 
 export const ICONS = {
   // Navigation
@@ -70,6 +74,12 @@ export const ICONS = {
     "M17 15v4",
   ],
   proxy: ["M5 5h14v5.5H5z", "M5 13.5h14V19H5z", "M8.5 7.7v.1", "M8.5 16.2v.1", "M12 7.75h4", "M12 16.25h4"],
+  // The route chip's own pictures (shields stand for content blocking): a
+  // route through a proxy; the same route ending in a lock when nothing may
+  // go out directly; ending in an alert when it is blocked or down.
+  route: [routeStart, routeRoad(16.25), "M18.5 4.75a2.25 2.25 0 1 0 0 4.5 2.25 2.25 0 0 0 0-4.5z"],
+  "route-lock": [routeStart, routeRoad(13), "M15.75 6h6v4.5h-6z", "M17 6V4.5a1.75 1.75 0 0 1 3.5 0V6"],
+  "route-alert": [routeStart, routeRoad(15), "M18.75 3.5v5", "M18.75 11.65v.1"],
   shuffle: [
     "M4.5 7h3.3c1.5 0 2.9.8 3.6 2.1l1.2 2.1 1.2 2.1c.7 1.3 2.1 2.1 3.6 2.1h2.1",
     "M17 12.6l2.8 2.8-2.8 2.8",

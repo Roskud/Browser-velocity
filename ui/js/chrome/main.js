@@ -369,25 +369,28 @@ function renderProxy(proxy) {
       label: t(proxy.paused ? "proxy.chip.paused" : "proxy.chip.restart"),
       tip: t(proxy.paused ? "proxy.tip.paused" : "proxy.tip.restart"),
     },
-    blocked: { cls: "error", icon: "shield", label: t("proxy.chip.blocked"), tip: t("proxy.status.blocked") },
-    down: { cls: "error", icon: "shield", tip: t("proxy.status.down") },
+    blocked: { cls: "error", icon: "route-alert", label: t("proxy.chip.blocked"), tip: t("proxy.status.blocked") },
+    down: { cls: "error", icon: "route-alert", tip: t("proxy.status.down") },
     fallback: { cls: "error", icon: "globe", label: t("proxy.direct"), tip: t("proxy.status.fallback") },
     failover: { cls: "warn", tip: t("proxy.status.failover") },
   }[proxy.status];
   let cls = "proxy-chip";
   if (special) cls += " " + special.cls;
   else if (proxy.proxied) cls += " proxied";
+  // In a narrow window the chip stays its picture until the toolbar is fitted again.
+  if (els.proxy.classList.contains("compact")) cls += " compact";
   els.proxy.className = cls;
   els.proxy.dataset.status = proxy.status || "ok";
   els.proxy.dataset.via = proxy.via || "";
-  els.proxy.title = pageRouteNote(proxy) || (special && special.tip) || proxy.tooltip || t("chrome.proxy");
-  const iconName = (special && special.icon) || (proxy.kill_switch ? "shield-check" : proxy.proxied ? "proxy" : "globe");
-  mount(
-    els.proxy,
-    icon(iconName),
-    h("span.label", { text: (special && special.label) || routeName(proxy) || t("proxy.direct") }),
-    proxy.country ? h("span.cc", { text: proxy.country }) : null
-  );
+  const label = (special && special.label) || routeName(proxy) || t("proxy.direct");
+  const title = pageRouteNote(proxy) || (special && special.tip) || proxy.tooltip || t("chrome.proxy");
+  // Without its words (a narrow window), the tooltip names the route.
+  const named = t("chrome.proxy_named", { name: label });
+  els.proxy.titles = { full: title, compact: title === t("chrome.proxy") ? named : `${named}\n${title}` };
+  els.proxy.title = els.proxy.titles[els.proxy.classList.contains("compact") ? "compact" : "full"];
+  // Routes of its own: the shield next to it is the protection button's.
+  const iconName = (special && special.icon) || (proxy.kill_switch ? "route-lock" : proxy.proxied ? "route" : "globe");
+  mount(els.proxy, icon(iconName), h("span.label", { text: label }), proxy.country ? h("span.cc", { text: proxy.country }) : null);
 }
 
 function renderToolbar() {
@@ -447,6 +450,9 @@ function renderToolbar() {
 // The address bar keeps at least this width: pinned extensions that leave it
 // less are hidden (they are still in the menu of the puzzle button).
 const OMNIBOX_MIN_WIDTH = 280;
+// Below this width the address bar has no room left for a site's name next
+// to its icons; the toolbar's own buttons give way before it gets there.
+const OMNIBOX_LEAST_WIDTH = 200;
 
 function createPin(id) {
   const node = h("button.icon-btn.ext-pin", { dataset: { extension: id } });
@@ -508,15 +514,49 @@ function renderExtensions() {
   }
 }
 
-// All the pins are shown, then the last ones hidden while the address bar
-// is narrower than its minimum.
-function fitPins() {
-  const pins = Array.from(els.extPins.children);
-  if (els.extPins.hidden || pins.length === 0) return;
-  const cramped = () => els.omnibox.getBoundingClientRect().width < OMNIBOX_MIN_WIDTH;
-  if (!pins.some((pin) => pin.hidden) && !cramped()) return;
+/** Is `node` laid out at all (not hidden, nor inside something hidden)? */
+function shown(node) {
+  return node.getClientRects().length > 0;
+}
+
+function setChipCompact(on) {
+  els.proxy.classList.toggle("compact", on);
+  if (els.proxy.titles) els.proxy.title = els.proxy.titles[on ? "compact" : "full"];
+}
+
+// A narrow window: the toolbar's parts give way, in this order, so that the
+// main menu, the profile button and an address bar with room for a site's
+// name always stay in the window (down to its least width, 480 px).
+//   1. The pinned extensions, the last first, while the address bar is
+//      narrower than 280 px (they stay in the puzzle button's menu).
+//   2. While it is narrower than 200 px: the route chip's words (its
+//      picture stays, and its tooltip names the route), then the home
+//      button (Alt+Home), the puzzle button (Extensions in the main menu),
+//      the downloads button (Downloads in the main menu, Ctrl+J) and the
+//      protection button (Privacy in the main menu). A running download
+//      keeps its button longer than the protection button.
+// Each time, everything is put back first and gives way again from the
+// start, so a wider window gets it all back.
+function fitToolbar() {
+  const pins = els.extPins.hidden ? [] : Array.from(els.extPins.children);
+  const optional = [els.home, els.extensions, els.downloads, els.shield];
+  const width = () => els.omnibox.getBoundingClientRect().width;
+  const folded = optional.filter((node) => node.classList.contains("folded"));
+  const given = folded.length > 0 || els.proxy.classList.contains("compact") || pins.some((pin) => pin.hidden);
+  if (!given && width() >= OMNIBOX_MIN_WIDTH) return;
   for (const pin of pins) pin.hidden = false;
-  for (let index = pins.length - 1; index >= 0 && cramped(); index -= 1) pins[index].hidden = true;
+  setChipCompact(false);
+  for (const node of folded) node.classList.remove("folded");
+
+  for (let index = pins.length - 1; index >= 0 && width() < OMNIBOX_MIN_WIDTH; index -= 1) pins[index].hidden = true;
+  if (width() >= OMNIBOX_LEAST_WIDTH) return;
+  setChipCompact(true);
+  const busy = els.downloads.classList.contains("busy");
+  const order = [els.home, els.extensions, ...(busy ? [els.shield, els.downloads] : [els.downloads, els.shield])];
+  for (const node of order) {
+    if (width() >= OMNIBOX_LEAST_WIDTH) return;
+    if (shown(node)) node.classList.add("folded");
+  }
 }
 
 // ---------------------------------------------------------- bookmarks bar --
@@ -720,14 +760,95 @@ function renderInfobars() {
 
 let toastTimer = 0;
 
+// Room kept between a notice and what it sits next to.
+const TOAST_GAP = 8;
+// A free stretch narrower than this does not take a notice cut short.
+const TOAST_LEAST_WIDTH = 160;
+
+// How long a notice stays, unless the host says: a zoom level is read at a
+// glance, a warning takes longer. A click or a key in the toolbar ends it
+// sooner.
+function toastDuration(toast) {
+  if (toast.duration_ms) return toast.duration_ms;
+  if (toast.text_key === "toast.zoom") return 2000;
+  return toast.kind === "warn" || toast.kind === "danger" ? 4000 : 3000;
+}
+
+function hideToast() {
+  clearTimeout(toastTimer);
+  els.toast.classList.add("hidden");
+}
+
 function showToast(toast) {
   clearTimeout(toastTimer);
   els.toast.className = "toast " + (toast.kind || "info");
   const iconName = { ok: "check", warn: "alert", danger: "alert" }[toast.kind] || "info";
   const text = toast.text_key ? t(toast.text_key, toast.params) : toast.text || "";
-  // One line; what an ellipsis cuts off is in the tooltip.
-  mount(els.toast, icon(iconName), h("span", { text, title: text }));
-  toastTimer = setTimeout(() => els.toast.classList.add("hidden"), toast.duration_ms || 4000);
+  // One line; a long name ends in an ellipsis.
+  mount(els.toast, icon(iconName), h("span", { text }));
+  placeToast();
+  toastTimer = setTimeout(hideToast, toastDuration(toast));
+}
+
+// The free stretches of the toolbar's rows, in the order a notice takes
+// them: the end of the address bar after the address, the end of the
+// bookmarks bar after its last bookmark, the end of the tab strip after the
+// new-tab button.
+function toastSlots() {
+  const slots = [];
+  // Where the address's own text ends (its box fills the address bar).
+  const text = document.createRange();
+  text.selectNodeContents(els.url);
+  const addressEnd = Math.min(text.getBoundingClientRect().right, els.url.getBoundingClientRect().right);
+  const actions = els.omnibox.querySelector(".omnibox-actions").getBoundingClientRect();
+  slots.push({ row: els.omnibox.getBoundingClientRect(), left: addressEnd + TOAST_GAP, right: actions.left - TOAST_GAP });
+  if (shown(els.bookmarks)) {
+    const bar = els.bookmarks.getBoundingClientRect();
+    const list = els.bookmarks.querySelector(".bm-list");
+    const items = Array.from(els.bookmarks.querySelectorAll(".bm-list > .bm-item, .bm-empty")).filter(shown);
+    const after = items.length ? items[items.length - 1].getBoundingClientRect().right : bar.left;
+    const limit = list ? list.getBoundingClientRect().right : bar.right - TOAST_GAP;
+    slots.push({ row: bar, left: after + TOAST_GAP, right: limit - TOAST_GAP });
+  }
+  slots.push({ row: $("#tabstrip").getBoundingClientRect(), left: els.newTab.getBoundingClientRect().right + TOAST_GAP, right: stripEnd() - TOAST_GAP });
+  return slots;
+}
+
+// Where the tab strip's free room ends: at the window buttons, if drawn.
+function stripEnd() {
+  const controls = $("#window-controls");
+  return shown(controls) ? controls.getBoundingClientRect().left : $("#tabstrip").getBoundingClientRect().right;
+}
+
+// A notice never covers the address. It goes, at the end of its row, to the
+// first free stretch wide enough for it; else to the widest one, cut short,
+// if that is wide enough to read; else over the bookmarks bar, or without
+// one over the tabs (ending before the new-tab button).
+function placeToast() {
+  const toast = els.toast;
+  if (toast.classList.contains("hidden")) return;
+  toast.style.maxWidth = "";
+  toast.style.left = "0px";
+  toast.style.top = "0px";
+  let size = toast.getBoundingClientRect();
+  const slots = toastSlots();
+  let slot = slots.find((free) => free.right - free.left >= size.width);
+  if (!slot) {
+    const widest = slots.reduce((best, free) => (free.right - free.left > best.right - best.left ? free : best));
+    if (widest.right - widest.left >= TOAST_LEAST_WIDTH) {
+      slot = widest;
+      toast.style.maxWidth = `${Math.floor(slot.right - slot.left)}px`;
+      size = toast.getBoundingClientRect();
+    } else if (shown(els.bookmarks)) {
+      const row = els.bookmarks.getBoundingClientRect();
+      slot = { row, left: row.left, right: row.right - TOAST_GAP };
+    } else {
+      const row = $("#tabstrip").getBoundingClientRect();
+      slot = { row, left: row.left, right: els.newTab.getBoundingClientRect().left - TOAST_GAP };
+    }
+  }
+  toast.style.left = `${Math.round(Math.max(TOAST_GAP, slot.right - size.width))}px`;
+  toast.style.top = `${Math.round(slot.row.top + (slot.row.height - size.height) / 2)}px`;
 }
 
 // ----------------------------------------------------------------- render --
@@ -783,8 +904,11 @@ function render() {
   renderBookmarks();
   renderFind();
   renderInfobars();
-  // The route chip or a pin may have changed what the address bar has left.
-  fitPins();
+  // The route chip, a pin or a button may have changed what the address
+  // bar has left.
+  fitToolbar();
+  // A new address may have taken the room a notice was in.
+  placeToast();
   reportLayout();
 }
 
@@ -898,10 +1022,17 @@ function wire() {
   window.addEventListener("contextmenu", (event) => {
     if (!event.target.closest("input")) event.preventDefault();
   });
+  // A notice is never in the way of what the user does next: it goes at
+  // the first button pressed or key typed in the toolbar, and when the
+  // address bar takes the focus.
+  window.addEventListener("pointerdown", hideToast, true);
+  window.addEventListener("keydown", hideToast, true);
+  els.omnibox.addEventListener("focus", hideToast);
   new ResizeObserver(() => {
     if (state) revealActiveTab();
-    // A narrower window leaves the address bar less room for pins.
-    fitPins();
+    // A narrower window leaves the address bar less room.
+    fitToolbar();
+    placeToast();
     reportLayout();
   }).observe(els.chrome);
   // A wider or narrower window fits a different number of bookmarks.
@@ -930,13 +1061,16 @@ on("extension_icons", (data) => {
   extensionIconsRev += 1;
   if (!state) return;
   renderExtensions();
-  fitPins();
+  fitToolbar();
 });
 on("toast", showToast);
 // The user changed the theme, the accent or the density.
 on("ui.config", applyUi);
 onThemeChange(reportLayout);
 on("ui.popup", ({ kind }) => {
+  // The host opens a popup (the address bar by Ctrl+L on the page, a menu
+  // by its key): the user has moved on from any notice.
+  hideToast();
   const anchors = {
     omnibox: [els.omnibox, "cover"],
     main_menu: [els.menu, "end"],
@@ -947,13 +1081,15 @@ on("ui.popup", ({ kind }) => {
     profile: [els.profile, "end"],
     zoom: [els.zoom.classList.contains("hidden") ? els.star : els.zoom, "end"],
     site_info: [els.siteInfo, "start"],
-    // Where there is no puzzle button (a private window), under the menu's.
-    extensions_menu: [els.extensions.hidden ? els.menu : els.extensions, "end"],
+    extensions_menu: [els.extensions, "end"],
   };
   const entry = anchors[kind];
   if (!entry) return;
   const data = kind === "omnibox" ? { text: state ? state.nav.display.full : "" } : {};
-  openPopup(kind, entry[0], entry[1], data);
+  // A button that is not there (no puzzle button in a private window, or
+  // one that gave way in a narrow window): under the main menu's button.
+  const anchor = shown(entry[0]) ? entry[0] : els.menu;
+  openPopup(kind, anchor, anchor === els.menu ? "end" : entry[1], data);
 });
 on("find.focus", () => {
   els.findInput.focus();
