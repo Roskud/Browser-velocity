@@ -2121,7 +2121,10 @@ mod tests {
         // the gateway's English sentence.
         let problem = summary.problem_value();
         assert_eq!(problem["code"], "kill_switch");
-        assert_eq!(problem["proxy"], format!("proxy-{}", proxy.port()));
+        // The proxy is named when this request was the one that found it
+        // down; otherwise there is no name, never a sentence.
+        let name = format!("proxy-{}", proxy.port());
+        assert!(problem["proxy"].is_null() || problem["proxy"] == name.as_str());
         assert!(problem.get("message").is_none());
         // The site was not contacted while blocked.
         let requests_while_up = origin.requests().len();
