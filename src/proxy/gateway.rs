@@ -1076,8 +1076,19 @@ async fn handle_plain(
 async fn handle_client(mut client: TcpStream, peer: SocketAddr, context: Arc<Context>) {
     let _ = client.set_nodelay(true);
     if let Some(check) = &context.options.peer_check {
-        // Without both ends of the connection it cannot be identified.
-        let admitted = client.local_addr().is_ok_and(|local| check(peer, local));
+        // Without both ends of the connection it cannot be identified. The
+        // check reads the system's connection table and may list processes:
+        // blocking work, done off the two threads that relay every tab's
+        // connections. A check that fails to run admits nobody.
+        let admitted = match client.local_addr() {
+            Ok(local) => {
+                let check = check.clone();
+                tokio::task::spawn_blocking(move || check(peer, local))
+                    .await
+                    .unwrap_or(false)
+            }
+            Err(_) => false,
+        };
         if !admitted {
             // This proxy is private to Velocity Browser.
             tracing::warn!(%peer, "gateway refused a client that is not this browser");
