@@ -58,7 +58,9 @@ pub fn should_record(url: &str) -> bool {
     use crate::navigation::internal::{classify_origin, OriginKind, UrlFlavor};
     (url.starts_with("http://") || url.starts_with("https://"))
         && url.len() <= 2048
-        // The browser's own pages are https://<protocol>.localhost on Windows.
+        // The browser's own pages used to be https://<protocol>.localhost
+        // on Windows. Nothing is served there any more, and nothing that
+        // claims to be is a page worth remembering.
         && classify_origin(UrlFlavor::HttpsLocalhost, url) == OriginKind::Web
 }
 

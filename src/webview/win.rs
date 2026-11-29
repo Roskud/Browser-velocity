@@ -27,6 +27,7 @@ use windows::{
         System::Com::{CoInitializeEx, IStream, COINIT_APARTMENTTHREADED},
         UI::{
             Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT},
+            Shell::SHCreateMemStream,
             WindowsAndMessaging::{
                 DispatchMessageW, GetClientRect, GetWindowRect, MsgWaitForMultipleObjects,
                 PeekMessageW, PostQuitMessage, SetWindowPos, TranslateMessage, HWND_TOP, MSG,
@@ -162,10 +163,31 @@ pub fn create_environment(
     let (tx, rx) =
         std::sync::mpsc::channel::<std::result::Result<ICoreWebView2Environment, String>>();
     let options = CoreWebView2EnvironmentOptions::default();
+    // The browser's own documents are served under schemes of their own
+    // (see `attach_bundle`). An origin with a scheme and a host, treated as
+    // secure like https; and nobody but a document of the same scheme may
+    // ask for anything under it.
+    let schemes = [
+        crate::navigation::UI_PROTOCOL,
+        crate::navigation::INTERNAL_PROTOCOL,
+    ]
+    .into_iter()
+    .map(|scheme| {
+        let registration = CoreWebView2CustomSchemeRegistration::new(scheme.to_string());
+        // SAFETY: setters on a registration owned by this closure.
+        unsafe {
+            registration.set_treat_as_secure(true);
+            registration.set_has_authority_component(true);
+            registration.set_allowed_origins(vec![format!("{scheme}://*")]);
+        }
+        Some(ICoreWebView2CustomSchemeRegistration::from(registration))
+    })
+    .collect();
     // SAFETY: setters on an options object owned by this function.
     unsafe {
         options.set_additional_browser_arguments(browser_args.to_string());
         options.set_are_browser_extensions_enabled(false);
+        options.set_scheme_registrations(schemes);
     }
     let handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
         move |error_code, environment| {
@@ -202,6 +224,85 @@ pub fn create_environment(
             "the WebView2 Runtime did not start within {} s",
             timeout.as_secs()
         )),
+    }
+}
+
+/// Serves a bundle of the browser's own documents to a WebView, under the
+/// scheme of that bundle.
+///
+/// The schemes are the browser's own (registered with the environment), not
+/// `https://<name>.localhost` as wry would have it: a document under a
+/// scheme of its own is not a web page to anything that is granted "all
+/// websites" - neither to the engine's own features for the web, nor to an
+/// extension - and no network request is ever made for it.
+///
+/// Must be attached before the view is told to load one of these documents.
+pub fn attach_bundle(webview: &WebView, bundle: crate::ui::Bundle) {
+    log_failure("bundle handler", attach_bundle_inner(webview, bundle));
+}
+
+fn attach_bundle_inner(webview: &WebView, bundle: crate::ui::Bundle) -> WinResult<()> {
+    let core = webview.webview();
+    let environment = webview.environment();
+    let prefix = format!("{}://", bundle.protocol());
+    let mut token = 0i64;
+    // SAFETY: registering a filter and an event handler on a live WebView;
+    // the handler only reads the request and answers it.
+    unsafe {
+        core.AddWebResourceRequestedFilter(
+            &HSTRING::from(format!("{prefix}*")),
+            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+        )?;
+        core.add_WebResourceRequested(
+            &WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else { return Ok(()) };
+                let request = args.Request()?;
+                let uri = com_string(|v| request.Uri(v));
+                // Requests of the web are for the other handlers.
+                if !uri
+                    .get(..prefix.len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case(&prefix))
+                {
+                    return Ok(());
+                }
+                let method = com_string(|v| request.Method(v));
+                let fetch_dest = request.Headers().ok().and_then(|headers| {
+                    let name = HSTRING::from("Sec-Fetch-Dest");
+                    let mut present = BOOL::default();
+                    headers.Contains(&name, &mut present).ok()?;
+                    present
+                        .as_bool()
+                        .then(|| com_string(|v| headers.GetHeader(&name, v)))
+                });
+                let asset = crate::ui::serve(bundle, &uri, &method, fetch_dest.as_deref());
+                let mut headers = format!("Content-Type: {}", asset.content_type);
+                for (name, value) in &asset.headers {
+                    headers.push_str("\r\n");
+                    headers.push_str(name);
+                    headers.push_str(": ");
+                    headers.push_str(value);
+                }
+                let body = if asset.body.is_empty() {
+                    None
+                } else {
+                    SHCreateMemStream(Some(&asset.body))
+                };
+                let reason = match asset.status {
+                    200 => "OK",
+                    403 => "Forbidden",
+                    405 => "Method Not Allowed",
+                    _ => "Not Found",
+                };
+                let response = environment.CreateWebResourceResponse(
+                    body.as_ref(),
+                    i32::from(asset.status),
+                    &HSTRING::from(reason),
+                    &HSTRING::from(headers),
+                )?;
+                args.SetResponse(&response)
+            })),
+            &mut token,
+        )
     }
 }
 
@@ -1453,8 +1554,8 @@ fn attach_blocking(webview: &WebView, shared: Rc<ContentShared>, sink: ViewSink)
                 let Some(args) = args else { return Ok(()) };
                 let request = args.Request()?;
                 let url = com_string(|v| request.Uri(v));
-                // wry serves the browser's own pages through this event too;
-                // only web requests are of interest here.
+                // The browser's own pages are served through this event too
+                // (`attach_bundle`); only web requests are of interest here.
                 if !(url.starts_with("http://") || url.starts_with("https://"))
                     || crate::navigation::internal::is_internal_platform_url(shared.flavor, &url)
                 {

@@ -1,11 +1,14 @@
 //! Internal pages and the mapping between the three URL forms they have:
 //!
 //! * the **display URL** shown to the user: `velocity://settings/privacy`
-//! * the **platform URL** actually loaded in the WebView, which depends on how
-//!   wry exposes custom protocols:
-//!   `https://velocity-internal.localhost/pages/settings.html#privacy` on
-//!   Windows and `velocity-internal://localhost/pages/settings.html#privacy`
-//!   elsewhere
+//! * the **platform URL** actually loaded in the WebView:
+//!   `velocity-internal://localhost/pages/settings.html#privacy`. The scheme
+//!   is the browser's own on every platform (on Windows it is registered
+//!   with WebView2 and served by `webview::win::attach_bundle`). Up to
+//!   version 0.1.5 the Windows build used the form wry offers there,
+//!   `https://velocity-internal.localhost/...`; that form is still
+//!   recognised wherever an address is refused for leading to the browser's
+//!   own documents, and is trusted nowhere
 //! * the **asset path** inside the embedded UI bundle: `pages/settings.html`
 //!
 //! The origin check in [`classify_origin`] is the root of the IPC trust
@@ -13,33 +16,26 @@
 
 use serde::Serialize;
 
-/// wry custom-protocol name for internal pages shown inside tabs.
-///
-/// wry maps a custom protocol `name` to `https://name.<host>` on Windows and
-/// intercepts every URL starting with `https://name.`, so a short label such
-/// as `velocity` would hijack real sites like `velocity.example.com`. The
-/// label is deliberately unusual, and [`classify_origin`] only trusts the
-/// exact `.localhost` host.
+/// Scheme of the internal pages shown inside tabs.
 pub const INTERNAL_PROTOCOL: &str = "velocity-internal";
-/// wry custom-protocol name for the trusted browser UI (toolbar, popups).
+/// Scheme of the trusted browser UI (toolbar, popups).
 pub const UI_PROTOCOL: &str = "velocity-ui";
 
-/// How custom-protocol URLs look on the current platform.
+/// How the URLs of the browser's own documents look.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UrlFlavor {
-    /// `https://<protocol>.localhost/...` (WebView2).
+    /// `https://<protocol>.localhost/...`: how wry serves a custom protocol
+    /// on WebView2. Not used by the browser any more - a document on an
+    /// `https` origin is a website to everything that is given access to
+    /// "all websites", an extension included.
     HttpsLocalhost,
-    /// `<protocol>://localhost/...` (WebKit).
+    /// `<protocol>://localhost/...`.
     CustomScheme,
 }
 
 impl UrlFlavor {
     pub const fn current() -> UrlFlavor {
-        if cfg!(windows) {
-            UrlFlavor::HttpsLocalhost
-        } else {
-            UrlFlavor::CustomScheme
-        }
+        UrlFlavor::CustomScheme
     }
 
     /// Origin (no trailing slash) of a custom protocol in this flavor.

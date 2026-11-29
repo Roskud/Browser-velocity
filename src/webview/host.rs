@@ -11,16 +11,19 @@
 //!
 //! Everything WebView2-specific that wry does not expose lives in `win.rs`.
 
+#[cfg(not(windows))]
+use std::borrow::Cow;
 use std::{
-    borrow::Cow,
     cell::{Cell, RefCell},
     path::PathBuf,
     rc::Rc,
 };
 
+#[cfg(not(windows))]
+use wry::http::Response;
 use wry::{
     dpi::{LogicalPosition, LogicalSize},
-    http::{Request, Response},
+    http::Request,
     NewWindowResponse, PageLoadEvent, WebView, WebViewBuilder,
 };
 
@@ -36,7 +39,7 @@ use crate::{
         ipc::MAX_MESSAGE_BYTES,
         url_policy::{decide_navigation, NavContext, NavDecision},
     },
-    ui::{self, Bundle},
+    ui::Bundle,
 };
 
 /// Graphite background painted before a document renders (no white flash).
@@ -201,12 +204,13 @@ fn to_wry_rect(rect: Rect) -> wry::Rect {
     }
 }
 
+#[cfg(not(windows))]
 fn protocol_response(bundle: Bundle, request: &Request<Vec<u8>>) -> Response<Cow<'static, [u8]>> {
     let fetch_dest = request
         .headers()
         .get("sec-fetch-dest")
         .and_then(|value| value.to_str().ok());
-    let asset = ui::serve(
+    let asset = crate::ui::serve(
         bundle,
         &request.uri().to_string(),
         request.method().as_str(),
@@ -233,6 +237,7 @@ enum ViewClass {
     Content,
 }
 
+#[cfg(not(windows))]
 fn with_protocol(builder: WebViewBuilder<'_>, bundle: Bundle) -> WebViewBuilder<'_> {
     builder.with_custom_protocol(bundle.protocol().to_string(), move |_id, request| {
         protocol_response(bundle, &request)
@@ -254,27 +259,27 @@ fn create_view(
     #[cfg(windows)]
     {
         use wry::WebViewBuilderExtWindows;
-        fn common<'a>(
-            builder: WebViewBuilder<'a>,
-            class: ViewClass,
-            private: bool,
-            configure: &impl for<'b> Fn(WebViewBuilder<'b>) -> WebViewBuilder<'b>,
-        ) -> WebViewBuilder<'a> {
-            let builder = builder.with_https_scheme(true);
-            let builder = match class {
-                ViewClass::Ui => with_protocol(builder, Bundle::Ui),
-                ViewClass::Content => with_protocol(builder, Bundle::Internal),
-            };
-            configure(builder).with_incognito(private)
-        }
-        if let Some(environment) = context.environment.clone() {
-            let builder = common(
-                WebViewBuilder::new().with_environment(environment),
-                class,
-                private,
-                &configure,
+        // The browser's own documents are served by a handler of this
+        // module's (`win::attach_bundle`) under their own schemes, not by
+        // wry, which can only offer them as `https://<name>.localhost`.
+        // The view is given no address to load here: its first document is
+        // asked for by the caller, once the handler is in place.
+        let build = |environment| -> Result<WebView> {
+            let builder = WebViewBuilder::new().with_environment(environment);
+            let webview = configure(builder)
+                .with_incognito(private)
+                .build_as_child(parent.window)?;
+            super::win::attach_bundle(
+                &webview,
+                match class {
+                    ViewClass::Ui => Bundle::Ui,
+                    ViewClass::Content => Bundle::Internal,
+                },
             );
-            return Ok(builder.build_as_child(parent.window)?);
+            Ok(webview)
+        };
+        if let Some(environment) = context.environment.clone() {
+            return build(environment);
         }
         std::fs::create_dir_all(&context.data_dir)
             .map_err(|e| HostError::Platform(e.to_string()))?;
@@ -295,13 +300,7 @@ fn create_view(
             ) {
                 Ok(environment) => {
                     context.environment = Some(environment.clone());
-                    let builder = common(
-                        WebViewBuilder::new().with_environment(environment),
-                        class,
-                        private,
-                        &configure,
-                    );
-                    return Ok(builder.build_as_child(parent.window)?);
+                    return build(environment);
                 }
                 Err(err) => {
                     tracing::warn!(attempt, %err, context = %context.name, "WebView2 environment not ready");
@@ -380,8 +379,10 @@ pub fn create_ui_view(
     let flavor = spec.flavor;
     let webview = create_view(parent, context, ViewClass::Ui, false, |builder| {
         let ipc_sink = sink.clone();
+        // On Windows the document is asked for below, once it can be served.
+        #[cfg(not(windows))]
+        let builder = builder.with_url(url.clone());
         let builder = builder
-            .with_url(url.clone())
             .with_bounds(to_wry_rect(spec.bounds))
             .with_visible(spec.visible)
             .with_focused(false)
@@ -416,7 +417,12 @@ pub fn create_ui_view(
         webview,
     };
     #[cfg(windows)]
-    super::win::attach_ui(&view.webview, sink);
+    {
+        super::win::attach_ui(&view.webview, sink);
+        if let Err(err) = view.webview.load_url(&url) {
+            tracing::error!(%err, "the UI document could not be loaded");
+        }
+    }
     Ok(view)
 }
 
@@ -784,6 +790,9 @@ pub fn create_content_view(
                 .with_hotkeys_zoom(true)
                 .with_back_forward_navigation_gestures(true)
                 .with_general_autofill_enabled(spec.settings.general_autofill);
+            // On Windows the first address is loaded below, once every
+            // handler of the view is in place.
+            #[cfg(not(windows))]
             if let Some(url) = &spec.url {
                 builder = builder.with_url(url.clone());
             }
@@ -875,6 +884,12 @@ pub fn create_content_view(
 
     #[cfg(windows)]
     let win = super::win::attach_content(&webview, shared.clone(), sink, &spec.settings);
+    #[cfg(windows)]
+    if let Some(url) = &spec.url {
+        if let Err(err) = webview.load_url(url) {
+            tracing::warn!(%err, "the first navigation of a view failed to start");
+        }
+    }
 
     Ok(ContentView {
         id: spec.id,
