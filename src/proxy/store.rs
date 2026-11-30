@@ -199,14 +199,18 @@ pub fn insert(conn: &Connection, vault: &dyn SecretVault, draft: &ProxyDraft) ->
 
 /// Updates a proxy. Returns false if it does not exist.
 pub fn update(
-    conn: &Connection,
+    conn: &mut Connection,
     vault: &dyn SecretVault,
     id: i64,
     draft: &ProxyDraft,
 ) -> Result<bool> {
     let secret = protect(vault, &draft.password)?;
     let username = (!draft.username.is_empty()).then_some(&draft.username);
-    let changed = conn
+    // Both statements commit together: a crash between them must never
+    // leave the row's columns changed with its secret stale, or the other
+    // way around.
+    let tx = conn.transaction()?;
+    let changed = tx
         .prepare_cached(
             "UPDATE proxies SET name = ?2, scheme = ?3, host = ?4, port = ?5, username = ?6,
                                 group_name = ?7, favorite = ?8, notes = ?9, updated_at = ?10
@@ -233,19 +237,20 @@ pub fn update(
             // the name. (The secret of a VLESS profile is its link, which
             // has no user name beside it.)
             if username.is_none() && draft.kind != ProxyKind::Vless {
-                conn.execute("UPDATE proxies SET secret = NULL WHERE id = ?1", [id])?;
+                tx.execute("UPDATE proxies SET secret = NULL WHERE id = ?1", [id])?;
             }
         }
         PasswordChange::Clear => {
-            conn.execute("UPDATE proxies SET secret = NULL WHERE id = ?1", [id])?;
+            tx.execute("UPDATE proxies SET secret = NULL WHERE id = ?1", [id])?;
         }
         PasswordChange::Set(_) => {
-            conn.execute(
+            tx.execute(
                 "UPDATE proxies SET secret = ?2 WHERE id = ?1",
                 params![id, secret],
             )?;
         }
     }
+    tx.commit()?;
     Ok(true)
 }
 
@@ -317,12 +322,20 @@ pub fn move_to(conn: &mut Connection, id: i64, index: usize) -> Result<()> {
     let Some(from) = ids.iter().position(|candidate| *candidate == id) else {
         return Ok(());
     };
+    let to = index.min(ids.len() - 1);
+    if to == from {
+        return Ok(());
+    }
     ids.remove(from);
-    ids.insert(index.min(ids.len()), id);
+    ids.insert(to, id);
+    // Splicing one id into a new slot only changes the position of the
+    // rows strictly between where it was and where it landed, not the
+    // whole table - which matters once there are many thousands of rows.
+    let (lo, hi) = (from.min(to), from.max(to));
     {
         let mut stmt = tx.prepare("UPDATE proxies SET position = ?2 WHERE id = ?1")?;
-        for (position, id) in ids.iter().enumerate() {
-            stmt.execute(params![id, position as i64 + 1])?;
+        for (offset, moved_id) in ids[lo..=hi].iter().enumerate() {
+            stmt.execute(params![moved_id, (lo + offset) as i64 + 1])?;
         }
     }
     tx.commit()?;
@@ -769,12 +782,20 @@ pub fn move_rule(conn: &mut Connection, id: i64, index: usize) -> Result<()> {
     let Some(from) = ids.iter().position(|candidate| *candidate == id) else {
         return Ok(());
     };
+    let to = index.min(ids.len() - 1);
+    if to == from {
+        return Ok(());
+    }
     ids.remove(from);
-    ids.insert(index.min(ids.len()), id);
+    ids.insert(to, id);
+    // Splicing one id into a new slot only changes the position of the
+    // rows strictly between where it was and where it landed, not the
+    // whole table - which matters once there are many thousands of rows.
+    let (lo, hi) = (from.min(to), from.max(to));
     {
         let mut stmt = tx.prepare("UPDATE proxy_rules SET position = ?2 WHERE id = ?1")?;
-        for (position, id) in ids.iter().enumerate() {
-            stmt.execute(params![id, position as i64 + 1])?;
+        for (offset, moved_id) in ids[lo..=hi].iter().enumerate() {
+            stmt.execute(params![moved_id, (lo + offset) as i64 + 1])?;
         }
     }
     tx.commit()?;
@@ -950,6 +971,44 @@ mod tests {
     }
 
     #[test]
+    fn find_identity_matches_the_same_kind_host_port_and_username_only() {
+        let conn = db();
+        let vault = MemoryVault::new();
+        let a = insert(
+            &conn,
+            &vault,
+            &draft("a.example", 1080, "alice", Some("pw")),
+        )
+        .unwrap();
+        insert(&conn, &vault, &draft("b.example", 1080, "", None)).unwrap();
+
+        assert_eq!(
+            find_identity(&conn, ProxyKind::Socks5, "a.example", 1080, "alice").unwrap(),
+            Some(a)
+        );
+        // Any one field different from the stored identity: no match.
+        assert_eq!(
+            find_identity(&conn, ProxyKind::Http, "a.example", 1080, "alice").unwrap(),
+            None
+        );
+        assert_eq!(
+            find_identity(&conn, ProxyKind::Socks5, "a.example", 1081, "alice").unwrap(),
+            None
+        );
+        assert_eq!(
+            find_identity(&conn, ProxyKind::Socks5, "a.example", 1080, "bob").unwrap(),
+            None
+        );
+        // An empty username is stored as NULL, not "" - the lookup's own
+        // COALESCE must still treat them as the same identity.
+        assert!(
+            find_identity(&conn, ProxyKind::Socks5, "b.example", 1080, "")
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
     fn password_is_not_stored_in_readable_form() {
         let conn = db();
         let vault = MemoryVault::new();
@@ -989,7 +1048,7 @@ mod tests {
 
     #[test]
     fn update_keeps_clears_and_replaces_the_password() {
-        let conn = db();
+        let mut conn = db();
         let vault = MemoryVault::new();
         let id = insert(
             &conn,
@@ -1009,14 +1068,14 @@ mod tests {
         // Keep: editing other fields leaves the password alone.
         let mut keep = draft("renamed.example", 1085, "alice", None);
         keep.name = "Renamed".into();
-        assert!(update(&conn, &vault, id, &keep).unwrap());
+        assert!(update(&mut conn, &vault, id, &keep).unwrap());
         assert_eq!(password(&conn).as_deref(), Some("one"));
         let profile = get(&conn, id).unwrap().unwrap();
         assert_eq!((profile.name.as_str(), profile.port), ("Renamed", 1085));
 
         // Set.
         assert!(update(
-            &conn,
+            &mut conn,
             &vault,
             id,
             &draft("renamed.example", 1085, "alice", Some("two"))
@@ -1026,7 +1085,7 @@ mod tests {
 
         // Clear.
         assert!(update(
-            &conn,
+            &mut conn,
             &vault,
             id,
             &draft("renamed.example", 1085, "alice", Some(""))
@@ -1037,17 +1096,23 @@ mod tests {
 
         // Removing the user name removes the password with it.
         assert!(update(
-            &conn,
+            &mut conn,
             &vault,
             id,
             &draft("renamed.example", 1085, "alice", Some("three"))
         )
         .unwrap());
-        assert!(update(&conn, &vault, id, &draft("renamed.example", 1085, "", None)).unwrap());
+        assert!(update(
+            &mut conn,
+            &vault,
+            id,
+            &draft("renamed.example", 1085, "", None)
+        )
+        .unwrap());
         assert!(!get(&conn, id).unwrap().unwrap().has_password);
         assert_eq!(password(&conn), None);
 
-        assert!(!update(&conn, &vault, 999, &keep).unwrap());
+        assert!(!update(&mut conn, &vault, 999, &keep).unwrap());
     }
 
     #[test]
@@ -1519,7 +1584,7 @@ mod tests {
             favorite: true,
             notes: "mine".into(),
         };
-        assert!(update(&conn, &vault, id, &edited).unwrap());
+        assert!(update(&mut conn, &vault, id, &edited).unwrap());
         let profile = get(&conn, id).unwrap().unwrap();
         assert_eq!(
             (profile.name.as_str(), profile.group.as_str()),

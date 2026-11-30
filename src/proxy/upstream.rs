@@ -1058,6 +1058,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn connect_first_moves_on_from_a_dead_address_to_a_live_one() {
+        let dead = testkit::closed_port().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live = listener.local_addr().unwrap().port();
+        let accepted = tokio::spawn(async move { listener.accept().await });
+
+        let stream = connect_first(vec![
+            SocketAddr::from(([127, 0, 0, 1], dead)),
+            SocketAddr::from(([127, 0, 0, 1], live)),
+        ])
+        .await
+        .unwrap();
+        assert_eq!(stream.peer_addr().unwrap().port(), live);
+        accepted.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn connect_first_tries_every_address_before_giving_up() {
+        let dead = [
+            testkit::closed_port().await,
+            testkit::closed_port().await,
+            testkit::closed_port().await,
+        ];
+        let err = connect_first(
+            dead.iter()
+                .map(|&p| SocketAddr::from(([127, 0, 0, 1], p)))
+                .collect(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
+    }
+
+    #[tokio::test]
+    async fn connect_first_wins_with_whichever_address_answers_first() {
+        // The live address is the last one tried: a regression that
+        // returns as soon as the first attempt is merely spawned, rather
+        // than racing every attempt in flight, would miss it.
+        let dead = [testkit::closed_port().await, testkit::closed_port().await];
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live = listener.local_addr().unwrap().port();
+        let accepted = tokio::spawn(async move { listener.accept().await });
+
+        let mut addrs: Vec<SocketAddr> = dead
+            .iter()
+            .map(|&p| SocketAddr::from(([127, 0, 0, 1], p)))
+            .collect();
+        addrs.push(SocketAddr::from(([127, 0, 0, 1], live)));
+        let stream = tokio::time::timeout(Duration::from_secs(5), connect_first(addrs))
+            .await
+            .expect("should not need the full stagger budget to find the live address")
+            .unwrap();
+        assert_eq!(stream.peer_addr().unwrap().port(), live);
+        accepted.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
     async fn http_connect_tunnel() {
         let echo = testkit::echo_server().await;
         let proxy = MockProxy::http(ProxyBehavior::default()).await;

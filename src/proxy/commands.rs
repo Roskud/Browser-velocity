@@ -80,6 +80,19 @@ fn invalid(code: &str, message: impl std::fmt::Display) -> CmdError {
     CmdError::new(code, message.to_string())
 }
 
+/// What `proxy.explain` is asked about, out of a pasted URL as well as a
+/// bare host. A bare host passes through as typed, case included:
+/// `ProxyService::explain` normalizes (and lower-cases) whatever comes out
+/// of this before matching or showing it, so there is no need to repeat
+/// that here.
+fn explain_host(raw: &str) -> String {
+    let raw = raw.trim();
+    match url::Url::parse(raw) {
+        Ok(url) => url.host_str().unwrap_or("").to_string(),
+        Err(_) => raw.to_string(),
+    }
+}
+
 /// An export with passwords that waits for the user's confirmation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingExport {
@@ -404,6 +417,25 @@ pub fn handle(
                             ));
                         }
                         _ => {}
+                    }
+                    // Retargeting a save onto another proxy's exact identity
+                    // is refused here just as it is when adding one - unless
+                    // what it now matches is the row being saved itself.
+                    if draft.kind != ProxyKind::Vless {
+                        if let Some(existing) = store::find_identity(
+                            conn,
+                            draft.kind,
+                            &draft.host,
+                            draft.port,
+                            &draft.username,
+                        )? {
+                            if existing != id {
+                                return Err(CmdError::new(
+                                    "duplicate",
+                                    format!("this proxy is already in the list (#{existing})"),
+                                ));
+                            }
+                        }
                     }
                     if store::update(conn, vault, id, &draft)? {
                         Ok(json!({ "id": id }))
@@ -905,11 +937,7 @@ pub fn handle(
                 host: String,
             }
             let explain = parse!(Explain);
-            // Accept a pasted URL as well as a bare host.
-            let host = match url::Url::parse(explain.host.trim()) {
-                Ok(url) => url.host_str().unwrap_or("").to_string(),
-                Err(_) => explain.host.trim().to_string(),
-            };
+            let host = explain_host(&explain.host);
             if host.is_empty() || host.len() > 255 {
                 return Some(Err(CmdError::invalid("enter a host name")));
             }
@@ -928,5 +956,116 @@ pub fn handle(
             "unknown_command",
             format!("no handler for '{command}'"),
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proxy::{
+        import::Rejected,
+        model::{PasswordChange, ProxyDraft},
+    };
+
+    #[test]
+    fn explain_host_takes_the_host_out_of_a_pasted_url() {
+        assert_eq!(explain_host(" example.com "), "example.com");
+        assert_eq!(explain_host("https://example.com/watch?v=1"), "example.com");
+        assert_eq!(explain_host("https://example.com:8443/"), "example.com");
+    }
+
+    #[test]
+    fn explain_host_keeps_a_bare_host_as_typed_when_it_is_not_a_url() {
+        // No scheme for url::Url to parse, so it passes through verbatim;
+        // ProxyService::explain is what lower-cases it before matching.
+        assert_eq!(explain_host("YouTube.com"), "YouTube.com");
+    }
+
+    #[test]
+    fn explain_host_rejects_nothing_itself_leaving_that_to_the_caller() {
+        // Empty and over-long inputs are turned down by the caller
+        // (`host.is_empty() || host.len() > 255`), not by this function.
+        assert_eq!(explain_host("   "), "");
+    }
+
+    fn draft(host: &str, has_password: bool) -> ProxyDraft {
+        ProxyDraft {
+            name: String::new(),
+            kind: ProxyKind::Http,
+            host: host.into(),
+            port: 8080,
+            username: "alice".into(),
+            password: if has_password {
+                PasswordChange::Set(Secret::new("pw"))
+            } else {
+                PasswordChange::Keep
+            },
+            group: String::new(),
+            favorite: false,
+            notes: String::new(),
+        }
+    }
+
+    #[test]
+    fn import_summary_caps_the_rejected_list_and_samples_the_accepted_ones() {
+        let report = ImportReport {
+            accepted: (0..10)
+                .map(|i| draft(&format!("h{i}.example"), i % 2 == 0))
+                .collect(),
+            rejected: (1..=60)
+                .map(|line| Rejected {
+                    line,
+                    code: "bad_line",
+                    message: format!("line {line} is not a proxy"),
+                })
+                .collect(),
+            duplicates: 3,
+            truncated: 1,
+        };
+
+        let summary = import_summary(&report);
+        assert_eq!(summary["accepted"], json!(10));
+        assert_eq!(summary["duplicates"], json!(3));
+        assert_eq!(summary["truncated"], json!(1));
+        assert_eq!(summary["rejected_count"], json!(60));
+        // Enough to show what is wrong without flooding the page: capped
+        // well below the real count of 60.
+        assert_eq!(summary["rejected"].as_array().unwrap().len(), 50);
+        let sample = summary["sample"].as_array().unwrap();
+        assert_eq!(sample.len(), 5);
+        assert_eq!(sample[0]["host"], json!("h0.example"));
+        assert_eq!(sample[0]["has_password"], json!(true));
+        assert_eq!(sample[1]["has_password"], json!(false));
+    }
+
+    #[test]
+    fn import_summary_with_nothing_rejected_or_accepted() {
+        let report = ImportReport::default();
+        let summary = import_summary(&report);
+        assert_eq!(summary["accepted"], json!(0));
+        assert_eq!(summary["rejected_count"], json!(0));
+        assert!(summary["rejected"].as_array().unwrap().is_empty());
+        assert!(summary["sample"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn keys_preview_counts_every_line_even_ones_that_are_not_a_key_at_all() {
+        let preview = keys_preview("vless://not-a-real-key\nftp://also-not-one\n", false);
+        assert_eq!(preview["subscription"], json!(false));
+        assert_eq!(preview["total"], json!(2));
+        assert_eq!(preview["usable"], json!(0));
+        assert_eq!(preview["needs_consent"], json!(0));
+        let list = preview["keys"].as_array().unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0]["ok"], json!(false));
+        assert_eq!(list[0]["line"], json!(1));
+        assert_eq!(list[1]["line"], json!(2));
+    }
+
+    #[test]
+    fn keys_preview_of_empty_text_holds_no_key() {
+        let preview = keys_preview("", false);
+        assert_eq!(preview["total"], json!(0));
+        assert!(preview["keys"].as_array().unwrap().is_empty());
     }
 }
