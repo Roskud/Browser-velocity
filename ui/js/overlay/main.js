@@ -5,7 +5,7 @@
 // the host then places the WebView under its anchor and reveals it.
 
 import { call, send, on } from "../lib/bridge.js";
-import { h, icon, mount, favicon, debounce } from "../lib/dom.js";
+import { h, icon, mount, favicon } from "../lib/dom.js";
 import { t, tn, has, localize, lang } from "../lib/i18n.js";
 import { formatBytes, formatMs, relativeTime } from "../lib/format.js";
 import { applyUi } from "../lib/appearance.js";
@@ -59,6 +59,8 @@ function reportSize() {
   popup.style.maxHeight = limits.max_height + "px";
   popup.style.width = current.fill ? Math.min(Math.ceil(limits.anchor_width), maxWidth) + "px" : "";
   const rect = popup.getBoundingClientRect();
+  // What was measured, for popups that report again only on a change.
+  current.measured = `${Math.ceil(rect.width)}x${Math.ceil(rect.height)}`;
   send("overlay.resize", {
     width: Math.max(1, Math.min(Math.ceil(rect.width), maxWidth)),
     height: Math.max(1, Math.min(Math.ceil(rect.height), limits.max_height)),
@@ -749,9 +751,16 @@ const views = {
     // when its file cannot be opened: kept while progress redraws the list.
     let asking = null;
     const notes = new Map();
+    // The popup's size is told to the host only when it changes: progress
+    // alone changes no size, and every report moves the popup's window.
+    const reportIfChanged = () => {
+      if (!current) return;
+      const rect = popup.getBoundingClientRect();
+      if (`${Math.ceil(rect.width)}x${Math.ceil(rect.height)}` !== current.measured) reportSize();
+    };
     const redraw = () => {
       draw();
-      reportSize();
+      reportIfChanged();
     };
     const failed = (item) => (error) => {
       notes.set(item.id, t(error && error.code === "file_missing" ? "downloads.file_missing" : "downloads.open_failed"));
@@ -794,6 +803,23 @@ const views = {
     };
     const button = (glyph, title, onclick, action) =>
       h("button.icon-btn", { title, attrs: { "aria-label": title, "data-action": action || null }, onclick }, icon(glyph));
+    const lineOf = (item) => {
+      // The warning comes first, so a narrow popup cuts the size and the
+      // time rather than the warning.
+      if (item.state === "completed" && item.danger === "executable") {
+        const warning = t("dl.executable");
+        return [
+          warning.charAt(0).toLocaleUpperCase(lang) + warning.slice(1),
+          item.total_bytes > 0 ? formatBytes(item.total_bytes) : "",
+          relativeTime(item.ended_at || item.started_at),
+        ]
+          .filter(Boolean)
+          .join(" · ");
+      }
+      return stateLine(item);
+    };
+    const percentOf = (item) =>
+      item.total_bytes > 0 ? Math.min(100, Math.round((Math.max(0, item.received_bytes) / item.total_bytes) * 100)) : 0;
     const row = (item) => {
       const name = item.path.split(/[\\/]/).pop() || item.path;
       const running = item.state === "in_progress";
@@ -808,19 +834,8 @@ const views = {
       // Only a finished file that can run programs carries a warning sign,
       // and says so.
       const risky = done && item.danger === "executable";
-      // The warning comes first, so a narrow popup cuts the size and the
-      // time rather than the warning.
-      const warning = t("dl.executable");
-      const line = risky
-        ? [
-            warning.charAt(0).toLocaleUpperCase(lang) + warning.slice(1),
-            item.total_bytes > 0 ? formatBytes(item.total_bytes) : "",
-            relativeTime(item.ended_at || item.started_at),
-          ]
-            .filter(Boolean)
-            .join(" · ")
-        : stateLine(item);
-      const percent = known ? Math.min(100, Math.round((Math.max(0, item.received_bytes) / item.total_bytes) * 100)) : 0;
+      const line = lineOf(item);
+      const percent = percentOf(item);
       const node = h(
         "div.dl-item",
         { class: item.state, dataset: { id: item.id } },
@@ -873,14 +888,89 @@ const views = {
         ),
       ];
     };
+    // Rows by download, with what they were made from: progress updates a
+    // row in place, so a button under the pointer or with the keyboard
+    // focus is not replaced between a press and its release.
+    const rows = new Map();
+    const shapeOf = (item) =>
+      [item.state, item.path, item.danger, item.total_bytes > 0, asking === item.id, notes.get(item.id) || ""].join("|");
+    const update = (node, item) => {
+      const element = Array.isArray(node) ? node[0] : node;
+      const bar = element.querySelector(".dl-bar");
+      if (bar) {
+        bar.firstChild.style.width = percentOf(item) + "%";
+        bar.classList.toggle("indeterminate", item.state === "in_progress" && !(item.total_bytes > 0 && item.received_bytes > 0));
+      }
+      const sub = element.querySelector(".sub");
+      const text = notes.get(item.id) || lineOf(item);
+      if (sub && sub.textContent !== text) {
+        sub.textContent = text;
+        sub.title = text;
+      }
+    };
+    let shown = "";
     const draw = () => {
-      mount(list, items.length ? items.map(row) : h("div.empty", { text: t("downloads.empty") }));
+      if (!items.length) {
+        rows.clear();
+        shown = "";
+        mount(list, h("div.empty", { text: t("downloads.empty") }));
+        return;
+      }
+      const nodes = items.map((item) => {
+        const shape = shapeOf(item);
+        const known = rows.get(item.id);
+        if (known && known.shape === shape) {
+          update(known.node, item);
+          return known.node;
+        }
+        const node = row(item);
+        rows.set(item.id, { shape, node });
+        return node;
+      });
+      const order = items.map((item) => `${item.id}:${rows.get(item.id).shape}`).join(",");
+      if (order === shown) return;
+      shown = order;
+      mount(list, nodes);
+      for (const id of rows.keys()) if (!items.some((item) => item.id === id)) rows.delete(id);
     };
+    // Every running download reports its progress several times a second,
+    // each on its own clock: the list is asked for at most every
+    // REFRESH_GAP (a debounce that waits for quiet would wait for ever while
+    // two downloads run), one request at a time, and only the answer to the
+    // latest is drawn.
+    const REFRESH_GAP = 300;
+    let loading = false;
+    let again = false;
+    let lastLoad = 0;
+    let timer = 0;
     const refresh = async () => {
-      items = await call("downloads.list", { limit: 8 });
-      redraw();
+      loading = true;
+      lastLoad = Date.now();
+      try {
+        const answer = await call("downloads.list", { limit: 8 });
+        if (current !== mine) return;
+        items = answer;
+        redraw();
+      } catch {
+        // The next change asks again.
+      } finally {
+        loading = false;
+        if (again && current === mine) {
+          again = false;
+          requestRefresh();
+        }
+      }
     };
-    current.cleanup.push(on("downloads.changed", debounce(refresh, 150)));
+    const requestRefresh = () => {
+      if (loading) {
+        again = true;
+        return;
+      }
+      clearTimeout(timer);
+      timer = setTimeout(refresh, Math.max(0, lastLoad + REFRESH_GAP - Date.now()));
+    };
+    current.cleanup.push(on("downloads.changed", requestRefresh));
+    current.cleanup.push(() => clearTimeout(timer));
     items = await call("downloads.list", { limit: 8 });
     draw();
     return h(

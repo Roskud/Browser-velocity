@@ -674,13 +674,21 @@ test("downloads popup takes a failed or cancelled download off the list", async 
   // In line with the other rows' last buttons.
   const rights = await page.locator(".dl-item .icon-btn:last-child").evaluateAll((nodes) => nodes.map((node) => Math.round(node.getBoundingClientRect().right)));
   expect(new Set(rights).size).toBe(1);
-  // Taken off at once, and the popup is resized; it stays open.
-  const sizes = await page.evaluate(() => window.__mock.count("overlay.resize"));
+  // Taken off at once; the host knows the popup's size (told again if it
+  // changed); it stays open.
   await remove.click();
   expect(await page.evaluate(() => window.__mock.last("downloads.remove"))).toEqual({ id: 3 });
   await expect(rows).toHaveCount(6);
   await expect(page.locator('.dl-item[data-id="3"]')).toHaveCount(0);
-  await expect.poll(() => page.evaluate(() => window.__mock.count("overlay.resize"))).toBeGreaterThan(sizes);
+  await expect
+    .poll(() =>
+      page.evaluate(() => {
+        const rect = document.querySelector(".popup").getBoundingClientRect();
+        const told = window.__mock.last("overlay.resize");
+        return told.height === Math.ceil(rect.height) && told.width === Math.ceil(rect.width);
+      })
+    )
+    .toBe(true);
   expect(await page.evaluate(() => window.__mock.count("overlay.close"))).toBe(0);
   // A failure is said in the row, in words of the interface.
   await page.evaluate(() => (window.__mock.fixtures["downloads.remove"] = { __error: { code: "invalid_argument", message: "the download is still running" } }));
@@ -1555,5 +1563,62 @@ test("what an extension calls itself is text in its menus, and only a data: pict
   await expect(page.locator(".menu-title")).toHaveText(hostile);
   expect(await page.evaluate(() => window.__pwned)).toBeUndefined();
   expect(await page.locator("img[src='x'], img[src^='https:']").count()).toBe(0);
+  expect(errors).toEqual([]);
+});
+
+test("downloads popup updates a running download in place: a press on its button survives the progress", async ({ page }) => {
+  const running = (received) => [
+    { id: 1, url: "https://example.com/big.iso", path: "C:\\Users\\me\\Downloads\\big.iso", mime: "", total_bytes: 1048576, received_bytes: received, state: "in_progress", danger: "safe", error: null, started_at: 1, ended_at: null },
+  ];
+  const errors = await openPopup(page, "downloads", {}, { "downloads.list": running(262144) });
+  const row = page.locator(".dl-item").first();
+  await expect(row.locator(".dl-bar span")).toHaveAttribute("style", /width: 25%/);
+  const resizes = await page.evaluate(() => window.__mock.count("overlay.resize"));
+  await page.evaluate(() => {
+    window.__pause = document.querySelector('.dl-item [aria-label="Pause"]');
+  });
+  // The pointer goes down on Pause; progress comes before it goes up.
+  const pause = row.getByRole("button", { name: "Pause" });
+  const box = await pause.boundingBox();
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await page.mouse.down();
+  await page.evaluate((list) => {
+    window.__mock.fixtures["downloads.list"] = list;
+    window.__mock.emit("downloads.changed", null);
+  }, running(524288));
+  await expect(row.locator(".dl-bar span")).toHaveAttribute("style", /width: 50%/);
+  await expect(row.locator(".sub")).toHaveText("512\u00a0KB of 1\u00a0MB");
+  // The same button, still in the page, takes the click.
+  expect(await page.evaluate(() => window.__pause.isConnected && window.__pause === document.querySelector('.dl-item [aria-label="Pause"]'))).toBe(true);
+  await page.mouse.up();
+  expect(await page.evaluate(() => window.__mock.last("downloads.pause"))).toEqual({ id: 1 });
+  // Progress alone changes no size: the host is not told again.
+  expect(await page.evaluate(() => window.__mock.count("overlay.resize"))).toBe(resizes);
+  expect(errors).toEqual([]);
+});
+
+test("downloads popup keeps up with two downloads that report all the time", async ({ page }) => {
+  const errors = await openPopup(page, "downloads", {}, { "downloads.list": [] });
+  const before = await page.evaluate(() => window.__mock.count("downloads.list"));
+  // Two downloads, each reporting four times a second on its own clock,
+  // for two seconds: there is never a quiet moment.
+  await page.evaluate(async () => {
+    let received = 0;
+    const list = () => [
+      { id: 1, url: "https://example.com/a.iso", path: "C:\\a.iso", mime: "", total_bytes: 100000000, received_bytes: (received += 1000000), state: "in_progress", danger: "safe", error: null, started_at: 1, ended_at: null },
+      { id: 2, url: "https://example.com/b.iso", path: "C:\\b.iso", mime: "", total_bytes: 100000000, received_bytes: received, state: "in_progress", danger: "safe", error: null, started_at: 1, ended_at: null },
+    ];
+    const end = Date.now() + 2000;
+    while (Date.now() < end) {
+      window.__mock.fixtures["downloads.list"] = list();
+      window.__mock.emit("downloads.changed", null);
+      await new Promise((resolve) => setTimeout(resolve, 125));
+    }
+  });
+  const asked = (await page.evaluate(() => window.__mock.count("downloads.list"))) - before;
+  // About every 300 ms, not once per report and not never.
+  expect(asked).toBeGreaterThanOrEqual(4);
+  expect(asked).toBeLessThanOrEqual(9);
+  await expect(page.locator(".dl-item")).toHaveCount(2);
   expect(errors).toEqual([]);
 });
