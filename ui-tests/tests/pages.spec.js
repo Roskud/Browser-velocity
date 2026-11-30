@@ -287,6 +287,35 @@ test("settings: without other browsers the import says so, in Russian too", asyn
   expect(errors).toEqual([]);
 });
 
+test("bookmarks: file import opens a chooser and sends the selected HTML", async ({ page }) => {
+  const errors = await open(page, "bookmarks", {
+    "bookmarks.import": { bookmarks: 2, folders: 1, skipped: 0 },
+  });
+  await page.locator('[data-action="more"]').click();
+  const chooserPromise = page.waitForEvent("filechooser");
+  await page.getByRole("menuitem", { name: "Import bookmarks…" }).click();
+  const chooser = await chooserPromise;
+  await chooser.setFiles({
+    name: "bookmarks.html",
+    mimeType: "text/html",
+    buffer: Buffer.from('<!DOCTYPE NETSCAPE-Bookmark-file-1><A HREF="https://example.com/">Example</A>'),
+  });
+  await expect.poll(() => count(page, "bookmarks.import")).toBe(1);
+  expect(await last(page, "bookmarks.import")).toMatchObject({ html: expect.stringContaining("https://example.com/") });
+  expect(errors).toEqual([]);
+});
+
+test("bookmarks: export creates a named HTML download", async ({ page }) => {
+  const errors = await open(page, "bookmarks");
+  await page.locator('[data-action="more"]').click();
+  const downloadPromise = page.waitForEvent("download");
+  await page.getByRole("menuitem", { name: "Export bookmarks…" }).click();
+  const download = await downloadPromise;
+  expect(download.suggestedFilename()).toBe("velocity-bookmarks.html");
+  expect(await count(page, "bookmarks.export")).toBe(1);
+  expect(errors).toEqual([]);
+});
+
 test("bookmarks: importing from another browser is offered", async ({ page }) => {
   const errors = await open(page, "bookmarks");
   // Import and export wait behind "more"; the title keeps its room.
