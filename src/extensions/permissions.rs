@@ -47,8 +47,15 @@ pub struct Assessment {
     pub warnings: Vec<&'static str>,
     /// Permissions that need no warning, or that are not known here.
     pub other: Vec<String>,
-    /// What it may ask for while running, as the manifest lists it.
+    /// Named permissions it may ask for while running, as the manifest
+    /// lists them - host permissions it may ask for later are judged the
+    /// same way the ones it already has are, in `optional_sites` and
+    /// `optional_files`, rather than left to the page to tell a plain
+    /// `*.example.com` from a `*.co.uk` on its own.
     pub optional: Vec<String>,
+    pub optional_sites: SiteAccess,
+    /// It can also, later, ask to read local files opened in the browser.
+    pub optional_files: bool,
     /// A manifest of version 2: current engines may refuse to run it.
     pub old_manifest: bool,
     /// It wants to replace pages of the browser, which this browser does
@@ -188,6 +195,34 @@ const MULTI_LABEL_PUBLIC_SUFFIXES: &[&str] = &[
 /// access to many sites, which the count says.
 pub const MAX_LISTED_HOSTS: usize = 200;
 
+/// What `patterns` (an extension's own host permissions, asked for now or
+/// optionally later - the same judgement either way) reach: every site, the
+/// hosts named, or none - and whether local files are among them.
+fn classify_hosts(patterns: &[String]) -> (SiteAccess, bool) {
+    let mut all_sites = false;
+    let mut files = false;
+    let mut hosts: Vec<String> = Vec::new();
+    for pattern in patterns {
+        match read_pattern(pattern) {
+            Pattern::AllSites => all_sites = true,
+            Pattern::Files => files = true,
+            Pattern::Host(host) => hosts.push(host),
+            Pattern::Other => {}
+        }
+    }
+    hosts.sort();
+    hosts.dedup();
+    hosts.truncate(MAX_LISTED_HOSTS);
+    let sites = if all_sites {
+        SiteAccess::All
+    } else if hosts.is_empty() {
+        SiteAccess::None
+    } else {
+        SiteAccess::Listed(hosts)
+    };
+    (sites, files)
+}
+
 /// Weighs a manifest.
 pub fn assess(manifest: &Manifest) -> Assessment {
     let mut blockers = Vec::new();
@@ -214,27 +249,8 @@ pub fn assess(manifest: &Manifest) -> Assessment {
     blockers.sort();
     blockers.dedup();
 
-    let mut all_sites = false;
-    let mut files = false;
-    let mut hosts: Vec<String> = Vec::new();
-    for pattern in &manifest.hosts {
-        match read_pattern(pattern) {
-            Pattern::AllSites => all_sites = true,
-            Pattern::Files => files = true,
-            Pattern::Host(host) => hosts.push(host),
-            Pattern::Other => {}
-        }
-    }
-    hosts.sort();
-    hosts.dedup();
-    hosts.truncate(MAX_LISTED_HOSTS);
-    let sites = if all_sites {
-        SiteAccess::All
-    } else if hosts.is_empty() {
-        SiteAccess::None
-    } else {
-        SiteAccess::Listed(hosts)
-    };
+    let (sites, files) = classify_hosts(&manifest.hosts);
+    let (optional_sites, optional_files) = classify_hosts(&manifest.optional_hosts);
 
     let mut warnings: Vec<&'static str> = Vec::new();
     let mut other = Vec::new();
@@ -252,12 +268,7 @@ pub fn assess(manifest: &Manifest) -> Assessment {
     warnings.sort_by_key(rank);
     warnings.dedup();
 
-    let mut optional: Vec<String> = manifest
-        .optional_permissions
-        .iter()
-        .chain(&manifest.optional_hosts)
-        .cloned()
-        .collect();
+    let mut optional: Vec<String> = manifest.optional_permissions.to_vec();
     optional.sort();
     optional.dedup();
     optional.truncate(MAX_LISTED_HOSTS);
@@ -269,6 +280,8 @@ pub fn assess(manifest: &Manifest) -> Assessment {
         warnings,
         other,
         optional,
+        optional_sites,
+        optional_files,
         old_manifest: manifest.manifest_version == 2,
         overrides_pages: manifest.overrides_pages,
     }
@@ -302,6 +315,8 @@ mod tests {
                 warnings: vec![],
                 other: vec!["alarms".into(), "contextMenus".into(), "storage".into()],
                 optional: vec![],
+                optional_sites: SiteAccess::None,
+                optional_files: false,
                 old_manifest: false,
                 overrides_pages: false,
             }
@@ -377,6 +392,26 @@ mod tests {
     }
 
     #[test]
+    fn host_permissions_it_may_only_ask_for_later_are_judged_the_same_way() {
+        // The same multi-label-suffix judgement as host_permissions - not
+        // left to the page asking for it to tell a plain wildcard from one
+        // under a public suffix on its own.
+        let assessment = assess(&manifest(serde_json::json!({
+            "optional_host_permissions": ["https://*.github.io/*", "file:///*"],
+        })));
+        assert_eq!(assessment.optional_sites, SiteAccess::All);
+        assert!(assessment.optional_files);
+        let assessment = assess(&manifest(serde_json::json!({
+            "optional_host_permissions": ["https://*.example.co.uk/*"],
+        })));
+        assert_eq!(
+            assessment.optional_sites,
+            SiteAccess::Listed(vec!["*.example.co.uk".into()])
+        );
+        assert!(!assessment.optional_files);
+    }
+
+    #[test]
     fn warnings_come_the_gravest_first_and_once() {
         let assessment = assess(&manifest(serde_json::json!({
             "permissions": [
@@ -398,7 +433,8 @@ mod tests {
             ]
         );
         assert_eq!(assessment.other, ["somethingNew", "storage"]);
-        assert_eq!(assessment.optional, ["bookmarks", "history", "https://*/*"]);
+        assert_eq!(assessment.optional, ["bookmarks", "history"]);
+        assert_eq!(assessment.optional_sites, SiteAccess::All);
         assert!(assessment.blockers.is_empty());
     }
 
@@ -466,5 +502,11 @@ mod tests {
         assert_eq!(value["warnings"], serde_json::json!(["tabs"]));
         let all = serde_json::to_value(SiteAccess::All).unwrap();
         assert_eq!(all, serde_json::json!({ "kind": "all" }));
+        // optional_sites is the page's one source for this, under its own
+        // name - not left to guess at from optional's raw strings.
+        assert_eq!(
+            value["optional_sites"],
+            serde_json::json!({ "kind": "none" })
+        );
     }
 }

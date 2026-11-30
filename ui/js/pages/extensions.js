@@ -141,40 +141,30 @@ const OPTIONAL_WARNINGS = {
 /**
  * What the extension may ask for while it runs, beyond what it already has,
  * as lines of the list. Permissions that need no warning are left out.
+ * Which sites it may ask for later - a plain wildcard told apart from one
+ * under a public suffix such as "*.co.uk" or "*.github.io", same as the
+ * sites it already has are - is the host's own judgement
+ * (`optional_sites`/`optional_files`, `src/extensions/permissions.rs`),
+ * not read again here from the raw patterns.
  */
 function askedLater(assessment) {
   const granted = new Set(assessment.warnings || []);
   const hadAll = assessment.sites && assessment.sites.kind === "all";
   const warnings = [];
-  const hosts = [];
-  let all = false;
-  let files = false;
   for (const entry of assessment.optional || []) {
-    if (entry === "<all_urls>") {
-      all = true;
-      continue;
-    }
-    const at = entry.indexOf("://");
-    if (at > 0) {
-      const scheme = entry.slice(0, at).toLowerCase();
-      if (scheme === "file") files = true;
-      if (!["*", "http", "https", "ws", "wss", "ftp"].includes(scheme)) continue;
-      const host = entry.slice(at + 3).split("/")[0].replace(/:[\d*]+$/, "").toLowerCase();
-      if (host === "*" || /^\*\.[^.]+$/.test(host)) all = true;
-      else if (host) hosts.push(host);
-      continue;
-    }
     const code = Object.hasOwn(OPTIONAL_WARNINGS, entry) ? OPTIONAL_WARNINGS[entry] : null;
     if (code && !granted.has(code) && !warnings.includes(code)) warnings.push(code);
   }
+  const optionalSites = assessment.optional_sites || { kind: "none" };
   const lines = [];
-  if (all && !hadAll) {
+  if (optionalSites.kind === "all" && !hadAll) {
     lines.push(t("ext.sites.all"));
-  } else if (hosts.length && !hadAll) {
+  } else if (optionalSites.kind === "listed" && !hadAll) {
+    const hosts = optionalSites.hosts || [];
     const more = hosts.length > 6 ? t("ext.sites.more", { n: hosts.length - 6 }) : "";
     lines.push(t("ext.sites.listed", { hosts: hosts.slice(0, 6).join(", ") }) + more);
   }
-  if (files && !assessment.files) lines.push(t("ext.files"));
+  if (assessment.optional_files && !assessment.files) lines.push(t("ext.files"));
   for (const code of warnings) lines.push(t(`ext.warn.${code}`));
   return lines;
 }
