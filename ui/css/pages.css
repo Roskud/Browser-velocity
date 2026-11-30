@@ -98,12 +98,14 @@ body.page {
 /* The title is never squeezed: when the buttons do not fit beside it,
  * they move to a line of their own. */
 .page-header h1 {
-  flex: 1 0 auto;
+  flex: 1 1 auto;
   min-width: 0;
   font-size: 22px;
   font-weight: 650;
   letter-spacing: -0.015em;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .page-header .actions {
   display: flex;
@@ -820,22 +822,22 @@ table.table {
 
 /* ---- Bits shared by the smaller pages ----------------------------------- */
 .swatch[data-accent="violet"] {
-  background: linear-gradient(135deg, #4f8cff, #7c5cff);
+  background: linear-gradient(135deg, var(--accent-violet-a), var(--accent-violet-b));
 }
 .swatch[data-accent="blue"] {
-  background: linear-gradient(135deg, #38bdf8, #3b82f6);
+  background: linear-gradient(135deg, var(--accent-blue-a), var(--accent-blue-b));
 }
 .swatch[data-accent="cyan"] {
-  background: linear-gradient(135deg, #22d3ee, #0891b2);
+  background: linear-gradient(135deg, var(--accent-cyan-a), var(--accent-cyan-b));
 }
 .swatch[data-accent="emerald"] {
-  background: linear-gradient(135deg, #34d399, #059669);
+  background: linear-gradient(135deg, var(--accent-emerald-a), var(--accent-emerald-b));
 }
 .swatch[data-accent="amber"] {
-  background: linear-gradient(135deg, #fbbf24, #ea8a0c);
+  background: linear-gradient(135deg, var(--accent-amber-a), var(--accent-amber-b));
 }
 .swatch[data-accent="rose"] {
-  background: linear-gradient(135deg, #fb7185, #e11d67);
+  background: linear-gradient(135deg, var(--accent-rose-a), var(--accent-rose-b));
 }
 .tools.center {
   justify-content: center;

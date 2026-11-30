@@ -345,7 +345,7 @@ body.chrome {
   color: var(--text-1);
 }
 .wc.wc-close:hover {
-  background: #e5334f;
+  background: var(--danger-solid);
   color: #fff;
 }
 

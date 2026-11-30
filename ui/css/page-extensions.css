@@ -83,12 +83,12 @@
   white-space: nowrap;
 }
 .ext-badge.ok {
-  background: var(--ok-soft, rgba(34, 197, 94, 0.14));
-  color: var(--ok, #22c55e);
+  background: var(--ok-soft);
+  color: var(--ok);
 }
 .ext-badge.warn {
-  background: var(--warn-soft, rgba(245, 158, 11, 0.16));
-  color: var(--warn, #f59e0b);
+  background: var(--warn-soft);
+  color: var(--warn);
 }
 .ext-access {
   margin: 8px 0 0;
@@ -113,7 +113,7 @@
   color: var(--text-1);
 }
 .ext-access li.grave::before {
-  color: var(--warn, #f59e0b);
+  color: var(--warn);
 }
 .ext-access li.blocker {
   color: var(--danger);

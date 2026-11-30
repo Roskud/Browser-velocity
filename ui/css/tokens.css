@@ -26,8 +26,24 @@
   --text-3: #6d7488;
   --text-on-accent: #ffffff;
 
-  --accent-a: #4f8cff;
-  --accent-b: #7c5cff;
+  /* Each named accent's own two colors, fixed regardless of which one is
+   * active. The swatch that lets the user pick an accent (.swatch in
+   * ui/css/pages.css) reads the same pair, so a hue only changes here. */
+  --accent-violet-a: #4f8cff;
+  --accent-violet-b: #7c5cff;
+  --accent-blue-a: #38bdf8;
+  --accent-blue-b: #3b82f6;
+  --accent-cyan-a: #22d3ee;
+  --accent-cyan-b: #0891b2;
+  --accent-emerald-a: #34d399;
+  --accent-emerald-b: #059669;
+  --accent-amber-a: #fbbf24;
+  --accent-amber-b: #ea8a0c;
+  --accent-rose-a: #fb7185;
+  --accent-rose-b: #e11d67;
+
+  --accent-a: var(--accent-violet-a);
+  --accent-b: var(--accent-violet-b);
   --accent: #7c5cff;
   --accent-hover: #8f73ff;
   --accent-soft: rgba(124, 92, 255, 0.16);
@@ -103,8 +119,8 @@
 }
 
 :root[data-accent="blue"] {
-  --accent-a: #38bdf8;
-  --accent-b: #3b82f6;
+  --accent-a: var(--accent-blue-a);
+  --accent-b: var(--accent-blue-b);
   --accent: #3b82f6;
   --accent-hover: #5b98f8;
   --accent-soft: rgba(59, 130, 246, 0.17);
@@ -112,8 +128,8 @@
   --accent-ring: rgba(59, 130, 246, 0.55);
 }
 :root[data-accent="cyan"] {
-  --accent-a: #22d3ee;
-  --accent-b: #0891b2;
+  --accent-a: var(--accent-cyan-a);
+  --accent-b: var(--accent-cyan-b);
   --accent: #0ea5c4;
   --accent-hover: #22b8d6;
   --accent-soft: rgba(14, 165, 196, 0.17);
@@ -121,8 +137,8 @@
   --accent-ring: rgba(14, 165, 196, 0.55);
 }
 :root[data-accent="emerald"] {
-  --accent-a: #34d399;
-  --accent-b: #059669;
+  --accent-a: var(--accent-emerald-a);
+  --accent-b: var(--accent-emerald-b);
   --accent: #10a877;
   --accent-hover: #22bd8b;
   --accent-soft: rgba(16, 168, 119, 0.17);
@@ -130,8 +146,8 @@
   --accent-ring: rgba(16, 168, 119, 0.55);
 }
 :root[data-accent="amber"] {
-  --accent-a: #fbbf24;
-  --accent-b: #ea8a0c;
+  --accent-a: var(--accent-amber-a);
+  --accent-b: var(--accent-amber-b);
   --accent: #e39212;
   --accent-hover: #f0a52e;
   --accent-soft: rgba(227, 146, 18, 0.17);
@@ -140,13 +156,42 @@
   --text-on-accent: #1a1203;
 }
 :root[data-accent="rose"] {
-  --accent-a: #fb7185;
-  --accent-b: #e11d67;
+  --accent-a: var(--accent-rose-a);
+  --accent-b: var(--accent-rose-b);
   --accent: #ec3f73;
   --accent-hover: #f15c88;
   --accent-soft: rgba(236, 63, 115, 0.17);
   --accent-softer: rgba(236, 63, 115, 0.09);
   --accent-ring: rgba(236, 63, 115, 0.55);
+}
+
+/* Each accent's soft/softer fills above are tuned for the dark surfaces in
+ * :root; on the light theme they need the same lower-alpha treatment the
+ * default accent gets from :root[data-theme="light"] above. A plain
+ * :root[data-accent="x"] rule has the same specificity as that one, so
+ * without this it would win by source order alone and silently drop the
+ * light tuning whenever a non-default accent is chosen with the light
+ * theme. Restating it at the combined selector's higher specificity fixes
+ * that regardless of order. */
+:root[data-theme="light"][data-accent="blue"] {
+  --accent-soft: rgba(59, 130, 246, 0.14);
+  --accent-softer: rgba(59, 130, 246, 0.07);
+}
+:root[data-theme="light"][data-accent="cyan"] {
+  --accent-soft: rgba(14, 165, 196, 0.14);
+  --accent-softer: rgba(14, 165, 196, 0.07);
+}
+:root[data-theme="light"][data-accent="emerald"] {
+  --accent-soft: rgba(16, 168, 119, 0.14);
+  --accent-softer: rgba(16, 168, 119, 0.07);
+}
+:root[data-theme="light"][data-accent="amber"] {
+  --accent-soft: rgba(227, 146, 18, 0.14);
+  --accent-softer: rgba(227, 146, 18, 0.07);
+}
+:root[data-theme="light"][data-accent="rose"] {
+  --accent-soft: rgba(236, 63, 115, 0.14);
+  --accent-softer: rgba(236, 63, 115, 0.07);
 }
 
 :root[data-density="compact"] {
