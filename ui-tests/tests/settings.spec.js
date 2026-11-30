@@ -629,6 +629,24 @@ test("the greyed-out Install button of VOT says why", async ({ page }) => {
   expect(errors).toEqual([]);
 });
 
+test("a setting changing elsewhere while the Extensions list is still loading does not send a second extensions.list call", async ({ page }) => {
+  // extensions.list's own round trip (request and reply alike) is held
+  // back for a while - "a busy window thread" - which is enough on its
+  // own: loadExtensions() sets its own "a load is already in flight" flag
+  // synchronously, before ever reaching the network, so the race below
+  // does not depend on winning a timing race against the reply itself.
+  const errors = await open(page, {}, { section: "extensions", delays: { "extensions.list": 300 } });
+  // A setting changes elsewhere (e.g. a proxy mode switch) and re-renders
+  // the page - including extensionsView() - while that first load is
+  // still held back, the same way update.changed would.
+  await page.evaluate(() => window.__mock.emit("settings.changed"));
+  // Long enough for the held-back extensions.list request (and, if the
+  // bug is present, a second one just like it) to actually land.
+  await page.waitForTimeout(500);
+  expect(await count(page, "extensions.list")).toBe(1);
+  expect(errors).toEqual([]);
+});
+
 test("the import's boxes look unavailable while it runs", async ({ page }) => {
   await open(page, {}, { section: "import" });
   await expect(page.locator(".import-source")).toHaveCount(3);

@@ -466,6 +466,10 @@ function proxiesView() {
 async function mutate(command, args) {
   try {
     const result = await call(command, args);
+    // What was explained may no longer be true - the route, the rule
+    // that decided it, or the proxy it named, could be exactly what this
+    // edit just changed.
+    explained = null;
     await reload();
     return result;
   } catch (error) {
@@ -680,7 +684,19 @@ async function keyDialog(initial) {
       mount(preview, null);
       usable = 0;
     } else {
-      const result = await call("proxy.key_preview", { text: source(), allow_insecure: consent.checked });
+      let result;
+      try {
+        result = await call("proxy.key_preview", { text: source(), allow_insecure: consent.checked });
+      } catch (error) {
+        if (text.value.trim() !== value) return;
+        // Not a fetch failure: the fetch (if any) already succeeded and
+        // its own notice is still in status, untouched. This is reported
+        // on its own, as the other two callers of refresh() already do,
+        // leaving usable/the button exactly as they verifiably were.
+        showError(error);
+        if (addButton) addButton.disabled = usable === 0;
+        return;
+      }
       if (text.value.trim() !== value) return;
       usable = result.usable;
       consentRow.classList.toggle("hidden", result.needs_consent === 0 && !consent.checked);
@@ -1849,7 +1865,12 @@ async function reload() {
   return loading;
 }
 
-on("proxy.changed", () => reload());
+on("proxy.changed", () => {
+  // Proxies or rules changed, here or in another window - the same
+  // reason mutate() clears it.
+  explained = null;
+  reload();
+});
 on("proxy.checked", ({ id, result }) => {
   const proxy = state && proxyById(id);
   if (proxy) {

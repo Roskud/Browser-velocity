@@ -294,6 +294,27 @@ test("site rules: list, toggle, add and inspect a route", async ({ page }) => {
   expect(await last(page, "proxy.explain")).toEqual({ host: "git.work.example" });
   await expect(page.locator(".explain-output")).toContainText('through "Amsterdam SOCKS"');
   await expect(page.locator(".explain-output")).toContainText("Site rule: work.example");
+
+  // The rule just explained is edited: the explanation it gave is no
+  // longer necessarily true, and must not linger looking current.
+  await rules.nth(0).locator(".switch").click();
+  await expect(page.locator(".explain-output")).toBeEmpty();
+  expect(errors).toEqual([]);
+});
+
+test("site rules: a route explained earlier is cleared when a proxy or rule changes, here or elsewhere", async ({ page }) => {
+  const errors = await open(page, {
+    "proxy.explain": { host: "git.work.example", route: "proxy", proxy: { id: 8, name: "Amsterdam SOCKS" }, why: "rule", rule_id: 1, effective: true },
+  });
+  await page.locator(".nav-item", { hasText: "Site rules" }).click();
+  await page.locator('input[placeholder="www.example.com"]').fill("git.work.example");
+  await page.getByRole("button", { name: "Show route" }).click();
+  await expect(page.locator(".explain-output")).toContainText('through "Amsterdam SOCKS"');
+
+  // Another window changes a proxy or rule: the host says so without any
+  // action taken here.
+  await page.evaluate(() => window.__mock.emit("proxy.changed"));
+  await expect(page.locator(".explain-output")).toBeEmpty();
   expect(errors).toEqual([]);
 });
 
@@ -490,6 +511,31 @@ test("a subscription address is fetched, and a certificate nobody vouches for is
   expect((await last(page, "proxy.key_preview")).text).toBe("FETCHED-KEYS");
   await dialog.locator('[data-action="add-keys"]').click();
   expect((await last(page, "proxy.key_add")).text).toBe("FETCHED-KEYS");
+  expect(errors).toEqual([]);
+});
+
+test("a transient preview failure right after a successful fetch is not shown as a failed fetch", async ({ page }) => {
+  const address = "https://198.51.100.9:2096/sub/abcdef";
+  const errors = await open(page, {
+    "proxy.key_preview": { subscription: true, total: 0, usable: 0, needs_consent: 0, keys: [] },
+    "proxy.key_fetch": { text: "FETCHED-KEYS", unprotected: false },
+  });
+  await page.getByRole("button", { name: "VPN key" }).click();
+  const dialog = page.locator(".dialog");
+  await dialog.locator("textarea").fill(address);
+  await expect(dialog.locator(".notice")).toContainText("This is a subscription address");
+
+  // The fetch itself succeeds; only the preview call that follows it (of
+  // the keys just fetched, not the address) fails.
+  await page.evaluate(() => {
+    window.__mock.fixtures["proxy.key_preview"] = { __error: { code: "busy", message: "the database worker is busy" } };
+  });
+  await dialog.locator('[data-action="fetch"]').click();
+  // The fetch's own success notice stays - this was never a fetch failure.
+  await expect(dialog.locator(".notice.ok")).toContainText("The keys were fetched");
+  await expect(dialog.locator(".notice.danger")).toHaveCount(0);
+  // The preview failure is reported on its own, as a toast.
+  await expect(page.locator(".page-toast")).toContainText("Something went wrong");
   expect(errors).toEqual([]);
 });
 

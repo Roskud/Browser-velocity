@@ -395,6 +395,56 @@ test("history: grouped by day, searchable, and cleared only on request", async (
   expect(errors).toEqual([]);
 });
 
+test("history: several specific visits are ticked and deleted together, across different days", async ({ page }) => {
+  const errors = await open(page, "history");
+  const rows = page.locator(".list-item");
+  await expect(rows).toHaveCount(3);
+  expect(await page.locator(".bulk-bar").isHidden()).toBe(true);
+
+  // The first ("today") and third ("2 days ago") rows - not the one
+  // between them - the same non-contiguous pattern the Proxies page
+  // already supports with its own checkboxes.
+  await rows.nth(0).locator(".check").check();
+  await expect(page.locator(".bulk-bar")).toContainText("1 selected");
+  await rows.nth(2).locator(".check").check();
+  await expect(page.locator(".bulk-bar")).toContainText("2 selected");
+
+  await page.locator(".bulk-bar").getByRole("button", { name: "Delete selected" }).click();
+  const dialog = page.locator(".dialog");
+  await expect(dialog).toContainText("2 visits will be removed from history.");
+  await dialog.getByRole("button", { name: "Delete" }).click();
+
+  const calls = await page.evaluate(() => window.__mock.calls.filter((c) => c.cmd === "history.delete_visit").map((c) => c.args));
+  expect(calls).toEqual(expect.arrayContaining([{ id: 31 }, { id: 29 }]));
+  await expect(rows).toHaveCount(1);
+  await expect(rows.first()).toContainText("Docs.rs");
+  await expect(page.locator(".bulk-bar")).toBeHidden();
+  expect(errors).toEqual([]);
+});
+
+test("history: clearing a selection, or deleting one of its rows by itself, leaves the bulk bar correct", async ({ page }) => {
+  const errors = await open(page, "history");
+  const rows = page.locator(".list-item");
+  await rows.nth(0).locator(".check").check();
+  await rows.nth(1).locator(".check").check();
+  await expect(page.locator(".bulk-bar")).toContainText("2 selected");
+
+  // Clearing the selection hides the bar without deleting anything.
+  await page.locator(".bulk-bar").getByRole("button", { name: "Clear selection" }).click();
+  await expect(page.locator(".bulk-bar")).toBeHidden();
+  expect(await count(page, "history.delete_visit")).toBe(0);
+
+  // A row removed on its own, through its own menu, comes off a fresh
+  // selection too - it cannot be bulk-deleted a second time.
+  await rows.nth(0).locator(".check").check();
+  await rows.nth(1).hover();
+  await rows.nth(1).getByTitle("More").click();
+  await page.locator('.page-menu [data-action="delete-visit"]').click();
+  await expect(rows).toHaveCount(2);
+  await expect(page.locator(".bulk-bar")).toContainText("1 selected");
+  expect(errors).toEqual([]);
+});
+
 test("downloads: the folder opens from the page and from Settings, and the start notice can be turned off", async ({ page }) => {
   let errors = await open(page, "downloads");
   await page.locator('[data-action="open-folder"]').click();

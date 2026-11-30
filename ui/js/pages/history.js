@@ -3,7 +3,7 @@ import { call } from "../lib/bridge.js";
 import { h, icon, mount, favicon, debounce } from "../lib/dom.js";
 import { t, tn } from "../lib/i18n.js";
 import { dayKey, dayLabel, formatTime } from "../lib/format.js";
-import { initPage, dialog, emptyState, link, menuButton, select, showError, toast } from "../lib/page.js";
+import { initPage, confirmDialog, dialog, emptyState, link, menuButton, select, showError, toast } from "../lib/page.js";
 
 await initPage("page.history");
 
@@ -13,6 +13,9 @@ let query = "";
 let exhausted = false;
 let loading = false;
 let stats = { urls: 0, visits: 0 };
+// Several specific, unrelated visits ticked to be removed together - the
+// same pattern the Proxies page uses for its own bulk actions.
+const selected = new Set();
 
 const list = h("div.history-list");
 const more = h("button.btn", { text: t("hist.more"), hidden: true, onclick: () => load(false) });
@@ -26,6 +29,8 @@ const search = h("input.input", {
   }, 180),
 });
 
+const bulkBar = h("div.bulk-bar");
+
 mount(
   document.getElementById("app"),
   h(
@@ -38,6 +43,7 @@ mount(
         h("div.actions", h("button.btn", { attrs: { "data-action": "clear" }, onclick: clearDialog }, icon("trash"), t("hist.clear")))
       ),
       h("div.tools", h("div.search-box.grow", icon("search"), search), summary),
+      bulkBar,
       list,
       h("div.tools.center", more)
     )
@@ -45,8 +51,15 @@ mount(
 );
 
 function visitRow(visit) {
+  const check = h("input.check", { type: "checkbox", checked: selected.has(visit.visit_id) });
+  check.addEventListener("change", () => {
+    if (check.checked) selected.add(visit.visit_id);
+    else selected.delete(visit.visit_id);
+    renderBulkBar();
+  });
   const row = h(
     "div.list-item",
+    check,
     h("span.time", { text: formatTime(visit.visit_time) }),
     favicon(visit.favicon, visit.host),
     h(
@@ -81,6 +94,9 @@ function visitRow(visit) {
 async function forget(command, id, keep) {
   try {
     await call(command, { id });
+    // "Remove all visits to this page" can take more than one visit_id -
+    // every one of them, not just `id` itself, leaves the selection too.
+    for (const visit of visits) if (!keep(visit)) selected.delete(visit.visit_id);
     visits = visits.filter(keep);
     render();
     refreshStats();
@@ -89,7 +105,49 @@ async function forget(command, id, keep) {
   }
 }
 
+function renderBulkBar() {
+  const ids = [...selected].filter((id) => visits.some((visit) => visit.visit_id === id));
+  if (ids.length === 0) {
+    bulkBar.hidden = true;
+    return;
+  }
+  bulkBar.hidden = false;
+  mount(
+    bulkBar,
+    h("span", { text: tn("hist.selected", ids.length) }),
+    h("button.btn.small.danger", { text: t("hist.delete_selected"), onclick: () => deleteSelected(ids) }),
+    h("button.linkish", {
+      text: t("hist.clear_selection"),
+      onclick: () => {
+        selected.clear();
+        render();
+      },
+    })
+  );
+}
+
+/** Deletes several specific visits in one confirmation, each through the
+ * same command a single row's "Remove from history" uses. */
+async function deleteSelected(ids) {
+  const ok = await confirmDialog({
+    title: t("hist.delete_selected.title"),
+    text: tn("hist.delete_selected.text", ids.length),
+    confirmLabel: t("common.delete"),
+    danger: true,
+  });
+  if (!ok) return;
+  const outcomes = await Promise.allSettled(ids.map((id) => call("history.delete_visit", { id })));
+  const failed = outcomes.some((outcome) => outcome.status === "rejected");
+  const removed = new Set(ids.filter((id, index) => outcomes[index].status === "fulfilled"));
+  visits = visits.filter((visit) => !removed.has(visit.visit_id));
+  for (const id of removed) selected.delete(id);
+  if (failed) showError(outcomes.find((outcome) => outcome.status === "rejected").reason);
+  render();
+  refreshStats();
+}
+
 function render() {
+  renderBulkBar();
   if (visits.length === 0) {
     mount(
       list,

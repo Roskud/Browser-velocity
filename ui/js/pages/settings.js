@@ -1131,9 +1131,10 @@ function aboutView() {
 // The recommended extension can be found, installed and switched here; the
 // page of extensions does the installing, with its usual checks and question.
 
-const extensions = { list: null, failure: false };
+const extensions = { list: null, failure: false, loading: false };
 
 async function loadExtensions() {
+  extensions.loading = true;
   try {
     extensions.list = await call("extensions.list");
     extensions.failure = false;
@@ -1141,6 +1142,7 @@ async function loadExtensions() {
     extensions.list = null;
     extensions.failure = true;
   }
+  extensions.loading = false;
 }
 
 function votControl() {
@@ -1187,7 +1189,7 @@ function votRow() {
 }
 
 function extensionsView() {
-  if (extensions.list === null && !extensions.failure) loadExtensions().then(render);
+  if (extensions.list === null && !extensions.failure && !extensions.loading) loadExtensions().then(render);
   const count = extensions.list ? (extensions.list.extensions || []).length : null;
   return [
     // Under the title "Extensions" the way to all of them needs no title of its own.
@@ -1759,7 +1761,7 @@ on("update.changed", async () => {
   render();
 });
 on("extensions.changed", async () => {
-  if (extensions.list === null) return;
+  if (extensions.list === null || extensions.loading) return;
   await loadExtensions();
   render();
 });
