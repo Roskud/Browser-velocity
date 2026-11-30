@@ -129,6 +129,22 @@ fn with_com(job: Box<dyn FnOnce() + Send>) {
     job();
 }
 
+/// Turns what `ShellExecuteW` returned into a result: it reports success
+/// with a value greater than 32, and what went wrong with one of 32 or
+/// less - 2 and 3 are a file and a folder that are not there (the page says
+/// so in its own words).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn shell_execute_outcome(code: isize) -> io::Result<()> {
+    match code {
+        code if code > 32 => Ok(()),
+        code @ (2 | 3) => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("ShellExecute found nothing to open ({code})"),
+        )),
+        code => Err(io::Error::other(format!("ShellExecute failed ({code})"))),
+    }
+}
+
 /// Hands a file or folder to the shell, on a thread prepared for COM.
 #[cfg(windows)]
 fn open_now(target: &Path) -> io::Result<()> {
@@ -149,17 +165,7 @@ fn open_now(target: &Path) -> io::Result<()> {
             SW_SHOWNORMAL,
         )
     };
-    // ShellExecute reports success with a value greater than 32, and what
-    // went wrong with one of 32 or less: 2 and 3 are a file and a folder that
-    // are not there (the page says so in its own words).
-    match result.0 as isize {
-        code if code > 32 => Ok(()),
-        code @ (2 | 3) => Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("ShellExecute found nothing to open ({code})"),
-        )),
-        code => Err(io::Error::other(format!("ShellExecute failed ({code})"))),
-    }
+    shell_execute_outcome(result.0 as isize)
 }
 
 #[cfg(not(windows))]
@@ -316,6 +322,18 @@ pub fn system_prefers_dark() -> bool {
     true
 }
 
+/// Which marketing name a build number is shown under. The application
+/// manifest declares Windows 10/11 support, so the real version is always
+/// one of these two, never an older or a future one.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_name_for_build(build: u32) -> &'static str {
+    if build >= 22000 {
+        "Windows 11"
+    } else {
+        "Windows 10"
+    }
+}
+
 /// The operating system: its name and, where known, its build number. The
 /// About page puts the two together in the words of its language.
 pub fn os_version() -> (String, Option<u32>) {
@@ -330,14 +348,10 @@ pub fn os_version() -> (String, Option<u32>) {
         #[allow(deprecated)]
         let ok = unsafe { GetVersionExW(&mut info) }.is_ok();
         if ok {
-            // The application manifest declares Windows 10/11 support, so the
-            // real version is reported.
-            let name = if info.dwBuildNumber >= 22000 {
-                "Windows 11"
-            } else {
-                "Windows 10"
-            };
-            (name.to_string(), Some(info.dwBuildNumber))
+            (
+                windows_name_for_build(info.dwBuildNumber).to_string(),
+                Some(info.dwBuildNumber),
+            )
         } else {
             ("Windows".to_string(), None)
         }
@@ -554,6 +568,28 @@ mod tests {
         },
         time::Instant,
     };
+
+    #[test]
+    fn shell_execute_outcome_boundaries() {
+        assert!(shell_execute_outcome(33).is_ok());
+        assert!(shell_execute_outcome(isize::MAX).is_ok());
+        for not_found in [2, 3] {
+            let err = shell_execute_outcome(not_found).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        }
+        for other_failure in [0, 1, 4, 32] {
+            let err = shell_execute_outcome(other_failure).unwrap_err();
+            assert_ne!(err.kind(), io::ErrorKind::NotFound);
+        }
+    }
+
+    #[test]
+    fn windows_name_for_build_boundary() {
+        assert_eq!(windows_name_for_build(0), "Windows 10");
+        assert_eq!(windows_name_for_build(21999), "Windows 10");
+        assert_eq!(windows_name_for_build(22000), "Windows 11");
+        assert_eq!(windows_name_for_build(u32::MAX), "Windows 11");
+    }
 
     #[test]
     fn the_shell_answers_from_a_thread_of_its_own_and_what_went_wrong_comes_back() {

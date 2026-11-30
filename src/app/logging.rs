@@ -28,8 +28,42 @@ pub fn parse_level(value: &str) -> Option<Level> {
     }
 }
 
+/// The log file this run is writing to, and how much of it this run has
+/// written so far - tracked so the cap holds during a long-lived run, not
+/// only across restarts.
+struct LogFile {
+    file: File,
+    dir: PathBuf,
+    written: u64,
+}
+
+impl LogFile {
+    fn write_all(&mut self, buf: &[u8]) {
+        let _ = self.file.write_all(buf);
+        self.written += buf.len() as u64;
+        if self.written > MAX_LOG_BYTES {
+            rotate(&self.dir);
+            match OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(self.dir.join("velocity.log"))
+            {
+                Ok(file) => {
+                    self.file = file;
+                    self.written = 0;
+                }
+                Err(err) => eprintln!("velocity: cannot rotate log file: {err}"),
+            }
+        }
+    }
+
+    fn flush(&mut self) {
+        let _ = self.file.flush();
+    }
+}
+
 #[derive(Clone)]
-struct SharedFile(Arc<Mutex<Option<File>>>);
+struct SharedFile(Arc<Mutex<Option<LogFile>>>);
 
 struct Tee {
     file: SharedFile,
@@ -39,8 +73,8 @@ struct Tee {
 impl Write for Tee {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         if let Ok(mut guard) = self.file.0.lock() {
-            if let Some(file) = guard.as_mut() {
-                let _ = file.write_all(buf);
+            if let Some(log) = guard.as_mut() {
+                log.write_all(buf);
             }
         }
         if self.stderr {
@@ -51,8 +85,8 @@ impl Write for Tee {
 
     fn flush(&mut self) -> io::Result<()> {
         if let Ok(mut guard) = self.file.0.lock() {
-            if let Some(file) = guard.as_mut() {
-                let _ = file.flush();
+            if let Some(log) = guard.as_mut() {
+                log.flush();
             }
         }
         Ok(())
@@ -75,6 +109,14 @@ impl<'a> MakeWriter<'a> for TeeMaker {
     }
 }
 
+/// Renames the log file to `.old` (replacing any previous one), making way
+/// for a fresh one.
+fn rotate(dir: &Path) {
+    let old = dir.join("velocity.log.old");
+    let _ = fs::remove_file(&old);
+    let _ = fs::rename(dir.join("velocity.log"), &old);
+}
+
 fn open_log_file(dir: &Path) -> io::Result<(File, PathBuf)> {
     fs::create_dir_all(dir)?;
     let path = dir.join("velocity.log");
@@ -82,9 +124,7 @@ fn open_log_file(dir: &Path) -> io::Result<(File, PathBuf)> {
         .map(|m| m.len() > MAX_LOG_BYTES)
         .unwrap_or(false)
     {
-        let old = dir.join("velocity.log.old");
-        let _ = fs::remove_file(&old);
-        let _ = fs::rename(&path, &old);
+        rotate(dir);
     }
     let file = OpenOptions::new().create(true).append(true).open(&path)?;
     Ok((file, path))
@@ -93,16 +133,30 @@ fn open_log_file(dir: &Path) -> io::Result<(File, PathBuf)> {
 /// Installs the global logger. Returns the log file path when file logging
 /// could be set up. Safe to call once; later calls are ignored.
 pub fn init(logs_dir: Option<&Path>, level: Level, stderr: bool) -> Option<PathBuf> {
-    let (file, path) = match logs_dir.map(open_log_file) {
-        Some(Ok((file, path))) => (Some(file), Some(path)),
-        Some(Err(err)) => {
-            eprintln!("velocity: cannot open log file: {err}");
-            (None, None)
-        }
+    let (log, path) = match logs_dir {
+        Some(dir) => match open_log_file(dir) {
+            Ok((file, path)) => {
+                // A file this run is appending to (not freshly rotated)
+                // may already hold bytes from an earlier run of this same
+                // process: the running count starts from its real size,
+                // not from zero, so the cap holds from here on regardless.
+                let written = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                let log = LogFile {
+                    file,
+                    dir: dir.to_path_buf(),
+                    written,
+                };
+                (Some(log), Some(path))
+            }
+            Err(err) => {
+                eprintln!("velocity: cannot open log file: {err}");
+                (None, None)
+            }
+        },
         None => (None, None),
     };
     let maker = TeeMaker {
-        file: SharedFile(Arc::new(Mutex::new(file))),
+        file: SharedFile(Arc::new(Mutex::new(log))),
         stderr,
     };
     let subscriber = tracing_subscriber::fmt()
@@ -148,5 +202,29 @@ mod tests {
         let (mut file, _) = open_log_file(dir.path()).unwrap();
         file.write_all(b"next\n").unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "previous\nnext\n");
+    }
+
+    #[test]
+    fn a_long_running_session_rotates_the_log_file_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let (file, _path) = open_log_file(dir.path()).unwrap();
+        let mut log = LogFile {
+            file,
+            dir: dir.path().to_path_buf(),
+            written: 0,
+        };
+        log.write_all(&vec![b'x'; (MAX_LOG_BYTES - 1) as usize]);
+        assert!(!dir.path().join("velocity.log.old").exists());
+
+        // One more write tips the running total over the cap: the file
+        // rotates mid-run, the same way restarting the process already
+        // did, instead of growing without bound for the rest of it.
+        log.write_all(b"one more line that tips it over\n");
+        assert!(dir.path().join("velocity.log.old").exists());
+        assert_eq!(
+            fs::metadata(dir.path().join("velocity.log")).unwrap().len(),
+            0
+        );
+        assert_eq!(log.written, 0);
     }
 }

@@ -84,8 +84,10 @@ impl Core {
             },
             |app, result| {
                 if let Ok(rows) = result {
-                    for (host, data) in rows {
-                        app.core.favicons.entry(host).or_insert(data);
+                    // Oldest first, so the most recently updated of these
+                    // ends up least likely to be evicted first.
+                    for (host, data) in rows.into_iter().rev() {
+                        app.core.remember_loaded_favicon(host, data);
                     }
                     // The bookmarks bar shows them too.
                     app.core.bookmarks_rev += 1;

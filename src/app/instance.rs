@@ -15,6 +15,7 @@ use std::{
     io::{self, BufRead, BufReader, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     path::Path,
+    sync::Arc,
     thread,
     time::Duration,
 };
@@ -129,7 +130,7 @@ use std::io::Read as _;
 /// `on_request`.
 pub fn acquire(
     paths: &ProfilePaths,
-    on_request: impl Fn(InstanceRequest) + Send + 'static,
+    on_request: impl Fn(InstanceRequest) + Send + Sync + 'static,
 ) -> io::Result<Acquired> {
     fs::create_dir_all(paths.dir())?;
     let lock = OpenOptions::new()
@@ -154,19 +155,29 @@ pub fn acquire(
     };
     write_private_file(&paths.instance_file(), &serde_json::to_vec(&info)?)?;
 
+    let on_request = Arc::new(on_request);
     thread::Builder::new()
         .name("velocity-instance".into())
         .spawn(move || {
             for stream in listener.incoming() {
                 match stream {
-                    // Only loopback peers are ever served.
+                    // Only loopback peers are ever served. Each connection
+                    // gets its own thread: a peer that merely opens the
+                    // port and then stalls (no token needed to do that)
+                    // must not be able to block every other one behind it
+                    // on this one accept loop for the whole read/write
+                    // timeout.
                     Ok(stream)
                         if stream
                             .peer_addr()
                             .map(|a| a.ip().is_loopback())
                             .unwrap_or(false) =>
                     {
-                        handle_connection(stream, &token, &on_request);
+                        let token = token.clone();
+                        let on_request = on_request.clone();
+                        let _ = thread::Builder::new()
+                            .name("velocity-instance-conn".into())
+                            .spawn(move || handle_connection(stream, &token, &*on_request));
                     }
                     Ok(_) => {}
                     Err(err) => {
@@ -241,7 +252,7 @@ pub fn is_running(paths: &ProfilePaths) -> bool {
 mod tests {
     use super::*;
     use crate::app::paths::AppPaths;
-    use std::sync::mpsc;
+    use std::{sync::mpsc, time::Instant};
 
     fn profile(dir: &Path) -> ProfilePaths {
         AppPaths::at(dir).profile("default").unwrap()
@@ -316,6 +327,41 @@ mod tests {
             assert_ne!(reply.trim(), "ok");
         }
         assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+    }
+
+    #[test]
+    fn a_stalled_connection_does_not_block_a_concurrent_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = profile(dir.path());
+        let (tx, rx) = mpsc::channel();
+        let guard = match acquire(&paths, move |request| {
+            let _ = tx.send(request);
+        })
+        .unwrap()
+        {
+            Acquired::Primary(guard) => guard,
+            Acquired::AlreadyRunning => panic!("first launch must be primary"),
+        };
+
+        // A peer that opens the port and never sends a byte - no token
+        // needed to do even that much - must not be able to stall every
+        // other connection behind it on the one accept loop.
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, guard.port()));
+        let _stalling = TcpStream::connect(addr).unwrap();
+
+        let request = InstanceRequest {
+            urls: vec!["https://example.com/".into()],
+            new_window: true,
+            private: false,
+        };
+        let started = Instant::now();
+        forward(&paths, &request).unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "forward() waited {:?} behind a stalled peer",
+            started.elapsed()
+        );
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), request);
     }
 
     #[test]

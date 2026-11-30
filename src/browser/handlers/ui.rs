@@ -486,6 +486,7 @@ fn infobar_action(win: &mut BrowserWindow, core: &mut Core, id: u64, action: &st
         ("close-with-downloads", "close_anyway") => {
             core.queue(AppAction::ForceCloseWindow(win.id()))
         }
+        ("quit-with-downloads", "quit_anyway") => core.queue(AppAction::ForceQuit),
         _ => {}
     }
 }

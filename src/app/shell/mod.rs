@@ -442,7 +442,8 @@ impl App {
                 }
             }
             AppAction::Restart => self.restart(),
-            AppAction::Quit => self.begin_exit(0),
+            AppAction::Quit => self.quit_with_confirmation(),
+            AppAction::ForceQuit => self.begin_exit(0),
             AppAction::SettingsChanged { keys } => self.on_settings_changed(&keys),
             AppAction::BookmarksChanged => self.refresh_bookmarks(),
             AppAction::DownloadsChanged => {
@@ -480,44 +481,61 @@ impl App {
                     }
                 }
             }
-            AppAction::RestorePreviousSession(id) => self.restore_previous_session(id),
+            AppAction::RestorePreviousSession(id) => self.restore_previous_session(target, id),
             AppAction::HistoryCleared => self.on_history_cleared(),
         }
     }
 
-    fn restore_previous_session(&mut self, id: WindowId) {
+    fn restore_previous_session(
+        &mut self,
+        target: &EventLoopWindowTarget<UserEvent>,
+        id: WindowId,
+    ) {
         let Some(session) = self.previous_session.take() else {
             return;
         };
-        let Some(win) = self.windows.get_mut(&id) else {
-            return;
-        };
-        let mut first = true;
-        for window in &session.windows {
-            for (index, tab) in window.tabs.iter().enumerate() {
-                let activate = first && index == window.active;
-                // Restored tabs load when they are first shown: no WebView
-                // is made for them now - making and dropping one per tab
-                // held the window still for seconds.
-                let id = if activate {
-                    win.open_tab(
-                        &mut self.core,
-                        &tab.url,
-                        InsertAt::End,
-                        true,
-                        None,
-                        &tab.context,
-                    )
-                } else {
-                    win.add_unloaded_tab(&self.core, &tab.url, &tab.title, &tab.context)
-                };
-                if tab.pinned {
-                    win.strip.set_pinned(id, true);
+        let mut saved = session.windows.iter();
+        // The window that asked to restore takes the first saved window's
+        // tabs; it already exists and has to keep whatever it was showing
+        // folded in alongside them.
+        if let Some(first) = saved.next() {
+            if let Some(win) = self.windows.get_mut(&id) {
+                for (index, tab) in first.tabs.iter().enumerate() {
+                    // Restored tabs load when they are first shown: no
+                    // WebView is made for them now - making and dropping
+                    // one per tab held the window still for seconds.
+                    let tab_id = if index == first.active {
+                        win.open_tab(
+                            &mut self.core,
+                            &tab.url,
+                            InsertAt::End,
+                            true,
+                            None,
+                            &tab.context,
+                        )
+                    } else {
+                        win.add_unloaded_tab(&self.core, &tab.url, &tab.title, &tab.context)
+                    };
+                    if tab.pinned {
+                        win.strip.set_pinned(tab_id, true);
+                    }
                 }
+                win.mark_dirty();
             }
-            first = false;
         }
-        win.mark_dirty();
+        // Every other saved window gets a window of its own, the same way
+        // the automatic restore at startup already does - instead of
+        // folding its tabs into the one window that asked to restore.
+        for window in saved {
+            self.open_window(
+                target,
+                WindowOptions {
+                    private: false,
+                    placement: window.placement,
+                    tabs: InitialTabs::Restore(window.clone()),
+                },
+            );
+        }
     }
 
     fn on_settings_changed(&mut self, keys: &[String]) {
@@ -791,6 +809,32 @@ impl App {
 
     // ------------------------------------------------------------- lifecycle --
 
+    /// `AppAction::Quit`: exits unless some window has downloads running,
+    /// in which case a warning is shown instead - the same guarantee
+    /// closing the last window already gives, extended to the other way
+    /// the whole application can be made to quit (installing an update).
+    fn quit_with_confirmation(&mut self) {
+        let Some(win) = self
+            .windows
+            .values_mut()
+            .find(|win| win.has_active_downloads())
+        else {
+            self.begin_exit(0);
+            return;
+        };
+        win.add_infobar(
+            "warn",
+            "quit-with-downloads",
+            "infobar.downloads_running",
+            json!({}),
+            vec![InfobarAction {
+                id: "quit_anyway".into(),
+                label_key: "infobar.close_anyway".into(),
+                primary: false,
+            }],
+        );
+    }
+
     fn close_window(&mut self, id: WindowId, force: bool) {
         let last = self.windows.len() == 1;
         let Some(win) = self.windows.get_mut(&id) else {
@@ -862,9 +906,9 @@ impl App {
             |conn| crate::history::bookmarked_hosts(conn),
             move |app, bookmarked| {
                 let bookmarked = bookmarked.unwrap_or_default();
-                app.core
-                    .favicons
-                    .retain(|host, _| open_hosts.contains(host) || bookmarked.contains(host));
+                app.core.forget_favicons_except(|host| {
+                    open_hosts.contains(host) || bookmarked.contains(host)
+                });
             },
         );
         self.save_session(false);

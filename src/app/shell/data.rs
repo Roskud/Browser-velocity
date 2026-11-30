@@ -316,9 +316,19 @@ pub fn clear_at_exit(
     };
     let deadline = Instant::now() + EXIT_CLEAR_BUDGET;
     let left = || deadline.saturating_duration_since(Instant::now());
-    if let Some(win) = windows.values().find(|win| !win.private) {
-        win.chrome_view()
-            .clear_browsing_data_blocking(kinds, left());
+    match windows.values().find(|win| !win.private) {
+        Some(win) => win
+            .chrome_view()
+            .clear_browsing_data_blocking(kinds, left()),
+        // The engine can only clear a store it still has open (see this
+        // module's own doc comment): with every remaining window private,
+        // nothing is bound to the default store any more, so whatever
+        // cookies and cache a regular window left behind earlier in this
+        // run are not cleared here, contrary to the setting. Surfacing
+        // that beats leaving it silent.
+        None => tracing::warn!(
+            "clear-on-exit could not reach the default store: no regular window was open to clear it through"
+        ),
     }
     for view in views_of_open_stores(windows) {
         view.clear_browsing_data_blocking(kinds, left());

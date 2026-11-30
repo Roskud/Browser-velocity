@@ -1,6 +1,11 @@
 //! Application state shared by every window of the running profile.
 
-use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Instant};
+use std::{
+    collections::{HashMap, VecDeque},
+    path::PathBuf,
+    sync::Arc,
+    time::Instant,
+};
 
 use serde_json::{json, Value};
 use tao::{event_loop::EventLoopProxy, window::WindowId};
@@ -87,6 +92,8 @@ pub enum AppAction {
     /// Reopen the tabs of the previous run in this window.
     RestorePreviousSession(WindowId),
     Quit,
+    /// Quit even though a window has running downloads.
+    ForceQuit,
 }
 
 pub struct Core {
@@ -112,6 +119,9 @@ pub struct Core {
     /// Favicons by host (data URLs), a bounded in-memory cache backed by the
     /// profile database.
     pub favicons: HashMap<String, String>,
+    /// Hosts in `favicons`, oldest-remembered first: what `remember_favicon`
+    /// evicts from once the cache is full.
+    favicon_order: VecDeque<String>,
     /// Cached children of the bookmarks bar.
     pub bookmarks_bar: Vec<Value>,
     /// Counts changes of the bookmarks bar - its items or their sites'
@@ -195,6 +205,50 @@ pub struct Core {
 /// Maximum number of favicons kept in memory.
 const FAVICON_CACHE_LIMIT: usize = 512;
 
+/// Remembers `data_url` for `host` in `favicons`, evicting the least
+/// recently remembered entry from `order` first if it is already at
+/// `limit` - a host already in `favicons` is moved to the back of `order`
+/// instead of being evicted. Returns what `host` held before, if anything.
+fn remember_in_favicon_cache(
+    favicons: &mut HashMap<String, String>,
+    order: &mut VecDeque<String>,
+    limit: usize,
+    host: &str,
+    data_url: &str,
+) -> Option<String> {
+    if favicons.contains_key(host) {
+        order.retain(|remembered| remembered != host);
+    } else if favicons.len() >= limit {
+        if let Some(evict) = order.pop_front() {
+            favicons.remove(&evict);
+        }
+    }
+    order.push_back(host.to_string());
+    favicons.insert(host.to_string(), data_url.to_string())
+}
+
+/// As [`remember_in_favicon_cache`], but never overwrites a `host` already
+/// present - for entries loaded from storage, which must not override one
+/// a page has already reported this run.
+fn remember_in_favicon_cache_if_absent(
+    favicons: &mut HashMap<String, String>,
+    order: &mut VecDeque<String>,
+    limit: usize,
+    host: String,
+    data_url: String,
+) {
+    if favicons.contains_key(&host) {
+        return;
+    }
+    if favicons.len() >= limit {
+        if let Some(evict) = order.pop_front() {
+            favicons.remove(&evict);
+        }
+    }
+    order.push_back(host.clone());
+    favicons.insert(host, data_url);
+}
+
 impl Core {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -230,6 +284,7 @@ impl Core {
             next_view_id: 1,
             language,
             favicons: HashMap::new(),
+            favicon_order: VecDeque::new(),
             bookmarks_bar: Vec::new(),
             bookmarks_rev: 0,
             bookmarks_other: false,
@@ -551,16 +606,31 @@ impl Core {
             .ok_or_else(|| "default context missing".to_string())
     }
 
+    /// Remembers a favicon loaded from the database at startup. Unlike
+    /// [`Core::remember_favicon`], it never overwrites one a page has
+    /// already reported this run (more current than what was stored
+    /// before), and it is not persisted again - it came from there.
+    pub fn remember_loaded_favicon(&mut self, host: String, data_url: String) {
+        remember_in_favicon_cache_if_absent(
+            &mut self.favicons,
+            &mut self.favicon_order,
+            FAVICON_CACHE_LIMIT,
+            host,
+            data_url,
+        );
+    }
+
     pub fn remember_favicon(&mut self, host: &str, data_url: &str, persist: bool) {
         if host.is_empty() || data_url.len() > 200_000 {
             return;
         }
-        if self.favicons.len() >= FAVICON_CACHE_LIMIT && !self.favicons.contains_key(host) {
-            if let Some(evict) = self.favicons.keys().next().cloned() {
-                self.favicons.remove(&evict);
-            }
-        }
-        let previous = self.favicons.insert(host.to_string(), data_url.to_string());
+        let previous = remember_in_favicon_cache(
+            &mut self.favicons,
+            &mut self.favicon_order,
+            FAVICON_CACHE_LIMIT,
+            host,
+            data_url,
+        );
         // A site on the bookmarks bar has a new icon: the bar is sent again,
         // by every window that shows it (see `BrowserWindow::flush`).
         if previous.as_deref() != Some(data_url)
@@ -583,6 +653,14 @@ impl Core {
                 Ok(())
             });
         }
+    }
+
+    /// Drops every favicon except those `keep` approves of.
+    pub fn forget_favicons_except(&mut self, keep: impl Fn(&str) -> bool) {
+        self.favicons.retain(|host, _| keep(host));
+        let favicons = &self.favicons;
+        self.favicon_order
+            .retain(|host| favicons.contains_key(host));
     }
 
     pub fn favicon_for_url(&self, url: &str) -> Option<&String> {
@@ -618,20 +696,31 @@ impl Core {
 /// The language pages are translated into: the one chosen, else the
 /// language of Windows, else the language of the interface.
 pub fn translate_target(settings: &crate::settings::Settings, ui_language: &str) -> String {
+    translate_target_for(settings, ui_language, &system_language())
+}
+
+fn translate_target_for(
+    settings: &crate::settings::Settings,
+    ui_language: &str,
+    system_language: &str,
+) -> String {
     if !settings.translate_target.is_empty() {
         return settings.translate_target.clone();
     }
-    crate::translate::primary_language(&system_language())
-        .unwrap_or_else(|| ui_language.to_string())
+    crate::translate::primary_language(system_language).unwrap_or_else(|| ui_language.to_string())
 }
 
 /// Resolves the "auto" language setting from the system locale.
 pub fn resolve_language(setting: &str) -> String {
+    resolve_language_for(setting, &system_language())
+}
+
+fn resolve_language_for(setting: &str, system_language: &str) -> String {
     match setting {
         "ru" => "ru".into(),
         "en" => "en".into(),
         _ => {
-            if system_language().to_ascii_lowercase().starts_with("ru") {
+            if system_language.to_ascii_lowercase().starts_with("ru") {
                 "ru".into()
             } else {
                 "en".into()
@@ -660,4 +749,98 @@ fn system_language() -> String {
         .or_else(|_| std::env::var("LC_MESSAGES"))
         .or_else(|_| std::env::var("LANG"))
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_language_prefers_an_explicit_setting_over_the_system_locale() {
+        assert_eq!(resolve_language_for("ru", "en-US"), "ru");
+        assert_eq!(resolve_language_for("en", "ru-RU"), "en");
+    }
+
+    #[test]
+    fn resolve_language_falls_back_to_the_system_locale() {
+        assert_eq!(resolve_language_for("auto", "ru-RU"), "ru");
+        assert_eq!(resolve_language_for("auto", "RU"), "ru");
+        assert_eq!(resolve_language_for("auto", "ru_RU.UTF-8"), "ru");
+        assert_eq!(resolve_language_for("auto", "en-US"), "en");
+        // Anything that is not "ru" or "en" falls through the same way an
+        // unset or unrecognized locale does: to "en".
+        assert_eq!(resolve_language_for("", ""), "en");
+        assert_eq!(resolve_language_for("fr", "fr-FR"), "en");
+    }
+
+    #[test]
+    fn translate_target_prefers_an_explicit_setting() {
+        let settings = crate::settings::Settings {
+            translate_target: "de".into(),
+            ..crate::settings::Settings::default()
+        };
+        assert_eq!(translate_target_for(&settings, "en", "ru-RU"), "de");
+    }
+
+    #[test]
+    fn translate_target_falls_back_to_the_system_locale_then_the_interface_language() {
+        let settings = crate::settings::Settings::default();
+        assert_eq!(translate_target_for(&settings, "en", "ru-RU"), "ru");
+        // A locale translate::primary_language reads nothing out of: the
+        // interface language, instead.
+        assert_eq!(translate_target_for(&settings, "en", ""), "en");
+    }
+
+    #[test]
+    fn favicon_cache_evicts_the_oldest_entry_once_full_not_an_arbitrary_one() {
+        let mut favicons = HashMap::new();
+        let mut order = VecDeque::new();
+        for (host, icon) in [("a", "1"), ("b", "2"), ("c", "3")] {
+            remember_in_favicon_cache(&mut favicons, &mut order, 3, host, icon);
+        }
+        assert_eq!(favicons.len(), 3);
+        // Full: remembering a fourth host evicts "a", the oldest, not
+        // whichever one a HashMap happens to iterate first.
+        remember_in_favicon_cache(&mut favicons, &mut order, 3, "d", "4");
+        assert_eq!(favicons.len(), 3);
+        assert!(!favicons.contains_key("a"), "the oldest entry survived");
+        for host in ["b", "c", "d"] {
+            assert!(favicons.contains_key(host), "{host} was evicted instead");
+        }
+    }
+
+    #[test]
+    fn favicon_cache_touching_an_entry_again_keeps_it_from_being_the_next_eviction() {
+        let mut favicons = HashMap::new();
+        let mut order = VecDeque::new();
+        for (host, icon) in [("a", "1"), ("b", "2"), ("c", "3")] {
+            remember_in_favicon_cache(&mut favicons, &mut order, 3, host, icon);
+        }
+        // "a" is remembered again: it is now the freshest, not the oldest.
+        remember_in_favicon_cache(&mut favicons, &mut order, 3, "a", "1-new");
+        remember_in_favicon_cache(&mut favicons, &mut order, 3, "d", "4");
+        assert!(
+            favicons.contains_key("a"),
+            "a recently-touched entry was evicted"
+        );
+        assert!(!favicons.contains_key("b"), "b, now the oldest, survived");
+    }
+
+    #[test]
+    fn favicon_cache_if_absent_never_overwrites_an_existing_entry() {
+        let mut favicons = HashMap::new();
+        let mut order = VecDeque::new();
+        remember_in_favicon_cache(&mut favicons, &mut order, 3, "a", "fresh");
+        remember_in_favicon_cache_if_absent(
+            &mut favicons,
+            &mut order,
+            3,
+            "a".into(),
+            "stale from storage".into(),
+        );
+        assert_eq!(favicons.get("a"), Some(&"fresh".to_string()));
+        remember_in_favicon_cache_if_absent(&mut favicons, &mut order, 3, "b".into(), "2".into());
+        assert_eq!(favicons.get("b"), Some(&"2".to_string()));
+        assert_eq!(favicons.len(), 2);
+    }
 }
