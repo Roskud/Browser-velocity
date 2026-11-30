@@ -1435,7 +1435,7 @@ impl BrowserWindow {
             from: from.map(str::to_string),
             target: target.to_string(),
         };
-        self.translate_next_batch(core, id, &job, 0, accumulated);
+        self.translate_next_batch(core, id, &job, 0, accumulated, 0);
     }
 
     /// Asks for the translation of one batch of the page's own text, and
@@ -1451,13 +1451,30 @@ impl BrowserWindow {
         job: &TranslateJob,
         batch_index: usize,
         accumulated: Vec<String>,
+        translated_batches: usize,
     ) {
         if !translate_job_is_current(self.strip.get(id).map(|tab| tab.url.as_str()), &job.url) {
             return;
         }
         let Some(range) = job.batches.get(batch_index).cloned() else {
+            if translated_batches == 0 {
+                // Not one batch came back translated: the translator did not
+                // answer, refused (it limits how often one address may ask)
+                // or answered in a way that could not be read. Said so,
+                // rather than marking an untouched page "translated".
+                tracing::warn!(
+                    batches = job.batches.len(),
+                    "no part of the page could be translated"
+                );
+                self.toast("danger", "toast.translate_failed", json!({}));
+                self.offer_translation(core, id);
+                return;
+            }
             if let Some(view) = self.views.get(&id) {
                 view.eval(&crate::translate::apply_script(&accumulated));
+            }
+            if translated_batches < job.batches.len() {
+                self.toast("info", "toast.translate_partial", json!({}));
             }
             self.nav.entry(id).or_default().translated = true;
             self.offer_translation(core, id);
@@ -1468,7 +1485,14 @@ impl BrowserWindow {
             job.from.as_deref(),
             &job.target,
         ) else {
-            self.translate_next_batch(core, id, job, batch_index + 1, accumulated);
+            self.translate_next_batch(
+                core,
+                id,
+                job,
+                batch_index + 1,
+                accumulated,
+                translated_batches,
+            );
             return;
         };
         let count = range.len();
@@ -1481,14 +1505,32 @@ impl BrowserWindow {
             TRANSLATE_MAX_ANSWER_BYTES,
             TRANSLATE_TIMEOUT,
             move |result| {
-                let translated = result
-                    .ok()
-                    .and_then(|bytes| crate::translate::split_translated_batch(&bytes, count));
+                let translated = match result {
+                    Ok(bytes) => {
+                        let split = crate::translate::split_translated_batch(&bytes, count);
+                        if split.is_none() {
+                            // Most often a page saying that too many requests
+                            // came from this address, not a translation.
+                            tracing::warn!(
+                                bytes = bytes.len(),
+                                start = %String::from_utf8_lossy(&bytes[..bytes.len().min(80)]),
+                                "the translator's answer could not be read"
+                            );
+                        }
+                        split
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "the translator could not be reached");
+                        None
+                    }
+                };
                 let _ =
                     events.send_event(crate::app::shell::UserEvent::Task(Box::new(move |app| {
                         let mut accumulated = accumulated;
+                        let mut translated_batches = translated_batches;
                         if let Some(translated) = translated {
                             accumulated[range.clone()].clone_from_slice(&translated);
+                            translated_batches += 1;
                         }
                         if let Some(win) = app.windows.get_mut(&window) {
                             win.translate_next_batch(
@@ -1497,6 +1539,7 @@ impl BrowserWindow {
                                 &job,
                                 batch_index + 1,
                                 accumulated,
+                                translated_batches,
                             );
                         }
                     })));

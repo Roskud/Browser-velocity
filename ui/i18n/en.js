@@ -1530,6 +1530,8 @@ export default {
   "infobar.export_save": "Save with passwords",
   "toast.export_saved": "Saved {count} proxies — {file}",
   "toast.export_failed": "The file could not be written.",
+  "toast.translate_failed": "The translator did not answer, or limited requests for now. Try again later.",
+  "toast.translate_partial": "Part of the page could not be translated.",
   "toast.translate_unavailable": "This page cannot be translated.",
   "about.update.latest": "Velocity is up to date",
   "about.update.checking": "Checking for updates…",

@@ -1532,6 +1532,8 @@ export default {
   "infobar.export_save": "Сохранить с паролями",
   "toast.export_saved": "Сохранено прокси: {count} — {file}",
   "toast.export_failed": "Не удалось записать файл.",
+  "toast.translate_failed": "Переводчик не ответил или временно ограничил запросы. Попробуйте позже.",
+  "toast.translate_partial": "Часть страницы перевести не удалось.",
   "toast.translate_unavailable": "Эту страницу нельзя перевести.",
   "about.update.latest": "Вы используете последнюю версию Velocity",
   "about.update.checking": "Проверка обновлений…",
