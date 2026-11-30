@@ -171,6 +171,9 @@ function renderTabs() {
     const cls = tabClasses(tab, active);
     if (node.className !== cls && !node.classList.contains("dragging")) node.className = cls;
     node.setAttribute("aria-selected", active ? "true" : "false");
+    // Roving tabindex: only the active tab is in the Tab order, like
+    // segmented() in lib/page.js - arrow keys move within the strip.
+    node.setAttribute("tabindex", active ? "0" : "-1");
     const title = tab.title || tab.url || t("chrome.new_tab");
     if (node.parts.title.textContent !== title) node.parts.title.textContent = title;
     const tooltip = tab.url && tab.url !== title ? `${title}\n${tab.url}` : title;
@@ -1124,6 +1127,19 @@ function wire() {
   els.tabs.addEventListener("scroll", updateTabScroll, { passive: true });
   els.tabsLeft.addEventListener("click", () => pageTabs(-1));
   els.tabsRight.addEventListener("click", () => pageTabs(1));
+  // Roving-tabindex navigation of the strip, like segmented() in lib/page.js.
+  els.tabs.addEventListener("keydown", (event) => {
+    const step = { ArrowRight: 1, ArrowLeft: -1 }[event.key];
+    const current = event.target.closest(".tab");
+    if (!step || !current) return;
+    event.preventDefault();
+    const tabs = Array.from(els.tabs.querySelectorAll(".tab"));
+    const at = tabs.indexOf(current);
+    if (at === -1) return;
+    const next = tabs[(at + step + tabs.length) % tabs.length];
+    send("tabs.activate", { id: Number(next.dataset.id) });
+    next.focus();
+  });
 
   // Find bar.
   els.findInput.addEventListener("input", sendFind);

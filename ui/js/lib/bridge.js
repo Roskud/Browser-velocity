@@ -11,6 +11,16 @@ let nextId = 1;
 const pending = new Map();
 const listeners = new Map();
 
+// A backstop against a host that never answers a specific command at all
+// (a bug, an unhandled path), which would otherwise leave the matching
+// Promise - and whatever UI controls are waiting on it, e.g. a dialog's
+// footer buttons - stuck forever. Well above every command's own known
+// worst case on the host side (the slowest, an extension or update
+// install, is 180s: src/extensions/webstore.rs's PACKAGE_TIMEOUT and
+// src/update/mod.rs's INSTALL_TIMEOUT), so this only ever fires for a
+// command that was never going to answer, not one still working.
+const CALL_TIMEOUT_MS = 240_000;
+
 function receive(message) {
   if (!message || typeof message !== "object") return;
   if (typeof message.event === "string") {
@@ -29,6 +39,7 @@ function receive(message) {
   const entry = pending.get(message.id);
   if (!entry) return;
   pending.delete(message.id);
+  clearTimeout(entry.timer);
   if (message.ok) {
     entry.resolve(message.data);
   } else {
@@ -70,10 +81,19 @@ function post(message) {
 export function call(cmd, args) {
   return new Promise((resolve, reject) => {
     const id = nextId++;
-    pending.set(id, { resolve, reject });
+    const entry = { resolve, reject, timer: null };
+    pending.set(id, entry);
+    entry.timer = setTimeout(() => {
+      if (pending.delete(id)) {
+        const error = new Error(`"${cmd}" did not answer in time`);
+        error.code = "timeout";
+        reject(error);
+      }
+    }, CALL_TIMEOUT_MS);
     const outcome = post({ id, cmd, args: args === undefined ? {} : args, t: token });
     if (outcome !== "sent") {
       pending.delete(id);
+      clearTimeout(entry.timer);
       const error = new Error(outcome === "too_large" ? "the request is too large" : "host bridge unavailable");
       error.code = outcome;
       reject(error);

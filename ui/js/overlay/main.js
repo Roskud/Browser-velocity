@@ -1557,7 +1557,7 @@ on("overlay.show", async (payload) => {
   } catch (error) {
     console.error("popup failed", payload.kind, error);
   }
-  if (mine !== generation) return; // superseded while loading
+  if (!current || mine !== generation) return; // superseded, or hidden, while loading
   if (!node) {
     close();
     return;

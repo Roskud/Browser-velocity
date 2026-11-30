@@ -94,6 +94,32 @@ test("user actions are sent to the host as commands", async ({ page }) => {
   expect(calls).toContainEqual({ cmd: "tabs.close", args: { id: 2 } });
 });
 
+test("the tab strip is reachable and navigable by keyboard, with a roving tabindex", async ({ page }) => {
+  await open(page);
+  const tabs = page.locator(".tab");
+  // Only the active tab (snapshot.active = 2, the second tab) is in the Tab
+  // order - a screen reader announcing role="tab"/aria-selected sets the
+  // same arrow-key expectation segmented() already meets elsewhere.
+  await expect(tabs.nth(0)).toHaveAttribute("tabindex", "-1");
+  await expect(tabs.nth(1)).toHaveAttribute("tabindex", "0");
+  await expect(tabs.nth(2)).toHaveAttribute("tabindex", "-1");
+
+  await tabs.nth(1).focus();
+  await page.keyboard.press("ArrowRight");
+  expect(await page.evaluate(() => window.__mock.last("tabs.activate"))).toEqual({ id: 3 });
+  await expect(tabs.nth(2)).toBeFocused();
+
+  await page.keyboard.press("ArrowLeft");
+  await page.keyboard.press("ArrowLeft");
+  expect(await page.evaluate(() => window.__mock.last("tabs.activate"))).toEqual({ id: 1 });
+  await expect(tabs.nth(0)).toBeFocused();
+
+  // Wraps around at either end.
+  await page.keyboard.press("ArrowLeft");
+  expect(await page.evaluate(() => window.__mock.last("tabs.activate"))).toEqual({ id: 4 });
+  await expect(tabs.nth(3)).toBeFocused();
+});
+
 test("toolbar buttons open their popups with an anchor rectangle", async ({ page }) => {
   await open(page);
   for (const [selector, kind] of [

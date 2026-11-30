@@ -88,7 +88,11 @@ export function dayKey(ms) {
 export function relativeTime(ms) {
   const seconds = Math.max(0, (Date.now() - ms) / 1000);
   if (seconds < 45) return t("time.just_now");
-  if (seconds < 3600) return t("time.minutes_ago", { n: Math.max(1, Math.round(seconds / 60)) });
+  // Compared against the already-rounded minute, not the raw seconds: 59
+  // minutes 45 seconds would otherwise round to the "60" this branch was
+  // meant to hand off at, and read "60 min ago" instead of "1 h ago".
+  const minutes = Math.round(seconds / 60);
+  if (minutes < 60) return t("time.minutes_ago", { n: Math.max(1, minutes) });
   if (seconds < 86400) return t("time.hours_ago", { n: Math.round(seconds / 3600) });
   return formatDateTime(ms);
 }

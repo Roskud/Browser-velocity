@@ -35,6 +35,26 @@ function words(page, lang = "en") {
   return page.evaluate(async (code) => (await import(`/i18n/${code}.js`)).default, lang);
 }
 
+test("overlay.hide while a popup's own host round trip is still pending does not crash", async ({ page }) => {
+  // views.downloads (like several others) awaits a call() before returning
+  // its node. The mock always answers on the next macrotask (setTimeout 0),
+  // so firing both events synchronously, in the same evaluate(), lands
+  // overlay.hide - and teardown()'s current = null - before that answer
+  // ever arrives and resumes the still-pending overlay.show handler.
+  const errors = collectErrors(page);
+  await installMockHost(page);
+  await page.goto("/overlay.html?theme=dark&lang=en");
+  await expect.poll(() => page.evaluate(() => window.__mock.count("overlay.ready"))).toBe(1);
+  await page.evaluate(() => {
+    window.__mock.emit("overlay.show", { kind: "downloads", data: {}, generation: 1, max_width: 900, max_height: 600, anchor_width: 480 });
+    window.__mock.emit("overlay.hide", {});
+  });
+  // Lets downloads.list's deferred reply actually arrive and resume the
+  // (by then superseded) overlay.show handler.
+  await page.waitForTimeout(50);
+  expect(errors).toEqual([]);
+});
+
 test("main menu lists commands and reports its size", async ({ page }) => {
   const errors = await openPopup(page, "main_menu", { zoom: 1.1, show_bookmarks_bar: true, devtools: true, web_page: true });
   await expect(page.locator(".menu-item")).toHaveCount(18);
