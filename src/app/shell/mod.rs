@@ -581,24 +581,7 @@ impl App {
             self.core.apply_proxy_settings();
         }
         self.sync_restart_notice();
-        // The spare view carries only some settings (see
-        // `Core::content_settings`): making it again for others is a view
-        // made for nothing, and the window waits while one is made.
-        const SPARE_SETTINGS: &[&str] = &[
-            "theme",
-            "download_dir",
-            "tracking_prevention",
-            "adblock_enabled",
-            "password_autosave",
-            "general_autofill",
-            "block_notification_requests",
-            "devtools_enabled",
-            "file_urls_enabled",
-        ];
-        if keys
-            .iter()
-            .any(|key| SPARE_SETTINGS.contains(&key.as_str()))
-        {
+        if spare_view_follows(keys) {
             self.renew_spare_views();
         }
     }
@@ -1226,7 +1209,7 @@ impl App {
         let state_due = self
             .windows
             .values()
-            .filter_map(|win| win.flush_due())
+            .filter_map(|win| win.flush_due(&self.core))
             .min();
         for due in [
             popup_due,
@@ -1247,6 +1230,29 @@ impl App {
         }
         ControlFlow::WaitUntil(next)
     }
+}
+
+/// The settings the spare view depends on: whether there is to be one at all,
+/// and those it is made with (see `Core::content_settings`).
+const SPARE_SETTINGS: &[&str] = &[
+    "preload_new_tab",
+    "theme",
+    "download_dir",
+    "tracking_prevention",
+    "adblock_enabled",
+    "password_autosave",
+    "general_autofill",
+    "block_notification_requests",
+    "devtools_enabled",
+    "file_urls_enabled",
+];
+
+/// Is the spare view to be made again (or let go of) after a change of
+/// `keys`? Only for the settings it depends on: making it again for others
+/// is a view made for nothing, and the window waits while one is made.
+fn spare_view_follows(keys: &[String]) -> bool {
+    keys.iter()
+        .any(|key| SPARE_SETTINGS.contains(&key.as_str()))
 }
 
 fn resolve_profile(global: &Db, requested: Option<String>) -> Result<Profile, String> {
@@ -1333,9 +1339,20 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
                     true,
                 );
                 if open {
-                    let _ = platform::open_external_url(
-                        "https://developer.microsoft.com/microsoft-edge/webview2/#download-section",
-                    );
+                    // Waits for the shell (a little while at most): the
+                    // process ends right after, and the shell with it.
+                    let page =
+                        "https://developer.microsoft.com/microsoft-edge/webview2/#download-section";
+                    if let Err(err) = platform::open_external_url(page) {
+                        tracing::warn!(%err, "cannot open the download page of the WebView2 Runtime");
+                        platform::message_box(
+                            crate::PRODUCT_NAME,
+                            &format!(
+                                "The download page could not be opened. Its address is:\n\n{page}"
+                            ),
+                            false,
+                        );
+                    }
                 }
                 return EXIT_NO_RUNTIME;
             }
@@ -1490,4 +1507,57 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
             waker.arm(deadline);
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{spare_view_follows, SPARE_SETTINGS};
+
+    fn follows(key: &str) -> bool {
+        spare_view_follows(&[key.to_string()])
+    }
+
+    #[test]
+    fn turning_the_spare_view_on_or_off_takes_effect_at_once() {
+        // Off: the idle view goes. On: one is made, also when no tab has
+        // used one yet and the window in use stays the same.
+        assert!(follows("preload_new_tab"));
+    }
+
+    #[test]
+    fn the_spare_view_is_made_again_for_what_it_is_made_with_only() {
+        for key in [
+            "theme",
+            "download_dir",
+            "tracking_prevention",
+            "adblock_enabled",
+            "password_autosave",
+            "general_autofill",
+            "block_notification_requests",
+            "devtools_enabled",
+            "file_urls_enabled",
+        ] {
+            assert!(follows(key), "{key}");
+        }
+        for key in [
+            "accent",
+            "density",
+            "show_bookmarks_bar",
+            "language",
+            "homepage",
+        ] {
+            assert!(!follows(key), "{key}");
+        }
+        assert!(spare_view_follows(&["accent".into(), "theme".into()]));
+        assert!(!spare_view_follows(&[]));
+    }
+
+    #[test]
+    fn every_setting_named_for_the_spare_view_is_a_setting() {
+        // A misspelt name would never match a change.
+        let settings = serde_json::to_value(crate::settings::Settings::default()).unwrap();
+        for key in SPARE_SETTINGS {
+            assert!(settings.get(key).is_some(), "{key}");
+        }
+    }
 }

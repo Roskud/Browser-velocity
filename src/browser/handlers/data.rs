@@ -523,16 +523,39 @@ pub fn handle(
             }
             let open: Open = parse!(raw);
             let show = command == "downloads.show";
-            db(core, responder, move |conn| {
-                open_download(conn, open.id, open.confirmed, show)
-            })
+            // Looked up and checked against the open policy on the
+            // database's thread; the shell's answer is the reply. The window
+            // waits for neither.
+            core.db.spawn(
+                move |conn| Ok(download_to_open(conn, open.id, open.confirmed, show)),
+                move |found| {
+                    let path = match found {
+                        Ok(Ok(path)) => path,
+                        Ok(Err(err)) => return responder.send(Err(err)),
+                        Err(err) => return responder.send(Err(err.into())),
+                    };
+                    if show {
+                        // Explorer is started, and is not waited for.
+                        let shown = crate::app::shell::platform::show_in_folder(&path);
+                        responder.send(shown.map(|()| Value::Null).map_err(CmdError::internal));
+                    } else {
+                        crate::app::shell::platform::open_path(&path, move |opened| {
+                            responder.send(shell_reply(opened, "file_missing"))
+                        });
+                    }
+                },
+            );
+            None
         }
         "downloads.open_dir" => {
-            let dir = core.download_dir().to_path_buf();
-            if let Err(err) = crate::app::shell::platform::open_path(&dir) {
-                return Some(Err(CmdError::internal(err)));
-            }
-            Some(Ok(Value::Null))
+            // The shell's answer is the reply. The window waits neither for
+            // it nor for a look at the folder: one on a drive that is gone
+            // can keep whoever looks waiting for long.
+            let dir = core.download_dir();
+            crate::app::shell::platform::open_path(&dir, move |opened| {
+                responder.send(shell_reply(opened, "folder_missing"))
+            });
+            None
         }
         "downloads.cancel" | "downloads.pause" | "downloads.resume" => {
             #[derive(Deserialize)]
@@ -594,13 +617,14 @@ where
     None
 }
 
-/// Opens a finished download (or its folder), subject to the open policy.
-fn open_download(
+/// The file of a finished download, to be opened - when the open policy
+/// lets it be - or, with `show_in_folder`, shown in its folder.
+fn download_to_open(
     conn: &rusqlite::Connection,
     id: i64,
     confirmed: bool,
     show_in_folder: bool,
-) -> CmdResult {
+) -> Result<std::path::PathBuf, CmdError> {
     let download =
         downloads::get(conn, id)?.ok_or_else(|| CmdError::not_found("download not found"))?;
     let path = std::path::PathBuf::from(&download.path);
@@ -608,8 +632,7 @@ fn open_download(
         return Err(CmdError::new("file_missing", "the file is no longer there"));
     }
     if show_in_folder {
-        crate::app::shell::platform::show_in_folder(&path).map_err(CmdError::internal)?;
-        return Ok(Value::Null);
+        return Ok(path);
     }
     match downloads::open_decision(&download) {
         OpenDecision::Refuse => Err(CmdError::invalid("the download is not complete")),
@@ -617,9 +640,94 @@ fn open_download(
             "confirm_required",
             "this file type can run programs; confirm before opening",
         )),
-        OpenDecision::Confirm | OpenDecision::Open => {
-            crate::app::shell::platform::open_path(&path).map_err(CmdError::internal)?;
-            Ok(Value::Null)
+        OpenDecision::Confirm | OpenDecision::Open => Ok(path),
+    }
+}
+
+/// The reply to a request the shell answered. A file or folder that is not
+/// there is said so with `missing` (the code the page has words for);
+/// anything else that went wrong, as the shell put it.
+fn shell_reply(opened: std::io::Result<()>, missing: &str) -> CmdResult {
+    match opened {
+        Ok(()) => Ok(Value::Null),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            Err(CmdError::new(missing, err.to_string()))
         }
+        Err(err) => Err(CmdError::internal(err)),
+    }
+}
+
+#[cfg(test)]
+mod download_tests {
+    use super::{download_to_open, shell_reply};
+    use crate::{
+        downloads::{self, DownloadState},
+        storage::{open_memory_connection, PROFILE_SCHEMA},
+    };
+
+    #[test]
+    fn what_the_shell_says_reaches_the_page() {
+        assert_eq!(
+            shell_reply(Ok(()), "file_missing"),
+            Ok(serde_json::Value::Null)
+        );
+        // Not there: in the page's words for a file, or for the folder.
+        let gone = || std::io::Error::new(std::io::ErrorKind::NotFound, "ShellExecute (3)");
+        assert_eq!(
+            shell_reply(Err(gone()), "folder_missing").unwrap_err().code,
+            "folder_missing"
+        );
+        assert_eq!(
+            shell_reply(Err(gone()), "file_missing").unwrap_err().code,
+            "file_missing"
+        );
+        // Anything else as a failure, with the shell's own account.
+        let refused = shell_reply(
+            Err(std::io::Error::other("ShellExecute failed (5)")),
+            "file_missing",
+        )
+        .unwrap_err();
+        assert_eq!(refused.code, "internal");
+        assert!(refused.message.contains("(5)"));
+    }
+
+    #[test]
+    fn a_download_is_handed_to_the_shell_only_as_the_open_policy_allows() {
+        let conn = open_memory_connection(&PROFILE_SCHEMA).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let record = |name: &str, state: DownloadState| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"x").unwrap();
+            let path = path.to_string_lossy().into_owned();
+            let id =
+                downloads::insert(&conn, "https://example.com/f", &path, "", 1, false).unwrap();
+            downloads::finish(&conn, id, state, None, None).unwrap();
+            id
+        };
+        let report = record("report.pdf", DownloadState::Completed);
+        let setup = record("setup.exe", DownloadState::Completed);
+        let broken = record("broken.zip", DownloadState::Interrupted);
+        let code = |id, confirmed, show| {
+            download_to_open(&conn, id, confirmed, show)
+                .unwrap_err()
+                .code
+        };
+
+        assert!(download_to_open(&conn, report, false, false)
+            .unwrap()
+            .ends_with("report.pdf"));
+        // A program: only once the user said yes - but it may always be
+        // shown in its folder.
+        assert_eq!(code(setup, false, false), "confirm_required");
+        assert!(download_to_open(&conn, setup, true, false)
+            .unwrap()
+            .ends_with("setup.exe"));
+        assert!(download_to_open(&conn, setup, false, true).is_ok());
+        assert_eq!(code(broken, true, false), "invalid_argument");
+        assert_eq!(code(9999, true, false), "not_found");
+        // A file that is gone is said so before the shell is asked.
+        std::fs::remove_file(dir.path().join("report.pdf")).unwrap();
+        assert_eq!(code(report, false, false), "file_missing");
+        assert_eq!(code(report, false, true), "file_missing");
     }
 }

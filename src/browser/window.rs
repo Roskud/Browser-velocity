@@ -40,6 +40,49 @@ mod extension_popup;
 /// The least time between two states sent to the toolbar.
 const STATE_GAP: std::time::Duration = std::time::Duration::from_millis(33);
 
+/// The toolbar's height as the window follows it: the latest height its
+/// document reported, and the number of the state snapshot it was measured
+/// with.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ChromeHeight {
+    height: f64,
+    rev: u64,
+}
+
+impl ChromeHeight {
+    /// Takes a report of `height`, measured with snapshot `rev` rendered,
+    /// when `sent` is the number of the last snapshot sent. Returns whether
+    /// the height changed, so that the page is to move.
+    fn take_report(&mut self, height: f64, rev: u64, sent: u64) -> bool {
+        // A document cannot have rendered a snapshot that was never sent.
+        let rev = rev.min(sent);
+        // Measured before a snapshot whose height is already followed: it
+        // says how the toolbar looked earlier. Any other report counts, also
+        // one measured before the latest snapshot - the document reports
+        // only when its height changes, so a report for the latest one may
+        // never come.
+        if rev < self.rev {
+            return false;
+        }
+        self.rev = rev;
+        let height = height.clamp(0.0, super::layout::CHROME_MAX_HEIGHT);
+        if (height - self.height).abs() <= 0.5 {
+            return false;
+        }
+        self.height = height;
+        true
+    }
+}
+
+/// Does the toolbar need a new state? When something it shows changed
+/// (`dirty`), and when the bookmarks bar it shows is older than the bar
+/// there is now - a site on it has a new icon, or the bar was read again: a
+/// state carries the bar only when it changed, and nothing else may come
+/// along to bring it.
+fn toolbar_wants_state(dirty: bool, bar_shown: bool, bar_sent: Option<u64>, bar_now: u64) -> bool {
+    dirty || (bar_shown && bar_sent != Some(bar_now))
+}
+
 /// What to open in a new window.
 pub enum InitialTabs {
     /// One new tab page.
@@ -204,11 +247,9 @@ pub struct BrowserWindow {
     /// window: it is not made again until the window closes.
     pub translate_declined: std::collections::HashSet<String>,
     pub nav: HashMap<TabId, NavMeta>,
-    chrome_height: f64,
-    /// Number of the last state snapshot sent to the toolbar, and the number
-    /// of the snapshot its last height report was measured for.
+    chrome_height: ChromeHeight,
+    /// Number of the last state snapshot sent to the toolbar.
     chrome_rev: u64,
-    chrome_height_rev: u64,
     /// The theme the toolbar document last said it shows, and its language.
     chrome_theme: String,
     chrome_language: String,
@@ -407,9 +448,13 @@ impl BrowserWindow {
             store_offer: None,
             translate_declined: Default::default(),
             nav: HashMap::new(),
-            chrome_height,
+            // A guess until the toolbar reports: it does with its first
+            // state.
+            chrome_height: ChromeHeight {
+                height: chrome_height,
+                rev: 0,
+            },
             chrome_rev: 0,
-            chrome_height_rev: 0,
             chrome_theme: String::new(),
             chrome_language: String::new(),
             chrome_bookmarks: 0,
@@ -517,7 +562,7 @@ impl BrowserWindow {
         WindowLayout {
             width: size.0,
             height: size.1,
-            chrome_height: self.chrome_height,
+            chrome_height: self.chrome_height.height,
             fullscreen: self.fullscreen || self.page_fullscreen,
         }
     }
@@ -537,19 +582,10 @@ impl BrowserWindow {
     }
 
     /// The toolbar reported its height (find bar, info bars...), measured
-    /// with state snapshot number `rev` rendered.
+    /// with state snapshot number `rev` rendered (see
+    /// [`ChromeHeight::take_report`]).
     pub fn set_chrome_layout(&mut self, height: f64, rev: u64) {
-        // Measured before the document had any state: what it says of its
-        // height is about to change, and following it would move the page
-        // twice.
-        if rev == 0 && self.chrome_rev > 0 {
-            return;
-        }
-        let height = height.clamp(0.0, super::layout::CHROME_MAX_HEIGHT);
-        // A document cannot have rendered a snapshot that was never sent.
-        self.chrome_height_rev = rev.min(self.chrome_rev);
-        if (height - self.chrome_height).abs() > 0.5 {
-            self.chrome_height = height;
+        if self.chrome_height.take_report(height, rev, self.chrome_rev) {
             self.layout();
         }
     }
@@ -656,7 +692,7 @@ impl BrowserWindow {
     /// The toolbar's height as last reported, and the number of the state
     /// snapshot it was measured for.
     pub fn chrome_layout(&self) -> (f64, u64) {
-        (self.chrome_height, self.chrome_height_rev)
+        (self.chrome_height.height, self.chrome_height.rev)
     }
 
     /// The next state snapshot for the toolbar, numbered.
@@ -685,11 +721,21 @@ impl BrowserWindow {
 
     /// When the toolbar is to be sent its state next, if it is to be sent
     /// one: states are sent at most every [`STATE_GAP`].
-    pub fn flush_due(&self) -> Option<Instant> {
-        (self.dirty && self.chrome_token.is_some()).then(|| {
+    pub fn flush_due(&self, core: &Core) -> Option<Instant> {
+        (self.state_wanted(core) && self.chrome_token.is_some()).then(|| {
             self.last_flush
                 .map_or_else(Instant::now, |at| at + STATE_GAP)
         })
+    }
+
+    /// Does the toolbar need a new state (see [`toolbar_wants_state`])?
+    fn state_wanted(&self, core: &Core) -> bool {
+        toolbar_wants_state(
+            self.dirty,
+            core.settings.show_bookmarks_bar,
+            self.chrome_bookmarks_rev,
+            core.bookmarks_rev,
+        )
     }
 
     pub fn mark_dirty(&mut self) {
@@ -1656,7 +1702,7 @@ impl BrowserWindow {
 
     /// Pushes the state snapshot to the toolbar if anything changed.
     pub fn flush(&mut self, core: &Core) {
-        if !self.dirty || self.chrome_token.is_none() {
+        if !self.state_wanted(core) || self.chrome_token.is_none() {
             return;
         }
         // Changes that come in a burst (a download's progress, popups
@@ -2211,7 +2257,7 @@ impl BrowserWindow {
     }
 
     pub fn chrome_height(&self) -> f64 {
-        self.chrome_height
+        self.chrome_height.height
     }
 }
 
@@ -2278,8 +2324,103 @@ fn position_is_visible(window: &Window) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::page_protected;
+    use super::{page_protected, toolbar_wants_state, ChromeHeight};
     use crate::privacy::FilterShared;
+
+    /// The window's first guess at the toolbar's height: the comfortable
+    /// toolbar without the bookmarks bar.
+    fn guessed() -> ChromeHeight {
+        ChromeHeight {
+            height: 84.0,
+            rev: 0,
+        }
+    }
+
+    #[test]
+    fn a_height_measured_before_any_state_counts_until_a_later_one_does() {
+        // The compact toolbar without the bookmarks bar, measured before it
+        // had a state, while state 1 is on its way: nothing later has been
+        // followed, and the first state may leave the height as it is, so
+        // this report may be all there is to hear.
+        let mut toolbar = guessed();
+        assert!(toolbar.take_report(72.0, 0, 1));
+        assert_eq!(
+            toolbar,
+            ChromeHeight {
+                height: 72.0,
+                rev: 0
+            }
+        );
+    }
+
+    #[test]
+    fn the_first_state_is_followed_even_after_later_ones_were_sent() {
+        let mut toolbar = guessed();
+        // Measured with state 1; states 2 and 3 went out meanwhile and
+        // left the height alone, so nothing more is coming.
+        assert!(toolbar.take_report(116.0, 1, 3));
+        assert_eq!(
+            toolbar,
+            ChromeHeight {
+                height: 116.0,
+                rev: 1
+            }
+        );
+        // The same height again moves nothing, but is noted as measured
+        // with the later state.
+        assert!(!toolbar.take_report(116.0, 3, 3));
+        assert_eq!(toolbar.rev, 3);
+    }
+
+    #[test]
+    fn a_report_older_than_the_one_followed_is_ignored() {
+        let mut toolbar = guessed();
+        assert!(toolbar.take_report(156.0, 5, 5));
+        // Measured with state 4, read once the report for state 5 has been
+        // followed: the toolbar no longer looks like that.
+        assert!(!toolbar.take_report(116.0, 4, 6));
+        assert_eq!(
+            toolbar,
+            ChromeHeight {
+                height: 156.0,
+                rev: 5
+            }
+        );
+        // So is a height measured before the new document had any state.
+        assert!(!toolbar.take_report(84.0, 0, 6));
+        // Its first state is followed.
+        assert!(toolbar.take_report(116.0, 6, 6));
+        assert_eq!(
+            toolbar,
+            ChromeHeight {
+                height: 116.0,
+                rev: 6
+            }
+        );
+    }
+
+    #[test]
+    fn a_report_counts_for_no_state_that_was_never_sent_and_stays_in_bounds() {
+        let mut toolbar = guessed();
+        assert!(toolbar.take_report(5000.0, 9, 2));
+        assert_eq!(toolbar.rev, 2);
+        assert_eq!(toolbar.height, super::super::layout::CHROME_MAX_HEIGHT);
+        // Half a pixel is not worth moving the page for.
+        assert!(!toolbar.take_report(399.6, 2, 2));
+        assert!(toolbar.take_report(0.0, 2, 2));
+    }
+
+    #[test]
+    fn a_new_icon_for_a_site_on_the_bookmarks_bar_calls_for_a_state() {
+        // Nothing else changed, and the toolbar was sent the bar of
+        // revision 4; a site on the bar has a new icon, which makes it 5.
+        assert!(toolbar_wants_state(false, true, Some(4), 5));
+        // Once that is sent, nothing more is wanted.
+        assert!(!toolbar_wants_state(false, true, Some(5), 5));
+        // A hidden bar waits for the state that shows it.
+        assert!(!toolbar_wants_state(false, false, Some(4), 5));
+        assert!(toolbar_wants_state(true, false, Some(5), 5));
+    }
 
     #[test]
     fn the_shield_follows_the_switch_of_the_site_in_the_tab() {

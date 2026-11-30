@@ -1,21 +1,24 @@
 //! Small platform services: opening files, message boxes, relaunching.
 
-use std::{io, path::Path, process::Command};
+use std::{io, path::Path, process::Command, time::Duration};
 
-/// Opens a file with its default application.
+/// Opens a file or a folder with its default application, and tells `done`
+/// whether the system did - from the shell's own thread, once it has
+/// answered (see [`on_shell_thread`]): the caller does not wait.
 ///
 /// Only called for finished downloads after the download open policy has
-/// approved the file (see `downloads::open_decision`).
-pub fn open_path(path: &Path) -> io::Result<()> {
-    #[cfg(windows)]
-    {
-        shell_execute(path, None)
-    }
-    #[cfg(not(windows))]
-    {
-        Command::new("xdg-open").arg(path).spawn().map(|_| ())
-    }
+/// approved the file (see `downloads::open_decision`), and for the folder
+/// downloads are saved to.
+pub fn open_path(path: &Path, done: impl FnOnce(io::Result<()>) + Send + 'static) {
+    let path = path.to_path_buf();
+    on_shell_thread(move || open_now(&path), done);
 }
+
+/// How long the browser waits, before it exits, for the shell to start the
+/// browser that shows a web address (see [`open_external_url`]): long enough
+/// for a slow shell, short enough that one that hangs does not keep a
+/// process without a window alive for long. A limit chosen, not measured.
+const EXTERNAL_OPEN_LIMIT: Duration = Duration::from_secs(10);
 
 /// Opens the folder containing `path` with the file selected.
 pub fn show_in_folder(path: &Path) -> io::Result<()> {
@@ -38,7 +41,10 @@ pub fn show_in_folder(path: &Path) -> io::Result<()> {
 }
 
 /// Opens a web address in the system's default browser (used only for the
-/// WebView2 Runtime download page when the runtime is missing).
+/// WebView2 Runtime download page when the runtime is missing). Returns once
+/// the shell has started what shows the page, or after
+/// [`EXTERNAL_OPEN_LIMIT`] at the latest: the process exits right after,
+/// and a shell still at work would end with it, the page never shown.
 pub fn open_external_url(url: &str) -> io::Result<()> {
     if !url.starts_with("https://") {
         return Err(io::Error::new(
@@ -46,53 +52,91 @@ pub fn open_external_url(url: &str) -> io::Result<()> {
             "only https URLs are opened externally",
         ));
     }
-    #[cfg(windows)]
-    {
-        shell_execute(Path::new(url), None)
-    }
-    #[cfg(not(windows))]
-    {
-        Command::new("xdg-open").arg(url).spawn().map(|_| ())
-    }
+    let url = url.to_string();
+    wait_for_shell(move || open_url_now(&url), EXTERNAL_OPEN_LIMIT)
 }
 
-/// Hands `target` to the shell on a thread of its own: the shell returns
-/// only once its own windows for the file (a security warning for a file
-/// from the internet, a choice of application) are answered, and wants a
-/// thread prepared for COM. A failure is logged.
-#[cfg(windows)]
-fn shell_execute(target: &Path, parameters: Option<&str>) -> io::Result<()> {
-    let target = target.to_path_buf();
-    let parameters = parameters.map(str::to_string);
-    std::thread::Builder::new()
+/// Runs `work` on a thread of its own and hands its outcome to `done` there.
+/// The shell returns only once its own windows for a file (a security
+/// warning for a file from the internet, a choice of application) are
+/// answered, so no thread anything else waits for may be the one to call
+/// it; on Windows the thread is prepared for COM, as the shell wants. When
+/// no thread can be started, `done` is told so at once.
+fn on_shell_thread(
+    work: impl FnOnce() -> io::Result<()> + Send + 'static,
+    done: impl FnOnce(io::Result<()>) + Send + 'static,
+) {
+    // The thread is given its work once it runs: if it cannot be started,
+    // `done` is still here to be told.
+    let (give, take) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
+    let started = std::thread::Builder::new()
         .name("velocity-shell-open".into())
         .spawn(move || {
-            use windows::Win32::System::Com::{
-                CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
-            };
-            // SAFETY: COM is prepared for this thread and released by it.
-            let prepared =
-                unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) }
-                    .is_ok();
-            if let Err(err) = shell_execute_now(&target, parameters.as_deref()) {
-                tracing::warn!(%err, "the shell did not open a file");
+            if let Ok(job) = take.recv() {
+                with_com(job);
             }
-            if prepared {
-                // SAFETY: pairs the successful CoInitializeEx above.
-                unsafe { CoUninitialize() };
+        });
+    match started {
+        Ok(_) => {
+            if give.send(Box::new(move || done(work()))).is_err() {
+                tracing::warn!("the shell's thread ended before it was given its work");
             }
-        })
-        .map(|_| ())
+        }
+        Err(err) => done(Err(err)),
+    }
 }
 
+/// Runs `work` on the shell's thread (see [`on_shell_thread`]) and waits for
+/// its outcome, `limit` at the most.
+fn wait_for_shell(
+    work: impl FnOnce() -> io::Result<()> + Send + 'static,
+    limit: Duration,
+) -> io::Result<()> {
+    let (tell, told) = std::sync::mpsc::channel();
+    on_shell_thread(work, move |outcome| {
+        let _ = tell.send(outcome);
+    });
+    match told.recv_timeout(limit) {
+        Ok(outcome) => outcome,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "the shell did not answer in time",
+        )),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(io::Error::other(
+            "the shell's thread ended without an answer",
+        )),
+    }
+}
+
+/// Runs `job` with COM prepared for the thread, and released after.
 #[cfg(windows)]
-fn shell_execute_now(target: &Path, parameters: Option<&str>) -> io::Result<()> {
+fn with_com(job: Box<dyn FnOnce() + Send>) {
+    use windows::Win32::System::Com::{
+        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+    };
+    // SAFETY: COM is prepared for this thread and released by it.
+    let prepared =
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) }.is_ok();
+    job();
+    if prepared {
+        // SAFETY: pairs the successful CoInitializeEx above.
+        unsafe { CoUninitialize() };
+    }
+}
+
+#[cfg(not(windows))]
+fn with_com(job: Box<dyn FnOnce() + Send>) {
+    job();
+}
+
+/// Hands a file or folder to the shell, on a thread prepared for COM.
+#[cfg(windows)]
+fn open_now(target: &Path) -> io::Result<()> {
     use windows::{
         core::{HSTRING, PCWSTR},
         Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
     };
     let target = HSTRING::from(target.as_os_str());
-    let parameters = parameters.map(HSTRING::from);
     // SAFETY: all strings are valid, NUL-terminated wide strings that outlive
     // the call.
     let result = unsafe {
@@ -100,23 +144,72 @@ fn shell_execute_now(target: &Path, parameters: Option<&str>) -> io::Result<()> 
             None,
             &HSTRING::from("open"),
             &target,
-            parameters
-                .as_ref()
-                .map(|p| PCWSTR(p.as_ptr()))
-                .unwrap_or(PCWSTR::null()),
+            PCWSTR::null(),
             PCWSTR::null(),
             SW_SHOWNORMAL,
         )
     };
-    // ShellExecute reports success with a value greater than 32.
-    if result.0 as isize > 32 {
-        Ok(())
-    } else {
-        Err(io::Error::other(format!(
-            "ShellExecute failed ({})",
-            result.0 as isize
-        )))
+    // ShellExecute reports success with a value greater than 32, and what
+    // went wrong with one of 32 or less: 2 and 3 are a file and a folder that
+    // are not there (the page says so in its own words).
+    match result.0 as isize {
+        code if code > 32 => Ok(()),
+        code @ (2 | 3) => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("ShellExecute found nothing to open ({code})"),
+        )),
+        code => Err(io::Error::other(format!("ShellExecute failed ({code})"))),
     }
+}
+
+#[cfg(not(windows))]
+fn open_now(target: &Path) -> io::Result<()> {
+    xdg_open(target.as_os_str())
+}
+
+/// Hands a web address to the shell, on a thread prepared for COM, and
+/// waits until the shell has done all it does for it
+/// (`SEE_MASK_NOASYNC`): the way documented for a caller that exits right
+/// after. The shell shows no message of its own (`SEE_MASK_FLAG_NO_UI`):
+/// the process may end while one is open; the caller says what went wrong.
+#[cfg(windows)]
+fn open_url_now(url: &str) -> io::Result<()> {
+    use windows::{
+        core::{w, HSTRING, PCWSTR},
+        Win32::UI::{
+            Shell::{ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW},
+            WindowsAndMessaging::SW_SHOWNORMAL,
+        },
+    };
+    let file = HSTRING::from(url);
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        lpVerb: w!("open"),
+        lpFile: PCWSTR(file.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    // SAFETY: the structure is initialized with its size, and the strings it
+    // points to outlive the call.
+    unsafe { ShellExecuteExW(&mut info) }.map_err(|err| io::Error::other(err.to_string()))
+}
+
+#[cfg(not(windows))]
+fn open_url_now(url: &str) -> io::Result<()> {
+    xdg_open(std::ffi::OsStr::new(url))
+}
+
+/// Starts `xdg-open` for a file, folder or address (it does the rest in the
+/// background, and reports nothing back).
+#[cfg(not(windows))]
+fn xdg_open(target: &std::ffi::OsStr) -> io::Result<()> {
+    Command::new("xdg-open")
+        .arg(target)
+        .spawn()
+        .map(|_| ())
+        // Not "not found": that would say the file is missing.
+        .map_err(|err| io::Error::other(format!("cannot start xdg-open: {err}")))
 }
 
 /// Shows a blocking message box (start-up failures, before any window exists).
@@ -448,5 +541,84 @@ pub fn session_facts() -> serde_json::Value {
             "display": std::env::var("DISPLAY").ok(),
             "wayland_display": std::env::var("WAYLAND_DISPLAY").ok(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc, Arc,
+        },
+        time::Instant,
+    };
+
+    #[test]
+    fn the_shell_answers_from_a_thread_of_its_own_and_what_went_wrong_comes_back() {
+        let (release, released) = mpsc::channel::<()>();
+        let (tell, told) = mpsc::channel();
+        on_shell_thread(
+            move || {
+                // Still at work when the caller has gone on.
+                released.recv().unwrap();
+                Err(io::Error::new(io::ErrorKind::NotFound, "nothing there"))
+            },
+            move |outcome| {
+                let thread = std::thread::current().name().map(str::to_string);
+                let _ = tell.send((thread, outcome));
+            },
+        );
+        assert!(told.try_recv().is_err());
+        release.send(()).unwrap();
+        let (thread, outcome) = told.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(thread.as_deref(), Some("velocity-shell-open"));
+        assert_eq!(outcome.unwrap_err().kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn the_exit_waits_for_the_shell_but_not_for_ever() {
+        // The wait lasts until the shell is done...
+        let opened = Arc::new(AtomicBool::new(false));
+        let flag = opened.clone();
+        let started = Instant::now();
+        let outcome = wait_for_shell(
+            move || {
+                std::thread::sleep(Duration::from_millis(150));
+                flag.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+            Duration::from_secs(5),
+        );
+        assert!(outcome.is_ok());
+        assert!(opened.load(Ordering::SeqCst));
+        assert!(started.elapsed() >= Duration::from_millis(150));
+        // ...says what went wrong...
+        let refused = wait_for_shell(|| Err(io::Error::other("refused")), Duration::from_secs(5));
+        assert_eq!(refused.unwrap_err().to_string(), "refused");
+        // ...and gives up on a shell that does not answer.
+        let started = Instant::now();
+        let late = wait_for_shell(
+            || {
+                std::thread::sleep(Duration::from_secs(2));
+                Ok(())
+            },
+            Duration::from_millis(100),
+        );
+        assert_eq!(late.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn only_https_addresses_are_handed_to_the_shell() {
+        for url in [
+            "http://example.com/",
+            "file:///C:/Windows/notepad.exe",
+            "ms-settings:",
+        ] {
+            let refused = open_external_url(url).unwrap_err();
+            assert_eq!(refused.kind(), io::ErrorKind::InvalidInput, "{url}");
+        }
     }
 }

@@ -517,6 +517,82 @@ test("keyboard shortcuts are forwarded to the host", async ({ page }) => {
   expect(keys).toContainEqual({ vk: 116, ctrl: false, shift: false, alt: false });
 });
 
+// ----------------------------------------------------------------- height --
+
+// The real host answers `chrome.ready` once it is done with what it was
+// doing when the toolbar asked - at start-up and for every new window, that
+// is creating the first tab's view - so the toolbar has rendered and
+// measured itself well before it has a state. The mock answers at once
+// unless it is held back like this.
+async function openWithSlowHost(page, state, query, delay = 150) {
+  const errors = collectErrors(page);
+  await installMockHost(page, { "chrome.ready": state });
+  await page.addInitScript((wait) => {
+    const post = window.ipc.postMessage;
+    window.ipc.postMessage = (text) => {
+      if (JSON.parse(text).cmd === "chrome.ready") setTimeout(() => post(text), wait);
+      else post(text);
+    };
+  }, delay);
+  await page.goto(`/chrome.html?${query}`);
+  await expect(page.locator(".tab")).toHaveCount(state.tabs.length);
+  return errors;
+}
+
+const heightReports = (page) => page.evaluate(() => window.__mock.calls.filter((c) => c.cmd === "chrome.layout").map((c) => c.args));
+const toolbarHeight = (page) => page.evaluate(() => Math.ceil(document.getElementById("chrome").getBoundingClientRect().height));
+
+test("the toolbar reports its height for its first state, also when the state leaves the height as it was", async ({ page }) => {
+  // Compact, without the bookmarks bar: the toolbar is as tall with its
+  // first state as without one, and shorter than the host's first guess.
+  const state = { ...JSON.parse(JSON.stringify(snapshot)), rev: 1 };
+  state.settings.show_bookmarks_bar = false;
+  const errors = await openWithSlowHost(page, state, "theme=dark&accent=violet&lang=en&frame=custom&platform=windows&density=compact");
+  const height = await toolbarHeight(page);
+  expect(height).toBeLessThan(84);
+  await expect.poll(() => heightReports(page)).toContainEqual(expect.objectContaining({ height, rev: 1 }));
+  // Every report says which state it was measured with: none is made
+  // before there is one.
+  for (const report of await heightReports(page)) expect(report.rev).toBeGreaterThan(0);
+  expect(errors).toEqual([]);
+});
+
+test("the toolbar's first height report already counts the bookmarks bar of its first state", async ({ page }) => {
+  // A height measured before the state, without the bar, would move the
+  // page up and at once down again.
+  const state = { ...JSON.parse(JSON.stringify(snapshot)), rev: 1 };
+  const errors = await openWithSlowHost(page, state, "theme=dark&accent=violet&lang=en&frame=custom&platform=windows");
+  await expect(page.locator("#bookmarks-bar")).toBeVisible();
+  const height = await toolbarHeight(page);
+  await expect.poll(async () => (await heightReports(page)).length).toBeGreaterThan(0);
+  const reports = await heightReports(page);
+  expect(reports[0]).toEqual(expect.objectContaining({ height, rev: 1 }));
+  expect(reports.map((report) => report.height)).toEqual(reports.map(() => height));
+  expect(errors).toEqual([]);
+});
+
+test("a state that changes the toolbar's height is reported with its number", async ({ page }) => {
+  const state = { ...JSON.parse(JSON.stringify(snapshot)), rev: 1 };
+  await openWithSlowHost(page, state, "theme=dark&accent=violet&lang=en&frame=custom&platform=windows", 0);
+  await expect.poll(() => heightReports(page)).toContainEqual(expect.objectContaining({ rev: 1 }));
+  const before = await toolbarHeight(page);
+  // The find bar opens with state 2; state 3 leaves the height alone.
+  const find = { ...JSON.parse(JSON.stringify(state)), rev: 2, find: { open: true, text: "", matches: 0, active: 0, counted: false } };
+  await page.evaluate((next) => window.__mock.emit("state", next), find);
+  await expect(page.locator("#findbar")).toBeVisible();
+  const taller = await toolbarHeight(page);
+  expect(taller).toBeGreaterThan(before);
+  await expect.poll(() => heightReports(page)).toContainEqual(expect.objectContaining({ height: taller, rev: 2 }));
+  const sent = (await heightReports(page)).length;
+  const same = { ...JSON.parse(JSON.stringify(find)), rev: 3 };
+  same.tabs[0].title = "Another title";
+  await page.evaluate((next) => window.__mock.emit("state", next), same);
+  await expect(page.locator(".tab").first()).toContainText("Another title");
+  // Nothing new to say: no report (a state goes out many times a second).
+  await page.waitForTimeout(100);
+  expect((await heightReports(page)).length).toBe(sent);
+});
+
 // ------------------------------------------------------------------ theme --
 
 test("the toolbar repaints at once when the theme is changed", async ({ page }) => {

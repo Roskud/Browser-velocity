@@ -125,8 +125,9 @@ pub fn disarm() {
 //
 // In every run: when the UI thread is busy with one thing for long - the
 // window does not respond meanwhile - the log says so, with the step and the
-// command it was in, and says again when it responds again. A user's report
-// of the browser "hanging" can then be matched to its cause.
+// command it was in, and says again when it responds again, with how long it
+// did not. A user's report of the browser "hanging" can then be matched to
+// its cause.
 
 fn epoch() -> Instant {
     static EPOCH: OnceLock<Instant> = OnceLock::new();
@@ -138,10 +139,20 @@ fn since_epoch_ms() -> u64 {
 }
 
 /// When the UI thread began what it is doing now, in ms since [`epoch`];
-/// 0 while it waits for something to happen.
+/// 0 while it waits for something to happen. Only the UI thread writes it.
 static BUSY_SINCE: AtomicU64 = AtomicU64::new(0);
-/// How long the last thing it did took, in ms.
-static LAST_SPAN: AtomicU64 = AtomicU64::new(0);
+/// How long one task must keep the UI thread busy to count as a stall, in
+/// ms ([`watch_stalls`] sets it; until then nothing does).
+static STALL_LIMIT: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// The latest stall that is over: when it began and how long it lasted, in
+/// ms. It is kept apart from whatever the UI thread did after it: tao runs
+/// the handler again for the end of every batch of events, and those short
+/// turns, right after a stall, would otherwise stand for its length.
+fn last_stall() -> &'static Mutex<Option<(u64, u64)>> {
+    static LAST: OnceLock<Mutex<Option<(u64, u64)>>> = OnceLock::new();
+    LAST.get_or_init(|| Mutex::new(None))
+}
 
 fn noted() -> &'static Mutex<String> {
     static NOTE: OnceLock<Mutex<String>> = OnceLock::new();
@@ -150,15 +161,24 @@ fn noted() -> &'static Mutex<String> {
 
 /// The UI thread starts handling something.
 pub fn busy() {
-    BUSY_SINCE.store(since_epoch_ms(), Ordering::Relaxed);
+    BUSY_SINCE.store(since_epoch_ms(), Ordering::Release);
 }
 
 /// The UI thread is done and waits.
 pub fn idle() {
-    let since = BUSY_SINCE.swap(0, Ordering::Relaxed);
-    if since != 0 {
-        LAST_SPAN.store(since_epoch_ms().saturating_sub(since), Ordering::Relaxed);
+    let since = BUSY_SINCE.load(Ordering::Relaxed);
+    if since == 0 {
+        return;
     }
+    let span = since_epoch_ms().saturating_sub(since);
+    // Written down before the thread is seen to be free: whoever sees that
+    // finds the length already there.
+    if span >= STALL_LIMIT.load(Ordering::Relaxed) {
+        if let Ok(mut last) = last_stall().lock() {
+            *last = Some((since, span));
+        }
+    }
+    BUSY_SINCE.store(0, Ordering::Release);
 }
 
 /// What the UI thread is busy with, in a few words (a command's name).
@@ -169,38 +189,93 @@ pub fn note(what: &str) {
     }
 }
 
+/// What the watch over the UI thread has to say after a look at it.
+#[derive(Debug, PartialEq)]
+enum StallNews {
+    /// One task has kept the UI thread busy this long so far, in ms.
+    Stuck(u64),
+    /// The task that was reported is over. `ms`: how long it kept the UI
+    /// thread busy, as the UI thread measured it; when that is missing, it
+    /// was busy for at least `seen` ms, as long as the watch saw it so.
+    Over { ms: Option<u64>, seen: u64 },
+}
+
+/// The watch over the UI thread (see above), one look at a time.
+struct StallWatch {
+    limit_ms: u64,
+    /// The stall that was reported: when it began, and how long it had
+    /// lasted when it was last seen.
+    reported: Option<(u64, u64)>,
+}
+
+impl StallWatch {
+    fn new(limit_ms: u64) -> StallWatch {
+        StallWatch {
+            limit_ms,
+            reported: None,
+        }
+    }
+
+    /// A look at the UI thread at `now`: busy since `busy_since` (0: not
+    /// busy), and the latest stall it wrote down as over.
+    fn look(
+        &mut self,
+        busy_since: u64,
+        now: u64,
+        last_stall: Option<(u64, u64)>,
+    ) -> Option<StallNews> {
+        if let Some((began, seen)) = self.reported {
+            if busy_since == began {
+                self.reported = Some((began, now.saturating_sub(began)));
+                return None;
+            }
+            self.reported = None;
+            let ms = last_stall
+                .filter(|(since, _)| *since == began)
+                .map(|(_, span)| span);
+            return Some(StallNews::Over { ms, seen });
+        }
+        let busy_for = now.saturating_sub(busy_since);
+        if busy_since != 0 && busy_for >= self.limit_ms {
+            self.reported = Some((busy_since, busy_for));
+            return Some(StallNews::Stuck(busy_for));
+        }
+        None
+    }
+}
+
 /// Watches the UI thread for the rest of the run (see above): a stall longer
 /// than `limit` is logged as it happens and when it ends.
 pub fn watch_stalls(limit: Duration) {
-    let limit_ms = limit.as_millis() as u64;
+    let limit_ms = (limit.as_millis() as u64).max(1);
+    STALL_LIMIT.store(limit_ms, Ordering::Relaxed);
     let spawned = thread::Builder::new()
         .name("velocity-stall-watch".into())
         .spawn(move || {
-            // The moment the stall that was reported began.
-            let mut reported: Option<u64> = None;
+            let mut watch = StallWatch::new(limit_ms);
             loop {
                 thread::sleep(Duration::from_millis(500));
-                let since = BUSY_SINCE.load(Ordering::Relaxed);
-                if let Some(began) = reported {
-                    if since != began {
+                let busy_since = BUSY_SINCE.load(Ordering::Acquire);
+                let last = last_stall().lock().map(|last| *last).unwrap_or(None);
+                match watch.look(busy_since, since_epoch_ms(), last) {
+                    None => {}
+                    Some(StallNews::Stuck(ms)) => {
+                        let (stage, _) = current();
+                        let note = noted().lock().map(|note| note.clone()).unwrap_or_default();
                         tracing::warn!(
-                            ms = LAST_SPAN.load(Ordering::Relaxed),
-                            "the browser responds again"
+                            ms,
+                            stage,
+                            doing = %note,
+                            "the browser is not responding: one task has kept it busy"
                         );
-                        reported = None;
                     }
-                    continue;
-                }
-                if since != 0 && since_epoch_ms().saturating_sub(since) >= limit_ms {
-                    let (stage, _) = current();
-                    let note = noted().lock().map(|note| note.clone()).unwrap_or_default();
-                    tracing::warn!(
-                        ms = since_epoch_ms().saturating_sub(since),
-                        stage,
-                        doing = %note,
-                        "the browser is not responding: one task has kept it busy"
-                    );
-                    reported = Some(since);
+                    // `ms`: how long it did not respond.
+                    Some(StallNews::Over { ms: Some(ms), .. }) => {
+                        tracing::warn!(ms, "the browser responds again");
+                    }
+                    Some(StallNews::Over { ms: None, seen }) => {
+                        tracing::warn!(at_least_ms = seen, "the browser responds again");
+                    }
                 }
             }
         });
@@ -213,6 +288,68 @@ pub fn watch_stalls(limit: Duration) {
 mod tests {
     use super::*;
     use std::sync::mpsc;
+
+    #[test]
+    fn a_stall_is_told_as_it_happens_and_then_with_its_whole_length() {
+        let mut watch = StallWatch::new(2000);
+        // Busy since 1000: not for long at 2500, too long at 3100.
+        assert_eq!(watch.look(1000, 2500, None), None);
+        assert_eq!(watch.look(1000, 3100, None), Some(StallNews::Stuck(2100)));
+        assert_eq!(watch.look(1000, 3600, None), None);
+        // Over: it took 3000 ms, as the UI thread wrote down, and the UI
+        // thread is busy again with something short.
+        assert_eq!(
+            watch.look(4001, 4100, Some((1000, 3000))),
+            Some(StallNews::Over {
+                ms: Some(3000),
+                seen: 2600
+            })
+        );
+        assert_eq!(watch.look(0, 4600, Some((1000, 3000))), None);
+
+        // A length written down for another task is not this one's: then
+        // only what the watch saw of it is told.
+        assert_eq!(watch.look(5000, 7500, None), Some(StallNews::Stuck(2500)));
+        assert_eq!(
+            watch.look(0, 8000, Some((1000, 3000))),
+            Some(StallNews::Over {
+                ms: None,
+                seen: 2500
+            })
+        );
+    }
+
+    #[test]
+    fn the_length_of_a_stall_outlasts_the_short_turns_after_it() {
+        // The only test that drives the UI thread's own marks. The clock is
+        // started first: a mark in its very first millisecond reads as 1.
+        let _ = since_epoch_ms();
+        thread::sleep(Duration::from_millis(5));
+        STALL_LIMIT.store(40, Ordering::Relaxed);
+        let mut watch = StallWatch::new(40);
+        let look = |watch: &mut StallWatch| {
+            let last = *last_stall().lock().unwrap();
+            watch.look(BUSY_SINCE.load(Ordering::Acquire), since_epoch_ms(), last)
+        };
+        busy();
+        let began = BUSY_SINCE.load(Ordering::Acquire);
+        thread::sleep(Duration::from_millis(80));
+        assert!(matches!(look(&mut watch), Some(StallNews::Stuck(ms)) if ms >= 80));
+        idle();
+        // tao's turns for the end of the batch of events, at once after.
+        busy();
+        idle();
+        busy();
+        idle();
+        match look(&mut watch) {
+            Some(StallNews::Over { ms: Some(ms), .. }) => assert!(ms >= 80, "{ms} ms"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            last_stall().lock().unwrap().map(|(since, _)| since),
+            Some(began)
+        );
+    }
 
     // The watchdog is process-global; one test exercises it end to end so
     // parallel tests cannot interfere.

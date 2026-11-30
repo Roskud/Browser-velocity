@@ -561,7 +561,8 @@ impl Core {
             }
         }
         let previous = self.favicons.insert(host.to_string(), data_url.to_string());
-        // A site on the bookmarks bar has a new icon: the bar is sent again.
+        // A site on the bookmarks bar has a new icon: the bar is sent again,
+        // by every window that shows it (see `BrowserWindow::flush`).
         if previous.as_deref() != Some(data_url)
             && self.bookmarks_bar.iter().any(|item| {
                 item["url"]

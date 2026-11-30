@@ -961,6 +961,12 @@ let lastBookmarks = -1;
  * measured before it.
  */
 function reportLayout() {
+  // Until the first state is rendered the toolbar is about to change (the
+  // bookmarks bar and the notices come with it): a height measured now
+  // would move the page twice. The first state is always reported, as
+  // nothing was reported before it - also when it leaves the height as it
+  // was, or the host would never hear of the height at all.
+  if (!state) return;
   const height = Math.ceil(els.chrome.getBoundingClientRect().height);
   const theme = shownTheme();
   // How many bookmarks the bar shows right now (not counting those behind
@@ -976,7 +982,7 @@ function reportLayout() {
     height,
     theme,
     lang: root.lang,
-    rev: (state && state.rev) || 0,
+    rev: state.rev || 0,
     visible: document.visibilityState === "visible",
     bookmarks,
   });
