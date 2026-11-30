@@ -217,6 +217,24 @@ fn normalized(url: &str) -> Option<String> {
     Some(parsed.to_string())
 }
 
+/// `file:///C:/...` for a path that starts with a drive letter and a
+/// separator (`C:\` or `C:/`); `None` for anything else.
+fn drive_path_url(text: &str) -> Option<String> {
+    let mut chars = text.chars();
+    let drive = chars.next()?;
+    if !drive.is_ascii_alphabetic() || chars.next()? != ':' || !matches!(chars.next()?, '\\' | '/')
+    {
+        return None;
+    }
+    // `#` and `?` are part of a file name, not a fragment or a query.
+    let path = text
+        .replace('\\', "/")
+        .replace('%', "%25")
+        .replace('#', "%23")
+        .replace('?', "%3F");
+    Some(format!("file:///{path}"))
+}
+
 fn search(engine: &SearchEngine, query: &str) -> NavTarget {
     NavTarget::Search {
         url: engine.search_url(query),
@@ -259,6 +277,22 @@ fn interpret(input: &str, engine: &SearchEngine, options: &ResolveOptions) -> Na
                 },
             },
             _ => NavTarget::Blocked(BlockReason::UnknownInternalPage),
+        };
+    }
+
+    // A path on a drive of this computer, as Explorer shows it
+    // (`C:\Users\me\page.html`): the file, as other browsers open it -
+    // through the same rules as a typed `file:` address.
+    if let Some(url) = drive_path_url(&text) {
+        if !options.allow_file_urls {
+            return NavTarget::Blocked(BlockReason::FileUrlsDisabled);
+        }
+        return match normalized(&url) {
+            Some(url) if super::is_local_file_url(&url) => NavTarget::Url {
+                url,
+                https_upgraded: false,
+            },
+            _ => search(engine, &text),
         };
     }
 
@@ -417,6 +451,41 @@ mod tests {
             resolve("192.168.1.1:8080"),
             url("http://192.168.1.1:8080/", false)
         );
+    }
+
+    #[test]
+    fn a_path_on_a_drive_opens_the_file() {
+        let engine = SearchEngine::builtin("duckduckgo").unwrap();
+        let files = ResolveOptions {
+            allow_file_urls: true,
+        };
+        let open = |input: &str| resolve_input(input, &engine, &files);
+        assert_eq!(
+            open(r"C:\Users\me\page.html"),
+            url("file:///C:/Users/me/page.html", false)
+        );
+        assert_eq!(
+            open("d:/Мои документы/отчёт #1?.html"),
+            url(
+                "file:///d:/%D0%9C%D0%BE%D0%B8%20%D0%B4%D0%BE%D0%BA%D1%83%D0%BC%D0%B5%D0%BD%D1%82%D1%8B/%D0%BE%D1%82%D1%87%D1%91%D1%82%20%231%3F.html",
+                false
+            )
+        );
+        // Not without the setting, and only drive paths: a network path is
+        // not one, nor is text that merely begins with a letter and a colon.
+        let no_files = ResolveOptions {
+            allow_file_urls: false,
+        };
+        assert_eq!(
+            resolve_input(r"C:\a.html", &engine, &no_files),
+            NavTarget::Blocked(BlockReason::FileUrlsDisabled)
+        );
+        assert!(!matches!(
+            open(r"\\server\share\a.html"),
+            NavTarget::Url { .. }
+        ));
+        assert!(is_search(&open("a: b")));
+        assert!(is_search(&open("C:")));
     }
 
     #[test]
