@@ -942,6 +942,35 @@ impl BrowserWindow {
         }
     }
 
+    /// The window is being closed for good while it still has transfers
+    /// running (the user chose "Close anyway"). Its WebViews go with it and
+    /// would never report how those transfers ended, so each one is
+    /// cancelled in the engine and recorded as interrupted here - not left
+    /// "in progress" until the next start.
+    pub(crate) fn abandon_downloads(&mut self, core: &mut Core) {
+        if self.downloads.is_empty() {
+            return;
+        }
+        for ((view, key), (row, _)) in std::mem::take(&mut self.downloads) {
+            if let Some(content) = self.view_by_id(view) {
+                content.control_download(key, crate::webview::host::DownloadAction::Cancel);
+            } else if let Some(popup) = self.extension_popup_view_by_id(view) {
+                popup.control_download(key, crate::webview::host::DownloadAction::Cancel);
+            }
+            core.downloads_live.remove(&row);
+            core.db.execute("finish download", move |conn| {
+                downloads::finish(
+                    conn,
+                    row,
+                    DownloadState::Interrupted,
+                    None,
+                    Some("window_closed"),
+                )
+            });
+        }
+        core.queue(AppAction::DownloadsChanged);
+    }
+
     /// A detached WebView whose process just failed: its downloads are
     /// interrupted the same way any other view's would be, then the view
     /// itself is dropped outright. `release_detached`'s own "wait until

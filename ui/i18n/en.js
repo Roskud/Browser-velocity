@@ -350,6 +350,7 @@ export default {
 
   // ---- Site permissions ----
   "infobar.downloads_running": "Downloads are still running. Closing the browser will cancel them.",
+  "infobar.window_downloads_running": "Downloads are still running in this window. Closing it will cancel them.",
   "infobar.close_anyway": "Close anyway",
   "permission.allow": "Allow",
   "permission.block": "Block",
@@ -1232,6 +1233,7 @@ export default {
   "dl.error.no_permission": "no permission",
   "dl.error.certificate": "certificate error",
   "dl.error.browser_closed": "browser closed",
+  "dl.error.window_closed": "window closed",
   "dl.error.crashed": "download crashed",
   "dl.confirm.title": "Open this file?",
   "dl.confirm.text": "\"{name}\" is a type of file that can run programs on your computer. Open it only if you trust where it came from.",
