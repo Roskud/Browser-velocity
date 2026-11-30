@@ -972,6 +972,16 @@ impl App {
     /// and the icons of sites that are neither open nor bookmarked.
     fn on_history_cleared(&mut self) {
         self.previous_session = None;
+        // The zoom kept for sites names sites that were visited, as the
+        // history did: it goes with it.
+        self.core.site_zoom.clear();
+        self.core.db.execute("forget the zoom of sites", |conn| {
+            conn.execute(
+                "DELETE FROM site_settings WHERE key = ?1",
+                [crate::browser::SITE_ZOOM_KEY],
+            )?;
+            Ok(())
+        });
         for win in self.windows.values_mut() {
             win.strip.clear_closed();
             win.remove_infobars_tagged("restore-session");
