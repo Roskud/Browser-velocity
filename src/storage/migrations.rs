@@ -4,8 +4,22 @@
 //! Migrations are append-only: never edit a released migration, add a new one.
 //! Every migration runs inside its own transaction, so a failed upgrade leaves
 //! the database at the last fully applied version.
+//!
+//! Each migration's transaction opens `IMMEDIATE` and re-reads the version
+//! after that, not before: `global.db` (unlike a profile's own database) is
+//! not behind the single-instance lock, so two processes - two profiles,
+//! say, launched at nearly the same moment, both finding it not yet
+//! migrated - can both reach [`migrate`] for it together. A plain `BEGIN
+//! DEFERRED` (what [`Connection::transaction`] opens) only takes the write
+//! lock at the first write, after the version was already read; the second
+//! process's write would then wait behind the first's commit (the
+//! `busy_timeout` every connection is opened with, see `configure` in
+//! [`super`]) but still try to apply the very migration the first one just
+//! did, failing on its own `CREATE TABLE`. Opening `IMMEDIATE` takes that
+//! lock - and so its turn - before either process has read anything, so the
+//! one that waits reads the version the other left behind, not a stale one.
 
-use rusqlite::Connection;
+use rusqlite::{Connection, TransactionBehavior};
 
 use super::{Error, Result};
 
@@ -367,7 +381,15 @@ pub fn migrate(conn: &mut Connection, schema: &Schema) -> Result<u32> {
     }
     let mut applied = 0;
     for migration in migrations.iter().filter(|m| m.version > current) {
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Read again now that this holds the write lock: a concurrent
+        // process reading `current` at the same moment as this one may have
+        // taken that lock first and already applied this migration (see the
+        // module doc comment).
+        if migration.version <= schema_version(&tx)? {
+            tx.commit()?;
+            continue;
+        }
         tx.execute_batch(migration.sql)
             .map_err(|source| Error::Migration {
                 version: migration.version,
@@ -449,6 +471,38 @@ mod tests {
             )
             .unwrap();
         assert_eq!(roots, 2);
+    }
+
+    #[test]
+    fn two_processes_opening_the_same_fresh_file_both_finish_fully_migrated() {
+        // What `global.db` can see in practice (unlike a profile's own
+        // database, which the single-instance lock keeps to one process at
+        // a time): two processes - two profiles launched close enough
+        // together - both reach `migrate` for the same not-yet-migrated
+        // file. A barrier lines both threads up at `open_connection` itself,
+        // not merely "at some point during the test", so this reliably
+        // exercises the race rather than happening to miss it.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("global.db");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let runs: Vec<_> = (0..2)
+            .map(|_| {
+                let path = path.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    crate::storage::open_connection(&path, &GLOBAL_SCHEMA)
+                })
+            })
+            .collect();
+        for run in runs {
+            run.join().unwrap().unwrap();
+        }
+        let conn = Connection::open(&path).unwrap();
+        assert_eq!(
+            schema_version(&conn).unwrap(),
+            GLOBAL_MIGRATIONS.last().unwrap().version
+        );
     }
 
     /// A database created before proxy ids became explicit keeps its

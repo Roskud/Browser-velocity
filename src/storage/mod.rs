@@ -80,14 +80,47 @@ fn configure(conn: &Connection) -> Result<()> {
 }
 
 /// Opens (creating if needed) a database file and migrates it.
+///
+/// Retried whole on `SQLITE_BUSY`: `configure`'s switch to WAL mode does not
+/// wait on the `busy_timeout` it set a line above - SQLite returns that at
+/// once instead of queuing behind it, if another connection already has the
+/// file open while it is not yet in WAL mode. That only matters for
+/// `global.db`, the one database more than one process can reach at once (a
+/// profile's own sits behind the single-instance lock): two profiles
+/// launched close enough together, both opening it for the very first time.
+/// By the time this gives up retrying, the other side has normally long
+/// since finished switching it.
 pub fn open_connection(path: &Path, schema: &Schema) -> Result<Connection> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    let mut wait = Duration::from_millis(5);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match open_connection_once(path, schema) {
+            Ok(conn) => return Ok(conn),
+            Err(err) if is_database_busy(&err) && Instant::now() < deadline => {
+                thread::sleep(wait);
+                wait = (wait * 2).min(Duration::from_millis(200));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn open_connection_once(path: &Path, schema: &Schema) -> Result<Connection> {
     let mut conn = Connection::open(path)?;
     configure(&conn)?;
     migrate(&mut conn, schema)?;
     Ok(conn)
+}
+
+fn is_database_busy(err: &Error) -> bool {
+    matches!(
+        err,
+        Error::Sqlite(rusqlite::Error::SqliteFailure(e, _))
+            if e.code == rusqlite::ErrorCode::DatabaseBusy
+    )
 }
 
 /// Opens a private in-memory database (tests, private windows).
