@@ -14,9 +14,10 @@ await initPage("page.extensions");
 
 let data = { supported: true, running: false, restart_needed: false, held: false, extensions: [], piece_bytes: 1048576, max_bytes: 134217728 };
 /**
- * Work in progress: `{text, id, inDialog}`; `id` names the recommended
+ * Work in progress: `{text, id, inDialog, stop}`; `id` names the recommended
  * extension being fetched, `inDialog` says the dialog that started it shows
- * the progress itself. One package at a time.
+ * the progress itself, `stop` (another browser's extensions, fetched one
+ * after another) stops before the next one. One package at a time.
  */
 let busy = null;
 /**
@@ -26,6 +27,14 @@ let busy = null;
  */
 let offerWaiting = false;
 let changedWaiting = false;
+/**
+ * Extensions of another browser that settings handed over wait with the
+ * host until this page takes them; it takes them when nothing else is under
+ * way and extensions may be added.
+ */
+let importWaiting = false;
+/** What the last import of another browser's extensions came to: `{browser, total, installed, off, failed, skipped, cancelled}`. */
+let importOutcome = null;
 /** Cards whose details are open. */
 const expanded = new Set();
 
@@ -349,6 +358,7 @@ function idle() {
     reload();
   }
   if (offerWaiting) takeStoreOffer();
+  else if (importWaiting) takeImport();
 }
 
 function recommendedCard(item) {
@@ -386,7 +396,26 @@ function render() {
   mount(
     content,
     notices,
-    busy && !busy.id && !busy.inDialog ? h("div.ext-progress", h("span.spinner"), h("span", { text: busy.text })) : null,
+    importOutcome ? importReport(importOutcome) : null,
+    busy && !busy.id && !busy.inDialog
+      ? h(
+          "div.ext-progress",
+          h("span.spinner"),
+          h("span", { text: busy.text }),
+          busy.stop
+            ? h("button.btn.small", {
+                attrs: { "data-action": "import-stop" },
+                disabled: !!busy.stopped,
+                text: t("ext.import.stop"),
+                onclick: () => {
+                  busy.stopped = true;
+                  busy.stop();
+                  render();
+                },
+              })
+            : null
+        )
+      : null,
     data.extensions.length === 0 ? emptyState("plug", t("ext.empty.title"), t("ext.empty.text")) : h("div.ext-list", data.extensions.map(card)),
     recommendedSection(),
     h("p.ext-footnote", { text: `${t("ext.note.ui")} ${t("ext.note.safety")}` })
@@ -553,13 +582,278 @@ async function offerDialog(offer) {
   });
 }
 
+// ---- The extensions of another browser ---------------------------------------
+//
+// Settings hands over the extensions the user chose to take from another
+// browser (it installs nothing itself). This page takes them once, fetches
+// those of the stores one at a time from their store, shows what each asks
+// for in one review, and installs the chosen ones in one go - each on or
+// off as it was in that browser. An unpacked one is read from its folder
+// only if the user ticks it. Nothing of the other browser's own copy is used.
+
+const STORES = ["chrome_web_store", "edge_addons"];
+
+/** Takes what settings handed over, when the page is free to see to it. */
+async function takeImport() {
+  if (data.held || !data.supported || busy || offering) {
+    // It waits with the host until then.
+    importWaiting = true;
+    return;
+  }
+  importWaiting = false;
+  offering = true;
+  try {
+    const batch = await call("extensions.take_import");
+    if (batch && Array.isArray(batch.items) && batch.items.length) await importBatch(batch);
+  } catch (error) {
+    showError(error);
+  } finally {
+    offering = false;
+  }
+  idle();
+}
+
+/** Fetches the extensions of the stores one at a time, then asks once. */
+async function importBatch(batch) {
+  const browser = batch.browser || "";
+  const fromStores = batch.items.filter((item) => STORES.includes(item.store));
+  const folders = batch.items.filter((item) => item.store === "unpacked");
+  const fetched = [];
+  const failed = [];
+  let stopped = false;
+  importOutcome = null;
+  for (let index = 0; index < fromStores.length; index += 1) {
+    const item = fromStores[index];
+    if (stopped) {
+      failed.push({ name: item.name, reason: t("ext.import.stopped") });
+      continue;
+    }
+    setBusy({
+      text: t("ext.import.fetching", { n: index + 1, total: fromStores.length, name: item.name }),
+      id: null,
+      stop: () => {
+        stopped = true;
+      },
+    });
+    try {
+      const offer = await call("extensions.fetch", { text: item.id, store: item.store });
+      fetched.push({ item, offer });
+    } catch (error) {
+      failed.push({ name: item.name, reason: errorText(error) });
+    }
+  }
+  setBusy(null);
+  const outcome = {
+    browser,
+    total: batch.items.length,
+    fetchedAny: fetched.length > 0 || folders.length > 0,
+    installed: [],
+    off: [],
+    failed,
+    skipped: [],
+    cancelled: false,
+  };
+  if (!outcome.fetchedAny) {
+    importOutcome = outcome;
+    render();
+    return;
+  }
+  await importReview(batch, fetched, folders, outcome);
+}
+
+/**
+ * An entry of the review: an extension of the other browser with its box,
+ * and the offer the host keeps for it once there is one (an unpacked one
+ * has none until its folder is read).
+ */
+function importEntry(item, offer, browser, onChange) {
+  const blocked = !!offer && (offer.assessment.blockers || []).length > 0;
+  // Blocked or unsigned ones are not chosen to begin with.
+  const box = h("input.check", { type: "checkbox", checked: !!offer && !blocked && offer.verified, disabled: blocked, attrs: { "data-extension": item.id } });
+  box.addEventListener("change", onChange);
+  const title = h("div.grow");
+  const picture = h("span.ext-import-icon");
+  const details = h("div.ext-import-details");
+  const node = h("div.ext-import-item", { attrs: { "data-id": item.id } }, h("label.ext-import-head", box, picture, title), details);
+  const head = (current) => {
+    mount(picture, extensionIcon(current));
+    mount(
+      title,
+      h(
+        "div.ext-head",
+        h("span.ext-name", { text: current.name }),
+        current.version ? h("span.ext-version", { text: current.version }) : null,
+        current.ticket ? badge(current) : null
+      )
+    );
+  };
+  head(offer || item);
+  const show = (current) => {
+    const isBlocked = (current.assessment.blockers || []).length > 0;
+    head(current);
+    mount(
+      details,
+      item.enabled ? null : h("div.hint", { text: t("ext.import.off", { browser }) }),
+      current.replaces ? notice("info", t("ext.offer.replaces", { version: current.replaces.version })) : null,
+      h("div.hint", { text: t(isBlocked ? "ext.offer.blocked" : "ext.offer.asks") }),
+      accessList(current.assessment),
+      h("div.ext-meta", h("span", { text: `${sourceText(current)} · ${t("ext.offer.size", { files: current.files, size: formatBytes(current.bytes) })} · ` }), h("span.mono", { text: current.id })),
+      current.verified ? null : notice("warn", t("ext.offer.unsigned"))
+    );
+  };
+  if (offer) show(offer);
+  return { item, offer, box, node, details, show };
+}
+
+/** The review of everything fetched: one dialog, one yes. */
+async function importReview(batch, fetched, folders, outcome) {
+  const browser = outcome.browser;
+  const entries = [];
+  let installButton = null;
+  const sync = () => {
+    if (!installButton && entries.length) installButton = entries[0].node.closest(".dialog")?.querySelector('[data-action="install-chosen"]') || null;
+    if (installButton) installButton.disabled = !entries.some((entry) => entry.offer && entry.box.checked);
+  };
+  for (const { item, offer } of fetched) entries.push(importEntry(item, offer, browser, sync));
+  for (const item of folders) {
+    const entry = importEntry(item, null, browser, async () => {
+      if (!entry.box.checked || entry.offer || entry.reading) return sync();
+      // Read only now, from the folder the other browser recorded.
+      entry.reading = true;
+      entry.box.disabled = true;
+      sync();
+      mount(entry.details, h("div.ext-progress", h("span.spinner"), h("span", { text: t("ext.import.reading") })));
+      try {
+        entry.offer = await call("extensions.import_folder", { id: item.id });
+        const blocked = (entry.offer.assessment.blockers || []).length > 0;
+        entry.box.checked = !blocked;
+        entry.box.disabled = blocked;
+        entry.show(entry.offer);
+      } catch (error) {
+        entry.box.checked = false;
+        mount(entry.details, h("div.hint", { text: t("ext.import.unpacked") }), notice("danger", errorText(error)));
+      }
+      entry.reading = false;
+      sync();
+    });
+    mount(entry.details, h("div.hint", { text: t("ext.import.unpacked") }), h("div.hint.ext-import-take", { text: t("ext.import.unpacked.take") }));
+    entries.push(entry);
+  }
+  const plain = fetched.some(({ offer }) => offer.plain_http);
+  const install = await dialog({
+    title: t("ext.import.title", { browser }),
+    iconName: "plug",
+    large: true,
+    build: () => {
+      queueMicrotask(sync);
+      return h(
+        "div.ext-import",
+        h("div.hint", { text: t("ext.import.hint", { browser }) }),
+        entries.map((entry) => entry.node),
+        outcome.failed.length
+          ? h(
+              "div.ext-import-failed",
+              h("div.hint", { text: t("ext.import.failed") }),
+              h("ul.ext-access", outcome.failed.map((failure) => h("li", { text: t("ext.import.reason", { name: failure.name, reason: failure.reason }) })))
+            )
+          : null,
+        plain ? notice("info", t("ext.offer.plain")) : null
+      );
+    },
+    buttons: [
+      { label: t("common.cancel"), kind: "ghost", value: false },
+      {
+        label: t("ext.import.install"),
+        kind: "primary",
+        action: "install-chosen",
+        value: true,
+        onclick: () => entries.some((entry) => entry.offer && entry.box.checked) && !entries.some((entry) => entry.reading),
+      },
+    ],
+  });
+  const chosen = install ? entries.filter((entry) => entry.offer && entry.box.checked && !(entry.offer.assessment.blockers || []).length) : [];
+  // What was not chosen is dropped at once: the host keeps nothing for it.
+  for (const entry of entries) {
+    if (entry.offer && !chosen.includes(entry)) send("extensions.discard", { ticket: entry.offer.ticket });
+  }
+  outcome.skipped = entries.filter((entry) => !chosen.includes(entry)).map((entry) => (entry.offer ? entry.offer.name : entry.item.name));
+  if (!chosen.length) {
+    outcome.cancelled = true;
+    importOutcome = outcome;
+    render();
+    return;
+  }
+  setBusy({ text: t("ext.store.fetching"), id: null, inDialog: true });
+  let answer = null;
+  try {
+    answer = await call("extensions.install_many", {
+      offers: chosen.map((entry) => ({ ticket: entry.offer.ticket, enabled: !!entry.item.enabled, pinned: !!entry.item.pinned })),
+    });
+  } catch (error) {
+    // Nothing was installed (extensions are held back, say): each is said
+    // so, and the offers are not kept waiting.
+    for (const entry of chosen) {
+      outcome.failed.push({ name: entry.offer.name, reason: errorText(error) });
+      send("extensions.discard", { ticket: entry.offer.ticket });
+    }
+  }
+  setBusy(null);
+  if (answer) {
+    if (answer.extensions) data = answer;
+    const byTicket = new Map(chosen.map((entry) => [entry.offer.ticket, entry]));
+    for (const done of answer.installed || []) {
+      const entry = byTicket.get(done.ticket);
+      if (!entry) continue;
+      outcome.installed.push(entry.offer.name);
+      if (!entry.item.enabled) outcome.off.push(entry.offer.name);
+    }
+    for (const failure of answer.failed || []) {
+      const entry = byTicket.get(failure.ticket);
+      if (entry) outcome.failed.push({ name: entry.offer.name, reason: errorText({ code: failure.code }) });
+    }
+  }
+  importOutcome = outcome;
+  render();
+}
+
+/** What the import of another browser's extensions came to. */
+function importReport(outcome) {
+  const { browser } = outcome;
+  const installed = outcome.installed.length;
+  // Nothing installed because the user chose nothing; nothing could be
+  // fetched; or so many of so many.
+  const title = outcome.cancelled
+    ? t("ext.import.cancelled", { browser })
+    : outcome.fetchedAny
+      ? t("ext.import.done", { browser, n: installed, total: outcome.total })
+      : t("ext.import.none", { browser });
+  const lines = outcome.failed.map((failure) => t("ext.import.not_installed", { name: failure.name, reason: failure.reason }));
+  if (outcome.off.length) lines.push(t("ext.import.done_off", { browser, names: outcome.off.join(", ") }));
+  if (outcome.skipped.length && !outcome.cancelled) lines.push(t("ext.import.skipped", { names: outcome.skipped.join(", ") }));
+  return notice(
+    !outcome.cancelled && installed > 0 && !outcome.failed.length ? "ok" : "warn",
+    h("div.ext-import-report", { attrs: { "data-report": "import" } }, h("b", { text: title }), lines.map((line) => h("div", { text: line }))),
+    h("button.btn.small.ghost", {
+      text: t("common.dismiss"),
+      onclick: () => {
+        importOutcome = null;
+        render();
+      },
+    })
+  );
+}
+
 // A mandatory proxy began or stopped waiting for the restart: extensions are
 // held back with the pages of ordinary tabs, and let go with them.
-on("extensions.changed", () => {
+on("extensions.changed", async () => {
   if (busy) changedWaiting = true;
-  else reload();
+  else await reload();
+  // What another browser's import handed over waited for them.
+  if (importWaiting && !busy && !offering) takeImport();
 });
 on("extensions.offer", () => takeStoreOffer());
+on("extensions.import", () => takeImport());
 
 await reload();
 await takeStoreOffer();
+await takeImport();

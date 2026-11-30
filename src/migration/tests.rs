@@ -1322,6 +1322,7 @@ fn the_files_that_hold_passwords_are_never_named() {
         ("firefox.rs", include_str!("firefox.rs")),
         ("cookies.rs", include_str!("cookies.rs")),
         ("discover.rs", include_str!("discover.rs")),
+        ("extensions.rs", include_str!("extensions.rs")),
         ("files.rs", include_str!("files.rs")),
         ("commands.rs", include_str!("commands.rs")),
         ("testkit.rs", include_str!("testkit.rs")),
@@ -1558,4 +1559,869 @@ fn every_channel_is_found_and_the_profile_used_last_is_known() {
     let beta = computer.source("Edge Beta");
     assert!(!beta.cookies_app_bound);
     assert!(beta.last_used >= 0.0);
+}
+
+// ---- extensions -------------------------------------------------------------
+
+use super::{
+    extensions::{
+        read_extensions, store_of, ExtensionChoices, FoundExtension, HandoverError, Origin,
+        Withheld, MAX_EXTENSIONS,
+    },
+    testkit::{
+        extension_entry, extension_manifest, write_extension_files, write_preferences,
+        CHROME_WEB_STORE_UPDATES, EDGE_ADDONS_UPDATES,
+    },
+};
+use crate::extensions::{permissions::Blocker, webstore::Store};
+use serde_json::json;
+
+/// An identifier of an extension, made up from `seed`.
+fn ext_id(seed: &str) -> String {
+    crate::extensions::id::id_of_key(seed.as_bytes())
+}
+
+/// Edge's profile on `computer`, with a history so that it is found.
+fn edge_profile(computer: &Computer) -> PathBuf {
+    let profile = computer.local("Microsoft/Edge/User Data/Default");
+    write_chromium_history(&profile, &[Page::new("https://a.example/", "A", 1, 1_000)]).unwrap();
+    profile
+}
+
+/// A packed extension of `profile`: its files (named `name`, and in Russian
+/// `name (ru)`), and its entry.
+fn packed(
+    profile: &Path,
+    id: &str,
+    location: i64,
+    update_url: Option<&str>,
+    name: &str,
+    enabled: bool,
+    extra: serde_json::Value,
+) -> (String, serde_json::Value) {
+    let folder = "1.2.3_0";
+    let russian = format!("{name} (ru)");
+    write_extension_files(
+        profile,
+        id,
+        folder,
+        &extension_manifest("1.2.3", update_url),
+        &[("en", name), ("ru", &russian)],
+    )
+    .unwrap();
+    (
+        id.to_string(),
+        extension_entry(location, &format!("{id}\\{folder}"), enabled, extra),
+    )
+}
+
+fn listed(set: &[FoundExtension], id: &str) -> Option<FoundExtension> {
+    set.iter().find(|extension| extension.id == id).cloned()
+}
+
+/// One entry in the profile's `Preferences`.
+fn only_entry(profile: &Path, id: &str, entry: serde_json::Value) {
+    let mut settings = serde_json::Map::new();
+    settings.insert(id.to_string(), entry);
+    write_preferences(
+        profile,
+        "Preferences",
+        serde_json::Value::Object(settings),
+        &[],
+    )
+    .unwrap();
+}
+
+#[test]
+fn the_extensions_of_every_kind_of_install_are_listed_or_left_out_as_they_should() {
+    let computer = Computer::new();
+    let profile = edge_profile(&computer);
+    let none = json!({});
+    let mut settings = serde_json::Map::new();
+    let mut add = |(id, entry): (String, serde_json::Value)| {
+        settings.insert(id, entry);
+    };
+    let ids: Vec<String> = (0..24).map(|n| ext_id(&format!("extension {n}"))).collect();
+    let cws = Some(CHROME_WEB_STORE_UPDATES);
+    let edge = Some(EDGE_ADDONS_UPDATES);
+    // From the stores, on and off.
+    add(packed(
+        &profile,
+        &ids[0],
+        1,
+        cws,
+        "Blocker",
+        true,
+        none.clone(),
+    ));
+    add(packed(
+        &profile,
+        &ids[1],
+        1,
+        edge,
+        "Edge helper",
+        false,
+        none.clone(),
+    ));
+    // An old manifest's http address is the same store.
+    let old_http = Some("http://clients2.google.com/service/update2/crx");
+    add(packed(
+        &profile,
+        &ids[2],
+        1,
+        old_http,
+        "Old one",
+        true,
+        none.clone(),
+    ));
+    // Another store, and a package file the user opened (no updater).
+    let opera = Some("https://extension-updates.opera.com/api/omaha/update/");
+    add(packed(
+        &profile,
+        &ids[3],
+        1,
+        opera,
+        "Opera thing",
+        true,
+        none.clone(),
+    ));
+    add(packed(
+        &profile,
+        &ids[4],
+        1,
+        None,
+        "From a file",
+        true,
+        none.clone(),
+    ));
+    // Installed by other programs: offered, and the user is told.
+    add(packed(
+        &profile,
+        &ids[5],
+        2,
+        cws,
+        "By settings",
+        true,
+        none.clone(),
+    ));
+    add(packed(
+        &profile,
+        &ids[6],
+        3,
+        cws,
+        "By the registry",
+        true,
+        none.clone(),
+    ));
+    add(packed(
+        &profile,
+        &ids[7],
+        6,
+        cws,
+        "For a program",
+        true,
+        none.clone(),
+    ));
+    // Unpacked: from a folder, by the menu or by the command line.
+    let dev = computer.own.join("dev").join("my-extension");
+    let cli = computer.own.join("cli-ext");
+    add((
+        ids[8].clone(),
+        extension_entry(4, &dev.to_string_lossy(), true, none.clone()),
+    ));
+    add((
+        ids[9].clone(),
+        extension_entry(8, &cli.to_string_lossy(), false, none.clone()),
+    ));
+    // The browser's own: not listed.
+    add(packed(
+        &profile,
+        &ids[10],
+        5,
+        None,
+        "Component",
+        true,
+        none.clone(),
+    ));
+    add(packed(
+        &profile,
+        &ids[11],
+        10,
+        None,
+        "External component",
+        true,
+        none.clone(),
+    ));
+    // An organisation's: listed, not offered.
+    add(packed(
+        &profile,
+        &ids[12],
+        7,
+        cws,
+        "Policy download",
+        true,
+        none.clone(),
+    ));
+    add(packed(
+        &profile,
+        &ids[13],
+        9,
+        edge,
+        "Policy",
+        true,
+        none.clone(),
+    ));
+    // Installed with the browser, or marked as harmful: not listed.
+    let default = json!({ "was_installed_by_default": true });
+    let oem = json!({ "was_installed_by_oem": true });
+    add(packed(&profile, &ids[14], 1, cws, "Default", true, default));
+    add(packed(&profile, &ids[15], 1, cws, "OEM", true, oem));
+    let malware = json!({ "blacklist": true });
+    let unwanted = json!({ "blacklist_state": 4 });
+    add(packed(&profile, &ids[16], 1, cws, "Malware", true, malware));
+    add(packed(
+        &profile, &ids[17], 1, cws, "Unwanted", true, unwanted,
+    ));
+    // Removed by the user after another program installed it; a location
+    // that does not exist; a key that is not an identifier.
+    let removed = json!({ "state": 2 });
+    add(packed(&profile, &ids[18], 2, cws, "Removed", true, removed));
+    add(packed(
+        &profile,
+        &ids[19],
+        99,
+        cws,
+        "Odd",
+        true,
+        none.clone(),
+    ));
+    add((
+        "not-an-identifier".to_string(),
+        extension_entry(1, "x\\1.0_0", true, none.clone()),
+    ));
+    // What Velocity does not install, known before anything is fetched.
+    let theme = json!({
+        "manifest_version": 3, "name": "Dark theme", "version": "2.0",
+        "theme": { "colors": {} }, "update_url": CHROME_WEB_STORE_UPDATES,
+    });
+    write_extension_files(&profile, &ids[20], "2.0_0", &theme, &[]).unwrap();
+    let path = format!("{}/2.0_0", ids[20]);
+    add((
+        ids[20].clone(),
+        extension_entry(1, &path, true, none.clone()),
+    ));
+    let proxy = json!({
+        "manifest_version": 3, "name": "Proxy switcher", "version": "5.1",
+        "permissions": ["proxy"], "update_url": EDGE_ADDONS_UPDATES,
+    });
+    write_extension_files(&profile, &ids[21], "5.1_0", &proxy, &[]).unwrap();
+    let path = format!("{}\\5.1_0", ids[21]);
+    add((
+        ids[21].clone(),
+        extension_entry(1, &path, true, none.clone()),
+    ));
+    // Older versions: the manifest kept in the entry, `state` beside a
+    // number of bits.
+    let old_manifest = json!({
+        "manifest_version": 2, "name": "Old style", "version": "0.9",
+        "update_url": CHROME_WEB_STORE_UPDATES,
+    });
+    add((
+        ids[22].clone(),
+        json!({ "location": 1, "path": format!("{}\\0.9_0", ids[22]), "manifest": old_manifest, "state": 0 }),
+    ));
+    let bits_manifest = json!({
+        "manifest_version": 2, "name": "Bits", "version": "1",
+        "update_url": CHROME_WEB_STORE_UPDATES,
+    });
+    add((
+        ids[23].clone(),
+        json!({
+            "location": 1, "path": format!("{}\\1_0", ids[23]), "manifest": bits_manifest,
+            "disable_reasons": 0, "state": 1,
+        }),
+    ));
+    write_preferences(
+        &profile,
+        "Secure Preferences",
+        serde_json::Value::Object(settings),
+        &[],
+    )
+    .unwrap();
+    let pinned = [ids[0].as_str(), ids[8].as_str()];
+    write_preferences(&profile, "Preferences", json!({}), &pinned).unwrap();
+
+    let source = computer.source("Edge");
+    assert_eq!(
+        source.preferences,
+        [
+            profile.join("Secure Preferences"),
+            profile.join("Preferences")
+        ]
+    );
+    let set = read_extensions(&source, &["ru", "en"]).unwrap();
+    assert!(!set.truncated);
+    let found: Vec<&str> = set
+        .extensions
+        .iter()
+        .map(|extension| extension.id.as_str())
+        .collect();
+    for absent in [10, 11, 14, 15, 16, 17, 18, 19] {
+        assert!(!found.contains(&ids[absent].as_str()), "{absent} is listed");
+    }
+    assert_eq!(set.extensions.len(), 16, "{found:?}");
+    // By name, as the user reads them.
+    let names: Vec<String> = set
+        .extensions
+        .iter()
+        .map(|extension| extension.name.to_lowercase())
+        .collect();
+    let mut sorted = names.clone();
+    sorted.sort();
+    assert_eq!(names, sorted);
+
+    let blocker = listed(&set.extensions, &ids[0]).unwrap();
+    assert_eq!(blocker.name, "Blocker (ru)");
+    assert_eq!(blocker.version, "1.2.3");
+    assert_eq!(blocker.origin, Origin::Store(Store::ChromeWebStore));
+    assert!(blocker.enabled && blocker.pinned && !blocker.by_program && blocker.offered());
+    assert_eq!(blocker.folder, None);
+    let helper = listed(&set.extensions, &ids[1]).unwrap();
+    assert_eq!(helper.origin, Origin::Store(Store::EdgeAddons));
+    assert!(!helper.enabled && !helper.pinned && helper.offered());
+    assert_eq!(
+        listed(&set.extensions, &ids[2]).unwrap().origin,
+        Origin::Store(Store::ChromeWebStore)
+    );
+    for other in [3, 4] {
+        let extension = listed(&set.extensions, &ids[other]).unwrap();
+        assert_eq!(extension.origin, Origin::Other);
+        assert_eq!(extension.withheld, Some(Withheld::OtherStore));
+    }
+    for by_program in [5, 6, 7] {
+        let extension = listed(&set.extensions, &ids[by_program]).unwrap();
+        assert!(extension.by_program && extension.offered(), "{by_program}");
+    }
+    let unpacked = listed(&set.extensions, &ids[8]).unwrap();
+    assert_eq!(unpacked.origin, Origin::Unpacked);
+    assert!(unpacked.offered() && unpacked.pinned && unpacked.enabled);
+    // Its name is its folder's: the folder is not opened to find another.
+    assert_eq!(unpacked.name, "my-extension");
+    assert_eq!(unpacked.version, "");
+    assert_eq!(unpacked.folder.as_deref(), Some(dev.as_path()));
+    let command_line = listed(&set.extensions, &ids[9]).unwrap();
+    assert_eq!(
+        (command_line.origin, command_line.enabled),
+        (Origin::Unpacked, false)
+    );
+    for policy in [12, 13] {
+        let extension = listed(&set.extensions, &ids[policy]).unwrap();
+        assert_eq!(extension.withheld, Some(Withheld::Policy));
+    }
+    assert_eq!(
+        listed(&set.extensions, &ids[20]).unwrap().withheld,
+        Some(Withheld::Blocked(Blocker::Theme))
+    );
+    let switcher = listed(&set.extensions, &ids[21]).unwrap();
+    assert_eq!(
+        switcher.withheld,
+        Some(Withheld::Blocked(Blocker::ProxyPermission))
+    );
+    assert_eq!(switcher.origin, Origin::Store(Store::EdgeAddons));
+    let old = listed(&set.extensions, &ids[22]).unwrap();
+    assert_eq!(
+        (old.name.as_str(), old.version.as_str(), old.enabled),
+        ("Old style", "0.9", false)
+    );
+    assert!(listed(&set.extensions, &ids[23]).unwrap().enabled);
+    // The words a page is told.
+    assert_eq!(
+        Withheld::Blocked(Blocker::ProxyPermission).code(),
+        "proxy_permission"
+    );
+    assert_eq!(Withheld::Policy.code(), "policy");
+    assert_eq!(Origin::Store(Store::EdgeAddons).word(), "edge_addons");
+    assert_eq!(Origin::Unpacked.word(), "unpacked");
+
+    // What a page is told: no path of any kind, the reasons by code, and the
+    // version Velocity has of one it has already.
+    let installed: std::collections::HashMap<&str, &str> = [(ids[0].as_str(), "1.0")].into();
+    let told = set.told(&installed);
+    let text = told.to_string();
+    for path in [&dev, &profile, &computer.own] {
+        assert!(!text.contains(&*path.to_string_lossy()), "{path:?}");
+    }
+    assert!(!text.contains("Extensions"));
+    let entry = |id: &str| {
+        told["extensions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["id"] == id)
+            .cloned()
+            .unwrap()
+    };
+    assert_eq!(entry(&ids[0])["installed"], "1.0");
+    assert_eq!(entry(&ids[1])["installed"], serde_json::Value::Null);
+    assert_eq!(entry(&ids[8])["store"], "unpacked");
+    assert_eq!(entry(&ids[8])["blocked"], serde_json::Value::Null);
+    assert_eq!(entry(&ids[12])["blocked"], "policy");
+    assert_eq!(entry(&ids[21])["blocked"], "proxy_permission");
+    assert_eq!(entry(&ids[5])["by_program"], true);
+    assert_eq!(told["truncated"], false);
+}
+
+#[test]
+fn what_secure_preferences_says_counts_first() {
+    let computer = Computer::new();
+    let profile = edge_profile(&computer);
+    let id = ext_id("both files");
+    let only_plain = ext_id("only in Preferences");
+    let edge = Some(EDGE_ADDONS_UPDATES);
+    let (_, on) = packed(&profile, &id, 1, edge, "Twice", true, json!({}));
+    let off = extension_entry(1, &format!("{id}\\1.2.3_0"), false, json!({}));
+    let cws = Some(CHROME_WEB_STORE_UPDATES);
+    let (_, plain) = packed(&profile, &only_plain, 1, cws, "Plain", true, json!({}));
+    let mut secure = serde_json::Map::new();
+    secure.insert(id.clone(), on);
+    write_preferences(&profile, "Secure Preferences", secure.into(), &[]).unwrap();
+    let mut both = serde_json::Map::new();
+    both.insert(id.clone(), off);
+    both.insert(only_plain.clone(), plain);
+    write_preferences(&profile, "Preferences", both.into(), &[only_plain.as_str()]).unwrap();
+    let set = read_extensions(&computer.source("Edge"), &["en"]).unwrap();
+    assert_eq!(set.extensions.len(), 2);
+    assert!(listed(&set.extensions, &id).unwrap().enabled);
+    let plain = listed(&set.extensions, &only_plain).unwrap();
+    assert!(plain.pinned);
+    assert_eq!(plain.name, "Plain");
+}
+
+#[test]
+fn a_damaged_copy_of_the_manifest_in_the_entry_gives_way_to_the_file() {
+    let computer = Computer::new();
+    let profile = edge_profile(&computer);
+    let id = ext_id("damaged copy");
+    let edge = Some(EDGE_ADDONS_UPDATES);
+    let (_, entry) = packed(&profile, &id, 1, edge, "From the file", true, json!({}));
+    let mut entry = entry;
+    entry["manifest"] = json!({ "name": "no version, no manifest_version" });
+    only_entry(&profile, &id, entry);
+    let set = read_extensions(&computer.source("Edge"), &["en"]).unwrap();
+    assert_eq!(set.extensions.len(), 1);
+    assert_eq!(set.extensions[0].name, "From the file");
+    assert_eq!(set.extensions[0].origin, Origin::Store(Store::EdgeAddons));
+}
+
+#[test]
+fn a_path_an_entry_names_is_not_followed_out_of_the_extensions_folder() {
+    let computer = Computer::new();
+    let profile = edge_profile(&computer);
+    // A manifest outside the extensions folder, which a path could lead to.
+    let outside = computer.local("outside");
+    fs::create_dir_all(&outside).unwrap();
+    let lure = extension_manifest("6.6.6", Some(CHROME_WEB_STORE_UPDATES));
+    fs::write(outside.join("manifest.json"), lure.to_string()).unwrap();
+    let id = ext_id("traversal");
+    let other = ext_id("another extension");
+    write_extension_files(&profile, &other, "1.0_0", &lure, &[("en", "Another")]).unwrap();
+    // The right folder exists too: only the path decides.
+    write_extension_files(&profile, &id, "1.0_0", &lure, &[("en", "Right")]).unwrap();
+    let absolute = outside.to_string_lossy().to_string();
+    for path in [
+        "..\\..\\Windows".to_string(),
+        "../../../../outside".to_string(),
+        format!("{id}\\..\\..\\..\\..\\outside"),
+        format!("{id}/../{other}/1.0_0"),
+        format!("{id}\\1.0_0\\..\\.."),
+        format!("{id}\\.."),
+        format!("{id}\\."),
+        format!("{id}\\1.0_0\\sub"),
+        format!("{other}\\1.0_0"),
+        "C:\\Windows\\System32".to_string(),
+        "\\\\server\\share\\ext".to_string(),
+        absolute.clone(),
+        String::new(),
+    ] {
+        only_entry(&profile, &id, extension_entry(1, &path, true, json!({})));
+        let set = read_extensions(&computer.source("Edge"), &["en"]).unwrap();
+        assert!(set.extensions.is_empty(), "{path}: {:?}", set.extensions);
+    }
+    // The path of the shape the browser writes is followed.
+    let right = format!("{id}\\1.0_0");
+    only_entry(&profile, &id, extension_entry(1, &right, true, json!({})));
+    let set = read_extensions(&computer.source("Edge"), &["en"]).unwrap();
+    assert_eq!(set.extensions.len(), 1);
+    assert_eq!(set.extensions[0].name, "Right");
+
+    // An unpacked extension's folder must be an absolute one on this
+    // computer, with no step up: anything else is listed, not offered.
+    let separator = std::path::MAIN_SEPARATOR;
+    let up = format!("{absolute}{separator}..{separator}elsewhere");
+    for path in [
+        "..\\..\\Windows",
+        "relative/folder",
+        "",
+        "\\\\server\\share\\ext",
+        up.as_str(),
+    ] {
+        only_entry(&profile, &id, extension_entry(4, path, true, json!({})));
+        let set = read_extensions(&computer.source("Edge"), &["en"]).unwrap();
+        assert_eq!(set.extensions.len(), 1, "{path}");
+        assert_eq!(
+            set.extensions[0].withheld,
+            Some(Withheld::NoFolder),
+            "{path}"
+        );
+        assert_eq!(set.extensions[0].folder, None, "{path}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_in_the_extensions_folder_is_not_followed() {
+    let computer = Computer::new();
+    let profile = edge_profile(&computer);
+    let elsewhere = computer.local("elsewhere");
+    let id = ext_id("linked");
+    let manifest = extension_manifest("1.0", Some(CHROME_WEB_STORE_UPDATES));
+    write_extension_files(&elsewhere, &id, "1.0_0", &manifest, &[("en", "Linked")]).unwrap();
+    fs::create_dir_all(profile.join("Extensions")).unwrap();
+    // The extension's folder is a link to one outside.
+    std::os::unix::fs::symlink(
+        elsewhere.join("Extensions").join(&id),
+        profile.join("Extensions").join(&id),
+    )
+    .unwrap();
+    let path = format!("{id}\\1.0_0");
+    only_entry(&profile, &id, extension_entry(1, &path, true, json!({})));
+    let set = read_extensions(&computer.source("Edge"), &["en"]).unwrap();
+    assert!(set.extensions.is_empty());
+    // A message file that is a link is not read either: the name does not
+    // come from it.
+    let real = ext_id("real");
+    write_extension_files(&profile, &real, "1.0_0", &manifest, &[]).unwrap();
+    let locale = profile
+        .join("Extensions")
+        .join(&real)
+        .join("1.0_0")
+        .join("_locales")
+        .join("en");
+    fs::create_dir_all(&locale).unwrap();
+    let linked_messages = elsewhere
+        .join("Extensions")
+        .join(&id)
+        .join("1.0_0")
+        .join("_locales")
+        .join("en")
+        .join("messages.json");
+    std::os::unix::fs::symlink(linked_messages, locale.join("messages.json")).unwrap();
+    let path = format!("{real}\\1.0_0");
+    only_entry(&profile, &real, extension_entry(1, &path, true, json!({})));
+    let set = read_extensions(&computer.source("Edge"), &["en"]).unwrap();
+    assert_eq!(set.extensions.len(), 1);
+    assert_eq!(set.extensions[0].name, real, "named by its identifier");
+}
+
+#[test]
+fn names_come_from_the_extensions_own_messages_in_the_language_asked_for() {
+    let computer = Computer::new();
+    let profile = edge_profile(&computer);
+    let id = ext_id("named");
+    let manifest = extension_manifest("3.0", Some(CHROME_WEB_STORE_UPDATES));
+    let locales = [("en", "Ad\tblocker\n"), ("ru", "Блокировщик рекламы")];
+    write_extension_files(&profile, &id, "3.0_0", &manifest, &locales).unwrap();
+    let plain = ext_id("plain name");
+    let long_name = format!("  Very long\u{0}name {}", "x".repeat(200));
+    let manifest = json!({
+        "manifest_version": 3, "name": long_name, "version": "1",
+        "update_url": CHROME_WEB_STORE_UPDATES,
+    });
+    write_extension_files(&profile, &plain, "1_0", &manifest, &[]).unwrap();
+    let mut settings = serde_json::Map::new();
+    let entry = extension_entry(1, &format!("{id}\\3.0_0"), true, json!({}));
+    settings.insert(id.clone(), entry);
+    let entry = extension_entry(1, &format!("{plain}\\1_0"), true, json!({}));
+    settings.insert(plain.clone(), entry);
+    write_preferences(&profile, "Preferences", settings.into(), &[]).unwrap();
+    let source = computer.source("Edge");
+    let russian = read_extensions(&source, &["ru", "en"]).unwrap();
+    assert_eq!(
+        listed(&russian.extensions, &id).unwrap().name,
+        "Блокировщик рекламы"
+    );
+    // A language it has no words in: its own default, on one line.
+    let german = read_extensions(&source, &["de", "en"]).unwrap();
+    assert_eq!(listed(&german.extensions, &id).unwrap().name, "Ad blocker");
+    let long = listed(&german.extensions, &plain).unwrap().name;
+    assert!(long.starts_with("Very long name xxx"), "{long}");
+    assert_eq!(long.chars().count(), 60);
+}
+
+#[test]
+fn preference_files_too_large_or_damaged_are_told_apart_and_one_is_enough() {
+    let computer = Computer::new();
+    let profile = edge_profile(&computer);
+    let id = ext_id("survivor");
+    let cws = Some(CHROME_WEB_STORE_UPDATES);
+    let (_, entry) = packed(&profile, &id, 1, cws, "Survivor", true, json!({}));
+    only_entry(&profile, &id, entry);
+    // A protected file larger than is read: the other one still counts.
+    let big = vec![b' '; 32 * 1024 * 1024 + 1];
+    fs::write(profile.join("Secure Preferences"), &big).unwrap();
+    let source = computer.source("Edge");
+    let set = read_extensions(&source, &["en"]).unwrap();
+    assert_eq!(set.extensions.len(), 1);
+    // Both unusable: why is said - for the first file.
+    fs::write(profile.join("Preferences"), b"{ \"extensions\": ").unwrap();
+    let failure = read_extensions(&source, &["en"]).unwrap_err();
+    assert_eq!(failure.code(), "migration_extensions_too_large");
+    fs::write(profile.join("Secure Preferences"), b"not json").unwrap();
+    assert_eq!(
+        read_extensions(&source, &["en"]).unwrap_err().code(),
+        "migration_extensions_malformed"
+    );
+    // A file with no extensions at all is no failure.
+    write_preferences(&profile, "Secure Preferences", json!({}), &[]).unwrap();
+    assert!(read_extensions(&source, &["en"])
+        .unwrap()
+        .extensions
+        .is_empty());
+    // A profile without the files has none to take over.
+    let mut without = source.clone();
+    without.preferences.clear();
+    assert_eq!(
+        read_extensions(&without, &["en"]).unwrap_err().code(),
+        "migration_extensions_missing"
+    );
+    // A manifest larger than a manifest may be is not read: there is nothing
+    // to say about that extension. A message file too large leaves the
+    // identifier for a name.
+    let huge = ext_id("huge manifest");
+    let dir = profile.join("Extensions").join(&huge).join("1_0");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("manifest.json"), vec![b' '; 2 * 1024 * 1024 + 1]).unwrap();
+    let wordy = ext_id("huge messages");
+    let manifest = extension_manifest("1", Some(CHROME_WEB_STORE_UPDATES));
+    write_extension_files(&profile, &wordy, "1_0", &manifest, &[]).unwrap();
+    let messages = profile
+        .join("Extensions")
+        .join(&wordy)
+        .join("1_0")
+        .join("_locales")
+        .join("en");
+    fs::create_dir_all(&messages).unwrap();
+    fs::write(
+        messages.join("messages.json"),
+        vec![b' '; 2 * 1024 * 1024 + 1],
+    )
+    .unwrap();
+    let mut settings = serde_json::Map::new();
+    let entry = extension_entry(1, &format!("{huge}\\1_0"), true, json!({}));
+    settings.insert(huge.clone(), entry);
+    let entry = extension_entry(1, &format!("{wordy}\\1_0"), true, json!({}));
+    settings.insert(wordy.clone(), entry);
+    write_preferences(&profile, "Secure Preferences", settings.into(), &[]).unwrap();
+    let set = read_extensions(&source, &["en"]).unwrap();
+    assert!(listed(&set.extensions, &huge).is_none());
+    assert_eq!(listed(&set.extensions, &wordy).unwrap().name, wordy);
+}
+
+#[test]
+fn more_extensions_than_are_looked_at_are_cut_short() {
+    let computer = Computer::new();
+    let profile = edge_profile(&computer);
+    let manifest = json!({
+        "manifest_version": 3, "name": "Many", "version": "1",
+        "update_url": CHROME_WEB_STORE_UPDATES,
+    });
+    let settings: serde_json::Map<String, serde_json::Value> = (0..MAX_EXTENSIONS + 20)
+        .map(|n| {
+            let id = ext_id(&format!("many {n}"));
+            let entry =
+                json!({ "location": 1, "path": format!("{id}\\1_0"), "manifest": manifest });
+            (id, entry)
+        })
+        .collect();
+    write_preferences(&profile, "Preferences", settings.into(), &[]).unwrap();
+    let set = read_extensions(&computer.source("Edge"), &["en"]).unwrap();
+    assert!(set.truncated);
+    assert_eq!(set.extensions.len(), MAX_EXTENSIONS);
+}
+
+#[test]
+fn reading_the_extensions_changes_nothing_of_the_other_browser_and_leaves_nothing() {
+    let computer = Computer::new();
+    let profile = edge_profile(&computer);
+    let id = ext_id("untouched");
+    let edge = Some(EDGE_ADDONS_UPDATES);
+    let (_, entry) = packed(&profile, &id, 1, edge, "Untouched", true, json!({}));
+    let mut settings = serde_json::Map::new();
+    settings.insert(id.clone(), entry);
+    write_preferences(
+        &profile,
+        "Secure Preferences",
+        settings.into(),
+        &[id.as_str()],
+    )
+    .unwrap();
+    write_preferences(&profile, "Preferences", json!({}), &[]).unwrap();
+    let before = files_under(&computer.local(""));
+    let source = computer.source("Edge");
+    for _ in 0..2 {
+        let set = read_extensions(&source, &["ru", "en"]).unwrap();
+        assert_eq!(set.extensions.len(), 1);
+    }
+    assert_eq!(files_under(&computer.local("")), before);
+    // Nothing of Velocity's either: no copy is made to read them.
+    assert!(files_under(&computer.own).is_empty());
+}
+
+#[test]
+fn firefox_has_no_extensions_to_take_over() {
+    let computer = Computer::new();
+    let base = computer.roaming("Mozilla/Firefox");
+    let dir = base.join("Profiles/abcd1234.default-release");
+    write_firefox_profile(&dir, &FirefoxProfile::default()).unwrap();
+    fs::write(dir.join("extensions.json"), b"{\"addons\": []}").unwrap();
+    fs::write(dir.join("Preferences"), b"{}").unwrap();
+    let firefox = computer.source("Firefox");
+    assert!(firefox.preferences.is_empty());
+    assert_eq!(
+        read_extensions(&firefox, &["en"]).unwrap_err().code(),
+        "migration_extensions_missing"
+    );
+}
+
+/// Pages name extensions by identifier: only those read from a listed
+/// profile that can be taken over are handed over, once, and the folder of
+/// an unpacked one stays with the host.
+#[test]
+fn extensions_are_handed_over_only_from_the_list_once_and_without_paths() {
+    let found = |id: &str, origin: Origin, withheld: Option<Withheld>, folder: Option<&str>| {
+        FoundExtension {
+            id: id.to_string(),
+            name: format!("Name of {id}"),
+            version: "1.0".into(),
+            origin,
+            enabled: true,
+            pinned: false,
+            by_program: false,
+            withheld,
+            folder: folder.map(PathBuf::from),
+        }
+    };
+    let (store, unpacked, policy) = (ext_id("store"), ext_id("unpacked"), ext_id("policy"));
+    let ids = |list: &[&str]| -> Vec<String> { list.iter().map(|id| id.to_string()).collect() };
+    let mut choices = ExtensionChoices::default();
+    assert_eq!(
+        choices.hand_over("source", "Edge", &ids(&[&store]), 32),
+        Err(HandoverError::NotRead)
+    );
+    let cws = Origin::Store(Store::ChromeWebStore);
+    choices.set(
+        "source",
+        vec![
+            found(&store, cws, None, None),
+            found(&unpacked, Origin::Unpacked, None, Some("/home/me/dev/ext")),
+            found(
+                &policy,
+                Origin::Store(Store::EdgeAddons),
+                Some(Withheld::Policy),
+                None,
+            ),
+        ],
+    );
+    assert_eq!(choices.get("source").map(<[FoundExtension]>::len), Some(3));
+    assert_eq!(
+        choices.hand_over("source", "Edge", &[], 32),
+        Err(HandoverError::Count)
+    );
+    assert_eq!(
+        choices.hand_over("source", "Edge", &ids(&[&store, &unpacked]), 1),
+        Err(HandoverError::Count)
+    );
+    // Not offered, or not in the list at all: nothing is handed over.
+    let nowhere = ext_id("nowhere");
+    for wrong in [policy.as_str(), nowhere.as_str(), "/home/me/dev/ext"] {
+        assert_eq!(
+            choices.hand_over("source", "Edge", &ids(&[&store, wrong]), 32),
+            Err(HandoverError::NotOffered)
+        );
+        assert!(choices.take().is_none());
+    }
+    assert_eq!(
+        choices.hand_over("source", "Edge", &ids(&[&store, &store, &unpacked]), 32),
+        Ok(2)
+    );
+    // The folder is not known to the page of extensions before it takes
+    // the hand-over.
+    assert_eq!(choices.folder(&unpacked), None);
+    let handover = choices.take().unwrap();
+    assert_eq!(handover.browser, "Edge");
+    let taken: Vec<&str> = handover.items.iter().map(|item| item.id.as_str()).collect();
+    assert_eq!(taken, [store.as_str(), unpacked.as_str()]);
+    // What the page of extensions is told has no folder in it.
+    let told = handover.told();
+    assert_eq!(told["items"][1]["store"], "unpacked");
+    assert_eq!(told["items"][0]["store"], "chrome_web_store");
+    assert!(!told.to_string().contains("dev"), "{told}");
+    assert!(told["items"][1].get("folder").is_none());
+    assert!(choices.take().is_none(), "taken once");
+    assert_eq!(
+        choices.folder(&unpacked),
+        Some(Path::new("/home/me/dev/ext"))
+    );
+    assert_eq!(choices.folder(&store), None);
+    assert_eq!(choices.folder("/home/me/dev/ext"), None);
+    // A new hand-over replaces one not taken yet.
+    choices
+        .hand_over("source", "Edge", &ids(&[&unpacked]), 32)
+        .unwrap();
+    choices
+        .hand_over("source", "Edge", &ids(&[&store]), 32)
+        .unwrap();
+    assert_eq!(choices.take().unwrap().items.len(), 1);
+    // The folders are those of what was taken last.
+    assert_eq!(choices.folder(&unpacked), None);
+
+    // A new search that no longer lists the profile forgets its extensions.
+    let computer = Computer::new();
+    write_chromium_history(&computer.chrome("Default"), &[]).unwrap();
+    let mut registry = SourceRegistry::default();
+    let id = registry.replace(computer.sources())[0].0.clone();
+    registry
+        .extensions
+        .set(&id, vec![found(&store, cws, None, None)]);
+    registry.replace(computer.sources());
+    assert!(registry.extensions.get(&id).is_some(), "still listed");
+    fs::remove_dir_all(computer.chrome("Default")).unwrap();
+    registry.replace(computer.sources());
+    assert!(registry.extensions.get(&id).is_none());
+}
+
+#[test]
+fn update_addresses_name_the_store() {
+    assert_eq!(
+        store_of(Some(CHROME_WEB_STORE_UPDATES)),
+        Some(Store::ChromeWebStore)
+    );
+    assert_eq!(
+        store_of(Some("http://clients2.google.com/service/update2/crx")),
+        Some(Store::ChromeWebStore)
+    );
+    assert_eq!(store_of(Some(EDGE_ADDONS_UPDATES)), Some(Store::EdgeAddons));
+    for other in [
+        None,
+        Some(""),
+        Some("https://clients2.google.com.evil.example/service/update2/crx"),
+        Some("https://clients2.google.com:8443/service/update2/crx"),
+        Some("https://clients2.google.com/service/update2/crx/other"),
+        Some("ftp://clients2.google.com/service/update2/crx"),
+        Some("https://extension-updates.opera.com/api/omaha/update/"),
+        Some("https://edge.microsoft.com/extensionwebstorebase/v1/crx2"),
+        Some("not a url"),
+    ] {
+        assert_eq!(store_of(other), None, "{other:?}");
+    }
 }

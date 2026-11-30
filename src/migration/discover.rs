@@ -5,7 +5,8 @@
 //! nowhere else, reads the two small files that name the profiles
 //! (`Local State` of the Chromium family, `profiles.ini` of Firefox), and
 //! checks which of the files an import reads are there. It opens no
-//! bookmark and no history, and nothing that holds passwords or cookies.
+//! bookmark and no history, no record of extensions, and nothing that holds
+//! passwords or cookies.
 
 use std::{
     collections::HashMap,
@@ -15,7 +16,9 @@ use std::{
 
 use serde_json::Value;
 
-use super::{chromium::ACCOUNT_FILE, clean_label, files, Family, Source};
+use super::{
+    chromium::ACCOUNT_FILE, clean_label, extensions::PREFERENCE_FILES, files, Family, Source,
+};
 
 /// Most profiles listed for one browser.
 const MAX_PROFILES_PER_BROWSER: usize = 32;
@@ -326,6 +329,13 @@ fn chromium_profiles(known: &Known, user_data: &Path) -> Vec<Source> {
             .into_iter()
             .find(|file| file.is_file());
         let local_state = Some(user_data.join("Local State")).filter(|file| file.is_file());
+        // Where the profile records its extensions (only looked at when the
+        // user picks the profile).
+        let preferences = PREFERENCE_FILES
+            .iter()
+            .map(|file| dir.join(file))
+            .filter(|file| file.is_file())
+            .collect();
         let shown = names.get(name).cloned().unwrap_or_default();
         // When the profile was last used: as the browser says, else when its
         // history was last written.
@@ -352,6 +362,7 @@ fn chromium_profiles(known: &Known, user_data: &Path) -> Vec<Source> {
             cookies,
             cookies_app_bound: state.app_bound,
             local_state,
+            preferences,
             last_used,
         });
     };
@@ -484,6 +495,9 @@ fn firefox_profiles(known: &Known, base: &Path) -> Vec<Source> {
             cookies,
             cookies_app_bound: false,
             local_state: None,
+            // Firefox's extensions are of another kind and are not taken
+            // over.
+            preferences: Vec::new(),
             bookmarks: Some(places.clone()),
             bookmarks_encrypted: false,
             history: Some(places),

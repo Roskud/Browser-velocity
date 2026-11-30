@@ -20,12 +20,20 @@
 //! Velocity's own, the copy is read, and the copy is removed again whatever
 //! happens (see [`files`]).
 //!
-//! **Not taken over: saved passwords and cookies.** The other browser keeps
-//! them encrypted for itself (Chromium binds the key to the application,
-//! Firefox keeps it in a key database of its own), and Velocity has no
-//! password store to put them into. The files that hold them are not among
-//! the few names this module ever opens - not even to count what is there.
-//! Extensions, open tabs and settings are not taken over either.
+//! **Not taken over: saved passwords.** The other browser keeps them
+//! encrypted for itself (Chromium binds the key to the application, Firefox
+//! keeps it in a key database of its own), and Velocity has no password
+//! store to put them into. The files that hold them are not among the few
+//! names this module ever opens - not even to count what is there. Open
+//! tabs and settings are not taken over either. Cookies are, at the user's
+//! request (see [`cookies`]).
+//!
+//! **Extensions are installed again, not copied** ([`extensions`]): the
+//! profile's preference files say which there are and which store each came
+//! from; the page of extensions fetches those of the Chrome Web Store and
+//! Edge Add-ons from their store and has the user review them, as any other
+//! install. Their settings and data stay behind. Firefox's are not taken
+//! over.
 //!
 //! **Whatever the files contain.** They are someone else's format and may be
 //! damaged: sizes, counts and nesting are capped, a file that makes no sense
@@ -37,6 +45,7 @@ mod chromium;
 pub mod commands;
 mod cookies;
 mod discover;
+pub mod extensions;
 mod files;
 mod firefox;
 mod pages;
@@ -124,6 +133,10 @@ pub struct Source {
     /// The browser's `Local State`, which holds the key its cookies are
     /// encrypted with (the Chromium family).
     pub local_state: Option<PathBuf>,
+    /// The files the profile records its extensions in, the one whose word
+    /// counts first (`Secure Preferences`, `Preferences`; the Chromium
+    /// family). Empty: there are none to take over.
+    pub preferences: Vec<PathBuf>,
 }
 
 /// The language the names the import makes up are in.
@@ -199,12 +212,14 @@ pub struct Options {
     pub cookies: bool,
 }
 
-/// One of the two kinds of data.
+/// One of the kinds of data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Part {
     Bookmarks,
     History,
     Cookies,
+    /// Which extensions there are (read on its own, see [`extensions`]).
+    Extensions,
 }
 
 impl Part {
@@ -213,6 +228,7 @@ impl Part {
             Part::Bookmarks => "bookmarks",
             Part::History => "history",
             Part::Cookies => "cookies",
+            Part::Extensions => "extensions",
         }
     }
 }
@@ -257,19 +273,24 @@ impl ImportError {
             ImportError::Missing(Part::Bookmarks) => "migration_bookmarks_missing",
             ImportError::Missing(Part::History) => "migration_history_missing",
             ImportError::Missing(Part::Cookies) => "migration_cookies_missing",
+            ImportError::Missing(Part::Extensions) => "migration_extensions_missing",
             ImportError::Unreadable(Part::Bookmarks, _) => "migration_bookmarks_unreadable",
             ImportError::Unreadable(Part::History, _) => "migration_history_unreadable",
             ImportError::Unreadable(Part::Cookies, _) => "migration_cookies_unreadable",
+            ImportError::Unreadable(Part::Extensions, _) => "migration_extensions_unreadable",
             ImportError::Locked(Part::Bookmarks) => "migration_bookmarks_locked",
             ImportError::Locked(Part::History) => "migration_history_locked",
             ImportError::Locked(Part::Cookies) => "migration_cookies_locked",
+            ImportError::Locked(Part::Extensions) => "migration_extensions_locked",
             ImportError::Scratch(_) => "migration_scratch",
             ImportError::TooLarge(Part::Bookmarks) => "migration_bookmarks_too_large",
             ImportError::TooLarge(Part::History) => "migration_history_too_large",
             ImportError::TooLarge(Part::Cookies) => "migration_cookies_too_large",
+            ImportError::TooLarge(Part::Extensions) => "migration_extensions_too_large",
             ImportError::Malformed(Part::Bookmarks) => "migration_bookmarks_malformed",
             ImportError::Malformed(Part::History) => "migration_history_malformed",
             ImportError::Malformed(Part::Cookies) => "migration_cookies_malformed",
+            ImportError::Malformed(Part::Extensions) => "migration_extensions_malformed",
             ImportError::Storage(_) => "storage",
         }
     }
@@ -540,6 +561,9 @@ pub struct SourceRegistry {
     /// screen in another tab goes on meaning the same profiles.
     ids: HashMap<(Family, PathBuf), String>,
     listed: Vec<(String, Source)>,
+    /// The extensions read from listed profiles, and those handed over to
+    /// the page of extensions.
+    pub extensions: extensions::ExtensionChoices,
 }
 
 impl SourceRegistry {
@@ -562,6 +586,9 @@ impl SourceRegistry {
             }
         }
         self.listed = listed;
+        // What was read from a profile that is gone means nothing now.
+        let ids: HashSet<&str> = self.listed.iter().map(|(id, _)| id.as_str()).collect();
+        self.extensions.retain_sources(&ids);
         &self.listed
     }
 

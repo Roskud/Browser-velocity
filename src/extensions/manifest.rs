@@ -61,6 +61,9 @@ pub struct Manifest {
     pub default_locale: Option<String>,
     /// The public key that fixes its identifier (base64), if it carries one.
     pub key: Option<String>,
+    /// Where the browser it was installed in asks for newer versions: the
+    /// store it came from (see `crate::migration`), as written.
+    pub update_url: Option<String>,
     /// The largest icon it has, relative to its directory.
     pub icon: Option<String>,
     /// It is something other than an extension: a packaged app or a theme.
@@ -324,6 +327,12 @@ impl Manifest {
                 .and_then(Value::as_str)
                 .map(|key| key.split_whitespace().collect::<String>())
                 .filter(|key| !key.is_empty()),
+            update_url: document
+                .get("update_url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|url| !url.is_empty() && url.len() <= 2048)
+                .map(str::to_string),
             icon,
             kind,
             overrides_pages: document.contains_key("chrome_url_overrides"),
@@ -445,6 +454,7 @@ mod tests {
         "options_ui": { "page": "/options.html", "open_in_tab": true },
         "icons": { "16": "img/16.png", "128": "img/128.png", "48": "img/48.png", "huge": "x.png" },
         "key": "MIIBIjANBgkq\nhkiG9w0BAQEF",
+        "update_url": " https://clients2.google.com/service/update2/crx ",
         "chrome_url_overrides": { "newtab": "tab.html" }
     }"#;
 
@@ -473,6 +483,10 @@ mod tests {
         assert_eq!(manifest.options_page.as_deref(), Some("options.html"));
         assert_eq!(manifest.icon.as_deref(), Some("img/128.png"));
         assert_eq!(manifest.key.as_deref(), Some("MIIBIjANBgkqhkiG9w0BAQEF"));
+        assert_eq!(
+            manifest.update_url.as_deref(),
+            Some("https://clients2.google.com/service/update2/crx")
+        );
         assert_eq!(manifest.default_locale.as_deref(), Some("en"));
         assert_eq!(manifest.kind, Kind::Extension);
         assert!(manifest.overrides_pages && manifest.has_background);

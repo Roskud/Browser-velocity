@@ -252,7 +252,8 @@ test("settings: an import that fails says why, and no browser found says so", as
   });
   await page.locator(".nav-item", { hasText: "Import data" }).click();
   await page.locator('[data-action="import-run"]').click();
-  await expect(page.locator(".notice.danger")).toContainText("Close that browser and try again.");
+  // The browser is named, as the page says it everywhere else.
+  await expect(page.locator(".notice.danger")).toContainText("Close Google Chrome and try again.");
   await expect(page.locator(".notice.ok")).toHaveCount(0);
   // The button is usable again.
   await expect(page.locator('[data-action="import-run"]')).toBeEnabled();

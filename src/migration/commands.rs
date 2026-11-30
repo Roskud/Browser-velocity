@@ -8,15 +8,23 @@
 //! * The list of what was found lives on the UI thread ([`SourceRegistry`]).
 //!   A page names a profile by the id it was listed under; no path is sent
 //!   to a page, and none is taken from one.
+//! * Extensions are not installed here. Settings lists those of a profile
+//!   (`migration.extensions`) and hands the ones the user chose to the page
+//!   of extensions (`migration.extensions_take`), which fetches, shows and
+//!   installs them as it does any other - as `extensions.suggest` does for
+//!   one extension.
+//!
+//! [`SourceRegistry`]: super::SourceRegistry
 
-use std::thread;
+use std::{collections::HashMap, thread};
 
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::{
-    browser_name, discover, gather, write, CookieReport, CookieSet, ImportError, Language, Options,
-    Report,
+    browser_name, discover,
+    extensions::{read_extensions, HandoverError},
+    gather, write, CookieReport, CookieSet, Family, ImportError, Language, Options, Part, Report,
 };
 use crate::{
     app::shell::{
@@ -27,6 +35,7 @@ use crate::{
         handlers::{Caller, Handled},
         window::BrowserWindow,
     },
+    navigation::InternalPage,
     tabs::TabId,
     ui::ipc::{args, CmdError},
 };
@@ -45,8 +54,16 @@ fn command_error(err: ImportError) -> CmdError {
     }
 }
 
+fn unknown_source() -> CmdError {
+    // Not in the latest list: the page shows an old one.
+    CmdError::new(
+        "migration_unknown_source",
+        "this profile is not in the list any more",
+    )
+}
+
 pub fn handle(
-    win: &BrowserWindow,
+    win: &mut BrowserWindow,
     core: &mut Core,
     caller: &Caller,
     command: &str,
@@ -107,11 +124,114 @@ pub fn handle(
                 Err(err) => Some(Err(err)),
             }
         }
+        // Which extensions the profile listed under `id` has.
+        "migration.extensions" => {
+            #[derive(Deserialize)]
+            struct ById {
+                id: String,
+            }
+            let by_id: ById = match args(raw) {
+                Ok(by_id) => by_id,
+                Err(err) => return Some(Err(err)),
+            };
+            match list_extensions(core, &by_id.id, move |_, listed| responder.send(listed)) {
+                Ok(()) => None,
+                Err(err) => Some(Err(err)),
+            }
+        }
+        // The extensions `ids` of that profile, as the user chose them, go to
+        // the page of extensions, which is brought up: settings does not
+        // install anything itself.
+        "migration.extensions_take" => {
+            #[derive(Deserialize)]
+            struct Take {
+                id: String,
+                ids: Vec<String>,
+            }
+            let take: Take = match args(raw) {
+                Ok(take) => take,
+                Err(err) => return Some(Err(err)),
+            };
+            let Some(source) = core.migration.get(&take.id) else {
+                return Some(Err(unknown_source()));
+            };
+            let browser = browser_name(source.browser, Language::from_code(&core.language));
+            let handed = core.migration.extensions.hand_over(
+                &take.id,
+                browser,
+                &take.ids,
+                crate::extensions::commands::MAX_OFFERS,
+            );
+            match handed {
+                Ok(count) => {
+                    win.open_internal(core, InternalPage::Extensions);
+                    // An open page of extensions takes them now; one that
+                    // opens takes them when it is ready.
+                    win.broadcast_page_event("extensions.import", &Value::Null);
+                    Some(Ok(json!({ "handed": count })))
+                }
+                Err(HandoverError::NotRead) => Some(Err(unknown_source())),
+                Err(HandoverError::Count) => Some(Err(CmdError::invalid(
+                    "no extensions, or more than can be offered together",
+                ))),
+                Err(HandoverError::NotOffered) => Some(Err(CmdError::invalid(
+                    "an extension that is not in the list, or cannot be taken over",
+                ))),
+            }
+        }
         _ => Some(Err(CmdError::new(
             "unknown_command",
             format!("no handler for '{command}'"),
         ))),
     }
+}
+
+/// Reads which extensions the profile listed under `id` has, on a thread of
+/// its own, keeps the list for `migration.extensions_take`, and hands `done`
+/// what a page is told of it on the UI thread: names, versions, stores and
+/// reasons - never a path.
+pub fn list_extensions(
+    core: &mut Core,
+    id: &str,
+    done: impl FnOnce(&mut App, Result<Value, CmdError>) + Send + 'static,
+) -> Result<(), CmdError> {
+    let Some(source) = core.migration.get(id).cloned() else {
+        return Err(unknown_source());
+    };
+    if source.family != Family::Chromium {
+        return Err(command_error(ImportError::Missing(Part::Extensions)));
+    }
+    let languages = [core.language.clone(), "en".to_string()];
+    let events = core.events.clone();
+    let id = id.to_string();
+    thread::Builder::new()
+        .name("velocity-import-extensions".into())
+        .spawn(move || {
+            let languages: Vec<&str> = languages.iter().map(String::as_str).collect();
+            let read = read_extensions(&source, &languages);
+            let _ = events.send_event(UserEvent::Task(Box::new(move |app| match read {
+                Ok(set) => {
+                    let installed: HashMap<&str, &str> = app
+                        .core
+                        .extensions_installed
+                        .iter()
+                        .map(|extension| (extension.id.as_str(), extension.version.as_str()))
+                        .collect();
+                    let listed = set.told(&installed);
+                    // Only for a profile that is still listed.
+                    if app.core.migration.get(&id).is_some() {
+                        app.core.migration.extensions.set(&id, set.extensions);
+                    }
+                    done(app, Ok(listed))
+                }
+                Err(err) => {
+                    tracing::info!(code = err.code(), %err, "the extensions of another browser were not read");
+                    done(app, Err(command_error(err)))
+                }
+            })));
+        })
+        .map(drop)
+        .map_err(CmdError::internal)
 }
 
 /// Looks for the profiles of other browsers and hands the list to `done` on
@@ -145,6 +265,11 @@ pub fn find_sources(
                             "history": source.history.is_some(),
                             "cookies": source.cookies.is_some(),
                             "cookies_app_bound": source.cookies_app_bound,
+                            "extensions": !source.preferences.is_empty(),
+                            "family": match source.family {
+                                Family::Chromium => "chromium",
+                                Family::Firefox => "firefox",
+                            },
                             "last_used": source.last_used,
                         })
                     })
@@ -171,11 +296,7 @@ pub fn start_import(
         ));
     }
     let Some(source) = core.migration.get(id).cloned() else {
-        // Not in the latest list: the page shows an old one.
-        return Err(CmdError::new(
-            "migration_unknown_source",
-            "this profile is not in the list any more",
-        ));
+        return Err(unknown_source());
     };
     if !options.bookmarks && !options.history && !options.cookies {
         return Err(command_error(ImportError::NothingChosen));

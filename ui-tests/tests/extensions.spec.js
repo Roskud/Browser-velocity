@@ -591,6 +591,270 @@ test("an extension is shown on the toolbar or not from its card, which stays as 
   expect(errors).toEqual([]);
 });
 
+// ---- The extensions of another browser, handed over by settings ----------------
+
+/** What settings handed over from Edge (`extensions.take_import`). */
+const BATCH = {
+  browser: "Microsoft Edge",
+  items: [
+    { id: "odfafepnkmbhccpbejgmiehpchacaeak", name: "uBlock Origin", version: "1.68.0", store: "edge_addons", enabled: true, pinned: true },
+    { id: "nngceckbapebfimnlniiiahkandclblb", name: "Bitwarden", version: "2026.10.1", store: "chrome_web_store", enabled: false, pinned: false },
+    { id: "kbfnbcaeplbcioakkpcpgfkobkghlhen", name: "Gone from the store", version: "1.0", store: "chrome_web_store", enabled: true, pinned: false },
+    { id: "defghijklmnopabcdefghijklmnopabc", name: "Proxy switcher", version: "5.1", store: "chrome_web_store", enabled: true, pinned: false },
+    { id: "abcdefghijklmnopabcdefghijklmnop", name: "my-extension", version: "", store: "unpacked", enabled: true, pinned: false },
+  ],
+};
+
+/** The offer the host would make of each extension of the batch. */
+function batchOffers() {
+  const offer = (id, name, extra) => ({ ...clone(extensionOffer), id, name, ticket: `${id.slice(0, 16)}${"0".repeat(16)}`, ...extra });
+  const blocked = offer("defghijklmnopabcdefghijklmnopabc", "Proxy switcher", {});
+  blocked.assessment.blockers = ["proxy_permission"];
+  return {
+    odfafepnkmbhccpbejgmiehpchacaeak: offer("odfafepnkmbhccpbejgmiehpchacaeak", "uBlock Origin", { source: "edge_addons", plain_http: true }),
+    nngceckbapebfimnlniiiahkandclblb: offer("nngceckbapebfimnlniiiahkandclblb", "Bitwarden", {}),
+    kbfnbcaeplbcioakkpcpgfkobkghlhen: { __error: { code: "extension_not_in_chrome_web_store", message: "the store has no such extension" } },
+    defghijklmnopabcdefghijklmnopabc: blocked,
+  };
+}
+
+/**
+ * The host answers each `extensions.fetch` by the identifier asked for, and
+ * holds the answers back while `window.__holdFetch` is set.
+ */
+async function fetchById(page, byId) {
+  await page.addInitScript((byId) => {
+    const post = window.ipc.postMessage;
+    window.__fetchQueue = [];
+    window.ipc.postMessage = (text) => {
+      const message = JSON.parse(text);
+      if (message.cmd !== "extensions.fetch") return post(text);
+      window.__mock.token = message.t;
+      window.__mock.calls.push({ cmd: message.cmd, args: message.args });
+      const answer = () => {
+        const reply = byId[message.args.text];
+        const receive = window["__vb_" + message.t];
+        if (reply && reply.__error) receive({ id: message.id, ok: false, error: reply.__error });
+        else receive({ id: message.id, ok: true, data: reply || null });
+      };
+      if (window.__holdFetch) window.__fetchQueue.push(answer);
+      else setTimeout(answer, 0);
+    };
+    window.__releaseFetch = () => {
+      window.__holdFetch = false;
+      for (const answer of window.__fetchQueue.splice(0)) answer();
+    };
+  }, byId);
+}
+
+async function openWithBatch(page, overrides = {}, lang = "ru") {
+  const errors = collectErrors(page);
+  await installMockHost(page, { "extensions.take_import": BATCH, ...overrides });
+  await fetchById(page, batchOffers());
+  await page.goto(`/pages/extensions.html?theme=dark&lang=${lang}`);
+  return errors;
+}
+
+test("another browser's extensions are fetched one at a time, reviewed once, and installed as they were", async ({ page }) => {
+  const installed = {
+    ...clone(extensionList),
+    installed: [
+      { ticket: "odfafepnkmbhccpb0000000000000000", id: "odfafepnkmbhccpbejgmiehpchacaeak" },
+      { ticket: "nngceckbapebfimn0000000000000000", id: "nngceckbapebfimnlniiiahkandclblb" },
+    ],
+    failed: [],
+  };
+  const errors = await openWithBatch(page, { "extensions.install_many": installed });
+  // Taken once, and the stores' ones fetched in turn from their store.
+  await expect.poll(() => count(page, "extensions.fetch")).toBe(4);
+  const fetches = await page.evaluate(() => window.__mock.calls.filter((call) => call.cmd === "extensions.fetch").map((call) => call.args));
+  expect(fetches).toEqual([
+    { text: "odfafepnkmbhccpbejgmiehpchacaeak", store: "edge_addons" },
+    { text: "nngceckbapebfimnlniiiahkandclblb", store: "chrome_web_store" },
+    { text: "kbfnbcaeplbcioakkpcpgfkobkghlhen", store: "chrome_web_store" },
+    { text: "defghijklmnopabcdefghijklmnopabc", store: "chrome_web_store" },
+  ]);
+  expect(await count(page, "extensions.take_import")).toBe(1);
+  // Nothing is read from the unpacked one's folder unless asked.
+  expect(await count(page, "extensions.import_folder")).toBe(0);
+
+  // One review of all of them.
+  const dialog = page.locator(".dialog");
+  await expect(page.locator(".dialog-head")).toHaveText("Расширения из Microsoft Edge");
+  await expect(dialog.locator(".ext-import-item")).toHaveCount(4);
+  const item = (id) => dialog.locator(`.ext-import-item[data-id="${id}"]`);
+  const ublock = item("odfafepnkmbhccpbejgmiehpchacaeak");
+  await expect(ublock.locator(".ext-name")).toHaveText("uBlock Origin");
+  await expect(ublock.locator("input")).toBeChecked();
+  await expect(ublock.locator(".ext-access li").first()).toHaveText("Читает и изменяет данные на всех сайтах");
+  await expect(ublock.locator(".ext-meta")).toContainText("Microsoft Edge Add-ons");
+  // Off in Edge: it will be installed off.
+  const bitwarden = item("nngceckbapebfimnlniiiahkandclblb");
+  await expect(bitwarden.locator("input")).toBeChecked();
+  await expect(bitwarden).toContainText("Выключено в Microsoft Edge — будет установлено выключенным.");
+  // What cannot be installed is shown with why, and cannot be chosen.
+  const proxy = item("defghijklmnopabcdefghijklmnopabc");
+  await expect(proxy.locator("input")).not.toBeChecked();
+  await expect(proxy.locator("input")).toBeDisabled();
+  await expect(proxy.locator(".ext-access li.blocker")).toContainText("управлять настройками прокси");
+  // The unpacked one: explained, not chosen.
+  const folder = item("abcdefghijklmnopabcdefghijklmnop");
+  await expect(folder.locator("input")).not.toBeChecked();
+  await expect(folder).toContainText("Распакованное расширение (режим разработчика)");
+  // What could not be fetched, and why, in the page's words.
+  await expect(dialog.locator(".ext-import-failed")).toContainText("Gone from the store: В Chrome Web Store нет этого расширения или его версии для этого браузера.");
+  await expect(dialog).not.toContainText("the store has no such extension");
+  // Microsoft handed one out without encryption: said once.
+  await expect(dialog.locator(".notice.info")).toHaveCount(1);
+  expect(await count(page, "extensions.install")).toBe(0);
+  expect(await count(page, "extensions.install_many")).toBe(0);
+
+  await dialog.locator('[data-action="install-chosen"]').click();
+  await expect.poll(() => count(page, "extensions.install_many")).toBe(1);
+  expect(await last(page, "extensions.install_many")).toEqual({
+    offers: [
+      { ticket: "odfafepnkmbhccpb0000000000000000", enabled: true, pinned: true },
+      { ticket: "nngceckbapebfimn0000000000000000", enabled: false, pinned: false },
+    ],
+  });
+  // The offer that could not be installed is not kept waiting.
+  expect(await last(page, "extensions.discard")).toEqual({ ticket: "defghijklmnopabc0000000000000000" });
+  // The page says what came of it.
+  const report = page.locator('[data-report="import"]');
+  await expect(report).toContainText("Расширения из Microsoft Edge: установлено 2 из 5.");
+  await expect(report).toContainText("Не установлено — Gone from the store: В Chrome Web Store нет этого расширения");
+  await expect(report).toContainText("Установлены выключенными, как были в Microsoft Edge: Bitwarden.");
+  await expect(report).toContainText("Не выбраны: Proxy switcher, my-extension.");
+  expect(errors.filter((error) => !/extensions\.fetch/.test(error))).toEqual([]);
+});
+
+test("the progress names each extension, and the rest can be left", async ({ page }) => {
+  const errors = collectErrors(page);
+  await installMockHost(page, { "extensions.take_import": BATCH });
+  await fetchById(page, batchOffers());
+  await page.addInitScript(() => (window.__holdFetch = true));
+  await page.goto("/pages/extensions.html?theme=dark&lang=ru");
+  const progress = page.locator(".ext-progress");
+  await expect(progress).toContainText("Загрузка 1 из 4: uBlock Origin");
+  // One package at a time: nothing else can be started meanwhile.
+  await expect(page.locator('[data-action="from-store"]')).toBeDisabled();
+  await expect(page.locator('[data-action="from-file"]')).toBeDisabled();
+  await page.locator('[data-action="import-stop"]').click();
+  await expect(page.locator('[data-action="import-stop"]')).toBeDisabled();
+  await page.evaluate(() => window.__releaseFetch());
+  // The one under way arrives; the rest are not fetched.
+  await expect(page.locator(".dialog .ext-import-item")).toHaveCount(2);
+  expect(await count(page, "extensions.fetch")).toBe(1);
+  await expect(page.locator(".dialog .ext-import-failed")).toContainText("Bitwarden: загрузка остановлена");
+  // No: everything fetched is let go, and nothing is installed.
+  await page.locator(".dialog").getByRole("button", { name: "Отмена" }).click();
+  expect(await count(page, "extensions.install_many")).toBe(0);
+  const discarded = await page.evaluate(() => window.__mock.calls.filter((call) => call.cmd === "extensions.discard").map((call) => call.args.ticket));
+  expect(discarded).toEqual(["odfafepnkmbhccpb0000000000000000"]);
+  await expect(page.locator('[data-report="import"]')).toContainText("Расширения из Microsoft Edge не установлены.");
+  expect(errors).toEqual([]);
+});
+
+test("an unpacked extension is read from its folder only when ticked, and installed unsigned", async ({ page }) => {
+  const folderOffer = { ...clone(extensionOffer), id: "pponmlkjihgfedcbaponmlkjihgfedcb", name: "My extension", ticket: "f01de4f01de4f01de4f01de4f01de4ff", verified: false, origin: "folder", source: "" };
+  const errors = await openWithBatch(page, {
+    "extensions.take_import": { browser: "Google Chrome", items: [BATCH.items[4]] },
+    "extensions.import_folder": folderOffer,
+    "extensions.install_many": { ...clone(extensionList), installed: [{ ticket: folderOffer.ticket, id: folderOffer.id }], failed: [] },
+  });
+  const dialog = page.locator(".dialog");
+  await expect(dialog.locator(".ext-import-item")).toHaveCount(1);
+  expect(await count(page, "extensions.fetch")).toBe(0);
+  // Nothing chosen: nothing to install.
+  await expect(dialog.locator('[data-action="install-chosen"]')).toBeDisabled();
+  await dialog.locator(".ext-import-item input").check();
+  await expect.poll(() => last(page, "extensions.import_folder")).toEqual({ id: "abcdefghijklmnopabcdefghijklmnop" });
+  // What the copy is and asks for, and that it has no signature.
+  await expect(dialog.locator(".ext-import-item .ext-badge")).toHaveText("без подписи");
+  await expect(dialog.locator(".ext-import-item .notice.warn")).toContainText("У пакета нет подписи");
+  await expect(dialog.locator(".ext-import-item .ext-meta")).toContainText("из папки");
+  await expect(dialog.locator(".ext-import-item input")).toBeChecked();
+  await dialog.locator('[data-action="install-chosen"]').click();
+  await expect.poll(() => last(page, "extensions.install_many")).toEqual({ offers: [{ ticket: folderOffer.ticket, enabled: true, pinned: false }] });
+  await expect(page.locator('[data-report="import"]')).toContainText("Расширения из Google Chrome: установлено 1 из 1.");
+  expect(errors).toEqual([]);
+});
+
+test("a folder that is gone says so, and nothing is installed from it", async ({ page }) => {
+  const errors = await openWithBatch(page, {
+    "extensions.take_import": { browser: "Google Chrome", items: [BATCH.items[4]] },
+    "extensions.import_folder": { __error: { code: "extension_folder_missing", message: "the folder of the extension is not there any more" } },
+  });
+  const dialog = page.locator(".dialog");
+  await dialog.locator(".ext-import-item input").check();
+  await expect(dialog.locator(".ext-import-item .notice.danger")).toHaveText("Папка расширения не найдена: её переместили или удалили.");
+  await expect(dialog.locator(".ext-import-item input")).not.toBeChecked();
+  await expect(dialog.locator('[data-action="install-chosen"]')).toBeDisabled();
+  await expect(dialog).not.toContainText("not there any more");
+  await dialog.getByRole("button", { name: "Отмена" }).click();
+  expect(await count(page, "extensions.install_many")).toBe(0);
+  expect(errors.filter((error) => !/extensions\.import_folder/.test(error))).toEqual([]);
+});
+
+test("installing that fails for some says which and why; the restart is offered", async ({ page }) => {
+  const answer = {
+    ...clone(extensionList),
+    running: false,
+    restart_needed: true,
+    installed: [{ ticket: "odfafepnkmbhccpb0000000000000000", id: "odfafepnkmbhccpbejgmiehpchacaeak" }],
+    failed: [{ ticket: "nngceckbapebfimn0000000000000000", code: "extension_write_failed" }],
+  };
+  const errors = await openWithBatch(page, { "extensions.install_many": answer });
+  const dialog = page.locator(".dialog");
+  await expect(dialog.locator(".ext-import-item")).toHaveCount(4);
+  await dialog.locator('[data-action="install-chosen"]').click();
+  const report = page.locator('[data-report="import"]');
+  await expect(report).toContainText("Расширения из Microsoft Edge: установлено 1 из 5.");
+  await expect(report).toContainText("Не установлено — Bitwarden:");
+  await expect(page.locator(".notice.warn", { hasText: "Перезапустите браузер, чтобы расширения заработали." })).toBeVisible();
+  await expect(page.locator(".notice.warn").getByRole("button", { name: "Перезапустить" })).toBeVisible();
+  // Refused as a whole (extensions held back): each is said so.
+  await page.evaluate((batch) => {
+    window.__mock.fixtures["extensions.take_import"] = batch;
+    window.__mock.fixtures["extensions.install_many"] = { __error: { code: "extension_held", message: "extensions are held back" } };
+    window.__mock.emit("extensions.import", null);
+  }, BATCH);
+  await expect(dialog.locator(".ext-import-item")).toHaveCount(4);
+  await dialog.locator('[data-action="install-chosen"]').click();
+  await expect(report).toContainText("Расширения из Microsoft Edge: установлено 0 из 5.");
+  await expect(report).toContainText("Не установлено — uBlock Origin: Пока расширения приостановлены");
+  await expect(report).not.toContainText("held back");
+  expect(errors.filter((error) => !/extensions\.(fetch|install_many)/.test(error))).toEqual([]);
+});
+
+test("while extensions are held back, what settings handed over waits with the host", async ({ page }) => {
+  const errors = await openWithBatch(page, { "extensions.list": { ...clone(extensionList), held: true } });
+  await expect(page.locator(".notice.warn")).toContainText("приостановлены");
+  await page.waitForTimeout(300);
+  expect(await count(page, "extensions.take_import")).toBe(0);
+  // The host says it handed some over: still not taken.
+  await page.evaluate(() => window.__mock.emit("extensions.import", null));
+  await page.waitForTimeout(200);
+  expect(await count(page, "extensions.take_import")).toBe(0);
+  // Let go: taken now.
+  await page.evaluate((list) => {
+    window.__mock.fixtures["extensions.list"] = list;
+    window.__mock.emit("extensions.changed", null);
+  }, clone(extensionList));
+  await expect.poll(() => count(page, "extensions.take_import")).toBe(1);
+  await expect(page.locator(".dialog .ext-import-item")).toHaveCount(4);
+  expect(errors.filter((error) => !/extensions\.fetch/.test(error))).toEqual([]);
+});
+
+test("with nothing handed over the page takes nothing and asks nothing", async ({ page }) => {
+  const errors = await open(page, { "extensions.take_import": { browser: null, items: [] } });
+  await expect.poll(() => count(page, "extensions.take_import")).toBe(1);
+  expect(await count(page, "extensions.fetch")).toBe(0);
+  await expect(page.locator(".dialog")).toHaveCount(0);
+  await expect(page.locator('[data-report="import"]')).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
 test("the toolbar box and its note speak Russian", async ({ page }) => {
   const errors = await open(page, {}, "ru");
   await expect(page.locator(".ext-card").first().locator(".ext-on-toolbar")).toHaveText("Показывать на панели");

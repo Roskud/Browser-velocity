@@ -243,6 +243,113 @@ pub fn write_local_state(user_data: &Path, names: &[(&str, &str)]) -> Outcome {
     fs::write(user_data.join("Local State"), state.to_string()).map_err(text)
 }
 
+/// The update address of the Chrome Web Store, as its packages carry it.
+pub const CHROME_WEB_STORE_UPDATES: &str = "https://clients2.google.com/service/update2/crx";
+/// The update address of Edge Add-ons.
+pub const EDGE_ADDONS_UPDATES: &str = "https://edge.microsoft.com/extensionwebstorebase/v1/crx";
+
+/// A manifest as a store hands it out: its name a message of its own
+/// (`__MSG_name__`), and the store's update address.
+pub fn extension_manifest(version: &str, update_url: Option<&str>) -> Value {
+    let mut manifest = json!({
+        "manifest_version": 3,
+        "name": "__MSG_name__",
+        "description": "__MSG_description__",
+        "default_locale": "en",
+        "version": version,
+        "permissions": ["storage"],
+        "action": { "default_popup": "popup.html" },
+        "icons": { "48": "icon48.png" },
+    });
+    if let Some(update_url) = update_url {
+        manifest["update_url"] = json!(update_url);
+    }
+    manifest
+}
+
+/// An entry of `extensions.settings` as current versions write it: where
+/// the extension came from (`location`), where its files are (`path`),
+/// switched on or not (a list of reasons to be off), and whatever `extra`
+/// adds or replaces.
+pub fn extension_entry(location: i64, path: &str, enabled: bool, extra: Value) -> Value {
+    let mut entry = json!({
+        "active_permissions": { "api": ["storage"], "explicit_host": [], "manifest_permissions": [], "scriptable_host": [] },
+        "commands": {},
+        "content_settings": [],
+        "creation_flags": 9,
+        "disable_reasons": if enabled { json!([]) } else { json!([1]) },
+        "first_install_time": "13370000000000000",
+        "from_webstore": location == 1,
+        "granted_permissions": { "api": ["storage"], "explicit_host": [], "manifest_permissions": [], "scriptable_host": [] },
+        "incognito_content_settings": [],
+        "incognito_preferences": {},
+        "last_update_time": "13370000000000000",
+        "location": location,
+        "newAllowFileAccess": true,
+        "path": path,
+        "preferences": {},
+        "regular_only_preferences": {},
+        "was_installed_by_default": false,
+        "was_installed_by_oem": false,
+        "withholding_permissions": false,
+    });
+    if let (Some(entry), Some(extra)) = (entry.as_object_mut(), extra.as_object()) {
+        for (key, value) in extra {
+            entry.insert(key.clone(), value.clone());
+        }
+    }
+    entry
+}
+
+/// Writes the files of a packed extension where the Chromium family keeps
+/// them: `Extensions/<id>/<version folder>/` of the profile, with its
+/// manifest and the messages of `locales` (a language and the name in it).
+pub fn write_extension_files(
+    profile: &Path,
+    id: &str,
+    folder: &str,
+    manifest: &Value,
+    locales: &[(&str, &str)],
+) -> Outcome {
+    let dir = profile.join("Extensions").join(id).join(folder);
+    fs::create_dir_all(&dir).map_err(text)?;
+    fs::write(dir.join("manifest.json"), manifest.to_string()).map_err(text)?;
+    fs::write(
+        dir.join("popup.html"),
+        b"<!doctype html><title>popup</title>",
+    )
+    .map_err(text)?;
+    for (language, name) in locales {
+        let messages = dir.join("_locales").join(language);
+        fs::create_dir_all(&messages).map_err(text)?;
+        let document = json!({
+            "name": { "message": name, "description": "The name of the extension." },
+            "description": { "message": "Does something useful." },
+        });
+        fs::write(messages.join("messages.json"), document.to_string()).map_err(text)?;
+    }
+    Ok(())
+}
+
+/// Writes a preference file (`Preferences`, `Secure Preferences`) into a
+/// profile directory: the extensions' entries by identifier, the ones on
+/// the toolbar, and some of what else such a file holds.
+pub fn write_preferences(profile: &Path, file: &str, settings: Value, pinned: &[&str]) -> Outcome {
+    fs::create_dir_all(profile).map_err(text)?;
+    let document = json!({
+        "browser": { "has_seen_welcome_page": true, "window_placement": { "maximized": true } },
+        "extensions": {
+            "alerts": { "initialized": true },
+            "chrome_url_overrides": {},
+            "last_chrome_version": "142.0.3595.53",
+            "pinned_extensions": pinned,
+            "settings": settings,
+        },
+        "protection": { "macs": { "extensions": { "settings": {} } } },
+    });
+    fs::write(profile.join(file), document.to_string()).map_err(text)
+}
+
 // ---- Firefox ----------------------------------------------------------------
 
 /// What a Firefox profile has.

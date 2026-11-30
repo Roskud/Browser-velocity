@@ -4,7 +4,7 @@
 .import-sources .import-source {
   padding: 10px 16px;
   gap: 12px;
-  border-bottom: 1px solid var(--border);
+  border-bottom: 1px solid var(--line);
   cursor: pointer;
 }
 .import-sources .import-source:last-child {
@@ -37,11 +37,102 @@
   gap: 8px 40px;
   padding: 12px 16px;
 }
+/* A kind's note goes under its name, as Edge puts it: the name keeps one
+ * line, and a long note takes the row's width beneath it. */
+.import-kinds .check-row {
+  flex-wrap: wrap;
+  row-gap: 2px;
+}
+.import-kinds .check-row > span:not(.muted) {
+  flex: none;
+}
+.import-kinds .check-row > .muted {
+  flex-basis: 100%;
+  padding-left: 25px;
+  font-size: 12px;
+  line-height: 1.45;
+}
 .check-row.unavailable {
   opacity: 0.6;
 }
 .check-row.unavailable .muted {
   font-size: 12px;
+}
+
+/* The extensions of the chosen profile: a box each, scrolled when many. */
+.import-extensions {
+  margin-top: 12px;
+}
+.import-extensions-head {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--line);
+}
+.import-extensions-count {
+  flex: 1 1 auto;
+  color: var(--text-2);
+  font-size: var(--font-size-s);
+}
+.import-extensions-list {
+  max-height: 320px;
+  overflow-y: auto;
+}
+.import-extensions .import-extension {
+  align-items: baseline;
+  padding: 9px 16px;
+  border-top: 1px solid var(--line);
+  cursor: pointer;
+}
+.import-extensions .import-extension:first-child {
+  border-top: 0;
+}
+.import-extensions .import-extension.unavailable {
+  cursor: default;
+}
+.import-extension .check {
+  flex: none;
+  align-self: center;
+}
+.import-extension-name {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.import-extension-version {
+  flex: none;
+  color: var(--text-3);
+  font-size: var(--font-size-s);
+}
+.import-extension-note {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 12px;
+  text-align: right;
+}
+.import-extensions-limit,
+.import-extensions-state {
+  padding: 10px 16px;
+  font-size: var(--font-size-s);
+}
+.import-extensions-limit {
+  border-top: 1px solid var(--line);
+}
+.import-extensions-state .notice {
+  margin: 0;
+}
+.import-extensions-note {
+  margin-top: 8px;
+}
+@media (max-width: 760px) {
+  .import-extensions .import-extension {
+    flex-wrap: wrap;
+  }
+  .import-extension-note {
+    flex-basis: 100%;
+    padding-left: 25px;
+    text-align: left;
+  }
 }
 .import-actions {
   display: flex;

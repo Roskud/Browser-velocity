@@ -230,6 +230,10 @@ const CAPABILITIES: &[(&str, &[Who])] = &[
     ("profiles.open", &[Who::Overlay, Who::Page(P::Profiles)]),
     ("profiles.", &[Who::Page(P::Profiles)]),
     // --- import from another browser --------------------------------------
+    // Listing another browser's extensions and handing the chosen ones to
+    // the page of extensions: settings installs nothing itself.
+    ("migration.extensions", &[Who::Page(P::Settings)]),
+    ("migration.extensions_take", &[Who::Page(P::Settings)]),
     ("migration.", &[Who::Page(P::Settings)]),
     // --- extensions -----------------------------------------------------------
     // Settings shows the recommended extensions and switches them.
@@ -253,8 +257,12 @@ const CAPABILITIES: &[(&str, &[Who])] = &[
         &[Who::Overlay, Who::Page(P::Extensions)],
     ),
     // Several offers installed after one review (the extensions of another
-    // browser): only where every other install is said yes to.
+    // browser): only where every other install is said yes to. That page
+    // alone takes what settings handed over, and has an unpacked one of
+    // them read from the folder the host kept.
     ("extensions.install_many", &[Who::Page(P::Extensions)]),
+    ("extensions.take_import", &[Who::Page(P::Extensions)]),
+    ("extensions.import_folder", &[Who::Page(P::Extensions)]),
     ("extensions.", &[Who::Page(P::Extensions)]),
     // --- error page ----------------------------------------------------------
     ("error.", &[Who::Page(P::Error)]),
@@ -357,9 +365,13 @@ mod tests {
         "profiles.delete",
         "migration.sources",
         "migration.run",
+        "migration.extensions",
+        "migration.extensions_take",
         "extensions.list",
         "extensions.install",
         "extensions.install_many",
+        "extensions.take_import",
+        "extensions.import_folder",
         "extensions.fetch",
         "extensions.remove",
         "error.info",
@@ -502,6 +514,53 @@ mod tests {
             Principal::Page(InternalPage::Extensions),
             "extensions.install_many"
         ));
+    }
+
+    /// The extensions of another browser: settings lists them and hands the
+    /// chosen ones over; only the page of extensions takes them, reads an
+    /// unpacked one from its folder and installs. Nobody else reaches any
+    /// of it - least of all a web page or an extension's page.
+    #[test]
+    fn the_extensions_of_another_browser_pass_from_settings_to_the_extensions_page_only() {
+        let all = || {
+            [Principal::Chrome, Principal::Overlay, Principal::Web]
+                .into_iter()
+                .chain(InternalPage::ALL.into_iter().map(Principal::Page))
+        };
+        for command in ["migration.extensions", "migration.extensions_take"] {
+            for principal in all() {
+                assert_eq!(
+                    is_allowed(principal, command),
+                    principal == Principal::Page(InternalPage::Settings),
+                    "{principal:?} {command}"
+                );
+            }
+        }
+        for command in [
+            "extensions.take_import",
+            "extensions.import_folder",
+            "extensions.install_many",
+        ] {
+            for principal in all() {
+                assert_eq!(
+                    is_allowed(principal, command),
+                    principal == Principal::Page(InternalPage::Extensions),
+                    "{principal:?} {command}"
+                );
+            }
+        }
+        // Settings hands over; it does not fetch, read or install.
+        for command in [
+            "extensions.fetch",
+            "extensions.install",
+            "extensions.upload_begin",
+            "extensions.discard",
+        ] {
+            assert!(
+                !is_allowed(Principal::Page(InternalPage::Settings), command),
+                "{command}"
+            );
+        }
     }
 
     #[test]

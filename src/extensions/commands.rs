@@ -19,7 +19,10 @@
 //! database's.
 //!
 //! The page never names a file or a directory of this computer, and is
-//! never told one.
+//! never told one. The extensions of another browser come from settings
+//! (`take_import`) by identifier only; an unpacked one among them is read
+//! from the folder that browser recorded, which the host keeps
+//! (`import_folder`, see `crate::migration::extensions`).
 
 use std::path::{Path, PathBuf};
 
@@ -161,6 +164,28 @@ impl Reader {
                 )));
             }
         }
+        self.offer(package, from, responder);
+    }
+
+    /// Reads the unpacked extension in `folder` - a copy of the folder as it
+    /// is now, unsigned, under an identifier of the browser's making - and
+    /// offers it to the user.
+    fn read_folder(self, folder: PathBuf, responder: Responder) {
+        if !folder.is_dir() {
+            return responder.send(Err(error(
+                "extension_folder_missing",
+                "the folder of the extension is not there any more",
+            )));
+        }
+        let languages: Vec<&str> = self.languages.iter().map(String::as_str).collect();
+        match Package::from_folder(&folder, &languages) {
+            Ok(package) => self.offer(package, FROM_A_FILE, responder),
+            Err(err) => responder.send(Err(error(err.code(), err))),
+        }
+    }
+
+    /// Keeps `package` under a new ticket and tells the page what it is.
+    fn offer(self, package: Package, from: Provenance, responder: Responder) {
         let id = package.id.clone();
         let events = self.events;
         self.db.spawn(
@@ -463,6 +488,38 @@ pub fn handle(
             // An open page of extensions takes the offer now.
             win.broadcast_page_event("extensions.offer", &Value::Null);
             Some(Ok(Value::Null))
+        }
+        // The extensions of another browser that settings handed over
+        // (`migration.extensions_take`), once: what each is, where it is to
+        // be fetched from, and whether it was on there. The folder of an
+        // unpacked one stays with the host.
+        "extensions.take_import" => Some(Ok(match core.migration.extensions.take() {
+            Some(handover) => handover.told(),
+            None => json!({ "browser": null, "items": [] }),
+        })),
+        // An unpacked extension of what was handed over, read from its
+        // folder - the one the other browser recorded, never one a page
+        // names - and offered like a package.
+        "extensions.import_folder" => {
+            let by_id = parse!(ById);
+            let Some(folder) = core
+                .migration
+                .extensions
+                .folder(&by_id.id)
+                .map(Path::to_path_buf)
+            else {
+                return Some(Err(CmdError::not_found(
+                    "no unpacked extension of that identifier was handed over",
+                )));
+            };
+            let reader = Reader::new(core);
+            let handed = on_own_thread("velocity-extension-read", responder, move |responder| {
+                reader.read_folder(folder, responder)
+            });
+            if let Err(responder) = handed {
+                responder.send(Err(no_thread()));
+            }
+            None
         }
         "extensions.list" => {
             let state = ListState::of(core);

@@ -288,47 +288,80 @@ function linkRow(label, description, target, words) {
 // ---- Import from another browser ---------------------------------------------
 //
 // The host lists the profiles of other browsers it found, each under an id
-// of its own making; the page shows names and sends an id back. Nothing is
-// read from another browser until the user presses the button.
+// of its own making; the page shows names and sends an id back. Of the
+// profile the user picks, the host reads which extensions it has; nothing
+// else is read from another browser until the user presses the button.
+//
+// Extensions are not installed here: the ones the user chose are handed to
+// velocity://extensions, which fetches each from its store and asks once
+// for all of them, as it asks for any other.
+
+/**
+ * Extensions handed over at once: as many offers as the host lets wait for
+ * one review (MAX_OFFERS in src/extensions/commands.rs).
+ */
+const MAX_EXTENSIONS_AT_ONCE = 32;
 
 const migration = {
-  /** null until the first search has answered. */
+  /** null until the first search has answered (or while it failed). */
   sources: null,
   searching: false,
+  /** Why the search for browsers failed, if it did. */
+  searchFailure: null,
   selected: null,
   bookmarks: true,
   history: true,
   // Sign-ins to sites: they go into the engine of ordinary tabs, which a
   // private window does not use.
   cookies: !info.private,
+  extensions: true,
+  /** The extensions of the chosen profile: `{id, items, truncated}`, null until read. */
+  extensionList: null,
+  extensionsFailure: null,
+  /** The ids of the extensions the user chose. */
+  chosen: new Set(),
   running: false,
   report: null,
   failure: null,
+  /** How many extensions went to the page of extensions, or why none did. */
+  handed: null,
+  handFailure: null,
+  /** The browser the latest outcome is about. */
+  outcomeBrowser: "",
 };
 
 async function findBrowsers() {
   if (migration.searching) return;
   migration.searching = true;
+  migration.searchFailure = null;
   migration.failure = null;
   render();
+  let found = null;
   try {
     const answer = await call("migration.sources");
-    migration.sources = (answer && answer.sources) || [];
+    found = (answer && answer.sources) || [];
   } catch (error) {
-    migration.sources = [];
-    migration.failure = error;
-  }
-  if (!migration.sources.some((source) => source.id === migration.selected)) {
-    // The profile used last is offered first: the browser the user lives in.
-    const latest = migration.sources.reduce(
-      (best, source) => (!best || (source.last_used || 0) > (best.last_used || 0) ? source : best),
-      null
-    );
-    choose(latest);
+    // Not "no browsers found": the search did not happen.
+    migration.searchFailure = error;
+    console.warn("the search for browsers failed:", (error && error.code) || "", (error && error.message) || String(error));
   }
   migration.searching = false;
+  if (found === null) {
+    render();
+    return;
+  }
+  migration.sources = found;
+  // The profile used last is offered first: the browser the user lives in.
+  // One that was picked stays picked, its extensions read anew.
+  const latest = found.reduce((best, source) => (!best || (source.last_used || 0) > (best.last_used || 0) ? source : best), null);
+  choose(found.find((source) => source.id === migration.selected) || latest);
   render();
 }
+
+const isFirefox = (source) => !!source && source.family === "firefox";
+
+/** Can extensions be taken over from `source` here at all? */
+const extensionsAvailable = (source) => !!source && !isFirefox(source) && !!source.extensions && info.platform === "windows";
 
 /** Picks a profile to import from, with what can be taken from it. */
 function choose(source) {
@@ -336,49 +369,126 @@ function choose(source) {
   // A browser that encrypts sign-ins for itself gives (almost) none:
   // they are not asked for unless the user wants to try.
   migration.cookies = !info.private && !!source && !source.cookies_app_bound;
+  migration.extensionList = null;
+  migration.extensionsFailure = null;
+  migration.chosen = new Set();
+  if (extensionsAvailable(source)) loadImportExtensions(source);
+}
+
+/**
+ * Chosen at first: what came from a store Velocity fetches from, was on,
+ * is not here yet, and was installed by the user rather than a program.
+ */
+const chosenAtFirst = (item) =>
+  !item.blocked && (item.store === "chrome_web_store" || item.store === "edge_addons") && item.enabled && !item.installed && !item.by_program;
+
+/** Reads which extensions the profile has (the host reads, on a thread of its own). */
+async function loadImportExtensions(source) {
+  const id = source.id;
+  let list = null;
+  let failure = null;
+  try {
+    const answer = await call("migration.extensions", { id });
+    list = { id, items: (answer && answer.extensions) || [], truncated: !!(answer && answer.truncated) };
+  } catch (error) {
+    failure = error;
+  }
+  // Another profile was picked meanwhile: this answer is not about it.
+  if (migration.selected !== id) return;
+  migration.extensionList = list;
+  migration.extensionsFailure = failure;
+  migration.chosen = new Set(list ? list.items.filter(chosenAtFirst).slice(0, MAX_EXTENSIONS_AT_ONCE).map((item) => item.id) : []);
+  render();
+}
+
+/** The extensions to hand over from `source`, as the page stands. */
+function extensionsToTake(source) {
+  if (!extensionsAvailable(source) || !migration.extensions) return [];
+  const list = migration.extensionList;
+  if (!list || list.id !== source.id) return [];
+  return list.items.filter((item) => migration.chosen.has(item.id) && !item.blocked).map((item) => item.id);
+}
+
+/** Is there anything to do for `source` with what is ticked? */
+function importWanted(source) {
+  if (!source) return false;
+  return (
+    (source.bookmarks && migration.bookmarks) ||
+    (source.history && migration.history) ||
+    (!!source.cookies && migration.cookies && !info.private) ||
+    extensionsToTake(source).length > 0
+  );
 }
 
 async function runImport() {
   const source = (migration.sources || []).find((candidate) => candidate.id === migration.selected);
   if (!source || migration.running) return;
+  const bookmarks = !!source.bookmarks && migration.bookmarks;
+  const history = !!source.history && migration.history;
+  const cookies = !!source.cookies && migration.cookies && !info.private;
+  const ids = extensionsToTake(source).slice(0, MAX_EXTENSIONS_AT_ONCE);
   migration.running = true;
   migration.report = null;
   migration.failure = null;
+  migration.handed = null;
+  migration.handFailure = null;
+  migration.outcomeBrowser = source.browser;
   render();
-  try {
-    migration.report = await call("migration.run", {
-      id: source.id,
-      bookmarks: source.bookmarks && migration.bookmarks,
-      history: source.history && migration.history,
-      cookies: !!source.cookies && migration.cookies && !info.private,
-    });
-  } catch (error) {
-    migration.failure = error;
+  if (bookmarks || history || cookies) {
+    try {
+      migration.report = await call("migration.run", { id: source.id, bookmarks, history, cookies });
+    } catch (error) {
+      migration.failure = error;
+    }
+  }
+  // The extensions go to their page, which fetches and installs them with
+  // the user's yes; the report here says how many went.
+  if (ids.length) {
+    try {
+      const answer = await call("migration.extensions_take", { id: source.id, ids });
+      migration.handed = answer && typeof answer.handed === "number" ? answer.handed : ids.length;
+    } catch (error) {
+      migration.handFailure = error;
+    }
   }
   migration.running = false;
   render();
 }
 
-/** What a failed import says: the words for its code, if there are any. */
-function failureText(error) {
+/**
+ * What a failed import says: the words for its code, about `browser`. The
+ * host's own message is English and can be an engine's or the system's, so
+ * it goes to the console, never to the user.
+ */
+function failureText(error, browser) {
   const key = error && error.code ? `error.${error.code}` : "";
-  return key && t(key) !== key ? t(key) : (error && error.message) || String(error);
+  if (key && has(key)) return t(key, { browser: browser || "" });
+  console.warn("the import failed:", (error && error.code) || "", (error && error.message) || String(error));
+  return t("error.generic");
 }
 
 const sourceName = (source) => (source.sole ? source.browser : `${source.browser} — ${source.profile}`);
 
+/**
+ * What an import did, part by part. `report` is the host's answer about
+ * bookmarks, history and cookies (null when none of them was asked for);
+ * what became of the extensions is added from `migration`.
+ */
 function importReport(report) {
+  const browser = report ? report.browser : migration.outcomeBrowser;
   const lines = [];
   // Each part is imported on its own: one that failed is said so, and the
   // others are reported as usual.
   const failed = [];
-  const partFailure = (part, error) => {
-    const key = `set.import.part.${error}`;
-    const reason = has(key) ? t(key, { browser: report.browser }) : failureText({ code: error });
+  const partFailure = (part, code) => {
+    const key = `set.import.part.${code}`;
+    // A code this page has no words for is not shown as it is.
+    if (!has(key)) console.warn("a part of the import failed:", code);
+    const reason = t(has(key) ? key : "set.import.part.generic", { browser });
     failed.push(part);
     lines.push(t(`set.import.part_failed.${part}`, { reason }));
   };
-  const marks = report.bookmarks;
+  const marks = report ? report.bookmarks : null;
   if (marks && marks.error) partFailure("bookmarks", marks.error);
   else if (marks) {
     if (marks.imported > 0) {
@@ -392,7 +502,7 @@ function importReport(report) {
     if (marks.skipped > 0) lines.push(t("set.import.done.bookmarks_skipped", { n: marks.skipped }));
     if (marks.truncated) lines.push(t("set.import.done.bookmarks_truncated"));
   }
-  const pages = report.history;
+  const pages = report ? report.history : null;
   if (pages && pages.error) partFailure("history", pages.error);
   else if (pages) {
     lines.push(
@@ -403,14 +513,14 @@ function importReport(report) {
     if (pages.skipped > 0) lines.push(t("set.import.done.history_skipped", { n: pages.skipped }));
     if (pages.truncated) lines.push(t("set.import.done.history_truncated", { limit: pages.limit }));
   }
-  const cookies = report.cookies;
+  const cookies = report ? report.cookies : null;
   if (cookies) {
     if (cookies.unsupported) {
       lines.push(t("set.import.done.cookies_unsupported"));
     } else if (cookies.error) {
       const key = `set.import.done.${cookies.error}`;
       failed.push("cookies");
-      lines.push(has(key) ? t(key, { browser: report.browser }) : t("set.import.done.cookies_failed"));
+      lines.push(has(key) ? t(key, { browser }) : t("set.import.done.cookies_failed"));
     } else {
       // "None found" only when there were none; otherwise the reasons say
       // why what was found did not come.
@@ -418,43 +528,158 @@ function importReport(report) {
       if (cookies.imported > 0) lines.push(t("set.import.done.cookies", { n: cookies.imported }));
       else lines.push(t(found > 0 ? "set.import.done.cookies_not_moved" : "set.import.done.cookies_none"));
       if (cookies.imported === 0 && found > 0) failed.push("cookies");
-      if (cookies.app_bound > 0) lines.push(t("set.import.done.cookies_app_bound", { n: cookies.app_bound, browser: report.browser }));
+      if (cookies.app_bound > 0) lines.push(t("set.import.done.cookies_app_bound", { n: cookies.app_bound, browser }));
       if (cookies.unreadable > 0) lines.push(t("set.import.done.cookies_unreadable", { n: cookies.unreadable }));
       if (cookies.skipped > 0) lines.push(t("set.import.done.cookies_skipped", { n: cookies.skipped }));
       if (cookies.truncated) lines.push(t("set.import.done.cookies_truncated"));
     }
   }
+  if (migration.handed !== null) {
+    lines.push(t("set.import.done.extensions", { n: migration.handed }));
+  } else if (migration.handFailure) {
+    failed.push("extensions");
+    lines.push(t("set.import.part_failed.extensions", { reason: failureText(migration.handFailure, browser) }));
+  }
   return notice(
     failed.length ? "warn" : "ok",
     h(
       "div.import-report",
-      h("b", { text: t(failed.length ? "set.import.done_partly" : "set.import.done", { browser: report.browser }) }),
+      h("b", { text: t(failed.length ? "set.import.done_partly" : "set.import.done", { browser }) }),
       lines.map((line) => h("div", { text: line })),
       h(
         "div.import-links",
         marks && !marks.error ? h("button.linkish", { text: t("set.import.open_bookmarks"), onclick: (event) => openUrl("velocity://bookmarks", event) }) : null,
-        pages && !pages.error ? h("button.linkish", { text: t("set.import.open_history"), onclick: (event) => openUrl("velocity://history", event) }) : null
+        pages && !pages.error ? h("button.linkish", { text: t("set.import.open_history"), onclick: (event) => openUrl("velocity://history", event) }) : null,
+        migration.handed ? h("button.linkish", { text: t("set.import.ext.open"), onclick: (event) => openUrl("velocity://extensions", event) }) : null
       )
     )
   );
 }
 
+/** The nodes of the list of extensions that change without the page being drawn anew. */
+const importNodes = { run: null, count: null, limit: null, boxes: [] };
+
+/** Why `item` cannot be taken over, or what to know about it, in words. */
+function extensionNote(item) {
+  if (item.blocked) {
+    const key = `set.import.ext.${item.blocked}`;
+    return has(key) ? t(key) : "";
+  }
+  const store = item.store === "unpacked" ? t("set.import.ext.unpacked") : has(`ext.source.${item.store}`) ? t(`ext.source.${item.store}`) : "";
+  const notes = [store];
+  if (item.installed) notes.push(t("set.import.ext.installed"));
+  if (item.by_program) notes.push(t("set.import.ext.by_program"));
+  if (!item.enabled) notes.push(t("set.import.ext.off"));
+  return notes.filter(Boolean).join(" · ");
+}
+
+/** Brings the counter, the boxes and the button in line with what is chosen. */
+function syncExtensionChoice(source) {
+  const list = migration.extensionList;
+  const offered = list ? list.items.filter((item) => !item.blocked) : [];
+  const full = migration.chosen.size >= MAX_EXTENSIONS_AT_ONCE;
+  if (importNodes.count) importNodes.count.textContent = t("set.import.ext.chosen", { n: migration.chosen.size, total: offered.length });
+  if (importNodes.limit) importNodes.limit.classList.toggle("hidden", !full);
+  for (const { item, input } of importNodes.boxes) {
+    input.checked = migration.chosen.has(item.id);
+    // At most so many at once: the rest wait for the next import.
+    input.disabled = !!item.blocked || migration.running || (full && !input.checked);
+  }
+  if (importNodes.run) importNodes.run.disabled = !importWanted(source) || migration.running || migration.searching;
+}
+
+/** The extensions of `source`, each with a box, under the box of the kind. */
+function extensionChoice(source) {
+  importNodes.count = null;
+  importNodes.limit = null;
+  importNodes.boxes = [];
+  const list = migration.extensionList;
+  const state = (content) => h("div.group.import-extensions", h("div.import-extensions-state", content));
+  if (migration.extensionsFailure) return state(notice("danger", failureText(migration.extensionsFailure, source.browser)));
+  if (!list || list.id !== source.id) {
+    return state(h("div.probe.pending", h("span.spinner"), h("span", { text: t("set.import.ext.loading") })));
+  }
+  if (!list.items.length) return state(h("span.muted", { text: t("set.import.ext.empty") }));
+  const offered = list.items.filter((item) => !item.blocked);
+  const rows = list.items.map((item) => {
+    const input = h("input.check", { type: "checkbox", attrs: { "data-extension": item.id } });
+    input.addEventListener("change", () => {
+      if (input.checked) migration.chosen.add(item.id);
+      else migration.chosen.delete(item.id);
+      syncExtensionChoice(source);
+    });
+    importNodes.boxes.push({ item, input });
+    return h(
+      "label.check-row.import-extension",
+      { class: item.blocked ? "unavailable" : "" },
+      input,
+      h("span.import-extension-name", { text: item.name }),
+      item.version ? h("span.import-extension-version", { text: item.version }) : null,
+      h("span.muted.import-extension-note", { text: extensionNote(item) })
+    );
+  });
+  const pick = (ids) => {
+    migration.chosen = new Set(ids.slice(0, MAX_EXTENSIONS_AT_ONCE));
+    syncExtensionChoice(source);
+  };
+  importNodes.count = h("span.import-extensions-count");
+  importNodes.limit = h("div.import-extensions-limit.muted.hidden", { text: t("set.import.ext.limit", { max: MAX_EXTENSIONS_AT_ONCE }) });
+  const node = h(
+    "div.group.import-extensions",
+    h(
+      "div.import-extensions-head",
+      importNodes.count,
+      h("button.linkish", {
+        attrs: { "data-action": "extensions-all" },
+        disabled: !offered.length || migration.running,
+        text: t("set.import.ext.select_all"),
+        onclick: () => pick(offered.map((item) => item.id)),
+      }),
+      h("button.linkish", {
+        attrs: { "data-action": "extensions-none" },
+        disabled: migration.running,
+        text: t("set.import.ext.select_none"),
+        onclick: () => pick([]),
+      })
+    ),
+    h("div.import-extensions-list", rows),
+    importNodes.limit,
+    list.truncated ? h("div.import-extensions-limit.muted", { text: t("set.import.ext.truncated") }) : null
+  );
+  syncExtensionChoice(source);
+  return node;
+}
+
 function importView() {
-  if (migration.sources === null && !migration.searching) {
+  if (migration.sources === null && !migration.searching && !migration.searchFailure) {
     // The first look at this section: see what is there.
     setTimeout(findBrowsers, 0);
   }
   const sources = migration.sources || [];
   const chosen = sources.find((source) => source.id === migration.selected) || null;
+  const available = (kind) =>
+    !!chosen && (kind === "extensions" ? extensionsAvailable(chosen) : !!chosen[kind] && !(kind === "cookies" && info.private));
+  /** Why a kind is not offered, or what to know before taking it. */
+  const kindNote = (kind) => {
+    if (!chosen) return null;
+    if (!available(kind)) {
+      if (kind === "bookmarks" && chosen.bookmarks_encrypted) return "set.import.kind.bookmarks.encrypted";
+      if (kind === "cookies" && info.private) return "set.import.kind.cookies.private";
+      if (kind === "extensions" && isFirefox(chosen)) return "set.import.kind.extensions.firefox";
+      if (kind === "extensions" && chosen.extensions && info.platform !== "windows") return "set.import.kind.extensions.unsupported";
+      return `set.import.kind.${kind}.none`;
+    }
+    return kind === "cookies" && chosen.cookies_app_bound ? "set.import.kind.cookies.app_bound" : null;
+  };
   const kindBox = (kind) => {
-    const available = !!chosen && chosen[kind] && !(kind === "cookies" && info.private);
+    const note = kindNote(kind);
     return h(
       "label.check-row",
-      { class: available ? "" : "unavailable" },
+      { class: available(kind) ? "" : "unavailable" },
       h("input.check", {
         type: "checkbox",
-        checked: available && migration[kind],
-        disabled: !available || migration.running,
+        checked: available(kind) && migration[kind],
+        disabled: !available(kind) || migration.running,
         attrs: { "data-kind": kind },
         onchange: (event) => {
           migration[kind] = event.target.checked;
@@ -462,27 +687,23 @@ function importView() {
         },
       }),
       h("span", { text: t(`set.import.kind.${kind}`) }),
-      chosen && !available
+      note
         ? h("span.muted", {
-            text: t(
-              kind === "bookmarks" && chosen.bookmarks_encrypted
-                ? "set.import.kind.bookmarks.encrypted"
-                : kind === "cookies" && info.private
-                  ? "set.import.kind.cookies.private"
-                  : `set.import.kind.${kind}.none`,
-              { browser: chosen.browser }
-            ),
+            attrs: note === "set.import.kind.cookies.app_bound" ? { "data-note": "app-bound" } : {},
+            text: t(note, { browser: chosen.browser }),
           })
-        : chosen && available && kind === "cookies" && chosen.cookies_app_bound
-          ? h("span.muted", { attrs: { "data-note": "app-bound" }, text: t("set.import.kind.cookies.app_bound", { browser: chosen.browser }) })
-          : null
+        : null
     );
   };
-  const wanted =
-    !!chosen &&
-    ((chosen.bookmarks && migration.bookmarks) || (chosen.history && migration.history) || (chosen.cookies && migration.cookies && !info.private));
+  importNodes.run = null;
   let list;
-  if (migration.sources === null || migration.searching) {
+  if (migration.searchFailure) {
+    list = notice(
+      "danger",
+      t("set.import.search_failed"),
+      h("button.btn", { attrs: { "data-action": "import-retry" }, text: t("set.import.retry"), onclick: findBrowsers })
+    );
+  } else if (migration.sources === null || migration.searching) {
     list = h("div.group", h("div.row", h("div.probe.pending", h("span.spinner"), h("span", { text: t("set.import.searching") }))));
   } else if (sources.length === 0) {
     list = h("div.group", emptyState("search", t("set.import.none"), t("set.import.none.hint")));
@@ -511,9 +732,27 @@ function importView() {
           )
         )
       ),
-      h("div.group.import-kinds", kindBox("bookmarks"), kindBox("history"), kindBox("cookies")),
+      h("div.group.import-kinds", kindBox("bookmarks"), kindBox("history"), kindBox("cookies"), kindBox("extensions")),
+      chosen && available("extensions") && migration.extensions
+        ? [
+            extensionChoice(chosen),
+            h(
+              "p.section-note.import-extensions-note",
+              h("span", { text: `${t("set.import.ext.note")} ` }),
+              h("button.linkish", { text: t("set.import.ext.open"), onclick: (event) => openUrl("velocity://extensions", event) })
+            ),
+          ]
+        : null,
     ];
   }
+  const run = h("button.btn.primary", {
+    attrs: { "data-action": "import-run" },
+    disabled: !importWanted(chosen) || migration.running || migration.searching,
+    text: migration.running ? t("set.import.running") : t("set.import.run"),
+    onclick: runImport,
+  });
+  importNodes.run = run;
+  const outcome = migration.report || migration.handed !== null || migration.handFailure;
   return [
     section(
       t("set.import"),
@@ -521,12 +760,7 @@ function importView() {
       list,
       h(
         "div.import-actions",
-        h("button.btn.primary", {
-          attrs: { "data-action": "import-run" },
-          disabled: !wanted || migration.running || migration.searching,
-          text: migration.running ? t("set.import.running") : t("set.import.run"),
-          onclick: runImport,
-        }),
+        run,
         h("button.btn.ghost", {
           attrs: { "data-action": "import-refresh" },
           disabled: migration.searching || migration.running,
@@ -535,8 +769,8 @@ function importView() {
         }),
         migration.running ? h("span.spinner") : null
       ),
-      migration.failure ? notice("danger", failureText(migration.failure)) : null,
-      migration.report ? importReport(migration.report) : null,
+      migration.failure ? notice("danger", failureText(migration.failure, migration.outcomeBrowser)) : null,
+      outcome ? importReport(migration.report) : null,
       h("p.section-note", { text: t("set.import.where") }),
       h("p.section-note", { text: t("set.import.file_hint") })
     ),

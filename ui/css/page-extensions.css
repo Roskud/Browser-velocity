@@ -241,3 +241,59 @@
   font-size: var(--font-size-s);
   line-height: 1.5;
 }
+
+/* Another browser's extensions: one review of all of them, a box each. */
+.ext-import {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.ext-import > .notice {
+  margin: 0;
+}
+.ext-import-item {
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-l);
+  background: var(--bg-2);
+}
+.ext-import-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  cursor: pointer;
+}
+.ext-import-head .check,
+.ext-import-icon {
+  flex: none;
+}
+.ext-import-icon {
+  display: flex;
+}
+.ext-import-head .grow {
+  min-width: 0;
+  flex: 1;
+}
+.ext-import-details {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 8px 0 0 30px;
+}
+.ext-import-details .notice,
+.ext-import-details .ext-progress {
+  margin: 0;
+}
+.ext-import-details .ext-access,
+.ext-import-details .ext-meta {
+  margin-top: 0;
+}
+.ext-import-take {
+  color: var(--text-2);
+}
+.ext-import-failed .ext-access {
+  margin-top: 4px;
+}
+.ext-import-report > div {
+  margin-top: 4px;
+}
