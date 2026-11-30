@@ -1039,20 +1039,52 @@ fn files_that_make_no_sense_import_nothing() {
     assert_eq!(failure.code(), "migration_bookmarks_unreadable");
     untouched(&conn);
 
-    // A Firefox database without the bookmark tree.
+    // A Firefox database without the bookmark tree: the bookmarks cannot
+    // be read, and the history in the same database still comes.
     let firefox = computer.roaming("Mozilla/Firefox/Profiles/abcd1234.default");
-    write_firefox_profile(&firefox, &FirefoxProfile::default()).unwrap();
+    write_firefox_profile(
+        &firefox,
+        &FirefoxProfile {
+            pages: vec![Page::new(
+                "https://kept.example/",
+                "Kept",
+                2,
+                1_700_000_000_000,
+            )],
+            ..FirefoxProfile::default()
+        },
+    )
+    .unwrap();
     Connection::open(firefox.join("places.sqlite"))
         .unwrap()
         .execute_batch("DELETE FROM moz_bookmarks;")
         .unwrap();
     let source = computer.source("Firefox");
-    let failure = run_import(&mut conn, &source, ALL, &computer.own, Language::English);
+    let report = run_import(&mut conn, &source, ALL, &computer.own, Language::English)
+        .expect("the history is not held back by the bookmarks");
+    let marks = report.bookmarks.expect("the bookmarks were asked for");
+    assert_eq!(
+        marks.error.as_deref(),
+        Some("migration_bookmarks_malformed")
+    );
+    assert_eq!(marks.imported, 0);
+    let pages = report.history.expect("the history was asked for");
+    assert_eq!(pages.error, None);
+    assert_eq!(pages.imported, 1, "{pages:?}");
+    assert!(files_under(&computer.own).is_empty());
+
+    // Bookmarks alone from it: the import fails, and says why.
+    let failure = run_import(
+        &mut conn,
+        &source,
+        BOOKMARKS,
+        &computer.own,
+        Language::English,
+    );
     assert!(matches!(
         failure,
         Err(ImportError::Malformed(Part::Bookmarks))
     ));
-    untouched(&conn);
     assert!(files_under(&computer.own).is_empty());
 }
 

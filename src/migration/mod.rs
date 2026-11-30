@@ -863,47 +863,23 @@ fn read_source(
             (marks, pages)
         }
         Family::Firefox => {
-            // Bookmarks and history are in the same database: one copy
-            // serves both.
-            let file = match (&bookmarks_file, &history_file) {
-                (Some(Ok(file)), _) | (_, Some(Ok(file))) => file.clone(),
-                _ => {
-                    return (
-                        bookmarks_file.map(|file| file.map(|_| BookmarkSet::default())),
-                        history_file.map(|file| file.map(|_| HistorySet::default())),
-                    )
-                }
-            };
-            let read = read_copy(&file, own_dir, Part::History, |conn| {
-                let marks = options
-                    .bookmarks
-                    .then(|| firefox::read_bookmarks(conn, language))
-                    .transpose()?;
-                let pages = options
-                    .history
-                    .then(|| firefox::read_history(conn))
-                    .transpose()?;
-                Ok((marks, pages))
+            // Bookmarks and history are in the same database, and each part
+            // reads a copy of its own: a bookmark tree that cannot be read
+            // does not hold back the history, and the other way round, and
+            // each read has its own time limit.
+            let marks = bookmarks_file.map(|file| {
+                file.and_then(|file| {
+                    read_copy(&file, own_dir, Part::Bookmarks, |conn| {
+                        firefox::read_bookmarks(conn, language)
+                    })
+                })
             });
-            match read {
-                Ok((marks, pages)) => (marks.map(Ok), pages.map(Ok)),
-                Err(err) => {
-                    // One copy, one reason, told for each part asked for.
-                    let code = |part: Part| match &err {
-                        ImportError::Malformed(_) => ImportError::Malformed(part),
-                        ImportError::Locked(_) => ImportError::Locked(part),
-                        ImportError::TooLarge(_) => ImportError::TooLarge(part),
-                        ImportError::Unreadable(_, kind) => ImportError::Unreadable(part, *kind),
-                        ImportError::Scratch(kind) => ImportError::Scratch(*kind),
-                        ImportError::Missing(_) => ImportError::Missing(part),
-                        _ => ImportError::Malformed(part),
-                    };
-                    (
-                        options.bookmarks.then(|| Err(code(Part::Bookmarks))),
-                        options.history.then(|| Err(code(Part::History))),
-                    )
-                }
-            }
+            let pages = history_file.map(|file| {
+                file.and_then(|file| {
+                    read_copy(&file, own_dir, Part::History, firefox::read_history)
+                })
+            });
+            (marks, pages)
         }
     }
 }
