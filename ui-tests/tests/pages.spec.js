@@ -176,7 +176,10 @@ test("settings: cookies the other browser keeps to itself, or keeps locked, are 
   report.cookies = { imported: 0, app_bound: 0, unreadable: 0, skipped: 0, truncated: false, error: "migration_cookies_unreadable", unsupported: false };
   await page.evaluate((r) => (window.__mock.fixtures["migration.run"] = r), report);
   await page.locator('[data-action="import-run"]').click();
-  await expect(page.locator(".notice.warn")).toContainText("Закройте Google Chrome и повторите перенос.");
+  // A file that cannot be read for another reason than a lock: said so,
+  // with no advice that cannot help.
+  await expect(page.locator(".notice.warn")).toContainText("Cookie не перенесены: файл входов на сайты браузера Google Chrome не удалось прочитать.");
+  await expect(page.locator(".notice.warn")).not.toContainText("Закройте Google Chrome");
 
   // Locked by a browser that runs in the background: what to turn off.
   report.cookies = { imported: 0, app_bound: 0, unreadable: 0, skipped: 0, truncated: false, error: "migration_cookies_locked", unsupported: false };
@@ -229,7 +232,7 @@ test("settings: a part of an import that failed is said so, and the rest is repo
   // The bookmarks came...
   await expect(done).toContainText("124");
   // ...the history did not, and why.
-  await expect(done).toContainText("История не перенесена: Microsoft Edge записывал историю, пока она копировалась");
+  await expect(done).toContainText("История не перенесена: файл истории не удалось прочитать: он повреждён, в незнакомом формате или менялся, пока его копировали. Если Microsoft Edge открыт, закройте его и повторите перенос.");
   // No way to the history that did not come.
   await expect(done.locator("button.linkish")).toHaveCount(1);
   expect(errors).toEqual([]);

@@ -164,7 +164,7 @@ test("in English the same failures name the browser too", async ({ page }) => {
   await page.locator('[data-kind="cookies"]').check();
   await page.locator('[data-action="import-run"]').click();
   await expect(page.locator(".notice.danger")).toHaveText(
-    "The sign-ins file (cookies) of Microsoft Edge could not be read: it cannot be accessed or is in use. Close Microsoft Edge and import again."
+    "The sign-ins file (cookies) of Microsoft Edge could not be read."
   );
   expect(errors.filter((error) => !error.includes("migration.run"))).toEqual([]);
 });
