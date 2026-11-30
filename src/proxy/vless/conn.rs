@@ -442,7 +442,12 @@ impl Link {
 /// A number below `n`, for the lengths of padding.
 fn random_below(n: u32) -> u32 {
     let mut bytes = [0u8; 4];
-    let _ = getrandom::fill(&mut bytes);
+    if let Err(err) = getrandom::fill(&mut bytes) {
+        // Falls back to deterministic, always-minimum padding - weakening
+        // Vision's traffic-shape obfuscation - rather than failing the
+        // connection, but that is worth knowing about.
+        tracing::warn!(%err, "no randomness for Vision's padding length");
+    }
     u32::from_le_bytes(bytes) % n.max(1)
 }
 
@@ -841,6 +846,35 @@ mod tests {
         writer.await.unwrap();
         assert_eq!(received.len(), data.len());
         assert!(received == data, "the echoed bytes differ");
+    }
+
+    #[test]
+    fn record_length_rejects_a_declared_length_over_max_record_and_accepts_the_boundary() {
+        // A handshake record (0x16) whose length field claims exactly
+        // MAX_RECORD and one claiming one byte over it: the 5-byte header
+        // alone is enough to decide, before the rest of the record (which
+        // never arrives here) would need to.
+        let at_the_limit = [0x16, 0x03, 0x03, 0x41, 0x00];
+        assert_eq!(record_length(&at_the_limit).unwrap(), None);
+        let over = [0x16, 0x03, 0x03, 0x41, 0x01];
+        assert!(record_length(&over).is_err());
+
+        // Fewer than 5 bytes: nothing can be decided yet, not even
+        // whether the first byte is in range.
+        assert_eq!(record_length(&[0x16, 0x03]).unwrap(), None);
+
+        // A first byte outside 0x14..=0x17 is never a TLS record,
+        // whatever the declared length says.
+        let not_tls = [0x18, 0x03, 0x03, 0x00, 0x05, 1, 2, 3, 4, 5];
+        assert!(record_length(&not_tls).is_err());
+
+        // A well-formed, in-range record: None while incomplete,
+        // Some(length) once all of it (and only it) has arrived.
+        let mut record = vec![0x17, 0x03, 0x03, 0x00, 0x05, 1, 2, 3, 4, 5];
+        assert_eq!(record_length(&record[..7]).unwrap(), None);
+        assert_eq!(record_length(&record).unwrap(), Some(10));
+        record.push(0xff); // the start of the next record
+        assert_eq!(record_length(&record).unwrap(), Some(10));
     }
 
     #[tokio::test]

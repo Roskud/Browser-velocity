@@ -76,6 +76,14 @@ pub struct Traffic {
     cipher: u16,
     /// Bytes of the server hello record not seen yet; -1 before the hello.
     remaining_server_hello: i32,
+    /// Bytes of the server hello seen so far, across however many packets
+    /// it took to arrive: a server that fragments it must not hide the
+    /// cipher suite or the TLS 1.3 marker in the boundary between two of
+    /// them.
+    hello: Vec<u8>,
+    /// The first bytes of a packet, held while there are too few of them
+    /// yet to tell a server hello from a client hello from neither.
+    header: Vec<u8>,
 }
 
 impl Traffic {
@@ -88,6 +96,8 @@ impl Traffic {
             direct_allowed: false,
             cipher: 0,
             remaining_server_hello: -1,
+            hello: Vec::new(),
+            header: Vec::new(),
         }
     }
 
@@ -103,37 +113,66 @@ impl Traffic {
             return;
         }
         self.to_look_at -= 1;
-        if packet.len() >= 6 {
-            if packet[..3] == SERVER_HELLO_START && packet[5] == SERVER_HELLO {
+        let mut packet = packet;
+        if self.remaining_server_hello < 0 {
+            // Not yet known whether this is the start of a server hello: a
+            // server that fragments it can hand over fewer than the 6
+            // bytes needed to tell, in a packet of its own.
+            if self.header.len() < 6 {
+                let take = (6 - self.header.len()).min(packet.len());
+                self.header.extend_from_slice(&packet[..take]);
+                packet = &packet[take..];
+                if self.header.len() < 6 {
+                    return;
+                }
+            }
+            if self.header[..3] == SERVER_HELLO_START && self.header[5] == SERVER_HELLO {
                 self.remaining_server_hello =
-                    (i32::from(packet[3]) << 8 | i32::from(packet[4])) + 5;
+                    (i32::from(self.header[3]) << 8 | i32::from(self.header[4])) + 5
+                        - self.header.len() as i32;
                 self.is_tls12_or_above = true;
                 self.is_tls = true;
-                if packet.len() >= 79 && self.remaining_server_hello >= 79 {
-                    // Record header (5), handshake header (4), version (2),
-                    // random (32), then the session id and the cipher suite.
-                    let session_id = usize::from(packet[43]);
-                    if let Some(suite) = packet.get(43 + session_id + 1..43 + session_id + 3) {
-                        self.cipher = u16::from(suite[0]) << 8 | u16::from(suite[1]);
-                    }
+                self.hello = std::mem::take(&mut self.header);
+            } else {
+                if self.header[0] == TLS_HANDSHAKE
+                    && self.header[1] == 0x03
+                    && self.header[5] == CLIENT_HELLO
+                {
+                    self.is_tls = true;
                 }
-            } else if packet[0] == TLS_HANDSHAKE && packet[1] == 0x03 && packet[5] == CLIENT_HELLO {
-                self.is_tls = true;
+                self.header = Vec::new();
+                return;
             }
         }
         if self.remaining_server_hello > 0 {
-            let end = (self.remaining_server_hello as usize).min(packet.len());
+            // A server that fragments the hello can split it anywhere: the
+            // cipher suite and the TLS 1.3 marker are looked for in what
+            // has been seen of it so far, not only in this one packet.
+            let take = (self.remaining_server_hello as usize).min(packet.len());
             self.remaining_server_hello -= packet.len() as i32;
-            if contains(&packet[..end], &TLS13_CHOSEN) {
+            self.hello.extend_from_slice(&packet[..take]);
+            if self.cipher == 0 {
+                // Record header (5), handshake header (4), version (2),
+                // random (32), then the session id and the cipher suite.
+                if let Some(&session_id) = self.hello.get(43) {
+                    let at = 43 + usize::from(session_id) + 1;
+                    if let Some(suite) = self.hello.get(at..at + 2) {
+                        self.cipher = u16::from(suite[0]) << 8 | u16::from(suite[1]);
+                    }
+                }
+            }
+            if contains(&self.hello, &TLS13_CHOSEN) {
                 // TLS 1.3. Records protected with an eight-byte tag are the
                 // one kind that is not passed as it is.
                 if matches!(self.cipher, 0x1301..=0x1304) {
                     self.direct_allowed = true;
                 }
                 self.to_look_at = 0;
+                self.hello = Vec::new();
             } else if self.remaining_server_hello <= 0 {
                 // The whole hello without that extension: TLS 1.2.
                 self.to_look_at = 0;
+                self.hello = Vec::new();
             }
         }
     }
@@ -159,6 +198,9 @@ pub struct Unpadder {
     within_padding: bool,
     /// The peer said [`DIRECT`].
     direct: bool,
+    /// Bytes held while no block has begun and too few of them have
+    /// arrived yet to tell whether they start with the user id.
+    pending: Vec<u8>,
 }
 
 impl Default for Unpadder {
@@ -176,6 +218,7 @@ impl Unpadder {
             command: CONTINUE,
             within_padding: true,
             direct: false,
+            pending: Vec::new(),
         }
     }
 
@@ -219,13 +262,28 @@ impl Unpadder {
         self.direct
     }
 
-    fn unpad(&mut self, id: &[u8; 16], mut piece: &[u8], out: &mut Vec<u8>) {
+    fn unpad(&mut self, id: &[u8; 16], piece: &[u8], out: &mut Vec<u8>) {
+        let mut piece = piece;
+        let owned;
         if self.remaining_command == -1
             && self.remaining_content == -1
             && self.remaining_padding == -1
         {
-            // No block has begun: padded data begins with the user id.
-            // Anything else is passed on as it is.
+            // No block has begun: padded data begins with the user id. A
+            // server that splits its very first record can hand this
+            // prefix over more than one call, so bytes too few to judge
+            // yet are held rather than misread as already-unwrapped
+            // content - which would desync framing for the rest of the
+            // connection. Anything that still does not match once enough
+            // has arrived is passed on as it is.
+            if !self.pending.is_empty() || piece.len() < BLOCK_OVERHEAD {
+                self.pending.extend_from_slice(piece);
+                if self.pending.len() < BLOCK_OVERHEAD {
+                    return;
+                }
+                owned = std::mem::take(&mut self.pending);
+                piece = &owned;
+            }
             if piece.len() >= BLOCK_OVERHEAD && piece[..16] == id[..] {
                 piece = &piece[16..];
                 self.remaining_command = 5;
@@ -681,6 +739,21 @@ mod tests {
     }
 
     #[test]
+    fn a_server_hello_split_anywhere_across_two_packets_is_still_read_whole() {
+        // The cipher suite and the TLS 1.3 marker must be found whichever
+        // of the two packets each one's bytes end up split across - not
+        // only when the whole hello arrives in one piece.
+        let record = server_hello(0x1301, true);
+        for split in 0..=record.len() {
+            let mut traffic = Traffic::new(ID);
+            traffic.look_at(&record[..split]);
+            traffic.look_at(&record[split..]);
+            assert!(traffic.direct_allowed(), "split at {split}");
+            assert!(traffic.is_tls12_or_above, "split at {split}");
+        }
+    }
+
+    #[test]
     fn data_that_is_not_tls_stops_being_padded_after_the_first_packets() {
         let mut traffic = Traffic::new(ID);
         let mut up = Padder::new(ID);
@@ -753,15 +826,38 @@ mod tests {
             let mut traffic = Traffic::new(ID);
             let mut down = Unpadder::new();
             let mut content = Vec::new();
-            // The first piece has to hold the id and a header: that is how
-            // padded data is told from data that is not.
-            let first = cut.max(BLOCK_OVERHEAD).min(stream.len());
-            assert!(!down.read(&mut traffic, &stream[..first], &mut content));
-            for piece in stream[first..].chunks(cut) {
+            // Even the very first piece - the one that has to be
+            // recognised as starting with the id - may arrive in pieces
+            // shorter than the id and header together (16 + 5 bytes).
+            for piece in stream.chunks(cut) {
                 assert!(!down.read(&mut traffic, piece, &mut content));
             }
             assert_eq!(content, expected, "cut every {cut} bytes");
             assert!(!down.within_padding || traffic.to_look_at > 0);
+        }
+    }
+
+    #[test]
+    fn a_first_block_split_below_the_id_and_header_is_still_recognised() {
+        // The exact split the id/header detection used to get wrong: the
+        // very first read ends partway through the user id itself.
+        let mut stream = Vec::new();
+        let mut padder = Padder::new(ID);
+        padder.block(b"hello", END, false, &mut fixed(0), &mut stream);
+        stream.extend_from_slice(b"plain tail");
+        let mut expected = b"hello".to_vec();
+        expected.extend_from_slice(b"plain tail");
+
+        for split in 0..BLOCK_OVERHEAD {
+            let mut traffic = Traffic::new(ID);
+            let mut down = Unpadder::new();
+            let mut content = Vec::new();
+            assert!(!down.read(&mut traffic, &stream[..split], &mut content));
+            // Nothing should have been emitted yet: not enough has
+            // arrived to tell this is padded data at all.
+            assert!(content.is_empty(), "split at {split}");
+            assert!(!down.read(&mut traffic, &stream[split..], &mut content));
+            assert_eq!(content, expected, "split at {split}");
         }
     }
 

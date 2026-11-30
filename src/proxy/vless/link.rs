@@ -372,14 +372,11 @@ pub fn format(config: &VlessConfig) -> String {
                 "pbk={}",
                 base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(public_key)
             ));
+            // Each of the 8 bytes becomes exactly 2 hex digits, so
+            // trimming trailing "00" pairs always leaves an even number
+            // of them - whole bytes only, as `decode_short_id` requires.
             let sid: String = short_id.iter().map(|byte| format!("{byte:02x}")).collect();
             let sid = sid.trim_end_matches("00");
-            // Whole bytes only: an odd number of digits would not decode.
-            let sid = if sid.len() % 2 == 1 {
-                format!("{sid}0")
-            } else {
-                sid.to_string()
-            };
             query.push(format!("sid={sid}"));
         }
     }
