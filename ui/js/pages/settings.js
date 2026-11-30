@@ -240,7 +240,10 @@ function textField(key, { placeholder = "", type = "text", normalize = (text) =>
       return;
     }
     drafts.delete(key);
-    // What was saved, as it was saved ("ya.ru" became https://ya.ru).
+    // What was saved, as it was saved ("ya.ru" became https://ya.ru) - and
+    // known saved at once: leaving the field again before the settings are
+    // read back must not save the same text a second time.
+    data.values[key] = wanted;
     input.value = wanted;
     await reload();
   };
