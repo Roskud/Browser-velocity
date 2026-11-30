@@ -347,6 +347,47 @@ pub fn start_import(
 /// is a handful of calls into the engine, and thousands at once held the
 /// window still.
 const COOKIES_PER_TURN: usize = 200;
+/// How long the event loop has between two portions for everything else:
+/// input, painting and the engine's own callbacks.
+const COOKIE_TURN_GAP: std::time::Duration = std::time::Duration::from_millis(12);
+
+/// The rest of the cookies of an import, waiting for their turn. The event
+/// loop's pump hands them on when the job is due ([`continue_cookies`]): a
+/// portion that scheduled the next one through the event loop proxy would
+/// not yield at all, as tao delivers every event sent while it handles one
+/// in that same window message.
+pub struct CookieJob {
+    window: tao::window::WindowId,
+    tab: Option<TabId>,
+    cookies: Vec<super::Cookie>,
+    from: usize,
+    outcome: CookieReport,
+    report: Report,
+    done: ReportDone,
+    due: std::time::Instant,
+}
+
+impl CookieJob {
+    /// When the next portion is to be handed to the engine.
+    pub fn due(&self) -> std::time::Instant {
+        self.due
+    }
+}
+
+/// Hands the engine the next portion of a waiting cookie job.
+pub fn continue_cookies(app: &mut App, job: CookieJob) {
+    let CookieJob {
+        window,
+        tab,
+        cookies,
+        from,
+        outcome,
+        report,
+        done,
+        ..
+    } = job;
+    put_portion(app, window, tab, cookies, from, outcome, report, done);
+}
 
 /// Says what came of an import, once its cookies are in.
 pub type ReportDone = Box<dyn FnOnce(&mut App, Report) + Send>;
@@ -381,6 +422,9 @@ pub fn put_cookies(
             outcome.unreadable = set.unreadable;
             outcome.skipped = set.skipped;
             outcome.truncated = set.truncated;
+            // The import is not over until its cookies are in: no other
+            // starts meanwhile.
+            app.core.migration_running = true;
             put_portion(app, window, tab, set.cookies, 0, outcome, report, done);
         }
     }
@@ -404,6 +448,7 @@ fn put_portion(
         .filter(|win| !win.private)
         .and_then(|win| ordinary_view(win, tab));
     let finish = |app: &mut App, outcome: CookieReport, mut report: Report, done: ReportDone| {
+        app.core.migration_running = false;
         tracing::info!(
             added = outcome.imported,
             skipped = outcome.skipped,
@@ -435,11 +480,18 @@ fn put_portion(
     if end >= cookies.len() {
         return finish(app, outcome, report, done);
     }
-    let events = app.core.events.clone();
-    // (Should the event loop be gone, so is the page that waits.)
-    let _ = events.send_event(UserEvent::Task(Box::new(move |app| {
-        put_portion(app, window, tab, cookies, end, outcome, report, done);
-    })));
+    // The rest waits for a later turn of the event loop (should the loop
+    // end first, so does the page that waits).
+    app.core.cookie_job = Some(CookieJob {
+        window,
+        tab,
+        cookies,
+        from: end,
+        outcome,
+        report,
+        done,
+        due: std::time::Instant::now() + COOKIE_TURN_GAP,
+    });
 }
 
 /// A view whose engine profile is the one of ordinary tabs: the page that

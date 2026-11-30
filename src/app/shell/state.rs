@@ -162,6 +162,8 @@ pub struct Core {
     pub migration: crate::migration::SourceRegistry,
     /// An import from another browser is under way.
     pub migration_running: bool,
+    /// The cookies of an import still to be handed to the engine.
+    pub cookie_job: Option<crate::migration::commands::CookieJob>,
     /// The web engine runs with extensions allowed: an extension was
     /// enabled when the browser started, or the command line asked. It
     /// cannot be changed while the engine runs.
@@ -249,6 +251,7 @@ impl Core {
             migration_roots: crate::migration::Roots::of_this_user(),
             migration: crate::migration::SourceRegistry::default(),
             migration_running: false,
+            cookie_job: None,
             extensions_allowed: false,
             extension_problems: HashMap::new(),
             extensions_wanted: Vec::new(),

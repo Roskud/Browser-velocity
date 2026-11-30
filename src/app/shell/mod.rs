@@ -1129,6 +1129,19 @@ impl App {
             }
         }
 
+        // Imported cookies, a portion at a time with the window's own work in
+        // between.
+        if self
+            .core
+            .cookie_job
+            .as_ref()
+            .is_some_and(|job| now >= job.due())
+        {
+            if let Some(job) = self.core.cookie_job.take() {
+                crate::migration::commands::continue_cookies(self, job);
+            }
+        }
+
         if std::mem::take(&mut self.core.spare_wanted) && self.spare_due.is_none() {
             self.spare_due = Some(now + SPARE_VIEW_DELAY);
         }

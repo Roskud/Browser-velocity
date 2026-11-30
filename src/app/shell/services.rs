@@ -102,7 +102,13 @@ impl Core {
 
     /// Next time the application must wake up for a service.
     pub fn next_deadline(&self) -> Option<Instant> {
-        self.proxy.next_deadline()
+        [
+            self.proxy.next_deadline(),
+            self.cookie_job.as_ref().map(|job| job.due()),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     /// Called right before the windows are destroyed at exit.
