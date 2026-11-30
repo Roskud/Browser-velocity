@@ -313,10 +313,18 @@ mod dpapi {
                 )
                 // Wrong user, wrong machine or tampered data all end up here.
                 .map_err(|_| VaultError::Unavailable)?;
-                let mut plain = take(output);
-                let text = String::from_utf8(plain.clone()).map_err(|_| VaultError::Corrupt);
-                plain.zeroize();
-                text.map(Secret::new)
+                let plain = take(output);
+                // `from_utf8` on an error hands the original bytes back
+                // inside `FromUtf8Error` instead of dropping them in place -
+                // those must be wiped too, the same as the success path.
+                match String::from_utf8(plain) {
+                    Ok(text) => Ok(Secret::new(text)),
+                    Err(err) => {
+                        let mut bytes = err.into_bytes();
+                        bytes.zeroize();
+                        Err(VaultError::Corrupt)
+                    }
+                }
             }
         }
 
