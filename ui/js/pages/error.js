@@ -31,11 +31,11 @@ const paused = code === "proxy_restart";
 const proxyRelated = paused || code === "proxy_blocked" || code === "proxy_auth" || (info.via_proxy && !["dns", "certificate", "http_error"].includes(code));
 
 const ICONS = {
-  proxy_restart: "shield",
+  proxy_restart: "route-lock",
   dns: "search",
   offline: "globe",
   certificate: "lock",
-  proxy_blocked: "shield",
+  proxy_blocked: "route-alert",
   proxy_auth: "proxy",
   timeout: "timer",
 };
@@ -140,7 +140,7 @@ mount(
       : // Only where the route was the trouble, and not repeating the text
         // of a page that already says so.
         info.kill_switch_active && proxyRelated && code !== "proxy_blocked"
-        ? h("p.err-note", icon("shield-check"), h("span", { text: t("neterror.kill_switch_note") }))
+        ? h("p.err-note", icon("route-lock"), h("span", { text: t("neterror.kill_switch_note") }))
         : null,
     h("div.err-actions", actions),
     h(

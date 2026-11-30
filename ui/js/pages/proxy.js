@@ -53,7 +53,7 @@ const nav = sidebar(
     { id: "proxies", icon: "proxy", label: t("pm.nav.proxies") },
     { id: "rules", icon: "filter", label: t("pm.nav.rules") },
     { id: "rotation", icon: "shuffle", label: t("pm.nav.rotation") },
-    { id: "safety", icon: "shield", label: t("pm.nav.safety") },
+    { id: "safety", icon: "route-lock", label: t("pm.nav.safety") },
     { id: "tools", icon: "activity", label: t("pm.nav.tools") },
   ],
   current,
@@ -428,7 +428,7 @@ function proxiesView() {
       h("h1", { text: t("pm.nav.proxies") }),
       h(
         "div.actions",
-        h("button.btn", { onclick: () => keyDialog() }, icon("shield-check"), t("pm.key.add")),
+        h("button.btn", { onclick: () => keyDialog() }, icon("link"), t("pm.key.add")),
         h("button.btn.primary", { onclick: () => editProxy(null) }, icon("plus"), t("pm.add")),
         more
       )
@@ -746,7 +746,7 @@ async function keyDialog(initial) {
 
   const added = await dialog({
     title: t("pm.key.title"),
-    iconName: "shield-check",
+    iconName: "link",
     large: true,
     build: () => {
       setTimeout(() => {
@@ -793,7 +793,7 @@ async function editKey(proxy) {
   const result = h("div.test-result");
   await dialog({
     title: t("pm.key.edit"),
-    iconName: "shield-check",
+    iconName: "link",
     large: true,
     build: () =>
       h(

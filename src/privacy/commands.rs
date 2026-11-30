@@ -151,7 +151,14 @@ pub fn handle(
                 return Some(Err(CmdError::invalid("no site to change")));
             }
             core.filter.set_site_protection(&host, protect.protect);
+            // The shield of every window that shows this site says whether
+            // it is protected, not only this window's.
             win.mark_dirty();
+            core.post(|app| {
+                for window in app.windows.values_mut() {
+                    window.mark_dirty();
+                }
+            });
             let stored = host.clone();
             core.db.execute("store site protection", move |conn| {
                 if protect.protect {
