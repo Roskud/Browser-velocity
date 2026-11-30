@@ -1264,6 +1264,7 @@ export default {
   "bm.delete_folder.title": "Удалить папку?",
   "bm.delete_folder.text": "Папка «{name}» будет удалена вместе со всем содержимым.",
   "bm.import.done": "Импортировано закладок: {bookmarks}, папок: {folders}; пропущено: {skipped}.",
+  "bm.import.truncated": "В файле больше записей, чем берётся за один импорт; остальные не импортированы.",
   "bm.import.too_large": "Файл слишком большой.",
   "bm.no_match": "Закладки не найдены",
   "bm.empty.title": "Папка пуста",

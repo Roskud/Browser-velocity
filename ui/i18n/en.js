@@ -1262,6 +1262,7 @@ export default {
   "bm.delete_folder.title": "Delete the folder?",
   "bm.delete_folder.text": "The folder \"{name}\" and everything in it will be deleted.",
   "bm.import.done": "Imported {bookmarks} bookmarks in {folders} folders; skipped {skipped}.",
+  "bm.import.truncated": "The file has more entries than one import takes; the rest were not imported.",
   "bm.import.too_large": "The file is too large.",
   "bm.no_match": "No bookmark matches",
   "bm.empty.title": "This folder is empty",
