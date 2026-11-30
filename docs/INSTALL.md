@@ -43,7 +43,7 @@
 Тихая установка:
 
 ```bash
-VelocityBrowser-0.1.11-setup.exe /S
+VelocityBrowser-0.1.12-setup.exe /S
 ```
 
 При тихой установке отсутствующий WebView2 Runtime скачивается без вопроса.
@@ -67,7 +67,7 @@ velocity.exe --user-data-dir D:\VelocityData
 Сумму скачанного файла показывает команда:
 
 ```bash
-certutil -hashfile VelocityBrowser-0.1.11-setup.exe SHA256
+certutil -hashfile VelocityBrowser-0.1.12-setup.exe SHA256
 ```
 
 Совпадение означает, что файл скачан без искажений и совпадает с
