@@ -1,0 +1,363 @@
+//! The notice bars of a window, under the toolbar.
+//!
+//! A bar is about the window (a restart is due, the proxy is down) or about
+//! one tab. What a page asks the user - may it use the camera, may the
+//! pop-up it was refused be opened after all - is about its tab: the bar is
+//! shown while that tab is in front and at no other time, so that a click on
+//! "Allow" always answers the site on screen, never a page in a background
+//! tab. A page that asked from the background waits for its answer (the
+//! engine holds the request) until the user comes to its tab. When the page
+//! goes first - its tab closes, or loads another document - its questions go
+//! with it, answered "no" and remembered nowhere.
+//!
+//! A bar names the site as the address bar does ("пример.рф", not
+//! "https://xn--e1afmkfd.xn--p1ai"); an answer is remembered for the site's
+//! origin.
+
+use serde::Serialize;
+use serde_json::{json, Value};
+
+use crate::{navigation::display_site, tabs::TabId};
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct InfobarAction {
+    pub id: String,
+    pub label_key: String,
+    pub primary: bool,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct Infobar {
+    pub id: u64,
+    /// "info", "warn" or "danger".
+    pub kind: String,
+    pub text_key: String,
+    pub params: Value,
+    pub actions: Vec<InfobarAction>,
+    /// What the bar is about, so the same notice is not shown twice.
+    #[serde(skip)]
+    pub tag: String,
+    /// The tab the bar is about, if it is shown only with that tab.
+    #[serde(skip)]
+    pub tab: Option<TabId>,
+}
+
+impl Infobar {
+    /// Is the bar shown while `active` is the tab in front?
+    pub fn shown_with(&self, active: Option<TabId>) -> bool {
+        self.tab.is_none() || self.tab == active
+    }
+}
+
+fn action(id: &str, label_key: &str, primary: bool) -> InfobarAction {
+    InfobarAction {
+        id: id.to_string(),
+        label_key: label_key.to_string(),
+        primary,
+    }
+}
+
+/// The tag of the bar that asks about permission request `request` of the
+/// page in `tab`.
+fn permission_tag(tab: TabId, request: u64) -> String {
+    format!("permission:{tab}:{request}")
+}
+
+/// The tag of the bar that says the page in `tab` was refused a pop-up.
+pub fn popup_tag(tab: TabId) -> String {
+    format!("popup-blocked:{tab}")
+}
+
+/// What the user's choice on a permission bar decides.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PermissionAnswer {
+    pub tab: TabId,
+    pub request: u64,
+    /// Is the permission granted this time?
+    pub allow: bool,
+    /// The origin and the permission to remember the answer for: only an
+    /// explicit "allow" or "block", not a dismissed bar.
+    pub remember: Option<(String, String)>,
+}
+
+/// Reads what pressing `action` on `bar` answers, if `bar` is a permission
+/// bar. Anything but "allow" refuses the request; only "allow" and "block"
+/// are decisions to remember.
+pub fn permission_answer(bar: &Infobar, action: &str) -> Option<PermissionAnswer> {
+    let (tab, request) = bar.tag.strip_prefix("permission:")?.split_once(':')?;
+    let decided = match action {
+        "allow" => Some(true),
+        "block" => Some(false),
+        _ => None,
+    };
+    let param = |name: &str| bar.params.get(name).and_then(Value::as_str).unwrap_or("");
+    let (origin, kind) = (param("origin"), param("kind"));
+    Some(PermissionAnswer {
+        tab: tab.parse().ok()?,
+        request: request.parse().ok()?,
+        allow: decided == Some(true),
+        remember: decided
+            .filter(|_| !origin.is_empty() && !kind.is_empty())
+            .map(|_| (origin.to_string(), kind.to_string())),
+    })
+}
+
+/// The bars of a window, in the order they came.
+#[derive(Debug, Default)]
+pub struct Infobars {
+    bars: Vec<Infobar>,
+    /// The id of the latest bar (ids start at 1).
+    last_id: u64,
+}
+
+impl Infobars {
+    /// Adds a bar - the window's (`tab` is `None`) or a tab's - unless one
+    /// with the same tag is there already. Returns the id of the bar with
+    /// that tag, and whether it was added now.
+    pub fn add(
+        &mut self,
+        tab: Option<TabId>,
+        kind: &str,
+        tag: &str,
+        text_key: &str,
+        params: Value,
+        actions: Vec<InfobarAction>,
+    ) -> (u64, bool) {
+        if let Some(existing) = self.bars.iter().find(|bar| bar.tag == tag) {
+            return (existing.id, false);
+        }
+        self.last_id += 1;
+        self.bars.push(Infobar {
+            id: self.last_id,
+            kind: kind.to_string(),
+            text_key: text_key.to_string(),
+            params,
+            actions,
+            tag: tag.to_string(),
+            tab,
+        });
+        (self.last_id, true)
+    }
+
+    /// Asks whether the page in `tab`, of `origin`, may have the permission
+    /// `kind` - request `request` of its view - in a bar of that tab. The
+    /// bar says the site's name; the answer is remembered for `origin`.
+    /// Returns whether the bar is new.
+    pub fn ask_permission(&mut self, tab: TabId, request: u64, origin: &str, kind: &str) -> bool {
+        let params = json!({
+            "site": display_site(origin),
+            "origin": origin,
+            "tab": tab,
+            "request": request,
+            "kind": kind,
+        });
+        let actions = vec![
+            action("allow", "permission.allow", true),
+            action("block", "permission.block", false),
+        ];
+        let text_key = format!("permission.ask.{kind}");
+        let tag = permission_tag(tab, request);
+        self.add(Some(tab), "info", &tag, &text_key, params, actions)
+            .1
+    }
+
+    /// Says, in a bar of `tab`, that its page (at `page_url`) was refused
+    /// pop-ups, `count` of them so far, and offers to open the latest.
+    pub fn note_blocked_popup(&mut self, tab: TabId, page_url: &str, count: u32) {
+        let tag = popup_tag(tab);
+        // The count changed: the bar is made again.
+        self.remove_tagged(&tag);
+        self.add(
+            Some(tab),
+            "info",
+            &tag,
+            "infobar.popup_blocked",
+            json!({ "site": display_site(page_url), "count": count }),
+            vec![action("open", "infobar.popup_open", false)],
+        );
+    }
+
+    /// Takes the bar `id` away.
+    pub fn remove(&mut self, id: u64) -> Option<Infobar> {
+        let index = self.bars.iter().position(|bar| bar.id == id)?;
+        Some(self.bars.remove(index))
+    }
+
+    /// Takes the bar tagged `tag` away; says whether there was one.
+    pub fn remove_tagged(&mut self, tag: &str) -> bool {
+        let before = self.bars.len();
+        self.bars.retain(|bar| bar.tag != tag);
+        self.bars.len() != before
+    }
+
+    /// The bars shown while `active` is the tab in front: the window's own,
+    /// and those of that tab.
+    pub fn shown(&self, active: Option<TabId>) -> impl Iterator<Item = &Infobar> {
+        self.bars.iter().filter(move |bar| bar.shown_with(active))
+    }
+
+    /// Takes away what the page of `tab` was asking: the document that asked
+    /// is gone, and an answer given now would be an answer to nobody - or to
+    /// somebody else. Returns the permission requests that were waiting, to
+    /// be refused, and whether any bar went.
+    pub fn forget_tab(&mut self, tab: TabId) -> (Vec<u64>, bool) {
+        let asking = format!("permission:{tab}:");
+        let popup = popup_tag(tab);
+        let pending = self
+            .bars
+            .iter()
+            .filter_map(|bar| bar.tag.strip_prefix(&asking))
+            .filter_map(|request| request.parse().ok())
+            .collect();
+        let before = self.bars.len();
+        self.bars.retain(|bar| {
+            bar.tab != Some(tab) && !bar.tag.starts_with(&asking) && bar.tag != popup
+        });
+        (pending, self.bars.len() != before)
+    }
+
+    pub fn iter(&self) -> std::slice::Iter<'_, Infobar> {
+        self.bars.iter()
+    }
+
+    pub fn len(&self) -> usize {
+        self.bars.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.bars.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A window with a notice of its own; tab 3 (maps.example) asked for the
+    /// location and was refused a pop-up; tab 12 (meet.example) asked for
+    /// the camera.
+    fn window() -> Infobars {
+        let mut bars = Infobars::default();
+        bars.add(
+            None,
+            "warn",
+            "restart-required",
+            "infobar.restart_required",
+            json!({}),
+            Vec::new(),
+        );
+        assert!(bars.ask_permission(3, 7, "https://maps.example", "geolocation"));
+        bars.note_blocked_popup(3, "https://maps.example/route", 1);
+        assert!(bars.ask_permission(12, 5, "https://meet.example", "camera"));
+        bars
+    }
+
+    fn tags<'a>(bars: impl Iterator<Item = &'a Infobar>) -> Vec<&'a str> {
+        bars.map(|bar| bar.tag.as_str()).collect()
+    }
+
+    #[test]
+    fn a_pages_question_is_shown_only_with_its_tab() {
+        let bars = window();
+        // Over another site, only the window's own notice: an "Allow" there
+        // would answer maps.example while meet.example is on screen.
+        assert_eq!(tags(bars.shown(Some(2))), ["restart-required"]);
+        assert_eq!(
+            tags(bars.shown(Some(3))),
+            ["restart-required", "permission:3:7", "popup-blocked:3"]
+        );
+        assert_eq!(
+            tags(bars.shown(Some(12))),
+            ["restart-required", "permission:12:5"]
+        );
+        assert_eq!(tags(bars.shown(None)), ["restart-required"]);
+        // Shown or not, every bar is still there, waiting for its tab.
+        assert_eq!(bars.len(), 4);
+    }
+
+    #[test]
+    fn a_closed_tab_takes_its_questions_with_it() {
+        let mut bars = window();
+        // Tab 1 asked nothing: the question of tab 12, whose id begins with
+        // the same digit, stays.
+        assert_eq!(bars.forget_tab(1), (Vec::new(), false));
+        // Tab 3 closes: its request is to be refused, and its bars go.
+        assert_eq!(bars.forget_tab(3), (vec![7], true));
+        assert_eq!(tags(bars.iter()), ["restart-required", "permission:12:5"]);
+        assert_eq!(bars.forget_tab(12), (vec![5], true));
+        assert_eq!(tags(bars.iter()), ["restart-required"]);
+        assert_eq!(bars.forget_tab(12), (Vec::new(), false));
+    }
+
+    #[test]
+    fn a_notice_is_not_shown_twice() {
+        let mut bars = window();
+        // The same request again: the bar that asks it already.
+        assert!(!bars.ask_permission(3, 7, "https://maps.example", "geolocation"));
+        // Another pop-up refused: one bar, which counts both.
+        bars.note_blocked_popup(3, "https://maps.example/route", 2);
+        assert_eq!(bars.len(), 4);
+        let popup = bars.iter().find(|bar| bar.tag == popup_tag(3)).unwrap();
+        assert_eq!(popup.params["count"], 2);
+        assert_eq!(popup.tab, Some(3));
+        let id = popup.id;
+        assert!(bars.remove(id).is_some());
+        assert_eq!(bars.remove(id), None);
+        assert!(!bars.remove_tagged(&popup_tag(3)));
+    }
+
+    #[test]
+    fn a_bar_names_the_site_as_the_address_bar_does_and_remembers_its_origin() {
+        let mut bars = Infobars::default();
+        bars.ask_permission(4, 9, "https://xn--e1afmkfd.xn--p1ai", "geolocation");
+        bars.note_blocked_popup(4, "https://xn--e1afmkfd.xn--p1ai/news", 1);
+        bars.note_blocked_popup(5, "http://127.0.0.1:8080/page", 3);
+        let asked = bars.iter().next().unwrap().clone();
+        assert_eq!(asked.text_key, "permission.ask.geolocation");
+        assert_eq!(asked.params["site"], "пример.рф");
+        assert_eq!(asked.params["origin"], "https://xn--e1afmkfd.xn--p1ai");
+        let popups: Vec<&Value> = bars.iter().skip(1).map(|bar| &bar.params["site"]).collect();
+        assert_eq!(popups, ["пример.рф", "127.0.0.1:8080"]);
+
+        let remembered = Some((
+            "https://xn--e1afmkfd.xn--p1ai".to_string(),
+            "geolocation".to_string(),
+        ));
+        assert_eq!(
+            permission_answer(&asked, "allow"),
+            Some(PermissionAnswer {
+                tab: 4,
+                request: 9,
+                allow: true,
+                remember: remembered.clone(),
+            })
+        );
+        assert_eq!(
+            permission_answer(&asked, "block"),
+            Some(PermissionAnswer {
+                tab: 4,
+                request: 9,
+                allow: false,
+                remember: remembered,
+            })
+        );
+        // Closing the bar refuses this time and decides nothing.
+        assert_eq!(
+            permission_answer(&asked, "dismiss"),
+            Some(PermissionAnswer {
+                tab: 4,
+                request: 9,
+                allow: false,
+                remember: None,
+            })
+        );
+        // Other bars are not permission bars.
+        let popup = bars.iter().nth(1).unwrap();
+        assert_eq!(permission_answer(popup, "allow"), None);
+        let broken = Infobar {
+            tag: "permission:4".into(),
+            ..asked
+        };
+        assert_eq!(permission_answer(&broken, "allow"), None);
+    }
+}

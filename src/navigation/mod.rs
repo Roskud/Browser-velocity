@@ -220,6 +220,22 @@ pub fn host_of(url: &str) -> String {
         .unwrap_or_default()
 }
 
+/// A site as the address bar names it, for the user to read: the host as
+/// [`display_host`] shows it, and the port only when it is not the scheme's
+/// own; no scheme. Empty for an address without a host.
+pub fn display_site(url: &str) -> String {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return String::new();
+    };
+    let Some(host) = parsed.host_str() else {
+        return String::new();
+    };
+    match parsed.port() {
+        Some(port) => format!("{}:{port}", display_host(host)),
+        None => display_host(host),
+    }
+}
+
 /// Scheme + host + port of an http(s) URL (`https://example.com:8443`).
 pub fn origin_of(url: &str) -> Option<String> {
     let parsed = url::Url::parse(url).ok()?;
@@ -566,6 +582,21 @@ mod tests {
         assert_eq!(d.short, "xn--80ak6aa92e.com/login");
         let d = display_url("https://xn--e1afmkfd.xn--p1ai/");
         assert_eq!(d.short, "пример.рф");
+    }
+
+    #[test]
+    fn a_site_is_named_as_in_the_address_bar() {
+        // The origin a permission is remembered for, as the user reads it.
+        assert_eq!(display_site("https://xn--e1afmkfd.xn--p1ai"), "пример.рф");
+        assert_eq!(display_site("https://maps.example"), "maps.example");
+        assert_eq!(display_site("https://Maps.Example:443/x?y"), "maps.example");
+        assert_eq!(display_site("http://127.0.0.1:8080/page"), "127.0.0.1:8080");
+        assert_eq!(
+            display_site("https://xn--80ak6aa92e.com"),
+            "xn--80ak6aa92e.com"
+        );
+        assert_eq!(display_site("about:blank"), "");
+        assert_eq!(display_site(""), "");
     }
 
     #[test]

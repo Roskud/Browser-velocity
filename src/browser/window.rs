@@ -7,7 +7,6 @@
 
 use std::{collections::HashMap, time::Instant};
 
-use serde::Serialize;
 use serde_json::{json, Value};
 use tao::{
     dpi::{LogicalSize, PhysicalPosition, PhysicalSize},
@@ -116,28 +115,7 @@ pub struct NavMeta {
     pub restart_after_error_page: Option<(String, bool, bool)>,
 }
 
-#[derive(Serialize, Clone, Debug, PartialEq)]
-pub struct InfobarAction {
-    pub id: String,
-    pub label_key: String,
-    pub primary: bool,
-}
-
-#[derive(Serialize, Clone, Debug, PartialEq)]
-pub struct Infobar {
-    pub id: u64,
-    /// "info", "warn" or "danger".
-    pub kind: String,
-    pub text_key: String,
-    pub params: Value,
-    pub actions: Vec<InfobarAction>,
-    /// What the bar is about, so the same notice is not shown twice.
-    #[serde(skip)]
-    pub tag: String,
-    /// The tab the bar is about, if it is shown only with that tab.
-    #[serde(skip)]
-    pub tab: Option<TabId>,
-}
+pub use super::infobars::{Infobar, InfobarAction, Infobars};
 
 /// Popups a tab asked for and did not get.
 #[derive(Default, Clone, Debug)]
@@ -243,8 +221,7 @@ pub struct BrowserWindow {
     pub fullscreen: bool,
     page_fullscreen: bool,
     pub find: FindState,
-    pub infobars: Vec<Infobar>,
-    next_infobar: u64,
+    pub infobars: Infobars,
     /// The toolbar needs a fresh state snapshot.
     dirty: bool,
     /// Tabs changed in a way the session file should record.
@@ -441,8 +418,7 @@ impl BrowserWindow {
             fullscreen: false,
             page_fullscreen: false,
             find: FindState::default(),
-            infobars: Vec::new(),
-            next_infobar: 1,
+            infobars: Infobars::default(),
             dirty: true,
             session_dirty: false,
             downloads: HashMap::new(),
@@ -941,56 +917,36 @@ impl BrowserWindow {
     /// that asked is gone (replaced, or its view destroyed), and an answer
     /// given now would be an answer to nobody - or to somebody else.
     pub(super) fn forget_tab_requests(&mut self, id: TabId) {
-        let permission = format!("permission:{id}:");
-        let popup = format!("popup-blocked:{id}");
-        let pending: Vec<u64> = self
-            .infobars
-            .iter()
-            .filter_map(|bar| bar.tag.strip_prefix(&permission))
-            .filter_map(|request| request.parse().ok())
-            .collect();
+        let (pending, changed) = self.infobars.forget_tab(id);
         if let Some(view) = self.views.get(&id) {
             for request in pending {
                 // Neither granted nor remembered.
                 view.resolve_permission(request, Some(false));
             }
         }
-        let before = self.infobars.len();
-        self.infobars.retain(|bar| {
-            !bar.tag.starts_with(&permission) && bar.tag != popup && bar.tab != Some(id)
-        });
-        if self.infobars.len() != before {
+        if changed {
             self.dirty = true;
         }
         self.blocked_popups.remove(&id);
     }
 
     /// A popup a page asked for without a user gesture was not opened. The
-    /// user is told, and can open it after all.
+    /// user is told, and can open it after all - in the tab that asked: the
+    /// notice is shown with that tab only, so that "open" is never pressed
+    /// for one site while another is on screen.
     pub(super) fn note_blocked_popup(&mut self, id: TabId, url: String) {
-        let site = self
+        let page = self
             .strip
             .get(id)
-            .map(|tab| navigation::host_of(&tab.url))
+            .map(|tab| tab.url.clone())
             .unwrap_or_default();
         let blocked = self.blocked_popups.entry(id).or_default();
         // Only the latest is offered; the count says how many there were.
         blocked.count = blocked.count.saturating_add(1);
         blocked.url = url;
         let count = blocked.count;
-        let tag = format!("popup-blocked:{id}");
-        self.remove_infobars_tagged(&tag);
-        self.add_infobar(
-            "info",
-            &tag,
-            "infobar.popup_blocked",
-            json!({ "site": site, "count": count }),
-            vec![InfobarAction {
-                id: "open".into(),
-                label_key: "infobar.popup_open".into(),
-                primary: false,
-            }],
-        );
+        self.infobars.note_blocked_popup(id, &page, count);
+        self.dirty = true;
     }
 
     /// Asks the user - in the window's notice bar, not in the page that
@@ -1650,7 +1606,7 @@ impl BrowserWindow {
             "infobars": self
                 .infobars
                 .iter()
-                .filter(|bar| bar.tab.is_none() || bar.tab == active.map(|tab| tab.id))
+                .filter(|bar| bar.shown_with(active.map(|tab| tab.id)))
                 .collect::<Vec<_>>(),
             "find": {
                 "open": self.find.open,
@@ -1727,7 +1683,8 @@ impl BrowserWindow {
         );
     }
 
-    /// Adds an info bar unless one with the same tag is already shown.
+    /// Adds an info bar of the window unless one with the same tag is
+    /// already there.
     pub fn add_infobar(
         &mut self,
         kind: &str,
@@ -1736,25 +1693,15 @@ impl BrowserWindow {
         params: Value,
         actions: Vec<InfobarAction>,
     ) -> u64 {
-        if let Some(existing) = self.infobars.iter().find(|bar| bar.tag == tag) {
-            return existing.id;
-        }
-        let id = self.next_infobar;
-        self.next_infobar += 1;
-        self.infobars.push(Infobar {
-            id,
-            kind: kind.to_string(),
-            text_key: text_key.to_string(),
-            params,
-            actions,
-            tag: tag.to_string(),
-            tab: None,
-        });
-        self.dirty = true;
+        let (id, added) = self
+            .infobars
+            .add(None, kind, tag, text_key, params, actions);
+        self.dirty |= added;
         id
     }
 
-    /// Adds an info bar shown only while `tab` is the active tab.
+    /// Adds an info bar shown only while `tab` is the active tab. What a
+    /// page asks the user is such a bar (see [`super::infobars`]).
     pub fn add_tab_infobar(
         &mut self,
         tab: TabId,
@@ -1764,23 +1711,21 @@ impl BrowserWindow {
         params: Value,
         actions: Vec<InfobarAction>,
     ) -> u64 {
-        let id = self.add_infobar(kind, tag, text_key, params, actions);
-        if let Some(bar) = self.infobars.iter_mut().find(|bar| bar.id == id) {
-            bar.tab = Some(tab);
-        }
+        let (id, added) = self
+            .infobars
+            .add(Some(tab), kind, tag, text_key, params, actions);
+        self.dirty |= added;
         id
     }
 
     pub fn remove_infobar(&mut self, id: u64) -> Option<Infobar> {
-        let index = self.infobars.iter().position(|bar| bar.id == id)?;
+        let bar = self.infobars.remove(id)?;
         self.dirty = true;
-        Some(self.infobars.remove(index))
+        Some(bar)
     }
 
     pub fn remove_infobars_tagged(&mut self, tag: &str) {
-        let before = self.infobars.len();
-        self.infobars.retain(|bar| bar.tag != tag);
-        if self.infobars.len() != before {
+        if self.infobars.remove_tagged(tag) {
             self.dirty = true;
         }
     }

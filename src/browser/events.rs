@@ -846,24 +846,14 @@ impl BrowserWindow {
         if self.private && kind != "clipboard_read" && kind != "automatic_downloads" {
             // Private windows never persist a decision; ask each time.
         }
-        self.add_infobar(
-            "info",
-            &format!("permission:{id}:{request}"),
-            &format!("permission.ask.{kind}"),
-            json!({ "site": site, "tab": id, "request": request, "kind": kind }),
-            vec![
-                InfobarAction {
-                    id: "allow".into(),
-                    label_key: "permission.allow".into(),
-                    primary: true,
-                },
-                InfobarAction {
-                    id: "block".into(),
-                    label_key: "permission.block".into(),
-                    primary: false,
-                },
-            ],
-        );
+        // The question belongs to the tab that asked: it is shown only while
+        // that tab is in front, so that "Allow" always answers the site on
+        // screen. From a background tab the request waits (the engine holds
+        // it) until the user comes to the tab; if the tab closes or loads
+        // another document first, it is refused (`forget_tab_requests`).
+        if self.infobars.ask_permission(id, request, &site, &kind) {
+            self.mark_dirty();
+        }
     }
 
     /// Answers a pending permission request of a tab.

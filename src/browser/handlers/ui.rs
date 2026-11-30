@@ -395,34 +395,15 @@ fn infobar_action(win: &mut BrowserWindow, core: &mut Core, id: u64, action: &st
         return;
     };
     let tag = bar.tag.as_str();
-    if let Some(rest) = tag.strip_prefix("permission:") {
-        let mut parts = rest.split(':');
-        let tab = parts.next().and_then(|v| v.parse().ok());
-        let request = parts.next().and_then(|v| v.parse().ok());
-        if let (Some(tab), Some(request)) = (tab, request) {
-            let allow = match action {
-                "allow" => Some(true),
-                "block" => Some(false),
-                // Dismissed: deny this time, remember nothing.
-                _ => None,
-            };
-            win.resolve_permission(tab, request, Some(allow.unwrap_or(false)));
-            if let Some(allow) = allow {
-                let site = bar
-                    .params
-                    .get("site")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let kind = bar
-                    .params
-                    .get("kind")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                if !win.private && !site.is_empty() {
-                    core.remember_permission(&site, &kind, allow);
-                }
+    if tag.starts_with("permission:") {
+        // Dismissed, it is refused this time and nothing is remembered; the
+        // answer is remembered for the site's origin, not for the name the
+        // bar shows.
+        if let Some(answer) = crate::browser::infobars::permission_answer(&bar, action) {
+            win.resolve_permission(answer.tab, answer.request, Some(answer.allow));
+            // A private window remembers nothing.
+            if let Some((origin, kind)) = answer.remember.filter(|_| !win.private) {
+                core.remember_permission(&origin, &kind, answer.allow);
             }
         }
         return;

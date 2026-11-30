@@ -1826,7 +1826,10 @@ fn step_popups(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             if win.strip.len() != test.tab_count {
                 return Poll::Fail(format!("{} tabs after a blocked popup", win.strip.len()));
             }
-            if notice["count"] != 1 || notice["site"] != "127.0.0.1" {
+            // The site as the address bar names it ("127.0.0.1:<port>": the
+            // test server's port is not the scheme's own).
+            let site = crate::navigation::display_site(&url);
+            if notice["count"] != 1 || notice["site"] != site.as_str() {
                 return Poll::Fail(format!("the notice says {notice}"));
             }
             if !click(win) {
