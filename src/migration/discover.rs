@@ -19,7 +19,7 @@ use serde_json::Value;
 use super::{
     chromium::ACCOUNT_FILE,
     clean_label,
-    extensions::{stays_on_this_computer, PREFERENCE_FILES},
+    extensions::{stays_on_this_computer, unlinked, PREFERENCE_FILES},
     files, Family, Source,
 };
 
@@ -265,9 +265,19 @@ pub fn discover(roots: &Roots) -> Vec<Source> {
             let Some(root) = roots.get(*base) else {
                 continue;
             };
-            let dir = parts
-                .iter()
-                .fold(root.to_path_buf(), |dir, part| dir.join(part));
+            // `parts` are this module's own fixed names, but a browser
+            // need never have been installed for a local attacker to have
+            // already planted a link or a junction under one of them
+            // (`%LOCALAPPDATA%\Google`, say) ahead of a real install -
+            // nothing below is read unless every step from `root` to the
+            // profiles' own directory is a real directory, not a link to
+            // one (not even to another real directory of this computer:
+            // unlike a Firefox profile a user moved on purpose, nothing
+            // about one of these fixed, well-known names is ever supposed
+            // to be a link in a real install).
+            let Some(dir) = unlinked(root, parts) else {
+                continue;
+            };
             if !dir.is_dir() {
                 continue;
             }
@@ -291,8 +301,11 @@ pub fn discover(roots: &Roots) -> Vec<Source> {
     found
 }
 
-/// The sub-directories of `dir`, by name. A directory that cannot be listed
-/// has none.
+/// The sub-directories of `dir`, by name - never one reached only through
+/// a link or a junction, which a symlink-following `Path::is_dir` would
+/// otherwise happily follow (the entry itself is checked with
+/// [`fs::symlink_metadata`], which reports what it is, not what it leads
+/// to). A directory that cannot be listed has none.
 fn sub_directories(dir: &Path) -> Vec<(String, PathBuf)> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
@@ -303,7 +316,8 @@ fn sub_directories(dir: &Path) -> Vec<(String, PathBuf)> {
         .filter_map(|entry| {
             let path = entry.path();
             let name = entry.file_name().to_str()?.to_string();
-            path.is_dir().then_some((name, path))
+            let real_dir = fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir());
+            real_dir.then_some((name, path))
         })
         .collect();
     found.sort();

@@ -144,10 +144,15 @@ pub const MEASURE_SCRIPT: &str = r#"(() => {
 })()"#;
 
 /// What the window's own `window.ipc` sends back when [`FILE_CLICK_SCRIPT`]
-/// sees a click that may open a native file dialog - the only message its
-/// page is ever let send, and only when its exact text matches this one
-/// (`is_file_click_signal`).
+/// sees a click that may open a native file dialog - one of the only two
+/// messages its page is ever let send, and only when its exact text
+/// matches one of them (`is_dialog_open_signal`).
 const FILE_CLICK_SIGNAL: &str = "velocity:file-dialog-opening";
+
+/// The other of the two ([`WEBAUTHN_SCRIPT`]): its page is about to ask
+/// Windows for a security key or passkey ceremony, which takes the focus
+/// the same way a file dialog does, for as long as the user is in it.
+const WEBAUTHN_SIGNAL: &str = "velocity:webauthn-ceremony";
 
 /// Installed once per document: a capturing click listener that reports,
 /// over the window's own (and only) IPC channel, a click that lands on its
@@ -174,27 +179,50 @@ const FILE_CLICK_SCRIPT: &str = r#"(() => {
   }, { capture: true, passive: true });
 })()"#;
 
+/// Installed once per document, alongside [`FILE_CLICK_SCRIPT`]: wraps
+/// `navigator.credentials.get`/`.create`, the only two calls that can ask
+/// Windows for a security-key or passkey ceremony, so its page's own call
+/// is reported the moment it is made - before Windows has had any chance
+/// to take the focus for it. The call itself is untouched; its result (or
+/// its rejection) is passed straight through.
+const WEBAUTHN_SCRIPT: &str = r#"(() => {
+  if (window.__velocityWebAuthnHook) return;
+  window.__velocityWebAuthnHook = true;
+  const creds = navigator.credentials;
+  if (!creds || !window.ipc || !window.ipc.postMessage) return;
+  for (const name of ['get', 'create']) {
+    const original = creds[name];
+    if (typeof original !== 'function') continue;
+    creds[name] = function (...args) {
+      window.ipc.postMessage('velocity:webauthn-ceremony');
+      return original.apply(creds, args);
+    };
+  }
+})()"#;
+
 /// Whether an IPC message from an extension's window counts as its own
-/// page reporting a file-dialog click ([`FILE_CLICK_SCRIPT`]) - checked
-/// again here, not just by the exact text: `create_extension_popup_view`'s
-/// own IPC handler already keeps out a message from a page that got onto
-/// this origin some other way, but a late message from a document this
-/// window has since moved on from (another of the same extension's pages,
-/// opened by a link) is still worth telling apart from one of the current
-/// page's own.
-fn is_file_click_signal(body: &str, source_url: &str, current_url: &str) -> bool {
-    body == FILE_CLICK_SIGNAL && source_url == current_url
+/// page reporting that a native dialog ([`FILE_CLICK_SCRIPT`]) or a
+/// security-key/passkey ceremony ([`WEBAUTHN_SCRIPT`]) is, or is about to
+/// be, open - checked again here, not just by the exact text:
+/// `create_extension_popup_view`'s own IPC handler already keeps out a
+/// message from a page that got onto this origin some other way, but a
+/// late message from a document this window has since moved on from
+/// (another of the same extension's pages, opened by a link) is still
+/// worth telling apart from one of the current page's own.
+fn is_dialog_open_signal(body: &str, source_url: &str, current_url: &str) -> bool {
+    (body == FILE_CLICK_SIGNAL || body == WEBAUTHN_SIGNAL) && source_url == current_url
 }
 
-/// How long a signal that a native file dialog is open is believed for, at
-/// the most. [`FILE_CLICK_SIGNAL`] is the page's own word - unlike the
-/// engine's own `file_access` permission event, nothing here can confirm a
-/// dialog is genuinely still up, since the message a real click sends and
-/// the one a page's script could send on its own look exactly alike. A
-/// real dialog is never open anywhere near this long, so bounding it this
-/// way costs nothing real, while keeping a page that sends it without
-/// cause - or keeps sending it - from shutting every other extension's
-/// window out for good (see [`dialog_open_is_active`]).
+/// How long a signal that a native file dialog, or a security-key/passkey
+/// ceremony, is open is believed for, at the most. [`FILE_CLICK_SIGNAL`]
+/// and [`WEBAUTHN_SIGNAL`] are the page's own word - unlike the engine's
+/// own `file_access` permission event, nothing here can confirm either is
+/// genuinely still up, since the message a real one sends and the one a
+/// page's script could send on its own look exactly alike. Neither is
+/// ever open anywhere near this long, so bounding it this way costs
+/// nothing real, while keeping a page that sends either without cause -
+/// or keeps sending it - from shutting every other extension's window out
+/// for good (see [`dialog_open_is_active`]).
 const DIALOG_OPEN_MAX: Duration = Duration::from_secs(300);
 
 /// Whether a dialog-open signal received `elapsed` ago (`None`: none was
@@ -219,12 +247,12 @@ pub(crate) struct ExtensionPopup {
     /// Its developer tools were opened.
     inspected: bool,
     /// A `file_access` request of its page was granted, or its page's own
-    /// script reported a click that may have opened one
-    /// ([`FILE_CLICK_SIGNAL`]): its native file dialog (Import/Export) is
-    /// up, or about to be, and the focus loss that goes with it is not one
-    /// to close the window for - until [`DIALOG_OPEN_MAX`] has passed, or
-    /// the focus comes back, whichever first (see
-    /// [`dialog_open_is_active`]).
+    /// script reported a click that may have opened a native file dialog
+    /// (Import/Export), or a security-key/passkey ceremony it is about to
+    /// ask Windows for ([`is_dialog_open_signal`]): the focus loss that
+    /// goes with any of these is not one to close the window for - until
+    /// [`DIALOG_OPEN_MAX`] has passed, or the focus comes back, whichever
+    /// first (see [`dialog_open_is_active`]).
     dialog_open_since: Option<Instant>,
     /// Sites its script asked for on its own, which were not opened.
     refused: u32,
@@ -624,13 +652,14 @@ impl BrowserWindow {
     ///
     /// `why` names an automatic side effect of something else
     /// ([`INCIDENTAL_CLOSE`]) - a tab switch, a resize, the extension
-    /// itself going away - and a native file dialog may genuinely still be
-    /// open ([`dialog_open_is_active`]): the window is left alone instead,
+    /// itself going away - and a native file dialog, or a security-key or
+    /// passkey ceremony, may genuinely still be open
+    /// ([`dialog_open_is_active`]): the window is left alone instead,
     /// since a user or the window's own page acting directly on it
     /// (Escape, its button pressed again, its own page closing it) could
     /// not really have happened at the same time anyway, and destroying
-    /// the view a dialog may still depend on is worse than a window that
-    /// outlives its reason to close by a moment (at most
+    /// the view a dialog or a ceremony may still depend on is worse than a
+    /// window that outlives its reason to close by a moment (at most
     /// [`DIALOG_OPEN_MAX`], including for a page that only claims one is
     /// open). Returns whether the window is closed
     /// (nothing was open counts) - false only when left open for this.
@@ -821,11 +850,11 @@ impl BrowserWindow {
             // Its own file dialog is about to take the focus (see
             // `attach_extension_popup_events`): not a reason to close it.
             ViewEvent::FileDialogOpening => open.dialog_open_since = Some(Instant::now()),
-            // The same, reported by the page itself this time
-            // (`FILE_CLICK_SCRIPT`) - the only other way a native file
-            // dialog, which takes the focus the same way, can open.
+            // The page itself reports the same: a native file dialog
+            // (`FILE_CLICK_SCRIPT`) or a security-key/passkey ceremony
+            // (`WEBAUTHN_SCRIPT`) about to take the focus the same way.
             ViewEvent::Ipc { source_url, body } => {
-                if is_file_click_signal(&body, &source_url, &open.view.url()) {
+                if is_dialog_open_signal(&body, &source_url, &open.view.url()) {
                     open.dialog_open_since = Some(Instant::now());
                 }
             }
@@ -900,6 +929,7 @@ impl BrowserWindow {
         // measurement, and this keeps it installed across a page that
         // replaces its own content without a fresh navigation.
         open.view.eval(FILE_CLICK_SCRIPT);
+        open.view.eval(WEBAUTHN_SCRIPT);
         let generation = open.sizing.ask(Instant::now());
         let view = open.view.id;
         let window = self.window.id();
@@ -1289,31 +1319,37 @@ mod tests {
     }
 
     #[test]
-    fn a_file_click_is_only_believed_from_the_page_now_shown() {
-        assert!(is_file_click_signal(
-            FILE_CLICK_SIGNAL,
-            "https://ext/popup.html",
-            "https://ext/popup.html",
-        ));
-        // The wrong text: a page's own click handler could send anything
-        // else over the same channel.
-        assert!(!is_file_click_signal(
+    fn a_dialog_open_signal_is_only_believed_from_the_page_now_shown() {
+        for signal in [FILE_CLICK_SIGNAL, WEBAUTHN_SIGNAL] {
+            assert!(is_dialog_open_signal(
+                signal,
+                "https://ext/popup.html",
+                "https://ext/popup.html",
+            ));
+            // The right text, but from a page the window has since moved
+            // on from - a link to another page of the same extension, say.
+            assert!(!is_dialog_open_signal(
+                signal,
+                "https://ext/popup.html",
+                "https://ext/settings.html",
+            ));
+        }
+        // The wrong text: a page's own script could send anything else
+        // over the same channel.
+        assert!(!is_dialog_open_signal(
             "something else",
             "https://ext/popup.html",
             "https://ext/popup.html",
         ));
-        // The right text, but from a page the window has since moved on
-        // from - a link to another page of the same extension, say.
-        assert!(!is_file_click_signal(
-            FILE_CLICK_SIGNAL,
-            "https://ext/popup.html",
-            "https://ext/settings.html",
-        ));
     }
 
     #[test]
-    fn the_click_script_sends_exactly_the_text_looked_for() {
+    fn the_click_and_webauthn_scripts_each_send_exactly_the_text_looked_for() {
         assert!(FILE_CLICK_SCRIPT.contains(FILE_CLICK_SIGNAL));
+        assert!(WEBAUTHN_SCRIPT.contains(WEBAUTHN_SIGNAL));
+        // Neither script answers to the other's signal.
+        assert!(!FILE_CLICK_SCRIPT.contains(WEBAUTHN_SIGNAL));
+        assert!(!WEBAUTHN_SCRIPT.contains(FILE_CLICK_SIGNAL));
     }
 
     #[test]
@@ -1322,12 +1358,12 @@ mod tests {
         assert!(!dialog_open_is_active(None));
         // Well within the time a real dialog could still be up.
         assert!(dialog_open_is_active(Some(Duration::from_secs(5))));
-        // `FILE_CLICK_SIGNAL` is the page's own word, not something the
-        // engine confirms (`is_file_click_signal` only tells apart which
-        // page sent it, not whether it is true) - a page that sent it
-        // without a real dialog ever opening, or that keeps repeating it,
-        // must not be able to shut every other extension's window out
-        // forever.
+        // `FILE_CLICK_SIGNAL`/`WEBAUTHN_SIGNAL` are the page's own word,
+        // not something the engine confirms (`is_dialog_open_signal` only
+        // tells apart which page sent it, not whether it is true) - a
+        // page that sent one without a real dialog or ceremony ever
+        // opening, or that keeps repeating it, must not be able to shut
+        // every other extension's window out forever.
         assert!(!dialog_open_is_active(Some(DIALOG_OPEN_MAX)));
         assert!(!dialog_open_is_active(Some(
             DIALOG_OPEN_MAX + Duration::from_secs(1)

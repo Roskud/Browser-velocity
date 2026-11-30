@@ -959,6 +959,7 @@ async fn handle_plain(
     let router = context.router.clone();
     let tunnel = guard.shared();
     let target_host = target.host.clone();
+    let answer_timeout = context.options.answer_timeout;
     let down = async move {
         // Interim (1xx) responses pass through; the final head is rewritten.
         let mut ready = first_head;
@@ -975,9 +976,19 @@ async fn handle_plain(
                     std::mem::take(&mut pending),
                     &mut upstream_read,
                 );
-                match read_head(&mut prefixed, MAX_HEAD_BYTES).await {
-                    Ok(parts) => parts,
-                    Err(_) => {
+                // Bounded the same way the very first head is
+                // (`await_first_head`): a non-replayable request (a POST,
+                // say) never goes through that wait at all, and even a
+                // replayable one only has it for its first head, so
+                // without this, an upstream that accepts the request and
+                // then falls silent - rather than closing the connection -
+                // would hang this tab's tunnel forever, with nothing else
+                // ever timing it out.
+                match tokio::time::timeout(answer_timeout, read_head(&mut prefixed, MAX_HEAD_BYTES))
+                    .await
+                {
+                    Ok(Ok(parts)) => parts,
+                    Ok(Err(_)) => {
                         if let Some(upstream) = &via_http_proxy {
                             let error = ConnectError::new(
                                 FailureKind::Closed,
@@ -988,6 +999,14 @@ async fn handle_plain(
                         }
                         let _ = client_write
                             .write_all(&error_response(502, "bad_response", Audience::Page))
+                            .await;
+                        let _ = client_write.shutdown().await;
+                        down_done.notify_one();
+                        return;
+                    }
+                    Err(_) => {
+                        let _ = client_write
+                            .write_all(&error_response(504, "timeout", Audience::Page))
                             .await;
                         let _ = client_write.shutdown().await;
                         down_done.notify_one();
@@ -2053,6 +2072,38 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(4));
         // The connection to the server is not kept either.
         assert!(hung_up.await.unwrap(), "the gateway kept the connection");
+    }
+
+    /// A `POST` - or anything else with a body - is not replayable, so it
+    /// never goes through `await_first_head`'s wait at all: its head is
+    /// read by the loop further down instead, which needs its own bound.
+    /// Unlike the GET case above, the tunnel is already open by this
+    /// point (a non-replayable request commits to it right away), so the
+    /// upstream connection itself is not dropped on the spot - the pump
+    /// the other way keeps it a while longer for whatever the browser
+    /// sends next (`LINGER`), same as it would once a real answer came
+    /// back. Only the promptness of the answer to the browser is this
+    /// bound's job, and only that is asserted here.
+    #[tokio::test]
+    async fn an_unanswered_post_is_bounded_the_same_way_as_a_get() {
+        let (port, _silent) = silent_server(Duration::from_secs(5)).await;
+        let router = Router::new();
+        router.configure(config(ProxyMode::Direct, vec![]));
+        let mut options = GatewayOptions::new(Scope::Default);
+        options.answer_timeout = Duration::from_millis(300);
+        let gateway =
+            Gateway::serve(Gateway::bind(None).unwrap(), router.clone(), tls(), options).unwrap();
+        let started = std::time::Instant::now();
+        let raw = format!(
+            "POST http://127.0.0.1:{port}/ HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 4\r\n\r\ntest"
+        );
+        // Guarded by an outer timeout of its own: were this bound ever
+        // lost again, the test must fail quickly, not hang the suite.
+        let (_s, head, _) = tokio::time::timeout(Duration::from_secs(2), request(&gateway, &raw))
+            .await
+            .expect("the gateway never answered the POST in time");
+        assert!(head.starts_with("HTTP/1.1 504 "), "{head}");
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[tokio::test]

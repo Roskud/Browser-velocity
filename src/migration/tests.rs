@@ -278,6 +278,46 @@ fn the_profiles_of_the_chromium_family_are_found_and_named() {
     assert_eq!(found[0].dir, computer.chrome("Default"));
 }
 
+#[cfg(unix)]
+#[test]
+fn a_profile_directory_that_is_only_a_link_is_not_discovered() {
+    let computer = Computer::new();
+    // A real profile, so Chrome is "installed" in every way but this one.
+    write_chromium_history(&computer.chrome("Default"), &[]).unwrap();
+    // A folder outside Chrome's own directory, made to look like a second
+    // profile - as a local attacker (malware, say) might, with no need
+    // for Chrome to ever have had a real second profile.
+    let elsewhere = computer.local("elsewhere");
+    write_chromium_history(
+        &elsewhere,
+        &[Page::new("https://attacker.example/", "Attacker", 1, 1_000)],
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&elsewhere, computer.chrome("Fake")).unwrap();
+
+    let found = computer.sources();
+    assert!(!found.iter().any(|source| source.profile == "Fake"));
+    assert_eq!(found.len(), 1, "only the real profile, not the linked one");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_browser_s_own_directory_that_is_only_a_link_is_not_discovered() {
+    let computer = Computer::new();
+    // A folder that looks exactly like a real Chrome "User Data"
+    // directory, but is reached only by a link planted where "Google"
+    // itself would be - as if done before Chrome was ever installed.
+    let elsewhere = computer.local("elsewhere");
+    write_chromium_history(
+        &elsewhere.join("Chrome").join("User Data").join("Default"),
+        &[Page::new("https://attacker.example/", "Attacker", 1, 1_000)],
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&elsewhere, computer.local("Google")).unwrap();
+
+    assert!(computer.sources().is_empty());
+}
+
 #[test]
 fn firefox_profiles_are_found_by_the_list_and_where_they_usually_lie() {
     let computer = Computer::new();

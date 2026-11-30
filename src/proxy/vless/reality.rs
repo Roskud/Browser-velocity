@@ -124,6 +124,25 @@ struct Secrets {
     extension_order: [u8; 2],
 }
 
+impl Secrets {
+    /// Clears the two private key-share halves - not `random` or
+    /// `extension_order`, which the hello sends in the clear anyway.
+    /// Whatever still holds a copy of either, once wrapped
+    /// ([`StaticSecret`], and `DecapsulationKey` once `ml-kem`'s own
+    /// `zeroize` feature is on), clears itself the same way; this clears
+    /// the one copy that is never wrapped at all.
+    fn clear_key_share(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.x25519);
+        zeroize::Zeroize::zeroize(&mut self.mlkem);
+    }
+}
+
+impl Drop for Secrets {
+    fn drop(&mut self) {
+        self.clear_key_share();
+    }
+}
+
 impl Default for Secrets {
     fn default() -> Self {
         Secrets {
@@ -325,6 +344,27 @@ struct Script {
     off_script: bool,
 }
 
+impl Script {
+    /// Clears `key_share`, if it is still here to clear. Normally already
+    /// `None` by this point: `Hybrid::start` (the one reader of
+    /// `key_share`) takes it out and clears its own copy once wrapped.
+    /// This is only for the copy still sitting here if that never
+    /// happened - the connection failed before a key exchange was even
+    /// asked for, say.
+    fn clear_key_share(&mut self) {
+        if let Some((x25519, mlkem)) = &mut self.key_share {
+            zeroize::Zeroize::zeroize(x25519);
+            zeroize::Zeroize::zeroize(mlkem);
+        }
+    }
+}
+
+impl Drop for Script {
+    fn drop(&mut self) {
+        self.clear_key_share();
+    }
+}
+
 thread_local! {
     static SCRIPT: RefCell<Option<Script>> = const { RefCell::new(None) };
 }
@@ -376,7 +416,7 @@ pub fn hybrid_key_exchange() -> &'static dyn SupportedKxGroup {
 impl SupportedKxGroup for Hybrid {
     fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, rustls::Error> {
         let scripted = SCRIPT.with(|slot| slot.borrow_mut().as_mut()?.key_share.take());
-        let (x25519, mlkem) = match scripted {
+        let (mut x25519_raw, mut mlkem_raw) = match scripted {
             Some(keys) => keys,
             None => {
                 let (mut x25519, mut mlkem) = ([0u8; 32], [0u8; 64]);
@@ -386,9 +426,17 @@ impl SupportedKxGroup for Hybrid {
                 (x25519, mlkem)
             }
         };
-        let x25519 = StaticSecret::from(x25519);
+        // Both raw copies are redundant, and cleared, the moment each is
+        // wrapped: `StaticSecret` zeroizes itself on drop on its own
+        // (`x25519-dalek`'s own default feature), and so does
+        // `DecapsulationKey` once `ml-kem`'s own `zeroize` feature is on -
+        // but the copy passed in to build either is a separate one, which
+        // neither wrapper reaches back to clear.
+        let x25519 = StaticSecret::from(x25519_raw);
+        zeroize::Zeroize::zeroize(&mut x25519_raw);
         let x25519_public = PublicKey::from(&x25519).to_bytes();
-        let mlkem = DecapsulationKey::<MlKem768>::from_seed(Seed::from(mlkem));
+        let mlkem = DecapsulationKey::<MlKem768>::from_seed(Seed::from(mlkem_raw));
+        zeroize::Zeroize::zeroize(&mut mlkem_raw);
         let mut share = Vec::with_capacity(MLKEM_PUBLIC + 32);
         share.extend_from_slice(&mlkem.encapsulation_key().to_bytes());
         share.extend_from_slice(&x25519_public);
@@ -764,6 +812,37 @@ mod tests {
             public_key: server_keys().1,
             short_id: [0x6b, 0xa8, 0x51, 0x79, 0xe3, 0x0d, 0x4f, 0xc2],
         }
+    }
+
+    #[test]
+    fn a_dropped_secrets_no_longer_holds_its_key_share() {
+        let mut secrets = secrets();
+        secrets.clear_key_share();
+        assert_eq!(secrets.x25519, [0; 32]);
+        assert_eq!(secrets.mlkem, [0; 64]);
+        // Not secret, and not this method's business: untouched.
+        assert_ne!(secrets.random, [0; 32]);
+        assert_eq!(secrets.extension_order, [0x12, 0x34]);
+    }
+
+    #[test]
+    fn a_dropped_script_no_longer_holds_its_key_share() {
+        let mut script = Script {
+            random: VecDeque::new(),
+            key_share: Some(([7; 32], [9; 64])),
+            off_script: false,
+        };
+        script.clear_key_share();
+        assert_eq!(script.key_share, Some(([0; 32], [0; 64])));
+        // Already taken (the ordinary case, once `Hybrid::start` has run):
+        // nothing to clear, and nothing to panic on either.
+        let mut taken = Script {
+            random: VecDeque::new(),
+            key_share: None,
+            off_script: false,
+        };
+        taken.clear_key_share();
+        assert_eq!(taken.key_share, None);
     }
 
     #[test]

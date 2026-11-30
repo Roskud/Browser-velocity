@@ -455,8 +455,13 @@ fn is_plain_name(name: &str) -> bool {
 }
 
 /// `base` joined with `parts`, if none of what they name below `base` is a
-/// link (or a junction) - which could lead anywhere.
-fn unlinked(base: &Path, parts: &[&str]) -> Option<PathBuf> {
+/// link (or a junction) - which could lead anywhere, including, unlike
+/// [`stays_on_this_computer`], somewhere that still passes for local: a
+/// fixed, well-known name (an extension's own folder here; a browser's
+/// directory in `discover`) is never itself a link in a real install, so
+/// any link standing in for one is treated as reason enough on its own,
+/// with no need to ask where it leads.
+pub(super) fn unlinked(base: &Path, parts: &[&str]) -> Option<PathBuf> {
     let mut path = base.to_path_buf();
     for part in parts {
         path.push(part);

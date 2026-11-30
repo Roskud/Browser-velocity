@@ -41,7 +41,10 @@ zeroize = "1"
 getrandom = "0.3"
 thiserror = "2"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
-ml-kem = "0.3.4"
+# "zeroize": without it, DecapsulationKey (the ML-KEM-768 half of a REALITY
+# hybrid key share) has no Drop at all, and its secret key material is left
+# in freed memory - see src/proxy/vless/reality.rs.
+ml-kem = { version = "0.3.4", features = ["zeroize"] }
 ring = "0.17"
 # Unpacking extension packages (the deflate of ZIP archives).
 miniz_oxide = "0.9"
