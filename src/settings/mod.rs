@@ -167,6 +167,13 @@ pub struct Settings {
     #[serde(default = "yes")]
     pub update_notifications_enabled: bool,
 
+    // ---- Default browser ------------------------------------------------------
+    /// At start, offer to make Velocity the default browser of Windows while
+    /// it is not. On by default; a setting written before this existed is
+    /// read as on.
+    #[serde(default = "yes")]
+    pub default_browser_prompt: bool,
+
     // ---- Translation --------------------------------------------------------
     /// Offer to translate pages in another language than the user's.
     #[serde(default = "yes")]
@@ -240,6 +247,7 @@ impl Default for Settings {
             file_urls_enabled: true,
 
             update_notifications_enabled: true,
+            default_browser_prompt: true,
             translate_offer: true,
             translate_target: String::new(),
             translate_never: Vec::new(),

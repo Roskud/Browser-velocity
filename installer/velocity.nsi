@@ -150,6 +150,29 @@ Section "Install"
   ${GetSize} "$INSTDIR" "/S=0K" $2 $3 $4
   IntFmt $2 "0x%08X" $2
   WriteRegDWORD HKCU "${UNINST_KEY}" "EstimatedSize" "$2"
+  ; Velocity as a browser Windows can make the default, for this user: the
+  ; choice itself is the user's, in Windows Settings. The browser writes the
+  ; same values again when asked to become the default, and a test keeps the
+  ; two the same (src/app/default_browser.rs).
+  WriteRegStr HKCU "Software\Classes\VelocityURL" "" "Velocity Browser URL"
+  WriteRegStr HKCU "Software\Classes\VelocityURL" "FriendlyTypeName" "Velocity Browser URL"
+  WriteRegStr HKCU "Software\Classes\VelocityURL\Application" "ApplicationName" "Velocity Browser"
+  WriteRegStr HKCU "Software\Classes\VelocityURL\Application" "ApplicationIcon" '"$INSTDIR\velocity.exe",0'
+  WriteRegStr HKCU "Software\Classes\VelocityURL\Application" "ApplicationDescription" "A fast, privacy-focused browser"
+  WriteRegStr HKCU "Software\Classes\VelocityURL\DefaultIcon" "" '"$INSTDIR\velocity.exe",0'
+  WriteRegStr HKCU "Software\Classes\VelocityURL\shell\open\command" "" '"$INSTDIR\velocity.exe" -- "%1"'
+  WriteRegStr HKCU "Software\Clients\StartMenuInternet\VelocityBrowser" "" "Velocity Browser"
+  WriteRegStr HKCU "Software\Clients\StartMenuInternet\VelocityBrowser\DefaultIcon" "" '"$INSTDIR\velocity.exe",0'
+  WriteRegStr HKCU "Software\Clients\StartMenuInternet\VelocityBrowser\shell\open\command" "" '"$INSTDIR\velocity.exe"'
+  WriteRegStr HKCU "Software\Clients\StartMenuInternet\VelocityBrowser\Capabilities" "ApplicationName" "Velocity Browser"
+  WriteRegStr HKCU "Software\Clients\StartMenuInternet\VelocityBrowser\Capabilities" "ApplicationIcon" '"$INSTDIR\velocity.exe",0'
+  WriteRegStr HKCU "Software\Clients\StartMenuInternet\VelocityBrowser\Capabilities" "ApplicationDescription" "A fast, privacy-focused browser"
+  WriteRegStr HKCU "Software\Clients\StartMenuInternet\VelocityBrowser\Capabilities\StartMenu" "StartMenuInternet" "VelocityBrowser"
+  WriteRegStr HKCU "Software\Clients\StartMenuInternet\VelocityBrowser\Capabilities\URLAssociations" "http" "VelocityURL"
+  WriteRegStr HKCU "Software\Clients\StartMenuInternet\VelocityBrowser\Capabilities\URLAssociations" "https" "VelocityURL"
+  WriteRegStr HKCU "Software\RegisteredApplications" "Velocity Browser" "Software\Clients\StartMenuInternet\VelocityBrowser\Capabilities"
+  ; Tell the shell that what opens what has changed (SHCNE_ASSOCCHANGED).
+  System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
 SectionEnd
 
 Section "WebView2 Runtime"
@@ -207,6 +230,11 @@ Section "Uninstall"
   RMDir "$SMPROGRAMS\${PRODUCT}"
   Delete "$DESKTOP\${PRODUCT}.lnk"
   DeleteRegKey HKCU "${UNINST_KEY}"
+  ; Its registration as a browser (see the install section).
+  DeleteRegKey HKCU "Software\Classes\VelocityURL"
+  DeleteRegKey HKCU "Software\Clients\StartMenuInternet\VelocityBrowser"
+  DeleteRegValue HKCU "Software\RegisteredApplications" "Velocity Browser"
+  System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
 
   ; Browsing data is only removed when the user explicitly asks for it.
   ${IfNot} ${Silent}

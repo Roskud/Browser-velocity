@@ -227,6 +227,7 @@ const defaults = {
       clear_on_exit: { history: false, downloads: false, cookies: false, cache: false },
       hardware_acceleration: true, devtools_enabled: false, file_urls_enabled: false,
       update_notifications_enabled: true,
+      default_browser_prompt: true,
       notify_on_download_start: true,
       translate_offer: true, translate_target: "", translate_never: ["de"],
     },
@@ -242,6 +243,10 @@ const defaults = {
   },
   "update.state": { current: "0.1.6", latest: "0.1.6", newer: false, notes: "", url: "", installable: false, error: null },
   "update.check": { current: "0.1.6", latest: "0.1.6", newer: false, notes: "", url: "", installable: false, error: null },
+  // As on a system where the default browser cannot be chosen: the section
+  // is hidden. Tests of it override this.
+  "settings.default_browser": { supported: false, is_default: null },
+  "settings.make_default_browser": { opened: true },
   "migration.sources": {
     sources: [
       { id: "a1b2c3d4e5f60718", browser: "Google Chrome", profile: "Мария", sole: false, bookmarks: true, history: true, cookies: true },

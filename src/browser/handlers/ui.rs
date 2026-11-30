@@ -487,6 +487,29 @@ fn infobar_action(win: &mut BrowserWindow, core: &mut Core, id: u64, action: &st
             core.queue(AppAction::ForceCloseWindow(win.id()))
         }
         ("quit-with-downloads", "quit_anyway") => core.queue(AppAction::ForceQuit),
+        ("default-browser", "make_default") => {
+            // Windows Settings opens at Velocity's entry: the choice itself
+            // is made there, by the user (see `app::default_browser`).
+            let events = core.events.clone();
+            let window = win.id();
+            crate::app::shell::platform::make_default_browser(move |outcome| {
+                let Err(err) = outcome else { return };
+                tracing::warn!(error = %err, "could not offer to make the browser the default");
+                let _ = events.send_event(crate::app::shell::UserEvent::Task(Box::new(
+                    move |app: &mut crate::app::shell::App| {
+                        if let Some(win) = app.windows.get(&window) {
+                            win.toast("danger", "toast.default_browser_failed", json!({}));
+                        }
+                    },
+                )));
+            });
+        }
+        ("default-browser", "never") => {
+            if let Err(err) = super::set_setting(win, core, "default_browser_prompt", json!(false))
+            {
+                tracing::warn!(?err, "cannot turn the default browser question off");
+            }
+        }
         _ => {}
     }
 }

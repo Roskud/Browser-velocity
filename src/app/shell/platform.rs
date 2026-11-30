@@ -56,6 +56,40 @@ pub fn open_external_url(url: &str) -> io::Result<()> {
     wait_for_shell(move || open_url_now(&url), EXTERNAL_OPEN_LIMIT)
 }
 
+/// Registers this copy of the browser as one Windows can make the default
+/// (see `app::default_browser`), then opens the page of Windows Settings
+/// where the user does that - an application cannot do it itself. Tells
+/// `done`, from the shell's own thread (see [`on_shell_thread`]), whether
+/// both worked: the caller does not wait.
+pub fn make_default_browser(done: impl FnOnce(io::Result<()>) + Send + 'static) {
+    on_shell_thread(
+        || {
+            crate::app::default_browser::register()?;
+            open_url_now(crate::app::default_browser::SETTINGS_URI)
+        },
+        done,
+    );
+}
+
+/// Asks Windows whether Velocity is the default browser (see
+/// `app::default_browser::is_default`) on the shell's own thread, prepared
+/// for COM as the shell's association functions want, and hands the answer
+/// to `done` there. `None` when that cannot be told.
+pub fn ask_default_browser(done: impl FnOnce(Option<bool>) + Send + 'static) {
+    let answer = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let found = answer.clone();
+    on_shell_thread(
+        move || {
+            let is_default = crate::app::default_browser::is_default();
+            if let Ok(mut slot) = found.lock() {
+                *slot = is_default;
+            }
+            Ok(())
+        },
+        move |_| done(answer.lock().ok().and_then(|slot| *slot)),
+    );
+}
+
 /// Runs `work` on a thread of its own and hands its outcome to `done` there.
 /// The shell returns only once its own windows for a file (a security
 /// warning for a file from the internet, a choice of application) are

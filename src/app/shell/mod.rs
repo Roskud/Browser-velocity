@@ -745,6 +745,46 @@ impl App {
         });
     }
 
+    /// Velocity is not the default browser: a bar in the window in use (an
+    /// ordinary one, never a private window) offers to make it so, or not
+    /// to ask again. Once per run at most; closing the bar only puts the
+    /// question off until the next start.
+    fn offer_default_browser(&mut self) {
+        if !self.core.settings.default_browser_prompt {
+            return;
+        }
+        let Some(id) = self
+            .focus_order
+            .iter()
+            .rev()
+            .copied()
+            .find(|id| self.windows.get(id).is_some_and(|win| !win.private))
+        else {
+            return;
+        };
+        let Some(win) = self.windows.get_mut(&id) else {
+            return;
+        };
+        win.add_infobar(
+            "info",
+            "default-browser",
+            "infobar.default_browser",
+            json!({}),
+            vec![
+                InfobarAction {
+                    id: "make_default".into(),
+                    label_key: "infobar.default_browser_make".into(),
+                    primary: true,
+                },
+                InfobarAction {
+                    id: "never".into(),
+                    label_key: "infobar.default_browser_never".into(),
+                    primary: false,
+                },
+            ],
+        );
+    }
+
     /// Puts a dismissible "a newer version is available" bar at the top of
     /// every window, with a button that opens Settings.
     fn raise_update_notice(&mut self, status: &crate::update::UpdateStatus) {
@@ -1169,6 +1209,21 @@ impl App {
             // Once per run, quietly ask whether a newer version was published.
             if self.core.settings.update_notifications_enabled && !self.core.update_checked {
                 self.start_update_check();
+            }
+            // And whether Velocity is the default browser - not during the
+            // self-test, whose windows a bar of this kind would change.
+            if self.core.settings.default_browser_prompt
+                && crate::app::default_browser::supported()
+                && self.core.args.self_test.is_none()
+            {
+                let events = self.core.events.clone();
+                platform::ask_default_browser(move |is_default| {
+                    if is_default == Some(false) {
+                        let _ = events.send_event(UserEvent::Task(Box::new(|app: &mut App| {
+                            app.offer_default_browser()
+                        })));
+                    }
+                });
             }
         }
 

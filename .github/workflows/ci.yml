@@ -295,6 +295,15 @@ jobs:
           if (-not (Test-Path (Join-Path $target 'LICENSES-THIRD-PARTY.txt'))) { Fail 'the third-party licenses were not installed' }
           if (-not (Test-Path $key)) { Fail 'no entry in the list of installed applications' }
           if (-not (Test-Path $shortcut)) { Fail 'no Start menu shortcut' }
+          # Registered as a browser Windows can make the default (the choice
+          # itself is the user's, in Settings).
+          $registered = 'HKCU:\Software\RegisteredApplications'
+          $client = 'HKCU:\Software\Clients\StartMenuInternet\VelocityBrowser'
+          $progId = 'HKCU:\Software\Classes\VelocityURL'
+          if ((Get-ItemProperty $registered -ErrorAction SilentlyContinue).'Velocity Browser' -ne 'Software\Clients\StartMenuInternet\VelocityBrowser\Capabilities') { Fail 'not listed among the applications Windows can make the default' }
+          if ((Get-ItemProperty "$client\Capabilities\URLAssociations" -ErrorAction SilentlyContinue).https -ne 'VelocityURL') { Fail 'https is not offered to Windows as something the browser opens' }
+          $command = (Get-ItemProperty "$progId\shell\open\command" -ErrorAction SilentlyContinue).'(default)'
+          if ($command -ne "`"$exe`" -- `"%1`"") { Fail "web addresses would be opened with: $command" }
           $entry = Get-ItemProperty $key
           Write-Host "installed: $($entry.DisplayName) $($entry.DisplayVersion) in $($entry.InstallLocation)"
           Get-ChildItem $target | ForEach-Object { Write-Host ("  {0,-28} {1,10:N0} bytes" -f $_.Name, $_.Length) }
@@ -338,6 +347,8 @@ jobs:
           if (Test-Path $exe) { Fail 'velocity.exe is still there after the uninstall' }
           if (Test-Path $key) { Fail 'the entry in the list of installed applications is still there' }
           if (Test-Path $shortcut) { Fail 'the Start menu shortcut is still there' }
+          if ((Test-Path $client) -or (Test-Path $progId)) { Fail 'the registration as a browser is still there' }
+          if ($null -ne (Get-ItemProperty $registered -ErrorAction SilentlyContinue).'Velocity Browser') { Fail 'still listed among the applications Windows can make the default' }
           if (-not (Test-Path $marker)) { Fail 'a silent uninstall removed user data' }
           Write-Host 'uninstalled: program, shortcuts and registry entry are gone; user data was kept'
           Remove-Item -Recurse -Force $userData

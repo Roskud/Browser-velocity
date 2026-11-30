@@ -945,6 +945,70 @@ function translationRows() {
   return rows;
 }
 
+// ---- The default browser -------------------------------------------------------
+//
+// Windows lets no application make itself the default browser, and has no
+// dialog for it an application could show: the host registers Velocity with
+// Windows and opens Windows Settings at it, where the user makes the choice.
+// The state is asked for again when the page comes back into view - most
+// likely from those Settings.
+
+const defaultBrowser = { state: null, opening: false };
+
+async function loadDefaultBrowser() {
+  try {
+    defaultBrowser.state = await call("settings.default_browser");
+  } catch {
+    defaultBrowser.state = null;
+  }
+}
+
+async function makeDefaultBrowser() {
+  if (defaultBrowser.opening) return;
+  defaultBrowser.opening = true;
+  render();
+  try {
+    await call("settings.make_default_browser");
+  } catch (error) {
+    showError(error);
+  }
+  defaultBrowser.opening = false;
+  render();
+}
+
+/** Shown only where the host can do it (Windows). */
+function defaultBrowserSection() {
+  const state = defaultBrowser.state;
+  if (!state || !state.supported) return null;
+  const status =
+    state.is_default === true ? "set.default_browser.yes" : state.is_default === false ? "set.default_browser.no" : "set.default_browser.unknown";
+  const control =
+    state.is_default === true
+      ? icon("check")
+      : h("button.btn.primary", {
+          // While Settings opens, the button keeps the focus and ignores
+          // another press (disabled, it would lose the focus).
+          attrs: { "data-action": "make-default-browser", "aria-disabled": defaultBrowser.opening ? "true" : null },
+          text: t(defaultBrowser.opening ? "set.default_browser.opening" : "set.default_browser.make"),
+          onclick: () => makeDefaultBrowser(),
+        });
+  return section(
+    t("set.default_browser"),
+    h(
+      "div.group",
+      keywords(row(t(status), t("set.default_browser.desc"), control), t("set.default_browser.keywords")),
+      keywords(row(t("set.default_browser.prompt"), "", bool("default_browser_prompt")), t("set.default_browser.keywords"))
+    )
+  );
+}
+
+async function refreshDefaultBrowser() {
+  if (document.visibilityState !== "visible" || defaultBrowser.opening) return;
+  const before = JSON.stringify(defaultBrowser.state);
+  await loadDefaultBrowser();
+  if (JSON.stringify(defaultBrowser.state) !== before) render();
+}
+
 // ---- Updates and the browser itself ------------------------------------------
 //
 // The host checks GitHub for a newer release. The result is shown in "About
@@ -1271,6 +1335,7 @@ const views = {
         linkRow(t("page.profiles"), t("set.open_profiles.desc", { name: profileName(info.profile) }), "velocity://profiles", t("set.find.profiles.keywords"))
       )
     ),
+    defaultBrowserSection(),
     section(
       t("set.startup"),
       h(
@@ -1772,4 +1837,7 @@ try {
   appInfo = null;
 }
 await loadUpdate();
+await loadDefaultBrowser();
 await reload();
+window.addEventListener("focus", () => refreshDefaultBrowser());
+document.addEventListener("visibilitychange", () => refreshDefaultBrowser());

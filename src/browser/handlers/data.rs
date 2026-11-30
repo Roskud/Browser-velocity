@@ -168,6 +168,42 @@ fn choose_download_dir(win: &mut BrowserWindow, core: &mut Core, responder: Resp
     }
 }
 
+/// What the settings page shows about the default browser:
+/// `{ "supported": bool, "is_default": bool | null }`. Windows is asked on a
+/// thread of its own; the answer comes when it has said.
+fn default_browser_state(responder: Responder) -> Handled {
+    let supported = crate::app::default_browser::supported();
+    if !supported {
+        return Some(Ok(json!({ "supported": false, "is_default": null })));
+    }
+    crate::app::shell::platform::ask_default_browser(move |is_default| {
+        responder.send(Ok(json!({ "supported": true, "is_default": is_default })));
+    });
+    None
+}
+
+/// Registers the browser with Windows and opens the page of Windows
+/// Settings where the user makes it the default (an application cannot do
+/// that itself). Answers `{ "opened": true }` once Settings was asked to
+/// open; the page asks again for the state when it is shown again.
+fn make_default_browser(responder: Responder) -> Handled {
+    if !crate::app::default_browser::supported() {
+        return Some(Err(CmdError::unsupported(
+            "there is no default browser to choose on this system",
+        )));
+    }
+    crate::app::shell::platform::make_default_browser(move |outcome| {
+        responder.send(match outcome {
+            Ok(()) => Ok(json!({ "opened": true })),
+            Err(err) => {
+                tracing::warn!(error = %err, "could not offer to make the browser the default");
+                Err(CmdError::internal(err))
+            }
+        });
+    });
+    None
+}
+
 fn settings_payload(core: &Core) -> Value {
     json!({
         "values": core.settings,
@@ -243,6 +279,8 @@ pub fn handle(
             Some(Ok(json!({ "restart_required": restart })))
         }
         "settings.choose_download_dir" => choose_download_dir(win, core, responder),
+        "settings.default_browser" => default_browser_state(responder),
+        "settings.make_default_browser" => make_default_browser(responder),
         "search.engines" => Some(Ok(json!({
             "engines": SearchEngine::all_builtin(),
             "current": core.search_engine(),

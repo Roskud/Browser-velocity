@@ -2,6 +2,7 @@
 //! handling and (with the GUI shell) the event loop.
 
 pub mod args;
+pub mod default_browser;
 pub mod instance;
 pub mod logging;
 pub mod paths;

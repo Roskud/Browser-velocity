@@ -160,6 +160,12 @@ const CAPABILITIES: &[(&str, &[Who])] = &[
     // The system's folder picker for the download folder, which saves what
     // the user chose there: from the settings page only.
     ("settings.choose_download_dir", &[Who::Page(P::Settings)]),
+    // Whether Velocity is the default browser, and the way to make it so
+    // (it registers the browser and opens Windows Settings): from the
+    // settings page only. The bar that offers the same in a window goes
+    // through `infobar.action`.
+    ("settings.default_browser", &[Who::Page(P::Settings)]),
+    ("settings.make_default_browser", &[Who::Page(P::Settings)]),
     // --- updates -------------------------------------------------------------
     ("update.", &[Who::Page(P::Settings), Who::Page(P::About)]),
     (
@@ -637,6 +643,8 @@ mod tests {
                     "extensions.set_enabled",
                     "extensions.suggest",
                     "settings.choose_download_dir",
+                    "settings.default_browser",
+                    "settings.make_default_browser",
                 ],
                 &[
                     "proxy.add",

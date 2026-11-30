@@ -35,6 +35,36 @@ test("settings: changes go to the host one key at a time", async ({ page }) => {
   expect(errors).toEqual([]);
 });
 
+test("settings: the default browser is offered through Windows Settings", async ({ page }) => {
+  const errors = await open(page, "settings", {
+    "settings.default_browser": { supported: true, is_default: false },
+    "settings.set": { restart_required: false },
+  });
+  const status = page.locator(".row", { hasText: "Velocity is not your default browser" });
+  await expect(status).toBeVisible();
+  await status.locator('[data-action="make-default-browser"]').click();
+  await expect.poll(() => count(page, "settings.make_default_browser")).toBe(1);
+  await expect(status.locator('[data-action="make-default-browser"]')).toHaveText("Make default");
+  // Back from Windows Settings, the page asks again and shows the outcome.
+  await page.evaluate(() => {
+    window.__mock.fixtures["settings.default_browser"] = { supported: true, is_default: true };
+    window.dispatchEvent(new Event("focus"));
+  });
+  await expect(page.locator(".row", { hasText: "Velocity is your default browser" })).toBeVisible();
+  await expect(page.locator('[data-action="make-default-browser"]')).toHaveCount(0);
+  // The question at start-up can be turned off.
+  await page.locator(".row", { hasText: "Ask at start-up" }).locator(".switch").click();
+  expect(await last(page, "settings.set")).toEqual({ key: "default_browser_prompt", value: false });
+  expect(errors).toEqual([]);
+});
+
+test("settings: no default browser section where it cannot be chosen", async ({ page }) => {
+  const errors = await open(page, "settings");
+  await expect(page.locator(".page-header h1")).toHaveText("General");
+  await expect(page.getByText("Default browser")).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
 test("settings: About Velocity shows a newer version, installs it and turns the notices off", async ({ page }) => {
   const newer = {
     current: "0.1.6",
