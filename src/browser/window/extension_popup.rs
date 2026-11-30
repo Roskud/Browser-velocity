@@ -76,6 +76,20 @@ const FALLBACK_SIZE: (f64, f64) = (360.0, 480.0);
 /// answer at all.
 const MIN_PLAUSIBLE_WIDTH: f64 = 200.0;
 
+/// Why a window closes for a reason that is not the user, or the window's
+/// own page, acting on it directly - see `close_extension_popup`.
+const INCIDENTAL_CLOSE: &[&str] = &[
+    "the window was resized",
+    "another tab was activated",
+    "its tab was closed",
+    "the tab moved to another engine",
+    "a popup opens",
+    "the window went full screen",
+    "the extension may not run any more",
+    "the page got the focus",
+    "another extension's window opens",
+];
+
 /// Measures the page: the width it takes when nothing holds it in (the way
 /// Chromium sizes an extension's window to its page), and the height it has
 /// at the width it is shown with. The height is that of the page's root
@@ -527,9 +541,17 @@ impl BrowserWindow {
         let tab = self.strip.active_id();
         let context = self.context_of(tab);
         // One popup at a time: the browser's own goes, without handing the
-        // focus back to the page - the extension's window takes it.
+        // focus back to the page - the extension's window takes it. Not
+        // when the one already open may have a native file dialog up -
+        // destroying its view out from under that is worse than leaving
+        // this click without effect.
         self.hide_overlay(core, "an extension's window opens");
-        self.close_extension_popup("another extension's window opens", false);
+        if !self.close_extension_popup("another extension's window opens", false) {
+            return Err(CmdError::new(
+                "extension_dialog_open",
+                "another extension's window has a file dialog open",
+            ));
+        }
         core.ensure_context(&context).map_err(CmdError::internal)?;
 
         let (mut sizing, bounds) = Sizing::new(logical_size(&self.window), anchor, Instant::now());
@@ -579,9 +601,27 @@ impl BrowserWindow {
     /// itself); not when something else was clicked, which has it now - nor
     /// when the window was never shown, as it never had the focus to give
     /// back, and what has it now keeps it.
-    pub fn close_extension_popup(&mut self, why: &'static str, refocus: bool) {
+    ///
+    /// `why` names an automatic side effect of something else
+    /// ([`INCIDENTAL_CLOSE`]) - a tab switch, a resize, the extension
+    /// itself going away - and a native file dialog may genuinely still be
+    /// open (`dialog_open`): the window is left alone instead, since a
+    /// user or the window's own page acting directly on it (Escape, its
+    /// button pressed again, its own page closing it) could not really
+    /// have happened at the same time anyway, and destroying the view a
+    /// dialog may still depend on is worse than a window that outlives its
+    /// reason to close by a moment. Returns whether the window is closed
+    /// (nothing was open counts) - false only when left open for this.
+    pub fn close_extension_popup(&mut self, why: &'static str, refocus: bool) -> bool {
+        let dialog_open = self
+            .extension_popup
+            .as_ref()
+            .is_some_and(|open| open.dialog_open);
+        if dialog_open && INCIDENTAL_CLOSE.contains(&why) {
+            return false;
+        }
         let Some(open) = self.extension_popup.take() else {
-            return;
+            return true;
         };
         tracing::debug!(extension = %open.extension, why, "an extension's window closes");
         open.view.set_visible(false);
@@ -603,6 +643,7 @@ impl BrowserWindow {
                 view.focus();
             }
         }
+        true
     }
 
     /// The identifier of the extension whose window is open.
@@ -762,12 +803,16 @@ impl BrowserWindow {
                     open.dialog_open = true;
                 }
             }
-            ViewEvent::CloseRequested => self.close_extension_popup("its page closed it", true),
+            ViewEvent::CloseRequested => {
+                self.close_extension_popup("its page closed it", true);
+            }
             ViewEvent::ProcessFailed { kind } => {
                 tracing::warn!(%kind, "the engine process of an extension's window failed");
                 self.close_extension_popup("its engine process failed", true);
             }
-            ViewEvent::Command(Command::Escape) => self.close_extension_popup("Escape", true),
+            ViewEvent::Command(Command::Escape) => {
+                self.close_extension_popup("Escape", true);
+            }
             // Inspect, from its menu or its keys: the developer tools of this
             // window, not of the tab under it. They are a window of their
             // own and take the focus, which does not close this one from
