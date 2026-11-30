@@ -129,6 +129,49 @@ pub const MEASURE_SCRIPT: &str = r#"(() => {
   }
 })()"#;
 
+/// What the window's own `window.ipc` sends back when [`FILE_CLICK_SCRIPT`]
+/// sees a click that may open a native file dialog - the only message its
+/// page is ever let send, and only when its exact text matches this one
+/// (`is_file_click_signal`).
+const FILE_CLICK_SIGNAL: &str = "velocity:file-dialog-opening";
+
+/// Installed once per document: a capturing click listener that reports,
+/// over the window's own (and only) IPC channel, a click that lands on its
+/// page's own `<input type="file">` - the one DOM event that always occurs,
+/// whatever led to it: a direct click, one a `<label>` forwards to the
+/// input the native way, or a script's own call to the input's `.click()`
+/// (an Import button wired to a hidden input through a ref, say). Nothing
+/// opens a native file dialog without one. Capturing, so a page that stops
+/// the event from bubbling does not hide it from here too; passive, since
+/// nothing here ever calls `preventDefault`.
+const FILE_CLICK_SCRIPT: &str = r#"(() => {
+  if (window.__velocityFileClickHook) return;
+  window.__velocityFileClickHook = true;
+  document.addEventListener('click', (e) => {
+    let el = e.target;
+    for (let i = 0; el && i < 3; i++, el = el.parentElement) {
+      if (el.tagName === 'INPUT' && el.type === 'file') {
+        if (window.ipc && window.ipc.postMessage) {
+          window.ipc.postMessage('velocity:file-dialog-opening');
+        }
+        break;
+      }
+    }
+  }, { capture: true, passive: true });
+})()"#;
+
+/// Whether an IPC message from an extension's window counts as its own
+/// page reporting a file-dialog click ([`FILE_CLICK_SCRIPT`]) - checked
+/// again here, not just by the exact text: `create_extension_popup_view`'s
+/// own IPC handler already keeps out a message from a page that got onto
+/// this origin some other way, but a late message from a document this
+/// window has since moved on from (another of the same extension's pages,
+/// opened by a link) is still worth telling apart from one of the current
+/// page's own.
+fn is_file_click_signal(body: &str, source_url: &str, current_url: &str) -> bool {
+    body == FILE_CLICK_SIGNAL && source_url == current_url
+}
+
 /// An extension's window that is open (or opening) in a browser window.
 pub(crate) struct ExtensionPopup {
     view: ExtensionPopupView,
@@ -711,6 +754,14 @@ impl BrowserWindow {
             // Its own file dialog is about to take the focus (see
             // `attach_extension_popup_events`): not a reason to close it.
             ViewEvent::FileDialogOpening => open.dialog_open = true,
+            // The same, reported by the page itself this time
+            // (`FILE_CLICK_SCRIPT`) - the only other way a native file
+            // dialog, which takes the focus the same way, can open.
+            ViewEvent::Ipc { source_url, body } => {
+                if is_file_click_signal(&body, &source_url, &open.view.url()) {
+                    open.dialog_open = true;
+                }
+            }
             ViewEvent::CloseRequested => self.close_extension_popup("its page closed it", true),
             ViewEvent::ProcessFailed { kind } => {
                 tracing::warn!(%kind, "the engine process of an extension's window failed");
@@ -774,6 +825,10 @@ impl BrowserWindow {
         let Some(open) = self.extension_popup.as_mut() else {
             return;
         };
+        // Idempotent on the page's side: harmless to ask again on every
+        // measurement, and this keeps it installed across a page that
+        // replaces its own content without a fresh navigation.
+        open.view.eval(FILE_CLICK_SCRIPT);
         let generation = open.sizing.ask(Instant::now());
         let window = self.window.id();
         let events = core.events.clone();
@@ -1145,5 +1200,33 @@ mod tests {
             assert!(!extension_window_permission(kind, true), "{kind}");
             assert!(!extension_window_permission(kind, false), "{kind}");
         }
+    }
+
+    #[test]
+    fn a_file_click_is_only_believed_from_the_page_now_shown() {
+        assert!(is_file_click_signal(
+            FILE_CLICK_SIGNAL,
+            "https://ext/popup.html",
+            "https://ext/popup.html",
+        ));
+        // The wrong text: a page's own click handler could send anything
+        // else over the same channel.
+        assert!(!is_file_click_signal(
+            "something else",
+            "https://ext/popup.html",
+            "https://ext/popup.html",
+        ));
+        // The right text, but from a page the window has since moved on
+        // from - a link to another page of the same extension, say.
+        assert!(!is_file_click_signal(
+            FILE_CLICK_SIGNAL,
+            "https://ext/popup.html",
+            "https://ext/settings.html",
+        ));
+    }
+
+    #[test]
+    fn the_click_script_sends_exactly_the_text_looked_for() {
+        assert!(FILE_CLICK_SCRIPT.contains(FILE_CLICK_SIGNAL));
     }
 }

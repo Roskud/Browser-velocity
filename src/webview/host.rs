@@ -848,6 +848,8 @@ pub fn create_extension_popup_view(
         #[cfg(not(windows))]
         let builder = builder.with_url(url.clone());
         let nav_extension = extension.clone();
+        let ipc_extension = extension.clone();
+        let ipc_sink = sink.clone();
         let builder = builder
             .with_bounds(to_wry_rect(spec.bounds))
             .with_visible(false)
@@ -863,6 +865,20 @@ pub fn create_extension_popup_view(
             // (`win::attach_extension_popup`).
             .with_navigation_handler(move |target: String| {
                 crate::extensions::id::extension_of_url(&target) == Some(nav_extension.as_str())
+            })
+            // The window's only channel to the host: its own page reporting
+            // a click that may open a native file dialog (`FILE_CLICK_SCRIPT`).
+            // Checked here too, not just by `is_file_click_signal` - a page
+            // that got onto this origin some other way still has no say.
+            .with_ipc_handler(move |request: Request<String>| {
+                let source_url = request.uri().to_string();
+                let body = request.into_body();
+                if body.len() <= MAX_MESSAGE_BYTES
+                    && crate::extensions::id::extension_of_url(&source_url)
+                        == Some(ipc_extension.as_str())
+                {
+                    ipc_sink.send(ViewEvent::Ipc { source_url, body });
+                }
             })
             .with_new_window_req_handler(|_url, _features| NewWindowResponse::Deny);
         #[cfg(windows)]
@@ -895,6 +911,12 @@ pub fn create_extension_popup_view(
 }
 
 impl ExtensionPopupView {
+    pub fn eval(&self, script: &str) {
+        if let Err(err) = self.webview.evaluate_script(script) {
+            tracing::debug!(%err, "a script in an extension's window failed");
+        }
+    }
+
     /// Evaluates script and passes the JSON result to `done`. False when the
     /// script could not be handed to the engine (`done` is never called).
     pub fn eval_with_result(&self, script: &str, done: impl Fn(String) + Send + 'static) -> bool {
