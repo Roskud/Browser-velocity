@@ -4,7 +4,7 @@
 use rusqlite::Connection;
 use serde::Serialize;
 
-use super::{add, children, is_allowed_url, Result, BAR_ID, OTHER_ID};
+use super::{add, append, children, is_allowed_url, NewBookmark, Result, BAR_ID, OTHER_ID};
 
 #[derive(Serialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ImportStats {
@@ -151,7 +151,31 @@ pub fn import_html(conn: &Connection, html: &str, parent_id: i64) -> Result<Impo
     // Stack of folder ids; `pending` is the folder a following <DL> opens.
     let mut stack: Vec<i64> = vec![parent_id];
     let mut pending: Option<i64> = None;
+    // Bookmarks seen since the last flush, all for *stack.last() as it was
+    // then: flushed together through append(), which looks at the folder
+    // once rather than once per entry - as add() does - and matters when
+    // thousands are added. Flushed before anything changes which folder
+    // new entries would land in (a new child folder, or the stack itself),
+    // so a flush can never reorder entries relative to the file.
+    let mut pending_bookmarks: Vec<(String, String)> = Vec::new();
     let mut rest = html;
+
+    macro_rules! flush {
+        () => {
+            if !pending_bookmarks.is_empty() {
+                let current = *stack.last().unwrap_or(&parent_id);
+                let entries: Vec<NewBookmark> = pending_bookmarks
+                    .iter()
+                    .map(|(title, url)| NewBookmark {
+                        title: title.as_str(),
+                        url: Some(url.as_str()),
+                    })
+                    .collect();
+                append(conn, current, &entries)?;
+                pending_bookmarks.clear();
+            }
+        };
+    }
 
     while let Some(open) = rest.find('<') {
         rest = &rest[open..];
@@ -171,6 +195,7 @@ pub fn import_html(conn: &Connection, html: &str, parent_id: i64) -> Result<Impo
                     .map(|v| v.eq_ignore_ascii_case("true"))
                     .unwrap_or(false);
                 let current = *stack.last().unwrap_or(&parent_id);
+                flush!();
                 // Top level = directly inside the file's outermost <DL>.
                 pending = Some(if is_toolbar && stack.len() <= 2 && parent_id == OTHER_ID {
                     BAR_ID
@@ -179,9 +204,13 @@ pub fn import_html(conn: &Connection, html: &str, parent_id: i64) -> Result<Impo
                     add(conn, current, &title, None, None)?
                 });
                 rest = &after_tag[end..];
+                if stats.bookmarks + stats.folders >= MAX_ITEMS {
+                    break;
+                }
                 continue;
             }
             "dl" => {
+                flush!();
                 stack.push(
                     pending
                         .take()
@@ -189,6 +218,7 @@ pub fn import_html(conn: &Connection, html: &str, parent_id: i64) -> Result<Impo
                 );
             }
             "/dl" => {
+                flush!();
                 if stack.len() > 1 {
                     stack.pop();
                 }
@@ -198,9 +228,8 @@ pub fn import_html(conn: &Connection, html: &str, parent_id: i64) -> Result<Impo
                 let title = unescape(strip_tags(&after_tag[..end]).trim());
                 match attribute(tag, "href") {
                     Some(url) if is_allowed_url(&url) => {
-                        let current = *stack.last().unwrap_or(&parent_id);
                         let title = if title.is_empty() { url.clone() } else { title };
-                        add(conn, current, &title, Some(&url), None)?;
+                        pending_bookmarks.push((title, url));
                         stats.bookmarks += 1;
                     }
                     _ => stats.skipped += 1,
@@ -215,6 +244,7 @@ pub fn import_html(conn: &Connection, html: &str, parent_id: i64) -> Result<Impo
         }
         rest = after_tag;
     }
+    flush!();
     Ok(stats)
 }
 
@@ -326,6 +356,56 @@ mod tests {
             "took {:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn max_items_is_enforced_for_folders_too() {
+        // A file made almost entirely of folder markup, with few or no
+        // bookmarks, used to never trip MAX_ITEMS at all: only the
+        // bookmark ("a") arm checked it. Nested (rather than flat) so each
+        // new folder's own child_count lookup stays O(1), not O(n).
+        let conn = conn();
+        let mut html = String::from("<DL><p>");
+        for n in 0..50_100 {
+            html.push_str(&format!("<DT><H3>folder{n}</H3>\n<DL><p>\n"));
+        }
+        let started = std::time::Instant::now();
+        let stats = import_html(&conn, &html, crate::bookmarks::OTHER_ID).unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            stats.folders <= 50_000,
+            "MAX_ITEMS did not cap folder-only growth: {}",
+            stats.folders
+        );
+        assert!(stats.folders > 49_000, "too few: {}", stats.folders);
+    }
+
+    #[test]
+    fn several_bookmarks_before_a_sibling_folder_keep_their_order() {
+        // Regression test for batching bookmarks through append(): more
+        // than one pending bookmark must flush in the order they appeared,
+        // and still ahead of the folder that follows them.
+        let conn = conn();
+        let html = r#"<DL><p>
+            <DT><A HREF="https://a.example/">A</A>
+            <DT><A HREF="https://b.example/">B</A>
+            <DT><A HREF="https://c.example/">C</A>
+            <DT><H3>Later</H3>
+            <DL><p></DL><p>
+        </DL><p>"#;
+        import_html(&conn, html, OTHER_ID).unwrap();
+        let tree = tree(&conn).unwrap();
+        let other = tree.iter().find(|n| n.bookmark.id == OTHER_ID).unwrap();
+        let titles: Vec<&str> = other
+            .children
+            .iter()
+            .map(|c| c.bookmark.title.as_str())
+            .collect();
+        assert_eq!(titles, ["A", "B", "C", "Later"]);
     }
 
     #[test]

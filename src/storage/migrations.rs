@@ -24,6 +24,20 @@ pub struct Schema {
     pub migrations: &'static [Migration],
 }
 
+/// Whether `migrations`' versions are contiguous and start at 1. A `const
+/// fn` so each schema's own migrations array (below) can be checked at
+/// compile time, not only when `migrate` happens to run against it.
+const fn migrations_are_contiguous_from_one(migrations: &[Migration]) -> bool {
+    let mut i = 0;
+    while i < migrations.len() {
+        if migrations[i].version as usize != i + 1 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 /// Per-profile database (`profiles/<id>/velocity.db`).
 pub const PROFILE_SCHEMA: Schema = Schema {
     name: "profile",
@@ -293,6 +307,20 @@ CREATE INDEX launches_started ON launches(started_at DESC);
 "#,
 }];
 
+// Caught here, at compile time, rather than only each time `migrate` happens
+// to run against one of these - which is every test and every real
+// start-up, but a `debug_assert!` inside `migrate` itself still compiled to
+// nothing in release regardless, and this project's own [profile.release]
+// does not turn `debug-assertions` on.
+const _: () = assert!(
+    migrations_are_contiguous_from_one(PROFILE_MIGRATIONS),
+    "PROFILE_MIGRATIONS: migration versions must be contiguous and start at 1"
+);
+const _: () = assert!(
+    migrations_are_contiguous_from_one(GLOBAL_MIGRATIONS),
+    "GLOBAL_MIGRATIONS: migration versions must be contiguous and start at 1"
+);
+
 /// Current schema version of a connection.
 pub fn schema_version(conn: &Connection) -> Result<u32> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
@@ -307,12 +335,14 @@ pub fn schema_version(conn: &Connection) -> Result<u32> {
 /// different kind.
 pub fn migrate(conn: &mut Connection, schema: &Schema) -> Result<u32> {
     let migrations = schema.migrations;
-    debug_assert!(
-        migrations
-            .iter()
-            .enumerate()
-            .all(|(i, m)| m.version as usize == i + 1),
-        "migration versions must be contiguous and start at 1"
+    // Not a debug_assert!: this project's release build does not turn
+    // debug-assertions on, so that would never run in the binary users
+    // get. The two schemas above are already checked at compile time; this
+    // is the net for any schema a future caller passes without one.
+    assert!(
+        migrations_are_contiguous_from_one(migrations),
+        "{}: migration versions must be contiguous and start at 1",
+        schema.name
     );
     let latest = migrations.last().map(|m| m.version).unwrap_or(0);
     let current = schema_version(conn)?;
@@ -359,6 +389,47 @@ pub fn migrate(conn: &mut Connection, schema: &Schema) -> Result<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migrations_are_contiguous_from_one_checks_what_it_says() {
+        const fn m(version: u32) -> Migration {
+            Migration {
+                version,
+                name: "x",
+                sql: "",
+            }
+        }
+        assert!(migrations_are_contiguous_from_one(&[]));
+        assert!(migrations_are_contiguous_from_one(&[m(1)]));
+        assert!(migrations_are_contiguous_from_one(&[m(1), m(2), m(3)]));
+        assert!(!migrations_are_contiguous_from_one(&[m(2)]));
+        assert!(!migrations_are_contiguous_from_one(&[m(1), m(3)]));
+        assert!(!migrations_are_contiguous_from_one(&[m(2), m(1)]));
+    }
+
+    #[test]
+    #[should_panic(expected = "migration versions must be contiguous and start at 1")]
+    fn migrate_refuses_a_schema_whose_versions_are_not_contiguous() {
+        const fn m(version: u32) -> Migration {
+            Migration {
+                version,
+                name: "x",
+                sql: "SELECT 1;",
+            }
+        }
+        static BROKEN: &[Migration] = &[m(1), m(3)];
+        let broken = Schema {
+            name: "broken",
+            application_id: 1,
+            migrations: BROKEN,
+        };
+        let mut conn = Connection::open_in_memory().unwrap();
+        // The point of this test: this must panic (a real assert!, not a
+        // debug_assert! that release builds would compile away) rather
+        // than silently run version 3's SQL against a database that never
+        // had version 2 applied.
+        let _ = migrate(&mut conn, &broken);
+    }
 
     #[test]
     fn fresh_database_reaches_latest_version() {
