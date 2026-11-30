@@ -361,6 +361,35 @@ fn attach_accelerators(
     }
 }
 
+/// Reports what the engine's find in page found, whenever it changes.
+fn attach_find(webview: &WebView, sink: ViewSink) -> WinResult<()> {
+    // SAFETY: registering event handlers on a live WebView's find session.
+    unsafe {
+        let find = webview.webview().cast::<ICoreWebView2_28>()?.Find()?;
+        let report = move |find: Option<ICoreWebView2Find>| {
+            let Some(find) = find else { return Ok(()) };
+            let (mut active, mut matches) = (0i32, 0i32);
+            let _ = find.ActiveMatchIndex(&mut active);
+            let _ = find.MatchCount(&mut matches);
+            sink.send(ViewEvent::FindResult {
+                active: u32::try_from(active).unwrap_or(0),
+                matches: u32::try_from(matches).unwrap_or(0),
+            });
+            Ok(())
+        };
+        let on_count = report.clone();
+        let mut token = 0i64;
+        find.add_MatchCountChanged(
+            &FindMatchCountChangedEventHandler::create(Box::new(move |find, _| on_count(find))),
+            &mut token,
+        )?;
+        find.add_ActiveMatchIndexChanged(
+            &FindActiveMatchIndexChangedEventHandler::create(Box::new(move |find, _| report(find))),
+            &mut token,
+        )
+    }
+}
+
 /// Brings a WebView's container window above its siblings.
 pub fn raise(webview: &WebView) {
     // SAFETY: the HWND belongs to the live WebView.
@@ -915,6 +944,8 @@ pub struct ContentExtras {
     permissions: Rc<RefCell<HashMap<u64, PendingPermission>>>,
     menus: Rc<RefCell<HashMap<u64, PendingMenu>>>,
     pub(super) filters: Rc<RequestFilters>,
+    /// The text of the engine's find session in progress, if one is.
+    find_term: RefCell<Option<String>>,
 }
 
 struct PendingPermission {
@@ -937,6 +968,74 @@ pub enum DownloadControl {
 }
 
 impl ContentExtras {
+    /// Finds `text` in the page with the engine's own find (WebView2
+    /// Runtime 1.0.2849 and later): every match highlighted, the next or
+    /// previous one selected, and the count reported (`ViewEvent::
+    /// FindResult`). The same text again moves on to the next match. False
+    /// when the engine has no such find: the caller falls back.
+    pub fn find(&self, webview: &WebView, text: &str, backwards: bool) -> bool {
+        // SAFETY: plain method calls on a live WebView and its find session.
+        let found = unsafe {
+            (|| -> WinResult<()> {
+                let find = webview.webview().cast::<ICoreWebView2_28>()?.Find()?;
+                if self.find_term.borrow().as_deref() == Some(text) {
+                    return if backwards {
+                        find.FindPrevious()
+                    } else {
+                        find.FindNext()
+                    };
+                }
+                let options = webview
+                    .environment()
+                    .cast::<ICoreWebView2Environment15>()?
+                    .CreateFindOptions()?;
+                options.SetFindTerm(&HSTRING::from(text))?;
+                options.SetIsCaseSensitive(false)?;
+                options.SetShouldMatchWord(false)?;
+                options.SetShouldHighlightAllMatches(true)?;
+                // The browser has its own find bar.
+                options.SetSuppressDefaultFindDialog(true)?;
+                find.Start(
+                    &options,
+                    &FindStartCompletedHandler::create(Box::new(|_| Ok(()))),
+                )
+            })()
+        };
+        match found {
+            Ok(()) => {
+                *self.find_term.borrow_mut() = Some(text.to_string());
+                true
+            }
+            Err(_) => {
+                *self.find_term.borrow_mut() = None;
+                false
+            }
+        }
+    }
+
+    /// A new document: whatever find session there was ended with the old
+    /// one, and the next find starts a new one.
+    pub fn find_forget(&self) {
+        self.find_term.borrow_mut().take();
+    }
+
+    /// Ends the engine's find session (its highlights go with it). False
+    /// when there was none to end.
+    pub fn find_stop(&self, webview: &WebView) -> bool {
+        if self.find_term.borrow_mut().take().is_none() {
+            return false;
+        }
+        // SAFETY: plain method calls on a live WebView and its find session.
+        unsafe {
+            webview
+                .webview()
+                .cast::<ICoreWebView2_28>()
+                .and_then(|core| core.Find())
+                .and_then(|find| find.Stop())
+                .is_ok()
+        }
+    }
+
     pub fn control_download(&self, key: u64, action: DownloadControl) -> bool {
         let Some(operation) = self.downloads.borrow().get(&key).cloned() else {
             return false;
@@ -1049,7 +1148,9 @@ pub fn attach_content(
         permissions: Rc::new(RefCell::new(HashMap::new())),
         menus: Rc::new(RefCell::new(HashMap::new())),
         filters: Rc::new(RequestFilters::new(webview)),
+        find_term: RefCell::new(None),
     };
+    log_failure("find", attach_find(webview, sink.clone()));
     // Individual features degrade independently: an older runtime that lacks
     // one interface must not cost the others.
     log_failure("settings", apply_settings(webview, settings));

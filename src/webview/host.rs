@@ -1733,8 +1733,14 @@ impl ContentView {
         super::win::geometry(&self.webview, parent)
     }
 
-    /// Searches the page for `text`, selecting the next (or previous) match.
+    /// Searches the page for `text`, selecting the next (or previous) match:
+    /// with the engine's own find where it has one (all matches highlighted,
+    /// the count reported), otherwise with the page's `window.find`.
     pub fn find(&self, text: &str, backwards: bool) {
+        #[cfg(windows)]
+        if self.win.find(&self.webview, text, backwards) {
+            return;
+        }
         let Ok(literal) = serde_json::to_string(text) else {
             return;
         };
@@ -1744,8 +1750,18 @@ impl ContentView {
         ));
     }
 
-    /// Clears the selection left by `find`.
+    /// A new document started loading: the next find starts afresh.
+    pub fn find_forget(&self) {
+        #[cfg(windows)]
+        self.win.find_forget();
+    }
+
+    /// Clears the selection or the highlights left by `find`.
     pub fn find_stop(&self) {
+        #[cfg(windows)]
+        if self.win.find_stop(&self.webview) {
+            return;
+        }
         self.eval("(function(){try{window.getSelection().removeAllRanges()}catch(e){}})()");
     }
 

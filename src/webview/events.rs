@@ -165,6 +165,12 @@ pub enum ViewEvent {
         /// What was clicked (all of it supplied by the page).
         target: crate::browser::context_menu::ContextTarget,
     },
+    /// What the engine's own find in page found: the number of matches and
+    /// which of them is selected (from 1; 0 for none).
+    FindResult {
+        active: u32,
+        matches: u32,
+    },
     /// The content blocker stopped a request.
     Blocked {
         url: String,

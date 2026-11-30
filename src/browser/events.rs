@@ -170,6 +170,9 @@ impl BrowserWindow {
                 meta.translated = false;
                 meta.translate_busy = false;
                 meta.translate_generation += 1;
+                if let Some(view) = self.views.get(&id) {
+                    view.find_forget();
+                }
                 self.apply_url(core, id, &url);
                 if let Some(tab) = self.strip.get_mut(id) {
                     tab.loading = true;
@@ -460,6 +463,15 @@ impl BrowserWindow {
                     }
                 } else {
                     self.open_page_menu(core, id, request, (x, y), menu);
+                }
+            }
+            ViewEvent::FindResult { active, matches } => {
+                // Only the tab whose page the find bar searches.
+                if is_active && self.find.open {
+                    self.find.matches = matches;
+                    self.find.active = active.min(matches);
+                    self.find.counted = true;
+                    self.mark_dirty();
                 }
             }
             ViewEvent::Blocked { .. } => {

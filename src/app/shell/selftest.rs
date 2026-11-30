@@ -99,6 +99,10 @@ const SURROGATE_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"
 gtag('event', 'checkout', { event_callback: function () { document.title = 'Velocity Surrogate: called'; } });</script>
 <script async src="https://www.googletagmanager.com/gtag/js?id=G-SELFTEST"></script></head><body><p>surrogate</p></body></html>"#;
 
+/// A page with three matches of one word, for the find bar.
+const FIND_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Velocity Find Page</title></head>
+<body><p>needle one</p><p>needle two</p><p>and the third needle</p></body></html>"#;
+
 /// A page to translate: text around bold, code, a repeated text.
 const TRANSLATE_PAGE: &str = r#"<!doctype html><html lang="de"><head><meta charset="utf-8"><title>Velocity Translate Page</title></head>
 <body><p>Hallo <b>Welt</b>, wie geht es?</p><p>Nutze <code>keep()</code> jetzt.</p><p>Hallo</p><p>42</p></body></html>"#;
@@ -385,6 +389,12 @@ fn serve(
             "",
             SURROGATE_PAGE.as_bytes().to_vec(),
         ),
+        "/find-page" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            "",
+            FIND_PAGE.as_bytes().to_vec(),
+        ),
         "/translate-page" => (
             "200 OK",
             "text/html; charset=utf-8",
@@ -476,6 +486,9 @@ pub struct SelfTest {
     /// one of its scripts.
     translate_phase: u8,
     translate_answer: Arc<std::sync::Mutex<Option<String>>>,
+    /// Progress of the find step, and the selected match it saw first.
+    find_phase: u8,
+    find_first: u32,
     /// The tab of the stand-in script step.
     surrogate_tab: Option<TabId>,
     /// Progress of the language step, and the language the toolbar was in
@@ -774,6 +787,11 @@ impl SelfTest {
                     run: step_zoom,
                 },
                 Step {
+                    name: "find_in_page_counts_matches",
+                    timeout: second(20),
+                    run: step_find,
+                },
+                Step {
                     name: "page_is_translated_in_place",
                     timeout: second(20),
                     run: step_translate,
@@ -877,6 +895,8 @@ impl SelfTest {
             translate_phase: 0,
             translate_answer: Arc::new(std::sync::Mutex::new(None)),
             surrogate_tab: None,
+            find_phase: 0,
+            find_first: 0,
             language_phase: 0,
             language_initial: String::new(),
             error_phase: 0,
@@ -3732,6 +3752,65 @@ fn step_zoom(_test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         Poll::Pass("zoom in and reset".into())
     } else {
         Poll::Fail(format!("zoom is {zoom} after reset"))
+    }
+}
+
+/// The find bar finds with the engine's own find: the number of matches
+/// and which one is selected come back, and "next" moves on.
+fn step_find(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    if !cfg!(windows) {
+        return Poll::Skip("the engine's find is WebView2's".into());
+    }
+    let url = test.server.url("/find-page");
+    let Some(id) = test.first_tab else {
+        return Poll::Fail("no tab".into());
+    };
+    let core = &mut app.core;
+    let Some(win) = app.windows.values_mut().next() else {
+        return Poll::Fail("no window".into());
+    };
+    if first {
+        test.find_phase = 0;
+        win.activate_tab(core, id);
+        win.navigate_display(core, id, &url, true, false);
+        return Poll::Pending;
+    }
+    let loaded = win
+        .strip
+        .get(id)
+        .is_some_and(|tab| !tab.loading && tab.url == url && tab.title == "Velocity Find Page");
+    if !loaded {
+        return Poll::Pending;
+    }
+    test.progress = Some(format!(
+        "phase {}: counted {}, {} of {}",
+        test.find_phase, win.find.counted, win.find.active, win.find.matches
+    ));
+    match test.find_phase {
+        0 => {
+            win.open_find();
+            win.find_in_page("needle", false);
+            test.find_phase = 1;
+            Poll::Pending
+        }
+        1 if win.find.counted && win.find.matches == 3 && win.find.active > 0 => {
+            test.find_first = win.find.active;
+            win.find_in_page("needle", false);
+            test.find_phase = 2;
+            Poll::Pending
+        }
+        2 if win.find.counted && win.find.active != test.find_first => {
+            let (first, next) = (test.find_first, win.find.active);
+            win.close_find();
+            if (1..=3).contains(&next) {
+                Poll::Pass(format!(
+                    "3 matches; selected {first}, then {next} after \"next\""
+                ))
+            } else {
+                Poll::Fail(format!("selected {first}, then {next}: not a match of 3"))
+            }
+        }
+        _ => Poll::Pending,
     }
 }
 
