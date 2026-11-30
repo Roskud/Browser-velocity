@@ -101,9 +101,11 @@ impl FilterShared {
         let Ok(sites) = self.sites_off.read() else {
             return true;
         };
+        // As with the filter's own lookups: a suffix longer than any host
+        // (and so than any entry) is skipped, not hashed.
         let mut candidate = page_host;
         loop {
-            if sites.contains(candidate) {
+            if candidate.len() <= 253 && sites.contains(candidate) {
                 return false;
             }
             match candidate.split_once('.') {
