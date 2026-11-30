@@ -16,7 +16,8 @@ const clone = (value) => JSON.parse(JSON.stringify(value));
 
 /**
  * The host does not answer `cmds` until the test says so:
- * `window.__answer(index, data)` answers the index-th held call.
+ * `window.__answer(index, data)` answers the index-th held call, and
+ * `window.__refuse(index, error)` answers it with an error.
  */
 async function holdAnswers(page, cmds) {
   await page.addInitScript((cmds) => {
@@ -32,6 +33,10 @@ async function holdAnswers(page, cmds) {
     window.__answer = (index, data) => {
       const message = window.__held[index];
       window["__vb_" + message.t]({ id: message.id, ok: true, data });
+    };
+    window.__refuse = (index, error) => {
+      const message = window.__held[index];
+      window["__vb_" + message.t]({ id: message.id, ok: false, error });
     };
   }, cmds);
 }
@@ -779,6 +784,206 @@ test("an unpacked extension is read from its folder only when ticked, and instal
   await expect.poll(() => last(page, "extensions.install_many")).toEqual({ offers: [{ ticket: folderOffer.ticket, enabled: true, pinned: false }] });
   await expect(page.locator('[data-report="import"]')).toContainText("Расширения из Google Chrome: установлено 1 из 1.");
   expect(errors).toEqual([]);
+});
+
+test("an unpacked extension ticked from the keyboard keeps the focus while its folder is read, and a read that failed can be tried again", async ({ page }) => {
+  const folderOffer = { ...clone(extensionOffer), id: "pponmlkjihgfedcbaponmlkjihgfedcb", name: "My extension", ticket: "f01de4f01de4f01de4f01de4f01de4ff", verified: false, origin: "folder", source: "" };
+  const errors = collectErrors(page);
+  await installMockHost(page, {
+    "extensions.take_import": { browser: "Google Chrome", items: [BATCH.items[4]] },
+    "extensions.install_many": { ...clone(extensionList), installed: [{ ticket: folderOffer.ticket, id: folderOffer.id, replaced: false }], failed: [] },
+  });
+  await holdAnswers(page, ["extensions.import_folder"]);
+  await page.goto("/pages/extensions.html?theme=dark&lang=en");
+  const dialog = page.locator(".dialog");
+  const box = dialog.locator(".ext-import-item input");
+  await expect(box).toBeVisible();
+  await box.focus();
+  await page.keyboard.press("Space");
+  await expect.poll(() => count(page, "extensions.import_folder")).toBe(1);
+  // While the folder is read the box is busy, not disabled: a disabled box
+  // would lose the focus to the page.
+  await expect(dialog.locator(".ext-import-item .ext-progress")).toContainText("Reading the folder…");
+  await expect(box).toBeEnabled();
+  await expect(box).toHaveAttribute("aria-busy", "true");
+  await expect(box).toBeFocused();
+  // The read fails (the folder was moved meanwhile, say): the box is not
+  // ticked, says why, and is still there to be ticked again.
+  await page.evaluate(() => window.__refuse(0, { code: "extension_folder_missing", message: "the folder of the extension is not there any more" }));
+  await expect(dialog.locator(".ext-import-item .notice.danger")).toHaveText("The extension's folder was not found: it was moved or deleted.");
+  await expect(box).not.toBeChecked();
+  await expect(box).toBeEnabled();
+  await expect(box).not.toHaveAttribute("aria-busy", "true");
+  await expect(box).toBeFocused();
+  await expect(dialog.locator('[data-action="install-chosen"]')).toBeDisabled();
+  // Ticked again, it is read again.
+  await page.keyboard.press("Space");
+  await expect.poll(() => count(page, "extensions.import_folder")).toBe(2);
+  await expect(box).toBeFocused();
+  await page.evaluate((offer) => window.__answer(1, offer), folderOffer);
+  await expect(dialog.locator(".ext-import-item .ext-badge")).toHaveText("unsigned");
+  await expect(box).toBeChecked();
+  await expect(box).toBeEnabled();
+  await expect(box).not.toHaveAttribute("aria-busy", "true");
+  await expect(box).toBeFocused();
+  // The keyboard goes on from the box, not from the top of the dialog.
+  await page.keyboard.press("Tab");
+  await expect(dialog.getByRole("button", { name: "Cancel" })).toBeFocused();
+  await dialog.locator('[data-action="install-chosen"]').click();
+  await expect.poll(() => last(page, "extensions.install_many")).toEqual({ offers: [{ ticket: folderOffer.ticket, enabled: true, pinned: false }] });
+  expect(errors.filter((error) => !/extensions\.import_folder/.test(error))).toEqual([]);
+});
+
+test("an unpacked extension unticked while its folder is read stays unticked, and one that cannot be installed keeps the focus", async ({ page }) => {
+  const folderOffer = { ...clone(extensionOffer), id: "pponmlkjihgfedcbaponmlkjihgfedcb", name: "My extension", ticket: "f01de4f01de4f01de4f01de4f01de4ff", verified: false, origin: "folder", source: "" };
+  const blocked = { ...clone(folderOffer), id: "qqonmlkjihgfedcbaponmlkjihgfedcb", name: "My proxy", ticket: "b10cb10cb10cb10cb10cb10cb10cb10c" };
+  blocked.assessment.blockers = ["proxy_permission"];
+  const errors = collectErrors(page);
+  await installMockHost(page, {
+    "extensions.take_import": {
+      browser: "Google Chrome",
+      items: [BATCH.items[4], { id: "bcdefghijklmnopabcdefghijklmnopa", name: "my-proxy", version: "", store: "unpacked", enabled: true, pinned: false }],
+    },
+  });
+  await holdAnswers(page, ["extensions.import_folder"]);
+  await page.goto("/pages/extensions.html?theme=dark&lang=en");
+  const dialog = page.locator(".dialog");
+  const box = dialog.locator('.ext-import-item[data-id="abcdefghijklmnopabcdefghijklmnop"] input');
+  await expect(box).toBeVisible();
+  await box.focus();
+  await page.keyboard.press("Space");
+  await expect.poll(() => count(page, "extensions.import_folder")).toBe(1);
+  // The user changes their mind while it is read: that is what counts.
+  await page.keyboard.press("Space");
+  await expect(box).not.toBeChecked();
+  await expect(box).toBeFocused();
+  await page.evaluate((offer) => window.__answer(0, offer), folderOffer);
+  await expect(dialog.locator('.ext-import-item[data-id="abcdefghijklmnopabcdefghijklmnop"] .ext-badge')).toHaveText("unsigned");
+  await expect(box).not.toBeChecked();
+  await expect(box).not.toHaveAttribute("aria-busy", "true");
+  await expect(dialog.locator('[data-action="install-chosen"]')).toBeDisabled();
+  // Read once: ticking it now needs no second read.
+  await page.keyboard.press("Space");
+  await expect(box).toBeChecked();
+  await expect(dialog.locator('[data-action="install-chosen"]')).toBeEnabled();
+  expect(await count(page, "extensions.import_folder")).toBe(1);
+
+  // One that turns out to be something Velocity does not install: unticked
+  // for good, says why, and the focus stays where the user is.
+  const other = dialog.locator('.ext-import-item[data-id="bcdefghijklmnopabcdefghijklmnopa"] input');
+  await other.focus();
+  await page.keyboard.press("Space");
+  await expect.poll(() => count(page, "extensions.import_folder")).toBe(2);
+  await page.evaluate((offer) => window.__answer(1, offer), blocked);
+  await expect(dialog.locator('.ext-import-item[data-id="bcdefghijklmnopabcdefghijklmnopa"] .ext-access li.blocker')).toContainText("proxy");
+  await expect(other).not.toBeChecked();
+  await expect(other).toHaveAttribute("aria-disabled", "true");
+  await expect(other).toBeFocused();
+  await page.keyboard.press("Space");
+  await expect(other).not.toBeChecked();
+  expect(await count(page, "extensions.import_folder")).toBe(2);
+  // Only the one that can be installed is.
+  await dialog.locator('[data-action="install-chosen"]').click();
+  await expect.poll(() => count(page, "extensions.install_many")).toBe(1);
+  expect(await last(page, "extensions.install_many")).toEqual({ offers: [{ ticket: folderOffer.ticket, enabled: true, pinned: false }] });
+  expect(await last(page, "extensions.discard")).toEqual({ ticket: blocked.ticket });
+  expect(errors).toEqual([]);
+});
+
+test("a folder still being read when the review is closed is let go of once it is read", async ({ page }) => {
+  const folderOffer = { ...clone(extensionOffer), id: "pponmlkjihgfedcbaponmlkjihgfedcb", name: "My extension", ticket: "f01de4f01de4f01de4f01de4f01de4ff", verified: false, origin: "folder", source: "" };
+  const errors = collectErrors(page);
+  await installMockHost(page, { "extensions.take_import": { browser: "Google Chrome", items: [BATCH.items[4]] } });
+  await holdAnswers(page, ["extensions.import_folder"]);
+  await page.goto("/pages/extensions.html?theme=dark&lang=en");
+  const box = page.locator(".dialog .ext-import-item input");
+  await box.check();
+  await expect.poll(() => count(page, "extensions.import_folder")).toBe(1);
+  // While it is read, the install button waits too.
+  await expect(page.locator('.dialog [data-action="install-chosen"]')).toBeDisabled();
+  await page.keyboard.press("Escape");
+  await expect(page.locator(".dialog")).toHaveCount(0);
+  await expect(page.locator('[data-report="import"]')).toContainText("The extensions from Google Chrome were not installed.");
+  expect(await count(page, "extensions.discard")).toBe(0);
+  await page.evaluate((offer) => window.__answer(0, offer), folderOffer);
+  await expect.poll(() => last(page, "extensions.discard")).toEqual({ ticket: folderOffer.ticket });
+  expect(await count(page, "extensions.install_many")).toBe(0);
+  expect(errors).toEqual([]);
+});
+
+test("an extension Velocity already has stays on or off as it is in Velocity, and the review and the report say so", async ({ page }) => {
+  // Velocity has Bitwarden turned on, and uBlock Origin turned off; Microsoft
+  // Edge has them the other way round. A third one Velocity does not have.
+  const list = clone(extensionList);
+  const velocity = (id, name, version, enabled) => ({ ...clone(extensionList.extensions[0]), id, name, version, enabled, pinned: enabled });
+  list.extensions = [
+    velocity("nngceckbapebfimnlniiiahkandclblb", "Bitwarden", "2026.9.0", true),
+    velocity("odfafepnkmbhccpbejgmiehpchacaeak", "uBlock Origin", "1.60.0", false),
+  ];
+  const batch = {
+    browser: "Microsoft Edge",
+    items: [
+      { ...BATCH.items[0], enabled: true, pinned: true },
+      { ...BATCH.items[1], enabled: false, pinned: false },
+      { id: "eimadpbcbfnmbkopoojfekhnkhdbieeh", name: "Dark Reader", version: "4.9.135", store: "chrome_web_store", enabled: false, pinned: false },
+    ],
+  };
+  const offers = batchOffers();
+  offers.nngceckbapebfimnlniiiahkandclblb.replaces = { version: "2026.9.0", enabled: true };
+  offers.odfafepnkmbhccpbejgmiehpchacaeak.replaces = { version: "1.60.0", enabled: false };
+  offers.eimadpbcbfnmbkopoojfekhnkhdbieeh = { ...clone(extensionOffer), ticket: "eimadpbcbfnmbkop0000000000000000" };
+  // The host keeps what the user chose in Velocity for the ones it has.
+  const after = clone(list);
+  after.extensions.push({ ...velocity("eimadpbcbfnmbkopoojfekhnkhdbieeh", "Dark Reader", "4.9.135", false), pinned: false });
+  const answer = {
+    ...after,
+    installed: [
+      { ticket: "odfafepnkmbhccpb0000000000000000", id: "odfafepnkmbhccpbejgmiehpchacaeak", replaced: true },
+      { ticket: "nngceckbapebfimn0000000000000000", id: "nngceckbapebfimnlniiiahkandclblb", replaced: true },
+      { ticket: "eimadpbcbfnmbkop0000000000000000", id: "eimadpbcbfnmbkopoojfekhnkhdbieeh", replaced: false },
+    ],
+    failed: [],
+  };
+  const errors = collectErrors(page);
+  await installMockHost(page, { "extensions.list": list, "extensions.take_import": batch, "extensions.install_many": answer });
+  await fetchById(page, offers);
+  await page.goto("/pages/extensions.html?theme=dark&lang=en");
+  const dialog = page.locator(".dialog");
+  await expect(dialog.locator(".ext-import-item")).toHaveCount(3);
+  const item = (id) => dialog.locator(`.ext-import-item[data-id="${id}"]`);
+  const bitwarden = item("nngceckbapebfimnlniiiahkandclblb");
+  await expect(bitwarden).toContainText("Version 2026.9.0 is installed — it will be replaced.");
+  await expect(bitwarden).toContainText("Already installed in Velocity and turned on — it stays on.");
+  await expect(bitwarden).not.toContainText("it will be installed turned off");
+  const ublock = item("odfafepnkmbhccpbejgmiehpchacaeak");
+  await expect(ublock).toContainText("Already installed in Velocity and turned off — it stays off.");
+  // One Velocity does not have starts as it was in Edge.
+  await expect(item("eimadpbcbfnmbkopoojfekhnkhdbieeh")).toContainText("Off in Microsoft Edge — it will be installed turned off.");
+  await expect(item("eimadpbcbfnmbkopoojfekhnkhdbieeh")).not.toContainText("Already installed");
+  await dialog.locator('[data-action="install-chosen"]').click();
+  await expect.poll(() => count(page, "extensions.install_many")).toBe(1);
+  const report = page.locator('[data-report="import"]');
+  await expect(report.locator("b")).toHaveText("Extensions from Microsoft Edge: 3 of 3 installed.");
+  await expect(report.locator("div")).toHaveText([
+    "Installed turned off, as they were in Microsoft Edge: Dark Reader.",
+    "Already installed, so left on or off as they were in Velocity: uBlock Origin, Bitwarden.",
+  ]);
+  // And the list shows them so.
+  await expect(page.locator('.ext-card[data-id="nngceckbapebfimnlniiiahkandclblb"]')).not.toHaveClass(/\boff\b/);
+  await expect(page.locator('.ext-card[data-id="odfafepnkmbhccpbejgmiehpchacaeak"]')).toHaveClass(/\boff\b/);
+
+  // The same in Russian, the browser's own language.
+  await page.goto("/pages/extensions.html?theme=dark&lang=ru");
+  await expect(dialog.locator(".ext-import-item")).toHaveCount(3);
+  await expect(item("nngceckbapebfimnlniiiahkandclblb")).toContainText("Уже установлено в Velocity и включено — останется включённым.");
+  await expect(item("odfafepnkmbhccpbejgmiehpchacaeak")).toContainText("Уже установлено в Velocity и выключено — останется выключенным.");
+  await expect(item("eimadpbcbfnmbkopoojfekhnkhdbieeh")).toContainText("Выключено в Microsoft Edge — будет установлено выключенным.");
+  await dialog.locator('[data-action="install-chosen"]').click();
+  await expect(report.locator("div")).toHaveText([
+    "Установлены выключенными, как были в Microsoft Edge: Dark Reader.",
+    "Уже были установлены и остались включёнными или выключенными, как в Velocity: uBlock Origin, Bitwarden.",
+  ]);
+  expect(errors.filter((error) => !/extensions\.fetch/.test(error))).toEqual([]);
 });
 
 test("a folder that is gone says so, and nothing is installed from it", async ({ page }) => {

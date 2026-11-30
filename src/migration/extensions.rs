@@ -32,7 +32,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    fs,
+    fs, io,
     path::{Component, Path, PathBuf},
 };
 
@@ -494,10 +494,13 @@ fn shown_name(manifest: &Manifest, files_dir: Option<&Path>, languages: &[&str])
     (!name.is_empty()).then_some(name)
 }
 
-/// The folder of an unpacked extension as its entry names it, if it is a
-/// folder on a disk of this computer: absolute, with no step up, and on
-/// Windows on a drive - never a share of another computer, which reading
-/// would make this one connect to.
+/// The folder of an unpacked extension as its entry names it, if its path
+/// is one of a folder on a disk of this computer: absolute, with no step up,
+/// and on Windows on a drive - never a share of another computer, which
+/// reading would make this one connect to. Nothing is opened here: that the
+/// drive is not a network drive, and that no link on the way leads off this
+/// computer, is checked when the folder is about to be read
+/// ([`stays_on_this_computer`]).
 fn local_folder(path: &str) -> Option<PathBuf> {
     if path.is_empty() || path.len() > 1024 || path.chars().any(char::is_control) {
         return None;
@@ -519,6 +522,153 @@ fn local_folder(path: &str) -> Option<PathBuf> {
         }
     }
     Some(folder)
+}
+
+/// How many links on the way to a folder are looked through before it is
+/// given up on (links that lead round in a circle, say).
+const MAX_LINKS: usize = 16;
+
+/// Why a path in the folder of an unpacked extension is not read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotRead {
+    /// It is not on a disk of this computer: it is on a share or a network
+    /// drive, or a link on the way leads to one.
+    Elsewhere,
+    /// Something on the way to it could not be looked at, or links lead
+    /// round in a circle: where it leads is not known, and it is not
+    /// followed.
+    Unknown,
+}
+
+/// Does `path` - in an unpacked extension's folder, about to be read - stay
+/// on this computer? Asked before anything there is opened. On Windows its
+/// drive must be a disk of this computer, not a drive mapped to a network
+/// folder, and no link on the way - a symbolic link or a junction, at the
+/// folder or above it - may lead anywhere but such a drive. A link's target
+/// is read where the link is, never followed: following one to a network
+/// folder would make Windows connect there by itself, bypassing the proxy
+/// and with the user's credentials (as a `file:` address of a share would,
+/// see `navigation::is_local_file_url`). Other reparse points (OneDrive's
+/// files, say) are not links: they stay on their own drive. A path to
+/// nothing stays on this computer too - reading it finds it missing.
+pub fn stays_on_this_computer(path: &Path) -> Result<(), NotRead> {
+    stays_local(path, &drive_is_local)
+}
+
+/// [`stays_on_this_computer`], with what is local up to `starts_local`: it
+/// is asked about the path as written, and about each path a link leads to,
+/// before anything of it is opened.
+fn stays_local(path: &Path, starts_local: &dyn Fn(&Path) -> bool) -> Result<(), NotRead> {
+    let mut path = plain(path);
+    let mut links = 0;
+    'path: loop {
+        if !starts_local(&path) {
+            return Err(NotRead::Elsewhere);
+        }
+        let parts: Vec<Component<'_>> = path.components().collect();
+        let Some((mut at, first)) = start_of(&parts) else {
+            return Err(NotRead::Elsewhere);
+        };
+        for (index, part) in parts.iter().enumerate().skip(first) {
+            let Component::Normal(name) = part else {
+                // A plain path has no steps; whatever else is there is not
+                // followed.
+                return Err(NotRead::Unknown);
+            };
+            at.push(name);
+            let kind = match fs::symlink_metadata(&at) {
+                Ok(metadata) => metadata.file_type(),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(_) => return Err(NotRead::Unknown),
+            };
+            if !kind.is_symlink() {
+                continue;
+            }
+            links += 1;
+            if links > MAX_LINKS {
+                return Err(NotRead::Unknown);
+            }
+            let Ok(target) = fs::read_link(&at) else {
+                return Err(NotRead::Unknown);
+            };
+            // A relative target is read from the folder the link is in, as
+            // Windows reads it; the rest of the path goes on from the target.
+            let mut next = at.parent().map(Path::to_path_buf).unwrap_or_default();
+            next.push(target);
+            next.extend(&parts[index + 1..]);
+            path = plain(&next);
+            continue 'path;
+        }
+        return Ok(());
+    }
+}
+
+/// `path` without `.`, and with each `..` taking away the name before it -
+/// the way Windows reads the target of a link.
+fn plain(path: &Path) -> PathBuf {
+    let mut plain = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                plain.pop();
+            }
+            other => plain.push(other),
+        }
+    }
+    plain
+}
+
+/// Where a path begins - on Windows a drive (`C:\`), elsewhere the root - and
+/// the index of its first name; None for anything else (a share, a device).
+#[cfg(windows)]
+fn start_of(parts: &[Component<'_>]) -> Option<(PathBuf, usize)> {
+    use std::path::Prefix::{Disk, VerbatimDisk};
+    match parts {
+        [Component::Prefix(prefix), Component::RootDir, ..]
+            if matches!(prefix.kind(), Disk(_) | VerbatimDisk(_)) =>
+        {
+            let mut start = PathBuf::from(prefix.as_os_str());
+            start.push(Component::RootDir);
+            Some((start, 2))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(not(windows))]
+fn start_of(parts: &[Component<'_>]) -> Option<(PathBuf, usize)> {
+    match parts {
+        [Component::RootDir, ..] => Some((PathBuf::from("/"), 1)),
+        _ => None,
+    }
+}
+
+/// Is the drive `path` is on a disk of this computer? Windows says what kind
+/// of drive a letter is without going to it.
+#[cfg(windows)]
+fn drive_is_local(path: &Path) -> bool {
+    use std::path::Prefix::{Disk, VerbatimDisk};
+    use windows::{core::HSTRING, Win32::Storage::FileSystem::GetDriveTypeW};
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return false;
+    };
+    let (Disk(letter) | VerbatimDisk(letter)) = prefix.kind() else {
+        return false;
+    };
+    let root = HSTRING::from(format!("{}:\\", char::from(letter)));
+    // SAFETY: a plain query, given a valid string that ends in NUL.
+    let kind = unsafe { GetDriveTypeW(&root) };
+    // DRIVE_REMOVABLE, DRIVE_FIXED, DRIVE_CDROM and DRIVE_RAMDISK are this
+    // computer's. DRIVE_REMOTE is not, nor is a drive that is not there
+    // (DRIVE_NO_ROOT_DIR) or one Windows does not know (DRIVE_UNKNOWN).
+    matches!(kind, 2 | 3 | 5 | 6)
+}
+
+/// There are no drives to tell apart.
+#[cfg(not(windows))]
+fn drive_is_local(_: &Path) -> bool {
+    true
 }
 
 /// The extensions read from each listed profile, and the ones handed over
@@ -685,6 +835,121 @@ mod tests {
             );
             assert_eq!(local_folder("/home/me/../root"), None);
             assert_eq!(local_folder("/home/me/dev\next"), None);
+        }
+    }
+
+    /// The way to an unpacked extension's folder is looked at link by link
+    /// before anything is read: a link that leads off this computer - here,
+    /// anywhere under `away` - is not followed, at the folder or above it,
+    /// directly or by way of another link.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_is_read_only_if_no_link_on_the_way_leads_off_this_computer() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let (here, away) = (base.join("here"), base.join("away"));
+        fs::create_dir_all(here.join("dev/ext")).unwrap();
+        fs::create_dir_all(away.join("share/ext")).unwrap();
+        let asked = std::cell::RefCell::new(Vec::new());
+        let local = |path: &Path| {
+            asked.borrow_mut().push(path.to_path_buf());
+            !path.starts_with(&away)
+        };
+        let stays = |path: &Path| stays_local(path, &local);
+        assert_eq!(stays(&here.join("dev/ext/manifest.json")), Ok(()));
+        // A folder that is not there: nothing is connected to for it.
+        assert_eq!(stays(&here.join("gone/ext")), Ok(()));
+        // Links to another folder here, by an absolute or a relative target.
+        symlink(here.join("dev"), here.join("absolute")).unwrap();
+        symlink("dev", here.join("relative")).unwrap();
+        symlink("../here/./dev", here.join("roundabout")).unwrap();
+        for through in ["absolute", "relative", "roundabout"] {
+            assert_eq!(
+                stays(&here.join(through).join("ext/manifest.json")),
+                Ok(()),
+                "{through}"
+            );
+        }
+        // Links that lead away.
+        symlink(away.join("share"), here.join("mapped")).unwrap();
+        symlink("mapped", here.join("again")).unwrap();
+        symlink(away.join("share/ext"), here.join("dev/linked")).unwrap();
+        fs::create_dir_all(here.join("own")).unwrap();
+        symlink(
+            away.join("share/ext/manifest.json"),
+            here.join("own/manifest.json"),
+        )
+        .unwrap();
+        for refused in [
+            "mapped/ext/manifest.json",
+            "again/ext/manifest.json",
+            "dev/linked/manifest.json",
+            "dev/linked",
+            "own/manifest.json",
+        ] {
+            asked.borrow_mut().clear();
+            assert_eq!(
+                stays(&here.join(refused)),
+                Err(NotRead::Elsewhere),
+                "{refused}"
+            );
+            // What it leads to was asked about - and given up on - before
+            // anything of it was opened.
+            let last = asked.borrow().last().cloned().unwrap();
+            assert!(last.starts_with(&away), "{refused}: {last:?}");
+        }
+        // Links that go round in a circle are given up on.
+        symlink(here.join("loop-b"), here.join("loop-a")).unwrap();
+        symlink(here.join("loop-a"), here.join("loop-b")).unwrap();
+        assert_eq!(stays(&here.join("loop-a/ext")), Err(NotRead::Unknown));
+        // Where it starts counts too (on Windows: a drive mapped to a
+        // network folder).
+        assert_eq!(stays(&away.join("share/ext")), Err(NotRead::Elsewhere));
+        assert_eq!(stays(Path::new("relative/ext")), Err(NotRead::Elsewhere));
+        // Steps are read as Windows reads a link's target.
+        assert_eq!(plain(Path::new("/a/./b/../c")), PathBuf::from("/a/c"));
+        assert_eq!(plain(Path::new("/../a")), PathBuf::from("/a"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn on_windows_a_folder_on_a_share_or_behind_a_link_to_one_is_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        // On a drive of this computer.
+        assert_eq!(
+            stays_on_this_computer(&dir.path().join("ext").join("manifest.json")),
+            Ok(())
+        );
+        assert!(drive_is_local(Path::new("C:\\")));
+        // Shares and devices are not drives.
+        for path in [
+            "\\\\server\\share\\ext",
+            "\\\\?\\UNC\\server\\share\\ext",
+            "\\\\.\\pipe\\ext",
+            "\\\\?\\Volume{00000000-0000-0000-0000-000000000000}\\ext",
+        ] {
+            assert_eq!(
+                stays_on_this_computer(Path::new(path)),
+                Err(NotRead::Elsewhere),
+                "{path}"
+            );
+        }
+        // A link to a share, at the folder or above it: its target is read,
+        // not followed. Making one takes a right (developer mode, or an
+        // administrator); without it, there is no link to look at.
+        let link = dir.path().join("linked");
+        match std::os::windows::fs::symlink_dir("\\\\server.invalid\\share\\ext", &link) {
+            Ok(()) => {
+                for path in [link.clone(), link.join("manifest.json")] {
+                    assert_eq!(
+                        stays_on_this_computer(&path),
+                        Err(NotRead::Elsewhere),
+                        "{path:?}"
+                    );
+                }
+            }
+            Err(err) => eprintln!("no symbolic link could be made ({err})"),
         }
     }
 

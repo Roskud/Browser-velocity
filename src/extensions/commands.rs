@@ -13,10 +13,11 @@
 //! another, so several can wait for one review - the extensions of another
 //! browser, fetched one at a time, say.
 //!
-//! Reading a package and writing its files can take a second or more: both
-//! run on threads of their own, never on the window's thread, the network
-//! runtime's (which relays the connections of proxied tabs) or the
-//! database's.
+//! Reading a package, writing its files and deleting them can take a second
+//! or more: each runs on a thread of its own, never on the window's thread,
+//! the network runtime's (which relays the connections of proxied tabs) or
+//! the database's. An install and a removal never run in the middle of each
+//! other: whichever was asked for second waits (see `store::install_with`).
 //!
 //! The page never names a file or a directory of this computer, and is
 //! never told one. The extensions of another browser come from settings
@@ -171,6 +172,26 @@ impl Reader {
     /// is now, unsigned, under an identifier of the browser's making - and
     /// offers it to the user.
     fn read_folder(self, folder: PathBuf, responder: Responder) {
+        use crate::migration::extensions::{stays_on_this_computer, NotRead};
+        // Nothing of it is opened before the way to it - and to its
+        // manifest, the first of its files opened - is known to stay on
+        // this computer: a folder on the network would make Windows
+        // connect there by itself.
+        match stays_on_this_computer(&folder.join("manifest.json")) {
+            Ok(()) => {}
+            Err(NotRead::Elsewhere) => {
+                return responder.send(Err(error(
+                    "extension_folder_not_local",
+                    "the folder of the extension is not on a disk of this computer",
+                )))
+            }
+            Err(NotRead::Unknown) => {
+                return responder.send(Err(error(
+                    "extension_unreadable",
+                    "the way to the folder of the extension could not be looked at",
+                )))
+            }
+        }
         if !folder.is_dir() {
             return responder.send(Err(error(
                 "extension_folder_missing",
@@ -236,6 +257,12 @@ fn read_on_own_thread(
 /// An offer the user said yes to, and how it starts if it is new.
 type Chosen = (String, Pending, NewState);
 
+/// What came of an offer, by its ticket: the extension installed, and
+/// whether it took the place of an installed version - which keeps what
+/// the user chose for it in Velocity, whatever the offer asked (see
+/// [`store::record`]).
+type Outcome = (String, Result<(Installed, bool), StoreError>);
+
 /// How an install is answered: one offer (an error if it failed), or a
 /// batch (what was installed and what failed, by ticket - those whose offer
 /// was gone already among them).
@@ -278,41 +305,32 @@ fn install_on_own_thread(
 
 /// Installs each offer in turn, where the caller is (see
 /// [`install_on_own_thread`]); one that fails does not stop the others.
-fn write_and_record(
-    root: &Path,
-    db: &Db,
-    chosen: Vec<Chosen>,
-) -> Vec<(String, Result<Installed, StoreError>)> {
-    // One install at a time, as when installs ran on the database's thread:
-    // the files of two are not written side by side, and each one is
-    // recorded and its replaced version removed before the next begins.
-    static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _one_at_a_time = WRITING
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+/// One install at a time, as when installs ran on the database's thread:
+/// each is written, recorded and rid of its replaced version before the
+/// next begins, and a removal waits for the one under way (see
+/// `store::install_with`).
+fn write_and_record(root: &Path, db: &Db, chosen: Vec<Chosen>) -> Vec<Outcome> {
     chosen
         .into_iter()
         .map(|(ticket, pending, state)| {
+            let mut replaced = false;
             let installed =
                 store::install_with(root, &pending.package, pending.source, state, |staged| {
-                    db.call(move |conn| Ok(store::record(conn, &staged)))?
+                    let recorded = db.call(move |conn| Ok(store::record(conn, &staged)))??;
+                    replaced = recorded.replaced.is_some();
+                    Ok(recorded)
                 });
-            (ticket, installed)
+            (ticket, installed.map(|installed| (installed, replaced)))
         })
         .collect()
 }
 
 /// Answers an install: with the list, once the engines were told.
-fn answer_install(
-    app: &mut App,
-    responder: Responder,
-    outcomes: Vec<(String, Result<Installed, StoreError>)>,
-    answer: Answer,
-) {
+fn answer_install(app: &mut App, responder: Responder, outcomes: Vec<Outcome>, answer: Answer) {
     let gone = match answer {
         Answer::One => {
             return match outcomes.into_iter().next() {
-                Some((_, Ok(installed))) => {
+                Some((_, Ok((installed, _)))) => {
                     reply_with_list(app, responder, json!({ "installed": installed.id }))
                 }
                 Some((_, Err(err))) => responder.send(Err(store_error(err))),
@@ -328,7 +346,10 @@ fn answer_install(
         .collect();
     for (ticket, outcome) in outcomes {
         match outcome {
-            Ok(extension) => installed.push(json!({ "ticket": ticket, "id": extension.id })),
+            // `replaced`: it was installed already, and is on or off as it
+            // was in Velocity - not as the offer asked.
+            Ok((extension, replaced)) => installed
+                .push(json!({ "ticket": ticket, "id": extension.id, "replaced": replaced })),
             Err(err) => failed.push(json!({ "ticket": ticket, "code": store_error(err).code })),
         }
     }
@@ -366,7 +387,12 @@ fn offer_of(
             base64::engine::general_purpose::STANDARD.encode(image)
         )),
         "assessment": package.assessment,
-        "replaces": installed.map(|installed| json!({ "version": installed.version })),
+        // The version it would replace, and whether that one is on: it
+        // stays on or off as it is (see `store::record`).
+        "replaces": installed.map(|installed| json!({
+            "version": installed.version,
+            "enabled": installed.enabled,
+        })),
     })
 }
 
@@ -769,14 +795,28 @@ pub fn handle(
                 return Some(Err(CmdError::not_found("no such extension")));
             }
             let root = store::root_of(core.profile_paths.dir());
-            core.db_then(
-                move |conn| store::remove(conn, &root, &remove.id),
-                move |app, removed| match removed {
+            let db = core.db.clone();
+            let events = core.events.clone();
+            // On a thread of its own: it waits for an install under way -
+            // the new version of this very extension, say - to be written
+            // and recorded, then deletes the files (see
+            // `store::remove_with`). Neither wait is the window's thread's
+            // or the database's.
+            let handed = on_own_thread("velocity-extension-remove", responder, move |responder| {
+                let id = remove.id;
+                let removed = store::remove_with(&root, &id, {
+                    let id = id.clone();
+                    move || db.call(move |conn| store::forget(conn, &id))
+                });
+                let _ = events.send_event(UserEvent::Task(Box::new(move |app| match removed {
                     Ok(true) => reply_with_list(app, responder, json!({})),
                     Ok(false) => responder.send(Err(CmdError::not_found("no such extension"))),
                     Err(err) => responder.send(Err(err.into())),
-                },
-            );
+                })));
+            });
+            if let Err(responder) = handed {
+                responder.send(Err(no_thread()));
+            }
             None
         }
 

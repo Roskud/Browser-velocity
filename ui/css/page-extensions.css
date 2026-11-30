@@ -267,6 +267,12 @@
 .ext-import-icon {
   flex: none;
 }
+/* An extension that turned out not to be installable while its box had the
+   focus: the box keeps the focus, and looks as a disabled one does. */
+.ext-import-head .check[aria-disabled="true"] {
+  opacity: 0.5;
+  cursor: default;
+}
 .ext-import-icon {
   display: flex;
 }

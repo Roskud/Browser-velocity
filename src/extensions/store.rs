@@ -365,10 +365,26 @@ pub fn record(conn: &mut Connection, staged: &Staged) -> Result<Recorded, StoreE
     })
 }
 
+/// Changes to the files of the installed extensions, one at a time: an
+/// install writes a version, records it and removes the version it
+/// replaced; a removal takes the row away and deletes the files. Neither
+/// runs in the middle of the other - a removal would delete the files of a
+/// version being written, and its install would then record a version whose
+/// files are gone. Never taken on the database's thread: an install holds
+/// it while it waits for that thread.
+fn one_change_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+    static CHANGING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    CHANGING
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// Installs a package: [`stage`] where the caller is, then `record_with`
 /// records it - on the database's own thread, typically ([`record`]). If
 /// recording fails or is refused, the files written go again; once it
-/// succeeds, so do the files of the version it replaced.
+/// succeeds, so do the files of the version it replaced. One install or
+/// removal at a time ([`one_change_at_a_time`]): the files of two are not
+/// written side by side, and a removal asked for meanwhile waits.
 pub fn install_with(
     root: &Path,
     package: &Package,
@@ -376,6 +392,7 @@ pub fn install_with(
     state: NewState,
     record_with: impl FnOnce(Staged) -> Result<Recorded, StoreError>,
 ) -> Result<Installed, StoreError> {
+    let _one = one_change_at_a_time();
     let staged = stage(root, package, source, state)?;
     let written = root.join(&staged.id).join(&staged.directory);
     match record_with(staged) {
@@ -433,12 +450,54 @@ pub fn set_pinned(conn: &Connection, id: &str, pinned: bool) -> storage::Result<
     )? > 0)
 }
 
-/// Removes an extension: its row and its files. False if there was none.
-pub fn remove(conn: &Connection, root: &Path, id: &str) -> storage::Result<bool> {
-    let removed = conn.execute("DELETE FROM extensions WHERE id = ?1", [id])? > 0;
+/// Takes the row of an extension away; its files are the caller's to
+/// remove ([`remove_with`]). False if there was none.
+pub fn forget(conn: &Connection, id: &str) -> storage::Result<bool> {
+    Ok(conn.execute("DELETE FROM extensions WHERE id = ?1", [id])? > 0)
+}
+
+/// Removes an extension: `forget` takes its row away - on the database's
+/// own thread, typically ([`forget`]) - and its files go, where the caller
+/// is: thousands of them take a while. An install under way finishes
+/// first ([`one_change_at_a_time`]): the version it writes is recorded,
+/// then removed with the rest - never deleted half-written under it. Not
+/// on the database's thread, which that install may be waiting for. False
+/// if there was none.
+pub fn remove_with(
+    root: &Path,
+    id: &str,
+    forget: impl FnOnce() -> storage::Result<bool>,
+) -> storage::Result<bool> {
+    let _one = one_change_at_a_time();
+    let removed = forget()?;
     if removed && is_valid_id(id) {
         // If the engine holds files open, they go at the next start.
         let _ = fs::remove_dir_all(root.join(id));
+    }
+    Ok(removed)
+}
+
+/// Removes an extension on `conn`, where the caller is - the database's
+/// thread too, as it waits for nothing: its row, and the files of the
+/// version the row named. A version being written meanwhile is left whole
+/// (its install records it afterwards), and the extension's own directory
+/// goes only if that leaves it empty; what else is in it goes at the next
+/// start ([`collect_garbage`]). False if there was none.
+pub fn remove(conn: &Connection, root: &Path, id: &str) -> storage::Result<bool> {
+    let directory: Option<String> = conn
+        .query_row(
+            "SELECT directory FROM extensions WHERE id = ?1",
+            [id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let removed = forget(conn, id)?;
+    if removed && is_valid_id(id) {
+        if let Some(directory) = directory.filter(|directory| is_directory_name(directory)) {
+            // If the engine holds files open, they go at the next start.
+            let _ = fs::remove_dir_all(root.join(id).join(directory));
+        }
+        let _ = fs::remove_dir(root.join(id));
     }
     Ok(removed)
 }
@@ -831,6 +890,16 @@ mod tests {
         assert!(!second.enabled && !second.pinned);
         // The replaced version's files are gone.
         assert!(!root.join(&first.id).join(&first.directory).exists());
+        // Nor does one asked to start off switch off what the user switched
+        // on (an import from a browser where it is off): it stays on, on
+        // the toolbar - and the record says it took the place of another.
+        assert!(set_enabled(&conn, &first.id, true).unwrap());
+        assert!(set_pinned(&conn, &first.id, true).unwrap());
+        let newest = stage(&root, &package(&MANIFEST.replace("1.2.3", "2.1")), "", off).unwrap();
+        let recorded = record(&mut conn, &newest).unwrap();
+        assert_eq!(recorded.replaced, Some(second.directory.clone()));
+        assert_eq!(recorded.installed.version, "2.1");
+        assert!(recorded.installed.enabled && recorded.installed.pinned);
     }
 
     #[test]
@@ -852,6 +921,136 @@ mod tests {
         assert!(root.join(&other.id).join(&other.directory).is_dir());
         assert!(!set_enabled(&conn, &installed.id, true).unwrap());
         assert!(get(&conn, &installed.id).unwrap().is_none());
+    }
+
+    /// The user removes an extension while a new version of it is being
+    /// written (an update, or an import of an extension Velocity has): the
+    /// removal waits for that install, then removes everything - it never
+    /// deletes the files being written, for the install to record a version
+    /// whose files are gone.
+    #[test]
+    fn a_removal_waits_for_the_version_being_written_and_then_removes_it() {
+        use std::{
+            sync::mpsc,
+            thread,
+            time::{Duration, Instant},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let root = root_of(dir.path());
+        let db = crate::storage::Db::open_in_memory(&PROFILE_SCHEMA).unwrap();
+        let first = {
+            let db = db.clone();
+            install_with(
+                &root,
+                &package(MANIFEST),
+                "",
+                NewState::default(),
+                |staged| db.call(move |conn| Ok(record(conn, &staged)))?,
+            )
+            .unwrap()
+        };
+        let id = first.id.clone();
+        // Version 1.3.0 is written; its row waits until the test says so.
+        let (staged_tx, staged_rx) = mpsc::channel::<PathBuf>();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let installing = {
+            let (db, root) = (db.clone(), root.clone());
+            let newer = package(&MANIFEST.replace("1.2.3", "1.3.0"));
+            thread::spawn(move || {
+                install_with(&root, &newer, "", NewState::default(), |staged| {
+                    let _ = staged_tx.send(root.join(&staged.id).join(&staged.directory));
+                    let _ = go_rx.recv();
+                    db.call(move |conn| Ok(record(conn, &staged)))?
+                })
+            })
+        };
+        let written = staged_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let files_written = || fs::read_dir(&written).map(Iterator::count).unwrap_or(0);
+        let whole = files_written();
+        assert!(written.join("manifest.json").is_file() && whole > 1);
+        // The user removes it now (`extensions.remove`).
+        let removing = {
+            let (db, root, id) = (db.clone(), root.clone(), id.clone());
+            thread::spawn(move || {
+                remove_with(&root, &id, {
+                    let id = id.clone();
+                    move || db.call(move |conn| forget(conn, &id))
+                })
+            })
+        };
+        // It waits: the files being written stay as they are.
+        let until = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < until {
+            assert!(
+                !removing.is_finished(),
+                "removed while a new version was being written"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(files_written(), whole);
+        go_tx.send(()).unwrap();
+        let installed = installing.join().unwrap().unwrap();
+        assert_eq!(installed.version, "1.3.0");
+        assert!(removing.join().unwrap().unwrap());
+        // Installed, then removed: no row, and no files.
+        assert!(db.call(|conn| list(conn)).unwrap().is_empty());
+        assert!(!root.join(&id).exists());
+        // And the other way round: an install asked for while a removal is
+        // under way waits for it, and installs anew.
+        let again = {
+            let _removing = one_change_at_a_time();
+            let (db, into) = (db.clone(), root.clone());
+            let installing = thread::spawn(move || {
+                install_with(
+                    &into,
+                    &package(MANIFEST),
+                    "",
+                    NewState::default(),
+                    |staged| db.call(move |conn| Ok(record(conn, &staged)))?,
+                )
+            });
+            thread::sleep(Duration::from_millis(100));
+            assert!(!installing.is_finished());
+            assert!(!root.join(&id).exists());
+            installing
+        };
+        let installed = again.join().unwrap().unwrap();
+        assert!(root
+            .join(&id)
+            .join(&installed.directory)
+            .join("manifest.json")
+            .is_file());
+    }
+
+    /// Removing on the database's thread waits for nothing (the self-test
+    /// does): it leaves a version being written whole, so that its install
+    /// never records one whose files are gone.
+    #[test]
+    fn a_removal_that_does_not_wait_leaves_a_version_being_written_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = root_of(dir.path());
+        let mut conn = conn();
+        let first = install(&mut conn, &root, &package(MANIFEST), "").unwrap();
+        let staged = stage(
+            &root,
+            &package(&MANIFEST.replace("1.2.3", "1.3.0")),
+            "",
+            NewState::default(),
+        )
+        .unwrap();
+        let written = root.join(&staged.id).join(&staged.directory);
+        let whole = fs::read_dir(&written).unwrap().count();
+        assert!(remove(&conn, &root, &first.id).unwrap());
+        assert!(list(&conn).unwrap().is_empty());
+        assert!(!root.join(&first.id).join(&first.directory).exists());
+        assert_eq!(fs::read_dir(&written).unwrap().count(), whole);
+        // Its install goes on: what is recorded has all its files.
+        let recorded = record(&mut conn, &staged).unwrap();
+        assert_eq!(recorded.replaced, None);
+        assert_eq!(wanted(&conn, &root).unwrap().len(), 1);
+        // Removed again, nothing is left.
+        assert!(remove(&conn, &root, &first.id).unwrap());
+        assert!(!root.join(&first.id).exists());
     }
 
     #[test]

@@ -35,7 +35,7 @@ let changedWaiting = false;
  * way and extensions may be added.
  */
 let importWaiting = false;
-/** What the last import of another browser's extensions came to: `{browser, total, installed, off, failed, skipped, cancelled}`. */
+/** What the last import of another browser's extensions came to: `{browser, total, installed, off, kept, failed, skipped, cancelled}`. */
 let importOutcome = null;
 /** Cards whose details are open. */
 const expanded = new Set();
@@ -610,9 +610,13 @@ async function offerDialog(offer) {
 // Settings hands over the extensions the user chose to take from another
 // browser (it installs nothing itself). This page takes them once, fetches
 // those of the stores one at a time from their store, shows what each asks
-// for in one review, and installs the chosen ones in one go - each on or
-// off as it was in that browser. An unpacked one is read from its folder
-// only if the user ticks it. Nothing of the other browser's own copy is used.
+// for in one review, and installs the chosen ones in one go - each new one
+// on or off as it was in that browser. One Velocity has already stays on or
+// off, and on the toolbar or in its menu, as the user has it here: the host
+// never switches on what the user switched off, nor the other way round
+// (and the review and the report say so). An unpacked one is read from its
+// folder only if the user ticks it. Nothing of the other browser's own copy
+// is used.
 
 const STORES = ["chrome_web_store", "edge_addons"];
 
@@ -672,6 +676,7 @@ async function importBatch(batch) {
     fetchedAny: fetched.length > 0 || folders.length > 0,
     installed: [],
     off: [],
+    kept: [],
     failed,
     skipped: [],
     cancelled: false,
@@ -685,6 +690,17 @@ async function importBatch(batch) {
 }
 
 /**
+ * How an extension of the other browser will be once installed. A new one
+ * starts on or off as it was there; one Velocity has already keeps what the
+ * user chose for it here (`replaces` says whether that one is on), whatever
+ * it was there.
+ */
+function importState(item, offer, browser) {
+  if (offer.replaces) return h("div.hint", { text: offer.replaces.enabled ? t("ext.import.kept.on") : t("ext.import.kept.off") });
+  return item.enabled ? null : h("div.hint", { text: t("ext.import.off", { browser }) });
+}
+
+/**
  * An entry of the review: an extension of the other browser with its box,
  * and the offer the host keeps for it once there is one (an unpacked one
  * has none until its folder is read).
@@ -693,6 +709,20 @@ function importEntry(item, offer, browser, onChange) {
   const blocked = !!offer && (offer.assessment.blockers || []).length > 0;
   // Blocked or unsigned ones are not chosen to begin with.
   const box = h("input.check", { type: "checkbox", checked: !!offer && !blocked && offer.verified, disabled: blocked, attrs: { "data-extension": item.id } });
+  let refused = false;
+  // What turns out to be something Velocity does not install (an unpacked
+  // one, once its folder is read) cannot be chosen any more. A box that has
+  // the focus is not disabled, which would drop the focus to the page: it
+  // says it is unavailable, and a click on it changes nothing.
+  const block = () => {
+    refused = true;
+    box.checked = false;
+    if (document.activeElement === box) box.setAttribute("aria-disabled", "true");
+    else box.disabled = true;
+  };
+  box.addEventListener("click", (event) => {
+    if (refused) event.preventDefault();
+  });
   box.addEventListener("change", onChange);
   const title = h("div.grow");
   const picture = h("span.ext-import-icon");
@@ -716,7 +746,7 @@ function importEntry(item, offer, browser, onChange) {
     head(current);
     mount(
       details,
-      item.enabled ? null : h("div.hint", { text: t("ext.import.off", { browser }) }),
+      importState(item, current, browser),
       current.replaces ? notice("info", t("ext.offer.replaces", { version: current.replaces.version })) : null,
       h("div.hint", { text: t(isBlocked ? "ext.offer.blocked" : "ext.offer.asks") }),
       accessList(current.assessment),
@@ -725,7 +755,7 @@ function importEntry(item, offer, browser, onChange) {
     );
   };
   if (offer) show(offer);
-  return { item, offer, box, node, details, show };
+  return { item, offer, box, node, details, show, block };
 }
 
 /** The review of everything fetched: one dialog, one yes. */
@@ -735,28 +765,37 @@ async function importReview(batch, fetched, folders, outcome) {
   let installButton = null;
   const sync = () => {
     if (!installButton && entries.length) installButton = entries[0].node.closest(".dialog")?.querySelector('[data-action="install-chosen"]') || null;
-    if (installButton) installButton.disabled = !entries.some((entry) => entry.offer && entry.box.checked);
+    if (installButton) installButton.disabled = !entries.some((entry) => entry.offer && entry.box.checked) || entries.some((entry) => entry.reading);
   };
   for (const { item, offer } of fetched) entries.push(importEntry(item, offer, browser, sync));
   for (const item of folders) {
+    // While its folder is read the box is busy, not disabled: a disabled
+    // box loses the keyboard focus. It stays the user's to change, and what
+    // it says when the read is done counts - unticked meanwhile, it stays
+    // unticked (the offer waits, for a tick, until the review ends).
     const entry = importEntry(item, null, browser, async () => {
-      if (!entry.box.checked || entry.offer || entry.reading) return sync();
+      if (entry.reading || !entry.box.checked || entry.offer) return sync();
       // Read only now, from the folder the other browser recorded.
       entry.reading = true;
-      entry.box.disabled = true;
+      entry.box.setAttribute("aria-busy", "true");
       sync();
       mount(entry.details, h("div.ext-progress", h("span.spinner"), h("span", { text: t("ext.import.reading") })));
       try {
         entry.offer = await call("extensions.import_folder", { id: item.id });
-        const blocked = (entry.offer.assessment.blockers || []).length > 0;
-        entry.box.checked = !blocked;
-        entry.box.disabled = blocked;
+        if (!entry.node.isConnected) {
+          // The review was closed meanwhile: the host keeps nothing for it.
+          send("extensions.discard", { ticket: entry.offer.ticket });
+          return;
+        }
+        if ((entry.offer.assessment.blockers || []).length > 0) entry.block();
         entry.show(entry.offer);
       } catch (error) {
+        // Not read: unticked, and a tick reads it again.
         entry.box.checked = false;
         mount(entry.details, h("div.hint", { text: t("ext.import.unpacked") }), notice("danger", errorText(error)));
       }
       entry.reading = false;
+      entry.box.removeAttribute("aria-busy");
       sync();
     });
     mount(entry.details, h("div.hint", { text: t("ext.import.unpacked") }), h("div.hint.ext-import-take", { text: t("ext.import.unpacked.take") }));
@@ -824,11 +863,17 @@ async function importReview(batch, fetched, folders, outcome) {
   if (answer) {
     if (answer.extensions) data = answer;
     const byTicket = new Map(chosen.map((entry) => [entry.offer.ticket, entry]));
+    const now = new Map((answer.extensions || []).map((extension) => [extension.id, extension]));
     for (const done of answer.installed || []) {
       const entry = byTicket.get(done.ticket);
       if (!entry) continue;
       outcome.installed.push(entry.offer.name);
-      if (!entry.item.enabled) outcome.off.push(entry.offer.name);
+      // The host says whether it took the place of one Velocity had: that
+      // one kept what the user chose here. Only a new one is off "as it was"
+      // in the other browser - and only if it is off now.
+      const replaced = typeof done.replaced === "boolean" ? done.replaced : !!entry.offer.replaces;
+      if (replaced) outcome.kept.push(entry.offer.name);
+      else if (!entry.item.enabled && (!now.has(done.id) || now.get(done.id).enabled === false)) outcome.off.push(entry.offer.name);
     }
     for (const failure of answer.failed || []) {
       const entry = byTicket.get(failure.ticket);
@@ -852,6 +897,7 @@ function importReport(outcome) {
       : t("ext.import.none", { browser });
   const lines = outcome.failed.map((failure) => t("ext.import.not_installed", { name: failure.name, reason: failure.reason }));
   if (outcome.off.length) lines.push(t("ext.import.done_off", { browser, names: outcome.off.join(", ") }));
+  if (outcome.kept.length) lines.push(t("ext.import.done_kept", { names: outcome.kept.join(", ") }));
   if (outcome.skipped.length && !outcome.cancelled) lines.push(t("ext.import.skipped", { names: outcome.skipped.join(", ") }));
   return notice(
     !outcome.cancelled && installed > 0 && !outcome.failed.length ? "ok" : "warn",

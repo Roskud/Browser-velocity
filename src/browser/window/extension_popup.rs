@@ -15,7 +15,13 @@
 //! another application), on Escape, when its page closes itself, when the
 //! window changes size or another tab is shown, when another popup opens -
 //! and when the extension may not run any more. Once its developer tools
-//! are open, a loss of focus does not close it: they take the focus.
+//! have been opened (Inspect in its context menu, or their keys in it), a
+//! loss of focus no longer closes it: they take the focus, and the engine
+//! does not say when they are closed. From then on it closes on all the
+//! rest - Escape or another of the browser's keys in it, its button again, a
+//! click into the page, a tab switch, a change of the window's size or full
+//! screen, another popup, its page closing it, a link it opens - but not on
+//! a click on the toolbar or in another application.
 
 use std::time::{Duration, Instant};
 
@@ -129,6 +135,33 @@ pub(crate) struct ExtensionPopup {
     focused: bool,
     /// Its developer tools were opened.
     inspected: bool,
+    /// Sites its script asked for on its own, which were not opened.
+    refused: u32,
+}
+
+/// What a site the page of an extension's window was to go to - a link, a
+/// new window, a navigation its handler did not let make - becomes.
+#[derive(Debug, PartialEq)]
+enum SiteRequest {
+    /// Not a site: it goes nowhere.
+    Nothing,
+    /// The user asked for it (a click): a tab.
+    Tab,
+    /// Its script asked on its own - on a timer, or while it loads: it is
+    /// not opened, as a page's pop-up is not. Nor is it offered in the
+    /// pop-up notice of the tab under the window: that notice names the
+    /// tab's site, which asked for nothing.
+    Refused,
+}
+
+fn site_request(url: &str, user_gesture: bool) -> SiteRequest {
+    if !crate::navigation::is_web_url(url) {
+        SiteRequest::Nothing
+    } else if user_gesture {
+        SiteRequest::Tab
+    } else {
+        SiteRequest::Refused
+    }
 }
 
 /// Where an extension's window goes and how large it is, and when its page
@@ -149,6 +182,7 @@ struct Sizing {
     generation: u64,
     /// Its page loaded and was asked for its size, when it was not shown yet.
     measuring_since: Option<Instant>,
+    /// Its view was made, and began to load its page.
     opened: Instant,
     /// When its page is to be asked (again).
     next_measure: Option<Instant>,
@@ -216,6 +250,13 @@ impl Sizing {
         };
         let bounds = popup_rect(window, anchor, (largest.0, MIN_SIZE), PopupAlign::End);
         (sizing, bounds)
+    }
+
+    /// Its view was made and begins to load its page `now`: the time the
+    /// page gets ([`LOAD_LIMIT`]) counts from then. Making the view can take
+    /// seconds on a busy machine, and its page has none of them.
+    fn started(&mut self, now: Instant) {
+        self.opened = now;
     }
 
     fn bounds(&self, window: (f64, f64)) -> Rect {
@@ -407,7 +448,7 @@ impl BrowserWindow {
         self.close_extension_popup("another extension's window opens", false);
         core.ensure_context(&context).map_err(CmdError::internal)?;
 
-        let (sizing, bounds) = Sizing::new(logical_size(&self.window), anchor, Instant::now());
+        let (mut sizing, bounds) = Sizing::new(logical_size(&self.window), anchor, Instant::now());
         let view_id = core.allocate_view_id();
         let sink = core.sink(self.window.id(), view_id);
         let spec = ExtensionPopupSpec {
@@ -430,6 +471,9 @@ impl BrowserWindow {
             tracing::warn!(%err, "an extension's window could not be made");
             CmdError::internal("the extension's window could not be made")
         })?;
+        // Its page begins to load only now (making the view waits for the
+        // engine, and the window's thread with it).
+        sizing.started(Instant::now());
         tracing::debug!(extension = id, %context, "an extension's window opens");
         self.extension_popup = Some(ExtensionPopup {
             view,
@@ -439,6 +483,7 @@ impl BrowserWindow {
             sizing,
             focused: false,
             inspected: false,
+            refused: 0,
         });
         Ok(())
     }
@@ -618,28 +663,32 @@ impl BrowserWindow {
                 self.run_command(core, command);
             }
             // A link to a site: a tab, next to the one it was opened over.
-            ViewEvent::NewWindow { url, user_gesture } => {
-                if !crate::navigation::is_web_url(&url) {
-                    return;
-                }
-                let (tab, context) = (open.tab, open.context.clone());
-                let tab = tab.filter(|tab| self.strip.get(*tab).is_some());
-                if !user_gesture {
-                    // Asked for by its script alone - on a timer, or while
-                    // it loads: not opened, as a page's pop-up is not. The
-                    // tab it was opened over says so, and offers it.
-                    if let Some(tab) = tab {
-                        self.note_blocked_popup(tab, url);
+            ViewEvent::NewWindow { url, user_gesture } => match site_request(&url, user_gesture) {
+                SiteRequest::Nothing => {}
+                SiteRequest::Refused => {
+                    open.refused = open.refused.saturating_add(1);
+                    // Said once a window in the log: a script on a timer
+                    // would fill it. The address is not written down.
+                    if open.refused == 1 {
+                        tracing::info!(
+                            extension = %open.extension,
+                            "the script of an extension's window asked for a site on its own: not opened"
+                        );
+                    } else {
+                        tracing::debug!(extension = %open.extension, refused = open.refused, "a site was not opened");
                     }
-                    return;
                 }
-                if tab.is_some_and(|tab| !self.popup_allowance(tab)) {
-                    return;
+                SiteRequest::Tab => {
+                    let (tab, context) = (open.tab, open.context.clone());
+                    let tab = tab.filter(|tab| self.strip.get(*tab).is_some());
+                    if tab.is_some_and(|tab| !self.popup_allowance(tab)) {
+                        return;
+                    }
+                    self.close_extension_popup("it opened a tab", false);
+                    let at = tab.map(InsertAt::AfterOpener).unwrap_or(InsertAt::End);
+                    self.open_tab(core, &url, at, true, tab, &context);
                 }
-                self.close_extension_popup("it opened a tab", false);
-                let at = tab.map(InsertAt::AfterOpener).unwrap_or(InsertAt::End);
-                self.open_tab(core, &url, at, true, tab, &context);
-            }
+            },
             _ => {}
         }
     }
@@ -899,6 +948,42 @@ mod tests {
         assert_eq!(sizing.due(), Some(now + LOAD_LIMIT));
         assert_eq!(sizing.tick(now + SETTLE, WINDOW), Due::Nothing);
         assert_eq!(sizing.tick(now + LOAD_LIMIT, WINDOW), Due::GiveUp);
+    }
+
+    #[test]
+    fn the_page_gets_its_time_from_when_its_view_exists() {
+        // Asked for, and its view took 12 s to make on a busy machine: its
+        // page has had none of its time yet.
+        let asked = Instant::now();
+        let (mut sizing, _) = Sizing::new(WINDOW, BUTTON, asked);
+        let made = asked + Duration::from_secs(12);
+        sizing.started(made);
+        assert_eq!(sizing.due(), Some(made + LOAD_LIMIT));
+        assert_eq!(sizing.tick(made, WINDOW), Due::Nothing);
+        assert_eq!(
+            sizing.tick(made + LOAD_LIMIT - Duration::from_millis(1), WINDOW),
+            Due::Nothing
+        );
+        assert_eq!(sizing.tick(made + LOAD_LIMIT, WINDOW), Due::GiveUp);
+    }
+
+    #[test]
+    fn a_site_the_script_asks_for_on_its_own_is_not_opened_nor_put_on_the_tab() {
+        assert_eq!(
+            site_request("https://ads.example/x", true),
+            SiteRequest::Tab
+        );
+        // On a timer, or while the page loads: refused - not a pop-up the
+        // site of the tab under the window would be said to have tried.
+        assert_eq!(
+            site_request("https://ads.example/x", false),
+            SiteRequest::Refused
+        );
+        // Not a site: nowhere, clicked or not.
+        for url in ["velocity://settings", "file:///C:/x", "javascript:alert(1)"] {
+            assert_eq!(site_request(url, true), SiteRequest::Nothing, "{url}");
+            assert_eq!(site_request(url, false), SiteRequest::Nothing, "{url}");
+        }
     }
 
     #[test]
