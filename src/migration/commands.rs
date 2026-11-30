@@ -24,7 +24,8 @@ use serde_json::{json, Value};
 use super::{
     browser_name, discover,
     extensions::{read_extensions, HandoverError},
-    gather, write, CookieReport, CookieSet, Family, ImportError, Language, Options, Part, Report,
+    gather, write, BookmarkReport, CookieReport, CookieSet, Family, HistoryReport, ImportError,
+    Language, Options, Part, Report, Source, HISTORY_LIMIT,
 };
 use crate::{
     app::shell::{
@@ -281,6 +282,41 @@ pub fn find_sources(
         .map_err(CmdError::internal)
 }
 
+/// What `start_import`'s background thread settles on once `write` has run
+/// (or could not even start): on success, its report as it is; on failure,
+/// a report that says so for whichever of bookmarks/history was asked for.
+/// Cookies never touch this storage at all - they go straight to the web
+/// engine's own store (see `cookies.rs`) - so a storage failure here must
+/// never be the reason cookies this import already has in hand are thrown
+/// away; the caller keeps them regardless of what this returns.
+fn finish_report(
+    source: &Source,
+    options: Options,
+    language: Language,
+    written: Result<Report, ImportError>,
+) -> Report {
+    match written {
+        Ok(report) => report,
+        Err(err) => {
+            let code = err.code().to_string();
+            Report {
+                browser: browser_name(source.browser, language).to_string(),
+                profile: source.profile.clone(),
+                bookmarks: options.bookmarks.then(|| BookmarkReport {
+                    error: Some(code.clone()),
+                    ..BookmarkReport::default()
+                }),
+                history: options.history.then(|| HistoryReport {
+                    error: Some(code),
+                    limit: HISTORY_LIMIT,
+                    ..HistoryReport::default()
+                }),
+                cookies: None,
+            }
+        }
+    }
+}
+
 /// Starts the import from the profile listed under `id`; `done` gets the
 /// outcome on the UI thread. One import runs at a time.
 pub fn start_import(
@@ -325,11 +361,12 @@ pub fn start_import(
                     db.spawn(
                         move |conn| Ok(write(conn, gathered, language)),
                         move |written| {
-                            finish(match written {
-                                Ok(Ok(report)) => Ok(Imported { report, cookies }),
-                                Ok(Err(err)) => Err(err),
+                            let result = match written {
+                                Ok(result) => result,
                                 Err(err) => Err(ImportError::Storage(err)),
-                            })
+                            };
+                            let report = finish_report(&source, options, language, result);
+                            finish(Ok(Imported { report, cookies }))
                         },
                     )
                 }
@@ -517,4 +554,83 @@ fn ordinary_view(
                 .filter(|tab| tab.context == crate::tabs::DEFAULT_CONTEXT)
                 .find_map(|tab| win.view(tab.id))
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn source() -> Source {
+        Source {
+            family: Family::Chromium,
+            browser: "Google Chrome",
+            short: "Chrome",
+            profile: "Default".into(),
+            sole: true,
+            dir: std::path::PathBuf::from("/profile"),
+            bookmarks: None,
+            bookmarks_encrypted: false,
+            history: None,
+            cookies: None,
+            cookies_app_bound: false,
+            last_used: 0.0,
+            local_state: None,
+            preferences: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn finish_report_passes_a_successful_write_through_unchanged() {
+        let report = Report {
+            browser: "Google Chrome".into(),
+            profile: "Default".into(),
+            bookmarks: Some(BookmarkReport::default()),
+            history: None,
+            cookies: None,
+        };
+        let out = finish_report(
+            &source(),
+            Options::default(),
+            Language::English,
+            Ok(report.clone()),
+        );
+        assert_eq!(out, report);
+    }
+
+    #[test]
+    fn finish_report_on_a_write_failure_still_names_the_parts_asked_for() {
+        let options = Options {
+            bookmarks: true,
+            history: true,
+            cookies: true,
+        };
+        let err = ImportError::Storage(crate::storage::Error::Invalid("disk full".into()));
+        let code = err.code().to_string();
+        let out = finish_report(&source(), options, Language::English, Err(err));
+        // Cookies are not part of this storage at all: never filled in
+        // here, whatever failed. The caller adds them back separately
+        // from what it already read, regardless of this report.
+        assert_eq!(out.cookies, None);
+        assert_eq!(out.browser, "Google Chrome");
+        assert_eq!(out.profile, "Default");
+        assert_eq!(out.bookmarks.unwrap().error, Some(code.clone()));
+        assert_eq!(out.history.unwrap().error, Some(code));
+    }
+
+    #[test]
+    fn finish_report_on_a_write_failure_leaves_out_parts_not_asked_for() {
+        let options = Options {
+            bookmarks: true,
+            history: false,
+            cookies: false,
+        };
+        let out = finish_report(
+            &source(),
+            options,
+            Language::English,
+            Err(ImportError::NothingChosen),
+        );
+        assert!(out.bookmarks.is_some());
+        assert!(out.history.is_none());
+    }
 }

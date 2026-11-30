@@ -17,7 +17,10 @@ use std::{
 use serde_json::Value;
 
 use super::{
-    chromium::ACCOUNT_FILE, clean_label, extensions::PREFERENCE_FILES, files, Family, Source,
+    chromium::ACCOUNT_FILE,
+    clean_label,
+    extensions::{stays_on_this_computer, PREFERENCE_FILES},
+    files, Family, Source,
 };
 
 /// Most profiles listed for one browser.
@@ -503,18 +506,29 @@ fn firefox_profiles(known: &Known, base: &Path) -> Vec<Source> {
             history: Some(places),
         });
     };
-    // The profiles the browser knows about, in its order...
+    // The profiles the browser knows about, in its order - profiles.ini is
+    // not signed or otherwise protected, so its Path= is treated as fully
+    // untrusted: never let it walk out of `base` (a relative "..") or name
+    // a drive that is not of this computer (an absolute path that turns
+    // out to be a UNC share), the same way an unpacked extension's own
+    // files are confined.
     for listed in read_profiles_ini(base) {
         let dir = if listed.relative {
-            listed
+            let parts: Vec<&str> = listed
                 .path
                 .split(['/', '\\'])
                 .filter(|part| !part.is_empty())
+                .collect();
+            if parts.contains(&"..") {
+                continue;
+            }
+            parts
+                .into_iter()
                 .fold(base.to_path_buf(), |dir, part| dir.join(part))
         } else {
             PathBuf::from(&listed.path)
         };
-        if dir.is_absolute() {
+        if dir.is_absolute() && stays_on_this_computer(&dir).is_ok() {
             add(dir, Some(clean_label(&listed.name)));
         }
     }

@@ -560,6 +560,25 @@ pub fn write_profiles_ini(base: &Path, profiles: &[(&str, &str)]) -> Outcome {
     fs::write(base.join("profiles.ini"), ini).map_err(text)
 }
 
+/// As [`write_profiles_ini`], but for one entry written exactly as given -
+/// `relative` and `path` both as asked, with no normalizing - to drive a
+/// listed path discovery must refuse to follow (a ".." that would walk out
+/// of `base`, or an absolute path elsewhere entirely).
+pub fn write_profiles_ini_untrusted(
+    base: &Path,
+    name: &str,
+    relative: bool,
+    path: &str,
+) -> Outcome {
+    fs::create_dir_all(base).map_err(text)?;
+    let ini = format!(
+        "[Profile0]\nName={name}\nIsRelative={}\nPath={path}\nDefault=1\n\n\
+         [General]\nStartWithLastProfile=1\nVersion=2\n",
+        i32::from(relative)
+    );
+    fs::write(base.join("profiles.ini"), ini).map_err(text)
+}
+
 /// A cookie as a fixture writes it: in the clear (Firefox keeps every value
 /// so; a Chromium profile written here has no encrypted ones).
 #[derive(Clone, Debug, PartialEq, Eq)]

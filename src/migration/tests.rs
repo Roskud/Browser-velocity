@@ -13,7 +13,8 @@ use super::{
     testkit::{
         chromium_bookmarks, write_chromium_bookmarks, write_chromium_cookies,
         write_chromium_history, write_firefox_cookies, write_firefox_profile, write_local_state,
-        write_profiles_ini, FirefoxProfile, FixtureCookie, Mark, Page,
+        write_profiles_ini, write_profiles_ini_untrusted, FirefoxProfile, FixtureCookie, Mark,
+        Page,
     },
     *,
 };
@@ -350,6 +351,36 @@ fn firefox_profiles_are_found_by_the_list_and_where_they_usually_lie() {
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].profile, "default");
     assert!(found[0].sole);
+}
+
+#[test]
+fn firefox_profiles_ini_cannot_list_a_path_that_walks_out_of_the_firefox_directory() {
+    let computer = Computer::new();
+    let base = computer.roaming("Mozilla/Firefox");
+    // A real profile, but not under the Firefox directory at all - the
+    // kind of place a crafted profiles.ini could point to with enough
+    // ".." segments if they were not refused.
+    let escaped = computer.roaming("Escaped");
+    write_firefox_profile(&escaped, &FirefoxProfile::default()).unwrap();
+    write_profiles_ini_untrusted(&base, "Escaped", true, "../../Escaped").unwrap();
+
+    assert!(
+        computer.sources().is_empty(),
+        "a \"..\" in profiles.ini must not be followed out of the Firefox directory"
+    );
+}
+
+#[test]
+fn firefox_profiles_ini_may_still_list_a_real_absolute_path_on_this_computer() {
+    let computer = Computer::new();
+    let base = computer.roaming("Mozilla/Firefox");
+    let elsewhere = computer.roaming("SomewhereElseOnThisDisk");
+    write_firefox_profile(&elsewhere, &FirefoxProfile::default()).unwrap();
+    write_profiles_ini_untrusted(&base, "Elsewhere", false, &elsewhere.to_string_lossy()).unwrap();
+
+    let found = computer.sources();
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].dir, elsewhere);
 }
 
 #[test]
@@ -862,6 +893,15 @@ fn the_bookmarks_of_the_account_and_roots_of_the_browsers_own_are_taken() {
     let mut conn = self::conn();
     let report = computer.import(&mut conn, &computer.source("Chrome"), BOOKMARKS);
     assert_eq!(report.bookmarks.unwrap().imported, 2);
+
+    // A main file that is present but too damaged to parse (a crash
+    // mid-write, say) must not be treated any worse than one that is
+    // simply missing: the account's bookmarks are still taken.
+    fs::write(profile.join("Bookmarks"), b"{ not json").unwrap();
+    let mut conn = self::conn();
+    let report = computer.import(&mut conn, &computer.source("Chrome"), BOOKMARKS);
+    assert_eq!(report.bookmarks.unwrap().imported, 2);
+
     write_chromium_bookmarks(
         &profile,
         &[Mark::link("Local", "https://local.example/")],
@@ -1488,6 +1528,38 @@ fn cookies_that_cannot_be_read_do_not_hold_back_the_rest() {
         ImportError::Missing(Part::Cookies).code(),
         "migration_cookies_missing"
     );
+}
+
+#[test]
+fn a_torn_cookie_copy_is_retried_like_bookmarks_and_history() {
+    let computer = Computer::new();
+    let chrome = computer.chrome("Default");
+    write_chromium_history(&chrome, &[]).unwrap();
+    let cookies_file = chrome.join("Network").join("Cookies");
+    fs::create_dir_all(cookies_file.parent().unwrap()).unwrap();
+    // Torn, as if caught mid-write by the still-running source browser -
+    // fixed only a little later, well inside the retry window, the same
+    // race read_copy already absorbs for bookmarks and history.
+    fs::write(&cookies_file, b"not a database at all").unwrap();
+    let fixed = {
+        let chrome = chrome.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            fs::remove_file(chrome.join("Network").join("Cookies")).unwrap();
+            write_chromium_cookies(
+                &chrome,
+                &[FixtureCookie::new(".example.org", "token", "value")],
+            )
+            .unwrap();
+        })
+    };
+    let source = computer.source("Chrome");
+    let mut gathered = gather(&source, COOKIES, &computer.own, Language::English).unwrap();
+    fixed.join().unwrap();
+
+    let set = gathered.take_cookies().unwrap().unwrap();
+    assert_eq!(set.cookies.len(), 1);
+    assert_eq!(set.cookies[0].name, "token");
 }
 
 #[test]

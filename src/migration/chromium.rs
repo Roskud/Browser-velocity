@@ -34,8 +34,12 @@ const MAX_CUSTOM_ROOTS: usize = 16;
 pub(crate) fn read_bookmarks(file: &Path, language: Language) -> Result<BookmarkSet, ImportError> {
     let account_file = file.with_file_name(ACCOUNT_FILE);
     let own = match files::read_limited(file, MAX_BOOKMARKS_BYTES) {
-        Ok(bytes) => Some(roots_of(&bytes).ok_or(ImportError::Malformed(Part::Bookmarks))?),
-        // A profile can have the account's bookmarks and none of its own.
+        // A profile can have the account's bookmarks and none of its own
+        // usable - whether the file is missing, or present but too
+        // damaged to parse (a crash mid-write truncates it, among other
+        // ways); either way the account's file, if any, is still tried
+        // below before giving up.
+        Ok(bytes) => roots_of(&bytes),
         Err(SnapshotError::Unreadable(io::ErrorKind::NotFound)) if account_file.is_file() => None,
         Err(err) => return Err(err.for_part(Part::Bookmarks)),
     };

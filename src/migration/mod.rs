@@ -760,30 +760,28 @@ pub fn write(
     })
 }
 
-/// Reads the cookies of `source` from a private copy of its database. A
+/// Reads the cookies of `source` from a private copy of its database,
+/// taking the copy again if it reads as damaged (ordinary page loads write
+/// to a browser's cookie database constantly, so this is the part most
+/// likely to be copied mid-write while that browser is still running). A
 /// browser of the Chromium family keeps its database locked while it runs:
 /// then this fails, and the user is asked to close it.
 fn read_cookies(source: &Source, own_dir: &Path) -> Result<CookieSet, ImportError> {
     let Some(file) = &source.cookies else {
         return Err(ImportError::Missing(Part::Cookies));
     };
-    let copy = files::Snapshot::take(file, own_dir).map_err(|err| err.for_part(Part::Cookies))?;
-    let unusable = |err: Unusable| {
-        tracing::debug!(reason = %err.0, "another browser's cookie database cannot be used");
-        ImportError::Malformed(Part::Cookies)
-    };
     let now = now_ms() / 1000;
-    match source.family {
-        Family::Firefox => cookies::read_firefox(copy.conn(), now).map_err(unusable),
+    read_copy(file, own_dir, Part::Cookies, |conn| match source.family {
+        Family::Firefox => cookies::read_firefox(conn, now),
         Family::Chromium => {
             let key = source
                 .local_state
                 .as_deref()
                 .and_then(|path| files::read_limited(path, cookies::MAX_LOCAL_STATE_BYTES).ok())
                 .and_then(|bytes| cookies::os_crypt_key(&bytes));
-            cookies::read_chromium(copy.conn(), key.as_deref(), now).map_err(unusable)
+            cookies::read_chromium(conn, key.as_deref(), now)
         }
-    }
+    })
 }
 
 /// [`gather`] and [`write`] in one go.
