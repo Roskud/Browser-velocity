@@ -563,7 +563,15 @@ pub fn create_ui_view(
             .with_ipc_handler(move |request: Request<String>| {
                 let source_url = request.uri().to_string();
                 let body = request.into_body();
-                if body.len() <= MAX_MESSAGE_BYTES {
+                // The navigation handler below already keeps this view from
+                // ever loading anything but a UI document, but an IPC
+                // callback is not guaranteed to report that top document's
+                // own URL rather than some frame inside it - checked here
+                // too, the same as the content view's handler does for its
+                // own trust decision.
+                if classify_origin(flavor, &source_url) == OriginKind::Ui
+                    && body.len() <= MAX_MESSAGE_BYTES
+                {
                     ipc_sink.send(ViewEvent::Ipc { source_url, body });
                 }
             })
