@@ -1541,3 +1541,28 @@ test("the profiles page names an unnamed profile, renames it only when changed, 
   await expect.poll(() => page.evaluate(() => window.__mock.last("profiles.delete"))).toEqual({ id: "default", confirm_name: "" });
   expect(errors).toEqual([]);
 });
+
+test("the shield keeps its glyph while the state comes again, so a click with a state between press and release still opens it", async ({ page }) => {
+  const errors = await open(page);
+  const shield = page.locator("#btn-shield");
+  await expect(shield.locator(".count")).toHaveText("3");
+  await page.evaluate(() => (window.__glyph = document.querySelector("#btn-shield svg")));
+  const box = await shield.boundingBox();
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await page.mouse.down();
+  // A page loads and blocks one more request between press and release.
+  const next = JSON.parse(JSON.stringify(snapshot));
+  next.nav.blocked = 4;
+  await page.evaluate((state) => window.__mock.emit("state", state), next);
+  await expect(shield.locator(".count")).toHaveText("4");
+  expect(await page.evaluate(() => window.__glyph.isConnected && window.__glyph === document.querySelector("#btn-shield svg"))).toBe(true);
+  await page.mouse.up();
+  await expect.poll(() => page.evaluate(() => (window.__mock.last("overlay.open") || {}).kind)).toBe("shield");
+  // Nothing blocked: no count; protection off: the plain shield.
+  next.nav.blocked = 0;
+  next.privacy.protection = false;
+  await page.evaluate((state) => window.__mock.emit("state", state), next);
+  await expect(shield.locator(".count")).toHaveCount(0);
+  await expect(shield).toHaveAttribute("data-icon", "shield");
+  expect(errors).toEqual([]);
+});

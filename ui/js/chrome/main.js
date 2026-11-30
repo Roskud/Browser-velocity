@@ -504,12 +504,25 @@ function renderToolbar() {
 
   renderProxy(state.proxy);
 
+  // Drawn anew only when the glyph or the count changes: the state comes
+  // several times a second while a page loads or a file downloads, and a
+  // glyph replaced between a press and its release loses the click.
   const blocked = nav.blocked || 0;
-  mount(
-    els.shield,
-    icon(state.privacy && state.privacy.protection ? "shield-check" : "shield"),
-    blocked > 0 ? h("span.count", { text: blocked > 99 ? "99+" : String(blocked) }) : null
-  );
+  const shieldGlyph = state.privacy && state.privacy.protection ? "shield-check" : "shield";
+  const shieldCount = blocked > 0 ? (blocked > 99 ? "99+" : String(blocked)) : "";
+  if (els.shield.dataset.icon !== shieldGlyph) {
+    els.shield.dataset.icon = shieldGlyph;
+    mount(els.shield, icon(shieldGlyph), shieldCount ? h("span.count", { text: shieldCount }) : null);
+  } else {
+    const count = els.shield.querySelector(".count");
+    if (!shieldCount) {
+      if (count) count.remove();
+    } else if (count) {
+      if (count.textContent !== shieldCount) count.textContent = shieldCount;
+    } else {
+      els.shield.append(h("span.count", { text: shieldCount }));
+    }
+  }
 
   // A ring around the arrow fills up with the progress of all downloads;
   // of unknown size, a quarter of it turns.
