@@ -430,8 +430,20 @@ pub fn get(conn: &Connection, id: i64) -> Result<Option<Download>> {
 /// "Отчёт.pdf" is found by "отчёт". The list of downloads is short enough
 /// to be compared here rather than kept folded in a column of its own.
 pub fn list(conn: &Connection, text: &str, limit: u32, offset: u32) -> Result<Vec<Download>> {
-    let limit = limit.min(1000) as usize;
+    let limit = limit.min(1000);
     let needle = text.trim().to_lowercase();
+    if needle.is_empty() {
+        // The list as it is (asked for again with every progress report):
+        // only the page itself is read.
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT {COLUMNS} FROM downloads ORDER BY started_at DESC, id DESC LIMIT ?1 OFFSET ?2"
+        ))?;
+        let rows = stmt.query_map(params![limit, offset], row_to_download)?;
+        return rows
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into);
+    }
+    let limit = limit as usize;
     let mut stmt = conn.prepare_cached(&format!(
         "SELECT {COLUMNS} FROM downloads ORDER BY started_at DESC, id DESC"
     ))?;
@@ -442,8 +454,7 @@ pub fn list(conn: &Connection, text: &str, limit: u32, offset: u32) -> Result<Ve
         let Some(download) = rows.next().transpose()? else {
             break;
         };
-        if !needle.is_empty()
-            && !download.url.to_lowercase().contains(&needle)
+        if !download.url.to_lowercase().contains(&needle)
             && !download.path.to_lowercase().contains(&needle)
         {
             continue;
