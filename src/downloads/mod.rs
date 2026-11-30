@@ -127,9 +127,48 @@ pub fn classify_danger(path: &str) -> Danger {
 }
 
 const RESERVED_NAMES: &[&str] = &[
-    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
-    "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+    "con",
+    "prn",
+    "aux",
+    "nul",
+    "conin$",
+    "conout$",
+    "com1",
+    "com2",
+    "com3",
+    "com4",
+    "com5",
+    "com6",
+    "com7",
+    "com8",
+    "com9",
+    "lpt1",
+    "lpt2",
+    "lpt3",
+    "lpt4",
+    "lpt5",
+    "lpt6",
+    "lpt7",
+    "lpt8",
+    "lpt9",
+    // Windows reads the superscript digits as COM1-3 and LPT1-3 too.
+    "com\u{b9}",
+    "com\u{b2}",
+    "com\u{b3}",
+    "lpt\u{b9}",
+    "lpt\u{b2}",
+    "lpt\u{b3}",
 ];
+
+/// Is `name` (a whole file name) one Windows takes for a device rather than
+/// a file? It looks only at what comes before the first dot, and ignores
+/// spaces and dots at its end: "nul.txt", "CON .log" and "aux..pdf" are all
+/// devices.
+fn is_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or("");
+    let stem = stem.trim_end_matches([' ', '.']).to_lowercase();
+    RESERVED_NAMES.contains(&stem.as_str())
+}
 
 /// Turns an untrusted suggested file name into a safe single path component.
 pub fn sanitize_filename(name: &str) -> String {
@@ -152,8 +191,7 @@ pub fn sanitize_filename(name: &str) -> String {
     if clean.is_empty() {
         return "download".to_string();
     }
-    let stem = clean.split('.').next().unwrap_or("").to_ascii_lowercase();
-    if RESERVED_NAMES.contains(&stem.as_str()) {
+    if is_device_name(&clean) {
         clean.insert(0, '_');
     }
     // Keep the extension when shortening.
@@ -386,19 +424,37 @@ pub fn get(conn: &Connection, id: i64) -> Result<Option<Download>> {
 }
 
 /// Downloads, newest first, optionally filtered by URL/path substring.
+///
+/// The text is compared without regard to case in every alphabet, not only
+/// in ASCII as SQLite's `lower()` and `LIKE` do: a file saved as
+/// "Отчёт.pdf" is found by "отчёт". The list of downloads is short enough
+/// to be compared here rather than kept folded in a column of its own.
 pub fn list(conn: &Connection, text: &str, limit: u32, offset: u32) -> Result<Vec<Download>> {
-    let pattern = format!(
-        "%{}%",
-        crate::history::escape_like(&text.trim().to_lowercase())
-    );
+    let limit = limit.min(1000) as usize;
+    let needle = text.trim().to_lowercase();
     let mut stmt = conn.prepare_cached(&format!(
-        "SELECT {COLUMNS} FROM downloads
-         WHERE lower(url) LIKE ?1 ESCAPE '\\' OR lower(path) LIKE ?1 ESCAPE '\\'
-         ORDER BY started_at DESC, id DESC LIMIT ?2 OFFSET ?3"
+        "SELECT {COLUMNS} FROM downloads ORDER BY started_at DESC, id DESC"
     ))?;
-    let rows = stmt.query_map(params![pattern, limit.min(1000), offset], row_to_download)?;
-    rows.collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(Into::into)
+    let mut rows = stmt.query_map([], row_to_download)?;
+    let mut found = Vec::new();
+    let mut skipped = 0;
+    while found.len() < limit {
+        let Some(download) = rows.next().transpose()? else {
+            break;
+        };
+        if !needle.is_empty()
+            && !download.url.to_lowercase().contains(&needle)
+            && !download.path.to_lowercase().contains(&needle)
+        {
+            continue;
+        }
+        if skipped < offset {
+            skipped += 1;
+            continue;
+        }
+        found.push(download);
+    }
+    Ok(found)
 }
 
 /// Removes an entry from the list (the file on disk is left alone).
@@ -727,6 +783,18 @@ mod tests {
         assert_eq!(sanitize_filename("CON"), "_CON");
         assert_eq!(sanitize_filename("nul.txt"), "_nul.txt");
         assert_eq!(sanitize_filename("COM1.log"), "_COM1.log");
+        // What Windows also takes for a device: spaces before the dot, the
+        // console's own names, superscript port numbers.
+        assert_eq!(sanitize_filename("con .txt"), "_con .txt");
+        assert_eq!(sanitize_filename("AUX  .tar.gz"), "_AUX  .tar.gz");
+        assert_eq!(sanitize_filename("CONIN$"), "_CONIN$");
+        assert_eq!(sanitize_filename("conout$.log"), "_conout$.log");
+        assert_eq!(sanitize_filename("COM\u{b9}.txt"), "_COM\u{b9}.txt");
+        assert_eq!(sanitize_filename("lpt\u{b3}"), "_lpt\u{b3}");
+        // Names that only begin like a device are files.
+        assert_eq!(sanitize_filename("console.log"), "console.log");
+        assert_eq!(sanitize_filename("com10.txt"), "com10.txt");
+        assert_eq!(sanitize_filename("nullable.json"), "nullable.json");
         assert_eq!(sanitize_filename("tab\tnew\nline.txt"), "tab_new_line.txt");
         // Right-to-left override spoofing ("...gpj.exe" shown as "...exe.jpg").
         assert_eq!(sanitize_filename("photo\u{202E}gpj.exe"), "photo_gpj.exe");
@@ -979,5 +1047,46 @@ mod tests {
         assert_eq!(list(&conn, "", 10, 0).unwrap()[0].id, b);
         remove(&conn, b).unwrap();
         assert!(list(&conn, "", 10, 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_list_is_searched_without_regard_to_case_in_any_alphabet() {
+        let conn = open_memory_connection(&PROFILE_SCHEMA).unwrap();
+        for (url, path) in [
+            ("https://site.example/a", r"C:\Загрузки\Отчёт за 2026.pdf"),
+            ("https://site.example/b", r"C:\Загрузки\ПЛАН.docx"),
+            ("https://ПРИМЕР.рф/c", r"C:\Загрузки\100%_done.txt"),
+            ("https://site.example/d", r"C:\Загрузки\notes.txt"),
+        ] {
+            insert(&conn, url, path, "", -1, false).unwrap();
+        }
+        let names = |text: &str| -> Vec<String> {
+            list(&conn, text, 10, 0)
+                .unwrap()
+                .into_iter()
+                .map(|d| file_name_of(&d.path))
+                .collect()
+        };
+        assert_eq!(names("отчёт"), ["Отчёт за 2026.pdf"]);
+        assert_eq!(names("ОТЧЁТ"), ["Отчёт за 2026.pdf"]);
+        assert_eq!(names("план"), ["ПЛАН.docx"]);
+        assert_eq!(names("пример.рф"), ["100%_done.txt"]);
+        // Characters LIKE treats as patterns are only themselves.
+        assert_eq!(names("%"), ["100%_done.txt"]);
+        assert_eq!(names("_"), ["100%_done.txt"]);
+        assert!(names("нет такого").is_empty());
+        // Newest first, and paging counts only what matched.
+        assert_eq!(names("загрузки").len(), 4);
+        let page = list(&conn, "загрузки", 2, 1).unwrap();
+        assert_eq!(
+            page.iter()
+                .map(|d| file_name_of(&d.path))
+                .collect::<Vec<_>>(),
+            ["100%_done.txt", "ПЛАН.docx"]
+        );
+    }
+
+    fn file_name_of(path: &str) -> String {
+        path.rsplit('\\').next().unwrap_or(path).to_string()
     }
 }
