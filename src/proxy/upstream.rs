@@ -74,9 +74,13 @@ impl Upstream {
     /// credentials.
     pub fn proxy_authorization(&self) -> Option<Secret> {
         self.credentials.as_ref().map(|c| {
-            let raw = format!("{}:{}", c.username, c.password.expose());
+            let mut raw = format!("{}:{}", c.username, c.password.expose());
             let encoded = base64::engine::general_purpose::STANDARD.encode(raw.as_bytes());
-            Secret::new(format!("Basic {encoded}"))
+            zeroize::Zeroize::zeroize(&mut raw);
+            let secret = Secret::new(format!("Basic {encoded}"));
+            let mut encoded = encoded;
+            zeroize::Zeroize::zeroize(&mut encoded);
+            secret
         })
     }
 }

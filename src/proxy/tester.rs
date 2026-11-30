@@ -159,6 +159,11 @@ pub(super) struct Fetched {
     pub(super) body: Vec<u8>,
     /// The value of the `Location` header, if the answer has one.
     pub(super) location: Option<String>,
+    /// Whether this was a plain HTTP request forwarded by `upstream`
+    /// itself, as opposed to a tunnel to the real destination - so a
+    /// status line in the answer can be attributed to the proxy only when
+    /// this is true.
+    pub(super) forward: bool,
     connect: Duration,
     ready: Duration,
     latency: Duration,
@@ -288,6 +293,7 @@ pub(super) async fn fetch(
         status,
         body,
         location,
+        forward,
         connect: timings.connect,
         ready,
         latency: latency.unwrap_or_default(),
@@ -378,7 +384,10 @@ pub async fn check(
                     Some("the proxy works, but the check service did not report an address".into());
             }
         }
-        407 => {
+        // Only a real reason to blame the proxy for it: a direct check, or
+        // a tunnelled one where the far end itself answers 407 for its own
+        // reasons, is not a proxy auth challenge at all.
+        407 if fetched.forward => {
             let has_credentials = upstream.is_some_and(|u| u.credentials.is_some());
             result.status = if has_credentials {
                 CheckStatus::AuthFailed
@@ -661,6 +670,33 @@ mod tests {
         assert!(!result.ok);
         assert_eq!(result.status, CheckStatus::TlsError);
         assert_eq!(result.external_ip, None);
+    }
+
+    #[tokio::test]
+    async fn a_407_from_the_target_itself_is_not_blamed_on_a_proxy() {
+        let origin = HttpOrigin::start(OriginBehavior {
+            status: 407,
+            ..OriginBehavior::text("not actually a proxy challenge")
+        })
+        .await;
+
+        // No proxy at all: there is nothing to blame.
+        let direct_url = format!("http://127.0.0.1:{}/", origin.port());
+        let direct = check(None, &direct_url, &tls(), TIMEOUT).await;
+        assert!(!direct.ok);
+        assert_eq!(direct.status, CheckStatus::BadResponse);
+
+        // Tunnelled through a SOCKS5 proxy: the 407 still comes from the
+        // target at the far end of the tunnel, not from the proxy itself.
+        let socks = MockProxy::socks5(ProxyBehavior {
+            map_all_to: Some(origin.port()),
+            ..ProxyBehavior::default()
+        })
+        .await;
+        let up = upstream(ProxyKind::Socks5, socks.port(), None);
+        let tunnelled = check(Some(&up), "http://check.invalid/", &tls(), TIMEOUT).await;
+        assert!(!tunnelled.ok);
+        assert_eq!(tunnelled.status, CheckStatus::BadResponse);
     }
 
     #[tokio::test]

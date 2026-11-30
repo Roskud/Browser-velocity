@@ -1158,6 +1158,7 @@ export default {
   "error.download_unreachable": "The extension store could not be reached.",
   "error.download_tls": "No secure connection to the store: its certificate did not verify.",
   "error.download_failed": "Fetching the package was interrupted.",
+  "error.download_too_many_redirects": "The store redirected the download too many times.",
   "error.download_status": "The store answered with an error.",
   "error.download_timeout": "The store did not answer in time.",
   "hist.search": "Search history",

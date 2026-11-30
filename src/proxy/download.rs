@@ -89,7 +89,7 @@ impl DownloadError {
             DownloadError::Tls(_) => "download_tls",
             DownloadError::Exchange(_) => "download_failed",
             DownloadError::Status(_) => "download_status",
-            DownloadError::TooManyRedirects => "download_failed",
+            DownloadError::TooManyRedirects => "download_too_many_redirects",
             DownloadError::Timeout => "download_timeout",
         }
     }
@@ -337,6 +337,8 @@ mod tests {
     const SUFFIX: &str = ".dl.delivery.mp.microsoft.com";
     const PLAIN_HOST: &str = "msedgeextensions.f.tlu.dl.delivery.mp.microsoft.com";
     const SECURE_HOST: &str = "msedgeextensions.sf.tlu.dl.delivery.mp.microsoft.com";
+    const LOOP_HOST: &str = "redirect-loop.example";
+    const LOOP_LOCATION: &str = "https://redirect-loop.example/next";
     /// The address of a file as Microsoft hands it out: signed, with
     /// escapes in its query that must reach the server as they are.
     const FILE: &str =
@@ -545,6 +547,32 @@ mod tests {
         );
         assert_eq!(origin.requests().len(), 1);
         assert!(to_evil.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn too_many_redirects_gets_its_own_code_distinct_from_exchange() {
+        let (acceptor, roots) = tls_acceptor(LOOP_HOST);
+        let looping = redirecting(LOOP_LOCATION, Some(acceptor)).await;
+        let proxy = mapped_to(looping.port()).await;
+        let route = via(&proxy);
+        let route_for =
+            move |_: &str| -> Result<Option<Arc<Upstream>>, String> { Ok(route.clone()) };
+        let tls = TlsSettings::with_roots(roots).unwrap();
+        let start = url::Url::parse(LOOP_LOCATION).unwrap();
+
+        let failure = download(&start, &route_for, &tls, "T", 1024, SECOND)
+            .await
+            .unwrap_err();
+        assert_eq!(failure, DownloadError::TooManyRedirects);
+        assert_eq!(failure.code(), "download_too_many_redirects");
+        // Distinct from a mid-transfer break: the UI can tell the two
+        // apart instead of showing the same generic message for both.
+        assert_ne!(
+            failure.code(),
+            DownloadError::Exchange(String::new()).code()
+        );
+        // Every hop asked - it never gives up early.
+        assert_eq!(proxy.requests().len(), MAX_HOPS + 1);
     }
 
     #[tokio::test]

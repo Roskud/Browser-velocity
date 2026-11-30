@@ -1160,6 +1160,7 @@ export default {
   "error.download_unreachable": "Не удалось связаться с магазином расширений.",
   "error.download_tls": "Защищённое соединение с магазином не установлено: сертификат не прошёл проверку.",
   "error.download_failed": "Загрузка пакета прервалась.",
+  "error.download_too_many_redirects": "Магазин слишком много раз перенаправил загрузку.",
   "error.download_status": "Магазин ответил ошибкой.",
   "error.download_timeout": "Магазин не ответил вовремя.",
   "hist.search": "Поиск в истории",
