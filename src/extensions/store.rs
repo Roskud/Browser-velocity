@@ -184,6 +184,23 @@ fn wanted_of(installed: Vec<Installed>, root: &Path) -> Vec<Wanted> {
         .collect()
 }
 
+/// Installed, enabled extensions missing from `wanted` - the ones
+/// [`wanted_of`] silently left out because their files are no longer on
+/// disk (its own doc comment says they "stay listed"; this is where that
+/// shows). The engine is never even offered one of these, so it has
+/// nothing to refuse - unlike a real engine refusal, nothing will ever
+/// clear this on its own; it is only ever as fresh as the last read of the
+/// installed extensions and their files.
+pub fn files_missing_problems<'a>(
+    installed: &'a [Installed],
+    wanted: &'a [Wanted],
+) -> impl Iterator<Item = (String, String)> + 'a {
+    installed
+        .iter()
+        .filter(move |extension| extension.enabled && !wanted.iter().any(|w| w.id == extension.id))
+        .map(|extension| (extension.id.clone(), "its files are missing".to_string()))
+}
+
 /// Names this module gives the directory of an installed version.
 fn is_directory_name(name: &str) -> bool {
     !name.is_empty()
@@ -1244,5 +1261,53 @@ mod tests {
         assert!(wanted(&conn, &root).unwrap().is_empty());
         // It is still listed, so that the user can remove or reinstall it.
         assert_eq!(list(&conn).unwrap().len(), 1);
+        // The engine was never even offered it, so it has nothing to
+        // refuse - the gap files_missing_problems exists to close.
+        let problems: Vec<(String, String)> =
+            files_missing_problems(&list(&conn).unwrap(), &wanted(&conn, &root).unwrap()).collect();
+        assert_eq!(problems, [(installed.id, "its files are missing".into())]);
+    }
+
+    fn bare_installed(id: &str, enabled: bool) -> Installed {
+        Installed {
+            id: id.into(),
+            name: "Example".into(),
+            version: "1.0".into(),
+            description: String::new(),
+            enabled,
+            pinned: false,
+            directory: "1".into(),
+            origin: "zip".into(),
+            source: String::new(),
+            verified: false,
+            manifest_version: 3,
+            assessment: serde_json::Value::Null,
+            options_page: None,
+            popup_page: None,
+            icon: None,
+            installed_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    fn bare_wanted(id: &str) -> Wanted {
+        Wanted {
+            id: id.into(),
+            directory: "1".into(),
+            path: PathBuf::new(),
+            enabled: true,
+            options_page: None,
+            popup_page: None,
+        }
+    }
+
+    #[test]
+    fn files_missing_problems_is_silent_for_a_disabled_or_present_extension() {
+        let installed = [
+            bare_installed("present", true),
+            bare_installed("disabled", false),
+        ];
+        let wanted_now = [bare_wanted("present")];
+        assert_eq!(files_missing_problems(&installed, &wanted_now).count(), 0);
     }
 }

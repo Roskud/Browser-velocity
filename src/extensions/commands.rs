@@ -468,6 +468,22 @@ fn reply_with_list(app: &mut App, responder: Responder, extra: Value) {
     }));
 }
 
+/// The address `extensions.open`/`extensions.popup` would open for `id`'s
+/// `page` ("options" or "popup"), given what the engine was told to want -
+/// or `None` if there is no such page, the extension is not enabled, or
+/// `page` names neither.
+fn wanted_page_url(wanted: &[store::Wanted], id: &str, page: &str) -> Option<String> {
+    wanted
+        .iter()
+        .find(|extension| extension.id == id && extension.enabled)
+        .and_then(|extension| match page {
+            "options" => extension.options_page.as_ref(),
+            "popup" => extension.popup_page.as_ref(),
+            _ => None,
+        })
+        .map(|page| page_url(id, page))
+}
+
 pub fn handle(
     win: &mut BrowserWindow,
     core: &mut Core,
@@ -835,19 +851,18 @@ pub fn handle(
                     "extensions do not run in private windows",
                 )));
             }
+            // Not for an extension the engine refused: it has none of its
+            // pages, the same as open_extension_popup's own popup_url().
+            if core.extension_problems.contains_key(&open.id) {
+                return Some(Err(error(
+                    "extension_page_unavailable",
+                    "this extension has no such page, or does not run",
+                )));
+            }
             // The address is put together here, from what the extension's
             // manifest named when it was installed: a page cannot ask for
             // any other.
-            let url = core
-                .extensions_wanted
-                .iter()
-                .find(|extension| extension.id == open.id && extension.enabled)
-                .and_then(|extension| match open.page.as_str() {
-                    "options" => extension.options_page.as_ref(),
-                    "popup" => extension.popup_page.as_ref(),
-                    _ => None,
-                })
-                .map(|page| page_url(&open.id, page))
+            let url = wanted_page_url(&core.extensions_wanted, &open.id, &open.page)
                 .filter(|url| core.is_offered_extension_page(url));
             let Some(url) = url else {
                 return Some(Err(error(
@@ -930,5 +945,110 @@ pub fn handle(
             "unknown_command",
             format!("no handler for '{command}'"),
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wanted(id: &str, enabled: bool) -> store::Wanted {
+        store::Wanted {
+            id: id.into(),
+            directory: "1".into(),
+            path: PathBuf::new(),
+            enabled,
+            options_page: Some("options.html".into()),
+            popup_page: Some("popup.html".into()),
+        }
+    }
+
+    #[test]
+    fn wanted_page_url_resolves_an_enabled_extensions_own_pages() {
+        let list = [wanted("abc", true)];
+        assert_eq!(
+            wanted_page_url(&list, "abc", "options"),
+            Some("chrome-extension://abc/options.html".into())
+        );
+        assert_eq!(
+            wanted_page_url(&list, "abc", "popup"),
+            Some("chrome-extension://abc/popup.html".into())
+        );
+    }
+
+    #[test]
+    fn wanted_page_url_is_none_for_anything_that_does_not_match() {
+        let list = [wanted("abc", true), wanted("disabled", false)];
+        assert_eq!(wanted_page_url(&list, "missing", "options"), None);
+        assert_eq!(wanted_page_url(&list, "disabled", "options"), None);
+        assert_eq!(wanted_page_url(&list, "abc", "not-a-page"), None);
+    }
+
+    fn installed(id: &str, enabled: bool) -> Installed {
+        Installed {
+            id: id.into(),
+            name: "Example".into(),
+            version: "1.0".into(),
+            description: String::new(),
+            enabled,
+            pinned: false,
+            directory: "1".into(),
+            origin: "zip".into(),
+            source: String::new(),
+            verified: false,
+            manifest_version: 3,
+            assessment: Value::Null,
+            options_page: None,
+            popup_page: None,
+            icon: None,
+            installed_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    fn state(allowed: bool, held: bool, problems: &[(&str, &str)]) -> ListState {
+        ListState {
+            allowed,
+            held,
+            problems: problems
+                .iter()
+                .map(|(id, why)| (id.to_string(), why.to_string()))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn list_of_reports_the_problem_the_engine_gave_for_a_refused_extension() {
+        let list = [installed("ok", true), installed("refused", true)];
+        let value = list_of(&list, &state(true, false, &[("refused", "0x80004005")]));
+        let by_id = |id: &str| {
+            value["extensions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["id"] == id)
+                .unwrap()
+        };
+        assert_eq!(by_id("ok")["problem"], Value::Null);
+        assert_eq!(by_id("refused")["problem"], "0x80004005");
+    }
+
+    #[test]
+    fn list_of_says_a_restart_is_needed_only_when_something_enabled_awaits_one() {
+        let enabled = [installed("a", true)];
+        let disabled = [installed("a", false)];
+        assert_eq!(
+            list_of(&enabled, &state(false, false, &[]))["restart_needed"],
+            true
+        );
+        assert_eq!(
+            list_of(&disabled, &state(false, false, &[]))["restart_needed"],
+            false
+        );
+        // Already running: no restart is waited on regardless.
+        assert_eq!(
+            list_of(&enabled, &state(true, false, &[]))["restart_needed"],
+            false
+        );
     }
 }

@@ -28,6 +28,18 @@ fn unavailable(why: &str) -> EngineReport {
     }
 }
 
+/// Disables every entry of `wanted` while `held` - "never silently fall
+/// back to running extensions while a mandatory proxy's route is paused."
+/// The engine still keeps them (see `plan_extensions`'s own doc comment);
+/// they just do not run.
+fn apply_held(wanted: &mut [Wanted], held: bool) {
+    if held {
+        for extension in wanted {
+            extension.enabled = false;
+        }
+    }
+}
+
 impl Core {
     /// How extensions stand in this run, as the toolbar and its menu say.
     pub fn extension_state(&self) -> super::toolbar::EngineState {
@@ -82,12 +94,7 @@ impl Core {
             );
         }
         let mut wanted: Vec<Wanted> = self.extensions_wanted.clone();
-        if held {
-            // The engine keeps them; they do not run.
-            for extension in &mut wanted {
-                extension.enabled = false;
-            }
-        }
+        apply_held(&mut wanted, held);
         // What the engine has and is given is worked out when the plan is
         // carried out (see NetContext::apply_extension_plan).
         let given: HashMap<String, String> = wanted
@@ -226,7 +233,11 @@ impl App {
             }
         }
         if context == DEFAULT_CONTEXT {
-            let problems: HashMap<String, String> = report.refused.iter().cloned().collect();
+            let mut problems: HashMap<String, String> = report.refused.iter().cloned().collect();
+            problems.extend(store::files_missing_problems(
+                &self.core.extensions_installed,
+                &self.core.extensions_wanted,
+            ));
             if problems != self.core.extension_problems {
                 self.core.extension_problems = problems;
                 self.extensions_changed();
@@ -234,5 +245,33 @@ impl App {
         }
         // A plan left while the engine was busy with this one has its turn.
         self.carry_out_extension_plans();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wanted(id: &str, enabled: bool) -> Wanted {
+        Wanted {
+            id: id.into(),
+            directory: "1".into(),
+            path: std::path::PathBuf::new(),
+            enabled,
+            options_page: None,
+            popup_page: None,
+        }
+    }
+
+    #[test]
+    fn apply_held_disables_everything_while_held_and_nothing_otherwise() {
+        let mut list = [wanted("a", true), wanted("b", false)];
+        apply_held(&mut list, false);
+        assert!(list[0].enabled);
+        assert!(!list[1].enabled);
+
+        apply_held(&mut list, true);
+        assert!(!list[0].enabled, "held must disable an extension too");
+        assert!(!list[1].enabled);
     }
 }

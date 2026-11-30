@@ -164,7 +164,10 @@ fn is_reserved_device(component: &str) -> bool {
 /// that leads out, nothing Windows reads differently from how it is
 /// written.
 pub fn safe_path(name: &str) -> Option<String> {
-    if name.is_empty() || name.chars().count() > MAX_PATH_CHARS {
+    // Windows counts path length in UTF-16 code units, not Rust chars: a
+    // codepoint outside the Basic Multilingual Plane (many emoji, CJK
+    // Extension-B and beyond) is 1 char but a surrogate pair, 2 units.
+    if name.is_empty() || name.encode_utf16().count() > MAX_PATH_CHARS {
         return None;
     }
     let mut components = Vec::new();
@@ -322,11 +325,14 @@ impl Package {
                 if files.len() >= LIMITS.max_entries {
                     return Err(ZipError::TooManyEntries(LIMITS.max_entries).into());
                 }
-                let content = read_limited(&entry.path(), LIMITS.max_file_bytes)?;
+                // The remaining budget, not just this one file's own limit:
+                // read_limited's own metadata check then refuses an
+                // oversized file before reading any of it, rather than
+                // reading up to max_file_bytes only to notice afterwards
+                // that it pushed the package's total over budget.
+                let remaining = LIMITS.max_total_bytes.saturating_sub(total);
+                let content = read_limited(&entry.path(), LIMITS.max_file_bytes.min(remaining))?;
                 total += content.len() as u64;
-                if total > LIMITS.max_total_bytes {
-                    return Err(ZipError::TooLarge(LIMITS.max_total_bytes).into());
-                }
                 files.push((path, content));
             }
         }
@@ -815,6 +821,36 @@ mod tests {
         ] {
             assert!(safe_path(name).is_some(), "{name}");
         }
+    }
+
+    #[test]
+    fn safe_path_counts_utf16_units_like_windows_does_not_chars() {
+        // 😀 is one Rust char outside the Basic Multilingual Plane: two
+        // UTF-16 units once Windows actually counts it in a path.
+        let chars = "😀".repeat(MAX_PATH_CHARS / 2);
+        assert_eq!(chars.chars().count(), MAX_PATH_CHARS / 2);
+        assert_eq!(chars.encode_utf16().count(), MAX_PATH_CHARS);
+        assert!(safe_path(&chars).is_some(), "right at the limit");
+        let over = format!("{chars}x");
+        assert_eq!(over.chars().count(), MAX_PATH_CHARS / 2 + 1);
+        assert!(
+            safe_path(&over).is_none(),
+            "{} UTF-16 units must be refused despite only {} chars",
+            over.encode_utf16().count(),
+            over.chars().count()
+        );
+    }
+
+    #[test]
+    fn read_limited_refuses_a_file_one_byte_over_its_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("big");
+        fs::write(&file, vec![7u8; 4096]).unwrap();
+        assert!(matches!(
+            read_limited(&file, 4095),
+            Err(PackageError::TooLarge)
+        ));
+        assert_eq!(read_limited(&file, 4096).unwrap().len(), 4096);
     }
 
     #[test]

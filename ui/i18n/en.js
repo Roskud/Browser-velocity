@@ -1149,6 +1149,7 @@ export default {
   "error.extension_upload_gone": "Sending the file was interrupted. Choose the file again.",
   "error.extension_offer_gone": "This offer is not valid any more. Choose the package again.",
   "error.extension_page_unavailable": "The extension has no such page, or does not run at the moment.",
+  "error.extension_private": "Extensions do not run in private windows.",
   "error.extension_another_identity": "An extension of this identifier is installed, and its identity was established in another way. Remove it first.",
   "error.download_route_unknown": "With System proxy or PAC, the browser can't tell which route tabs take, so it doesn't download from the store. Choose another proxy mode or install from a file.",
   "error.update_network": "Couldn't reach GitHub. Check your internet connection.",
