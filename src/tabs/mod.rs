@@ -62,6 +62,10 @@ pub struct Tab {
     pub last_active_ms: i64,
     /// Requests blocked on the current page.
     pub blocked: u32,
+    /// When the tab last played sound or stopped playing it (Unix ms): a
+    /// tab between two tracks, or in the quiet of a call, is not idle.
+    #[serde(skip)]
+    pub last_audible_ms: i64,
     pub security: Security,
     /// Error code when the tab shows the error page.
     pub error: Option<String>,
@@ -90,6 +94,7 @@ impl Tab {
             context: DEFAULT_CONTEXT.to_string(),
             last_active_ms: 0,
             blocked: 0,
+            last_audible_ms: 0,
             error: None,
             opener: None,
         }

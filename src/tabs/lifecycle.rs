@@ -32,13 +32,12 @@ pub struct TabActivity {
     pub is_active: bool,
     pub has_active_download: bool,
     /// Whether the tab captures camera/microphone/screen, or holds some
-    /// other open connection the user depends on - meant to be reported by
-    /// the WebView layer. As of this writing nothing sets this to `true`:
-    /// the one caller (`App::housekeeping`) always passes `false`, so a
-    /// sustained in-page transfer that is not a WebView2 download (a page's
-    /// own `fetch`/`XHR` upload, for instance) has no detector here at all.
-    /// `decide` cannot make a promise this field cannot keep; see the floor
-    /// below that stands in for one regardless.
+    /// other open connection the user depends on. The engine reports no
+    /// capture as such: `App::housekeeping` sets it for a page that asked
+    /// for the camera or the microphone (a call, a recording), until the
+    /// tab's next page. A sustained in-page transfer that is not a WebView2
+    /// download (a page's own `fetch`/`XHR` upload, for instance) still has
+    /// no detector here; see the floor below that stands in for one.
     pub is_capturing: bool,
 }
 
@@ -48,7 +47,10 @@ pub fn decide(
     activity: TabActivity,
     now_ms: i64,
 ) -> LifecycleAction {
+    // Sound a few minutes ago: music between two tracks, a call gone quiet.
+    const RECENTLY_AUDIBLE_MS: i64 = 5 * 60_000;
     if activity.is_active
+        || now_ms.saturating_sub(tab.last_audible_ms) < RECENTLY_AUDIBLE_MS
         || activity.has_active_download
         || activity.is_capturing
         || tab.loading
@@ -83,7 +85,7 @@ pub fn decide(
     };
     // A web page is never discarded straight from Live. Nothing here can
     // see whether a page's own script is still mid-upload or otherwise
-    // depends on staying put (is_capturing above is never actually set),
+    // depends on staying put (is_capturing covers calls, not uploads),
     // so every web tab is made to Sleep first - which does stop its
     // scripts, per LifecycleAction::Sleep's own doc comment - before the
     // WebView is ever destroyed outright. Internal pages have no script of
@@ -139,6 +141,30 @@ mod tests {
     fn fresh_tabs_are_kept() {
         assert_eq!(
             decide(POLICY, &live_tab(), idle(), 5 * MIN),
+            LifecycleAction::Keep
+        );
+    }
+
+    #[test]
+    fn a_tab_that_played_sound_a_few_minutes_ago_is_not_idle() {
+        let now = 600 * MIN;
+        let mut tab = live_tab();
+        // Between two tracks, or in the quiet of a call.
+        tab.last_audible_ms = now - 2 * MIN;
+        assert_eq!(decide(POLICY, &tab, idle(), now), LifecycleAction::Keep);
+        // Quiet for longer: idle like any other.
+        tab.last_audible_ms = now - 30 * MIN;
+        assert_ne!(decide(POLICY, &tab, idle(), now), LifecycleAction::Keep);
+    }
+
+    #[test]
+    fn a_tab_in_a_call_is_kept_however_long_it_is_quiet() {
+        let activity = TabActivity {
+            is_capturing: true,
+            ..TabActivity::default()
+        };
+        assert_eq!(
+            decide(POLICY, &live_tab(), activity, 600 * MIN),
             LifecycleAction::Keep
         );
     }

@@ -1174,10 +1174,9 @@ impl App {
                     let activity = TabActivity {
                         is_active: active == Some(tab.id),
                         has_active_download: downloading,
-                        // No WebView-layer capture/transfer signal exists
-                        // yet (see TabActivity::is_capturing) - always
-                        // false until one does.
-                        is_capturing: false,
+                        // The page asked for the camera or the microphone
+                        // (the engine reports no capture as such).
+                        is_capturing: win.nav.get(&tab.id).is_some_and(|meta| meta.media_capture),
                     };
                     (tab.id, lifecycle::decide(policy, tab, activity, now))
                 })

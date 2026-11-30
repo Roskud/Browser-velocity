@@ -197,6 +197,7 @@ impl BrowserWindow {
                 meta.error_page_due = false;
                 meta.restart_after_error_page = None;
                 meta.translated = false;
+                meta.media_capture = false;
                 meta.translate_busy = false;
                 self.remove_infobars_tagged(&format!("unresponsive:{id}"));
                 let meta = self.nav.entry(id).or_default();
@@ -385,6 +386,7 @@ impl BrowserWindow {
             ViewEvent::Audio { audible } => {
                 if let Some(tab) = self.strip.get_mut(id) {
                     tab.audible = audible;
+                    tab.last_audible_ms = now_ms();
                     self.mark_dirty();
                 }
             }
@@ -1096,6 +1098,11 @@ impl BrowserWindow {
         kind: String,
         user_initiated: bool,
     ) {
+        if matches!(kind.as_str(), "camera" | "microphone") {
+            // A call, or a recording: the tab is not to be put to sleep while
+            // its page is there (see `TabActivity::is_capturing`).
+            self.nav.entry(id).or_default().media_capture = true;
+        }
         let site = navigation::origin_of(&origin).unwrap_or_default();
         // Internal pages are never asked through this path, and requests from
         // origins we cannot name are denied.

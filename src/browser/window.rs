@@ -169,6 +169,9 @@ pub struct NavMeta {
     pub translate_generation: u64,
     /// A translation, or what follows one, is being asked for.
     pub translate_busy: bool,
+    /// The page asked for the camera or the microphone: likely a call or a
+    /// recording, kept awake until the next page.
+    pub media_capture: bool,
 }
 
 pub use super::infobars::{Infobar, InfobarAction, Infobars};
