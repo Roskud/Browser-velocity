@@ -226,7 +226,7 @@ textarea {
   padding: 0 10px;
   border: 1px solid var(--line-strong);
   border-radius: var(--radius-s);
-  background: var(--bg-0);
+  background: var(--field-bg);
   color: var(--text-1);
   user-select: text;
   transition: border-color var(--fast) var(--ease), box-shadow var(--fast) var(--ease);

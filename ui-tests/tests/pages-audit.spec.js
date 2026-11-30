@@ -1,0 +1,473 @@
+// What the audit of the velocity:// pages found, fixed: the new tab, history,
+// bookmarks, downloads, performance and error pages, and the dialogs the
+// pages share.
+const { test, expect } = require("@playwright/test");
+const { installMockHost, collectErrors, defaults } = require("../mock-host");
+
+const clone = (value) => JSON.parse(JSON.stringify(value));
+
+/**
+ * Opens a page with the mock host, in `theme` (the host says so too).
+ * `delays` holds the answer to a command back for so many milliseconds (a
+ * slow host); `init` is a script of the test's own, run after the mock's.
+ */
+async function open(page, name, { overrides = {}, lang = "en", theme = "dark", query = {}, delays = {}, init = null } = {}) {
+  const errors = collectErrors(page);
+  const pageInit = clone(defaults["page.init"]);
+  pageInit.ui.theme = theme;
+  await installMockHost(page, { "page.init": pageInit, ...overrides });
+  await page.addInitScript((delays) => {
+    const original = window.ipc.postMessage.bind(window.ipc);
+    window.ipc.postMessage = (text) => {
+      const wait = delays[JSON.parse(text).cmd] || 0;
+      if (wait) setTimeout(() => original(text), wait);
+      else original(text);
+    };
+  }, delays);
+  if (init) await page.addInitScript(init);
+  const params = new URLSearchParams(Object.assign({ theme, lang }, query));
+  await page.goto(`/pages/${name}.html?${params}`);
+  await expect.poll(() => page.evaluate(() => window.__mock.count("page.init"))).toBe(1);
+  return errors;
+}
+
+const last = (page, cmd) => page.evaluate((cmd) => window.__mock.last(cmd), cmd);
+const count = (page, cmd) => page.evaluate((cmd) => window.__mock.count(cmd), cmd);
+const calls = (page, cmd) => page.evaluate((cmd) => window.__mock.calls.filter((call) => call.cmd === cmd).map((call) => call.args), cmd);
+
+// ------------------------------------------------------------- new tab --
+
+for (const sites of [1, 3, 8]) {
+  test(`new tab: ${sites} frequently visited site(s) sit centred under the search box`, async ({ page }) => {
+    await page.setViewportSize({ width: 1366, height: 768 });
+    const list = Array.from({ length: sites }, (_, index) => ({ url: `https://s${index}.example/`, title: `Site ${index}`, host: `s${index}.example`, visits: 10, favicon: null }));
+    const errors = await open(page, "newtab", { overrides: { "history.top_sites": list } });
+    await expect(page.locator(".nt-site")).toHaveCount(sites);
+    const geometry = await page.evaluate(() => {
+      const box = document.querySelector(".nt-search-box").getBoundingClientRect();
+      const tiles = [...document.querySelectorAll(".nt-site")].map((tile) => tile.getBoundingClientRect());
+      const rows = new Map();
+      for (const tile of tiles) rows.set(Math.round(tile.top), [...(rows.get(Math.round(tile.top)) || []), tile]);
+      return {
+        search: box.left + box.width / 2,
+        // The middle of every row of tiles.
+        rows: [...rows.values()].map((row) => (Math.min(...row.map((tile) => tile.left)) + Math.max(...row.map((tile) => tile.right))) / 2),
+        perRow: [...rows.values()].map((row) => row.length),
+      };
+    });
+    for (const middle of geometry.rows) expect(Math.abs(middle - geometry.search)).toBeLessThanOrEqual(1);
+    // Four to a row at most, as before.
+    expect(geometry.perRow).toEqual(sites === 8 ? [4, 4] : [sites]);
+    expect(errors).toEqual([]);
+  });
+}
+
+test("new tab: the remove button shows when the keyboard reaches it", async ({ page }) => {
+  const errors = await open(page, "newtab");
+  await page.locator(".nt-site").first().focus();
+  await page.keyboard.press("Tab");
+  const remove = page.locator(".nt-site-remove").first();
+  await expect(remove).toBeFocused();
+  await expect.poll(() => remove.evaluate((node) => getComputedStyle(node).opacity)).toBe("1");
+  // The other tiles' buttons stay out of the way.
+  expect(await page.locator(".nt-site-remove").nth(1).evaluate((node) => getComputedStyle(node).opacity)).toBe("0");
+  expect(errors).toEqual([]);
+});
+
+test("new tab: a suggestion that switches tabs says so, and a search names its engine", async ({ page }) => {
+  const errors = await open(page, "newtab", { lang: "ru" });
+  await page.locator(".nt-input").fill("rust");
+  const rows = page.locator(".nt-suggestion");
+  await expect(rows).toHaveCount(4);
+  await expect(rows.nth(0).locator(".kind")).toHaveText("DuckDuckGo");
+  await expect(rows.nth(3).locator(".kind")).toHaveText("Перейти на вкладку");
+  // A page or a bookmark has nothing to add.
+  await expect(rows.nth(1).locator(".kind")).toHaveCount(0);
+  await expect(rows.nth(2).locator(".kind")).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
+// ------------------------------------------------------------- dialogs --
+
+test("dialog: a double click on Save while the host is slow adds one bookmark", async ({ page }) => {
+  const errors = await open(page, "bookmarks", { overrides: { "bookmarks.add": { id: 99 } }, delays: { "bookmarks.add": 400 } });
+  await page.locator('.page-header [data-action="add"]').click();
+  const dialog = page.locator(".dialog");
+  await dialog.locator('input[type="text"]').fill("Example");
+  await dialog.locator('input[type="url"]').fill("https://example.com/");
+  const save = dialog.getByRole("button", { name: "Save" });
+  await save.dblclick();
+  // While the host works, the buttons wait too.
+  await expect(save).toBeDisabled();
+  await expect(save).toHaveAttribute("aria-busy", "true");
+  await expect(dialog.getByRole("button", { name: "Cancel" })).toBeDisabled();
+  await expect(dialog).toHaveCount(0);
+  expect(await count(page, "bookmarks.add")).toBe(1);
+  expect(errors).toEqual([]);
+});
+
+test("dialog: a double click on Create makes one profile", async ({ page }) => {
+  const errors = await open(page, "profiles", { overrides: { "profiles.create": null }, delays: { "profiles.create": 400 }, lang: "ru" });
+  await page.locator(".page-header .btn.primary").click();
+  await page.locator(".dialog input").fill("Работа");
+  await page.locator(".dialog").getByRole("button", { name: "Создать" }).dblclick();
+  await expect(page.locator(".dialog")).toHaveCount(0);
+  expect(await count(page, "profiles.create")).toBe(1);
+  expect(errors).toEqual([]);
+});
+
+test("dialog: after a failure the buttons work again and the dialog stays", async ({ page }) => {
+  const errors = await open(page, "bookmarks", {
+    overrides: { "bookmarks.add": { __error: { code: "url_not_allowed", message: "this kind of URL cannot be bookmarked" } } },
+    delays: { "bookmarks.add": 200 },
+  });
+  await page.locator('.page-header [data-action="add"]').click();
+  const dialog = page.locator(".dialog");
+  await dialog.locator('input[type="text"]').fill("Script");
+  await dialog.locator('input[type="url"]').fill("https://example.com/");
+  const save = dialog.getByRole("button", { name: "Save" });
+  await save.click();
+  await expect(page.locator(".page-toast")).toHaveText("This kind of address can't be bookmarked.");
+  await expect(save).toBeEnabled();
+  await expect(save).not.toHaveAttribute("aria-busy", "true");
+  await expect(dialog.getByRole("button", { name: "Cancel" })).toBeEnabled();
+  // The focus is back on the button, to try again from the keyboard.
+  await expect(save).toBeFocused();
+  await save.click();
+  await expect.poll(() => count(page, "bookmarks.add")).toBe(2);
+  expect(errors.filter((line) => !line.includes("failed:"))).toEqual([]);
+});
+
+test("dialog: Enter in a one-line field runs the primary button", async ({ page }) => {
+  const errors = await open(page, "bookmarks", { overrides: { "bookmarks.add": { id: 99 } } });
+  await page.locator('.page-header [data-action="add"]').click();
+  await page.locator('.dialog input[type="text"]').fill("Example");
+  await page.locator('.dialog input[type="url"]').fill("https://example.com/");
+  await page.locator('.dialog input[type="url"]').press("Enter");
+  await expect(page.locator(".dialog")).toHaveCount(0);
+  expect(await calls(page, "bookmarks.add")).toEqual([{ parent_id: 1, title: "Example", url: "https://example.com/" }]);
+  expect(errors).toEqual([]);
+});
+
+test("dialog: Enter in the address of a store extension fetches it", async ({ page }) => {
+  const errors = await open(page, "extensions");
+  await page.locator('[data-action="from-store"]').click();
+  await page.locator(".dialog input").fill("https://chromewebstore.google.com/detail/dark-reader/eimadpbcbfnmbkopoojfekhnkhdbieeh");
+  await page.locator(".dialog input").press("Enter");
+  await expect.poll(() => count(page, "extensions.fetch")).toBe(1);
+  expect(errors).toEqual([]);
+});
+
+test("dialog: Enter in a list runs the primary button; in a text box it starts a new line", async ({ page }) => {
+  const errors = await open(page, "history", { overrides: { "history.clear": { removed: 0 } } });
+  await page.locator('.page-header [data-action="clear"]').click();
+  await page.locator(".dialog select").selectOption("week");
+  await page.locator(".dialog select").press("Enter");
+  await expect(page.locator(".dialog")).toHaveCount(0);
+  expect(await last(page, "history.clear")).toEqual({ range: "week" });
+  expect(errors).toEqual([]);
+
+  // The import of the proxy manager: a text box of many lines.
+  await installMockHost(page);
+  await page.goto("/pages/proxy.html?theme=dark&lang=en");
+  await page.locator('.page-header [data-action="more"]').click();
+  await page.locator('.page-menu [data-action="import"]').click();
+  const text = page.locator(".dialog textarea");
+  await text.fill("203.0.113.1:8080");
+  await text.press("Enter");
+  await text.pressSequentially("203.0.113.2:8080");
+  await expect(text).toHaveValue("203.0.113.1:8080\n203.0.113.2:8080");
+  await expect(page.locator(".dialog")).toHaveCount(1);
+  expect(await count(page, "proxy.import")).toBe(0);
+});
+
+test("dialog: Tab goes round inside, the page behind is out of reach, and the focus comes back", async ({ page }) => {
+  const errors = await open(page, "history");
+  const opener = page.locator('.page-header [data-action="clear"]');
+  await opener.focus();
+  await page.keyboard.press("Enter");
+  const dialog = page.locator(".dialog");
+  await expect(dialog.locator("select")).toBeFocused();
+  await expect(dialog).toHaveAttribute("aria-modal", "true");
+  const trail = [];
+  for (let step = 0; step < 6; step++) {
+    await page.keyboard.press("Tab");
+    trail.push(
+      await page.evaluate(() => {
+        const at = document.activeElement;
+        if (!at.closest(".dialog")) return "outside";
+        return at.tagName === "BUTTON" ? at.textContent.trim() : at.tagName;
+      })
+    );
+  }
+  expect(trail).toEqual(["Cancel", "Clear history", "SELECT", "Cancel", "Clear history", "SELECT"]);
+  // Backwards too: from the first, round to the last.
+  await page.keyboard.press("Shift+Tab");
+  await expect(dialog.getByRole("button", { name: "Clear history" })).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  await expect(opener).toBeFocused();
+  expect(await count(page, "history.clear")).toBe(0);
+  expect(errors).toEqual([]);
+});
+
+test("dialog: closing does not take the focus from where it has gone since", async ({ page }) => {
+  const errors = await open(page, "bookmarks", { overrides: { "bookmarks.add": { id: 99 } }, delays: { "bookmarks.add": 300 } });
+  await page.locator('.page-header [data-action="add"]').click();
+  await page.locator('.dialog input[type="text"]').fill("Example");
+  await page.locator('.dialog input[type="url"]').fill("https://example.com/");
+  await page.locator(".dialog").getByRole("button", { name: "Save" }).click();
+  // While the host answers, the search field of the page gets the focus.
+  const search = page.locator('.search-box input[type="search"]');
+  await search.evaluate((node) => node.focus());
+  await expect(page.locator(".dialog")).toHaveCount(0);
+  await expect(search).toBeFocused();
+  expect(errors).toEqual([]);
+});
+
+// ------------------------------------------------------------- history --
+
+test("history: the latest search wins over an earlier one still on its way", async ({ page }) => {
+  const errors = await open(page, "history", {
+    // Each search finds a page named after it; the answer to "ru" is slow,
+    // the one to "rust" quick.
+    init: () => {
+      const original = window.ipc.postMessage.bind(window.ipc);
+      window.ipc.postMessage = (text) => {
+        const message = JSON.parse(text);
+        if (message.cmd !== "history.query") return original(text);
+        window.__mock.token = message.t;
+        window.__mock.calls.push({ cmd: message.cmd, args: message.args });
+        const words = message.args.text;
+        const data = words
+          ? [{ visit_id: 1, url_id: 1, url: `https://${words}.example/`, title: `Found by "${words}"`, host: `${words}.example`, visit_time: Date.now() - 60000, favicon: null }]
+          : [];
+        setTimeout(() => window["__vb_" + message.t]({ id: message.id, ok: true, data }), words === "ru" ? 600 : 20);
+      };
+    },
+  });
+  const search = page.locator('input[type="search"]');
+  await search.pressSequentially("ru");
+  await expect.poll(async () => (await calls(page, "history.query")).map((args) => args.text)).toContain("ru");
+  await search.pressSequentially("st");
+  await expect(page.locator(".history-list .title")).toHaveText('Found by "rust"');
+  // The late answer to "ru" changes nothing.
+  await page.waitForTimeout(800);
+  await expect(page.locator(".history-list .title")).toHaveText('Found by "rust"');
+  expect((await calls(page, "history.query")).map((args) => args.text)).toEqual(["", "ru", "rust"]);
+  expect(errors).toEqual([]);
+});
+
+test("history: the next page begins after the last visit shown, by its time and id", async ({ page }) => {
+  const visits = Array.from({ length: 150 }, (_, index) => ({ visit_id: 1000 - index, url_id: 1, url: "https://a.example/", title: "A", host: "a.example", visit_time: 1700000000000 - Math.floor(index / 2) * 1000, favicon: null }));
+  const errors = await open(page, "history", { overrides: { "history.query": visits } });
+  await page.getByRole("button", { name: "Show earlier" }).click();
+  await expect.poll(() => count(page, "history.query")).toBe(2);
+  expect(await last(page, "history.query")).toEqual({ text: "", before: visits[149].visit_time, before_id: 851, limit: 150 });
+  expect(errors).toEqual([]);
+});
+
+// ---------------------------------------------------------- performance --
+
+test("performance: a refresh keeps the focus and the button under it", async ({ page }) => {
+  const errors = await open(page, "performance", { lang: "ru", overrides: { "tabs.discard": { discarded: true } } });
+  const unload = page.locator(".perf-tabs").getByRole("button", { name: "Выгрузить" }).first();
+  await unload.focus();
+  await unload.evaluate((node) => (node.__mark = true));
+  // The page refreshes every 3 seconds.
+  await expect.poll(() => count(page, "perf.snapshot"), { timeout: 6000 }).toBeGreaterThan(1);
+  await expect(unload).toBeFocused();
+  expect(await page.evaluate(() => document.activeElement.__mark)).toBe(true);
+  await page.keyboard.press("Enter");
+  expect(await last(page, "tabs.discard")).toEqual({ id: 1 });
+  // The column of process ids is named in Russian.
+  await expect(page.locator(".table").first().locator("th").nth(1)).toHaveText("ИД процесса");
+  expect(errors).toEqual([]);
+});
+
+test("performance: a press held through a refresh is still a click", async ({ page }) => {
+  const errors = await open(page, "performance", { overrides: { "tabs.discard": { discarded: true } } });
+  const unload = page.locator(".perf-tabs").getByRole("button", { name: "Unload" }).first();
+  await unload.scrollIntoViewIfNeeded();
+  const box = await unload.boundingBox();
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  const before = await count(page, "perf.snapshot");
+  await page.mouse.down();
+  await expect.poll(() => count(page, "perf.snapshot"), { timeout: 6000 }).toBeGreaterThan(before);
+  await page.mouse.up();
+  await expect.poll(() => last(page, "tabs.discard")).toEqual({ id: 1 });
+  expect(errors).toEqual([]);
+});
+
+test("performance: the rows follow the measurements", async ({ page }) => {
+  let snapshot = clone(defaults["perf.snapshot"]);
+  const errors = await open(page, "performance", { overrides: { "perf.snapshot": snapshot } });
+  await expect(page.locator(".table").first().locator("th").nth(1)).toHaveText("PID");
+  await expect(page.locator(".table").first().locator("tbody tr")).toHaveCount(4);
+  await expect(page.locator(".mark")).toHaveCount(5);
+  // A process ends, another starts; the tabs change state.
+  snapshot.engine_processes = snapshot.engine_processes.filter((process) => process.kind !== "gpu");
+  snapshot.engine_processes.push({ pid: 4242, name: "msedgewebview2.exe", kind: "utility", cpu_ms: 5, private_bytes: 1048576, working_set: 2097152 });
+  const tabs = clone(defaults["tabs.list"]);
+  tabs.tabs[0].state = "unloaded";
+  await page.evaluate(({ snapshot, tabs }) => {
+    window.__mock.fixtures["perf.snapshot"] = snapshot;
+    window.__mock.fixtures["tabs.list"] = tabs;
+  }, { snapshot, tabs });
+  const rows = page.locator(".table").first().locator("tbody tr");
+  await expect(rows.nth(3)).toContainText("4242", { timeout: 6000 });
+  await expect(rows).toHaveCount(4);
+  await expect(page.locator(".table").first()).not.toContainText("8984");
+  // An unloaded tab offers no "Unload".
+  await expect(page.locator(".perf-tabs tbody tr").first()).toContainText("Unloaded");
+  await expect(page.locator(".perf-tabs tbody tr").first().getByRole("button")).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
+// ------------------------------------------------------------ bookmarks --
+
+const nestedTree = [
+  { id: 1, parent_id: null, position: 0, is_folder: true, title: "Bookmarks bar", url: null, created_at: 1, children: [
+    { id: 11, parent_id: 1, position: 0, is_folder: true, title: "Work", url: null, created_at: 1, children: [
+      { id: 12, parent_id: 11, position: 0, is_folder: true, title: "Sub", url: null, created_at: 1, children: [
+        { id: 13, parent_id: 12, position: 0, is_folder: true, title: "Deep", url: null, created_at: 1, children: [] },
+      ] },
+      { id: 20, parent_id: 11, position: 1, is_folder: false, title: "Tracker", url: "https://tracker.example/", created_at: 1, children: [] },
+    ] },
+    { id: 14, parent_id: 1, position: 1, is_folder: true, title: "Home", url: null, created_at: 1, children: [] },
+  ] },
+  { id: 2, parent_id: null, position: 1, is_folder: true, title: "Other bookmarks", url: null, created_at: 1, children: [] },
+];
+
+test("bookmarks: a folder is not offered a place inside itself", async ({ page }) => {
+  const errors = await open(page, "bookmarks", { overrides: { "bookmarks.tree": nestedTree } });
+  await page.locator(".list-item", { hasText: "Work" }).hover();
+  await page.locator(".list-item", { hasText: "Work" }).getByTitle("Edit").click();
+  await expect(page.locator(".dialog select option")).toHaveText(["Bookmarks bar", "Bookmarks bar › Home", "Other bookmarks"]);
+  await expect(page.locator(".dialog select")).toHaveValue("1");
+  await page.locator(".dialog").getByRole("button", { name: "Cancel" }).click();
+
+  // A bookmark may go into any folder, the nested ones too.
+  await page.getByRole("button", { name: "Work" }).click();
+  await page.locator(".list-item", { hasText: "Tracker" }).hover();
+  await page.locator(".list-item", { hasText: "Tracker" }).getByTitle("Edit").click();
+  await expect(page.locator(".dialog select option")).toHaveText([
+    "Bookmarks bar",
+    "Bookmarks bar › Work",
+    "Bookmarks bar › Work › Sub",
+    "Bookmarks bar › Work › Sub › Deep",
+    "Bookmarks bar › Home",
+    "Other bookmarks",
+  ]);
+  expect(errors).toEqual([]);
+});
+
+test("bookmarks: a refused move says why, in Russian", async ({ page }) => {
+  const errors = await open(page, "bookmarks", {
+    lang: "ru",
+    overrides: { "bookmarks.tree": nestedTree, "bookmarks.update": { __error: { code: "bookmark_cycle", message: "a folder cannot be moved into itself" } } },
+  });
+  await page.locator(".list-item", { hasText: "Work" }).hover();
+  await page.locator(".list-item", { hasText: "Work" }).getByTitle("Изменить").click();
+  await page.locator(".dialog").getByRole("button", { name: "Сохранить" }).click();
+  await expect(page.locator(".page-toast")).toHaveText("Папку нельзя переместить в неё саму или во вложенную в неё папку.");
+  expect(errors.filter((line) => !line.includes("failed:"))).toEqual([]);
+});
+
+// ----------------------------------------------------------- page menus --
+
+test("menus and header buttons of the pages have icons", async ({ page }) => {
+  const errors = await open(page, "bookmarks");
+  await page.locator('.page-header [data-action="more"]').click();
+  const items = page.locator(".page-menu-item");
+  await expect(items).toHaveCount(3);
+  for (const item of await items.all()) await expect(item.locator("svg.icon")).toHaveCount(1);
+  expect(errors).toEqual([]);
+
+  await open(page, "history");
+  await page.locator(".list-item").first().hover();
+  await page.locator('.list-item [data-action="more"]').first().click();
+  await expect(page.locator(".page-menu-item")).toHaveCount(2);
+  for (const item of await page.locator(".page-menu-item").all()) await expect(item.locator("svg.icon")).toHaveCount(1);
+
+  await open(page, "downloads");
+  for (const action of ["clear", "open-folder"]) {
+    await expect(page.locator(`.page-header [data-action="${action}"] svg.icon`)).toHaveCount(1);
+  }
+  await expect(page.locator('.page-header [data-action="open-folder"]')).toHaveText("Open downloads folder");
+});
+
+// ----------------------------------------------------------- the fields --
+
+for (const theme of ["light", "dark"]) {
+  test(`fields: ${theme} theme`, async ({ page }) => {
+    const errors = await open(page, "bookmarks", { theme });
+    await page.locator('.page-header [data-action="add"]').click();
+    const colours = await page.evaluate(() => {
+      // A field that does not have the focus.
+      const field = document.querySelector('.dialog input[type="url"]');
+      const style = getComputedStyle(field);
+      return {
+        field: style.backgroundColor,
+        border: style.borderTopColor,
+        dialog: getComputedStyle(document.querySelector(".dialog")).backgroundColor,
+        page: getComputedStyle(document.body).backgroundColor,
+        search: getComputedStyle(document.querySelector('.search-box input')).backgroundColor,
+      };
+    });
+    if (theme === "light") {
+      // White, as in Edge, with a border that shows on white.
+      expect(colours.field).toBe("rgb(255, 255, 255)");
+      expect(colours.search).toBe("rgb(255, 255, 255)");
+      expect(colours.border).not.toBe("rgba(0, 0, 0, 0)");
+      expect(colours.border).not.toBe(colours.field);
+    } else {
+      // As it was: sunk into the surface.
+      expect(colours.field).toBe("rgb(12, 13, 17)");
+      expect(colours.field).toBe(colours.page);
+    }
+    expect(errors).toEqual([]);
+  });
+}
+
+// ---------------------------------------------------------- error page --
+
+async function openError(page, params, lang = "ru") {
+  const errors = await open(page, "error", { lang, query: params });
+  await expect(page.locator("main.err")).toBeVisible();
+  return errors;
+}
+
+const statuses = [
+  [404, "Не удаётся найти эту страницу", "На сайте site.example нет страницы по этому адресу."],
+  [410, "Не удаётся найти эту страницу", "На сайте site.example нет страницы по этому адресу."],
+  [401, "Доступ запрещён", "У вас нет прав на просмотр этой страницы сайта site.example."],
+  [403, "Доступ запрещён", "У вас нет прав на просмотр этой страницы сайта site.example."],
+  [429, "Слишком много запросов", "Сайт site.example временно ограничил число запросов. Подождите немного и повторите попытку."],
+  [500, "Страница сейчас не работает", "Сайт site.example пока не может обработать этот запрос."],
+  [503, "Страница сейчас не работает", "Сайт site.example пока не может обработать этот запрос."],
+  [400, "Страница не работает", "Сайт site.example не принял этот запрос. Если ошибка повторяется, обратитесь к владельцу сайта."],
+  [418, "Страница не работает", "Сайт site.example не принял этот запрос. Если ошибка повторяется, обратитесь к владельцу сайта."],
+];
+
+for (const [status, title, text] of statuses) {
+  test(`error page: an empty answer with status ${status} is worded by what it means`, async ({ page }) => {
+    const errors = await openError(page, { url: "https://site.example/page", code: "http_error", detail: `HTTP ${status}` });
+    await expect(page.locator("h1")).toHaveText(title);
+    await expect(page.locator(".err-text")).toHaveText(text);
+    await page.locator("details summary").click();
+    // The code stays, with the number.
+    await expect(page.locator("dl")).toContainText("Код ошибки");
+    await expect(page.locator("dl")).toContainText(`HTTP_ERROR (${status})`);
+    expect(errors).toEqual([]);
+  });
+}
+
+test("error page: without a number the answer keeps the general words, and the details are in Russian", async ({ page }) => {
+  const errors = await openError(page, { url: "https://site.example/page", code: "http_error" });
+  await expect(page.locator("h1")).toHaveText("Сайт ответил ошибкой");
+  await page.locator("details summary").click();
+  await expect(page.locator("dl dt")).toHaveText(["Маршрут", "Код ошибки", "Адрес"]);
+  await expect(page.locator("dl dd.mono")).toHaveText("https://site.example/page");
+  expect(errors).toEqual([]);
+});

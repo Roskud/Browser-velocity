@@ -160,46 +160,96 @@ export function menuButton(title, items) {
   return button;
 }
 
+// The dialogs that are open, the topmost last: only it answers the keyboard.
+const openDialogs = [];
+
+// What Tab can reach inside a dialog.
+const FOCUSABLE =
+  'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+/** Is `node` a one-line field, where Enter means "go ahead" as in a form? */
+function submitsOnEnter(node) {
+  if (node instanceof HTMLSelectElement) return true;
+  if (!(node instanceof HTMLInputElement)) return false;
+  return !["checkbox", "radio", "button", "submit", "reset", "file", "image", "range", "color"].includes(node.type);
+}
+
 /**
  * Opens a modal dialog. `build(controller)` returns the body node(s);
  * `buttons` is a list of `{label, kind, value, onclick}`. Resolves with the
  * clicked button's `value` (or `null` when dismissed).
+ *
+ * While a button's `onclick` runs, every button of the footer is disabled,
+ * so a second click cannot do the work twice (the host may be slow to
+ * answer); they come back when it fails or returns `false`. As in Edge's
+ * dialogs, Enter in a one-line field or a list runs the primary button, Tab
+ * goes round inside the dialog, and the focus goes back where it was when
+ * the dialog closes.
  */
 export function dialog({ title, iconName, build, buttons, large }) {
   return new Promise((resolve) => {
     let done = false;
+    let busy = false;
+    const opener = document.activeElement && document.activeElement !== document.body ? document.activeElement : null;
     const finish = (value) => {
       if (done) return;
       done = true;
       window.removeEventListener("keydown", onKey, true);
+      openDialogs.splice(openDialogs.indexOf(backdrop), 1);
+      // The focus goes back to the opener - unless it has gone somewhere
+      // else on the page already, which it is not taken from.
+      const focused = document.activeElement;
+      const ours = !focused || focused === document.body || box.contains(focused);
       backdrop.remove();
+      if (ours && opener && opener.isConnected && typeof opener.focus === "function") opener.focus();
       resolve(value);
     };
     const controller = { close: finish };
     const body = h("div.dialog-body");
     mount(body, build ? build(controller) : null);
+    const footButtons = [];
+    const run = async (button, node) => {
+      if (busy || done) return;
+      if (button.onclick) {
+        busy = true;
+        // What the dialog's own code had disabled stays disabled afterwards.
+        const before = footButtons.map((other) => other.disabled);
+        for (const other of footButtons) other.disabled = true;
+        node.classList.add("busy");
+        node.setAttribute("aria-busy", "true");
+        let result;
+        try {
+          result = await button.onclick(controller);
+        } catch (error) {
+          showError(error);
+          result = false;
+        }
+        busy = false;
+        node.classList.remove("busy");
+        node.removeAttribute("aria-busy");
+        footButtons.forEach((other, index) => (other.disabled = before[index]));
+        if (result === false) {
+          // Disabled, the button lost the focus; the action may have put it
+          // on a field instead.
+          if (!done && !box.contains(document.activeElement)) node.focus();
+          return;
+        }
+      }
+      finish(button.value === undefined ? true : button.value);
+    };
     const foot = h(
       "div.dialog-foot",
-      (buttons || []).map((button) =>
-        h("button.btn", {
+      (buttons || []).map((button) => {
+        const node = h("button.btn", {
           class: (button.kind || "") + (button.left ? " left" : ""),
           text: button.label,
           // A name the dialog's own code can find the button by.
           attrs: button.action ? { "data-action": button.action } : {},
-          onclick: async () => {
-            if (button.onclick) {
-              try {
-                const result = await button.onclick(controller);
-                if (result === false) return;
-              } catch (error) {
-                showError(error);
-                return;
-              }
-            }
-            finish(button.value === undefined ? true : button.value);
-          },
-        })
-      )
+          onclick: () => run(button, node),
+        });
+        footButtons.push(node);
+        return node;
+      })
     );
     const box = h(
       "div.dialog",
@@ -213,13 +263,29 @@ export function dialog({ title, iconName, build, buttons, large }) {
       if (event.target === backdrop) finish(null);
     });
     const onKey = (event) => {
+      if (openDialogs[openDialogs.length - 1] !== backdrop) return;
       if (event.key === "Escape") {
         event.stopPropagation();
         finish(null);
+      } else if (event.key === "Enter" && !event.isComposing && box.contains(event.target) && submitsOnEnter(event.target)) {
+        event.preventDefault();
+        const primary = foot.querySelector(".btn.primary") || foot.querySelector(".btn.danger");
+        if (primary && !primary.disabled) primary.click();
+      } else if (event.key === "Tab") {
+        // The page behind is covered by the backdrop; the keyboard cannot
+        // get there either.
+        const items = [...box.querySelectorAll(FOCUSABLE)].filter((node) => node.getClientRects().length > 0);
+        const at = document.activeElement;
+        const edge = event.shiftKey ? items[0] : items[items.length - 1];
+        if (items.length === 0 || !box.contains(at) || at === edge) {
+          event.preventDefault();
+          if (items.length) (event.shiftKey ? items[items.length - 1] : items[0]).focus();
+        }
       }
     };
     window.addEventListener("keydown", onKey, true);
     document.body.appendChild(backdrop);
+    openDialogs.push(backdrop);
     const focusable = box.querySelector("input, select, textarea") || foot.querySelector(".btn.primary, .btn.danger, .btn");
     if (focusable) focusable.focus();
   });

@@ -813,7 +813,7 @@ test("error page: the route and the reason are words in the user's language, not
 
   // The site's own error says nothing about the proxy: no note about it.
   errors = await openError(page, { url: "https://example.com/api", code: "http_error", detail: "HTTP 502" }, info({ kind: "direct", why: "rule", name: null }, null), "ru");
-  await expect(page.locator(".err-text")).toHaveText("Сайт example.com не может обработать запрос.");
+  await expect(page.locator(".err-text")).toHaveText("Сайт example.com пока не может обработать этот запрос.");
   await expect(page.locator(".err-details")).toContainText("Напрямую, по правилу для сайта");
   await expect(page.locator(".err-details")).toContainText("HTTP_ERROR (502)");
   await expect(page.locator(".err-details")).not.toContainText("Причина");

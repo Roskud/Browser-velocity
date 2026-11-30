@@ -133,22 +133,37 @@ body.page-newtab {
   color: var(--text-3);
   font-size: var(--font-size-s);
 }
+/* What choosing the row does, at its end: "switch to tab", the engine. */
+.nt-suggestion .kind {
+  flex: none;
+  margin-left: auto;
+  color: var(--text-3);
+  font-size: var(--font-size-xs);
+}
 .nt-suggestion:hover,
 .nt-suggestion.selected {
   background: var(--accent-soft);
 }
+.nt-suggestion.selected .kind {
+  color: var(--accent);
+}
 
+/* Up to four tiles a row, centred under the search box however many there
+ * are: four grid tracks would be centred, not the tiles in them. */
 .nt-sites {
-  display: grid;
-  grid-template-columns: repeat(4, 132px);
-  gap: 12px;
+  display: flex;
+  flex-wrap: wrap;
   justify-content: center;
+  gap: 12px;
+  max-width: calc(4 * 132px + 3 * 12px);
 }
 .nt-sites:empty {
   display: none;
 }
 .nt-site {
   position: relative;
+  flex: none;
+  width: 132px;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -214,7 +229,10 @@ body.page-newtab {
   width: 11px;
   height: 11px;
 }
-.nt-site:hover .nt-site-remove {
+/* Shown on hover, and to the keyboard: Tab from a tile lands on it, and a
+ * button nobody can see must not be the one Enter presses. */
+.nt-site:hover .nt-site-remove,
+.nt-site:focus-within .nt-site-remove {
   opacity: 1;
 }
 .nt-site-remove:hover {
@@ -248,6 +266,6 @@ body.page-newtab {
 
 @media (max-width: 620px) {
   .nt-sites {
-    grid-template-columns: repeat(2, 132px);
+    max-width: calc(2 * 132px + 12px);
   }
 }

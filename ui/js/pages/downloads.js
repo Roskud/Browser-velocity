@@ -13,19 +13,24 @@ let timer = 0;
 
 const list = h("div.list.downloads");
 // Clears what has finished; there is nothing to clear while only running
-// downloads (or none) are listed.
-const clear = h("button.btn", {
-  attrs: { "data-action": "clear" },
-  text: t("dl.clear"),
-  onclick: async () => {
-    try {
-      await call("downloads.clear");
-    } catch (error) {
-      showError(error);
-    }
-    await load();
+// downloads (or none) are listed. Like the other pages' header buttons, it
+// has an icon: the bin of "clear history".
+const clear = h(
+  "button.btn",
+  {
+    attrs: { "data-action": "clear" },
+    onclick: async () => {
+      try {
+        await call("downloads.clear");
+      } catch (error) {
+        showError(error);
+      }
+      await load();
+    },
   },
-});
+  icon("trash"),
+  t("dl.clear")
+);
 const search = h("input.input", {
   type: "search",
   placeholder: t("dl.search"),
@@ -47,7 +52,12 @@ mount(
         h(
           "div.actions",
           clear,
-          h("button.btn", { attrs: { "data-action": "open-folder" }, text: t("dl.open_folder"), onclick: () => call("downloads.open_dir").catch(showError) })
+          h(
+            "button.btn",
+            { attrs: { "data-action": "open-folder" }, onclick: () => call("downloads.open_dir").catch(showError) },
+            icon("folder"),
+            t("dl.open_folder")
+          )
         )
       ),
       h("div.tools", h("div.search-box.grow", icon("search"), search)),

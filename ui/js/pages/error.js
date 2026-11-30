@@ -40,8 +40,27 @@ const ICONS = {
   timeout: "timer",
 };
 
-const titleKey = has(`neterror.${code}.title`) ? `neterror.${code}.title` : "neterror.unknown.title";
-const textKey = has(`neterror.${code}.text`) ? `neterror.${code}.text` : "neterror.unknown.text";
+// "status 13", "gateway 503", "HTTP 404": only the number is worth showing,
+// next to the code, as other browsers do ("ERR_TIMED_OUT").
+const number = /^(?:status|gateway|HTTP) (\d{1,4})$/.exec(detail);
+const codeText = code.toUpperCase() + (number ? ` (${number[1]})` : "");
+
+/**
+ * What a site's error answer without a document is called, by its status,
+ * as in Edge: a missing page is not a broken server.
+ */
+function httpKind(status) {
+  if (status === 404 || status === 410) return "http_not_found";
+  if (status === 401 || status === 403) return "http_denied";
+  if (status === 429) return "http_too_many";
+  if (status >= 500 && status <= 599) return "http_server";
+  if (status >= 400 && status <= 499) return "http_client";
+  return code;
+}
+
+const wording = code === "http_error" && number ? httpKind(Number(number[1])) : code;
+const titleKey = has(`neterror.${wording}.title`) ? `neterror.${wording}.title` : "neterror.unknown.title";
+const textKey = has(`neterror.${wording}.text`) ? `neterror.${wording}.text` : "neterror.unknown.text";
 document.title = host || t("page.error");
 
 const retry = h("button.btn.primary", { onclick: () => send("nav.retry", { url: failedUrl }) }, icon("reload"), t("neterror.retry"));
@@ -90,11 +109,6 @@ function problemText(problem) {
   return t(has(key) ? key : "neterror.problem.other", { proxy });
 }
 
-// "status 13", "gateway 503", "HTTP 404": only the number is worth showing,
-// next to the code, as other browsers do ("ERR_TIMED_OUT").
-const number = /^(?:status|gateway|HTTP) (\d{1,4})$/.exec(detail);
-const codeText = code.toUpperCase() + (number ? ` (${number[1]})` : "");
-
 const facts = [];
 const route = routeText(info.route);
 if (route) facts.push([t("neterror.route"), route]);
@@ -135,7 +149,7 @@ mount(
       h(
         "dl",
         facts.map(([label, value]) => [h("dt", { text: label }), h("dd.selectable", { text: value })]),
-        h("dt", { text: "URL" }),
+        h("dt", { text: t("neterror.url") }),
         h("dd.selectable.mono", { text: failedUrl })
       )
     )

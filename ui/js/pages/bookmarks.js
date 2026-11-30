@@ -52,10 +52,11 @@ mount(
           h("button.btn", { attrs: { "data-action": "new-folder" }, onclick: () => edit(null, true) }, icon("folder"), t("bm.new_folder")),
           h("button.btn.primary", { attrs: { "data-action": "add" }, onclick: () => edit(null, false) }, icon("plus"), t("bm.add")),
           // Moving bookmarks in and out is rarer: it waits behind "more".
+          // The icons are those of the same actions in the proxy manager.
           menuButton(t("common.more"), () => [
-            { label: t("bm.import_file"), action: "import", onclick: importFile },
-            { label: t("bm.export_file"), action: "export", onclick: exportFile },
-            { label: t("bm.from_browser"), action: "from-browser", onclick: () => openUrl("velocity://settings/import") },
+            { label: t("bm.import_file"), icon: "upload", action: "import", onclick: importFile },
+            { label: t("bm.export_file"), icon: "download", action: "export", onclick: exportFile },
+            { label: t("bm.from_browser"), icon: "window", action: "from-browser", onclick: () => openUrl("velocity://settings/import") },
           ])
         )
       ),
@@ -76,13 +77,17 @@ function find(nodes, id, trail) {
   return null;
 }
 
-/** Every folder as `[id, "Bookmarks bar › Work"]`: a nested one by its path. */
-function folders(nodes, trail, out) {
+/**
+ * Every folder as `[id, "Bookmarks bar › Work"]`: a nested one by its path.
+ * The folder `skip` is left out with everything in it: a folder cannot be
+ * put into itself or into a folder of its own.
+ */
+function folders(nodes, trail, out, skip) {
   for (const node of nodes) {
-    if (!node.is_folder) continue;
+    if (!node.is_folder || node.id === skip) continue;
     const path = [...trail, rootName(node)];
     out.push([node.id, path.join(" › ")]);
-    folders(node.children || [], path, out);
+    folders(node.children || [], path, out, skip);
   }
   return out;
 }
@@ -180,7 +185,7 @@ async function edit(item, isFolder) {
   const title = h("input.input", { type: "text", maxLength: 300, value: item ? item.title : "" });
   const url = h("input.input", { type: "url", value: item && item.url ? item.url : "", placeholder: "https://", spellcheck: false });
   let parent = item ? item.parent_id : folder;
-  const options = folders(tree, [], []).filter(([id]) => !item || id !== item.id);
+  const options = folders(tree, [], [], item && item.is_folder ? item.id : null);
   await dialog({
     title: t(item ? (isFolder ? "bm.edit_folder" : "bm.edit_bookmark") : isFolder ? "bm.new_folder" : "bm.add"),
     iconName: isFolder ? "folder" : "bookmark",

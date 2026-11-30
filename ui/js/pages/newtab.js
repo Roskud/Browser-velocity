@@ -40,7 +40,11 @@ function renderSuggestions() {
         { class: index === selected ? "selected" : "", tabIndex: -1 },
         item.favicon ? favicon(item.favicon, item.title) : icon(icons[item.type] || "globe"),
         h("span.title", { text: item.title || item.url || "" }),
-        item.detail ? h("span.detail", { text: item.detail }) : null
+        item.detail ? h("span.detail", { text: item.detail }) : null,
+        // As in the address bar: a row that switches to another tab says
+        // so, and a search names its engine.
+        item.type === "tab" ? h("span.kind", { text: t("omnibox.switch_tab") }) : null,
+        item.type === "search" && item.engine ? h("span.kind", { text: item.engine }) : null
       );
       row.addEventListener("mousedown", (event) => {
         event.preventDefault();

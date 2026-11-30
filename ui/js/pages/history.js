@@ -56,14 +56,18 @@ function visitRow(visit) {
     ),
     h(
       "div.row-actions",
+      // One visit comes off the list (a cross, as for a download); all of a
+      // page's visits are deleted (the bin).
       menuButton(t("common.more"), () => [
         {
           label: t("hist.delete_visit"),
+          icon: "close",
           action: "delete-visit",
           onclick: () => forget("history.delete_visit", visit.visit_id, (other) => other.visit_id !== visit.visit_id),
         },
         {
           label: t("hist.delete_site"),
+          icon: "trash",
           action: "delete-site",
           onclick: () => forget("history.delete_url", visit.url_id, (other) => other.url_id !== visit.url_id),
         },
@@ -118,19 +122,34 @@ function showStats() {
   summary.textContent = stats.visits ? tn("hist.summary", stats.visits) : "";
 }
 
+// Every load is numbered: a search typed while an earlier one is still on
+// its way replaces it, and only the answer to the latest is shown.
+let latest = 0;
+
 async function load(reset) {
-  if (loading) return;
+  // The next page continues the list on screen; while that list is still
+  // being replaced, there is nothing to continue yet.
+  if (!reset && loading) return;
+  const mine = ++latest;
   loading = true;
   try {
-    const before = reset || visits.length === 0 ? null : visits[visits.length - 1].visit_time;
-    const page = await call("history.query", { text: query, before, limit: PAGE });
+    // Where the list ends: visits of the same millisecond are told apart
+    // by their id, so none is skipped at the edge of a page.
+    const end = reset || visits.length === 0 ? null : visits[visits.length - 1];
+    const page = await call("history.query", {
+      text: query,
+      before: end ? end.visit_time : null,
+      before_id: end ? end.visit_id : null,
+      limit: PAGE,
+    });
+    if (mine !== latest) return;
     visits = reset ? page : visits.concat(page);
     exhausted = page.length < PAGE;
     render();
   } catch (error) {
-    showError(error);
+    if (mine === latest) showError(error);
   } finally {
-    loading = false;
+    if (mine === latest) loading = false;
   }
 }
 
