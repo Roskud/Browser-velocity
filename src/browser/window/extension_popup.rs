@@ -135,6 +135,11 @@ pub(crate) struct ExtensionPopup {
     focused: bool,
     /// Its developer tools were opened.
     inspected: bool,
+    /// A `file_access` request of its page was granted: its own native
+    /// file dialog (Import/Export) is up, or about to be, and the focus
+    /// loss that goes with it is not one to close the window for. Cleared
+    /// once the focus comes back.
+    dialog_open: bool,
     /// Sites its script asked for on its own, which were not opened.
     refused: u32,
 }
@@ -504,6 +509,7 @@ impl BrowserWindow {
             sizing,
             focused: false,
             inspected: false,
+            dialog_open: false,
             refused: 0,
         });
         Ok(())
@@ -673,16 +679,22 @@ impl BrowserWindow {
                     self.measure_extension_popup(core);
                 }
             }
-            ViewEvent::Focused { .. } => open.focused = true,
+            ViewEvent::Focused { .. } => {
+                open.focused = true;
+                open.dialog_open = false;
+            }
             ViewEvent::FocusLost => {
                 let settled = open
                     .sizing
                     .shown
                     .is_some_and(|shown| shown.elapsed() >= SETTLE);
-                if settled && open.focused && !open.inspected {
+                if settled && open.focused && !open.inspected && !open.dialog_open {
                     self.close_extension_popup("something else got the focus", false);
                 }
             }
+            // Its own file dialog is about to take the focus (see
+            // `attach_extension_popup_events`): not a reason to close it.
+            ViewEvent::FileDialogOpening => open.dialog_open = true,
             ViewEvent::CloseRequested => self.close_extension_popup("its page closed it", true),
             ViewEvent::ProcessFailed { kind } => {
                 tracing::warn!(%kind, "the engine process of an extension's window failed");

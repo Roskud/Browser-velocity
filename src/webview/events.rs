@@ -139,6 +139,12 @@ pub enum ViewEvent {
     /// The WebView lost the keyboard focus (reported for extension windows
     /// only, which close then).
     FocusLost,
+    /// Its page's `file_access` request was just granted
+    /// (`extension_window_permission`): its native file dialog takes the
+    /// focus next, for as long as the user is in it, the same way another
+    /// application would. Reported for extension windows only, so that
+    /// focus loss does not close them for this.
+    FileDialogOpening,
     /// Script asked to close the window (`window.close()`).
     CloseRequested,
     Download(DownloadEvent),

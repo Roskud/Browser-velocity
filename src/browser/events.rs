@@ -440,7 +440,8 @@ impl BrowserWindow {
             ViewEvent::Ipc { .. }
             | ViewEvent::Command(_)
             | ViewEvent::Download(_)
-            | ViewEvent::RuntimeUpdated => {}
+            | ViewEvent::RuntimeUpdated
+            | ViewEvent::FileDialogOpening => {}
         }
     }
 

@@ -700,6 +700,7 @@ fn attach_extension_popup_events(webview: &WebView, sink: ViewSink) -> WinResult
             &mut token,
         )?;
 
+        let perm_sink = sink.clone();
         let failed_sink = sink;
         core.add_ProcessFailed(
             &ProcessFailedEventHandler::create(Box::new(move |_, args| {
@@ -723,12 +724,19 @@ fn attach_extension_popup_events(webview: &WebView, sink: ViewSink) -> WinResult
                 let mut kind = COREWEBVIEW2_PERMISSION_KIND::default();
                 args.PermissionKind(&mut kind)?;
                 let user_initiated = com_bool(|v| args.IsUserInitiated(v));
-                let state =
-                    if extension_window_permission(permission_kind_name(kind), user_initiated) {
-                        COREWEBVIEW2_PERMISSION_STATE_ALLOW
-                    } else {
-                        COREWEBVIEW2_PERMISSION_STATE_DENY
-                    };
+                let kind = permission_kind_name(kind);
+                let allowed = extension_window_permission(kind, user_initiated);
+                if allowed && kind == "file_access" {
+                    // Chromium answers this grant with its own native file
+                    // dialog, which takes the focus next: not a reason to
+                    // close the window (`on_extension_popup_event`).
+                    perm_sink.send(ViewEvent::FileDialogOpening);
+                }
+                let state = if allowed {
+                    COREWEBVIEW2_PERMISSION_STATE_ALLOW
+                } else {
+                    COREWEBVIEW2_PERMISSION_STATE_DENY
+                };
                 args.SetState(state)
             })),
             &mut token,
