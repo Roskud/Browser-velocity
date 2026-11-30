@@ -399,6 +399,11 @@ impl PopupExtras {
             .is_ok()
         }
     }
+
+    /// Does the window's page own a download that is still running?
+    pub fn has_active_downloads(&self) -> bool {
+        !self.downloads.borrow().is_empty()
+    }
 }
 
 pub fn attach_extension_popup(
@@ -1647,7 +1652,7 @@ fn attach_downloads(
                 }
                 let dir = download_dir.borrow().clone();
                 let _ = std::fs::create_dir_all(&dir);
-                let path = crate::downloads::unique_path(&dir, &file_name, |p| p.exists());
+                let path = crate::downloads::claim_unique_path(&dir, &file_name);
                 args.SetResultFilePath(&HSTRING::from(path.as_os_str()))?;
                 // The browser has its own downloads UI.
                 args.SetHandled(true)?;
@@ -1960,13 +1965,6 @@ fn attach_context_menu(
 /// instead of two patterns per domain.
 const MAX_DOMAIN_FILTERS: usize = 500;
 
-fn host_of_url(url: &str) -> String {
-    url::Url::parse(url)
-        .ok()
-        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
-        .unwrap_or_default()
-}
-
 /// The request filters of one view: which wildcard patterns are registered
 /// with the engine, and which are still to come (see `privacy::plan` for
 /// why they are not all registered when the view is created).
@@ -2133,11 +2131,14 @@ fn attach_blocking(webview: &WebView, shared: Rc<ContentShared>, sink: ViewSink)
                 let current = shared.current_url.borrow();
                 // Before the first commit the page is the one being loaded.
                 let page = if current.is_empty() || current.starts_with("about:") {
-                    host_of_url(&shared.pending_url.borrow())
+                    crate::navigation::host_of(&shared.pending_url.borrow())
                 } else {
-                    host_of_url(&current)
+                    crate::navigation::host_of(&current)
                 };
-                if shared.filter.blocks(&host_of_url(&url), &page, kind) {
+                if shared
+                    .filter
+                    .blocks(&crate::navigation::host_of(&url), &page, kind)
+                {
                     let response = environment.CreateWebResourceResponse(
                         None,
                         403,

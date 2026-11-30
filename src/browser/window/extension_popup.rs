@@ -37,7 +37,7 @@ use crate::{
     tabs::{InsertAt, TabId},
     ui::ipc::CmdError,
     webview::{
-        events::ViewEvent,
+        events::{ViewEvent, ViewId},
         host::{create_extension_popup_view, ExtensionPopupSpec, ExtensionPopupView},
     },
 };
@@ -524,7 +524,15 @@ impl BrowserWindow {
             self.extension_popup_closed = Some((open.extension.clone(), Instant::now()));
         }
         let refocus = refocus && open.sizing.shown.is_some();
-        drop(open);
+        // A download its page started (an extension's "Export", say) keeps
+        // the view alive, hidden, until it finishes - exactly like a closed
+        // tab's view (`remove_view`) - instead of destroying it, and the
+        // transfer with it, the moment anything else takes the focus.
+        if open.view.has_active_downloads() {
+            self.detached_extension_popup = Some(open.view);
+        } else {
+            drop(open);
+        }
         if refocus {
             if let Some(view) = self.active_view() {
                 view.focus();
@@ -562,6 +570,19 @@ impl BrowserWindow {
     /// The view of the open extension's window.
     pub fn extension_popup_view(&self) -> Option<&ExtensionPopupView> {
         self.extension_popup.as_ref().map(|open| &open.view)
+    }
+
+    /// The extension window's view with this id - open, or kept only to
+    /// finish a download its page started after being closed (see
+    /// `close_extension_popup`, `detached_extension_popup`).
+    pub fn extension_popup_view_by_id(&self, view: ViewId) -> Option<&ExtensionPopupView> {
+        self.extension_popup_view()
+            .filter(|popup| popup.id == view)
+            .or_else(|| {
+                self.detached_extension_popup
+                    .as_ref()
+                    .filter(|popup| popup.id == view)
+            })
     }
 
     /// The rectangle the extension's window was last given, and the button

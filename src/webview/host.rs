@@ -439,13 +439,17 @@ fn create_view(
         // First WebView of the context: create its environment. If a browser
         // process from a previous run (started with different arguments) is
         // still shutting down, creation fails until it is gone, so retry
-        // briefly.
+        // for as long as ENVIRONMENT_TIMEOUT allows.
         let mut last_error = String::new();
         let deadline = std::time::Instant::now() + ENVIRONMENT_TIMEOUT;
-        for attempt in 0..12 {
-            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
-                break;
-            };
+        // Bounded by the deadline alone, not by a fixed attempt count: a
+        // previous run's browser process that is still shutting down can
+        // make every attempt fail fast, and the point of ENVIRONMENT_TIMEOUT
+        // is to keep trying for its whole duration regardless of how many
+        // quick failures that takes.
+        let mut attempt = 0u32;
+        while let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) {
+            attempt += 1;
             match super::win::create_environment(
                 &context.data_dir,
                 &context.browser_args,
@@ -1314,7 +1318,7 @@ fn attach_basic_downloads<'a>(
             }
             let dir = shared.download_dir.borrow().clone();
             let _ = std::fs::create_dir_all(&dir);
-            *path = crate::downloads::unique_path(&dir, &suggested, |candidate| candidate.exists());
+            *path = crate::downloads::claim_unique_path(&dir, &suggested);
             let key = next_key.get();
             next_key.set(key + 1);
             shared
@@ -1794,17 +1798,39 @@ impl ContentView {
 impl ExtensionPopupView {
     /// Pauses, resumes or cancels a download its own page started (its
     /// "Export", say) - the same command a tab's downloads answer to.
-    #[cfg(windows)]
     pub fn control_download(&self, key: u64, action: DownloadAction) -> bool {
-        use super::win::DownloadControl;
-        self.win.control_download(
-            key,
-            match action {
-                DownloadAction::Pause => DownloadControl::Pause,
-                DownloadAction::Resume => DownloadControl::Resume,
-                DownloadAction::Cancel => DownloadControl::Cancel,
-            },
-        )
+        #[cfg(windows)]
+        {
+            use super::win::DownloadControl;
+            self.win.control_download(
+                key,
+                match action {
+                    DownloadAction::Pause => DownloadControl::Pause,
+                    DownloadAction::Resume => DownloadControl::Resume,
+                    DownloadAction::Cancel => DownloadControl::Cancel,
+                },
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (key, action);
+            false
+        }
+    }
+
+    /// Does the window's page own a download that is still running? A
+    /// window this is true for is kept alive, hidden, until it is false
+    /// again, instead of being closed outright (see
+    /// `BrowserWindow::close_extension_popup`).
+    pub fn has_active_downloads(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.win.has_active_downloads()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
     }
 }
 

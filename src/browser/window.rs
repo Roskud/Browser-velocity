@@ -30,7 +30,8 @@ use crate::{
     webview::{
         events::ViewId,
         host::{
-            create_content_view, create_ui_view, ContentSpec, ContentView, Parent, UiSpec, UiView,
+            create_content_view, create_ui_view, ContentSpec, ContentView, ExtensionPopupView,
+            Parent, UiSpec, UiView,
         },
     },
 };
@@ -208,6 +209,10 @@ pub struct BrowserWindow {
     /// clicked, and when: a click on its own button right after does not
     /// open it again.
     extension_popup_closed: Option<(String, Instant)>,
+    /// A closed extension window whose own page started a download (its
+    /// "Export", say) - kept only until that finishes, exactly like a
+    /// closed tab's view (see `detached`).
+    pub(super) detached_extension_popup: Option<ExtensionPopupView>,
     /// The browser's own actions offered by the page menu that is open, and
     /// the request and tab they belong to.
     pub(super) page_menu: Option<PageMenuState>,
@@ -433,6 +438,7 @@ impl BrowserWindow {
             overlay_generation: 0,
             extension_popup: None,
             extension_popup_closed: None,
+            detached_extension_popup: None,
             page_menu: None,
             strip: TabStrip::new(),
             views: HashMap::new(),
@@ -537,7 +543,9 @@ impl BrowserWindow {
             Some(ViewRole::Overlay)
         } else if let Some(tab) = self.view_tabs.get(&view) {
             Some(ViewRole::Tab(*tab))
-        } else if self.detached.contains_key(&view) {
+        } else if self.detached.contains_key(&view)
+            || self.detached_extension_popup.as_ref().map(|v| v.id) == Some(view)
+        {
             Some(ViewRole::Detached)
         } else if self.extension_popup_view().map(|popup| popup.id) == Some(view) {
             Some(ViewRole::ExtensionPopup)
@@ -2209,6 +2217,13 @@ impl BrowserWindow {
                 self.detached.remove(&view);
             }
         }
+        if self
+            .detached_extension_popup
+            .as_ref()
+            .is_some_and(|popup| popup.id == view && !popup.has_active_downloads())
+        {
+            self.detached_extension_popup = None;
+        }
     }
 
     pub fn detached_view(&self, view: ViewId) -> Option<&ContentView> {
@@ -2226,6 +2241,13 @@ impl BrowserWindow {
     pub fn has_active_downloads(&self) -> bool {
         self.views.values().any(view_has_downloads)
             || self.detached.values().any(view_has_downloads)
+            || self
+                .extension_popup_view()
+                .is_some_and(ExtensionPopupView::has_active_downloads)
+            || self
+                .detached_extension_popup
+                .as_ref()
+                .is_some_and(ExtensionPopupView::has_active_downloads)
     }
 
     pub fn focus_content(&self) {

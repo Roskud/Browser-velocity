@@ -473,6 +473,8 @@ impl App {
                     if let Some((view, key)) = route {
                         if let Some(view) = win.view_by_id(view) {
                             view.control_download(key, action);
+                        } else if let Some(popup) = win.extension_popup_view_by_id(view) {
+                            popup.control_download(key, action);
                         }
                         break;
                     }

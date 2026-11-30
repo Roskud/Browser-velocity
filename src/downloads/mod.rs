@@ -189,6 +189,22 @@ pub fn unique_path(dir: &Path, filename: &str, exists: impl Fn(&Path) -> bool) -
     dir.join(format!("{stem} ({}){ext}", now_ms()))
 }
 
+/// [`unique_path`], but claims the winning candidate by creating it (empty)
+/// as the very check for whether it is free, instead of only looking. A
+/// plain existence check can let two downloads whose suggested name matches
+/// and that both start before either file lands on disk resolve to the same
+/// "unique" path; this closes that race the same way an OS-level write
+/// already would, by making the first one there win outright.
+pub fn claim_unique_path(dir: &Path, filename: &str) -> PathBuf {
+    unique_path(dir, filename, |candidate| {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(candidate)
+            .is_err()
+    })
+}
+
 /// What the browser does when asked to open a downloaded file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OpenDecision {
@@ -745,6 +761,20 @@ mod tests {
             unique_path(dir, "../../a.txt", exists),
             dir.join("a (2).txt")
         );
+    }
+
+    #[test]
+    fn claiming_a_path_reserves_it_against_a_second_download_of_the_same_name() {
+        let dir = tempfile::tempdir().unwrap();
+        // Two downloads suggested as "a.txt" before either has actually
+        // landed on disk must not resolve to the same file: the first
+        // claim wins outright, the second moves on to "a (1).txt".
+        let first = claim_unique_path(dir.path(), "a.txt");
+        assert_eq!(first, dir.path().join("a.txt"));
+        assert!(first.exists());
+        let second = claim_unique_path(dir.path(), "a.txt");
+        assert_eq!(second, dir.path().join("a (1).txt"));
+        assert_ne!(first, second);
     }
 
     #[test]
