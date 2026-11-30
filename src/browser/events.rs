@@ -486,6 +486,28 @@ impl BrowserWindow {
         }
     }
 
+    /// The download `resolve_aborted_navigation` gave up waiting for
+    /// arrived after all - late enough that the tab is already showing the
+    /// connection-aborted error in its place. Goes back to the page the
+    /// tab showed before, the same page the browser's own Back would reach
+    /// right now: `show_error_page` replaced the failed attempt's own
+    /// entry, not the one before it. Left alone if there is nowhere to go
+    /// back to (a tab whose first navigation ever was this one) - no
+    /// worse than today, rather than guessing at a page to put there.
+    fn recover_stale_error_page(&mut self, id: TabId) {
+        let Some(view) = self.views.get(&id) else {
+            return;
+        };
+        if !view.can_go_back() {
+            return;
+        }
+        view.go_back();
+        if let Some(tab) = self.strip.get_mut(id) {
+            tab.error = None;
+        }
+        self.mark_dirty();
+    }
+
     /// The site answered the navigation with an error status and sent no
     /// document with it. The browser's error page says what the site said.
     fn show_empty_answer(
@@ -745,6 +767,12 @@ impl BrowserWindow {
                         self.settle_download_navigation(core, tab);
                     } else if meta.started.is_some() {
                         meta.became_download = true;
+                    } else if self
+                        .strip
+                        .get(tab)
+                        .is_some_and(|t| stale_error_page_for(t.error.is_some(), &t.url, &url))
+                    {
+                        self.recover_stale_error_page(tab);
                     }
                 }
                 let name = file_name(&path);
@@ -1496,6 +1524,16 @@ fn file_name(path: &str) -> String {
     path.rsplit(['/', '\\']).next().unwrap_or(path).to_string()
 }
 
+/// Whether a tab's own error is really a download arriving late: a
+/// connection-aborted navigation to this same site that `resolve_aborted_navigation`
+/// already gave up on, before the download it was all along got reported
+/// (see `ABORT_GRACE`, `recover_stale_error_page`). Sites, not full
+/// addresses - the download's own URL need not be byte-identical to the
+/// one the error page shows (a redirect along the way, say).
+fn stale_error_page_for(tab_has_error: bool, tab_url: &str, download_url: &str) -> bool {
+    tab_has_error && navigation::host_of(tab_url) == navigation::host_of(download_url)
+}
+
 /// What a stored permission decision should count for, given whether the
 /// window asking is private. A private window never persists one of its own
 /// (`handlers::ui`'s `infobar_action` already refuses to write one for it),
@@ -1523,5 +1561,36 @@ mod tests {
         assert_eq!(effective_stored_permission(Some(true), true), None);
         assert_eq!(effective_stored_permission(Some(false), true), None);
         assert_eq!(effective_stored_permission(None, true), None);
+    }
+
+    #[test]
+    fn a_late_download_is_matched_to_the_error_its_own_site_left_behind() {
+        // The path differs (a redirect along the way, say) - the site is
+        // what has to match, not the whole address.
+        assert!(stale_error_page_for(
+            true,
+            "https://files.example.com/download",
+            "https://files.example.com/download?token=abc",
+        ));
+        // No error on the tab at all: nothing to recover from.
+        assert!(!stale_error_page_for(
+            false,
+            "https://files.example.com/download",
+            "https://files.example.com/download",
+        ));
+        // An error, but for an unrelated site: a plain coincidence in
+        // timing, not this download's own failed attempt.
+        assert!(!stale_error_page_for(
+            true,
+            "https://unrelated.example/",
+            "https://files.example.com/download",
+        ));
+        // A host that merely contains the right name is not the right
+        // host: an exact match only, never a lookalike.
+        assert!(!stale_error_page_for(
+            true,
+            "https://example.com/get",
+            "https://example.com.attacker.test/get",
+        ));
     }
 }
