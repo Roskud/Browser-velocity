@@ -2147,12 +2147,28 @@ fn attach_blocking(webview: &WebView, shared: Rc<ContentShared>, sink: ViewSink)
                     .filter
                     .blocks(&crate::navigation::host_of(&url), &page, kind)
                 {
-                    let response = environment.CreateWebResourceResponse(
-                        None,
-                        403,
-                        &HSTRING::from("Blocked"),
-                        &HSTRING::from("Cache-Control: no-store"),
-                    )?;
+                    // A script the page waits on is answered with a harmless
+                    // stand-in (see `privacy::surrogate`); anything else is
+                    // refused.
+                    let stand_in = (context == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT)
+                        .then(|| crate::privacy::surrogate::for_url(&url))
+                        .flatten();
+                    let response = match stand_in {
+                        Some(script) => environment.CreateWebResourceResponse(
+                            SHCreateMemStream(Some(script.as_bytes())).as_ref(),
+                            200,
+                            &HSTRING::from("OK"),
+                            &HSTRING::from(
+                                "Content-Type: text/javascript; charset=utf-8\r\nCache-Control: no-store",
+                            ),
+                        )?,
+                        None => environment.CreateWebResourceResponse(
+                            None,
+                            403,
+                            &HSTRING::from("Blocked"),
+                            &HSTRING::from("Cache-Control: no-store"),
+                        )?,
+                    };
                     args.SetResponse(&response)?;
                     sink.send(ViewEvent::Blocked { url });
                 }

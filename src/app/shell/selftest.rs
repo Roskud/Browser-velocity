@@ -92,6 +92,13 @@ dark.addEventListener("change", say);
 say();
 </script></body></html>"#;
 
+/// A page that waits on the tag manager's callback, as a checkout does: the
+/// title changes only when the callback is called.
+const SURROGATE_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Velocity Surrogate Page</title>
+<script>window.dataLayer = window.dataLayer || []; function gtag(){dataLayer.push(arguments);}
+gtag('event', 'checkout', { event_callback: function () { document.title = 'Velocity Surrogate: called'; } });</script>
+<script async src="https://www.googletagmanager.com/gtag/js?id=G-SELFTEST"></script></head><body><p>surrogate</p></body></html>"#;
+
 /// A page to translate: text around bold, code, a repeated text.
 const TRANSLATE_PAGE: &str = r#"<!doctype html><html lang="de"><head><meta charset="utf-8"><title>Velocity Translate Page</title></head>
 <body><p>Hallo <b>Welt</b>, wie geht es?</p><p>Nutze <code>keep()</code> jetzt.</p><p>Hallo</p><p>42</p></body></html>"#;
@@ -372,6 +379,12 @@ fn serve(
             "",
             SCHEME_PAGE.as_bytes().to_vec(),
         ),
+        "/surrogate-page" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            "",
+            SURROGATE_PAGE.as_bytes().to_vec(),
+        ),
         "/translate-page" => (
             "200 OK",
             "text/html; charset=utf-8",
@@ -463,6 +476,8 @@ pub struct SelfTest {
     /// one of its scripts.
     translate_phase: u8,
     translate_answer: Arc<std::sync::Mutex<Option<String>>>,
+    /// The tab of the stand-in script step.
+    surrogate_tab: Option<TabId>,
     /// Progress of the language step, and the language the toolbar was in
     /// when it began.
     language_phase: u8,
@@ -789,6 +804,11 @@ impl SelfTest {
                     run: step_blocking,
                 },
                 Step {
+                    name: "blocked_tag_manager_still_calls_back",
+                    timeout: second(30),
+                    run: step_surrogate,
+                },
+                Step {
                     name: "tab_proxy_routes_through_the_gateway",
                     timeout: second(40),
                     run: step_tab_proxy,
@@ -856,6 +876,7 @@ impl SelfTest {
             theme_phase: 0,
             translate_phase: 0,
             translate_answer: Arc::new(std::sync::Mutex::new(None)),
+            surrogate_tab: None,
             language_phase: 0,
             language_initial: String::new(),
             error_phase: 0,
@@ -4074,6 +4095,49 @@ fn step_download(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
 
 /// A page loads a resource from a listed third-party host: the request must
 /// not be made, while an unlisted third party loads normally.
+/// A blocked tag manager is answered with the browser's harmless stand-in
+/// (`privacy::surrogate`), so a page waiting on its callback goes on - and
+/// nothing reaches the tag manager's host (the answer is the browser's own).
+fn step_surrogate(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    if !cfg!(windows) {
+        return Poll::Skip("request blocking is wired for WebView2 only".into());
+    }
+    let core = &mut app.core;
+    let Some(win) = app.windows.values_mut().next() else {
+        return Poll::Fail("no window".into());
+    };
+    if first {
+        let tab = win.open_tab(
+            core,
+            &test.server.url("/surrogate-page"),
+            crate::tabs::InsertAt::End,
+            true,
+            None,
+            crate::tabs::DEFAULT_CONTEXT,
+        );
+        test.surrogate_tab = Some(tab);
+        return Poll::Pending;
+    }
+    let Some(tab_id) = test.surrogate_tab else {
+        return Poll::Fail("no tab".into());
+    };
+    let Some(tab) = win.strip.get(tab_id) else {
+        return Poll::Fail("the tab is gone".into());
+    };
+    test.progress = Some(format!(
+        "title {:?}, loading {}, blocked {}",
+        tab.title, tab.loading, tab.blocked
+    ));
+    if tab.title != "Velocity Surrogate: called" {
+        return Poll::Pending;
+    }
+    let blocked = tab.blocked;
+    win.close_tab(core, tab_id);
+    Poll::Pass(format!(
+        "the page's callback was called by the stand-in ({blocked} request(s) answered by the filter)"
+    ))
+}
+
 fn step_blocking(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     if !cfg!(windows) {
         return Poll::Skip("request blocking is wired for WebView2 only".into());
