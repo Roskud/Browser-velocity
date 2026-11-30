@@ -82,7 +82,7 @@ test("keys the Rust host sends to the UI are defined", () => {
   const missing = [];
   for (const file of walk(src).filter((f) => f.endsWith(".rs"))) {
     const text = fs.readFileSync(file, "utf8");
-    for (const match of text.matchAll(/"((?:toast|infobar|permission|common)\.[a-z0-9_.]+)"/g)) {
+    for (const match of text.matchAll(/"((?:toast|infobar|permission|common|page_menu)\.[a-z0-9_.]+)"/g)) {
       const key = match[1];
       // Command names ("infobar.action") share prefixes with string keys.
       if (key.endsWith(".") || key === "infobar.action") continue;

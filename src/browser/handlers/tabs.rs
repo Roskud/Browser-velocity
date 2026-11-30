@@ -10,7 +10,6 @@ use crate::{
     browser::window::{BrowserWindow, Disposition, ViewRole},
     history,
     navigation::{self, resolve_input, InternalPage, NavTarget, ResolveOptions},
-    security::Principal,
     storage::now_ms,
     tabs::{InsertAt, TabId, DEFAULT_CONTEXT},
     ui::ipc::{args, CmdError},
@@ -391,7 +390,6 @@ fn omnibox_query(
     // the user's own data is not hidden from the user.
     let search_text = text.clone();
     let primary_is_search = items.first().and_then(|i| i["type"].as_str()) == Some("search");
-    let _ = caller.principal == Principal::Chrome;
     core.db_then(
         move |conn| {
             let marks = bookmarks::search(conn, &search_text, 3).unwrap_or_default();

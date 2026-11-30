@@ -36,8 +36,6 @@ pub struct ContextTarget {
 /// What the menu depends on besides the target.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MenuConfig {
-    /// "en" or "ru".
-    pub language: String,
     /// Name of the configured search engine.
     pub search_engine: String,
     /// Proxies a link can be opened through: (id, name).
@@ -52,9 +50,22 @@ pub struct MenuConfig {
 /// One entry to add to the menu. An entry with children is a submenu.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MenuEntry {
+    /// An `ui/i18n/*.js` key, resolved where the menu is shown - this
+    /// module has no document language of its own to translate into (see
+    /// `LabelParams`).
     pub label: String,
+    /// `{name}` placeholders `label`'s translation still needs filled in.
+    pub label_params: Option<LabelParams>,
     pub action: Option<ContextAction>,
     pub children: Vec<MenuEntry>,
+}
+
+/// `{engine}`/`{text}` for the one translated label that needs them (see
+/// ui/js/lib/i18n.js's own `t(key, params)`, which this feeds).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct LabelParams {
+    pub engine: String,
+    pub text: String,
 }
 
 /// Longest address a menu entry will act on.
@@ -88,38 +99,20 @@ fn single_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-struct Labels {
-    new_tab: &'static str,
-    private_window: &'static str,
-    through_proxy: &'static str,
-    image_new_tab: &'static str,
-    /// `{engine}` and `{text}` are replaced.
-    search: &'static str,
-}
-
-fn labels(language: &str) -> Labels {
-    if language == "ru" {
-        Labels {
-            new_tab: "Открыть ссылку в новой вкладке",
-            private_window: "Открыть ссылку в приватном окне",
-            through_proxy: "Открыть ссылку через прокси",
-            image_new_tab: "Открыть изображение в новой вкладке",
-            search: "Искать в {engine}: «{text}»",
-        }
-    } else {
-        Labels {
-            new_tab: "Open link in new tab",
-            private_window: "Open link in private window",
-            through_proxy: "Open link through proxy",
-            image_new_tab: "Open image in new tab",
-            search: "Search {engine} for “{text}”",
-        }
-    }
+/// `ui/i18n/*.js` keys for the menu's own entries (as opposed to the
+/// engine's, which arrive already translated - see `MenuEntry::label`).
+mod label_key {
+    pub const NEW_TAB: &str = "page_menu.new_tab";
+    pub const PRIVATE_WINDOW: &str = "page_menu.private_window";
+    pub const THROUGH_PROXY: &str = "page_menu.through_proxy";
+    pub const IMAGE_NEW_TAB: &str = "page_menu.image_new_tab";
+    pub const SEARCH: &str = "page_menu.search";
 }
 
 fn entry(label: impl Into<String>, action: ContextAction) -> MenuEntry {
     MenuEntry {
         label: label.into(),
+        label_params: None,
         action: Some(action),
         children: Vec::new(),
     }
@@ -128,13 +121,15 @@ fn entry(label: impl Into<String>, action: ContextAction) -> MenuEntry {
 /// The entries to put at the top of the engine's menu for this target, in
 /// order. Empty when the browser has nothing to add.
 pub fn entries(target: &ContextTarget, config: &MenuConfig) -> Vec<MenuEntry> {
-    let text = labels(&config.language);
     let mut out = Vec::new();
     if let Some(url) = target.link_url.as_deref().filter(|url| is_web_url(url)) {
-        out.push(entry(text.new_tab, ContextAction::OpenInNewTab(url.into())));
+        out.push(entry(
+            label_key::NEW_TAB,
+            ContextAction::OpenInNewTab(url.into()),
+        ));
         if config.private_window {
             out.push(entry(
-                text.private_window,
+                label_key::PRIVATE_WINDOW,
                 ContextAction::OpenInPrivateWindow(url.into()),
             ));
         }
@@ -154,7 +149,8 @@ pub fn entries(target: &ContextTarget, config: &MenuConfig) -> Vec<MenuEntry> {
             .collect();
         if !proxies.is_empty() {
             out.push(MenuEntry {
-                label: text.through_proxy.into(),
+                label: label_key::THROUGH_PROXY.into(),
+                label_params: None,
                 action: None,
                 children: proxies,
             });
@@ -164,7 +160,7 @@ pub fn entries(target: &ContextTarget, config: &MenuConfig) -> Vec<MenuEntry> {
         // A linked image offers its link above; the image itself as well.
         if let Some(url) = target.source_url.as_deref().filter(|url| is_web_url(url)) {
             out.push(entry(
-                text.image_new_tab,
+                label_key::IMAGE_NEW_TAB,
                 ContextAction::OpenInNewTab(url.into()),
             ));
         }
@@ -173,11 +169,12 @@ pub fn entries(target: &ContextTarget, config: &MenuConfig) -> Vec<MenuEntry> {
         let query = single_line(selection);
         if !query.is_empty() {
             let query: String = query.chars().take(MAX_QUERY_CHARS).collect();
-            let label = text
-                .search
-                .replace("{engine}", &single_line(&config.search_engine))
-                .replace("{text}", &excerpt(&query, LABEL_EXCERPT_CHARS));
-            out.push(entry(label, ContextAction::Search(query)));
+            let mut search = entry(label_key::SEARCH, ContextAction::Search(query.clone()));
+            search.label_params = Some(LabelParams {
+                engine: single_line(&config.search_engine),
+                text: excerpt(&query, LABEL_EXCERPT_CHARS),
+            });
+            out.push(search);
         }
     }
     out
@@ -194,7 +191,13 @@ use crate::webview::events::ContextMenuItem;
 pub struct MenuRow {
     /// "item", "separator" or "title".
     pub kind: &'static str,
+    /// An `ui/i18n/*.js` key for one of the browser's own rows (see
+    /// `MenuEntry::label`), or already-translated text straight from the
+    /// engine for one of its own.
     pub label: String,
+    /// `{name}` placeholders `label`'s translation still needs filled in -
+    /// never present on one of the engine's own rows.
+    pub label_params: Option<LabelParams>,
     pub icon: &'static str,
     /// Keyboard shortcut shown next to the label.
     pub hint: String,
@@ -212,6 +215,7 @@ impl MenuRow {
         MenuRow {
             kind: "separator",
             label: String::new(),
+            label_params: None,
             icon: "",
             hint: String::new(),
             enabled: false,
@@ -303,10 +307,14 @@ fn action_icon(action: &ContextAction) -> &'static str {
 /// what the engine offers (without the entries the browser replaces).
 pub fn build(target: &ContextTarget, config: &MenuConfig, engine: &[ContextMenuItem]) -> PageMenu {
     let mut menu = PageMenu::default();
-    let add_action = |menu: &mut PageMenu, label: String, action: ContextAction| {
+    let add_action = |menu: &mut PageMenu,
+                      label: String,
+                      label_params: Option<LabelParams>,
+                      action: ContextAction| {
         menu.rows.push(MenuRow {
             kind: "item",
             label,
+            label_params,
             icon: action_icon(&action),
             hint: String::new(),
             enabled: true,
@@ -318,13 +326,13 @@ pub fn build(target: &ContextTarget, config: &MenuConfig, engine: &[ContextMenuI
     };
     for entry in entries(target, config) {
         match entry.action {
-            Some(action) => add_action(&mut menu, entry.label, action),
+            Some(action) => add_action(&mut menu, entry.label, entry.label_params, action),
             None => {
                 // A group: its title, then its entries.
                 menu.rows.push(MenuRow::title(entry.label));
                 for child in entry.children {
                     if let Some(action) = child.action {
-                        add_action(&mut menu, child.label, action);
+                        add_action(&mut menu, child.label, child.label_params, action);
                     }
                 }
             }
@@ -343,6 +351,7 @@ pub fn build(target: &ContextTarget, config: &MenuConfig, engine: &[ContextMenuI
                 menu.rows.push(MenuRow {
                     kind: "item",
                     label: strip_mnemonic(&item.label),
+                    label_params: None,
                     icon: engine_item_icon(&item.name),
                     hint: item.shortcut.clone(),
                     enabled: item.enabled,
@@ -408,16 +417,16 @@ mod tests {
         assert_eq!(
             shape,
             [
-                "Open link in new tab",
-                "Open link in private window",
-                "[Open link through proxy]",
-                "Frankfurt 1",
-                "Amsterdam",
-                "---",
-                "Save link as",
-                "Copy link",
-                "---",
-                "Inspect",
+                label_key::NEW_TAB.to_string(),
+                label_key::PRIVATE_WINDOW.to_string(),
+                format!("[{}]", label_key::THROUGH_PROXY),
+                "Frankfurt 1".to_string(),
+                "Amsterdam".to_string(),
+                "---".to_string(),
+                "Save link as".to_string(),
+                "Copy link".to_string(),
+                "---".to_string(),
+                "Inspect".to_string(),
             ]
         );
         // The browser's rows refer to actions, the engine's to command ids.
@@ -481,7 +490,6 @@ mod tests {
 
     fn config() -> MenuConfig {
         MenuConfig {
-            language: "en".into(),
             search_engine: "DuckDuckGo".into(),
             proxies: vec![(7, "Frankfurt 1".into()), (8, "Amsterdam".into())],
             private_window: true,
@@ -537,9 +545,9 @@ mod tests {
         assert_eq!(
             labels_of(&menu),
             [
-                "Open link in new tab",
-                "Open link in private window",
-                "Open link through proxy"
+                label_key::NEW_TAB,
+                label_key::PRIVATE_WINDOW,
+                label_key::THROUGH_PROXY
             ]
         );
         assert_eq!(
@@ -621,7 +629,7 @@ mod tests {
             ..ContextTarget::default()
         };
         let menu = entries(&image, &config());
-        assert_eq!(labels_of(&menu), ["Open image in new tab"]);
+        assert_eq!(labels_of(&menu), [label_key::IMAGE_NEW_TAB]);
         assert_eq!(
             menu[0].action,
             Some(ContextAction::OpenInNewTab(
@@ -648,9 +656,13 @@ mod tests {
             ..ContextTarget::default()
         };
         let menu = entries(&target, &config());
+        assert_eq!(labels_of(&menu), [label_key::SEARCH]);
         assert_eq!(
-            labels_of(&menu),
-            ["Search DuckDuckGo for “rust borrow checker”"]
+            menu[0].label_params,
+            Some(LabelParams {
+                engine: "DuckDuckGo".into(),
+                text: "rust borrow checker".into(),
+            })
         );
         assert_eq!(
             menu[0].action,
@@ -671,8 +683,9 @@ mod tests {
             ..ContextTarget::default()
         };
         let menu = entries(&target, &config());
-        assert!(menu[0].label.ends_with("…”"), "{}", menu[0].label);
-        assert!(menu[0].label.chars().count() < 80);
+        let params = menu[0].label_params.as_ref().unwrap();
+        assert!(params.text.ends_with('…'), "{}", params.text);
+        assert!(params.text.chars().count() <= LABEL_EXCERPT_CHARS + 1);
         let Some(ContextAction::Search(query)) = &menu[0].action else {
             panic!("a search entry");
         };
@@ -698,22 +711,25 @@ mod tests {
     }
 
     #[test]
-    fn russian_labels() {
-        let mut config = config();
-        config.language = "ru".into();
+    fn entries_carry_an_i18n_key_not_literal_text() {
+        // Must match the keys added to ui/i18n/en.js and ui/i18n/ru.js
+        // exactly - this module has no document language of its own to
+        // translate into (see MenuEntry::label); the document that shows
+        // the menu resolves these the same way it does any other text.
+        assert_eq!(label_key::NEW_TAB, "page_menu.new_tab");
+        assert_eq!(label_key::PRIVATE_WINDOW, "page_menu.private_window");
+        assert_eq!(label_key::THROUGH_PROXY, "page_menu.through_proxy");
+        assert_eq!(label_key::IMAGE_NEW_TAB, "page_menu.image_new_tab");
+        assert_eq!(label_key::SEARCH, "page_menu.search");
+
         let target = ContextTarget {
             link_url: Some("https://example.com/".into()),
-            selection: Some("прокси".into()),
             ..ContextTarget::default()
         };
-        assert_eq!(
-            labels_of(&entries(&target, &config)),
-            [
-                "Открыть ссылку в новой вкладке",
-                "Открыть ссылку в приватном окне",
-                "Открыть ссылку через прокси",
-                "Искать в DuckDuckGo: «прокси»",
-            ]
-        );
+        // Only the search entry (not built from this target) ever needs
+        // placeholders filled in.
+        assert!(entries(&target, &config())
+            .iter()
+            .all(|e| e.label_params.is_none()));
     }
 }

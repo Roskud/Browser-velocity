@@ -471,9 +471,13 @@ const views = {
     };
     const items = (data.items || []).map((item) => {
       if (item.kind === "separator") return "-";
-      if (item.kind === "title") return { title: item.label };
+      // item.label is an ui/i18n/*.js key for one of the host's own rows,
+      // or already-translated text straight from the engine for one of
+      // its own (t() falls back to its argument unchanged for a key with
+      // no translation, which is exactly what an engine row's text is).
+      if (item.kind === "title") return { title: t(item.label, item.label_params) };
       return {
-        label: item.label,
+        label: t(item.label, item.label_params),
         hint: item.hint || "",
         icon: item.icon || null,
         checked: item.checked === null || item.checked === undefined ? undefined : !!item.checked,

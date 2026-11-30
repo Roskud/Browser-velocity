@@ -265,7 +265,7 @@ pub struct BrowserWindow {
     /// When the toolbar was last sent its state.
     last_flush: Option<Instant>,
     pub fullscreen: bool,
-    page_fullscreen: bool,
+    pub page_fullscreen: bool,
     pub find: FindState,
     pub infobars: Infobars,
     /// The toolbar needs a fresh state snapshot.
@@ -771,7 +771,7 @@ impl BrowserWindow {
             tracing::error!(%err, context = %context_name, "cannot create network context");
             return false;
         }
-        let held_back = held_back(core, &context_name, &display_url);
+        let held_back = held_back(core.route_paused, &context_name, &display_url);
         let platform_url = if held_back {
             // Not until the restart: see `ProxyService::route_paused`.
             if let Some(tab) = self.strip.get_mut(id) {
@@ -1371,10 +1371,15 @@ impl BrowserWindow {
         let Some(view) = self.views.get(&id) else {
             return false;
         };
-        view.set_low_memory(true);
+        // Only after suspend() has actually succeeded: it fails on an
+        // older WebView2 runtime that lacks the interface it needs (a
+        // real, expected case - see host.rs), and low-memory has no
+        // matching reset path unless tab.state actually becomes Sleeping
+        // (activate_tab's reset is gated on was_sleeping).
         if !view.suspend() {
             return false;
         }
+        view.set_low_memory(true);
         if let Some(tab) = self.strip.get_mut(id) {
             tab.state = TabState::Sleeping;
         }
@@ -1444,7 +1449,7 @@ impl BrowserWindow {
         meta.restart_after_error_page = std::mem::take(&mut meta.error_page_due)
             .then(|| (display_url.to_string(), typed, https_upgraded));
         let context = self.context_of(Some(id));
-        if held_back(core, &context, display_url) && self.views.contains_key(&id) {
+        if held_back(core.route_paused, &context, display_url) && self.views.contains_key(&id) {
             self.show_paused_page(core, id, display_url);
             self.tab_changed();
             return;
@@ -1555,7 +1560,7 @@ impl BrowserWindow {
             .strip
             .tabs()
             .iter()
-            .filter(|tab| held_back(core, &tab.context, &tab.url))
+            .filter(|tab| held_back(core.route_paused, &tab.context, &tab.url))
             .map(|tab| (tab.id, tab.url.clone()))
             .collect();
         for (id, url) in held {
@@ -2226,6 +2231,17 @@ impl BrowserWindow {
         }
     }
 
+    /// Removes a detached WebView outright, whether or not it still claims
+    /// to have downloads running - for when its process has already
+    /// failed, so nothing will ever clear that claim the way a real
+    /// `Finished` event would.
+    pub fn drop_detached(&mut self, view: ViewId) {
+        self.detached.remove(&view);
+        if self.detached_extension_popup.as_ref().map(|v| v.id) == Some(view) {
+            self.detached_extension_popup = None;
+        }
+    }
+
     pub fn detached_view(&self, view: ViewId) -> Option<&ContentView> {
         self.detached.get(&view)
     }
@@ -2292,8 +2308,11 @@ pub const PAUSED_CODE: &str = "proxy_restart";
 /// Is loading `display_url` in a tab of `context` held back until the
 /// restart? Only web pages of ordinary tabs are: the browser's own pages do
 /// not touch the network, and a tab bound to a proxy has its own gateway.
-fn held_back(core: &Core, context: &str, display_url: &str) -> bool {
-    core.route_paused
+/// `route_paused` alone, not `core: &Core`, so this - the sole gate against
+/// silently falling back to a direct connection while mandatory proxy mode
+/// is on - can be tested on its own, without the rest of Core.
+fn held_back(route_paused: bool, context: &str, display_url: &str) -> bool {
+    route_paused
         && context == DEFAULT_CONTEXT
         && !display_url.is_empty()
         && display_url != "about:blank"
@@ -2348,8 +2367,26 @@ fn position_is_visible(window: &Window) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{page_protected, toolbar_wants_state, ChromeHeight};
-    use crate::privacy::FilterShared;
+    use super::{held_back, page_protected, toolbar_wants_state, ChromeHeight};
+    use crate::{privacy::FilterShared, tabs::DEFAULT_CONTEXT};
+
+    #[test]
+    fn held_back_only_holds_a_web_url_in_the_default_context_while_paused() {
+        // Not paused: never held back, whatever the context or URL.
+        assert!(!held_back(false, DEFAULT_CONTEXT, "https://example.com/"));
+        // Paused, but a proxied tab has its own gateway - exempt.
+        assert!(!held_back(true, "proxy:7", "https://example.com/"));
+        // Paused, default context, an ordinary web URL: held back.
+        assert!(held_back(true, DEFAULT_CONTEXT, "https://example.com/"));
+    }
+
+    #[test]
+    fn held_back_exempts_internal_and_empty_urls_even_while_paused() {
+        assert!(!held_back(true, DEFAULT_CONTEXT, ""));
+        assert!(!held_back(true, DEFAULT_CONTEXT, "about:blank"));
+        assert!(!held_back(true, DEFAULT_CONTEXT, "velocity://newtab"));
+        assert!(!held_back(true, DEFAULT_CONTEXT, "velocity://settings"));
+    }
 
     /// The window's first guess at the toolbar's height: the comfortable
     /// toolbar without the bookmarks bar.

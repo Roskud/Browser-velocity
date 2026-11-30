@@ -157,7 +157,7 @@ pub fn handle(
             }
             let rename: Rename = parse!(raw);
             if rename.id == core.profile.id {
-                if let Ok(name) = clean(&rename.name) {
+                if let Ok(name) = profiles::clean_name(&rename.name) {
                     core.profile.name = name;
                     win.mark_dirty();
                 }
@@ -249,15 +249,6 @@ pub fn handle(
             })))
         }
         _ => unknown(command),
-    }
-}
-
-fn clean(name: &str) -> Result<String, ()> {
-    let name: String = name.split_whitespace().collect::<Vec<_>>().join(" ");
-    if name.is_empty() || name.chars().count() > 40 {
-        Err(())
-    } else {
-        Ok(name)
     }
 }
 

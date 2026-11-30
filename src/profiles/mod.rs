@@ -84,7 +84,7 @@ fn row_to_profile(row: &rusqlite::Row<'_>) -> rusqlite::Result<Profile> {
 
 const COLUMNS: &str = "id, name, color, created_at, last_used, position";
 
-fn clean_name(name: &str) -> Result<String> {
+pub(crate) fn clean_name(name: &str) -> Result<String> {
     let name: String = name.split_whitespace().collect::<Vec<_>>().join(" ");
     if name.is_empty() || name.chars().count() > 40 || name.chars().any(char::is_control) {
         return Err(ProfileError::InvalidName);
@@ -395,6 +395,23 @@ mod tests {
             rename(&conn, "missing", "x"),
             Err(ProfileError::NotFound)
         ));
+        // The same clean_name() the in-memory name in handlers/system.rs
+        // uses before persisting a rename - so a name this rejects can
+        // never be accepted by one and refused by the other.
+        assert!(matches!(
+            rename(&conn, "missing", "bad\u{7}name"),
+            Err(ProfileError::InvalidName)
+        ));
+    }
+
+    #[test]
+    fn clean_name_rejects_control_characters_but_keeps_other_text_as_is() {
+        assert!(matches!(
+            clean_name("bad\u{7}name"),
+            Err(ProfileError::InvalidName)
+        ));
+        assert!(matches!(clean_name(""), Err(ProfileError::InvalidName)));
+        assert_eq!(clean_name("  Work   Stuff  ").unwrap(), "Work Stuff");
     }
 
     #[test]

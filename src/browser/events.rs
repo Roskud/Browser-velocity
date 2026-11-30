@@ -56,6 +56,10 @@ impl BrowserWindow {
                 );
             }
             ViewEvent::Download(event) => self.on_download_event(core, view, event),
+            ViewEvent::ProcessFailed { kind } if role == ViewRole::Detached => {
+                tracing::warn!(kind, "a detached view's process failed");
+                self.fail_detached_downloads(core, view);
+            }
             other => {
                 if let ViewRole::Tab(tab) = role {
                     self.on_tab_event(core, tab, other);
@@ -337,6 +341,14 @@ impl BrowserWindow {
                 }
             }
             ViewEvent::Focused { by_browser } => {
+                if self.strip.active_id() != Some(id) {
+                    // A report from a tab that isn't the one on screen any
+                    // more - stale, or from a background tab the engine
+                    // still tracks - must not dismiss whatever the tab
+                    // actually on screen has open. ContextMenu (above)
+                    // already guards itself the same way.
+                    return;
+                }
                 // The user clicked into the page: dismiss any popup.
                 //
                 // But "the page got the focus" is also what the engine says,
@@ -451,7 +463,16 @@ impl BrowserWindow {
     /// The grace period for an aborted navigation is over and no download
     /// claimed it: it was a failed page load after all.
     pub fn resolve_aborted_navigation(&mut self, core: &mut Core, id: TabId) {
-        if let Some((url, status)) = self.nav.entry(id).or_default().aborted.take() {
+        // get_mut, not entry().or_default(): this runs from a delayed
+        // timer, not synchronously with a live WebView event, so the tab
+        // may already be closed - and closing one already removes its
+        // entry (window.rs, close_tab). Recreating an empty one here just
+        // to read None from it would leak it for good, since nothing ever
+        // closes a tab a second time.
+        let Some(meta) = self.nav.get_mut(&id) else {
+            return;
+        };
+        if let Some((url, status)) = meta.aborted.take() {
             self.fail_navigation(core, id, &url, status);
         }
     }
@@ -824,6 +845,37 @@ impl BrowserWindow {
         }
     }
 
+    /// A detached WebView whose process just failed can never report
+    /// `Finished` for whatever it was downloading. Interrupts each of its
+    /// downloads the same way a real `Finished { success: false, .. }`
+    /// would, then drops the view itself outright: `release_detached`'s
+    /// own "wait until downloads are done" check would otherwise hold it
+    /// forever, since the one thing that would ever clear a view's own
+    /// idea of "still downloading" is the Finished event that now never
+    /// arrives.
+    fn fail_detached_downloads(&mut self, core: &mut Core, view: ViewId) {
+        let failing: Vec<(u64, i64, String)> = self
+            .downloads
+            .iter()
+            .filter(|((v, _), _)| *v == view)
+            .map(|((_, key), (row, name))| (*key, *row, name.clone()))
+            .collect();
+        for (key, row, name) in failing {
+            self.downloads.remove(&(view, key));
+            core.downloads_live.remove(&row);
+            core.db.execute("finish download", move |conn| {
+                downloads::finish(conn, row, DownloadState::Interrupted, None, None)
+            });
+            if name.is_empty() {
+                self.toast("danger", "toast.download_failed_unnamed", json!({}));
+            } else {
+                self.toast("danger", "toast.download_failed", json!({ "name": name }));
+            }
+            core.queue(AppAction::DownloadsChanged);
+        }
+        self.drop_detached(view);
+    }
+
     // ----------------------------------------------------------- permissions --
 
     fn on_permission_request(
@@ -1095,6 +1147,11 @@ impl BrowserWindow {
                     self.dismiss_overlay(core, "Escape");
                 } else if self.find.open {
                     self.close_find();
+                } else if self.page_fullscreen {
+                    // A page's own (HTML5) fullscreen, e.g. a video - takes
+                    // priority over leaving window (F11) fullscreen too,
+                    // the same way a browser's own fullscreen chrome does.
+                    self.set_page_fullscreen(false);
                 } else if self.fullscreen {
                     self.set_fullscreen(false);
                 } else if self.strip.active().map(|t| t.loading).unwrap_or(false) {

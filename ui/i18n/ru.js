@@ -137,6 +137,13 @@ export default {
   "menu.clear_data": "Очистить данные браузера…",
   "menu.settings": "Настройки",
   "menu.about": "О браузере Velocity",
+
+  // ---- Page context menu (the browser's own entries) ----
+  "page_menu.new_tab": "Открыть ссылку в новой вкладке",
+  "page_menu.private_window": "Открыть ссылку в приватном окне",
+  "page_menu.through_proxy": "Открыть ссылку через прокси",
+  "page_menu.image_new_tab": "Открыть изображение в новой вкладке",
+  "page_menu.search": "Искать в {engine}: «{text}»",
   "zoom.reset": "Сбросить",
   "tab.reload": "Обновить",
   "tab.duplicate": "Дублировать",

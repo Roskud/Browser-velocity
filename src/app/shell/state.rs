@@ -513,7 +513,6 @@ impl Core {
         let mut proxies: Vec<_> = self.proxy.profiles().iter().collect();
         proxies.sort_by_key(|proxy| !proxy.favorite);
         crate::browser::context_menu::MenuConfig {
-            language: self.language.clone(),
             search_engine: self.search_engine().name_in(&self.language),
             proxies: proxies
                 .into_iter()
