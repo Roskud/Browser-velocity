@@ -206,6 +206,17 @@ impl App {
                     );
                     opened.extend(id);
                 }
+                // `session.windows` is most-recently-focused first (how
+                // session_snapshot saves it) and `opened.first()` below
+                // relies on staying in that same order, so the loop above
+                // cannot simply run in reverse - but open_window's own
+                // touch_focus call means the *last* window opened (the one
+                // that was focused *least* recently) ends up at the tail of
+                // focus_order, which current_window_id() reads as "most
+                // recent". Undo that inversion explicitly.
+                if let Some(&most_recent) = opened.first() {
+                    self.touch_focus(most_recent);
+                }
             }
         }
         if opened.is_empty() {
@@ -258,7 +269,12 @@ impl App {
         }
         if opened.is_empty() {
             tracing::error!("no window could be opened; exiting");
-            self.exit_code = Some(4);
+            // Through the same orderly shutdown every other exit route
+            // uses (session save, clear-on-exit, the proxy service's own
+            // shutdown, both databases closed) rather than just setting
+            // the code directly and skipping all of it - begin_exit is
+            // itself safe to call with no windows open.
+            self.begin_exit(4);
         }
     }
 
@@ -536,6 +552,11 @@ impl App {
                 },
             );
         }
+        // Each open_window call above just pushed its new window to the
+        // tail of focus_order, which current_window_id() reads as "most
+        // recent" - demoting `id`, the window the user actually clicked
+        // Restore in, below windows it never touched. Restore its place.
+        self.touch_focus(id);
     }
 
     fn on_settings_changed(&mut self, keys: &[String]) {
@@ -891,13 +912,9 @@ impl App {
     /// and the icons of sites that are neither open nor bookmarked.
     fn on_history_cleared(&mut self) {
         self.previous_session = None;
-        let mut open_hosts = std::collections::HashSet::new();
         for win in self.windows.values_mut() {
             win.strip.clear_closed();
             win.remove_infobars_tagged("restore-session");
-            for tab in win.strip.tabs() {
-                open_hosts.insert(crate::navigation::host_of(&tab.url));
-            }
             win.mark_dirty();
         }
         // Asked of the database when the clearing queued before it is done:
@@ -906,6 +923,17 @@ impl App {
             |conn| crate::history::bookmarked_hosts(conn),
             move |app, bookmarked| {
                 let bookmarked = bookmarked.unwrap_or_default();
+                // Computed now, when the callback actually runs, not
+                // captured before the asynchronous query even started: a
+                // tab that navigated to a new host in the meantime must
+                // keep its favicon, not lose it to a clearing that query
+                // was already on its way before that host ever opened.
+                let open_hosts: std::collections::HashSet<_> = app
+                    .windows
+                    .values()
+                    .flat_map(|win| win.strip.tabs())
+                    .map(|tab| crate::navigation::host_of(&tab.url))
+                    .collect();
                 app.core.forget_favicons_except(|host| {
                     open_hosts.contains(host) || bookmarked.contains(host)
                 });

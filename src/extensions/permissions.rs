@@ -141,16 +141,48 @@ fn read_pattern(pattern: &str) -> Pattern {
         {
             Pattern::AllSites
         }
-        // Every site under a top-level domain is as good as every site.
-        _ if host
-            .strip_prefix("*.")
-            .is_some_and(|tld| !tld.contains('.')) =>
+        // Every site under a top-level domain, or under a multi-label
+        // public suffix many unrelated sites share (a UK second-level
+        // domain, a free hosting platform's own domain), is as good as
+        // every site - `*.example.co.uk` still names one organization and
+        // stays narrow, but a bare `*.co.uk` does not.
+        _ if host.strip_prefix("*.").is_some_and(|rest| {
+            !rest.contains('.') || MULTI_LABEL_PUBLIC_SUFFIXES.contains(&rest)
+        }) =>
         {
             Pattern::AllSites
         }
         _ => Pattern::Host(host.to_string()),
     }
 }
+
+/// Multi-label public suffixes under which `*.<suffix>` reaches as many
+/// unrelated sites as a bare `*.com` would. Not a public suffix list - there
+/// is no room here for one, and this feeds a warning shown before install,
+/// not a security boundary - just the handful an extension's own host
+/// permissions most often actually name.
+const MULTI_LABEL_PUBLIC_SUFFIXES: &[&str] = &[
+    "co.uk",
+    "org.uk",
+    "co.jp",
+    "co.nz",
+    "co.za",
+    "com.au",
+    "com.br",
+    "github.io",
+    "gitlab.io",
+    "pages.dev",
+    "netlify.app",
+    "vercel.app",
+    "herokuapp.com",
+    "appspot.com",
+    "web.app",
+    "firebaseapp.com",
+    "azurewebsites.net",
+    "blogspot.com",
+    "wordpress.com",
+    "tumblr.com",
+];
 
 /// Most hosts listed by name; an extension that names more is told to have
 /// access to many sites, which the count says.
@@ -308,6 +340,21 @@ mod tests {
         );
         assert_eq!(sites(&[]), SiteAccess::None);
         assert_eq!(sites(&["chrome://extensions/*"]), SiteAccess::None);
+        // A wildcard directly under a multi-label public suffix reaches as
+        // many unrelated sites as a bare "*.com" would - unlike one under a
+        // specific organization's own domain, which stays narrow however
+        // many labels that domain itself has.
+        for all in [
+            &["https://*.co.uk/*"][..],
+            &["https://*.github.io/*"],
+            &["*://*.blogspot.com/*"],
+        ] {
+            assert_eq!(sites(all), SiteAccess::All, "{all:?}");
+        }
+        assert_eq!(
+            sites(&["https://*.example.co.uk/*", "https://*.user.github.io/*"]),
+            SiteAccess::Listed(vec!["*.example.co.uk".into(), "*.user.github.io".into()])
+        );
         // Content scripts name sites as well; local files are told apart.
         let assessment = assess(&manifest(serde_json::json!({
             "content_scripts": [{ "matches": ["https://docs.example/*", "file:///*"] }],

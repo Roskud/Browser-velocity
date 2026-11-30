@@ -62,13 +62,13 @@ impl BrowserWindow {
             }
             other => {
                 if let ViewRole::Tab(tab) = role {
-                    self.on_tab_event(core, tab, other);
+                    self.on_tab_event(core, view, tab, other);
                 }
             }
         }
     }
 
-    fn on_tab_event(&mut self, core: &mut Core, id: TabId, event: ViewEvent) {
+    fn on_tab_event(&mut self, core: &mut Core, view: ViewId, id: TabId, event: ViewEvent) {
         let is_active = self.strip.active_id() == Some(id);
         match event {
             ViewEvent::TitleChanged(title) => {
@@ -338,6 +338,14 @@ impl BrowserWindow {
                         self.toast("danger", "toast.tab_crashed", json!({}));
                     }
                     self.mark_dirty();
+                    // Same reason fail_detached_downloads exists: no
+                    // Finished event is coming for a download whose process
+                    // just died, so it must be interrupted here or it is
+                    // stuck "in progress" forever - and, once this tab is
+                    // closed or reloaded, remove_view would otherwise park
+                    // the already-dead view into `detached` to wait out a
+                    // download that can never finish.
+                    self.fail_downloads_of(core, view);
                 }
             }
             ViewEvent::Focused { by_browser } => {
@@ -845,15 +853,10 @@ impl BrowserWindow {
         }
     }
 
-    /// A detached WebView whose process just failed can never report
-    /// `Finished` for whatever it was downloading. Interrupts each of its
-    /// downloads the same way a real `Finished { success: false, .. }`
-    /// would, then drops the view itself outright: `release_detached`'s
-    /// own "wait until downloads are done" check would otherwise hold it
-    /// forever, since the one thing that would ever clear a view's own
-    /// idea of "still downloading" is the Finished event that now never
-    /// arrives.
-    fn fail_detached_downloads(&mut self, core: &mut Core, view: ViewId) {
+    /// A view whose process just failed can never report `Finished` for
+    /// whatever it was downloading. Interrupts each of the view's downloads
+    /// the same way a real `Finished { success: false, .. }` would.
+    fn fail_downloads_of(&mut self, core: &mut Core, view: ViewId) {
         let failing: Vec<(u64, i64, String)> = self
             .downloads
             .iter()
@@ -873,6 +876,16 @@ impl BrowserWindow {
             }
             core.queue(AppAction::DownloadsChanged);
         }
+    }
+
+    /// A detached WebView whose process just failed: its downloads are
+    /// interrupted the same way any other view's would be, then the view
+    /// itself is dropped outright. `release_detached`'s own "wait until
+    /// downloads are done" check would otherwise hold it forever, since the
+    /// one thing that would ever clear a view's own idea of "still
+    /// downloading" is the Finished event that now never arrives.
+    fn fail_detached_downloads(&mut self, core: &mut Core, view: ViewId) {
+        self.fail_downloads_of(core, view);
         self.drop_detached(view);
     }
 
@@ -894,7 +907,7 @@ impl BrowserWindow {
             self.resolve_permission(id, request, Some(false));
             return;
         }
-        let stored = core.permission_for(&site, &kind);
+        let stored = effective_stored_permission(core.permission_for(&site, &kind), self.private);
         if let Some(allow) = stored {
             self.resolve_permission(id, request, Some(allow));
             return;
@@ -903,9 +916,6 @@ impl BrowserWindow {
             // Notification prompts without a user gesture are spam.
             self.resolve_permission(id, request, Some(false));
             return;
-        }
-        if self.private && kind != "clipboard_read" && kind != "automatic_downloads" {
-            // Private windows never persist a decision; ask each time.
         }
         // The question belongs to the tab that asked: it is shown only while
         // that tab is in front, so that "Allow" always answers the site on
@@ -1483,4 +1493,34 @@ fn tab_favicon(window: &BrowserWindow, id: TabId) -> Option<String> {
 
 fn file_name(path: &str) -> String {
     path.rsplit(['/', '\\']).next().unwrap_or(path).to_string()
+}
+
+/// What a stored permission decision should count for, given whether the
+/// window asking is private. A private window never persists one of its own
+/// (`handlers::ui`'s `infobar_action` already refuses to write one for it),
+/// and must not act on one some other, non-private window wrote either -
+/// every request is asked fresh, the same as if nothing were stored at all.
+fn effective_stored_permission(stored: Option<bool>, private: bool) -> Option<bool> {
+    if private {
+        None
+    } else {
+        stored
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_private_window_never_acts_on_a_stored_permission_decision() {
+        assert_eq!(effective_stored_permission(Some(true), false), Some(true));
+        assert_eq!(effective_stored_permission(Some(false), false), Some(false));
+        assert_eq!(effective_stored_permission(None, false), None);
+        // Private: whatever another window remembered (allow or block) is
+        // not this window's to use - it asks, same as having nothing stored.
+        assert_eq!(effective_stored_permission(Some(true), true), None);
+        assert_eq!(effective_stored_permission(Some(false), true), None);
+        assert_eq!(effective_stored_permission(None, true), None);
+    }
 }

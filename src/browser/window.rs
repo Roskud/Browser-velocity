@@ -1149,6 +1149,15 @@ impl BrowserWindow {
             if self.find.open {
                 self.find = FindState::default();
             }
+            // The tab being left may still report its page-fullscreen
+            // document exiting fullscreen after it is no longer active -
+            // that report is dropped (ViewEvent::Fullscreen is only ever
+            // applied for the active tab), so page_fullscreen would
+            // otherwise stay stuck true, with no tab actually in it, for
+            // the rest of the session. A newly active tab cannot already be
+            // in page fullscreen (a hidden document cannot enter it), so
+            // this is always correct, never premature.
+            self.set_page_fullscreen(false);
         }
         self.strip.activate(id);
         if let Some(tab) = self.strip.get_mut(id) {
