@@ -393,7 +393,21 @@ fn omnibox_query(
     core.db_then(
         move |conn| {
             let marks = bookmarks::search(conn, &search_text, 3).unwrap_or_default();
-            let suggestions = history::suggest(conn, &search_text, now_ms(), 6)?;
+            let mut suggestions = history::suggest(conn, &search_text, now_ms(), 6)?;
+            // Nothing in the history for it, and it reads as a site's name
+            // typed on the Russian layout ("нщгегиу"): what that would be in
+            // Latin letters ("youtube") is looked for instead. Offered as
+            // places visited, never put into what was typed.
+            if suggestions.is_empty() {
+                if let Some(latin) =
+                    crate::navigation::omnibox::latin_from_russian_layout(search_text.trim())
+                {
+                    suggestions = history::suggest(conn, &latin, now_ms(), 4)?;
+                    for suggestion in &mut suggestions {
+                        suggestion.host_prefix_match = false;
+                    }
+                }
+            }
             Ok((marks, suggestions))
         },
         move |app, result| {

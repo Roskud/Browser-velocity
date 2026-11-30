@@ -375,6 +375,67 @@ fn interpret(input: &str, engine: &SearchEngine, options: &ResolveOptions) -> Na
     }
 }
 
+/// What was typed with the Russian keyboard layout on when the Latin one was
+/// meant - "нщгегиу" for "youtube", "пщщпду" for "google" - read back as
+/// the keys pressed. `None` unless the text is in Cyrillic letters (and the
+/// characters typed along with them on that layout) with no Latin letter.
+pub fn latin_from_russian_layout(text: &str) -> Option<String> {
+    const KEYS: &[(char, char)] = &[
+        ('й', 'q'),
+        ('ц', 'w'),
+        ('у', 'e'),
+        ('к', 'r'),
+        ('е', 't'),
+        ('н', 'y'),
+        ('г', 'u'),
+        ('ш', 'i'),
+        ('щ', 'o'),
+        ('з', 'p'),
+        ('х', '['),
+        ('ъ', ']'),
+        ('ф', 'a'),
+        ('ы', 's'),
+        ('в', 'd'),
+        ('а', 'f'),
+        ('п', 'g'),
+        ('р', 'h'),
+        ('о', 'j'),
+        ('л', 'k'),
+        ('д', 'l'),
+        ('ж', ';'),
+        ('э', '\''),
+        ('я', 'z'),
+        ('ч', 'x'),
+        ('с', 'c'),
+        ('м', 'v'),
+        ('и', 'b'),
+        ('т', 'n'),
+        ('ь', 'm'),
+        ('б', ','),
+        ('ю', '.'),
+        ('ё', '`'),
+    ];
+    if text.chars().any(|c| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    let mut cyrillic = false;
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        let lower = c.to_lowercase().next().unwrap_or(c);
+        match KEYS.iter().find(|(key, _)| *key == lower) {
+            Some((_, latin)) => {
+                cyrillic = true;
+                out.push(*latin);
+            }
+            // The full stop of the Russian layout is the key of "/".
+            None if c == '.' => out.push('/'),
+            None if c.is_alphabetic() => return None,
+            None => out.push(c),
+        }
+    }
+    cyrillic.then_some(out)
+}
+
 /// The plain-HTTP variant of an `https://` URL, used for the one-time
 /// fallback after a failed upgraded navigation.
 pub fn http_fallback(url: &str) -> Option<String> {
@@ -486,6 +547,28 @@ mod tests {
         ));
         assert!(is_search(&open("a: b")));
         assert!(is_search(&open("C:")));
+    }
+
+    #[test]
+    fn text_typed_in_the_wrong_layout_is_read_back_as_the_keys_pressed() {
+        assert_eq!(
+            latin_from_russian_layout("нщгегиу").as_deref(),
+            Some("youtube")
+        );
+        assert_eq!(
+            latin_from_russian_layout("ПЩЩПДУ").as_deref(),
+            Some("google")
+        );
+        assert_eq!(latin_from_russian_layout("нф.кг").as_deref(), Some("ya/ru"));
+        assert_eq!(latin_from_russian_layout("нфюкг").as_deref(), Some("ya.ru"));
+        assert_eq!(
+            latin_from_russian_layout("пшергию сщь").as_deref(),
+            Some("github. com")
+        );
+        // Not Cyrillic, or already Latin, or another alphabet: nothing.
+        for text in ["youtube", "ютуб youtube", "123", "", "ελλάδα", "日本"] {
+            assert_eq!(latin_from_russian_layout(text), None, "{text}");
+        }
     }
 
     #[test]
