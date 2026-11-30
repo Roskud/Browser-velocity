@@ -201,7 +201,8 @@ test("failures say what happened: the store, the package, the engine", async ({ 
   // words are only in the tooltip.
   const problem = page.locator(".ext-card").first().locator(".notice.danger");
   await expect(problem).toHaveText("This extension couldn't be started. Remove it and install it again.");
-  await expect(problem.locator("[title]")).toHaveAttribute("title", "Manifest is not valid (0x80004004)");
+  // The engine's own English goes to the log, not to the page.
+  await expect(problem.locator("[title]")).toHaveCount(0);
   // Not running: its pages cannot be opened.
   await expect(page.locator(".ext-card").first().locator('[data-action="options"]')).toBeDisabled();
   // A restart is offered.
@@ -859,5 +860,70 @@ test("the toolbar box and its note speak Russian", async ({ page }) => {
   const errors = await open(page, {}, "ru");
   await expect(page.locator(".ext-card").first().locator(".ext-on-toolbar")).toHaveText("Показывать на панели");
   await expect(page.locator(".ext-footnote")).toContainText("Закреплённые расширения показываются на панели инструментов, остальные — в меню «Расширения» (значок пазла).");
+  expect(errors).toEqual([]);
+});
+
+test("the box that shows an extension on the toolbar keeps the keyboard focus while the host answers and the page is redrawn", async ({ page }) => {
+  const errors = collectErrors(page);
+  await installMockHost(page);
+  await holdAnswers(page, ["extensions.pin"]);
+  await page.goto("/pages/extensions.html?theme=dark&lang=en");
+  await expect.poll(() => count(page, "extensions.list")).toBe(1);
+  const box = page.locator('.ext-card[data-id="ddkjiahejlhfcafbddmgiahcphecmpfh"] [data-action="pin"]');
+  await box.focus();
+  await page.keyboard.press("Space");
+  await expect.poll(() => count(page, "extensions.pin")).toBe(1);
+  const focusedAction = () =>
+    page.evaluate(() => {
+      const element = document.activeElement;
+      const card = element && element.closest(".ext-card");
+      return card ? `${card.dataset.id}:${element.dataset.action}` : element && element.tagName;
+    });
+  // Waiting for the host, the box is busy but not disabled: a disabled box
+  // would lose the focus.
+  await expect(box).toBeEnabled();
+  await expect(box).toHaveAttribute("aria-busy", "true");
+  expect(await focusedAction()).toBe("ddkjiahejlhfcafbddmgiahcphecmpfh:pin");
+  // The host tells every page of extensions that they changed before it
+  // answers: the cards are drawn anew, and the focus goes to the new box.
+  await page.evaluate(() => window.__mock.emit("extensions.changed", null));
+  await expect.poll(() => count(page, "extensions.list")).toBe(2);
+  await expect.poll(focusedAction).toBe("ddkjiahejlhfcafbddmgiahcphecmpfh:pin");
+  await page.evaluate(() => window.__answer(0, { pinned: false }));
+  await expect.poll(focusedAction).toBe("ddkjiahejlhfcafbddmgiahcphecmpfh:pin");
+  expect(errors).toEqual([]);
+});
+
+test("in a private window the extension's window and options are not offered, and the page says why", async ({ page }) => {
+  const errors = collectErrors(page);
+  await installMockHost(page);
+  await page.addInitScript(() => {
+    window.__mock.fixtures["page.init"] = { ...window.__mock.fixtures["page.init"], private: true };
+  });
+  await page.goto("/pages/extensions.html?theme=dark&lang=en");
+  await expect.poll(() => count(page, "extensions.list")).toBe(1);
+  const blocker = page.locator('.ext-card[data-id="ddkjiahejlhfcafbddmgiahcphecmpfh"]');
+  for (const action of ["options", "popup"]) {
+    const button = blocker.locator(`[data-action="${action}"]`);
+    await expect(button).toBeDisabled();
+    await expect(button).toHaveAttribute("title", /private windows/);
+  }
+  await expect(page.locator(".notice", { hasText: "Extensions don't run in private windows" })).toHaveCount(1);
+  expect(await count(page, "extensions.open")).toBe(0);
+  expect(errors).toEqual([]);
+});
+
+test("an extension the engine could not start is said so in the page's words, and a name that begins with an emoji keeps it whole", async ({ page }) => {
+  const errors = collectErrors(page);
+  const list = clone(extensionList);
+  list.extensions[0].problem = "Class not registered (0x80040154)";
+  list.extensions[1].name = "📝 Notes helper";
+  await open(page, { "extensions.list": list });
+  const blocker = page.locator('.ext-card[data-id="ddkjiahejlhfcafbddmgiahcphecmpfh"]');
+  const problem = blocker.locator(".notice");
+  await expect(problem).toHaveText("This extension couldn't be started. Remove it and install it again.");
+  // The engine's English never reaches the page, not even in a tooltip.
+  expect(await blocker.evaluate((card) => card.innerHTML.includes("0x80040154"))).toBe(false);
+  await expect(page.locator('.ext-card[data-id="aaaabbbbccccddddeeeeffffgggghhhh"] .ext-icon span')).toHaveText("📝");
   expect(errors).toEqual([]);
 });

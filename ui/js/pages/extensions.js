@@ -4,13 +4,15 @@
 // steps with the user between them: the host reads a package and says what
 // it is and what it asks for; only the user's yes installs it.
 import { call, on, send } from "../lib/bridge.js";
-import { h, icon, mount } from "../lib/dom.js";
+import { h, icon, initial, mount } from "../lib/dom.js";
 import { t, has } from "../lib/i18n.js";
 import { formatBytes } from "../lib/format.js";
 import { RECOMMENDED } from "../lib/recommended.js";
 import { initPage, confirmDialog, dialog, emptyState, errorText, notice, showError, toast, toggle } from "../lib/page.js";
 
-await initPage("page.extensions");
+// Extensions do not run in private windows: their pages cannot be opened
+// from one.
+const { private: inPrivate } = await initPage("page.extensions");
 
 let data = { supported: true, running: false, restart_needed: false, held: false, extensions: [], piece_bytes: 1048576, max_bytes: 134217728 };
 /**
@@ -180,7 +182,7 @@ function askedLater(assessment) {
 function extensionIcon(extension) {
   return h(
     "div.ext-icon",
-    extension.icon ? h("img", { src: extension.icon, alt: "" }) : h("span", { text: (extension.name || "?").charAt(0).toUpperCase() })
+    extension.icon ? h("img", { src: extension.icon, alt: "" }) : h("span", { text: (initial(extension.name) || "?").toUpperCase() })
   );
 }
 
@@ -200,7 +202,10 @@ function sourceText(extension) {
 /**
  * "Show on toolbar": the extension's own button next to the address bar
  * (else it is in the menu of the puzzle button). Only for one that is on.
- * The card stays as it is; only the box follows the host's answer.
+ * The box follows the host's answer. It is not disabled while the host
+ * answers (a disabled box loses the keyboard focus); a change meanwhile is
+ * undone. The host's answer makes every page of extensions redraw, and the
+ * redraw gives the focus back to the box (see render()).
  */
 function pinBox(extension) {
   const input = h("input.check", {
@@ -209,17 +214,24 @@ function pinBox(extension) {
     disabled: !extension.enabled,
     attrs: { "data-action": "pin" },
   });
+  let pending = false;
   input.addEventListener("change", async () => {
+    if (pending) {
+      input.checked = !input.checked;
+      return;
+    }
     const pinned = input.checked;
-    input.disabled = true;
+    pending = true;
+    input.setAttribute("aria-busy", "true");
     try {
       const answer = await call("extensions.pin", { id: extension.id, pinned });
       extension.pinned = answer && typeof answer.pinned === "boolean" ? answer.pinned : pinned;
     } catch (error) {
       showError(error);
     }
+    pending = false;
+    input.removeAttribute("aria-busy");
     input.checked = !!extension.pinned;
-    input.disabled = !extension.enabled;
   });
   return h("label.ext-on-toolbar", input, h("span", { text: t("ext.pin.label") }));
 }
@@ -237,7 +249,8 @@ async function act(work) {
 }
 
 function card(extension) {
-  const usable = data.running && !data.held && extension.enabled && !extension.problem;
+  const usable = data.running && !data.held && extension.enabled && !extension.problem && !inPrivate;
+  const unusableWhy = inPrivate ? t("ext.private") : "";
   const open = expanded.has(extension.id);
   // What it may do and where it came from: shown on request.
   const details = h(
@@ -267,17 +280,18 @@ function card(extension) {
       "div.grow",
       h("div.ext-head", h("span.ext-name", { text: extension.name }), h("span.ext-version", { text: extension.version }), badge(extension)),
       extension.description ? h("div.ext-description", { text: extension.description }) : null,
-      // The engine's own words are kept for the curious, in the tooltip.
-      extension.problem ? notice("danger", h("span", { text: t("ext.problem"), title: extension.problem })) : null,
+      // The engine's own words are English and go to the browser's log, not
+      // to the page.
+      extension.problem ? notice("danger", h("span", { text: t("ext.problem") })) : null,
       details,
       h(
         "div.ext-foot",
         more,
         extension.options_page
-          ? h("button.btn.small", { disabled: !usable, attrs: { "data-action": "options" }, text: t("ext.options"), onclick: () => send("extensions.open", { id: extension.id, page: "options" }) })
+          ? h("button.btn.small", { disabled: !usable, title: unusableWhy, attrs: { "data-action": "options" }, text: t("ext.options"), onclick: () => send("extensions.open", { id: extension.id, page: "options" }) })
           : null,
         extension.popup_page
-          ? h("button.btn.small", { disabled: !usable, attrs: { "data-action": "popup" }, text: t("ext.popup"), onclick: () => send("extensions.open", { id: extension.id, page: "popup" }) })
+          ? h("button.btn.small", { disabled: !usable, title: unusableWhy, attrs: { "data-action": "popup" }, text: t("ext.popup"), onclick: () => send("extensions.open", { id: extension.id, page: "popup" }) })
           : null,
         h("button.btn.small", { attrs: { "data-action": "remove" }, text: t("ext.remove"), onclick: () => remove(extension) }),
         pinBox(extension)
@@ -377,8 +391,13 @@ function recommendedCard(item) {
 }
 
 function render() {
+  // A control of a card that had the focus gets it back in the new cards.
+  const focused = document.activeElement;
+  const focusedCard = focused && focused.closest ? focused.closest(".ext-card[data-id]") : null;
+  const refocus = focusedCard && focused.dataset && focused.dataset.action ? { id: focusedCard.dataset.id, action: focused.dataset.action } : null;
   const notices = [];
   if (!data.supported) notices.push(notice("info", t("ext.unsupported")));
+  if (inPrivate) notices.push(notice("info", t("ext.private")));
   if (data.restart_needed) {
     notices.push(notice("warn", t("ext.restart"), h("button.btn.primary", { text: t("common.restart_now"), onclick: () => send("app.restart") })));
   }
@@ -416,10 +435,14 @@ function render() {
             : null
         )
       : null,
-    data.extensions.length === 0 ? emptyState("plug", t("ext.empty.title"), t("ext.empty.text")) : h("div.ext-list", data.extensions.map(card)),
+    data.extensions.length === 0 ? emptyState("puzzle", t("ext.empty.title"), t("ext.empty.text")) : h("div.ext-list", data.extensions.map(card)),
     recommendedSection(),
     h("p.ext-footnote", { text: `${t("ext.note.ui")} ${t("ext.note.safety")}` })
   );
+  if (refocus) {
+    const target = content.querySelector(`.ext-card[data-id="${CSS.escape(refocus.id)}"] [data-action="${CSS.escape(refocus.action)}"]`);
+    if (target && !target.disabled) target.focus();
+  }
 }
 
 function recommendedSection() {

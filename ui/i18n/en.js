@@ -1050,6 +1050,7 @@ export default {
   "ext.source.file": "from a file",
   "ext.source.folder": "from a folder",
   "ext.problem": "This extension couldn't be started. Remove it and install it again.",
+  "ext.private": "Extensions don't run in private windows: their windows and options can't be opened from here.",
   "ext.options": "Options",
   "ext.details": "Details",
   "ext.remove": "Remove",
