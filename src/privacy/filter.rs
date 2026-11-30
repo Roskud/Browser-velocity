@@ -247,7 +247,15 @@ impl FilterSet {
     /// of Adblock syntax).
     pub fn add_list(&mut self, text: &str) -> ListStats {
         let mut stats = ListStats::default();
-        let text = &text[..text.len().min(MAX_LIST_BYTES)];
+        let cut = text.len().min(MAX_LIST_BYTES);
+        // `cut` can land inside a multi-byte character of a huge pasted or
+        // fetched list; move back to the nearest real character boundary
+        // instead of slicing through one, which panics.
+        let cut = (0..=cut)
+            .rev()
+            .find(|&i| text.is_char_boundary(i))
+            .unwrap_or(0);
+        let text = &text[..cut];
         for line in text.lines() {
             match parse_line(line) {
                 Some((domain, true)) => {
@@ -470,6 +478,16 @@ mod tests {
         // Oversized input is cut, not rejected with a panic.
         let big = "x.example\n".repeat(10).repeat(1000);
         assert!(filter.add_list(&big).blocked <= 1);
+    }
+
+    #[test]
+    fn a_multibyte_character_straddling_the_cutoff_does_not_panic() {
+        let mut filter = FilterSet::default();
+        // The byte offset MAX_LIST_BYTES can land in the middle of a
+        // multi-byte character of a pasted or fetched list; the cut must
+        // move to a real character boundary instead of slicing through one.
+        let text = format!("{}{}\ntail.example\n", "a".repeat(MAX_LIST_BYTES - 1), "é");
+        filter.add_list(&text);
     }
 
     #[test]

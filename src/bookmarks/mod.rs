@@ -303,23 +303,39 @@ pub fn move_to(conn: &Connection, id: i64, new_parent: i64, position: Option<i64
     if is_descendant(conn, new_parent, id)? {
         return Err(BookmarkError::Cycle);
     }
-    // Detach, close the gap, then insert at the requested slot.
-    conn.execute(
-        "UPDATE bookmarks SET parent_id = NULL, position = -1 WHERE id = ?1",
-        [id],
-    )?;
-    renumber(conn, old_parent)?;
-    let count = child_count(conn, new_parent)?;
-    let position = position.map_or(count, |p| p.clamp(0, count));
-    conn.execute(
-        "UPDATE bookmarks SET position = position + 1 WHERE parent_id = ?1 AND position >= ?2",
-        params![new_parent, position],
-    )?;
-    conn.execute(
-        "UPDATE bookmarks SET parent_id = ?2, position = ?3 WHERE id = ?1",
-        params![id, new_parent, position],
-    )?;
-    Ok(())
+    // A savepoint is a transaction when none is open (move_to called
+    // directly, e.g. from the bookmarks.move command) and part of the open
+    // one otherwise (through edit) - see history::merge_imported's own
+    // comment on the same idiom. Without it, a failure partway through
+    // detach/renumber/reinsert (SQLITE_BUSY, disk full, the process killed)
+    // leaves the bookmark detached with parent_id = NULL, which neither
+    // tree() nor children() will ever show again.
+    conn.execute_batch("SAVEPOINT bookmark_move")?;
+    let outcome = (|| {
+        // Detach, close the gap, then insert at the requested slot.
+        conn.execute(
+            "UPDATE bookmarks SET parent_id = NULL, position = -1 WHERE id = ?1",
+            [id],
+        )?;
+        renumber(conn, old_parent)?;
+        let count = child_count(conn, new_parent)?;
+        let position = position.map_or(count, |p| p.clamp(0, count));
+        conn.execute(
+            "UPDATE bookmarks SET position = position + 1 WHERE parent_id = ?1 AND position >= ?2",
+            params![new_parent, position],
+        )?;
+        conn.execute(
+            "UPDATE bookmarks SET parent_id = ?2, position = ?3 WHERE id = ?1",
+            params![id, new_parent, position],
+        )?;
+        Ok(())
+    })();
+    if outcome.is_ok() {
+        conn.execute_batch("RELEASE bookmark_move")?;
+    } else {
+        let _ = conn.execute_batch("ROLLBACK TO bookmark_move; RELEASE bookmark_move");
+    }
+    outcome
 }
 
 pub fn children(conn: &Connection, parent_id: i64) -> Result<Vec<Bookmark>> {
@@ -596,6 +612,50 @@ mod tests {
         assert_eq!(titles(&conn, BAR_ID), ["B", "C"]);
         assert_eq!(titles(&conn, OTHER_ID), ["A"]);
         assert_eq!(get(&conn, b).unwrap().position, 0);
+    }
+
+    #[test]
+    fn a_failure_partway_through_a_move_leaves_nothing_half_done() {
+        let conn = conn();
+        let folder_a = add(&conn, BAR_ID, "A", None, None).unwrap();
+        let folder_b = add(&conn, BAR_ID, "B", None, None).unwrap();
+        let moved = add(
+            &conn,
+            folder_a,
+            "Moved",
+            Some("https://moved.example/"),
+            None,
+        )
+        .unwrap();
+        add(
+            &conn,
+            folder_a,
+            "Sibling",
+            Some("https://sibling.example/"),
+            None,
+        )
+        .unwrap();
+
+        // Fails exactly the reattach step of move_to - the one after the
+        // detach and the old folder's renumber have already run - the way
+        // SQLITE_BUSY or a full disk could on a real move.
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER sabotage_reattach BEFORE UPDATE ON bookmarks
+             WHEN old.parent_id IS NULL AND new.parent_id IS NOT NULL
+             BEGIN SELECT RAISE(ABORT, 'simulated failure'); END;",
+        )
+        .unwrap();
+        assert!(move_to(&conn, moved, folder_b, None).is_err());
+        conn.execute_batch("DROP TRIGGER sabotage_reattach")
+            .unwrap();
+
+        // Nothing moved: the bookmark is still exactly where it was, not
+        // orphaned with parent_id = NULL and invisible to tree()/children().
+        let still = get(&conn, moved).unwrap();
+        assert_eq!(still.parent_id, Some(folder_a));
+        assert_eq!(still.position, 0);
+        assert_eq!(titles(&conn, folder_a), ["Moved", "Sibling"]);
+        assert_eq!(titles(&conn, folder_b), Vec::<String>::new());
     }
 
     #[test]
