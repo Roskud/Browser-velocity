@@ -428,6 +428,15 @@ fn infobar_action(win: &mut BrowserWindow, core: &mut Core, id: u64, action: &st
         return;
     }
     if let Some(tab) = tag
+        .strip_prefix("unresponsive:")
+        .and_then(|tab| tab.parse().ok())
+    {
+        if action == "reload" {
+            win.reload_tab(core, tab, false);
+        }
+        return;
+    }
+    if let Some(tab) = tag
         .strip_prefix("translate:")
         .and_then(|tab| tab.parse().ok())
     {
@@ -478,6 +487,13 @@ fn infobar_action(win: &mut BrowserWindow, core: &mut Core, id: u64, action: &st
                 "{}/{}",
                 crate::navigation::InternalPage::Settings.display_url(),
                 crate::navigation::internal::ABOUT_SECTION
+            ),
+        ),
+        ("gpu-unstable", "settings") => win.open_display_or_focus(
+            core,
+            &format!(
+                "{}/advanced",
+                crate::navigation::InternalPage::Settings.display_url()
             ),
         ),
         ("proxy-down", "open_proxy") => {

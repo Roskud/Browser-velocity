@@ -195,6 +195,8 @@ impl BrowserWindow {
                 meta.restart_after_error_page = None;
                 meta.translated = false;
                 meta.translate_busy = false;
+                self.remove_infobars_tagged(&format!("unresponsive:{id}"));
+                let meta = self.nav.entry(id).or_default();
                 meta.translate_generation += 1;
                 if let Some(view) = self.views.get(&id) {
                     view.find_forget();
@@ -412,6 +414,28 @@ impl BrowserWindow {
                 if is_active {
                     self.set_page_fullscreen(on);
                 }
+            }
+            ViewEvent::ProcessFailed { kind } if kind == "gpu" => {
+                tracing::warn!(kind, "WebView process failed");
+                self.after_gpu_failure(core);
+            }
+            ViewEvent::ProcessFailed { kind } if kind == "renderer_unresponsive" => {
+                tracing::warn!(kind, "a page stopped responding");
+                // As in other browsers: the user may wait, or reload it.
+                let tag = format!("unresponsive:{id}");
+                self.remove_infobars_tagged(&tag);
+                self.add_tab_infobar(
+                    id,
+                    "warn",
+                    &tag,
+                    "infobar.unresponsive",
+                    json!({}),
+                    vec![InfobarAction {
+                        id: "reload".into(),
+                        label_key: "infobar.unresponsive_reload".into(),
+                        primary: true,
+                    }],
+                );
             }
             ViewEvent::ProcessFailed { kind } => {
                 tracing::warn!(kind, "WebView process failed");
@@ -1848,6 +1872,43 @@ impl BrowserWindow {
                 tab.muted = muted;
             }
             self.mark_dirty();
+        }
+    }
+
+    /// The engine's GPU process ended (it starts again by itself). What it
+    /// drew can stay on screen as black areas until the page is drawn
+    /// anew, so the page in view is drawn anew. When it keeps happening, the
+    /// user is offered to turn hardware acceleration off - the usual cure
+    /// for a graphics driver the engine does not get along with.
+    fn after_gpu_failure(&mut self, core: &mut Core) {
+        if let Some(view) = self.active_view() {
+            view.set_visible(false);
+            view.set_visible(true);
+        }
+        // Every view of the engine reports the same failure: one within a
+        // few seconds of the last is that one.
+        let now = std::time::Instant::now();
+        let new_failure = core
+            .gpu_failed_at
+            .is_none_or(|at| now.duration_since(at) > std::time::Duration::from_secs(5));
+        core.gpu_failed_at = Some(now);
+        if !new_failure {
+            return;
+        }
+        core.gpu_failures += 1;
+        if core.gpu_failures >= 2 && core.settings.hardware_acceleration && !core.gpu_notice_shown {
+            core.gpu_notice_shown = true;
+            self.add_infobar(
+                "warn",
+                "gpu-unstable",
+                "infobar.gpu_unstable",
+                json!({}),
+                vec![InfobarAction {
+                    id: "settings".into(),
+                    label_key: "infobar.gpu_unstable_settings".into(),
+                    primary: true,
+                }],
+            );
         }
     }
 

@@ -203,6 +203,11 @@ pub struct Core {
     pub update_last: Option<crate::update::UpdateStatus>,
     /// Whether a check for a newer version has already been made this run.
     pub update_checked: bool,
+    /// The engine's GPU process ended: when last, how many times this run,
+    /// and whether the user was offered to turn hardware acceleration off.
+    pub gpu_failed_at: Option<std::time::Instant>,
+    pub gpu_failures: u32,
+    pub gpu_notice_shown: bool,
 }
 
 /// Maximum number of favicons kept in memory.
@@ -321,6 +326,9 @@ impl Core {
             extension_pending: crate::extensions::commands::offers(),
             update_last: None,
             update_checked: false,
+            gpu_failed_at: None,
+            gpu_failures: 0,
+            gpu_notice_shown: false,
         }
     }
 
