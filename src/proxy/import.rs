@@ -5,6 +5,9 @@
 //! colon-separated fields, and a wrong guess would silently turn part of a
 //! password into something else.
 
+use std::borrow::Cow;
+
+use percent_encoding::{percent_decode_str, utf8_percent_encode, NON_ALPHANUMERIC};
 use serde::{Deserialize, Serialize};
 
 use super::model::{
@@ -120,12 +123,23 @@ fn parse_port(text: &str) -> Result<u16, LineError> {
         .ok_or(LineError::Invalid(ModelError::BadPort))
 }
 
+/// Percent-decodes one credential field of a `UserPassAtHostPort`/`Url`
+/// line - `export_list`'s `ExportFormat::Url` percent-encodes a user name
+/// or password before writing it for exactly this reason: unlike
+/// `HostPortUserPass`, a plain, unescaped `:` inside either field cannot
+/// otherwise be told apart from the separator. Lossy: a field this browser
+/// never wrote itself is not expected to come back invalid UTF-8, and a
+/// line that fails for some other reason is already rejected elsewhere.
+fn decode(field: &str) -> Cow<'_, str> {
+    percent_decode_str(field).decode_utf8_lossy()
+}
+
 struct Fields<'a> {
     kind: ProxyKind,
     host: &'a str,
     port: u16,
-    username: &'a str,
-    password: Option<&'a str>,
+    username: Cow<'a, str>,
+    password: Option<Cow<'a, str>>,
 }
 
 /// Parses one non-empty, non-comment line.
@@ -154,21 +168,26 @@ fn parse_line(line: &str, options: &ImportOptions) -> Result<ProxyDraft, LineErr
                 kind,
                 host,
                 port: parse_port(port)?,
-                username: "",
+                username: Cow::Borrowed(""),
                 password: None,
             }
         }
         ListFormat::HostPortUserPass => {
             let (host, port, tail) = split_host_port(body).ok_or(shape.clone())?;
             // Everything after the user name is the password, so passwords
-            // containing colons survive.
+            // containing colons survive. (This format has no escaping of
+            // its own, unlike UserPassAtHostPort/Url below - a user name
+            // with a colon, legal for SOCKS5, cannot round-trip through it;
+            // that is this format's own long-standing convention, shared
+            // with every plain `ip:port:user:pass` list in the wild, not a
+            // bug to fix here.)
             let (username, password) = tail.and_then(|t| t.split_once(':')).ok_or(shape)?;
             Fields {
                 kind,
                 host,
                 port: parse_port(port)?,
-                username,
-                password: Some(password),
+                username: Cow::Borrowed(username),
+                password: Some(Cow::Borrowed(password)),
             }
         }
         ListFormat::UserPassAtHostPort | ListFormat::Url => {
@@ -188,12 +207,17 @@ fn parse_line(line: &str, options: &ImportOptions) -> Result<ProxyDraft, LineErr
             if tail.is_some() {
                 return Err(shape);
             }
+            // Percent-decoded, as the matching export below percent-encodes:
+            // the only one of these formats that looks like a real URL, so
+            // the only one where a `:` in the user name (legal for SOCKS5,
+            // where RFC 7617's Basic-auth restriction does not apply) can
+            // survive without being read as the user/password separator.
             let (username, password) = match credentials {
                 Some(credentials) => match credentials.split_once(':') {
-                    Some((username, password)) => (username, Some(password)),
-                    None => (credentials, None),
+                    Some((username, password)) => (decode(username), Some(decode(password))),
+                    None => (decode(credentials), None),
                 },
-                None => ("", None),
+                None => (Cow::Borrowed(""), None),
             };
             Fields {
                 kind,
@@ -206,7 +230,7 @@ fn parse_line(line: &str, options: &ImportOptions) -> Result<ProxyDraft, LineErr
     };
     let host = normalize_host(fields.host)?;
     let username = fields.username.to_string();
-    validate_credentials(fields.kind, &username, fields.password)?;
+    validate_credentials(fields.kind, &username, fields.password.as_deref())?;
     let password = match fields.password {
         Some(password) if !password.is_empty() => PasswordChange::Set(Secret::new(password)),
         _ => PasswordChange::Clear,
@@ -316,10 +340,18 @@ pub fn export_list(entries: &[ExportEntry<'_>], format: ExportFormat) -> String 
                 out.push_str(e.kind.as_str());
                 out.push_str("://");
                 if !e.username.is_empty() {
-                    out.push_str(e.username);
+                    // Percent-encoded: this is the one format that looks
+                    // like a real URL, and a plain `:` or `@` inside either
+                    // field would otherwise be read back as the
+                    // user/password separator or the one before the host -
+                    // `parse_line`'s matching `UserPassAtHostPort | Url` arm
+                    // decodes it back.
+                    out.push_str(&utf8_percent_encode(e.username, NON_ALPHANUMERIC).to_string());
                     if let Some(password) = e.password {
                         out.push(':');
-                        out.push_str(password.expose());
+                        out.push_str(
+                            &utf8_percent_encode(password.expose(), NON_ALPHANUMERIC).to_string(),
+                        );
                     }
                     out.push('@');
                 }
@@ -678,5 +710,34 @@ mod tests {
 
         assert!(parse_json("{\"format\":\"other\",\"proxies\":[]}", "").is_err());
         assert!(parse_json("not json", "").is_err());
+    }
+
+    #[test]
+    fn a_socks5_user_name_with_a_colon_survives_the_url_format() {
+        // RFC 7617's Basic-auth restriction on ':' in a user name is not
+        // SOCKS5's own rule (validate_credentials allows it there); the Url
+        // format must still tell such a user name apart from the
+        // user/password separator, by percent-encoding it on the way out.
+        let secret = Secret::new("pw");
+        let entry = [ExportEntry {
+            name: "x",
+            kind: ProxyKind::Socks5,
+            host: "10.0.0.1",
+            port: 1080,
+            username: "us:er",
+            password: Some(&secret),
+            group: "",
+            favorite: false,
+        }];
+        let text = export_list(&entry, ExportFormat::Url);
+        assert!(
+            !text.contains("us:er"),
+            "a literal ':' would be read back as the separator: {text}"
+        );
+        let report = parse_list(&text, &options(ListFormat::Url));
+        assert_eq!(report.rejected, Vec::new());
+        assert_eq!(report.accepted.len(), 1);
+        assert_eq!(report.accepted[0].username, "us:er");
+        assert_eq!(password(&report.accepted[0]).as_deref(), Some("pw"));
     }
 }

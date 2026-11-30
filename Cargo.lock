@@ -2915,6 +2915,7 @@ dependencies = [
  "idna",
  "miniz_oxide",
  "ml-kem",
+ "percent-encoding",
  "rcgen",
  "ring",
  "rusqlite",
