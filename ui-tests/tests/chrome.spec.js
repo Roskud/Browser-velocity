@@ -1179,7 +1179,7 @@ test("what gives way in a narrow window stays in the main menu", async ({ page }
   await page.evaluate(() =>
     window.__mock.emit("overlay.show", { kind: "main_menu", data: { zoom: 1, show_bookmarks_bar: true, devtools: true, web_page: true }, generation: 2, max_width: 900, max_height: 700, anchor_width: 0 })
   );
-  for (const label of ["Загрузки", "Расширения", "Приватность и безопасность", "Менеджер прокси", "Профили"]) {
+  for (const label of ["Загрузки", "Расширения", "Конфиденциальность", "Менеджер прокси", "Профили"]) {
     await expect(page.locator(".menu-item", { hasText: label })).toHaveCount(1);
   }
   expect(errors).toEqual([]);
