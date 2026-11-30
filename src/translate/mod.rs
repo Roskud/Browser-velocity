@@ -155,30 +155,45 @@ pub fn offer(page: &PageText, user: &str) -> Option<Offer> {
 /// from) and cached (so going back to the original needs no second trip to
 /// the page, let alone the network). Skips `<script>`, `<style>`, editable
 /// text, and anything marked `translate="no"` - the same opt-out real
-/// Chromium's own translator honours. At most [`MAX_TEXTS`] runs: a page
-/// with more has the rest left as it is, rather than one request growing
-/// without bound.
+/// Chromium's own translator honours. At most `MAX` runs: a page with more
+/// has the rest left as it is, rather than one request growing without
+/// bound.
+///
+/// Follows an open shadow root the same way it follows the light DOM - a
+/// `TreeWalker` on its own stops at the shadow boundary, so a page built
+/// of web components (an increasingly ordinary way to build one, not an
+/// edge case) would otherwise answer as if it had no text at all. A closed
+/// shadow root is not followed: `element.shadowRoot` reads `null` for one,
+/// by the same design that keeps it from any other outside script.
 pub const COLLECT_SCRIPT: &str = r#"(() => {
   const SKIP = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEXTAREA', 'INPUT', 'SELECT', 'TITLE']);
   const MAX = 400;
   window.__velocityTranslate = [];
   const texts = [];
-  const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT);
-  let node;
-  while ((node = walker.nextNode()) && texts.length < MAX) {
-    const text = node.nodeValue;
-    if (!text || !text.trim()) continue;
-    let bad = false;
-    for (let el = node.parentElement; el; el = el.parentElement) {
+  const isBad = (el) => {
+    for (; el; el = el.parentElement) {
       if (SKIP.has(el.tagName) || el.isContentEditable || el.getAttribute('translate') === 'no') {
-        bad = true;
-        break;
+        return true;
       }
     }
-    if (bad) continue;
-    window.__velocityTranslate.push({ node, original: text });
-    texts.push(text);
-  }
+    return false;
+  };
+  const collect = (root) => {
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
+    let node;
+    while ((node = walker.nextNode()) && texts.length < MAX) {
+      if (node.nodeType === Node.ELEMENT_NODE) {
+        if (node.shadowRoot && !isBad(node)) collect(node.shadowRoot);
+        continue;
+      }
+      const text = node.nodeValue;
+      if (!text || !text.trim()) continue;
+      if (isBad(node.parentElement)) continue;
+      window.__velocityTranslate.push({ node, original: text });
+      texts.push(text);
+    }
+  };
+  collect(document.body || document.documentElement);
   return JSON.stringify(texts);
 })()"#;
 
@@ -501,6 +516,17 @@ mod tests {
         assert_eq!(split_translated_batch(answer, 2), None);
         assert_eq!(split_translated_batch(b"not json", 1), None);
         assert_eq!(split_translated_batch(b"{}", 1), None);
+    }
+
+    #[test]
+    fn the_collect_script_also_looks_inside_an_open_shadow_root() {
+        // The JS itself is only checked for shape here; that it actually
+        // behaves this way in a real document - finding light-DOM and
+        // (nested) open-shadow-DOM text, skipping a closed shadow root and
+        // one under `translate="no"` - was checked against a real
+        // Chromium, not assumed.
+        assert!(COLLECT_SCRIPT.contains("node.shadowRoot"));
+        assert!(COLLECT_SCRIPT.contains("SHOW_ELEMENT"));
     }
 
     #[test]
