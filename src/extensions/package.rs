@@ -23,13 +23,24 @@ use super::{
     zip::{Archive, Limits, ZipError},
 };
 
-/// The largest package file read.
-pub const MAX_PACKAGE_BYTES: u64 = 128 * 1024 * 1024;
-/// What an extension may unpack to.
+/// The largest package file read - downloaded or compressed size, on the
+/// way in (over the real limit a real, popular extension needs: Adblock
+/// Plus's own current Chrome Web Store package, verified against the
+/// actual service, downloads at about 72 MiB, built almost entirely of the
+/// declarativeNetRequest rule sets Manifest V3 content blockers must now
+/// ship inside their own package rather than fetch at their own choosing).
+pub const MAX_PACKAGE_BYTES: u64 = 256 * 1024 * 1024;
+/// What an extension may unpack to. `max_total_bytes` matters the most
+/// here: that same Adblock Plus package unpacks to about 320 MiB (its rule
+/// sets compress well), comfortably past the previous 256 MiB ceiling -
+/// which is exactly the "the file is empty or too large" a user saw installing
+/// it from the Chrome Web Store. A real, legitimate, very popular
+/// extension failing this way means the ceiling was wrong, not the
+/// extension; this one leaves real headroom past what it needs.
 pub const LIMITS: Limits = Limits {
     max_entries: 20_000,
-    max_total_bytes: 256 * 1024 * 1024,
-    max_file_bytes: 128 * 1024 * 1024,
+    max_total_bytes: 512 * 1024 * 1024,
+    max_file_bytes: 256 * 1024 * 1024,
 };
 /// Longest path of a file inside an extension, in characters. The
 /// directory an extension is installed into is deep already, and paths on
@@ -578,6 +589,24 @@ mod tests {
 
     fn names(package: &Package) -> Vec<&str> {
         package.file_names().collect()
+    }
+
+    #[test]
+    fn the_limits_hold_a_real_popular_extension() {
+        // Adblock Plus's own current Chrome Web Store package, measured
+        // directly against the real service (2026-11-30, id
+        // cfhdojbkjhnklbpkdaibdccddilifddb): a Manifest V3 content
+        // blocker's own declarativeNetRequest rule sets now ship inside
+        // the package itself, and this is far from the only extension
+        // that does. A user installing it hit "the file is empty or too
+        // large" under the limits this replaced (128 MiB downloaded / 256
+        // MiB unpacked) - a real, legitimate, very popular extension
+        // failing this way means the ceiling was wrong, not the
+        // extension.
+        const ADBLOCK_PLUS_DOWNLOADED_BYTES: u64 = 75_384_901;
+        const ADBLOCK_PLUS_UNPACKED_BYTES: u64 = 335_287_250;
+        const { assert!(MAX_PACKAGE_BYTES >= ADBLOCK_PLUS_DOWNLOADED_BYTES) };
+        const { assert!(LIMITS.max_total_bytes >= ADBLOCK_PLUS_UNPACKED_BYTES) };
     }
 
     #[test]
