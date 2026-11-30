@@ -861,19 +861,18 @@ impl App {
         let Some(win) = self.windows.get_mut(&id) else {
             return;
         };
-        // Any window's active download would be cancelled the same way
-        // closing the last one would - not only then: before this also
-        // checked `last`, a non-last window's `views`/`detached` (and
-        // whatever WebView2 operation each held) were dropped outright,
-        // bypassing the park-into-`detached` protection `remove_view` gives
-        // `close_tab` and `set_tab_context`.
         if !force && win.has_active_downloads() {
-            // Closing this window would cancel running transfers.
+            // Closing a window cancels the transfers running in it: its
+            // WebViews go with it. (For the last one, so does the browser.)
             win.closing = false;
             win.add_infobar(
                 "warn",
                 "close-with-downloads",
-                "infobar.downloads_running",
+                if last {
+                    "infobar.downloads_running"
+                } else {
+                    "infobar.window_downloads_running"
+                },
                 json!({}),
                 vec![InfobarAction {
                     id: "close_anyway".into(),
@@ -893,28 +892,25 @@ impl App {
             }
             return;
         }
-        let was_private = win.private;
         if last {
-            if was_private {
-                // The window being closed is private and is the only
-                // window open: the session ends with it, so its downloads'
-                // record goes now - docs/SECURITY.md promises this happens
-                // "when the last private window closes", not only at the
-                // next launch (`forget_private(conn, true)` at start-up is
-                // the backstop for a transfer still running when it does).
-                self.core.db.execute("forget private downloads", |conn| {
-                    downloads::forget_private(conn, false).map(|_| ())
-                });
-            }
+            // `begin_exit` also forgets what was downloaded in private
+            // windows: this one may well be the only private one.
             self.begin_exit(0);
             return;
         }
+        let Some(win) = self.windows.get_mut(&id) else {
+            return;
+        };
+        // What it was still downloading ("Close anyway") is cancelled and
+        // recorded as interrupted before its views go.
+        win.abandon_downloads(&mut self.core);
+        let was_private = win.private;
         self.windows.remove(&id);
         self.focus_order.retain(|other| *other != id);
         if was_private && !self.windows.values().any(|win| win.private) {
             // The last private window is gone: so is the record of what was
-            // downloaded in private windows. (A transfer still running keeps
-            // its entry until the next start; the files stay in any case.)
+            // downloaded in private windows (the files stay). Its own
+            // transfers were just ended above, so none is left running.
             self.core.db.execute("forget private downloads", |conn| {
                 downloads::forget_private(conn, false).map(|_| ())
             });
@@ -1042,6 +1038,14 @@ impl App {
         // the windows go first, so that none stands frozen on the screen.
         for win in self.windows.values() {
             win.window.set_visible(false);
+        }
+        // Private windows end with the run, and so does the record of what
+        // was downloaded in them (the files stay) - now, not at the next
+        // start: the last window closed may well be the only private one.
+        if self.windows.values().any(|win| win.private) {
+            self.core.db.execute("forget private downloads", |conn| {
+                downloads::forget_private(conn, true).map(|_| ())
+            });
         }
         let clear = self.core.settings.clear_on_exit.clone();
         if clear.history || clear.downloads {

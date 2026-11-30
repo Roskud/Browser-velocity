@@ -167,14 +167,18 @@ pub struct ListStats {
     pub ignored: usize,
 }
 
-/// Upper bounds that keep a pasted list from exhausting memory.
+/// Upper bounds that keep a pasted list from exhausting memory. Each of the
+/// block and the allow list holds at most `MAX_RULES` hosts.
 pub const MAX_LIST_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_RULES: usize = 300_000;
+
+/// The longest name a DNS host - and so any entry of a list - can have.
+const MAX_DOMAIN_LEN: usize = 253;
 
 fn valid_domain(text: &str) -> Option<String> {
     let domain = text.trim().trim_end_matches('.').to_ascii_lowercase();
     let ok = !domain.is_empty()
-        && domain.len() <= 253
+        && domain.len() <= MAX_DOMAIN_LEN
         && domain.contains('.')
         && domain.split('.').all(|label| {
             !label.is_empty()
@@ -188,10 +192,18 @@ fn valid_domain(text: &str) -> Option<String> {
     ok.then_some(domain)
 }
 
-/// Parses one line of a list. `Some((domains, is_exception))` for a host
-/// rule, `None` for anything else. Ordinary hosts(5) syntax allows several
-/// names after one address (`0.0.0.0 host-one host-two host-three`), so more
-/// than one domain can come back for a single line.
+/// Names a hosts file maps to the machine itself rather than to a host to
+/// block.
+fn is_local_name(name: &str) -> bool {
+    matches!(
+        name,
+        "localhost" | "localhost.localdomain" | "broadcasthost" | "local"
+    )
+}
+
+/// Parses one line of a list. `Some((domains, is_exception))` for a line of
+/// host rules - a hosts-format line can name several hosts - and `None` for
+/// anything else.
 fn parse_line(line: &str) -> Option<(Vec<String>, bool)> {
     let line = line.trim();
     if line.is_empty() || line.starts_with('!') || line.starts_with('#') || line.starts_with('[') {
@@ -219,33 +231,23 @@ fn parse_line(line: &str) -> Option<(Vec<String>, bool)> {
         // Cosmetic and path rules.
         return None;
     }
-    // Hosts format: `0.0.0.0 example.com` / `127.0.0.1 one.example two.example`.
-    // `#` starts a comment that runs to the end of the line, whether or not
-    // it is glued to the word before it - stripped before splitting into
-    // words, so a comment's own words are never mistaken for more names.
+    // Everything after a `#` is a comment.
     let body = body.split('#').next().unwrap_or(body);
     let mut fields = body.split_whitespace();
     let first = fields.next()?;
-    let targets: Vec<&str> = if matches!(first, "0.0.0.0" | "127.0.0.1" | "::" | "::1") {
+    let names: Vec<&str> = if matches!(first, "0.0.0.0" | "127.0.0.1" | "::" | "::1") {
+        // Hosts format: `0.0.0.0 example.com`, and the same address for
+        // several names on one line: `0.0.0.0 a.example b.example`.
         fields.collect()
+    } else if fields.next().is_none() {
+        // A plain domain list: one name per line.
+        vec![first]
     } else {
-        let rest: Vec<&str> = fields.collect();
-        if rest.is_empty() {
-            vec![first]
-        } else {
-            // Not an address followed by names, and more than one bare
-            // word: not a rule this format recognizes.
-            return None;
-        }
+        return None;
     };
-    let domains: Vec<String> = targets
+    let domains: Vec<String> = names
         .into_iter()
-        .filter(|target| {
-            !matches!(
-                *target,
-                "localhost" | "localhost.localdomain" | "broadcasthost" | "local"
-            )
-        })
+        .filter(|name| !is_local_name(name))
         .filter_map(valid_domain)
         .collect();
     (!domains.is_empty()).then_some((domains, exception))
@@ -275,21 +277,23 @@ impl FilterSet {
         let text = &text[..cut];
         for line in text.lines() {
             match parse_line(line) {
-                Some((domains, true)) => {
+                Some((domains, exception)) => {
+                    // The allow list is held to the same bound as the block
+                    // list: either one alone could otherwise fill memory.
+                    let (set, added) = if exception {
+                        (&mut self.allowed, &mut stats.allowed)
+                    } else {
+                        (&mut self.blocked, &mut stats.blocked)
+                    };
                     for domain in domains {
-                        if self.allowed.len() >= MAX_RULES {
-                            stats.ignored += 1;
-                        } else if self.allowed.insert(domain) {
-                            stats.allowed += 1;
+                        if set.contains(&domain) {
+                            continue;
                         }
-                    }
-                }
-                Some((domains, false)) => {
-                    for domain in domains {
-                        if self.blocked.len() >= MAX_RULES {
+                        if set.len() >= MAX_RULES {
                             stats.ignored += 1;
-                        } else if self.blocked.insert(domain) {
-                            stats.blocked += 1;
+                        } else {
+                            set.insert(domain);
+                            *added += 1;
                         }
                     }
                 }
@@ -322,18 +326,13 @@ impl FilterSet {
     }
 
     fn listed(set: &HashSet<String>, host: &str) -> bool {
-        // The host itself, then each parent domain - bounded to
-        // `MAX_LABELS` of them. No real rule has anywhere near that many
-        // (the built-in list and any ordinary pasted one top out around
-        // ten); without the bound, a request host with far more - nothing
-        // stops one `fetch()` call from naming one, and `host_of` puts no
-        // cap of its own on what it hands this - would cost this hash
-        // lookup once per label tried, for a parent no rule could ever be
-        // that many labels long to begin with.
-        const MAX_LABELS: usize = 24;
+        // The host itself, then each parent domain. A name longer than any
+        // entry can be is not looked up at all: hashing every suffix of a
+        // host of thousands of short labels would cost time quadratic in
+        // its length, on every request a page makes to it.
         let mut candidate = host;
-        for _ in 0..MAX_LABELS {
-            if set.contains(candidate) {
+        loop {
+            if candidate.len() <= MAX_DOMAIN_LEN && set.contains(candidate) {
                 return true;
             }
             match candidate.split_once('.') {
@@ -341,7 +340,6 @@ impl FilterSet {
                 _ => return false,
             }
         }
-        false
     }
 
     /// Is the host on the block list (regardless of where it is requested
@@ -480,43 +478,57 @@ mod tests {
 
     #[test]
     fn a_hosts_line_can_name_several_hosts() {
-        // Ordinary hosts(5) syntax, found in real hand-written and
-        // tutorial-copied block lists: one address, several names on the
-        // same line - and a trailing comment is a comment, not more names.
         let mut filter = FilterSet::default();
         let stats = filter.add_list(
-            "0.0.0.0 host-one.example host-two.example host-three.example\n\
-                              0.0.0.0 host-four.example # not.a.host.example\n",
+            "0.0.0.0 ads.one.example ads.two.example localhost ads.three.example # trailing\n\
+             127.0.0.1\tads.four.example\tads.five.example#comment ads.six.example\n\
+             plain.example # a plain domain with a comment\n",
         );
-        assert_eq!(
-            stats,
-            ListStats {
-                blocked: 4,
-                allowed: 0,
-                ignored: 0
-            }
-        );
+        assert_eq!(stats.blocked, 6);
+        assert_eq!(stats.ignored, 0);
         for host in [
-            "host-one.example",
-            "host-two.example",
-            "host-three.example",
-            "host-four.example",
+            "ads.one.example",
+            "ads.two.example",
+            "ads.three.example",
+            "ads.four.example",
+            "ads.five.example",
+            "plain.example",
         ] {
             assert!(filter.should_block(host, "page.test", SUB), "{host}");
         }
-        assert!(!filter.should_block("not.a.host.example", "page.test", SUB));
+        // Text after the `#` is a comment, not a host.
+        assert!(!filter.should_block("ads.six.example", "page.test", SUB));
+        assert!(!filter.should_block("trailing", "page.test", SUB));
     }
 
     #[test]
-    fn the_allow_list_is_capped_the_same_way_the_block_list_is() {
+    fn the_allow_list_is_bounded_like_the_block_list() {
         let mut filter = FilterSet::default();
-        // Fill the allow list past MAX_RULES with distinct domains.
         let list: String = (0..MAX_RULES + 10)
-            .map(|i| format!("@@||allow{i}.example^\n"))
+            .map(|i| format!("@@||a{i}.example^\n"))
             .collect();
+        assert!(list.len() <= MAX_LIST_BYTES);
         let stats = filter.add_list(&list);
         assert_eq!(stats.allowed, MAX_RULES);
         assert_eq!(stats.ignored, 10);
+        assert_eq!(filter.allowed.len(), MAX_RULES);
+        // A host already allowed is not counted against the bound again.
+        assert_eq!(filter.add_list("@@||a0.example^\n").ignored, 0);
+    }
+
+    #[test]
+    fn an_absurdly_long_host_is_checked_in_linear_time() {
+        let mut filter = FilterSet::builtin();
+        filter.add_list("0.0.0.0 tracker.example\n");
+        // Hundreds of thousands of one-letter labels: hashing each of its
+        // suffixes would take minutes.
+        let long = format!("{}tracker.example", "a.".repeat(200_000));
+        let started = std::time::Instant::now();
+        for _ in 0..5 {
+            assert!(filter.should_block(&long, "page.test", SUB));
+            assert!(!filter.should_block(&long[2..long.len() - 15], "page.test", SUB));
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
     }
 
     #[test]
@@ -584,24 +596,5 @@ mod tests {
         assert!(blocked > 100_000);
         // Generous bound: this is hundreds of nanoseconds per request.
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
-    }
-
-    #[test]
-    fn a_pathologically_label_dense_host_is_still_cheap_to_check() {
-        // Nothing upstream caps how many `a.b.c....` labels a request host
-        // can have (`host_of` just hands back whatever the URL named); a
-        // real rule is never anywhere near this deep, but `listed` must not
-        // cost more, and more, for each extra label a page's own request
-        // happens to have.
-        let filter = FilterSet::builtin();
-        let deep = format!("{}doubleclick.net", "a.".repeat(5000));
-        let started = std::time::Instant::now();
-        for _ in 0..1000 {
-            assert!(!filter.should_block(&deep, "page.test", SUB));
-        }
-        assert!(started.elapsed() < std::time::Duration::from_secs(1));
-        // A real rule within the bound still matches, parent domain and all.
-        let within_bound = format!("{}doubleclick.net", "a.".repeat(10));
-        assert!(filter.should_block(&within_bound, "page.test", SUB));
     }
 }

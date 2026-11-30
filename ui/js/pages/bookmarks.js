@@ -251,7 +251,10 @@ async function importFile() {
   const html = file.text.replace(/\s(?:ICON|ICON_URI)="[^"]*"/gi, "");
   try {
     const stats = await call("bookmarks.import", { html });
-    toast(t("bm.import.done", { bookmarks: stats.bookmarks, folders: stats.folders, skipped: stats.skipped }), "ok");
+    const done = t("bm.import.done", { bookmarks: stats.bookmarks, folders: stats.folders, skipped: stats.skipped });
+    // The file held more than one import takes: say what was left out.
+    if (stats.truncated) toast(`${done} ${t("bm.import.truncated")}`, "danger");
+    else toast(done, "ok");
   } catch (error) {
     if (error.code === "too_large") toast(t("bm.import.too_large"), "danger");
     else showError(error);

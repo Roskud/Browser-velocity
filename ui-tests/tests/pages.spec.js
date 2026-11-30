@@ -305,6 +305,24 @@ test("bookmarks: file import opens a chooser and sends the selected HTML", async
   expect(errors).toEqual([]);
 });
 
+test("bookmarks: an import cut short by its limit says so", async ({ page }) => {
+  const errors = await open(page, "bookmarks", {
+    "bookmarks.import": { bookmarks: 50000, folders: 0, skipped: 0, truncated: true },
+  });
+  await page.locator('[data-action="more"]').click();
+  const chooserPromise = page.waitForEvent("filechooser");
+  await page.getByRole("menuitem", { name: "Import bookmarks…" }).click();
+  const chooser = await chooserPromise;
+  await chooser.setFiles({
+    name: "bookmarks.html",
+    mimeType: "text/html",
+    buffer: Buffer.from('<!DOCTYPE NETSCAPE-Bookmark-file-1><A HREF="https://example.com/">Example</A>'),
+  });
+  await expect(page.locator(".page-toast")).toContainText("the rest were not imported");
+  await expect(page.locator(".page-toast")).toHaveClass(/danger/);
+  expect(errors).toEqual([]);
+});
+
 test("bookmarks: export creates a named HTML download", async ({ page }) => {
   const errors = await open(page, "bookmarks");
   await page.locator('[data-action="more"]').click();

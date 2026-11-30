@@ -352,6 +352,7 @@ export default {
 
   // ---- Site permissions ----
   "infobar.downloads_running": "Загрузки ещё выполняются. При закрытии браузера они будут отменены.",
+  "infobar.window_downloads_running": "В этом окне ещё выполняются загрузки. При его закрытии они будут отменены.",
   "infobar.close_anyway": "Всё равно закрыть",
   "permission.allow": "Разрешить",
   "permission.block": "Запретить",
@@ -1234,6 +1235,7 @@ export default {
   "dl.error.no_permission": "нет доступа к файлу на сервере",
   "dl.error.certificate": "ошибка сертификата",
   "dl.error.browser_closed": "браузер был закрыт",
+  "dl.error.window_closed": "окно закрыто",
   "dl.error.crashed": "сбой загрузки",
   "dl.confirm.title": "Открыть этот файл?",
   "dl.confirm.text": "«{name}» относится к типу файлов, которые могут запускать программы на компьютере. Открывайте, только если доверяете источнику.",
@@ -1262,6 +1264,7 @@ export default {
   "bm.delete_folder.title": "Удалить папку?",
   "bm.delete_folder.text": "Папка «{name}» будет удалена вместе со всем содержимым.",
   "bm.import.done": "Импортировано закладок: {bookmarks}, папок: {folders}; пропущено: {skipped}.",
+  "bm.import.truncated": "В файле больше записей, чем берётся за один импорт; остальные не импортированы.",
   "bm.import.too_large": "Файл слишком большой.",
   "bm.no_match": "Закладки не найдены",
   "bm.empty.title": "Папка пуста",

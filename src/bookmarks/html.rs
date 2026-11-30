@@ -12,7 +12,13 @@ pub struct ImportStats {
     pub folders: usize,
     /// Entries skipped because their URL is not allowed (e.g. bookmarklets).
     pub skipped: usize,
+    /// The file holds more than one import takes ([`MAX_IMPORT_ITEMS`]):
+    /// what follows the first that many entries was not imported.
+    pub truncated: bool,
 }
+
+/// The most bookmarks and folders one import of a file adds.
+pub const MAX_IMPORT_ITEMS: usize = 50_000;
 
 fn escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -146,7 +152,6 @@ fn attribute(tag: &str, name: &str) -> Option<String> {
 /// Imports a Netscape bookmark file below `parent_id`. The file's own toolbar
 /// folder is merged into the bookmarks bar when importing at the top level.
 pub fn import_html(conn: &Connection, html: &str, parent_id: i64) -> Result<ImportStats> {
-    const MAX_ITEMS: usize = 50_000;
     let mut stats = ImportStats::default();
     // Stack of folder ids; `pending` is the folder a following <DL> opens.
     let mut stack: Vec<i64> = vec![parent_id];
@@ -187,6 +192,14 @@ pub fn import_html(conn: &Connection, html: &str, parent_id: i64) -> Result<Impo
             .next()
             .unwrap_or("")
             .to_ascii_lowercase();
+        // One more entry than the import takes: what is left is reported,
+        // not silently dropped.
+        if matches!(name.as_str(), "h3" | "a")
+            && stats.bookmarks + stats.folders >= MAX_IMPORT_ITEMS
+        {
+            stats.truncated = true;
+            break;
+        }
         match name.as_str() {
             "h3" => {
                 let end = text_end(after_tag, "</h3");
@@ -204,9 +217,6 @@ pub fn import_html(conn: &Connection, html: &str, parent_id: i64) -> Result<Impo
                     add(conn, current, &title, None, None)?
                 });
                 rest = &after_tag[end..];
-                if stats.bookmarks + stats.folders >= MAX_ITEMS {
-                    break;
-                }
                 continue;
             }
             "dl" => {
@@ -235,9 +245,6 @@ pub fn import_html(conn: &Connection, html: &str, parent_id: i64) -> Result<Impo
                     _ => stats.skipped += 1,
                 }
                 rest = &after_tag[end..];
-                if stats.bookmarks + stats.folders >= MAX_ITEMS {
-                    break;
-                }
                 continue;
             }
             _ => {}
@@ -361,7 +368,7 @@ mod tests {
     #[test]
     fn max_items_is_enforced_for_folders_too() {
         // A file made almost entirely of folder markup, with few or no
-        // bookmarks, used to never trip MAX_ITEMS at all: only the
+        // bookmarks, used to never trip MAX_IMPORT_ITEMS at all: only the
         // bookmark ("a") arm checked it. Nested (rather than flat) so each
         // new folder's own child_count lookup stays O(1), not O(n).
         let conn = conn();
@@ -377,11 +384,36 @@ mod tests {
             started.elapsed()
         );
         assert!(
-            stats.folders <= 50_000,
-            "MAX_ITEMS did not cap folder-only growth: {}",
+            stats.folders <= MAX_IMPORT_ITEMS,
+            "MAX_IMPORT_ITEMS did not cap folder-only growth: {}",
             stats.folders
         );
         assert!(stats.folders > 49_000, "too few: {}", stats.folders);
+        assert!(stats.truncated, "the cut was not reported");
+    }
+
+    #[test]
+    fn a_cut_import_says_so_and_a_full_one_does_not() {
+        let file = |n: usize| {
+            let mut html = String::from("<DL><p>");
+            for i in 0..n {
+                html.push_str(&format!(
+                    "<DT><A HREF=\"https://example.com/{i}\">t{i}</A>\n"
+                ));
+            }
+            html
+        };
+        // Exactly as many as one import takes: everything, no cut.
+        let conn = conn();
+        let stats = import_html(&conn, &file(MAX_IMPORT_ITEMS), OTHER_ID).unwrap();
+        assert_eq!(
+            (stats.bookmarks, stats.truncated),
+            (MAX_IMPORT_ITEMS, false)
+        );
+        // One more: the first that many, and the rest reported.
+        let conn = super::tests::conn();
+        let stats = import_html(&conn, &file(MAX_IMPORT_ITEMS + 1), OTHER_ID).unwrap();
+        assert_eq!((stats.bookmarks, stats.truncated), (MAX_IMPORT_ITEMS, true));
     }
 
     #[test]
@@ -417,7 +449,8 @@ mod tests {
             ImportStats {
                 bookmarks: 3,
                 folders: 1,
-                skipped: 1
+                skipped: 1,
+                truncated: false,
             }
         );
         let tree = tree(&conn).unwrap();
