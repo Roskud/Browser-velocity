@@ -377,6 +377,13 @@ pub fn first_match<'a>(rules: &'a [CompiledRule], host: &str) -> Option<&'a Comp
 /// use the public suffix list. It only groups hosts for proxy selection and
 /// is never used for a security decision.
 pub fn site_key(host: &str) -> &str {
+    // `example.com.` is a valid, real host (a browser can carry it straight
+    // through from the address bar) that would otherwise split into a
+    // trailing empty label and throw off which labels are kept - every
+    // `.com.` host collapsing to the single bogus key "com.". Most callers
+    // already go through normalize_destination first, which strips this
+    // same way, but this one is cheap enough to not have to trust that.
+    let host = host.trim_end_matches('.');
     if host.parse::<IpAddr>().is_ok() {
         return host;
     }
@@ -640,5 +647,23 @@ mod tests {
         assert_eq!(site_key("localhost"), "localhost");
         assert_eq!(site_key("10.0.0.1"), "10.0.0.1");
         assert_eq!(site_key("2001:db8::1"), "2001:db8::1");
+    }
+
+    #[test]
+    fn a_trailing_dot_does_not_change_the_site() {
+        // "example.com." is a valid, real host (http://example.com./page
+        // parses and loads like the non-dotted form) - it must not collapse
+        // to the same key as every other `.com.` site.
+        assert_eq!(site_key("example.com."), site_key("example.com"));
+        assert_eq!(
+            site_key("www.example.co.uk."),
+            site_key("www.example.co.uk")
+        );
+        assert_eq!(
+            site_key("shop.example.com.au."),
+            site_key("shop.example.com.au")
+        );
+        assert_eq!(site_key("10.0.0.1."), "10.0.0.1");
+        assert_ne!(site_key("example.com."), site_key("other.com."));
     }
 }
