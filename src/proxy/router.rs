@@ -1052,10 +1052,16 @@ impl Router {
                     compiled.pool.is_empty()
                 }
             } else {
-                dynamic
-                    .current
-                    .and_then(|id| config.proxies.get(&id))
-                    .is_none()
+                // `replace_current` deliberately leaves a dead proxy as
+                // `current` when Rotation's own "on failure" switch is off
+                // (the point of that switch: stay on it, not fail over) -
+                // so a dangling id is not the only way there is nothing
+                // usable; a `current` the health map itself marks down is
+                // the other.
+                match dynamic.current {
+                    None => true,
+                    Some(id) => !config.proxies.contains_key(&id) || Self::is_down(&dynamic, id),
+                }
             };
         let mut down: Vec<i64> = dynamic
             .health
@@ -1962,12 +1968,21 @@ mod tests {
         assert_eq!(via(&router, "example.com"), Some(Via::Proxy(2)));
 
         // With rotation on failure off, the dead proxy stays current (and is
-        // never replaced by a direct connection).
+        // never replaced by a direct connection) - but `status()` must
+        // still say so: it is the only thing that tells the toolbar and the
+        // Proxy Manager popup that every request is actually failing.
         let router = Router::new();
         cfg.rotation.on_failure = false;
         router.configure(cfg);
         fail(&router, 1, 1);
         assert_eq!(via(&router, "example.com"), Some(Via::Proxy(1)));
+        let status = router.status();
+        assert_eq!(status.current, Some(1));
+        assert!(
+            status.blocked,
+            "a dead, stuck-current proxy must be reported blocked"
+        );
+        assert!(!status.direct_fallback);
     }
 
     #[test]
