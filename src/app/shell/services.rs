@@ -40,6 +40,32 @@ impl Core {
             .map(|p| ((p.origin, p.kind), p.allow))
             .collect();
         self.load_filter();
+        self.load_site_zoom();
+    }
+
+    /// Loads the zoom chosen for each site.
+    fn load_site_zoom(&mut self) {
+        let loaded = self.db.call(|conn| {
+            let mut stmt = conn.prepare("SELECT host, value FROM site_settings WHERE key = ?1")?;
+            let rows = stmt
+                .query_map([crate::browser::SITE_ZOOM_KEY], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        });
+        match loaded {
+            Ok(rows) => {
+                self.site_zoom = rows
+                    .into_iter()
+                    .filter_map(|(host, value)| {
+                        let zoom = value.parse::<f64>().ok()?;
+                        crate::browser::valid_site_zoom(zoom).then_some((host, zoom))
+                    })
+                    .collect();
+            }
+            Err(err) => tracing::error!(%err, "cannot load the zoom of sites"),
+        }
     }
 
     /// Loads the user's filter rules and the sites where blocking is off.

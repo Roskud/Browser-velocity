@@ -15,4 +15,4 @@ pub mod handlers;
 #[cfg(shell)]
 pub mod window;
 
-pub use commands::Command;
+pub use commands::{valid_site_zoom, Command, SITE_ZOOM_KEY};

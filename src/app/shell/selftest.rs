@@ -3737,17 +3737,34 @@ fn step_extension(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
 }
 
 fn step_zoom(_test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
-    let Some(win) = window(app) else {
+    let core = &mut app.core;
+    let Some(win) = app.windows.values_mut().next() else {
         return Poll::Fail("no window".into());
     };
+    // The zoom of a web page is kept for its site.
+    let site = win
+        .strip
+        .active()
+        .filter(|tab| crate::navigation::is_web_url(&tab.url))
+        .map(|tab| crate::navigation::host_of(&tab.url));
     if first {
-        let zoom = win.zoom_active("in");
+        let zoom = win.zoom_active(core, "in");
         if (zoom - 1.1).abs() > 0.001 {
             return Poll::Fail(format!("zoom is {zoom}, expected 1.1"));
         }
+        if let Some(site) = &site {
+            if core.site_zoom.get(site) != Some(&zoom) {
+                return Poll::Fail(format!("the zoom of {site} was not kept for the site"));
+            }
+        }
         return Poll::Pending;
     }
-    let zoom = win.zoom_active("reset");
+    let zoom = win.zoom_active(core, "reset");
+    if let Some(site) = &site {
+        if core.site_zoom.contains_key(site) {
+            return Poll::Fail(format!("100% for {site} still kept as a zoom of its own"));
+        }
+    }
     if (zoom - 1.0).abs() < 0.001 {
         Poll::Pass("zoom in and reset".into())
     } else {

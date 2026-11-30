@@ -158,6 +158,19 @@ pub const ZOOM_STEPS: &[f64] = &[
 ];
 
 /// The next zoom step above (`zoom_in`) or below the current factor.
+/// The key, in `site_settings`, of the zoom chosen for a site.
+pub const SITE_ZOOM_KEY: &str = "zoom";
+
+/// Is `zoom` one a site may be kept at: within the range the steps cover
+/// (Ctrl+wheel zooms by the engine's own steps, not only these), and not
+/// 100% (which is no setting at all)? A stored value that is not is ignored.
+pub fn valid_site_zoom(zoom: f64) -> bool {
+    zoom.is_finite()
+        && (zoom - 1.0).abs() > 0.001
+        && zoom >= ZOOM_STEPS[0] - 0.001
+        && zoom <= ZOOM_STEPS[ZOOM_STEPS.len() - 1] + 0.001
+}
+
 pub fn next_zoom(current: f64, zoom_in: bool) -> f64 {
     const EPSILON: f64 = 0.005;
     if zoom_in {
@@ -179,6 +192,18 @@ pub fn next_zoom(current: f64, zoom_in: bool) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_zoom_step_other_than_100_percent_is_kept_for_a_site() {
+        assert!(valid_site_zoom(1.25));
+        assert!(valid_site_zoom(ZOOM_STEPS[0]));
+        assert!(!valid_site_zoom(1.0));
+        // The engine's own step (Ctrl+wheel) between two of these.
+        assert!(valid_site_zoom(0.8));
+        assert!(!valid_site_zoom(0.1));
+        assert!(!valid_site_zoom(f64::NAN));
+        assert!(!valid_site_zoom(100.0));
+    }
     use std::collections::HashSet;
 
     #[test]

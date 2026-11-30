@@ -189,7 +189,7 @@ pub fn handle(
                 dir: String,
             }
             let zoom: Zoom = parse!(raw);
-            Some(Ok(json!({ "zoom": win.zoom_active(&zoom.dir) })))
+            Some(Ok(json!({ "zoom": win.zoom_active(core, &zoom.dir) })))
         }
         "tabs.list" => Some(Ok(json!({
             "tabs": win.strip.tabs(),

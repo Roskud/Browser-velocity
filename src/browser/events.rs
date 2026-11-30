@@ -58,6 +58,32 @@ struct TranslateJob {
     target: String,
 }
 
+/// Keeps (or, at 100%, forgets) the zoom chosen for a site: for the running
+/// browser at once, in the database behind it.
+fn remember_site_zoom(core: &mut Core, host: String, zoom: f64) {
+    let keep = crate::browser::valid_site_zoom(zoom);
+    if keep {
+        core.site_zoom.insert(host.clone(), zoom);
+    } else {
+        core.site_zoom.remove(&host);
+    }
+    core.db.execute("remember the zoom of a site", move |conn| {
+        if keep {
+            conn.execute(
+                "INSERT INTO site_settings (host, key, value) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(host, key) DO UPDATE SET value = excluded.value",
+                rusqlite::params![host, crate::browser::SITE_ZOOM_KEY, zoom.to_string()],
+            )?;
+        } else {
+            conn.execute(
+                "DELETE FROM site_settings WHERE host = ?1 AND key = ?2",
+                rusqlite::params![host, crate::browser::SITE_ZOOM_KEY],
+            )?;
+        }
+        Ok(())
+    });
+}
+
 /// Whether a translation that began as `job_generation` is still the one
 /// of a tab now at `tab_generation` (`None`: the tab is gone).
 fn translate_job_is_live(tab_generation: Option<u64>, job_generation: u64) -> bool {
@@ -357,12 +383,22 @@ impl BrowserWindow {
                 }
             }
             ViewEvent::Zoom { factor } => {
+                // The engine zoomed by itself (Ctrl+wheel): kept for the
+                // site like a zoom from the menu (a zoom the browser set
+                // itself is already the tab's and changes nothing here).
+                let mut site = None;
                 if let Some(tab) = self.strip.get_mut(id) {
                     if (tab.zoom - factor).abs() > 0.001 {
                         tab.zoom = factor;
+                        if navigation::is_web_url(&tab.url) {
+                            site = Some(navigation::host_of(&tab.url));
+                        }
                         self.mark_dirty();
                         self.session_dirty = true;
                     }
+                }
+                if let Some(host) = site.filter(|host| !host.is_empty() && !self.private) {
+                    remember_site_zoom(core, host, factor);
                 }
             }
             ViewEvent::Fullscreen { on } => {
@@ -705,6 +741,21 @@ impl BrowserWindow {
         tab.url = display.clone();
         tab.security = navigation::display_url(&display).security;
         if host_changed {
+            // A site opens at the zoom chosen for it (100% if none was).
+            let zoom = core
+                .site_zoom
+                .get(&navigation::host_of(&display))
+                .copied()
+                .unwrap_or(1.0);
+            if (zoom - tab.zoom).abs() > 0.001 {
+                tab.zoom = zoom;
+                if let Some(view) = self.views.get(&id) {
+                    view.zoom(zoom);
+                }
+            }
+            let Some(tab) = self.strip.get_mut(id) else {
+                return;
+            };
             tab.favicon = core.favicon_for_url(&display).cloned();
             self.chrome_event(
                 "favicon",
@@ -1190,7 +1241,7 @@ impl BrowserWindow {
                     Command::ZoomOut => "out",
                     _ => "reset",
                 };
-                let zoom = self.zoom_active(direction);
+                let zoom = self.zoom_active(core, direction);
                 self.toast(
                     "info",
                     "toast.zoom",
@@ -1795,7 +1846,7 @@ impl BrowserWindow {
 
     /// Changes the zoom of the active tab: "in", "out", "reset" or "none".
     /// Returns the resulting factor.
-    pub fn zoom_active(&mut self, direction: &str) -> f64 {
+    pub fn zoom_active(&mut self, core: &mut Core, direction: &str) -> f64 {
         let Some(tab) = self.strip.active_mut() else {
             return 1.0;
         };
@@ -1807,9 +1858,35 @@ impl BrowserWindow {
         };
         if (zoom - tab.zoom).abs() > 0.001 {
             tab.zoom = zoom;
-            let id = tab.id;
+            let (id, url) = (tab.id, tab.url.clone());
+            let host = navigation::host_of(&url);
             if let Some(view) = self.view(id) {
                 view.zoom(zoom);
+            }
+            if !host.is_empty() && navigation::is_web_url(&url) {
+                // The site keeps it, as in other browsers: its other tabs
+                // take it now, its next pages open at it. A private window
+                // reads what was chosen elsewhere but remembers nothing.
+                let same_site: Vec<TabId> = self
+                    .strip
+                    .tabs()
+                    .iter()
+                    .filter(|other| {
+                        navigation::host_of(&other.url) == host && (other.zoom - zoom).abs() > 0.001
+                    })
+                    .map(|other| other.id)
+                    .collect();
+                for other in same_site {
+                    if let Some(tab) = self.strip.get_mut(other) {
+                        tab.zoom = zoom;
+                    }
+                    if let Some(view) = self.views.get(&other) {
+                        view.zoom(zoom);
+                    }
+                }
+                if !self.private {
+                    remember_site_zoom(core, host, zoom);
+                }
             }
             self.mark_dirty();
             self.session_dirty = true;
