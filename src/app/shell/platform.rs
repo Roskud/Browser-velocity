@@ -223,8 +223,9 @@ pub fn system_prefers_dark() -> bool {
     true
 }
 
-/// Operating system description for the About page.
-pub fn os_description() -> String {
+/// The operating system: its name and, where known, its build number. The
+/// About page puts the two together in the words of its language.
+pub fn os_version() -> (String, Option<u32>) {
     #[cfg(windows)]
     {
         use windows::Win32::System::SystemInformation::{GetVersionExW, OSVERSIONINFOW};
@@ -243,14 +244,136 @@ pub fn os_description() -> String {
             } else {
                 "Windows 10"
             };
-            format!("{name} (build {})", info.dwBuildNumber)
+            (name.to_string(), Some(info.dwBuildNumber))
         } else {
-            "Windows".to_string()
+            ("Windows".to_string(), None)
         }
     }
     #[cfg(not(windows))]
     {
-        format!("{} (development shell)", std::env::consts::OS)
+        (std::env::consts::OS.to_string(), None)
+    }
+}
+
+/// Operating system description for diagnostics (English, for the log).
+pub fn os_description() -> String {
+    let (name, build) = os_version();
+    let shell = if cfg!(windows) {
+        ""
+    } else {
+        " (development shell)"
+    };
+    match build {
+        Some(build) => format!("{name} (build {build}){shell}"),
+        None => format!("{name}{shell}"),
+    }
+}
+
+/// Whether a folder picker is open: one at a time is enough, and a second
+/// request (a double click before the first one shows) is refused.
+#[cfg(windows)]
+static FOLDER_PICKER_OPEN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Asks the user for a folder in the system's folder picker, which starts in
+/// `start` and belongs to the window `owner` (it stays in front of it, and
+/// the window cannot be used meanwhile, as with any dialog of the window).
+///
+/// The picker runs on a thread of its own, prepared for COM as the shell
+/// wants: the window's thread goes on handling its messages and never waits
+/// for the user. `done` gets the folder chosen - `None` when the picker was
+/// closed without one - on that thread. Elsewhere than on Windows there is no
+/// picker: the error is of kind `Unsupported`, and a picker already open
+/// gives one of kind `WouldBlock`.
+pub fn pick_folder(
+    owner: isize,
+    start: &Path,
+    done: impl FnOnce(io::Result<Option<std::path::PathBuf>>) + Send + 'static,
+) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::sync::atomic::Ordering;
+        if FOLDER_PICKER_OPEN.swap(true, Ordering::SeqCst) {
+            return Err(io::Error::from(io::ErrorKind::WouldBlock));
+        }
+        let start = start.to_path_buf();
+        let spawned = std::thread::Builder::new()
+            .name("velocity-folder-picker".into())
+            .spawn(move || {
+                use windows::Win32::System::Com::{
+                    CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
+                    COINIT_DISABLE_OLE1DDE,
+                };
+                // SAFETY: COM is prepared for this thread and released by it.
+                let prepared = unsafe {
+                    CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
+                }
+                .is_ok();
+                let picked = pick_folder_now(owner, &start);
+                if prepared {
+                    // SAFETY: pairs the successful CoInitializeEx above.
+                    unsafe { CoUninitialize() };
+                }
+                FOLDER_PICKER_OPEN.store(false, Ordering::SeqCst);
+                done(picked);
+            });
+        if let Err(err) = spawned {
+            FOLDER_PICKER_OPEN.store(false, Ordering::SeqCst);
+            return Err(err);
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (owner, start, done);
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+}
+
+/// The picker itself, on a thread prepared for COM (single-threaded).
+#[cfg(windows)]
+fn pick_folder_now(owner: isize, start: &Path) -> io::Result<Option<std::path::PathBuf>> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows::{
+        core::HSTRING,
+        Win32::{
+            Foundation::{ERROR_CANCELLED, HWND},
+            System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER},
+            UI::Shell::{
+                FileOpenDialog, IFileOpenDialog, IShellItem, SHCreateItemFromParsingName,
+                FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+            },
+        },
+    };
+    let failed = |err: windows::core::Error| io::Error::other(err.to_string());
+    // SAFETY: COM objects are used on the thread that created them, which
+    // has COM prepared; the string the shell allocates is freed once copied.
+    unsafe {
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).map_err(failed)?;
+        let options = dialog.GetOptions().map_err(failed)?;
+        // Folders only, and only those of the file system: "This PC" or a
+        // library has no path to save into.
+        dialog
+            .SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)
+            .map_err(failed)?;
+        // Open where the downloads go now, when that folder is there.
+        if let Ok(folder) =
+            SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(start.as_os_str()), None)
+        {
+            let _ = dialog.SetFolder(&folder);
+        }
+        let owner = (owner != 0).then_some(HWND(owner as _));
+        match dialog.Show(owner) {
+            Ok(()) => {}
+            Err(err) if err.code() == ERROR_CANCELLED.to_hresult() => return Ok(None),
+            Err(err) => return Err(failed(err)),
+        }
+        let item = dialog.GetResult().map_err(failed)?;
+        let name = item.GetDisplayName(SIGDN_FILESYSPATH).map_err(failed)?;
+        let path = std::ffi::OsString::from_wide(name.as_wide());
+        CoTaskMemFree(Some(name.0 as *const _));
+        Ok(Some(std::path::PathBuf::from(path)))
     }
 }
 

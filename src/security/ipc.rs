@@ -152,6 +152,9 @@ const CAPABILITIES: &[(&str, &[Who])] = &[
         ],
     ),
     ("settings.reset", &[Who::Page(P::Settings)]),
+    // The system's folder picker for the download folder, which saves what
+    // the user chose there: from the settings page only.
+    ("settings.choose_download_dir", &[Who::Page(P::Settings)]),
     // --- updates -------------------------------------------------------------
     ("update.", &[Who::Page(P::Settings), Who::Page(P::About)]),
     (
@@ -541,6 +544,7 @@ mod tests {
                     "extensions.list",
                     "extensions.set_enabled",
                     "extensions.suggest",
+                    "settings.choose_download_dir",
                 ],
                 &[
                     "proxy.add",
@@ -626,6 +630,26 @@ mod tests {
                     "{page:?} must not call {command}"
                 );
             }
+        }
+    }
+
+    /// The folder picker saves the folder chosen in it: only the settings
+    /// page shows it, not the page of downloads, the toolbar or a web page.
+    #[test]
+    fn only_the_settings_page_opens_the_folder_picker() {
+        let command = "settings.choose_download_dir";
+        assert!(is_allowed(Principal::Page(P::Settings), command));
+        for principal in [
+            Principal::Web,
+            Principal::Chrome,
+            Principal::Overlay,
+            Principal::Page(P::Downloads),
+            Principal::Page(P::Privacy),
+            Principal::Page(P::Proxy),
+            Principal::Page(P::About),
+            Principal::Page(P::NewTab),
+        ] {
+            assert!(!is_allowed(principal, command), "{principal:?}");
         }
     }
 

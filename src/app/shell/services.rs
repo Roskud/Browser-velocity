@@ -205,12 +205,15 @@ impl Core {
 
     /// Facts for the About page and diagnostics.
     pub fn app_info(&self) -> Value {
+        // The page writes the build number in the words of its language.
+        let (os, os_build) = super::platform::os_version();
         json!({
             "name": crate::PRODUCT_NAME,
             "version": crate::VERSION,
             "engine": crate::webview::engine_description(),
             "engine_version": crate::webview::engine_version(),
-            "os": super::platform::os_description(),
+            "os": os,
+            "os_build": os_build,
             "profile": { "id": self.profile.id, "name": self.profile.name },
             "data_dir": self.paths.root().to_string_lossy(),
             "profile_dir": self.profile_paths.dir().to_string_lossy(),

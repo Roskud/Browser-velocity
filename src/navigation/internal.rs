@@ -111,7 +111,7 @@ impl InternalPage {
             InternalPage::Bookmarks => "Bookmarks",
             InternalPage::Downloads => "Downloads",
             InternalPage::Proxy => "Proxy Manager",
-            InternalPage::Privacy => "Privacy & Security",
+            InternalPage::Privacy => "Privacy",
             InternalPage::Performance => "Performance",
             InternalPage::Profiles => "Profiles",
             InternalPage::Extensions => "Extensions",
@@ -500,6 +500,39 @@ mod tests {
             platform_to_display(WIN, "https://example.com/a?b#c"),
             "https://example.com/a?b#c"
         );
+    }
+
+    /// The settings page writes its section into its own address (what
+    /// follows "#", nothing for the first section). That address, with the
+    /// query of the interface, is what the tab shows, what `page.init` reads
+    /// the section from after a reload, and what the menu compares with
+    /// before it opens a section.
+    #[test]
+    fn a_section_written_by_the_page_is_the_tabs_address() {
+        let query =
+            "theme=dark&accent=violet&lang=ru&density=comfortable&frame=custom&platform=windows";
+        for flavor in [WIN, KIT] {
+            let shown = platform_url(flavor, InternalPage::Settings, "", query);
+            for section in ["privacy", "about", "import", "downloads"] {
+                let written = format!("{shown}#{section}");
+                let display = platform_to_display(flavor, &written);
+                assert_eq!(display, format!("velocity://settings/{section}"));
+                assert_eq!(
+                    parse_display(&display),
+                    Some((InternalPage::Settings, section.to_string()))
+                );
+                assert_eq!(
+                    platform_url(flavor, InternalPage::Settings, section, query),
+                    written
+                );
+            }
+            // The first section has no name in the address.
+            assert_eq!(platform_to_display(flavor, &shown), "velocity://settings");
+            assert_eq!(
+                parse_display("velocity://settings"),
+                Some((InternalPage::Settings, String::new()))
+            );
+        }
     }
 
     #[test]

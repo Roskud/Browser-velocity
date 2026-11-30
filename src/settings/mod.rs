@@ -429,6 +429,13 @@ impl Settings {
         if self.download_dir.len() > 1024 {
             return Err("download folder path is too long".into());
         }
+        // A relative path would be taken from the folder the browser was
+        // started in (for the Start menu shortcut, the program's own folder)
+        // and could change from one start to the next.
+        if !self.download_dir.is_empty() && !std::path::Path::new(&self.download_dir).is_absolute()
+        {
+            return Err("the download folder must be a full path".into());
+        }
         Ok(())
     }
 
@@ -551,6 +558,57 @@ mod tests {
         assert!(s.with("proxy_rotation", rot).is_err());
         let rot = json!({"schedule": ["25:00"]});
         assert!(s.with("proxy_rotation", rot).is_err());
+    }
+
+    /// The settings page writes "ya.ru" as "https://ya.ru", as the address
+    /// bar reads it; what reaches the host must still carry its scheme.
+    #[test]
+    fn homepage_needs_a_scheme_the_page_adds() {
+        let s = Settings::default();
+        assert!(s.with("homepage", json!("https://ya.ru")).is_ok());
+        assert!(s
+            .with("homepage", json!("http://localhost:3000/app"))
+            .is_ok());
+        assert!(s.with("homepage", json!("ya.ru")).is_err());
+        assert!(s.with("homepage", json!("ftp://ya.ru")).is_err());
+        assert!(s.with("homepage", json!("")).is_ok());
+    }
+
+    #[test]
+    fn download_folder_is_a_full_path_or_the_default() {
+        let s = Settings::default();
+        assert!(s.with("download_dir", json!("")).is_ok());
+        for relative in ["Загрузки", "downloads/today", "./x", "..\\x"] {
+            assert!(
+                matches!(
+                    s.with("download_dir", json!(relative)),
+                    Err(SettingsError::InvalidValue { .. })
+                ),
+                "{relative}"
+            );
+        }
+        #[cfg(windows)]
+        {
+            assert!(s.with("download_dir", json!("D:\\Загрузки")).is_ok());
+            assert!(s
+                .with("download_dir", json!("\\\\server\\share\\x"))
+                .is_ok());
+            // On the current drive, but from its root only: still relative.
+            assert!(s.with("download_dir", json!("\\Downloads")).is_err());
+            assert!(s.with("download_dir", json!("D:Downloads")).is_err());
+        }
+        #[cfg(not(windows))]
+        assert!(s.with("download_dir", json!("/home/me/Загрузки")).is_ok());
+    }
+
+    #[test]
+    fn a_stored_relative_download_folder_falls_back_to_the_default() {
+        let conn = conn();
+        conn.execute_batch(
+            r#"INSERT INTO settings (key, value) VALUES ('download_dir', '"Загрузки"');"#,
+        )
+        .unwrap();
+        assert_eq!(Settings::load(&conn).unwrap().download_dir, "");
     }
 
     #[test]

@@ -7,7 +7,7 @@ use super::{db, done, to_value, unknown, Caller, Handled};
 use crate::{
     app::shell::{
         state::{AppAction, Responder},
-        Core,
+        App, Core, UserEvent,
     },
     bookmarks,
     browser::window::BrowserWindow,
@@ -76,6 +76,56 @@ pub fn set_setting(
         keys: vec![key.to_string()],
     });
     Ok(restart)
+}
+
+/// Shows the system's folder picker for the download folder, and saves the
+/// folder chosen as one typed into the field would be: the same check, the
+/// same notice to every window. Answers `{ "path": ... }`, `null` when the
+/// picker was closed without a choice. (Only the settings page may ask: the
+/// capability table says so.)
+fn choose_download_dir(win: &mut BrowserWindow, core: &mut Core, responder: Responder) -> Handled {
+    // The picker belongs to the browser window, as a dialog of it would.
+    #[cfg(windows)]
+    let owner = {
+        use tao::platform::windows::WindowExtWindows;
+        win.window.hwnd()
+    };
+    #[cfg(not(windows))]
+    let owner = 0;
+    let window = win.id();
+    let events = core.events.clone();
+    let start = core.download_dir();
+    let started = crate::app::shell::platform::pick_folder(owner, &start, move |picked| {
+        // Back on the window's thread: settings live there.
+        let task = move |app: &mut App| {
+            let reply = match picked {
+                Ok(None) => Ok(json!({ "path": null })),
+                Ok(Some(folder)) => {
+                    // A window closed meanwhile took its page along.
+                    let Some(win) = app.windows.get_mut(&window) else {
+                        return;
+                    };
+                    let path = folder.to_string_lossy().into_owned();
+                    set_setting(win, &mut app.core, "download_dir", json!(path))
+                        .map(|_| json!({ "path": path }))
+                }
+                Err(err) => Err(CmdError::internal(err)),
+            };
+            responder.send(reply);
+        };
+        let _ = events.send_event(UserEvent::Task(Box::new(task)));
+    });
+    match started {
+        Ok(()) => None,
+        Err(err) if err.kind() == std::io::ErrorKind::Unsupported => Some(Err(
+            CmdError::unsupported("there is no folder picker on this system"),
+        )),
+        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => Some(Err(CmdError::new(
+            "busy",
+            "a folder picker is already open",
+        ))),
+        Err(err) => Some(Err(CmdError::internal(err))),
+    }
 }
 
 fn settings_payload(core: &Core) -> Value {
@@ -149,6 +199,7 @@ pub fn handle(
             }
             Some(Ok(json!({ "restart_required": restart })))
         }
+        "settings.choose_download_dir" => choose_download_dir(win, core, responder),
         "search.engines" => Some(Ok(json!({
             "engines": SearchEngine::all_builtin(),
             "current": core.search_engine(),
