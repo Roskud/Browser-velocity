@@ -493,17 +493,51 @@ export function saveTextFile(filename, text, mime) {
 /** Asks the user for a text file and resolves with its contents. */
 export function pickTextFile(accept) {
   return new Promise((resolve) => {
+    // WebView2 may not open a file chooser for an input detached from the DOM.
+    // Keep the control connected while making it invisible and non-intrusive.
     const input = h("input", { type: "file", accept: accept || "" });
-    input.addEventListener("change", async () => {
-      const file = input.files && input.files[0];
-      if (!file) return resolve(null);
-      // Larger files could not be handed to the host in one message anyway;
-      // reading them into memory first would only delay saying so. (Leaves
-      // room for the page to drop what the host does not need, such as the
-      // embedded icons of a bookmark export.)
-      if (file.size > 16 * 1024 * 1024) return resolve({ name: file.name, error: "too_large" });
-      resolve({ name: file.name, text: await file.text() });
+    Object.assign(input.style, {
+      position: "fixed",
+      left: "-10000px",
+      top: "0",
+      width: "1px",
+      height: "1px",
+      opacity: "0",
     });
-    input.click();
+
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      input.removeEventListener("change", onChange);
+      input.removeEventListener("cancel", onCancel);
+      input.remove();
+      resolve(value);
+    };
+    const onCancel = () => finish(null);
+    const onChange = async () => {
+      const file = input.files && input.files[0];
+      if (!file) return finish(null);
+      // Larger files could not be handed to the host in one message anyway.
+      if (file.size > 16 * 1024 * 1024) return finish({ name: file.name, error: "too_large" });
+      try {
+        finish({ name: file.name, text: await file.text() });
+      } catch (error) {
+        console.warn("could not read selected file:", error);
+        finish({ name: file.name, error: "read_failed" });
+      }
+    };
+
+    input.addEventListener("change", onChange);
+    input.addEventListener("cancel", onCancel);
+    document.body.appendChild(input);
+    try {
+      // Invoke synchronously while the caller still has user activation.
+      if (typeof input.showPicker === "function") input.showPicker();
+      else input.click();
+    } catch (error) {
+      console.warn("could not open file picker:", error);
+      finish({ error: "picker_failed" });
+    }
   });
 }
