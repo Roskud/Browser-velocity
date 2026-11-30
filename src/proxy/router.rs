@@ -499,7 +499,20 @@ impl Router {
                                     {
                                         Some(current)
                                     }
-                                    Some(_) => Some(selected),
+                                    // Any other change (a config edit, not
+                                    // a failure): re-run the same search
+                                    // `replace_current` does on a failure -
+                                    // the selected proxy first if healthy,
+                                    // else the first healthy backup - so
+                                    // this can never revert to a selected
+                                    // proxy that is still down just because
+                                    // the current stand-in is no longer
+                                    // backup-list-eligible (e.g. its group
+                                    // changed), while a healthy, eligible
+                                    // one exists.
+                                    Some(_) => std::iter::once(selected)
+                                        .chain(compiled.backups.iter().copied())
+                                        .find(|id| !Self::is_down(&dynamic, *id)),
                                     // Exhausted: stays so until something
                                     // recovers (or the selection changes).
                                     None if Self::is_down(&dynamic, selected) => None,
@@ -585,19 +598,20 @@ impl Router {
     }
 
     /// The proxy a site sticks to in per-site rotation: rendezvous hashing,
-    /// so a proxy going down only moves the sites that were on it.
+    /// so a proxy going down only moves the sites that were on it. `None`
+    /// when every pool member is down and health is meant to matter here -
+    /// the caller's own kill-switch handling then applies, same as for
+    /// every other mode, instead of this one quietly handing back a proxy
+    /// it already knows is down.
     fn sticky_pick(compiled: &Compiled, dynamic: &Dynamic, host: &str) -> Option<i64> {
         let site = rules::site_key(host);
-        let rotation = &compiled.config.rotation;
-        let pick = |skip_down: bool| {
-            compiled
-                .pool
-                .iter()
-                .copied()
-                .filter(|id| !skip_down || !Self::is_down(dynamic, *id))
-                .max_by_key(|id| fnv1a(dynamic.sticky_seed, site, *id))
-        };
-        pick(rotation.skip_unhealthy).or_else(|| pick(false))
+        let skip_unhealthy = compiled.config.rotation.skip_unhealthy;
+        compiled
+            .pool
+            .iter()
+            .copied()
+            .filter(|id| !skip_unhealthy || !Self::is_down(dynamic, *id))
+            .max_by_key(|id| fnv1a(dynamic.sticky_seed, site, *id))
     }
 
     fn decide_with(compiled: &Compiled, dynamic: &Dynamic, scope: Scope, host: &str) -> Decision {
@@ -1029,7 +1043,14 @@ impl Router {
         let sticky = config.mode == ProxyMode::Rotation && config.rotation.sticky_per_site;
         let nothing_usable = proxied_mode
             && if sticky {
-                compiled.pool.is_empty()
+                // Mirrors `sticky_pick`: with health meant to matter here,
+                // the pool is exhausted once every member is down, not
+                // only once it is literally empty.
+                if config.rotation.skip_unhealthy {
+                    compiled.pool.iter().all(|id| Self::is_down(&dynamic, *id))
+                } else {
+                    compiled.pool.is_empty()
+                }
             } else {
                 dynamic
                     .current
@@ -1725,6 +1746,53 @@ mod tests {
     }
 
     #[test]
+    fn a_config_change_does_not_get_stuck_reverting_to_a_still_down_selected_proxy() {
+        let router = Router::new();
+        let mut cfg = config(ProxyMode::Fixed, &[1, 2, 3]);
+        cfg.groups = [(1, "EU"), (2, "EU"), (3, "US")]
+            .into_iter()
+            .map(|(id, g)| (id, g.to_string()))
+            .collect();
+        cfg.failover.use_group = true;
+        cfg.failover.failure_threshold = 1;
+        router.configure(cfg.clone());
+        // 1 fails over to 2 (its only group-mate).
+        fail(&router, 1, 1);
+        assert_eq!(via(&router, "example.com"), Some(Via::Proxy(2)));
+
+        // Regrouped - as `proxy.set_group` could do - so 2 is no longer a
+        // backup for 1, but 3 now is, and 1 itself is still down. This is
+        // not a failure report (no `fail()` here), just a `configure()`
+        // triggered by the unrelated config edit.
+        cfg.groups = [(1, "EU"), (2, "US"), (3, "EU")]
+            .into_iter()
+            .map(|(id, g)| (id, g.to_string()))
+            .collect();
+        router.configure(cfg.clone());
+        // Must move to the new, healthy, group-eligible backup - not revert
+        // to 1 (still down) just because 2 stopped being eligible, and not
+        // get stuck on 2 (no longer eligible) either.
+        assert_eq!(via(&router, "example.com"), Some(Via::Proxy(3)));
+
+        // If nothing healthy is eligible at all, the kill switch engages
+        // rather than reverting to the still-down selected proxy.
+        fail(&router, 3, 1);
+        assert!(matches!(
+            router.decide(Scope::Default, "example.com"),
+            Decision::Block {
+                why: BlockWhy::KillSwitch
+            }
+        ));
+        router.configure(cfg);
+        assert!(matches!(
+            router.decide(Scope::Default, "example.com"),
+            Decision::Block {
+                why: BlockWhy::KillSwitch
+            }
+        ));
+    }
+
+    #[test]
     fn recovery_returns_to_the_selected_proxy() {
         let router = Router::new();
         let log = events(&router);
@@ -2005,6 +2073,33 @@ mod tests {
         router.rotate(SwitchReason::Interval);
         let reshuffled: Vec<Via> = sites.iter().map(|s| via(&router, s).unwrap()).collect();
         assert_ne!(reshuffled, after);
+    }
+
+    #[test]
+    fn sticky_rotation_engages_the_kill_switch_once_the_whole_pool_is_down() {
+        let router = Router::new();
+        let mut cfg = rotation(&[1, 2]);
+        cfg.rotation.sticky_per_site = true;
+        cfg.failover.failure_threshold = 1;
+        router.configure(cfg);
+        // Both proxies down: sticky-per-site must not fall back to
+        // rendezvous-hashing over dead proxies just to keep a site's
+        // affinity - the kill switch is what every other mode engages here.
+        fail(&router, 1, 1);
+        fail(&router, 2, 1);
+        for host in ["example.com", "other.example", "a-third.example"] {
+            assert!(
+                matches!(
+                    router.decide(Scope::Default, host),
+                    Decision::Block {
+                        why: BlockWhy::KillSwitch
+                    }
+                ),
+                "{host}: {:?}",
+                router.decide(Scope::Default, host)
+            );
+        }
+        assert!(router.status().blocked);
     }
 
     #[test]

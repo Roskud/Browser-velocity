@@ -315,6 +315,10 @@ pub struct ProxyService {
     background: Vec<JoinHandle<()>>,
     /// Gateways by network context name. `None`: could not be started.
     gateways: HashMap<String, Option<Gateway>>,
+    /// A loopback listener this run holds open, bound once at [`Self::start`]
+    /// and used as the proxy address when a gateway is required but could
+    /// not be started (see [`Self::blackhole_port`]).
+    blackhole: Option<std::net::TcpListener>,
     vault: Option<Arc<dyn SecretVault>>,
     profiles: Vec<ProxyProfile>,
     unusable: HashSet<i64>,
@@ -424,6 +428,7 @@ impl ProxyService {
             runtime: None,
             background: Vec::new(),
             gateways: HashMap::new(),
+            blackhole: None,
             vault: None,
             profiles: Vec::new(),
             unusable: HashSet::new(),
@@ -458,6 +463,16 @@ impl ProxyService {
         seed: &str,
     ) {
         self.seed = seed.to_string();
+        if self.blackhole.is_none() {
+            self.blackhole = std::net::TcpListener::bind(("127.0.0.1", 0))
+                .inspect_err(|err| {
+                    tracing::error!(
+                        %err,
+                        "cannot bind the fail-closed loopback listener; falling back to a fixed port number"
+                    );
+                })
+                .ok();
+        }
         if let Ok(mut slot) = self.shared.db.lock() {
             *slot = Some(db.clone());
         }
@@ -684,13 +699,35 @@ impl ProxyService {
     }
 
     fn scope_of(context: &str) -> Scope {
-        match context
-            .strip_prefix("proxy:")
-            .and_then(|id| id.parse().ok())
-        {
-            Some(id) => Scope::Pinned(id),
+        match context.strip_prefix("proxy:") {
             None => Scope::Default,
+            Some(rest) => match rest.parse() {
+                Ok(id) => Scope::Pinned(id),
+                // A "proxy:"-prefixed context that fails to parse is not
+                // the legitimate default context either - fail closed,
+                // the same way `decide_with` already does for a real
+                // pinned id that no longer exists, by pinning to one that
+                // can never exist (ids are positive rowids) rather than
+                // quietly serving it the shared default route.
+                Err(_) => Scope::Pinned(-1),
+            },
         }
+    }
+
+    /// The loopback port used as the proxy address when a gateway is
+    /// required but could not be started - a listener this run itself
+    /// binds and holds open at [`Self::start`], rather than a fixed port
+    /// number trusted to happen to stay free, so "the engine then fails
+    /// every connection instead of going direct" does not depend on
+    /// nothing else on the machine having taken it in the meantime. Falls
+    /// back to the fixed [`BLACKHOLE_PORT`] only if binding one of its own
+    /// failed outright.
+    fn blackhole_port(&self) -> u16 {
+        self.blackhole
+            .as_ref()
+            .and_then(|listener| listener.local_addr().ok())
+            .map(|addr| addr.port())
+            .unwrap_or(BLACKHOLE_PORT)
     }
 
     /// Makes sure the gateway of a context is running. Returns its port, or
@@ -741,7 +778,7 @@ impl ProxyService {
                 },
                 // Required but not startable: fail closed.
                 Some(None) => NetworkMode::Gateway {
-                    port: BLACKHOLE_PORT,
+                    port: self.blackhole_port(),
                 },
                 None => NetworkMode::Gateway {
                     port: self.preferred_port(DEFAULT_CONTEXT),
@@ -762,7 +799,9 @@ impl ProxyService {
     /// bound to a proxy must never be able to connect any other way.
     pub fn context_network(&mut self, context: &str) -> NetworkMode {
         NetworkMode::Gateway {
-            port: self.ensure_gateway(context).unwrap_or(BLACKHOLE_PORT),
+            port: self
+                .ensure_gateway(context)
+                .unwrap_or_else(|| self.blackhole_port()),
         }
     }
 
@@ -843,15 +882,20 @@ impl ProxyService {
     pub fn on_checked(&mut self, id: i64, result: &CheckResult) {
         self.checking.remove(&id);
         if let Some(profile) = self.profiles.iter_mut().find(|p| p.id == id) {
-            profile.reliability.total =
-                (profile.reliability.total + 1).min(store::RELIABILITY_WINDOW as u32);
-            if result.ok {
-                profile.reliability.ok =
-                    (profile.reliability.ok + 1).min(profile.reliability.total);
-            } else if profile.reliability.ok == profile.reliability.total + 1 {
-                profile.reliability.ok = profile.reliability.total;
+            let window = store::RELIABILITY_WINDOW as u32;
+            let reliability = &mut profile.reliability;
+            if reliability.total >= window {
+                // Already at the window: make room for this one result as
+                // if the oldest of the `window` results had aged out of
+                // it, instead of leaving `ok` pinned at its old value no
+                // matter how many checks fail afterward.
+                reliability.ok = reliability.ok * (window - 1) / window;
+                reliability.total = window - 1;
             }
-            profile.reliability.ok = profile.reliability.ok.min(profile.reliability.total);
+            reliability.total += 1;
+            if result.ok {
+                reliability.ok += 1;
+            }
             profile.last_check = Some(result.clone());
         }
     }
@@ -1764,6 +1808,37 @@ mod tests {
     }
 
     #[test]
+    fn a_malformed_pinned_context_fails_closed_instead_of_the_shared_default_route() {
+        assert_eq!(ProxyService::scope_of("default"), Scope::Default);
+        assert_eq!(ProxyService::scope_of("proxy:7"), Scope::Pinned(7));
+        for malformed in ["proxy:", "proxy:abc", "proxy:7.5", "proxy:-"] {
+            assert_eq!(
+                ProxyService::scope_of(malformed),
+                Scope::Pinned(-1),
+                "{malformed}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_fail_closed_port_is_a_real_listener_this_run_holds_open() {
+        let mut fx = fixture();
+        fx.service.runtime_handle().unwrap();
+        fx.start();
+        let port = fx.service.blackhole_port();
+        // A real, bound loopback listener - not the bare fixed port number
+        // with nothing behind it - so nothing else on the machine can take
+        // it out from under the "fails every connection" guarantee.
+        assert_ne!(port, 0);
+        assert!(
+            std::net::TcpListener::bind(("127.0.0.1", port)).is_err(),
+            "port {port} was not actually held open"
+        );
+        // Stable across the run: asked twice, answers the same.
+        assert_eq!(port, fx.service.blackhole_port());
+    }
+
+    #[test]
     fn a_profile_with_proxies_starts_behind_the_gateway_and_switches_without_a_restart() {
         let mut fx = fixture();
         let id = fx.add_proxy(ProxyKind::Http, 1, None);
@@ -2369,6 +2444,52 @@ mod tests {
         );
         assert_eq!(state["proxies"][0]["reliability_percent"], 100);
         assert_eq!(state["proxies"][1]["last_check"]["status"], "refused");
+    }
+
+    #[test]
+    fn reliability_keeps_dropping_after_it_saturates_at_100_percent() {
+        let mut fx = fixture();
+        fx.service.runtime_handle().unwrap();
+        let dead = fx.block_on(testkit::closed_port());
+        let id = fx.add_proxy(ProxyKind::Http, dead, None);
+        fx.start();
+
+        let ok = || CheckResult {
+            checked_at: 0,
+            ok: true,
+            status: CheckStatus::Ok,
+            connect_ms: None,
+            tunnel_ms: None,
+            latency_ms: None,
+            total_ms: 0,
+            external_ip: None,
+            country: None,
+            source: None,
+            error: None,
+        };
+        let fail = || CheckResult::failed(CheckStatus::Refused, "refused", 0);
+
+        // Saturate the window at 100%.
+        for _ in 0..store::RELIABILITY_WINDOW {
+            fx.service.on_checked(id, &ok());
+        }
+        let percent = |fx: &Fixture| {
+            fx.service.state(&fx.settings)["proxies"][0]["reliability_percent"]
+                .as_u64()
+                .unwrap()
+        };
+        assert_eq!(percent(&fx), 100);
+
+        // It must keep dropping on every failure after that, not stay
+        // pinned at 100% just because the window is full.
+        let mut last = 100;
+        for _ in 0..store::RELIABILITY_WINDOW {
+            fx.service.on_checked(id, &fail());
+            let now = percent(&fx);
+            assert!(now < last, "reliability stopped dropping at {now}%");
+            last = now;
+        }
+        assert_eq!(last, 0);
     }
 
     #[test]

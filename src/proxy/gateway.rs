@@ -963,6 +963,7 @@ async fn handle_plain(
         // Interim (1xx) responses pass through; the final head is rewritten.
         let mut ready = first_head;
         let mut pending = Vec::new();
+        let mut resolved = false;
         for _ in 0..8 {
             let (head, rest) = if let Some(parts) = ready.take() {
                 parts
@@ -1035,23 +1036,73 @@ async fn handle_plain(
             }
             router.clear_problem(&target_host);
             let interim = matches!(status, Some(100..=199)) && status != Some(101);
-            let rewritten = if interim || status == Some(101) {
-                None
-            } else {
-                closing_response_head(&head)
+            let upgraded = status == Some(101);
+            if interim || upgraded {
+                // 101 genuinely hands the connection to another protocol
+                // (WebSocket); its head is forwarded as the upstream sent
+                // it, and so is a 1xx's, which carries no Connection
+                // semantics of its own.
+                let wrote = client_write.write_all(&head).await;
+                if wrote.is_err() {
+                    down_done.notify_one();
+                    return;
+                }
+                tunnel.touch();
+                pending = rest;
+                if upgraded {
+                    resolved = true;
+                    break;
+                }
+                continue;
+            }
+            // The one answer this connection is for: force the browser to
+            // close rather than trust it to open a fresh one for its next
+            // request, which is routed afresh. A head this gateway cannot
+            // parse well enough to rewrite is not safe to forward either -
+            // trusting whatever Connection value it happens to carry is
+            // exactly how a malformed or deliberately strange response
+            // could keep this connection looking open for a request that
+            // belongs to a different route entirely.
+            let Some(rewritten) = closing_response_head(&head) else {
+                if let Some(upstream) = &via_http_proxy {
+                    let error = ConnectError::new(
+                        FailureKind::Closed,
+                        Stage::Proxy,
+                        "the proxy sent a response that could not be understood",
+                    );
+                    router.report(upstream.id, Err(&error));
+                }
+                let _ = client_write
+                    .write_all(&error_response(502, "bad_response", Audience::Page))
+                    .await;
+                let _ = client_write.shutdown().await;
+                down_done.notify_one();
+                return;
             };
-            let wrote = client_write
-                .write_all(rewritten.as_deref().unwrap_or(&head))
-                .await;
+            let wrote = client_write.write_all(&rewritten).await;
             if wrote.is_err() {
                 down_done.notify_one();
                 return;
             }
             tunnel.touch();
+            // Nothing further the browser sends down this connection is for
+            // a request this gateway has already routed - stop relaying its
+            // bytes now (within `LINGER`), rather than only once the whole
+            // response body has streamed down.
+            down_done.notify_one();
             pending = rest;
-            if !interim {
-                break;
-            }
+            resolved = true;
+            break;
+        }
+        if !resolved {
+            // 8 interim responses in a row with no final one: an upstream
+            // behaving this strangely is not safe to keep trusting either.
+            let _ = client_write
+                .write_all(&error_response(502, "bad_response", Audience::Page))
+                .await;
+            let _ = client_write.shutdown().await;
+            down_done.notify_one();
+            return;
         }
         if !pending.is_empty() && client_write.write_all(&pending).await.is_err() {
             down_done.notify_one();
@@ -1398,6 +1449,101 @@ mod tests {
         // The origin asked for nothing but saw the request mark the
         // connection as closing.
         assert_eq!(origin.requests()[0].header("connection"), Some("close"));
+    }
+
+    /// A server that answers one request with exactly `raw`, verbatim, then
+    /// keeps the connection open without sending anything else.
+    async fn raw_answer_server(raw: &'static [u8]) -> u16 {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buffer = [0u8; 2048];
+            let _ = stream.read(&mut buffer).await;
+            let _ = stream.write_all(raw).await;
+            // Left open on purpose: closing it would itself end the
+            // browser's connection, which is not what either finding this
+            // guards against relies on.
+            std::future::pending::<()>().await;
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn a_response_with_no_real_status_line_is_not_forwarded() {
+        let port =
+            raw_answer_server(b"NOT AN HTTP STATUS LINE AT ALL\r\nContent-Length: 0\r\n\r\n").await;
+        let router = Router::new();
+        router.configure(config(ProxyMode::Direct, vec![]));
+        let gateway = start(&router, Scope::Default);
+        let raw =
+            format!("GET http://127.0.0.1:{port}/ HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+        let (_s, head, _) = request(&gateway, &raw).await;
+        // Never the raw head: a browser that saw it (with no Connection:
+        // close of its own making) could keep the connection open for an
+        // unrelated later request, which this gateway would then relay
+        // straight to this same origin instead of routing it afresh.
+        assert!(head.starts_with("HTTP/1.1 502 "), "{head}");
+        assert!(!head.contains("NOT AN HTTP STATUS LINE"));
+    }
+
+    #[tokio::test]
+    async fn eight_interim_responses_with_no_final_one_are_not_trusted() {
+        let port = raw_answer_server(b"HTTP/1.1 100 Continue\r\n\r\n".repeat(8).leak()).await;
+        let router = Router::new();
+        router.configure(config(ProxyMode::Direct, vec![]));
+        let gateway = start(&router, Scope::Default);
+        let mut stream = TcpStream::connect(("127.0.0.1", gateway.port()))
+            .await
+            .unwrap();
+        stream
+            .write_all(
+                format!("GET http://127.0.0.1:{port}/ HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+        // All 9 heads (8 interim, then the error) can arrive in one read,
+        // so - exactly like `down` itself - leftover bytes from one head
+        // must carry over to the next instead of being read for again.
+        let mut pending = Vec::new();
+        // The 8 interim responses pass through as the origin sent them...
+        for _ in 0..8 {
+            let (head, rest) = read_head(
+                &mut crate::proxy::upstream::Prefixed::new(
+                    std::mem::take(&mut pending),
+                    &mut stream,
+                ),
+                MAX_HEAD_BYTES,
+            )
+            .await
+            .unwrap();
+            assert!(
+                String::from_utf8_lossy(&head).starts_with("HTTP/1.1 100 "),
+                "{}",
+                String::from_utf8_lossy(&head)
+            );
+            pending = rest;
+        }
+        // ...but an origin this unwilling to ever send a final one is not
+        // one whose bytes should start being relayed to the browser as if
+        // they were that final response's body, which is what fell out of
+        // the loop used to do.
+        let (head, _) = read_head(
+            &mut crate::proxy::upstream::Prefixed::new(std::mem::take(&mut pending), &mut stream),
+            MAX_HEAD_BYTES,
+        )
+        .await
+        .unwrap();
+        assert!(
+            String::from_utf8_lossy(&head).starts_with("HTTP/1.1 502 "),
+            "{}",
+            String::from_utf8_lossy(&head)
+        );
     }
 
     #[tokio::test]
