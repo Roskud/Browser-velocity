@@ -241,7 +241,11 @@ async function remove(item) {
 async function importFile() {
   const file = await pickTextFile(".html,.htm,text/html");
   if (!file) return;
-  if (file.error) return toast(t("bm.import.too_large"), "danger");
+  if (file.error) {
+    if (file.error === "too_large") toast(t("bm.import.too_large"), "danger");
+    else showError({ code: file.error });
+    return;
+  }
   // Other browsers embed every site's icon in the export, which makes up
   // most of the file. The import does not use them.
   const html = file.text.replace(/\s(?:ICON|ICON_URI)="[^"]*"/gi, "");
