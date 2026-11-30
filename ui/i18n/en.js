@@ -750,7 +750,7 @@ export default {
   "set.language.ui": "Interface language",
   "set.language.desc": "The language of Velocity's menus and pages.",
   "set.translate.offer": "Offer to translate pages",
-  "set.translate.offer.desc": "When a page is in another language, Velocity offers to translate it. Google Translate does the translating and receives the page's address.",
+  "set.translate.offer.desc": "When a page is in another language, Velocity offers to translate it in place. Google Translate does the translating; it receives only the page's own text, never its address, your session, or whether you are signed in.",
   "set.translate.target": "Translate into",
   "set.translate.target.auto": "Windows language ({name})",
   "set.translate.never": "Never offer to translate",

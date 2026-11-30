@@ -1,6 +1,9 @@
 //! Reactions of a window to WebView events and browser commands.
 
-use std::time::{Duration, Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use serde_json::json;
 
@@ -25,6 +28,23 @@ use crate::{
 /// How long an aborted navigation waits for a download to claim it before
 /// it is treated as a failed page load.
 const ABORT_GRACE: Duration = Duration::from_millis(400);
+
+/// How long one batch of the page's own text may take to come back
+/// translated.
+const TRANSLATE_TIMEOUT: Duration = Duration::from_secs(20);
+/// The most a translated batch's answer may weigh.
+const TRANSLATE_MAX_ANSWER_BYTES: usize = 1024 * 1024;
+
+/// What stays the same across every batch of one page's translation -
+/// cloned (cheaply: the texts and their batches are only ever read, behind
+/// an [`Arc`]) into each batch's own request.
+#[derive(Clone)]
+struct TranslateJob {
+    texts: Arc<Vec<String>>,
+    batches: Arc<Vec<std::ops::Range<usize>>>,
+    from: Option<String>,
+    target: String,
+}
 
 impl BrowserWindow {
     /// Entry point for everything a WebView of this window reports.
@@ -129,6 +149,7 @@ impl BrowserWindow {
                 let meta = self.nav.entry(id).or_default();
                 meta.error_page_due = false;
                 meta.restart_after_error_page = None;
+                meta.translated = false;
                 self.apply_url(core, id, &url);
                 if let Some(tab) = self.strip.get_mut(id) {
                     tab.loading = true;
@@ -1212,7 +1233,7 @@ impl BrowserWindow {
         };
         let tag = format!("translate:{id}");
         self.remove_infobars_tagged(&tag);
-        if crate::translate::is_translated(&url) {
+        if self.nav.get(&id).is_some_and(|meta| meta.translated) {
             self.add_tab_infobar(
                 id,
                 "info",
@@ -1309,31 +1330,135 @@ impl BrowserWindow {
         );
     }
 
-    /// Opens the page of `id` translated by Google Translate into the
-    /// user's language.
+    /// Translates the page of `id` in place: its own text, read from its
+    /// own document, is replaced by Google Translate's translation of it.
+    /// The tab never goes anywhere - its address, its session, whether it
+    /// is signed in, none of it is any different for being translated.
     pub fn translate_tab(&mut self, core: &mut Core, id: TabId, from: Option<&str>) {
-        let Some(url) = self.strip.get(id).map(|tab| tab.url.clone()) else {
+        let Some(view) = self.views.get(&id) else {
             return;
         };
         let target = crate::app::shell::state::translate_target(&core.settings, &core.language);
-        match crate::translate::translate_url(&url, from, &target) {
-            Some(address) => self.navigate_display(core, id, &address, false, false),
-            None => self.toast("info", "toast.translate_unavailable", json!({})),
-        }
+        let from = from.map(str::to_string);
+        let window = self.id();
+        let events = core.events.clone();
+        view.eval_with_result(crate::translate::COLLECT_SCRIPT, move |answer| {
+            let from = from.clone();
+            let target = target.clone();
+            let _ = events.send_event(crate::app::shell::UserEvent::Task(Box::new(move |app| {
+                if let Some(win) = app.windows.get_mut(&window) {
+                    win.translate_collected(&mut app.core, id, &answer, from.as_deref(), &target);
+                }
+            })));
+        });
     }
 
-    /// Goes back from a translation to the page itself, and offers no
-    /// translation of that site again in this window.
-    pub fn show_original(&mut self, core: &mut Core, id: TabId) {
-        let Some(url) = self.strip.get(id).map(|tab| tab.url.clone()) else {
+    /// The page's own text, read for translating ([`translate_tab`]):
+    /// starts translating it, batch by batch
+    /// ([`Self::translate_next_batch`]).
+    fn translate_collected(
+        &mut self,
+        core: &mut Core,
+        id: TabId,
+        answer: &str,
+        from: Option<&str>,
+        target: &str,
+    ) {
+        let texts = serde_json::from_str::<Vec<String>>(answer)
+            .ok()
+            .filter(|texts| !texts.is_empty());
+        let Some(texts) = texts else {
+            self.toast("info", "toast.translate_unavailable", json!({}));
             return;
         };
-        if let Some(original) = crate::translate::original_url(&url) {
-            let host = crate::navigation::host_of(&original);
+        let batches = crate::translate::batches(&texts);
+        let accumulated = texts.clone();
+        let job = TranslateJob {
+            texts: Arc::new(texts),
+            batches: Arc::new(batches),
+            from: from.map(str::to_string),
+            target: target.to_string(),
+        };
+        self.translate_next_batch(core, id, &job, 0, accumulated);
+    }
+
+    /// Asks for the translation of one batch of the page's own text, and
+    /// goes on to the next once it answers (or does not: a batch that
+    /// fails, or whose answer cannot be read, leaves its own texts as they
+    /// were rather than guessing). Once every batch has had its turn, the
+    /// result - whatever of it was translated - replaces the page's text
+    /// in one call.
+    fn translate_next_batch(
+        &mut self,
+        core: &mut Core,
+        id: TabId,
+        job: &TranslateJob,
+        batch_index: usize,
+        accumulated: Vec<String>,
+    ) {
+        let Some(range) = job.batches.get(batch_index).cloned() else {
+            if let Some(view) = self.views.get(&id) {
+                view.eval(&crate::translate::apply_script(&accumulated));
+            }
+            self.nav.entry(id).or_default().translated = true;
+            self.offer_translation(core, id);
+            return;
+        };
+        let Some(address) = crate::translate::translate_batch_url(
+            &job.texts[range.clone()],
+            job.from.as_deref(),
+            &job.target,
+        ) else {
+            self.translate_next_batch(core, id, job, batch_index + 1, accumulated);
+            return;
+        };
+        let count = range.len();
+        let window = self.id();
+        let events = core.events.clone();
+        let job = job.clone();
+        core.proxy.download(
+            address,
+            "Velocity-Browser",
+            TRANSLATE_MAX_ANSWER_BYTES,
+            TRANSLATE_TIMEOUT,
+            move |result| {
+                let translated = result
+                    .ok()
+                    .and_then(|bytes| crate::translate::split_translated_batch(&bytes, count));
+                let _ =
+                    events.send_event(crate::app::shell::UserEvent::Task(Box::new(move |app| {
+                        let mut accumulated = accumulated;
+                        if let Some(translated) = translated {
+                            accumulated[range.clone()].clone_from_slice(&translated);
+                        }
+                        if let Some(win) = app.windows.get_mut(&window) {
+                            win.translate_next_batch(
+                                &mut app.core,
+                                id,
+                                &job,
+                                batch_index + 1,
+                                accumulated,
+                            );
+                        }
+                    })));
+            },
+        );
+    }
+
+    /// Goes back from a translation to the page's own text, and offers no
+    /// translation of that site again in this window.
+    pub fn show_original(&mut self, core: &mut Core, id: TabId) {
+        let Some(view) = self.views.get(&id) else {
+            return;
+        };
+        view.eval(crate::translate::RESTORE_SCRIPT);
+        self.nav.entry(id).or_default().translated = false;
+        if let Some(url) = self.strip.get(id).map(|tab| tab.url.clone()) {
+            let host = crate::navigation::host_of(&url);
             self.translate_declined
                 .insert(crate::proxy::rules::site_key(&host).to_string());
-            self.navigate_display(core, id, &original, false, false);
         }
+        self.offer_translation(core, id);
     }
 
     /// Brings up the page of extensions to offer the extension a page of a

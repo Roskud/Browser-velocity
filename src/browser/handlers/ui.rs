@@ -348,11 +348,11 @@ fn popup_data(win: &BrowserWindow, core: &Core, kind: &str, data: Value) -> Valu
             "devtools": core.settings.devtools_enabled,
             "private": win.private,
             "theme": core.settings.theme,
-            // "Translate page" is offered for web pages that are not a
-            // translation already.
+            // "Translate page" is offered for web pages not already
+            // showing a translation of themselves.
             "web_page": win.strip.active().is_some_and(|tab| {
                 crate::navigation::is_web_url(&tab.url)
-                    && !crate::translate::is_translated(&tab.url)
+                    && !win.nav.get(&tab.id).is_some_and(|meta| meta.translated)
             }),
         }),
         "omnibox" => {

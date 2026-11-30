@@ -157,6 +157,10 @@ pub struct NavMeta {
     /// refuses the page, which nobody is waiting for any more. The
     /// navigation is then started again.
     pub restart_after_error_page: Option<(String, bool, bool)>,
+    /// The document now in this tab has had its own text replaced by a
+    /// translation of it (`translate::apply_script`) - cleared, with
+    /// nothing more to do, the moment a new document starts loading.
+    pub translated: bool,
 }
 
 pub use super::infobars::{Infobar, InfobarAction, Infobars};

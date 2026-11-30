@@ -752,7 +752,7 @@ export default {
   "set.language.ui": "Язык интерфейса",
   "set.language.desc": "Язык меню и страниц Velocity.",
   "set.translate.offer": "Предлагать перевод страниц",
-  "set.translate.offer.desc": "Если страница на другом языке, Velocity предложит перевести её. Переводит Google Переводчик: ему передаётся адрес страницы.",
+  "set.translate.offer.desc": "Если страница на другом языке, Velocity предложит перевести её прямо на месте. Переводит Google Переводчик: ему передаётся только текст страницы — не её адрес, не сессия и не то, что вы вошли в учётную запись.",
   "set.translate.target": "Переводить на",
   "set.translate.target.auto": "Язык Windows ({name})",
   "set.translate.never": "Не предлагать перевод с языков",

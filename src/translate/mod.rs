@@ -150,88 +150,170 @@ pub fn offer(page: &PageText, user: &str) -> Option<Offer> {
     }
 }
 
-/// The host Google Translate shows translated websites under.
-const TRANSLATED_SUFFIX: &str = ".translate.goog";
+/// Collects the page's own translatable text, each run tagged (so the
+/// answer that comes back for it can be put back exactly where it came
+/// from) and cached (so going back to the original needs no second trip to
+/// the page, let alone the network). Skips `<script>`, `<style>`, editable
+/// text, and anything marked `translate="no"` - the same opt-out real
+/// Chromium's own translator honours. At most [`MAX_TEXTS`] runs: a page
+/// with more has the rest left as it is, rather than one request growing
+/// without bound.
+pub const COLLECT_SCRIPT: &str = r#"(() => {
+  const SKIP = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEXTAREA', 'INPUT', 'SELECT', 'TITLE']);
+  const MAX = 400;
+  window.__velocityTranslate = [];
+  const texts = [];
+  const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT);
+  let node;
+  while ((node = walker.nextNode()) && texts.length < MAX) {
+    const text = node.nodeValue;
+    if (!text || !text.trim()) continue;
+    let bad = false;
+    for (let el = node.parentElement; el; el = el.parentElement) {
+      if (SKIP.has(el.tagName) || el.isContentEditable || el.getAttribute('translate') === 'no') {
+        bad = true;
+        break;
+      }
+    }
+    if (bad) continue;
+    window.__velocityTranslate.push({ node, original: text });
+    texts.push(text);
+  }
+  return JSON.stringify(texts);
+})()"#;
 
-/// Where `url` is shown translated into `to` (from `from`, or whatever
-/// language Google finds). Only web pages, and not one already translated.
-pub fn translate_url(url: &str, from: Option<&str>, to: &str) -> Option<String> {
-    let page = url::Url::parse(url).ok()?;
-    if !matches!(page.scheme(), "http" | "https") || page.host_str().is_none() || is_translated(url)
-    {
+/// Replaces each text [`COLLECT_SCRIPT`] found, in the same order, with its
+/// translation - built fresh for each answer (`{json}` is the JSON array
+/// of translated strings, one per collected run; a safe literal, never
+/// page content, since it comes only from this module's own parsing of the
+/// translator's answer).
+pub fn apply_script(translations: &[String]) -> String {
+    let json = serde_json::to_string(translations).unwrap_or_else(|_| "[]".into());
+    format!(
+        r#"(() => {{
+  const translations = {json};
+  const entries = window.__velocityTranslate || [];
+  for (let i = 0; i < entries.length && i < translations.length; i++) {{
+    if (entries[i].node.isConnected) entries[i].node.nodeValue = translations[i];
+  }}
+}})()"#
+    )
+}
+
+/// Puts back every run [`COLLECT_SCRIPT`] cached its own original text for -
+/// nothing left to fetch again, since showing the original was never more
+/// than undoing what this page's own translation changed.
+pub const RESTORE_SCRIPT: &str = r#"(() => {
+  const entries = window.__velocityTranslate || [];
+  for (const entry of entries) {
+    if (entry.node.isConnected) entry.node.nodeValue = entry.original;
+  }
+})()"#;
+
+/// Google's translator for ordinary text, the one real Chromium's own
+/// in-page translator also calls, no key needed. Reached the same way any
+/// other request the browser itself makes is - through its own routing, so
+/// a mandatory proxy holds for it exactly as for a page load.
+const TRANSLATE_API: &str = "https://translate.googleapis.com/translate_a/single";
+
+/// Separates the texts asked for in one request narrowly enough that no
+/// real page's own text is ever mistaken for it: a control character
+/// rendered text does not contain. Matched only against what the
+/// translator echoes back as the text asked for - never against its own
+/// translation of it, which it is free to translate too (confirmed against
+/// the real service: it does, sometimes).
+const SPLIT_MARKER: &str = "\u{1}VELOCITY-SPLIT\u{1}";
+
+/// At most this many texts, or this many bytes of them, go in one request -
+/// comfortably under what a real request of either shape has carried.
+pub const MAX_BATCH_TEXTS: usize = 50;
+pub const MAX_BATCH_BYTES: usize = 3000;
+
+/// Splits `texts` into runs of indices for [`translate_batch_url`], each
+/// under both limits above (an empty list makes no runs). A caller zips a
+/// batch's own answer back to `texts[run]`, in order.
+pub fn batches(texts: &[String]) -> Vec<std::ops::Range<usize>> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut count = 0usize;
+    let mut bytes = 0usize;
+    for (i, text) in texts.iter().enumerate() {
+        let added = text.len() + SPLIT_MARKER.len();
+        if count > 0 && (count >= MAX_BATCH_TEXTS || bytes + added > MAX_BATCH_BYTES) {
+            out.push(start..i);
+            start = i;
+            count = 0;
+            bytes = 0;
+        }
+        count += 1;
+        bytes += added;
+    }
+    if count > 0 {
+        out.push(start..texts.len());
+    }
+    out
+}
+
+/// The address that asks the translator for `texts` (joined by
+/// [`SPLIT_MARKER`]), from `from` (or whatever it finds) into `to`.
+pub fn translate_batch_url(texts: &[String], from: Option<&str>, to: &str) -> Option<url::Url> {
+    if texts.is_empty() {
         return None;
     }
     let to = primary_language(to)?;
     let from = from
         .and_then(primary_language)
         .unwrap_or_else(|| "auto".into());
-    let mut address = url::Url::parse("https://translate.google.com/translate").ok()?;
+    let joined = texts.join(&format!("\n{SPLIT_MARKER}\n"));
+    let mut address = url::Url::parse(TRANSLATE_API).ok()?;
     address
         .query_pairs_mut()
+        .append_pair("client", "gtx")
         .append_pair("sl", &from)
         .append_pair("tl", &to)
-        .append_pair("hl", &to)
-        .append_pair("u", url);
-    Some(address.into())
+        .append_pair("dt", "t")
+        .append_pair("q", &joined);
+    Some(address)
 }
 
-/// Is `url` a page as Google Translate shows it translated?
-pub fn is_translated(url: &str) -> bool {
-    url::Url::parse(url).ok().is_some_and(|page| {
-        page.scheme() == "https"
-            && page
-                .host_str()
-                .is_some_and(|host| host.to_ascii_lowercase().ends_with(TRANSLATED_SUFFIX))
-    })
+/// Reads the translator's own nested-array answer as `(translated,
+/// original)` pairs, in the order they came.
+fn parse_segments(answer: &[u8]) -> Option<Vec<(String, String)>> {
+    let value: serde_json::Value = serde_json::from_slice(answer).ok()?;
+    let segments = value.get(0)?.as_array()?;
+    segments
+        .iter()
+        .map(|segment| {
+            let pair = segment.as_array()?;
+            Some((
+                pair.first()?.as_str()?.to_string(),
+                pair.get(1)?.as_str()?.to_string(),
+            ))
+        })
+        .collect()
 }
 
-/// The page a translated one is a translation of.
-///
-/// Google writes the original host into its own: every "-" doubled and every
-/// "." made a "-" ("my-site.example.com" is "my--site-example-com"), and
-/// adds parameters of its own, all named "_x_tr_...".
-pub fn original_url(url: &str) -> Option<String> {
-    let page = url::Url::parse(url).ok()?;
-    if !is_translated(url) {
-        return None;
-    }
-    let host = page.host_str()?.to_ascii_lowercase();
-    let encoded = host.strip_suffix(TRANSLATED_SUFFIX)?;
-    let mut original = String::with_capacity(encoded.len());
-    let mut chars = encoded.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '-' {
-            if chars.peek() == Some(&'-') {
-                chars.next();
-                original.push('-');
-            } else {
-                original.push('.');
-            }
+/// Splits one request's answer back into one translation per text that was
+/// asked for. A text of more than one sentence can come back as more than
+/// one segment - rejoined here up to the next [`SPLIT_MARKER`] segment the
+/// translator echoed back untouched. `None` if the answer could not be
+/// read, or did not come back to exactly `count` texts once split: the
+/// translator merging texts together, or dropping one, is not guessed at -
+/// the caller leaves that batch untranslated instead of risking a
+/// translation under the wrong text.
+pub fn split_translated_batch(answer: &[u8], count: usize) -> Option<Vec<String>> {
+    let segments = parse_segments(answer)?;
+    let mut out = Vec::with_capacity(count);
+    let mut current = String::new();
+    for (translated, original) in &segments {
+        if original.trim() == SPLIT_MARKER {
+            out.push(std::mem::take(&mut current).trim().to_string());
         } else {
-            original.push(ch);
+            current.push_str(translated);
         }
     }
-    if original.is_empty() || original.starts_with('.') || original.ends_with('.') {
-        return None;
-    }
-    let mut scheme = "https".to_string();
-    let mut kept = Vec::new();
-    for (key, value) in page.query_pairs() {
-        if key == "_x_tr_sch" {
-            if value == "http" {
-                scheme = "http".into();
-            }
-        } else if !key.starts_with("_x_tr_") {
-            kept.push((key.into_owned(), value.into_owned()));
-        }
-    }
-    let mut back = url::Url::parse(&format!("{scheme}://{original}")).ok()?;
-    back.set_path(page.path());
-    if !kept.is_empty() {
-        back.query_pairs_mut().extend_pairs(kept);
-    }
-    back.set_fragment(page.fragment());
-    Some(back.into())
+    out.push(current.trim().to_string());
+    (out.len() == count).then_some(out)
 }
 
 #[cfg(test)]
@@ -328,54 +410,107 @@ mod tests {
     }
 
     #[test]
-    fn pages_are_translated_through_google_translate() {
-        let address =
-            translate_url("https://github.com/a/b?tab=readme#top", Some("en"), "ru").unwrap();
-        let parsed = url::Url::parse(&address).unwrap();
-        assert_eq!(parsed.host_str(), Some("translate.google.com"));
-        let query: Vec<(String, String)> = parsed
+    fn the_translator_is_asked_through_the_browser_s_own_routing() {
+        let texts = vec!["Hello".to_string(), "World".to_string()];
+        let address = translate_batch_url(&texts, Some("en"), "ru").unwrap();
+        assert_eq!(address.host_str(), Some("translate.googleapis.com"));
+        let query: std::collections::HashMap<String, String> = address
             .query_pairs()
             .map(|(k, v)| (k.into_owned(), v.into_owned()))
             .collect();
+        assert_eq!(query.get("client").map(String::as_str), Some("gtx"));
+        assert_eq!(query.get("sl").map(String::as_str), Some("en"));
+        assert_eq!(query.get("tl").map(String::as_str), Some("ru"));
+        assert_eq!(query.get("dt").map(String::as_str), Some("t"));
         assert_eq!(
-            query,
-            [
-                ("sl".into(), "en".into()),
-                ("tl".into(), "ru".into()),
-                ("hl".into(), "ru".into()),
-                ("u".into(), "https://github.com/a/b?tab=readme#top".into()),
-            ]
+            query.get("q").map(String::as_str),
+            Some("Hello\n\u{1}VELOCITY-SPLIT\u{1}\nWorld")
         );
-        assert!(translate_url("https://example.com/", None, "ru-RU")
+        assert!(translate_batch_url(&texts, None, "ru-RU")
             .unwrap()
-            .contains("sl=auto&tl=ru"));
-        for (url, to) in [
-            ("velocity://settings", "ru"),
-            ("file:///C:/x.html", "ru"),
-            ("https://github-com.translate.goog/a?_x_tr_tl=ru", "ru"),
-            ("https://example.com/", "russian"),
-            ("not a url", "ru"),
-        ] {
-            assert_eq!(translate_url(url, None, to), None, "{url}");
-        }
+            .query_pairs()
+            .any(|(k, v)| k == "sl" && v == "auto"));
+        assert_eq!(translate_batch_url(&[], Some("en"), "ru"), None);
+        assert_eq!(translate_batch_url(&texts, None, "not a language"), None);
     }
 
     #[test]
-    fn the_original_of_a_translated_page() {
-        assert!(is_translated("https://github-com.translate.goog/a/b"));
-        assert!(!is_translated("https://github.com/a/b"));
-        assert!(!is_translated("https://translate.goog.example/a"));
+    fn texts_are_split_into_batches_under_either_limit() {
+        let short: Vec<String> = (0..3).map(|i| format!("text {i}")).collect();
+        assert_eq!(batches(&short), vec![0..3]);
         assert_eq!(
-            original_url("https://github-com.translate.goog/a/b?tab=readme&_x_tr_sl=auto&_x_tr_tl=ru&_x_tr_hl=ru#top")
-                .as_deref(),
-            Some("https://github.com/a/b?tab=readme#top")
+            batches(&[] as &[String]),
+            Vec::<std::ops::Range<usize>>::new()
         );
+        // One run right at MAX_BATCH_TEXTS stays whole; one more starts a
+        // second batch.
+        let exactly_max: Vec<String> = (0..MAX_BATCH_TEXTS).map(|i| format!("{i}")).collect();
+        assert_eq!(batches(&exactly_max), vec![0..MAX_BATCH_TEXTS]);
+        let one_more: Vec<String> = (0..=MAX_BATCH_TEXTS).map(|i| format!("{i}")).collect();
         assert_eq!(
-            original_url("https://my--site-example-com.translate.goog/?_x_tr_sch=http&_x_tr_tl=ru")
-                .as_deref(),
-            Some("http://my-site.example.com/")
+            batches(&one_more),
+            vec![0..MAX_BATCH_TEXTS, MAX_BATCH_TEXTS..MAX_BATCH_TEXTS + 1]
         );
-        assert_eq!(original_url("https://github.com/a"), None);
-        assert_eq!(original_url("https://-x.translate.goog/"), None);
+        // One text alone over the byte limit still gets its own batch
+        // (never split mid-text) rather than looping forever.
+        let huge = vec!["x".repeat(MAX_BATCH_BYTES * 2)];
+        assert_eq!(batches(&huge), vec![0..1]);
+    }
+
+    #[test]
+    fn a_real_answer_with_an_untranslated_marker_is_split_back_correctly() {
+        // Captured verbatim from the real service: three texts joined by
+        // SPLIT_MARKER, which the translator itself translated in the
+        // answer (into Russian) - still matched correctly, since only the
+        // echoed original is ever compared against it.
+        let answer = r#"[[["С возвращением\n","Welcome back\n",null,null,3,null,null,[[]],[[["8e6adaf1f9ae06bcb9663531e5521abb","en_ru_2023q1.md"],true]]],["РАЗДЕЛЕНИЕ СКОРОСТИ\n","\u0001VELOCITY-SPLIT\u0001\n",null,null,3,null,null,[[]],[[["8e6adaf1f9ae06bcb9663531e5521abb","en_ru_2023q1.md"],true]]],["Войти\n","Sign in\n",null,null,3,null,null,[[]],[[["8e6adaf1f9ae06bcb9663531e5521abb","en_ru_2023q1.md"],true]]],["РАЗДЕЛЕНИЕ СКОРОСТИ\n","\u0001VELOCITY-SPLIT\u0001\n",null,null,3,null,null,[[]],[[["8e6adaf1f9ae06bcb9663531e5521abb","en_ru_2023q1.md"],true]]],["Ваш аккаунт","Your account",null,null,3,null,null,[[]],[[["8e6adaf1f9ae06bcb9663531e5521abb","en_ru_2023q1.md"]]]]],null,"en",null,null,null,null,[]]"#.as_bytes();
+        let translated = split_translated_batch(answer, 3).unwrap();
+        assert_eq!(
+            translated,
+            ["С возвращением", "Войти", "Ваш аккаунт"]
+                .map(str::to_string)
+                .to_vec()
+        );
+    }
+
+    #[test]
+    fn a_text_of_several_sentences_comes_back_as_one_translation() {
+        // Captured verbatim from the real service (its own "§§§" probe
+        // marker substituted for this module's real one): the first and
+        // third of three texts are each split into several sentences by
+        // the translator itself, with no marker between them - every
+        // sentence up to the next marker segment belongs to one answer.
+        let answer = r#"[[["Добро пожаловать на наш сайт. ","Welcome to our site. ",null,null,3,null,null,[[]],[[["8e6adaf1f9ae06bcb9663531e5521abb","en_ru_2023q1.md"]]]],["Мы надеемся, что вам понравится ваше пребывание здесь сегодня.\n","We hope you enjoy your stay here today.\n",null,null,3,null,null,[[]],[[["8e6adaf1f9ae06bcb9663531e5521abb","en_ru_2023q1.md"],true]]],["\u0001VELOCITY-SPLIT\u0001\n","\u0001VELOCITY-SPLIT\u0001\n",null,null,3,null,null,[[]],[[["8e6adaf1f9ae06bcb9663531e5521abb","en_ru_2023q1.md"],true]]],["Войти\n","Sign in\n",null,null,3,null,null,[[]],[[["8e6adaf1f9ae06bcb9663531e5521abb","en_ru_2023q1.md"],true]]],["\u0001VELOCITY-SPLIT\u0001\n","\u0001VELOCITY-SPLIT\u0001\n",null,null,3,null,null,[[]],[[["8e6adaf1f9ae06bcb9663531e5521abb","en_ru_2023q1.md"],true]]],["Это гораздо более длинный абзац, состоящий из нескольких предложений. ","This is a much longer paragraph with several sentences. ",null,null,3,null,null,[[]],[[["8e6adaf1f9ae06bcb9663531e5521abb","en_ru_2023q1.md"]]]],["Это говорит о многом. ","It talks about many things. ",null,null,3,null,null,[[]],[[["8e6adaf1f9ae06bcb9663531e5521abb","en_ru_2023q1.md"]]]],["Вот третье предложение на всякий случай.","Here is a third sentence for good measure.",null,null,3,null,null,[[]],[[["8e6adaf1f9ae06bcb9663531e5521abb","en_ru_2023q1.md"]]]]],null,"en",null,null,null,null,[]]"#.as_bytes();
+        let translated = split_translated_batch(answer, 3).unwrap();
+        assert_eq!(
+            translated[0],
+            "Добро пожаловать на наш сайт. Мы надеемся, что вам понравится ваше пребывание здесь сегодня."
+        );
+        assert_eq!(translated[1], "Войти");
+        assert_eq!(
+            translated[2],
+            "Это гораздо более длинный абзац, состоящий из нескольких предложений. Это говорит о многом. Вот третье предложение на всякий случай."
+        );
+    }
+
+    #[test]
+    fn an_answer_with_the_wrong_number_of_texts_is_not_guessed_at() {
+        // Only one text answered for, although two were asked.
+        let answer =
+            r#"[[["Привет","Hello",null,null,3]]],null,"en",null,null,null,null,[]]"#.as_bytes();
+        assert_eq!(split_translated_batch(answer, 2), None);
+        assert_eq!(split_translated_batch(b"not json", 1), None);
+        assert_eq!(split_translated_batch(b"{}", 1), None);
+    }
+
+    #[test]
+    fn the_apply_script_embeds_translations_as_a_safe_json_literal() {
+        let translations = vec!["</script>".to_string(), "say \"hi\"\\n".to_string()];
+        let script = apply_script(&translations);
+        let expected_json = serde_json::to_string(&translations).unwrap();
+        assert!(
+            script.contains(&format!("const translations = {expected_json};")),
+            "{script}"
+        );
     }
 }
