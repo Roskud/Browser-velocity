@@ -893,6 +893,8 @@ impl App {
             return;
         }
         if last {
+            // `begin_exit` also forgets what was downloaded in private
+            // windows: this one may well be the only private one.
             self.begin_exit(0);
             return;
         }
