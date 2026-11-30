@@ -40,10 +40,24 @@ const TRANSLATE_MAX_ANSWER_BYTES: usize = 1024 * 1024;
 /// an [`Arc`]) into each batch's own request.
 #[derive(Clone)]
 struct TranslateJob {
+    /// The address of the tab this job's text was collected from - every
+    /// batch answer is only good for this document (see
+    /// [`translate_job_is_current`]).
+    url: String,
     texts: Arc<Vec<String>>,
     batches: Arc<Vec<std::ops::Range<usize>>>,
     from: Option<String>,
     target: String,
+}
+
+/// Whether a translation job started for `job_url` still belongs to the
+/// tab now showing `tab_url` (`None` when the tab itself is gone). A
+/// navigation during any of the job's network round trips - the first
+/// one, or a later batch's - makes every answer still in flight stale:
+/// there is no longer a document of that job's own to apply a
+/// translation to, or to call translated.
+fn translate_job_is_current(tab_url: Option<&str>, job_url: &str) -> bool {
+    tab_url == Some(job_url)
 }
 
 impl BrowserWindow {
@@ -1338,16 +1352,27 @@ impl BrowserWindow {
         let Some(view) = self.views.get(&id) else {
             return;
         };
+        let Some(url) = self.strip.get(id).map(|tab| tab.url.clone()) else {
+            return;
+        };
         let target = crate::app::shell::state::translate_target(&core.settings, &core.language);
         let from = from.map(str::to_string);
         let window = self.id();
         let events = core.events.clone();
         view.eval_with_result(crate::translate::COLLECT_SCRIPT, move |answer| {
+            let url = url.clone();
             let from = from.clone();
             let target = target.clone();
             let _ = events.send_event(crate::app::shell::UserEvent::Task(Box::new(move |app| {
                 if let Some(win) = app.windows.get_mut(&window) {
-                    win.translate_collected(&mut app.core, id, &answer, from.as_deref(), &target);
+                    win.translate_collected(
+                        &mut app.core,
+                        id,
+                        &answer,
+                        &url,
+                        from.as_deref(),
+                        &target,
+                    );
                 }
             })));
         });
@@ -1361,6 +1386,7 @@ impl BrowserWindow {
         core: &mut Core,
         id: TabId,
         answer: &str,
+        url: &str,
         from: Option<&str>,
         target: &str,
     ) {
@@ -1374,6 +1400,7 @@ impl BrowserWindow {
         let batches = crate::translate::batches(&texts);
         let accumulated = texts.clone();
         let job = TranslateJob {
+            url: url.to_string(),
             texts: Arc::new(texts),
             batches: Arc::new(batches),
             from: from.map(str::to_string),
@@ -1396,6 +1423,9 @@ impl BrowserWindow {
         batch_index: usize,
         accumulated: Vec<String>,
     ) {
+        if !translate_job_is_current(self.strip.get(id).map(|tab| tab.url.as_str()), &job.url) {
+            return;
+        }
         let Some(range) = job.batches.get(batch_index).cloned() else {
             if let Some(view) = self.views.get(&id) {
                 view.eval(&crate::translate::apply_script(&accumulated));
@@ -1686,6 +1716,22 @@ mod tests {
         assert_eq!(effective_stored_permission(Some(true), true), None);
         assert_eq!(effective_stored_permission(Some(false), true), None);
         assert_eq!(effective_stored_permission(None, true), None);
+    }
+
+    #[test]
+    fn a_translation_batch_is_not_believed_once_the_tab_has_moved_on() {
+        // Still the same document: the job's own answer is good.
+        assert!(translate_job_is_current(
+            Some("https://example.com/"),
+            "https://example.com/",
+        ));
+        // The tab navigated away while a batch was in flight.
+        assert!(!translate_job_is_current(
+            Some("https://other.example/"),
+            "https://example.com/",
+        ));
+        // The tab itself is gone (closed mid-flight).
+        assert!(!translate_job_is_current(None, "https://example.com/"));
     }
 
     #[test]

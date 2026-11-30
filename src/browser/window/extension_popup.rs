@@ -186,6 +186,23 @@ fn is_file_click_signal(body: &str, source_url: &str, current_url: &str) -> bool
     body == FILE_CLICK_SIGNAL && source_url == current_url
 }
 
+/// How long a signal that a native file dialog is open is believed for, at
+/// the most. [`FILE_CLICK_SIGNAL`] is the page's own word - unlike the
+/// engine's own `file_access` permission event, nothing here can confirm a
+/// dialog is genuinely still up, since the message a real click sends and
+/// the one a page's script could send on its own look exactly alike. A
+/// real dialog is never open anywhere near this long, so bounding it this
+/// way costs nothing real, while keeping a page that sends it without
+/// cause - or keeps sending it - from shutting every other extension's
+/// window out for good (see [`dialog_open_is_active`]).
+const DIALOG_OPEN_MAX: Duration = Duration::from_secs(300);
+
+/// Whether a dialog-open signal received `elapsed` ago (`None`: none was
+/// received, or it was already cleared) still counts.
+fn dialog_open_is_active(elapsed: Option<Duration>) -> bool {
+    elapsed.is_some_and(|elapsed| elapsed < DIALOG_OPEN_MAX)
+}
+
 /// An extension's window that is open (or opening) in a browser window.
 pub(crate) struct ExtensionPopup {
     view: ExtensionPopupView,
@@ -201,11 +218,14 @@ pub(crate) struct ExtensionPopup {
     focused: bool,
     /// Its developer tools were opened.
     inspected: bool,
-    /// A `file_access` request of its page was granted: its own native
-    /// file dialog (Import/Export) is up, or about to be, and the focus
-    /// loss that goes with it is not one to close the window for. Cleared
-    /// once the focus comes back.
-    dialog_open: bool,
+    /// A `file_access` request of its page was granted, or its page's own
+    /// script reported a click that may have opened one
+    /// ([`FILE_CLICK_SIGNAL`]): its native file dialog (Import/Export) is
+    /// up, or about to be, and the focus loss that goes with it is not one
+    /// to close the window for - until [`DIALOG_OPEN_MAX`] has passed, or
+    /// the focus comes back, whichever first (see
+    /// [`dialog_open_is_active`]).
+    dialog_open_since: Option<Instant>,
     /// Sites its script asked for on its own, which were not opened.
     refused: u32,
 }
@@ -590,7 +610,7 @@ impl BrowserWindow {
             sizing,
             focused: false,
             inspected: false,
-            dialog_open: false,
+            dialog_open_since: None,
             refused: 0,
         });
         Ok(())
@@ -605,18 +625,22 @@ impl BrowserWindow {
     /// `why` names an automatic side effect of something else
     /// ([`INCIDENTAL_CLOSE`]) - a tab switch, a resize, the extension
     /// itself going away - and a native file dialog may genuinely still be
-    /// open (`dialog_open`): the window is left alone instead, since a
-    /// user or the window's own page acting directly on it (Escape, its
-    /// button pressed again, its own page closing it) could not really
-    /// have happened at the same time anyway, and destroying the view a
-    /// dialog may still depend on is worse than a window that outlives its
-    /// reason to close by a moment. Returns whether the window is closed
+    /// open ([`dialog_open_is_active`]): the window is left alone instead,
+    /// since a user or the window's own page acting directly on it
+    /// (Escape, its button pressed again, its own page closing it) could
+    /// not really have happened at the same time anyway, and destroying
+    /// the view a dialog may still depend on is worse than a window that
+    /// outlives its reason to close by a moment (at most
+    /// [`DIALOG_OPEN_MAX`], including for a page that only claims one is
+    /// open). Returns whether the window is closed
     /// (nothing was open counts) - false only when left open for this.
     pub fn close_extension_popup(&mut self, why: &'static str, refocus: bool) -> bool {
-        let dialog_open = self
-            .extension_popup
-            .as_ref()
-            .is_some_and(|open| open.dialog_open);
+        let dialog_open = dialog_open_is_active(
+            self.extension_popup
+                .as_ref()
+                .and_then(|open| open.dialog_open_since)
+                .map(|since| since.elapsed()),
+        );
         if dialog_open && INCIDENTAL_CLOSE.contains(&why) {
             return false;
         }
@@ -781,26 +805,28 @@ impl BrowserWindow {
             }
             ViewEvent::Focused { .. } => {
                 open.focused = true;
-                open.dialog_open = false;
+                open.dialog_open_since = None;
             }
             ViewEvent::FocusLost => {
                 let settled = open
                     .sizing
                     .shown
                     .is_some_and(|shown| shown.elapsed() >= SETTLE);
-                if settled && open.focused && !open.inspected && !open.dialog_open {
+                let dialog_open =
+                    dialog_open_is_active(open.dialog_open_since.map(|since| since.elapsed()));
+                if settled && open.focused && !open.inspected && !dialog_open {
                     self.close_extension_popup("something else got the focus", false);
                 }
             }
             // Its own file dialog is about to take the focus (see
             // `attach_extension_popup_events`): not a reason to close it.
-            ViewEvent::FileDialogOpening => open.dialog_open = true,
+            ViewEvent::FileDialogOpening => open.dialog_open_since = Some(Instant::now()),
             // The same, reported by the page itself this time
             // (`FILE_CLICK_SCRIPT`) - the only other way a native file
             // dialog, which takes the focus the same way, can open.
             ViewEvent::Ipc { source_url, body } => {
                 if is_file_click_signal(&body, &source_url, &open.view.url()) {
-                    open.dialog_open = true;
+                    open.dialog_open_since = Some(Instant::now());
                 }
             }
             ViewEvent::CloseRequested => {
@@ -1288,5 +1314,23 @@ mod tests {
     #[test]
     fn the_click_script_sends_exactly_the_text_looked_for() {
         assert!(FILE_CLICK_SCRIPT.contains(FILE_CLICK_SIGNAL));
+    }
+
+    #[test]
+    fn a_dialog_open_signal_stops_being_believed_once_it_has_run_long_enough() {
+        // Nothing was signalled.
+        assert!(!dialog_open_is_active(None));
+        // Well within the time a real dialog could still be up.
+        assert!(dialog_open_is_active(Some(Duration::from_secs(5))));
+        // `FILE_CLICK_SIGNAL` is the page's own word, not something the
+        // engine confirms (`is_file_click_signal` only tells apart which
+        // page sent it, not whether it is true) - a page that sent it
+        // without a real dialog ever opening, or that keeps repeating it,
+        // must not be able to shut every other extension's window out
+        // forever.
+        assert!(!dialog_open_is_active(Some(DIALOG_OPEN_MAX)));
+        assert!(!dialog_open_is_active(Some(
+            DIALOG_OPEN_MAX + Duration::from_secs(1)
+        )));
     }
 }
