@@ -92,6 +92,10 @@ dark.addEventListener("change", say);
 say();
 </script></body></html>"#;
 
+/// A page to translate: text around bold, code, a repeated text.
+const TRANSLATE_PAGE: &str = r#"<!doctype html><html lang="de"><head><meta charset="utf-8"><title>Velocity Translate Page</title></head>
+<body><p>Hallo <b>Welt</b>, wie geht es?</p><p>Nutze <code>keep()</code> jetzt.</p><p>Hallo</p><p>42</p></body></html>"#;
+
 /// What a site sends when it wants its visitor checked: an error status and
 /// a document of its own.
 const TOO_MANY_TITLE: &str = "Velocity Too Many Requests";
@@ -368,6 +372,12 @@ fn serve(
             "",
             SCHEME_PAGE.as_bytes().to_vec(),
         ),
+        "/translate-page" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            "",
+            TRANSLATE_PAGE.as_bytes().to_vec(),
+        ),
         // An error status with a document, and one with nothing at all.
         "/too-many" => (
             "429 Too Many Requests",
@@ -449,6 +459,10 @@ pub struct SelfTest {
     popup_clicks: u32,
     /// Progress of the theme step.
     theme_phase: u8,
+    /// Progress of the translation step, and the engine's last answer to
+    /// one of its scripts.
+    translate_phase: u8,
+    translate_answer: Arc<std::sync::Mutex<Option<String>>>,
     /// Progress of the language step, and the language the toolbar was in
     /// when it began.
     language_phase: u8,
@@ -745,6 +759,11 @@ impl SelfTest {
                     run: step_zoom,
                 },
                 Step {
+                    name: "page_is_translated_in_place",
+                    timeout: second(20),
+                    run: step_translate,
+                },
+                Step {
                     name: "theme_follows_the_setting",
                     timeout: second(20),
                     run: step_theme,
@@ -835,6 +854,8 @@ impl SelfTest {
             popup_clicked: None,
             popup_clicks: 0,
             theme_phase: 0,
+            translate_phase: 0,
+            translate_answer: Arc::new(std::sync::Mutex::new(None)),
             language_phase: 0,
             language_initial: String::new(),
             error_phase: 0,
@@ -3690,6 +3711,93 @@ fn step_zoom(_test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         Poll::Pass("zoom in and reset".into())
     } else {
         Poll::Fail(format!("zoom is {zoom} after reset"))
+    }
+}
+
+/// The page's text is read for translating, a translation put back into
+/// the page, and the original restored - through the real engine, whose
+/// way of handing back a script's result is what the reading depends on.
+/// (A stand-in translation: the translator itself is a remote service.)
+fn step_translate(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    let url = test.server.url("/translate-page");
+    let Some(id) = test.first_tab else {
+        return Poll::Fail("no tab".into());
+    };
+    let core = &mut app.core;
+    let Some(win) = app.windows.values_mut().next() else {
+        return Poll::Fail("no window".into());
+    };
+    if first {
+        test.translate_phase = 0;
+        win.activate_tab(core, id);
+        win.navigate_display(core, id, &url, true, false);
+        return Poll::Pending;
+    }
+    let loaded = win.strip.get(id).is_some_and(|tab| {
+        !tab.loading && tab.url == url && tab.title == "Velocity Translate Page"
+    });
+    let Some(view) = win.active_view().filter(|_| loaded) else {
+        return Poll::Pending;
+    };
+    let slot = test.translate_answer.clone();
+    let ask = move |answer: String| {
+        if let Ok(mut slot) = slot.lock() {
+            *slot = Some(answer);
+        }
+    };
+    let answer = test.translate_answer.lock().ok().and_then(|mut a| a.take());
+    match (test.translate_phase, answer) {
+        (0, _) => {
+            test.translate_phase = 1;
+            view.eval_with_result(crate::translate::COLLECT_SCRIPT, ask);
+            Poll::Pending
+        }
+        (1, Some(answer)) => {
+            let Some(texts) = crate::translate::parse_collected(&answer) else {
+                return Poll::Fail(format!("the page's text could not be read from {answer:?}"));
+            };
+            let wanted = ["Hallo", "Welt", ", wie geht es?", "Nutze", "jetzt."];
+            if texts != wanted {
+                return Poll::Fail(format!("collected {texts:?}, expected {wanted:?}"));
+            }
+            let translated: Vec<Option<String>> =
+                texts.iter().map(|text| Some(text.to_uppercase())).collect();
+            view.eval(&crate::translate::apply_script(&translated));
+            test.translate_phase = 2;
+            view.eval_with_result("document.body.innerText", ask);
+            Poll::Pending
+        }
+        (2, Some(answer)) => {
+            let shown = serde_json::from_str::<String>(&answer).unwrap_or(answer);
+            for part in [
+                "HALLO WELT, WIE GEHT ES?",
+                "NUTZE keep() JETZT.",
+                "HALLO",
+                "42",
+            ] {
+                if !shown.contains(part) {
+                    return Poll::Fail(format!(
+                        "translated page shows {shown:?}, without {part:?}"
+                    ));
+                }
+            }
+            view.eval(crate::translate::RESTORE_SCRIPT);
+            test.translate_phase = 3;
+            view.eval_with_result("document.body.innerText", ask);
+            Poll::Pending
+        }
+        (3, Some(answer)) => {
+            let shown = serde_json::from_str::<String>(&answer).unwrap_or(answer);
+            if shown.contains("Hallo Welt, wie geht es?") && shown.contains("Nutze keep() jetzt.") {
+                Poll::Pass(
+                    "text read, translation put in with its spaces, code kept, original restored"
+                        .into(),
+                )
+            } else {
+                Poll::Fail(format!("after restoring, the page shows {shown:?}"))
+            }
+        }
+        _ => Poll::Pending,
     }
 }
 

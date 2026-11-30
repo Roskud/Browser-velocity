@@ -216,6 +216,26 @@ pub const COLLECT_SCRIPT: &str = r#"(() => {
   return JSON.stringify(texts);
 })()"#;
 
+/// Reads what [`COLLECT_SCRIPT`] answered: the texts to translate. The
+/// engine hands back the JSON of the value the script returned - and the
+/// script returns a string (the JSON of the texts), so that is a JSON
+/// string holding the JSON array; an engine that unwraps it gives the array
+/// itself. Both are read; anything else, or no text at all, is `None`.
+pub fn parse_collected(answer: &str) -> Option<Vec<String>> {
+    // The texts themselves are bounded by `MAX`; this is far above them.
+    if answer.len() > 16 * 1024 * 1024 {
+        return None;
+    }
+    let inner = match serde_json::from_str::<serde_json::Value>(answer).ok()? {
+        serde_json::Value::String(text) => text,
+        serde_json::Value::Array(_) => answer.to_string(),
+        _ => return None,
+    };
+    serde_json::from_str::<Vec<String>>(&inner)
+        .ok()
+        .filter(|texts| !texts.is_empty())
+}
+
 /// Puts each translation [`COLLECT_SCRIPT`] asked for back everywhere its
 /// text stood, with the space that was around it there (`"Hello "` before a
 /// link stays apart from it: `"Привет "`) - built fresh for each answer
@@ -377,6 +397,29 @@ mod tests {
         assert_eq!(PageText::parse(inner), Some(text("en-US", 0, 900, 3)));
         for odd in ["", "null", "42", "\"not json\"", "[1,2]", &"x".repeat(5000)] {
             assert_eq!(PageText::parse(odd), None, "{odd}");
+        }
+    }
+
+    #[test]
+    fn the_collected_texts_are_read_as_the_engine_hands_them_over() {
+        let texts = vec!["Hello".to_string(), "Привет, \"мир\"".to_string()];
+        let returned = serde_json::to_string(&texts).unwrap();
+        // WebView2's answer: the JSON of the string the script returned.
+        let answered = serde_json::to_string(&returned).unwrap();
+        assert_eq!(parse_collected(&answered), Some(texts.clone()));
+        // An engine that unwraps it.
+        assert_eq!(parse_collected(&returned), Some(texts));
+        for odd in [
+            "",
+            "null",
+            "42",
+            "\"[]\"",
+            "[]",
+            "\"not json\"",
+            "[1,2]",
+            "{}",
+        ] {
+            assert_eq!(parse_collected(odd), None, "{odd}");
         }
     }
 

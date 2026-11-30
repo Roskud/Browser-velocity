@@ -1419,9 +1419,7 @@ impl BrowserWindow {
         from: Option<&str>,
         target: &str,
     ) {
-        let texts = serde_json::from_str::<Vec<String>>(answer)
-            .ok()
-            .filter(|texts| !texts.is_empty());
+        let texts = crate::translate::parse_collected(answer);
         let Some(texts) = texts else {
             self.toast("info", "toast.translate_unavailable", json!({}));
             return;
