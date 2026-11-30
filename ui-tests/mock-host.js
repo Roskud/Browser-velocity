@@ -305,7 +305,7 @@ const defaults = {
   },
   "app.info": {
     name: "Velocity Browser", version: "0.1.0", engine: "Microsoft Edge WebView2 (Chromium)", engine_version: "157.0.4341.60",
-    os: "Windows 11 (build 26100)", profile: { id: "default", name: "Personal" }, data_dir: "C:\\Users\\me\\AppData\\Local\\Velocity Browser",
+    os: "Windows 11", os_build: 26100, profile: { id: "default", name: "Personal" }, data_dir: "C:\\Users\\me\\AppData\\Local\\Velocity Browser",
     profile_dir: "C:\\Users\\me\\AppData\\Local\\Velocity Browser\\profiles\\default",
     vault: "Windows Data Protection API (DPAPI), bound to your Windows account", vault_persistent: true,
     network: "gateway", restart_pending: false, build: "release", target: "x86_64",

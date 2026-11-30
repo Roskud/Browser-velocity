@@ -238,19 +238,39 @@ export function confirmDialog({ title, text, confirmLabel, danger, iconName }) {
   }).then((value) => value === true);
 }
 
-/** A labelled settings row. `control` is a node (or list of nodes). */
+let rows = 0;
+
+/**
+ * A labelled settings row. `control` is a node (or list of nodes). The fields
+ * in it that have no name of their own are named by the row's label and
+ * described by its description, so that a screen reader says which setting
+ * a switch or a list is.
+ */
 export function row(label, description, control, extraClass) {
-  return h(
-    "div.row",
-    { class: extraClass || "" },
-    h("div.text", h("div.label", { text: label }), description ? h("div.desc", { text: description }) : null),
-    h("div.control", control)
+  const id = `row-${++rows}`;
+  const text = h(
+    "div.text",
+    h("div.label", { text: label, attrs: { id: `${id}-label` } }),
+    description ? h("div.desc", { text: description, attrs: { id: `${id}-desc` } }) : null
   );
+  const controls = h("div.control", control);
+  for (const field of controls.querySelectorAll("input, select, textarea, [role=radiogroup], [role=group]")) {
+    // A check box with words of its own is named by them.
+    if (field.closest("label:not(.switch)")) continue;
+    if (!field.hasAttribute("aria-label") && !field.hasAttribute("aria-labelledby")) {
+      field.setAttribute("aria-labelledby", `${id}-label`);
+    }
+    if (description) {
+      const described = field.getAttribute("aria-describedby");
+      field.setAttribute("aria-describedby", described ? `${described} ${id}-desc` : `${id}-desc`);
+    }
+  }
+  return h("div.row", { class: extraClass || "" }, text, controls);
 }
 
 /** A toggle switch. */
 export function toggle(checked, onChange, disabled) {
-  const input = h("input", { type: "checkbox", checked: !!checked, disabled: !!disabled });
+  const input = h("input", { type: "checkbox", checked: !!checked, disabled: !!disabled, attrs: { role: "switch" } });
   input.addEventListener("change", () => onChange(input.checked, input));
   const node = h("label.switch", input, h("span.track"));
   node.input = input;
@@ -269,25 +289,44 @@ export function select(options, value, onChange) {
   return node;
 }
 
-/** A segmented control from `[value, label]` pairs. */
+/**
+ * A segmented control from `[value, label]` pairs: one choice of a few, so a
+ * group of radio buttons to assistive technology. As with radio buttons, Tab
+ * reaches the chosen one and the arrow keys choose another.
+ */
 export function segmented(options, value, onChange) {
-  const node = h("div.segmented");
-  const render = (active) => {
+  const node = h("div.segmented", { attrs: { role: "radiogroup" } });
+  const values = options.map(([optionValue]) => optionValue);
+  let active = value;
+  const render = (focus) => {
+    // Something must take the Tab key even when no choice is made yet.
+    const reachable = values.includes(active) ? active : values[0];
     mount(
       node,
       options.map(([optionValue, label]) =>
         h("button", {
           class: optionValue === active ? "active" : "",
           text: label,
-          onclick: () => {
-            render(optionValue);
-            onChange(optionValue);
-          },
+          attrs: { role: "radio", "aria-checked": String(optionValue === active), tabindex: optionValue === reachable ? "0" : "-1" },
+          onclick: () => choose(optionValue, false),
         })
       )
     );
+    if (focus) node.querySelector('[tabindex="0"]').focus();
   };
-  render(value);
+  const choose = (optionValue, focus) => {
+    active = optionValue;
+    render(focus);
+    onChange(optionValue);
+  };
+  node.addEventListener("keydown", (event) => {
+    const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[event.key];
+    if (!step) return;
+    event.preventDefault();
+    const at = Math.max(0, values.indexOf(active));
+    choose(values[(at + step + values.length) % values.length], true);
+  });
+  render(false);
   return node;
 }
 
@@ -309,24 +348,52 @@ export function notice(kind, content, action) {
   );
 }
 
+/** Where pages.css keeps only the icons of the sidebar. */
+const NARROW = "(max-width: 760px)";
+
 /**
  * Sidebar navigation. `items`: `[{id, icon, label}]`. Returns `{node, select}`.
- * Selecting an item calls `onSelect(id)`.
+ * Selecting an item calls `onSelect(id)`. `top`, if given, goes under the
+ * title (the settings put their search box there).
  */
-export function sidebar(title, items, initial, onSelect) {
+export function sidebar(title, items, initial, onSelect, top) {
   const buttons = new Map();
   const node = h(
     "nav.sidebar",
+    { attrs: { "aria-label": title } },
     h("div.sidebar-title", icon("zap"), h("span", { text: title })),
+    top || null,
     items.map((item) => {
       if (item === "-") return h("div.nav-sep");
-      const button = h("button.nav-item", { onclick: () => choose(item.id, true) }, icon(item.icon), h("span", { text: item.label }));
+      // Named even where the words are hidden and only the icon is shown.
+      const button = h(
+        "button.nav-item",
+        { attrs: { "aria-label": item.label, "data-section": item.id }, onclick: () => choose(item.id, true) },
+        icon(item.icon),
+        h("span", { text: item.label })
+      );
+      button.label = item.label;
       buttons.set(item.id, button);
       return button;
     })
   );
+  // A narrow window shows the icons alone: then the name comes up under the
+  // pointer. Beside the words it would only repeat them.
+  const narrow = window.matchMedia(NARROW);
+  const tooltips = () => {
+    for (const button of buttons.values()) {
+      if (narrow.matches) button.title = button.label;
+      else button.removeAttribute("title");
+    }
+  };
+  narrow.addEventListener("change", tooltips);
+  tooltips();
   function choose(id, notify) {
-    for (const [key, button] of buttons) button.classList.toggle("active", key === id);
+    for (const [key, button] of buttons) {
+      button.classList.toggle("active", key === id);
+      if (key === id) button.setAttribute("aria-current", "page");
+      else button.removeAttribute("aria-current");
+    }
     if (notify) onSelect(id);
   }
   choose(initial, false);

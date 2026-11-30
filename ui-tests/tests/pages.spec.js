@@ -17,12 +17,12 @@ const count = (page, cmd) => page.evaluate((cmd) => window.__mock.count(cmd), cm
 test("settings: changes go to the host one key at a time", async ({ page }) => {
   const errors = await open(page, "settings", { "settings.set": { restart_required: false } });
   await expect(page.locator(".page-header h1")).toHaveText("General");
-  await page.locator(".row", { hasText: "Show the Home button" }).locator(".switch").click();
-  expect(await last(page, "settings.set")).toEqual({ key: "show_home_button", value: true });
   await page.locator(".row", { hasText: "Search engine" }).locator("select").selectOption("google");
   expect(await last(page, "settings.set")).toEqual({ key: "search_engine", value: "google" });
 
   await page.locator(".nav-item", { hasText: "Appearance" }).click();
+  await page.locator(".row", { hasText: "Show the Home button" }).locator(".switch").click();
+  expect(await last(page, "settings.set")).toEqual({ key: "show_home_button", value: true });
   await page.locator('.swatch[data-accent="emerald"]').click();
   expect(await last(page, "settings.set")).toEqual({ key: "accent", value: "emerald" });
 
@@ -702,7 +702,7 @@ test("settings: a value the host refuses is explained in words", async ({ page }
   const field = page.locator(".row", { hasText: "Домашняя страница" }).locator("input");
   await field.fill("ftp://x");
   await field.press("Enter");
-  await expect(page.locator(".page-toast")).toHaveText("Адрес домашней страницы должен начинаться с https:// или velocity://.");
+  await expect(page.locator(".field-error")).toHaveText("Адрес домашней страницы должен начинаться с https:// или velocity://.");
   expect(errors.filter((error) => !/settings\.set/.test(error))).toEqual([]);
 });
 

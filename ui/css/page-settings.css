@@ -58,33 +58,21 @@
   margin-top: 8px;
 }
 
-/* Search: a bar above the sections, as in other browsers. */
-.settings-bar {
-  position: sticky;
-  top: 0;
-  z-index: 3;
-  display: flex;
-  justify-content: center;
-  padding: 16px 32px 12px;
-  background: var(--bg-0);
-  border-bottom: 1px solid transparent;
+/* Search: at the top of the list of sections, as in Edge, and drawn like
+ * the search boxes of the other pages. A narrow window shows only the icons
+ * of that list; the box then sits under the title (the script moves it). */
+.sidebar-search {
+  margin: 0 0 12px;
 }
-.main.scrolled .settings-bar {
-  border-bottom-color: var(--line);
+.settings-search-slot {
+  margin-bottom: 20px;
+}
+.sidebar-search:empty,
+.settings-search-slot:empty {
+  display: none;
 }
 .settings-search {
-  width: min(560px, 100%);
-}
-.settings-search .input {
-  height: 36px;
-  border-radius: 18px;
-  background: var(--bg-1);
-}
-.settings-search .input::-webkit-search-cancel-button {
-  cursor: pointer;
-}
-body.page-settings .content {
-  padding-top: 12px;
+  width: 100%;
 }
 mark.found {
   border-radius: 3px;
@@ -114,14 +102,21 @@ mark.found {
   outline-offset: -2px;
 }
 
-/* A field with its button on one line */
+/* A field with its buttons on one line; the buttons go under it when the
+ * line is too short for both. */
 .inline-form {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
 }
 .inline-form .input.wide {
+  flex: 1 1 260px;
   min-width: 0;
+}
+/* Why a control cannot be used now, under what the row is about. */
+.row .desc.row-note {
+  color: var(--text-3);
 }
 .field-error {
   color: var(--danger);
@@ -223,9 +218,6 @@ mark.found {
 }
 
 @media (max-width: 760px) {
-  .settings-bar {
-    padding: 12px 16px 10px;
-  }
   .about-hero {
     flex-wrap: wrap;
   }

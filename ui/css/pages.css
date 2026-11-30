@@ -209,10 +209,20 @@ body.page {
 .row .control .select {
   min-width: 200px;
 }
+/* A number of minutes is a few digits: its field stays narrow. */
+.row .control .input.number {
+  min-width: 0;
+  width: 92px;
+}
 .row.stack {
   flex-direction: column;
   align-items: stretch;
   gap: 10px;
+}
+/* Under its label, what the row holds takes the whole width. */
+.row.stack > .control > * {
+  flex: 1 1 auto;
+  min-width: 0;
 }
 .row.clickable {
   cursor: pointer;
@@ -325,6 +335,12 @@ body.page {
 }
 .swatch.active {
   outline-color: var(--text-1);
+}
+/* The rule above would hide the focus ring of base.css (the same weight,
+ * written later): the colour that Enter would pick is ringed apart. */
+.swatch:focus-visible {
+  outline-color: var(--accent-ring);
+  outline-offset: 3px;
 }
 
 /* ---- Lists and tables --------------------------------------------------- */

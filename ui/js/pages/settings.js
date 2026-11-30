@@ -14,6 +14,7 @@ import {
   confirmDialog,
   emptyState,
   notice,
+  errorText,
   showError,
   toast,
   openUrl,
@@ -26,7 +27,18 @@ let current = SECTIONS.includes(info.section) ? info.section : "general";
 let data = null;
 let query = "";
 
-const main = h("div.content");
+// The search box heads the list of sections, as in Edge. In a narrow window
+// that list shows only icons; the box then goes under the title of the page.
+const searchInput = h("input.input", {
+  type: "search",
+  spellcheck: false,
+  placeholder: t("set.search_placeholder"),
+  attrs: { "aria-label": t("set.search_placeholder"), "data-action": "search" },
+});
+const searchBox = h("div.search-box.settings-search", icon("search"), searchInput);
+const sideSlot = h("div.sidebar-search");
+const narrowSlot = h("div.settings-search-slot");
+
 const nav = sidebar(
   t("page.settings"),
   [
@@ -39,18 +51,13 @@ const nav = sidebar(
     { id: "import", icon: "upload", label: t("set.nav.import") },
     { id: "advanced", icon: "code", label: t("set.nav.advanced") },
     "-",
-    { id: "about", icon: "zap", label: t("set.nav.about") },
+    { id: "about", icon: "info", label: t("set.nav.about") },
   ],
   current,
-  (id) => showSection(id)
+  (id) => showSection(id),
+  sideSlot
 );
 
-const searchInput = h("input.input", {
-  type: "search",
-  spellcheck: false,
-  placeholder: t("set.search_placeholder"),
-  attrs: { "aria-label": t("set.search_placeholder"), "data-action": "search" },
-});
 const runSearch = debounce(() => {
   const next = searchInput.value.trim();
   if (next === query) return;
@@ -67,33 +74,71 @@ searchInput.addEventListener("keydown", (event) => {
   }
 });
 
-const scroller = h("div.main", h("div.settings-bar", h("div.search-box.settings-search", icon("search"), searchInput)), main);
+const title = h("h1");
+/** What render() draws: the sections, or what the search found. */
+const pane = h("div.settings-pane");
+const main = h("div.content", h("div.page-header", title), narrowSlot, pane);
+const scroller = h("div.main", main);
 mount(document.getElementById("app"), nav.node, scroller);
 
-function showSection(id) {
+const narrowLayout = window.matchMedia("(max-width: 760px)");
+function placeSearch() {
+  const focused = document.activeElement === searchInput;
+  (narrowLayout.matches ? narrowSlot : sideSlot).append(searchBox);
+  if (focused) searchInput.focus();
+}
+narrowLayout.addEventListener("change", placeSearch);
+placeSearch();
+
+/**
+ * Shows a section. Each has an address of its own, as in Edge: what follows
+ * "#" names it (nothing for the first one). The browser reads the section
+ * from the address, so the address bar, a reload, a copied link and the
+ * reload that a change of language makes all come back to it.
+ */
+function showSection(id, fromAddress) {
   current = id;
   nav.select(id);
   if (query) {
     searchInput.value = "";
     query = "";
   }
+  if (!fromAddress) {
+    const hash = id === "general" ? "" : `#${id}`;
+    if (location.hash !== hash) history.replaceState(null, "", hash || location.pathname + location.search);
+  }
   render();
   scroller.scrollTop = 0;
 }
 
-/** Saves a setting; says in words what was wrong if it was not taken. */
-async function save(key, value) {
+// The browser opens a section of the page already in the tab by changing
+// what follows "#" (the menu's "About Velocity", the notice of a new
+// version): the document stays, so the page follows the address itself.
+window.addEventListener("hashchange", () => {
+  const id = location.hash.slice(1);
+  const next = SECTIONS.includes(id) ? id : "general";
+  if (next !== current || query) showSection(next, true);
+});
+
+/**
+ * Saves a setting. Returns null when the host took it, otherwise what was
+ * wrong, in words. Unless `inline`, that is also shown at the bottom of the
+ * page; a field shows it under itself instead.
+ */
+async function save(key, value, inline) {
   try {
     const result = await call("settings.set", { key, value });
     if (result && result.restart_required) toast(t("set.restart_needed"));
-    return true;
+    return null;
   } catch (error) {
-    if (error && error.code === "setting_invalid") {
-      toast(has(`set.invalid.${key}`) ? t(`set.invalid.${key}`) : t("error.setting_invalid"), "danger");
-    } else {
-      showError(error);
-    }
-    return false;
+    const problem =
+      error && error.code === "setting_invalid"
+        ? has(`set.invalid.${key}`)
+          ? t(`set.invalid.${key}`)
+          : t("error.setting_invalid")
+        : errorText(error);
+    if (!inline) toast(problem, "danger");
+    return problem;
   }
 }
 
@@ -106,22 +151,107 @@ const value = (key) => data.values[key];
 const bool = (key) => toggle(value(key), (checked) => set(key, checked));
 const choice = (key, options) => select(options, value(key), (chosen) => set(key, chosen));
 
-/** A text setting saved on Enter or when the field loses focus. */
-function text(key, placeholder, type) {
-  const input = h("input.input.wide", { type: type || "text", value: value(key), placeholder: placeholder || "", spellcheck: false });
-  const commit = () => {
-    if (input.value.trim() !== value(key)) set(key, input.value.trim());
-  };
-  input.addEventListener("change", commit);
-  input.addEventListener("keydown", (event) => {
-    if (event.key === "Enter") input.blur();
+// ---- Text fields ---------------------------------------------------------------
+//
+// What the host does not take stays in its field, marked, with the reason
+// under the field, until it is corrected: nothing has to be typed twice.
+
+/** Text the host refused, by setting: `{ text, problem }`. */
+const drafts = new Map();
+let refusals = 0;
+/**
+ * True while render() replaces the page. Taking a field being typed in out
+ * of the page makes the engine report it changed; that is not the user
+ * leaving it, and half a word is not saved.
+ */
+let redrawing = false;
+
+/** Marks a field as refused; returns the words why, to go under it. */
+function markInvalid(input, problem) {
+  const id = `field-problem-${++refusals}`;
+  input.classList.add("invalid");
+  input.setAttribute("aria-invalid", "true");
+  input.setAttribute("aria-describedby", id);
+  return h("div.field-error", { text: problem, attrs: { id } });
+}
+
+/**
+ * An address typed without its scheme, read as the address bar reads it:
+ * "ya.ru" is https://ya.ru, a computer of the local network is plain http.
+ * Anything else is left as it is, for the check that follows to judge.
+ */
+function withScheme(text) {
+  if (!text || /\s/.test(text) || /^[a-z][a-z\d+.-]*:(?!\d)/i.test(text)) return text;
+  const [name, port] = text.split(/[/?#]/)[0].split(/:(?=\d+$)/);
+  const local = /^(localhost|\d{1,3}(\.\d{1,3}){3})$/i.test(name) || (port !== undefined && port !== "443");
+  if (!local && !/^[^.]+(\.[^.]+)+\.?$/.test(name)) return text;
+  return `${local ? "http" : "https"}://${text}`;
+}
+
+/**
+ * A text setting saved on Enter or when the field loses focus; `normalize`
+ * turns what was typed into what is saved. Returns the field and, while the
+ * host refuses what was typed, the reason to show under it.
+ */
+function textField(key, { placeholder = "", type = "text", normalize = (text) => text } = {}) {
+  const draft = drafts.get(key);
+  const input = h("input.input.wide", {
+    type,
+    value: draft ? draft.text : value(key),
+    placeholder,
+    spellcheck: false,
+    attrs: { "data-field": key },
   });
-  return input;
+  const error = draft ? markInvalid(input, draft.problem) : null;
+  let saving = null;
+  const commit = async (retry) => {
+    const typed = input.value;
+    const wanted = normalize(typed.trim());
+    if (wanted === value(key)) {
+      // Back to what is saved: nothing is wrong any more.
+      if (drafts.delete(key)) render();
+      return;
+    }
+    // Leaving a field that still shows what was refused asks nothing new.
+    const refused = drafts.get(key);
+    if (wanted === saving || (!retry && refused && refused.text === typed)) return;
+    saving = wanted;
+    const problem = await save(key, wanted, true);
+    saving = null;
+    if (problem) {
+      drafts.set(key, { text: typed, problem });
+      render();
+      return;
+    }
+    drafts.delete(key);
+    // What was saved, as it was saved ("ya.ru" became https://ya.ru).
+    input.value = wanted;
+    await reload();
+  };
+  input.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      commit(true);
+    }
+  });
+  input.addEventListener("change", () => {
+    if (!redrawing) commit(false);
+  });
+  return { input, error };
+}
+
+/** A row with a text field, the reason the host refused it under the field. */
+function textRow(label, description, key, options) {
+  const { input, error } = textField(key, options);
+  const node = row(label, description, input, "stack");
+  if (error) node.append(error);
+  return node;
 }
 
 function minutes(key) {
-  const input = h("input.input.number", { type: "number", min: 0, max: 1440, value: value(key) });
+  const input = h("input.input.number", { type: "number", min: 0, max: 1440, value: value(key), attrs: { "data-field": key } });
   input.addEventListener("change", () => {
+    if (redrawing) return;
     const number = Math.min(1440, Math.max(0, Math.round(Number(input.value) || 0)));
     input.value = number;
     set(key, number);
@@ -135,16 +265,22 @@ function keywords(node, words) {
   return node;
 }
 
-/** A row that opens another page of the browser. */
-function linkRow(label, description, url, words) {
+/**
+ * A row that leads elsewhere: to a page (`target` is its address) or to a
+ * section of this one (`target` is a function that shows it). Reached by
+ * Tab and opened by Enter, like a link.
+ */
+function linkRow(label, description, target, words) {
+  const go = (event) => (typeof target === "function" ? target() : openUrl(target, event));
+  const outside = typeof target === "string" && !target.startsWith("velocity://");
   const node = h(
     "div.row.clickable.link-row",
-    { attrs: { role: "link", tabindex: "0" }, onclick: (event) => openUrl(url, event) },
+    { attrs: { role: "link", tabindex: "0" }, onclick: go },
     h("div.text", h("div.label", { text: label }), description ? h("div.desc", { text: description }) : null),
-    h("div.control", icon(url.startsWith("velocity://") ? "chevron-right" : "external"))
+    h("div.control", icon(outside ? "external" : "chevron-right"))
   );
   node.addEventListener("keydown", (event) => {
-    if (event.key === "Enter") openUrl(url, event);
+    if (event.key === "Enter") go(event);
   });
   return words ? keywords(node, words) : node;
 }
@@ -412,7 +548,7 @@ function importView() {
 // "Custom" needs an address before it can be chosen: picking it shows the
 // field, and the choice is saved together with a valid address.
 
-const customSearch = { draft: false, problem: null };
+const customSearch = { draft: false };
 
 function customUrlProblem(url) {
   if (!url) return "set.search.custom_url.empty";
@@ -426,15 +562,18 @@ function customUrlProblem(url) {
   return null;
 }
 
+/** An engine under the name the language of the page gives it (Яндекс). */
+const engineName = (engine) => (has(`set.search.name.${engine.id}`) ? t(`set.search.name.${engine.id}`) : engine.name);
+
 function searchEngineRows() {
   const custom = customSearch.draft || value("search_engine") === "custom";
-  const engines = [...data.search_engines.map((engine) => [engine.id, engine.name]), ["custom", t("set.search.custom")]];
+  const engines = [...data.search_engines.map((engine) => [engine.id, engineName(engine)]), ["custom", t("set.search.custom")]];
   const rows = [
     row(
       t("set.search.engine"),
       t("set.search.engine.desc"),
       select(engines, custom ? "custom" : value("search_engine"), (chosen) => {
-        customSearch.problem = null;
+        drafts.delete("custom_search_url");
         if (chosen === "custom" && !value("custom_search_url")) {
           customSearch.draft = true;
           render();
@@ -448,36 +587,46 @@ function searchEngineRows() {
     ),
   ];
   if (custom) {
+    const draft = drafts.get("custom_search_url");
     const input = h("input.input.wide", {
       type: "url",
-      value: value("custom_search_url"),
+      value: draft ? draft.text : value("custom_search_url"),
       placeholder: "https://www.google.com/search?q=%s",
       spellcheck: false,
       attrs: { "data-field": "custom-search" },
     });
+    const error = draft ? markInvalid(input, draft.problem) : null;
+    const refuse = (problem) => {
+      drafts.set("custom_search_url", { text: input.value, problem });
+      render();
+    };
     const apply = async () => {
-      const url = input.value.trim();
-      customSearch.problem = customUrlProblem(url);
-      if (customSearch.problem) {
-        render();
-        return;
-      }
-      const saved = (url === value("custom_search_url") || (await save("custom_search_url", url))) && (value("search_engine") === "custom" || (await save("search_engine", "custom")));
-      if (saved) customSearch.draft = false;
+      const url = withScheme(input.value.trim());
+      const wrong = customUrlProblem(url);
+      if (wrong) return refuse(t(wrong));
+      let problem = url === value("custom_search_url") ? null : await save("custom_search_url", url, true);
+      if (!problem && value("search_engine") !== "custom") problem = await save("search_engine", "custom", true);
+      if (problem) return refuse(problem);
+      drafts.delete("custom_search_url");
+      customSearch.draft = false;
+      input.value = url;
       await reload();
-      if (saved) toast(t("set.search.custom_saved"), "ok");
+      toast(t("set.search.custom_saved"), "ok");
     };
     input.addEventListener("keydown", (event) => {
-      if (event.key === "Enter") apply();
+      if (event.key === "Enter") {
+        event.preventDefault();
+        apply();
+      }
     });
-    rows.push(
-      h(
-        "div.row.stack.sub",
-        h("div.text", h("div.label", { text: t("set.search.custom_url") }), h("div.desc", { text: t("set.search.custom_url.desc") })),
-        h("div.inline-form", input, h("button.btn.primary", { text: t("common.save"), attrs: { "data-action": "save-custom-search" }, onclick: apply })),
-        customSearch.problem ? h("div.field-error", { text: t(customSearch.problem) }) : null
-      )
+    const node = row(
+      t("set.search.custom_url"),
+      t("set.search.custom_url.desc"),
+      h("div.inline-form", input, h("button.btn.primary", { text: t("common.save"), attrs: { "data-action": "save-custom-search" }, onclick: apply })),
+      "stack sub"
     );
+    if (error) node.append(error);
+    rows.push(node);
   }
   return rows;
 }
@@ -548,7 +697,9 @@ function translationRows() {
 // Velocity", as in other browsers: the user can check on demand, turn the
 // notices off and (on Windows) install.
 
-const updater = { status: null, checking: false, installing: false, failure: null };
+// `failure`: a check or installation the host could not start or finish;
+// `failed` says which of the two.
+const updater = { status: null, checking: false, installing: false, failure: null, failed: "" };
 let appInfo = null;
 
 async function loadUpdate() {
@@ -568,6 +719,7 @@ async function checkUpdate() {
     updater.status = await call("update.check");
   } catch (error) {
     updater.failure = error;
+    updater.failed = "check";
   }
   updater.checking = false;
   render();
@@ -584,6 +736,7 @@ async function installUpdate() {
     await call("update.install");
   } catch (error) {
     updater.failure = error;
+    updater.failed = "install";
     updater.installing = false;
     render();
   }
@@ -595,10 +748,26 @@ function updateStatus() {
   const s = updater.status || {};
   if (updater.installing) return ["busy", h("span.spinner"), t("about.update.installing")];
   if (updater.checking) return ["busy", h("span.spinner"), t("about.update.checking")];
-  if (updater.failure) return ["warn", icon("alert"), t("about.update.failed")];
+  if (updater.failure && updater.failed === "install") return ["warn", icon("alert"), t("about.update.install_failed")];
+  // A check the host could not make is still answered, with the reason in
+  // `error` (no network, an odd answer from GitHub): it failed all the same.
+  if (updater.failure || s.error) return ["warn", icon("alert"), t("about.update.failed")];
   if (s.newer) return ["new", icon("download"), t("about.update.available", { version: s.latest || "" })];
   if (s.latest) return ["ok", icon("check"), t("about.update.latest")];
   return ["", icon("info"), t("about.update.unknown")];
+}
+
+/** Why the last check or installation did not work, in words. */
+function updateProblem() {
+  if (updater.failure) return errorText(updater.failure);
+  const code = updater.status && updater.status.error;
+  if (!code) return "";
+  return has(`error.${code}`) ? t(`error.${code}`) : t("error.generic");
+}
+
+/** The system and its build, as the language of the page writes them. */
+function osLine() {
+  return appInfo.os_build ? t("about.os_line", { name: appInfo.os, build: appInfo.os_build }) : appInfo.os;
 }
 
 function versionLine() {
@@ -615,6 +784,7 @@ function versionLine() {
 function aboutView() {
   const s = updater.status || {};
   const [kind, mark, words] = updateStatus();
+  const problem = updateProblem();
   const actions = [];
   if (s.newer && s.installable && !updater.checking) {
     actions.push(
@@ -629,7 +799,7 @@ function aboutView() {
   if (s.newer && s.url) {
     actions.push(h("button.btn", { text: t("about.update.notes"), onclick: (event) => openUrl(s.url, event) }));
   }
-  if (!s.newer || updater.failure) {
+  if (!s.newer || updater.failure || s.error) {
     actions.push(
       h("button.btn", {
         disabled: updater.checking || updater.installing,
@@ -647,7 +817,7 @@ function aboutView() {
         "div.text",
         h("div.about-name", { text: (appInfo && appInfo.name) || "Velocity Browser" }),
         h("div.about-status", { class: kind }, mark, h("span", { text: words })),
-        updater.failure ? h("div.desc", { text: failureText(updater.failure) }) : null,
+        problem ? h("div.desc.about-problem", { text: problem }) : null,
         h("div.desc.about-version", { text: versionLine() }),
         appInfo && appInfo.engine_version ? h("div.desc.about-version", { text: t("about.engine_line", { version: appInfo.engine_version }) }) : null
       ),
@@ -658,7 +828,6 @@ function aboutView() {
   const network = appInfo && has(`about.network.${appInfo.network}`) ? t(`about.network.${appInfo.network}`) : "";
   const fact = (label, text) => h("div.row.detail", h("div.text", h("div.label", { text: label })), h("div.fact-value.selectable", { text: text || "—" }));
   return [
-    appInfo && appInfo.restart_pending ? notice("warn", t("set.restart_pending"), h("button.btn.primary", { text: t("common.restart_now"), onclick: () => send("app.restart") })) : null,
     section(
       "",
       h(
@@ -689,7 +858,7 @@ function aboutView() {
           t("about.details"),
           h(
             "div.group",
-            fact(t("about.os"), appInfo.os),
+            fact(t("about.os"), osLine()),
             fact(t("about.profile.name"), appInfo.profile && (appInfo.profile.name || t("profile.default_name"))),
             fact(t("about.profile.dir"), appInfo.profile_dir),
             fact(t("about.data_dir"), appInfo.data_dir),
@@ -737,23 +906,37 @@ function votControl() {
   }
   return h("button.btn", {
     disabled: !list.supported || !!list.held,
-    title: list.supported ? "" : t("ext.unsupported"),
     attrs: { "data-action": "install-vot" },
     text: t("ext.recommended.install"),
     onclick: () => send("extensions.suggest", { id: VOT.id }),
   });
 }
 
+/** Why the recommended extension cannot be installed now, if it cannot. */
+function votBlocked() {
+  const list = extensions.list;
+  if (!list || (list.extensions || []).some((extension) => extension.id === VOT.id)) return "";
+  if (!list.supported) return t("ext.unsupported");
+  if (list.held) return t("extmenu.note.held");
+  return "";
+}
+
+function votRow() {
+  const node = row(t("set.ext.vot"), t("ext.recommended.vot"), votControl());
+  // The button is greyed out then; a greyed-out button tells nothing (and
+  // shows no tooltip), so the reason is written in the row.
+  const reason = votBlocked();
+  if (reason) node.querySelector(".text").append(h("div.desc.row-note", { text: reason }));
+  return keywords(node, t("set.ext.vot.keywords"));
+}
+
 function extensionsView() {
   if (extensions.list === null && !extensions.failure) loadExtensions().then(render);
   const count = extensions.list ? (extensions.list.extensions || []).length : null;
   return [
+    // Under the title "Extensions" the way to all of them needs no title of its own.
     section(
-      t("set.ext.translation"),
-      h("div.group", keywords(row(t("set.ext.vot"), t("ext.recommended.vot"), votControl()), t("set.ext.vot.keywords")))
-    ),
-    section(
-      t("set.nav.extensions"),
+      "",
       h(
         "div.group",
         linkRow(
@@ -764,7 +947,48 @@ function extensionsView() {
         )
       )
     ),
+    section(t("set.ext.translation"), h("div.group", votRow())),
   ];
+}
+
+// ---- Download folder ------------------------------------------------------------
+//
+// Typed, or chosen in the system's folder picker (Windows only) - which the
+// host shows on a thread of its own and saves from, with the same checks.
+
+let choosingFolder = false;
+
+async function chooseFolder() {
+  if (choosingFolder) return;
+  choosingFolder = true;
+  render();
+  try {
+    const answer = await call("settings.choose_download_dir");
+    if (answer && answer.path) drafts.delete("download_dir");
+  } catch (error) {
+    toast(error && error.code === "setting_invalid" ? t("set.invalid.download_dir") : errorText(error), "danger");
+  }
+  choosingFolder = false;
+  await reload();
+}
+
+function downloadFolderRow() {
+  const { input, error } = textField("download_dir", { placeholder: data.download_dir });
+  const node = row(
+    t("set.downloads.dir"),
+    t("set.downloads.dir.desc"),
+    h(
+      "div.inline-form",
+      input,
+      info.platform === "windows"
+        ? h("button.btn", { attrs: { "data-action": "choose-folder" }, disabled: choosingFolder, text: t("set.downloads.dir.change"), onclick: chooseFolder })
+        : null,
+      h("button.btn", { attrs: { "data-action": "open-folder" }, text: t("dl.open_folder"), onclick: () => call("downloads.open_dir").catch(showError) })
+    ),
+    "stack"
+  );
+  if (error) node.append(error);
+  return node;
 }
 
 // ---- The sections ----------------------------------------------------------------
@@ -774,6 +998,14 @@ const views = {
   about: aboutView,
   extensions: extensionsView,
   general: () => [
+    // Edge begins its settings with the profiles; settings belong to one.
+    section(
+      "",
+      h(
+        "div.group",
+        linkRow(t("page.profiles"), t("set.open_profiles.desc", { name: info.profile.name }), "velocity://profiles", t("set.find.profiles.keywords"))
+      )
+    ),
     section(
       t("set.startup"),
       h(
@@ -787,8 +1019,10 @@ const views = {
             ["homepage", t("set.startup.homepage")],
           ])
         ),
-        row(t("set.homepage"), t("set.homepage.desc"), text("homepage", "https://", "url"), "stack"),
-        row(t("set.home_button"), "", bool("show_home_button"))
+        keywords(
+          textRow(t("set.homepage"), t("set.homepage.desc"), "homepage", { placeholder: "https://", type: "url", normalize: withScheme }),
+          t("set.homepage.keywords")
+        )
       )
     ),
     section(t("set.search"), h("div.group", searchEngineRows())),
@@ -806,8 +1040,10 @@ const views = {
     ),
   ],
   appearance: () => [
+    // The first rows are the look itself: under the title "Appearance" they
+    // need no heading (one saying "Theme" above the row "Theme" said it twice).
     section(
-      t("set.theme"),
+      "",
       h(
         "div.group",
         row(
@@ -828,14 +1064,17 @@ const views = {
           "",
           h(
             "div.swatches",
-            data.accents.map((accent) =>
-              h("button.swatch", {
+            { attrs: { role: "group" } },
+            data.accents.map((accent) => {
+              const name = has(`set.accent.${accent}`) ? t(`set.accent.${accent}`) : accent;
+              return h("button.swatch", {
                 class: accent === value("accent") ? "active" : "",
-                title: has(`set.accent.${accent}`) ? t(`set.accent.${accent}`) : accent,
+                title: name,
                 dataset: { accent },
+                attrs: { "aria-label": name, "aria-pressed": String(accent === value("accent")) },
                 onclick: () => set("accent", accent),
-              })
-            )
+              });
+            })
           )
         ),
         row(
@@ -852,14 +1091,16 @@ const views = {
         )
       )
     ),
+    // What the toolbar shows, together, as in Edge.
     section(
-      t("set.window"),
+      t("set.toolbar"),
       h(
         "div.group",
-        row(t("set.bookmarks_bar"), "", bool("show_bookmarks_bar")),
-        row(t("set.native_frame"), t("set.native_frame.desc"), bool("native_window_frame"))
+        row(t("set.home_button"), "", bool("show_home_button")),
+        row(t("set.bookmarks_bar"), "", bool("show_bookmarks_bar"))
       )
     ),
+    section(t("set.window"), h("div.group", row(t("set.native_frame"), t("set.native_frame.desc"), bool("native_window_frame")))),
   ],
   tabs: () => [
     section(
@@ -883,19 +1124,12 @@ const views = {
     ),
   ],
   downloads: () => [
+    // One group: a heading would only say "Downloads" under "Downloads".
     section(
-      t("set.downloads"),
+      "",
       h(
         "div.group",
-        h(
-          "div.row.stack",
-          h("div.text", h("div.label", { text: t("set.downloads.dir") }), h("div.desc", { text: t("set.downloads.dir.desc") })),
-          h(
-            "div.inline-form",
-            text("download_dir", data.download_dir),
-            h("button.btn", { attrs: { "data-action": "open-folder" }, text: t("dl.open_folder"), onclick: () => call("downloads.open_dir").catch(showError) })
-          )
-        ),
+        downloadFolderRow(),
         row(t("set.downloads.ask"), "", bool("ask_download_location")),
         row(t("set.downloads.notify"), "", bool("notify_on_download_start")),
         linkRow(t("set.open_downloads"), "", "velocity://downloads")
@@ -943,6 +1177,11 @@ const views = {
           row(t("set.notifications"), "", bool("block_notification_requests"))
         )
       ),
+      // The proxy manager, the browser's own way to choose the route.
+      section(
+        t("set.network"),
+        h("div.group", linkRow(t("page.proxy"), t("set.find.proxy"), "velocity://proxy", t("set.find.proxy.keywords")))
+      ),
       section(
         t("set.forms"),
         h("div.group", row(t("set.passwords"), t("set.passwords.desc"), bool("password_autosave")), row(t("set.autofill"), "", bool("general_autofill")))
@@ -951,10 +1190,11 @@ const views = {
         t("set.clear"),
         h(
           "div.group",
-          h(
-            "div.row.stack",
-            h("div.text", h("div.label", { text: t("set.clear.label") }), h("div.desc", { text: t("set.clear.note") })),
-            h("div.checklist", ["history", "downloads", "cookies", "cache"].map(clearBox))
+          row(
+            t("set.clear.label"),
+            t("set.clear.note"),
+            h("div.checklist", { attrs: { role: "group" } }, ["history", "downloads", "cookies", "cache"].map(clearBox)),
+            "stack"
           ),
           linkRow(t("page.privacy"), t("set.open_privacy.desc"), "velocity://privacy", t("set.privacy.keywords"))
         )
@@ -1003,55 +1243,106 @@ const views = {
 
 // ---- Search ------------------------------------------------------------------------
 //
-// Every section is built and only the rows that mention what was typed are
-// kept, with the words marked. Pages of their own (the proxy manager, data
-// import...) are found by a row that leads there.
+// Every section is built and only the rows that match what was typed are
+// kept, with the words marked. A row matches when each word typed begins a
+// word of the row (what it shows, and the words it is also found by), of
+// its group's heading or of its section's name in the list on the left. A
+// Russian word is compared without its ending, so "пароль" finds "пароли".
+// Choices folded away in a list do not count: the row shows none of them.
+// Pages of their own (data import, bookmarks, history) are found by a row
+// that leads there.
 
 const SEARCHED = ["general", "appearance", "tabs", "downloads", "privacy", "extensions", "advanced", "about"];
 
 const ELSEWHERE = [
-  { label: "page.proxy", desc: "set.find.proxy", url: "velocity://proxy", words: "set.find.proxy.keywords" },
   { label: "set.nav.import", desc: "set.find.import", section: "import", words: "set.find.import.keywords" },
   { label: "page.bookmarks", desc: "", url: "velocity://bookmarks", words: "set.find.bookmarks.keywords" },
   { label: "page.history", desc: "", url: "velocity://history", words: "set.find.history.keywords" },
-  { label: "page.profiles", desc: "", url: "velocity://profiles", words: "set.find.profiles.keywords" },
 ];
 
 const fold = (text) => String(text || "").toLocaleLowerCase().replace(/ё/g, "е");
+const WORD = /[\p{L}\p{N}]+/gu;
+const wordsOf = (text) => fold(text).match(WORD) || [];
 
-/** Marks each place `needle` occurs in the text of `node`. */
-function highlight(node, needle) {
+// Endings of Russian words, longest first. A typed word loses one (if it is
+// long enough to keep three letters), so that its other forms are found.
+const ENDINGS = ["ами", "ями", "ого", "его", "ому", "ему", "ыми", "ими", "ая", "яя", "ое", "ее", "ые", "ие", "ой", "ей", "ий", "ый", "ую", "юю", "ом", "ем", "ам", "ям", "ах", "ях", "ов", "ев", "ым", "им", "ых", "их", "ок", "ек", "а", "я", "о", "е", "ы", "и", "у", "ю", "ь", "й"];
+
+/** The part of a typed word that a word of the page has to begin with. */
+function stem(word) {
+  if (word.length < 5 || !/[а-я]/.test(word)) return word;
+  const ending = ENDINGS.find((end) => word.endsWith(end) && word.length - end.length >= 3);
+  let base = ending ? word.slice(0, -ending.length) : word;
+  // "загрузка" / "загрузок", "вкладка" / "вкладок": the vowel before "к" comes and goes.
+  if (base.length > 4 && /[^аеиоуыэюя]к$/.test(base)) base = base.slice(0, -1);
+  return base;
+}
+
+/** The words typed, each with the part that has to match. */
+const termsOf = (text) => wordsOf(text).map((word) => ({ word, stem: stem(word) }));
+
+/** Does each typed word begin one of `words`? */
+const covers = (words, terms) => terms.every((term) => words.some((word) => word.startsWith(term.stem)));
+
+/** What a row shows, without the choices its lists keep folded away. */
+function shownText(node) {
+  const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT, {
+    acceptNode: (text) => {
+      const option = text.parentElement && text.parentElement.closest("option");
+      return option && !option.selected ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT;
+    },
+  });
+  const parts = [];
+  while (walker.nextNode()) parts.push(walker.currentNode.nodeValue);
+  return parts.join(" ");
+}
+
+/** How much of `word` (folded) to mark for a typed word: what they share. */
+function marked(word, term) {
+  if (!word.startsWith(term.stem)) return 0;
+  let length = term.stem.length;
+  while (length < word.length && length < term.word.length && word[length] === term.word[length]) length += 1;
+  return length;
+}
+
+/** Marks the beginnings of words in the text of `node` that the typed words match. */
+function highlight(node, terms) {
   const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
   const texts = [];
   while (walker.nextNode()) texts.push(walker.currentNode);
   for (const textNode of texts) {
     const source = textNode.nodeValue;
     const folded = fold(source);
-    let at = folded.indexOf(needle);
-    if (at < 0) continue;
+    // Folding keeps the length of Cyrillic and Latin text; marks are not
+    // risked in text where it does not.
+    if (folded.length !== source.length) continue;
     const parts = [];
     let from = 0;
-    while (at >= 0) {
-      if (at > from) parts.push(document.createTextNode(source.slice(from, at)));
-      parts.push(h("mark.found", { text: source.slice(at, at + needle.length) }));
-      from = at + needle.length;
-      at = folded.indexOf(needle, from);
+    for (const match of folded.matchAll(WORD)) {
+      const length = Math.max(...terms.map((term) => marked(match[0], term)));
+      if (length <= 0) continue;
+      if (match.index > from) parts.push(document.createTextNode(source.slice(from, match.index)));
+      parts.push(h("mark.found", { text: source.slice(match.index, match.index + length) }));
+      from = match.index + length;
     }
+    if (!parts.length) continue;
     if (from < source.length) parts.push(document.createTextNode(source.slice(from)));
     textNode.replaceWith(...parts);
   }
 }
 
-/** The section with only its rows that match, or null if none does. */
-function filterSection(node, needle) {
+const MARKED = ".label, .desc, .about-name, .about-status span, .check-row span, .fact-value, .segmented button, .chip span";
+
+/** The group with only its rows that match, or null if none does. */
+function filterSection(node, terms, sectionWords) {
   const title = node.querySelector(":scope > h2");
-  const titleHit = !!title && fold(title.textContent).includes(needle);
+  const titleWords = [...sectionWords, ...wordsOf(title ? title.textContent : "")];
   let found = 0;
   for (const item of [...node.querySelectorAll(".row")]) {
-    const words = fold(item.textContent + " " + (item.dataset.keywords || ""));
-    if (titleHit || words.includes(needle)) {
+    const words = [...titleWords, ...wordsOf(`${shownText(item)} ${item.dataset.keywords || ""}`)];
+    if (covers(words, terms)) {
       found += 1;
-      for (const part of item.querySelectorAll(".label, .desc, .about-name, .check-row span")) highlight(part, needle);
+      for (const part of item.querySelectorAll(MARKED)) highlight(part, terms);
     } else {
       item.remove();
     }
@@ -1062,37 +1353,98 @@ function filterSection(node, needle) {
     if (child === title) continue;
     if (!child.querySelector(".row") && !child.classList.contains("row")) child.remove();
   }
-  if (title) highlight(title, needle);
+  if (title) highlight(title, terms);
   return node;
 }
 
 function searchView() {
-  const needle = fold(query);
+  const terms = termsOf(query);
   const found = [];
-  for (const id of SEARCHED) {
-    const nodes = [views[id]()].flat(4).filter((node) => node instanceof Element && node.matches("section.section"));
-    const kept = nodes.map((node) => filterSection(node, needle)).filter(Boolean);
-    if (!kept.length) continue;
-    found.push(h("div.search-origin", h("button.linkish", { text: t(`set.nav.${id}`), onclick: () => showSection(id) })), kept);
-  }
-  const elsewhere = ELSEWHERE.filter((item) => fold(`${t(item.label)} ${item.desc ? t(item.desc) : ""} ${t(item.words)}`).includes(needle));
-  if (elsewhere.length) {
-    const rows = elsewhere.map((item) => {
-      const node = item.url
-        ? linkRow(t(item.label), item.desc ? t(item.desc) : "", item.url)
-        : h(
-            "div.row.clickable.link-row",
-            { onclick: () => showSection(item.section) },
-            h("div.text", h("div.label", { text: t(item.label) }), item.desc ? h("div.desc", { text: t(item.desc) }) : null),
-            h("div.control", icon("chevron-right"))
-          );
-      for (const part of node.querySelectorAll(".label, .desc")) highlight(part, needle);
-      return node;
-    });
-    found.push(h("div.search-origin", h("span", { text: t("set.find.elsewhere") })), section("", h("div.group", rows)));
+  if (terms.length) {
+    const results = [];
+    for (const id of SEARCHED) {
+      const name = t(`set.nav.${id}`);
+      const sectionWords = wordsOf(name);
+      const nodes = [views[id]()].flat(4).filter((node) => node instanceof Element && node.matches("section.section"));
+      const kept = nodes.map((node) => filterSection(node, terms, sectionWords)).filter(Boolean);
+      if (!kept.length) continue;
+      const origin = h("button.linkish", { text: name, onclick: () => showSection(id) });
+      highlight(origin, terms);
+      // A section asked for by its name comes first.
+      results.push({ named: covers(sectionWords, terms), nodes: [h("div.search-origin", origin), kept] });
+    }
+    results.sort((a, b) => Number(b.named) - Number(a.named));
+    for (const result of results) found.push(result.nodes);
+    const elsewhere = ELSEWHERE.filter((item) => covers(wordsOf(`${t(item.label)} ${item.desc ? t(item.desc) : ""} ${t(item.words)}`), terms));
+    if (elsewhere.length) {
+      const rows = elsewhere.map((item) => {
+        const node = linkRow(t(item.label), item.desc ? t(item.desc) : "", item.url || (() => showSection(item.section)));
+        for (const part of node.querySelectorAll(".label, .desc")) highlight(part, terms);
+        return node;
+      });
+      found.push(h("div.search-origin", h("span", { text: t("set.find.elsewhere") })), section("", h("div.group", rows)));
+    }
   }
   if (!found.length) return emptyState("search", t("set.find.none", { query }), t("set.find.none.hint"));
   return found;
+}
+
+// ---- Drawing -------------------------------------------------------------------------
+//
+// The page is drawn anew after every change. Keyboard focus stays where it
+// was: on the same control of the row with the same name.
+
+const FOCUSABLE = 'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex="0"]';
+
+const rowName = (node) => {
+  const label = node.querySelector(".label, .about-name");
+  return label ? label.textContent : "";
+};
+
+/**
+ * Where the keyboard focus is, in terms that outlast drawing the page again.
+ * A field being typed in keeps what is typed, as on the privacy page: the
+ * host may announce a change made elsewhere meanwhile.
+ */
+function focusSpot() {
+  const active = document.activeElement;
+  if (!active || !pane.contains(active)) return null;
+  const item = active.closest(".row");
+  if (!item) return null;
+  let selection = null;
+  try {
+    if (typeof active.selectionStart === "number") selection = [active.selectionStart, active.selectionEnd];
+  } catch {
+    selection = null;
+  }
+  return {
+    name: rowName(item),
+    index: [item, ...item.querySelectorAll(FOCUSABLE)].indexOf(active),
+    radio: active.getAttribute("role") === "radio",
+    field: active.dataset.field || "",
+    value: active.value,
+    selection,
+  };
+}
+
+function restoreFocus(spot) {
+  if (!spot || pane.contains(document.activeElement)) return;
+  let target = spot.field ? pane.querySelector(`[data-field="${spot.field}"]`) : null;
+  if (target && target.value !== spot.value) target.value = spot.value;
+  if (!target) {
+    const item = [...pane.querySelectorAll(".row")].find((node) => rowName(node) === spot.name);
+    if (!item) return;
+    target = spot.radio ? item.querySelector('[role="radio"][tabindex="0"]') : [item, ...item.querySelectorAll(FOCUSABLE)][spot.index];
+  }
+  if (!target) return;
+  target.focus({ preventScroll: true });
+  if (spot.selection) {
+    try {
+      target.setSelectionRange(spot.selection[0], spot.selection[1]);
+    } catch {
+      // Not a field with a caret.
+    }
+  }
 }
 
 function render() {
@@ -1100,14 +1452,22 @@ function render() {
   const searching = query.length > 0;
   nav.select(searching ? null : current);
   document.body.classList.toggle("searching", searching);
-  mount(
-    main,
-    h("div.page-header", h("h1", { text: searching ? t("set.find.title") : t(`set.nav.${current}`) })),
-    !searching && data.restart_pending && current !== "about"
+  title.textContent = searching ? t("set.find.title") : t(`set.nav.${current}`);
+  const spot = focusSpot();
+  const content = [
+    // Wherever the user is, About included: that is where Edge offers it.
+    !searching && data.restart_pending
       ? notice("warn", t("set.restart_pending"), h("button.btn.primary", { text: t("common.restart_now"), onclick: () => send("app.restart") }))
       : null,
-    searching ? searchView() : views[current]()
-  );
+    searching ? searchView() : views[current](),
+  ];
+  redrawing = true;
+  try {
+    mount(pane, content);
+  } finally {
+    redrawing = false;
+  }
+  restoreFocus(spot);
 }
 
 async function reload() {
