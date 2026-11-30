@@ -431,7 +431,7 @@ pub fn get(conn: &Connection, id: i64) -> Result<Option<Download>> {
 /// to be compared here rather than kept folded in a column of its own.
 pub fn list(conn: &Connection, text: &str, limit: u32, offset: u32) -> Result<Vec<Download>> {
     let limit = limit.min(1000);
-    let needle = text.trim().to_lowercase();
+    let needle = crate::history::fold(text.trim());
     if needle.is_empty() {
         // The list as it is (asked for again with every progress report):
         // only the page itself is read.
@@ -454,8 +454,8 @@ pub fn list(conn: &Connection, text: &str, limit: u32, offset: u32) -> Result<Ve
         let Some(download) = rows.next().transpose()? else {
             break;
         };
-        if !download.url.to_lowercase().contains(&needle)
-            && !download.path.to_lowercase().contains(&needle)
+        if !crate::history::fold(&download.url).contains(&needle)
+            && !crate::history::fold(&download.path).contains(&needle)
         {
             continue;
         }

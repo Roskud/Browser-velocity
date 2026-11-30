@@ -373,7 +373,10 @@ fn omnibox_query(
         if Some(tab.id) == own_tab || tab.url == "velocity://newtab" {
             continue;
         }
-        if tab.title.to_lowercase().contains(&lower) || tab.url.to_lowercase().contains(&lower) {
+        let folded = crate::history::fold(&lower);
+        if crate::history::fold(&tab.title).contains(&folded)
+            || crate::history::fold(&tab.url).contains(&folded)
+        {
             items.push(json!({
                 "type": "tab", "title": tab.title, "detail": navigation::display_url(&tab.url).short,
                 "tab_id": tab.id, "favicon": tab.favicon,

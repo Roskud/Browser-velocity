@@ -289,6 +289,17 @@ CREATE TABLE extensions (
 ALTER TABLE extensions ADD COLUMN pinned INTEGER NOT NULL DEFAULT 1;
 "#,
     },
+    Migration {
+        version: 6,
+        name: "ё is searched as е",
+        // History and bookmarks are searched in a text kept folded for it
+        // (`history::fold`), which now also reads "ё" as "е"; what was kept
+        // before is folded the same way.
+        sql: r#"
+UPDATE history_urls SET search_text = replace(search_text, 'ё', 'е') WHERE instr(search_text, 'ё') > 0;
+UPDATE bookmarks SET search_text = replace(search_text, 'ё', 'е') WHERE instr(search_text, 'ё') > 0;
+"#,
+    },
 ];
 
 /// Schema of the installation-wide database (`global.db`).
@@ -503,6 +514,29 @@ mod tests {
             schema_version(&conn).unwrap(),
             GLOBAL_MIGRATIONS.last().unwrap().version
         );
+    }
+
+    /// History and bookmarks kept before "ё" was searched as "е" are found
+    /// by "е" too once migrated.
+    #[test]
+    fn kept_search_text_reads_yo_as_ye_after_the_upgrade() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        let five = Schema {
+            name: PROFILE_SCHEMA.name,
+            application_id: PROFILE_SCHEMA.application_id,
+            migrations: &PROFILE_MIGRATIONS[..5],
+        };
+        migrate(&mut conn, &five).unwrap();
+        conn.execute(
+            "INSERT INTO history_urls (url, title, search_text) VALUES ('https://a.example/', 'Ёжик', 'https://a.example/ ёжик')",
+            [],
+        )
+        .unwrap();
+        migrate(&mut conn, &PROFILE_SCHEMA).unwrap();
+        let text: String = conn
+            .query_row("SELECT search_text FROM history_urls", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(text, "https://a.example/ ежик");
     }
 
     /// A database created before proxy ids became explicit keeps its

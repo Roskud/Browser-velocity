@@ -66,10 +66,17 @@ pub fn should_record(url: &str) -> bool {
 
 fn search_text(url: &str, title: &str) -> String {
     let mut text = String::with_capacity(url.len() + title.len() + 1);
-    text.push_str(&url.to_lowercase());
+    text.push_str(&fold(url));
     text.push(' ');
-    text.push_str(&title.to_lowercase());
+    text.push_str(&fold(title));
     text
+}
+
+/// Text as it is searched: lower case in every alphabet, and "ё" read as
+/// "е" - Russian is mostly written without the dots, and "ежик" has to find
+/// "Ёжик" (and the other way round).
+pub fn fold(text: &str) -> String {
+    text.to_lowercase().replace('ё', "е")
 }
 
 /// Escapes `%`, `_` and `\` for use inside a LIKE pattern with `ESCAPE '\'`.
@@ -287,7 +294,7 @@ pub fn query_visits(
 ) -> Result<Vec<Visit>> {
     let words: Vec<String> = text
         .split_whitespace()
-        .map(|w| format!("%{}%", escape_like(&w.to_lowercase())))
+        .map(|w| format!("%{}%", escape_like(&fold(w))))
         .take(8)
         .collect();
     // `visit_time <= ?1` on its own lets the time index start the walk at
@@ -350,7 +357,7 @@ pub fn suggest(
     now_ms: i64,
     limit: usize,
 ) -> Result<Vec<Suggestion>> {
-    let needle = text.trim().to_lowercase();
+    let needle = fold(text.trim());
     if needle.is_empty() {
         return Ok(Vec::new());
     }
@@ -759,6 +766,38 @@ mod tests {
             suggest(&conn, evil, 10, 5).unwrap();
         }
         assert_eq!(counts(&conn).unwrap().0, 1);
+    }
+
+    #[test]
+    fn yo_and_ye_are_one_letter_to_search() {
+        let conn = conn();
+        let now = 100 * DAY;
+        record_visit(
+            &conn,
+            "https://kino.example/",
+            "Ёжик в тумане",
+            now,
+            Transition::Link,
+        )
+        .unwrap();
+        record_visit(
+            &conn,
+            "https://shop.example/",
+            "Елки и игрушки",
+            now,
+            Transition::Link,
+        )
+        .unwrap();
+        for typed in ["ежик", "ЁЖИК", "ёжик"] {
+            let found = suggest(&conn, typed, now, 6).unwrap();
+            assert_eq!(found.len(), 1, "{typed}");
+            assert_eq!(found[0].url, "https://kino.example/");
+        }
+        assert_eq!(
+            suggest(&conn, "ёлки", now, 6).unwrap()[0].url,
+            "https://shop.example/"
+        );
+        assert_eq!(fold("Ёлка ЕЛКА"), "елка елка");
     }
 
     #[test]

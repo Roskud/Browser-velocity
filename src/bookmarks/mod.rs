@@ -70,8 +70,8 @@ pub fn is_allowed_url(url: &str) -> bool {
 fn search_text(title: &str, url: Option<&str>) -> String {
     format!(
         "{} {}",
-        title.to_lowercase(),
-        url.unwrap_or("").to_lowercase()
+        crate::history::fold(title),
+        crate::history::fold(url.unwrap_or(""))
     )
 }
 
@@ -391,7 +391,7 @@ pub fn is_bookmarked(conn: &Connection, url: &str) -> Result<bool> {
 
 /// Case-insensitive search over titles and URLs.
 pub fn search(conn: &Connection, text: &str, limit: u32) -> Result<Vec<Bookmark>> {
-    let needle = text.trim().to_lowercase();
+    let needle = crate::history::fold(text.trim());
     if needle.is_empty() {
         return Ok(Vec::new());
     }
