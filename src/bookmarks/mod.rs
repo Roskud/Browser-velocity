@@ -237,6 +237,31 @@ pub fn update(conn: &Connection, id: i64, title: Option<&str>, url: Option<&str>
     Ok(())
 }
 
+/// What the dialog of a bookmark or folder changes at once: its name (and
+/// the address of a bookmark) with [`update`], and its folder with
+/// [`move_to`] when `parent` is another one. All or nothing: when the move
+/// is refused - a folder cannot go into itself or into a folder of its own
+/// - the new name is not kept either.
+pub fn edit(
+    conn: &mut Connection,
+    id: i64,
+    title: Option<&str>,
+    url: Option<&str>,
+    parent: Option<i64>,
+) -> Result<()> {
+    // Without the transaction, a refused move would leave the rename
+    // behind while the user is told that saving failed.
+    let tx = conn.transaction()?;
+    update(&tx, id, title, url)?;
+    if let Some(parent) = parent {
+        if get(&tx, id)?.parent_id != Some(parent) {
+            move_to(&tx, id, parent, None)?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 /// Removes a bookmark or a folder with everything in it.
 pub fn remove(conn: &Connection, id: i64) -> Result<()> {
     let existing = get(conn, id)?;
@@ -587,6 +612,59 @@ mod tests {
             Err(BookmarkError::Cycle)
         ));
         move_to(&conn, inner, BAR_ID, None).unwrap();
+    }
+
+    #[test]
+    fn a_refused_move_keeps_the_old_name_too() {
+        let mut conn = conn();
+        let work = add(&conn, BAR_ID, "Work", None, None).unwrap();
+        let sub = add(&conn, work, "Sub", None, None).unwrap();
+        let deep = add(&conn, sub, "Deep", None, None).unwrap();
+        // Renamed and put into a folder of its own: refused as a whole.
+        for into in [work, sub, deep] {
+            assert!(matches!(
+                edit(&mut conn, work, Some("Job"), None, Some(into)),
+                Err(BookmarkError::Cycle)
+            ));
+        }
+        let kept = get(&conn, work).unwrap();
+        assert_eq!(
+            (kept.title.as_str(), kept.parent_id),
+            ("Work", Some(BAR_ID))
+        );
+
+        // Allowed: the new name and the new place together.
+        edit(&mut conn, sub, Some("Inner"), None, Some(OTHER_ID)).unwrap();
+        let moved = get(&conn, sub).unwrap();
+        assert_eq!(
+            (moved.title.as_str(), moved.parent_id),
+            ("Inner", Some(OTHER_ID))
+        );
+        assert_eq!(titles(&conn, OTHER_ID), ["Inner"]);
+        assert_eq!(titles(&conn, sub), ["Deep"]);
+        // The same folder: renamed only, kept in its place.
+        let a = add(&conn, BAR_ID, "A", Some("https://a.example/"), None).unwrap();
+        edit(
+            &mut conn,
+            a,
+            Some("A2"),
+            Some("https://a2.example/"),
+            Some(BAR_ID),
+        )
+        .unwrap();
+        assert_eq!(titles(&conn, BAR_ID), ["Work", "A2"]);
+        // A bad address is refused before anything moves.
+        assert!(matches!(
+            edit(
+                &mut conn,
+                a,
+                Some("A3"),
+                Some("javascript:alert(1)"),
+                Some(OTHER_ID)
+            ),
+            Err(BookmarkError::UrlNotAllowed)
+        ));
+        assert_eq!(get(&conn, a).unwrap().title, "A2");
     }
 
     #[test]

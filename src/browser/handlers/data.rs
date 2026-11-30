@@ -35,7 +35,10 @@ fn bookmark_error(err: bookmarks::BookmarkError) -> CmdError {
         E::UrlNotAllowed => {
             CmdError::new("url_not_allowed", "this kind of URL cannot be bookmarked")
         }
-        E::RootIsFixed | E::Cycle | E::ParentNotFolder => CmdError::invalid(err.to_string()),
+        // A code of its own: the page says why, not "try again" - trying
+        // again cannot help.
+        E::Cycle => CmdError::new("bookmark_cycle", err.to_string()),
+        E::RootIsFixed | E::ParentNotFolder => CmdError::invalid(err.to_string()),
         E::Storage(err) => err.into(),
     }
 }
@@ -252,7 +255,11 @@ pub fn handle(
             #[serde(default)]
             struct Query {
                 text: String,
+                /// The time and the id of the last visit the page shows:
+                /// the next page begins after it, even among visits of the
+                /// same millisecond.
                 before: Option<i64>,
+                before_id: Option<i64>,
                 limit: u32,
             }
             let query: Query = parse!(raw);
@@ -261,8 +268,12 @@ pub fn handle(
             } else {
                 query.limit.min(500)
             };
+            // Without an id, the next page begins below that millisecond.
+            let before = query
+                .before
+                .map(|time| (time, query.before_id.unwrap_or(i64::MIN)));
             core.db_then(
-                move |conn| history::query_visits(conn, &query.text, query.before, limit),
+                move |conn| history::query_visits(conn, &query.text, before, limit),
                 move |app, result| {
                     responder.send(result.map_err(CmdError::from).map(|visits| {
                         Value::Array(
@@ -415,21 +426,16 @@ pub fn handle(
                 parent_id: Option<i64>,
             }
             let update: Update = parse!(raw);
+            // The new name and the new folder together, or neither.
             mutate_bookmarks(core, responder, move |conn| {
-                bookmarks::update(
+                bookmarks::edit(
                     conn,
                     update.id,
                     update.title.as_deref(),
                     update.url.as_deref(),
+                    update.parent_id,
                 )
                 .map_err(bookmark_error)?;
-                if let Some(parent) = update.parent_id {
-                    let current = bookmarks::get(conn, update.id).map_err(bookmark_error)?;
-                    if current.parent_id != Some(parent) {
-                        bookmarks::move_to(conn, update.id, parent, None)
-                            .map_err(bookmark_error)?;
-                    }
-                }
                 Ok(Value::Null)
             })
         }

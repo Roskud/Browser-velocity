@@ -270,12 +270,19 @@ pub fn update_title(conn: &Connection, url: &str, title: &str) -> Result<()> {
     Ok(())
 }
 
-/// Visits for the history page, newest first. `text` filters by URL/title
-/// (every whitespace-separated word must match); `before_ms` pages backwards.
+/// Visits for the history page, newest first: by time, and visits of the
+/// same millisecond by id. `text` filters by URL/title (every
+/// whitespace-separated word must match).
+///
+/// `before` pages backwards from the last visit already shown, by its
+/// `(visit_time, visit_id)`: visits that share a millisecond - a chain of
+/// redirects, imported pages given the same time - are neither skipped nor
+/// repeated where one page ends and the next begins. (An id of `i64::MIN`
+/// continues below the millisecond itself.)
 pub fn query_visits(
     conn: &Connection,
     text: &str,
-    before_ms: Option<i64>,
+    before: Option<(i64, i64)>,
     limit: u32,
 ) -> Result<Vec<Visit>> {
     let words: Vec<String> = text
@@ -283,19 +290,23 @@ pub fn query_visits(
         .map(|w| format!("%{}%", escape_like(&w.to_lowercase())))
         .take(8)
         .collect();
+    // `visit_time <= ?1` on its own lets the time index start the walk at
+    // the right place; the rest picks up where the last page left off.
     let mut sql = String::from(
         "SELECT v.id, u.id, u.url, u.title, u.host, v.visit_time
          FROM history_visits v JOIN history_urls u ON u.id = v.url_id
-         WHERE v.visit_time < ?1",
+         WHERE v.visit_time <= ?1 AND (v.visit_time < ?1 OR v.id < ?3)",
     );
     for i in 0..words.len() {
-        sql.push_str(&format!(" AND u.search_text LIKE ?{} ESCAPE '\\'", i + 3));
+        sql.push_str(&format!(" AND u.search_text LIKE ?{} ESCAPE '\\'", i + 4));
     }
     sql.push_str(" ORDER BY v.visit_time DESC, v.id DESC LIMIT ?2");
     let mut stmt = conn.prepare_cached(&sql)?;
+    let (before_time, before_id) = before.unwrap_or((i64::MAX, i64::MAX));
     let mut values: Vec<rusqlite::types::Value> = vec![
-        before_ms.unwrap_or(i64::MAX).into(),
+        before_time.into(),
         i64::from(limit.min(1000)).into(),
+        before_id.into(),
     ];
     values.extend(words.into_iter().map(rusqlite::types::Value::from));
     let rows = stmt.query_map(rusqlite::params_from_iter(values), |row| {
@@ -663,7 +674,13 @@ mod tests {
         let first = query_visits(&conn, "", None, 10).unwrap();
         assert_eq!(first.len(), 10);
         assert_eq!(first[0].url, "https://other.example/");
-        let next = query_visits(&conn, "", Some(first[9].visit_time), 10).unwrap();
+        let next = query_visits(
+            &conn,
+            "",
+            Some((first[9].visit_time, first[9].visit_id)),
+            10,
+        )
+        .unwrap();
         assert_eq!(next[0].url, "https://site.example/page20");
 
         // Case-insensitive for non-ASCII too.
@@ -675,6 +692,45 @@ mod tests {
         // Every word must match, in any order.
         assert_eq!(query_visits(&conn, "7 page", None, 10).unwrap().len(), 3);
         assert_eq!(query_visits(&conn, "nomatch", None, 10).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn paging_keeps_visits_of_the_same_millisecond() {
+        let conn = conn();
+        // Two visits in one millisecond (a redirect, or pages imported with
+        // the same time), between two others.
+        record_visit(&conn, "https://old.example/", "Old", 4000, Transition::Link).unwrap();
+        record_visit(&conn, "https://a.example/", "A", 5000, Transition::Link).unwrap();
+        record_visit(&conn, "https://b.example/", "B", 5000, Transition::Link).unwrap();
+        record_visit(&conn, "https://new.example/", "New", 6000, Transition::Link).unwrap();
+
+        // Page by page, one visit at a time, as "show earlier" goes on.
+        let mut seen = Vec::new();
+        let mut before = None;
+        loop {
+            let page = query_visits(&conn, "", before, 1).unwrap();
+            let Some(last) = page.last() else { break };
+            before = Some((last.visit_time, last.visit_id));
+            seen.extend(page.iter().map(|visit| visit.title.clone()));
+            assert!(seen.len() <= 4, "a visit came twice: {seen:?}");
+        }
+        assert_eq!(seen, ["New", "B", "A", "Old"]);
+
+        // By the time alone the next page would begin below the millisecond
+        // of "B", and "A" would never be listed.
+        let b = query_visits(&conn, "", None, 2).unwrap()[1].clone();
+        assert_eq!(b.title, "B");
+        let by_time = query_visits(&conn, "", Some((b.visit_time, i64::MIN)), 10).unwrap();
+        assert_eq!(
+            by_time.iter().map(|v| v.title.as_str()).collect::<Vec<_>>(),
+            ["Old"]
+        );
+        // With the search words too.
+        let found = query_visits(&conn, "example", Some((b.visit_time, b.visit_id)), 10).unwrap();
+        assert_eq!(
+            found.iter().map(|v| v.title.as_str()).collect::<Vec<_>>(),
+            ["A", "Old"]
+        );
     }
 
     #[test]
