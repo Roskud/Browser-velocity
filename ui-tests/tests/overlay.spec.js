@@ -1194,7 +1194,18 @@ test("menu rows without an icon keep the column empty instead of a bullet", asyn
   await expect(row.locator("span.icon")).toHaveCount(1);
   await expect(row.locator("svg")).toHaveCount(0);
   // The heading of the group reads as words, not as a shouted label.
-  await expect(page.locator(".menu-title")).toHaveCSS("text-transform", "none");
+  await expect(page.locator(".menu-title").first()).toHaveCSS("text-transform", "none");
+});
+
+test("the tab menu makes the tab louder, with the level it is at checked", async ({ page }) => {
+  const errors = await openPopup(page, "tab_menu", { id: 2 });
+  await expect(page.locator(".menu-title", { hasText: "Volume" })).toHaveCount(1);
+  for (const level of ["100%", "150%", "200%", "300%"]) {
+    await expect(page.locator(".menu-item", { hasText: level })).toHaveCount(1);
+  }
+  await page.locator(".menu-item", { hasText: "200%" }).click();
+  expect(await page.evaluate(() => window.__mock.last("tabs.volume"))).toEqual({ id: 2, percent: 200 });
+  expect(errors).toEqual([]);
 });
 
 // ------------------------------------------------------------- extensions --

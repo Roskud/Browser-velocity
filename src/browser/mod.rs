@@ -7,6 +7,7 @@ pub mod context_menu;
 pub mod infobars;
 pub mod layout;
 pub mod shortcuts;
+pub mod volume;
 
 #[cfg(shell)]
 mod events;

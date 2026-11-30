@@ -435,6 +435,15 @@ const views = {
         label: t(tab.muted ? "tab.unmute" : "tab.mute"),
         action: act("tabs.mute", { muted: !tab.muted }),
       },
+      // Louder than the page plays it - what volume boosters do elsewhere
+      // (they cannot here: the engine gives extensions no tab's sound).
+      "-",
+      { title: t("tab.volume") },
+      ...[100, 150, 200, 300].map((percent) => ({
+        label: `${percent}%`,
+        checked: (tab.volume || 100) === percent,
+        action: act("tabs.volume", { percent }),
+      })),
       proxyItems.length ? "-" : null,
       proxyItems.length ? { title: t("tab.proxy_for_tab") } : null,
       proxyItems.length

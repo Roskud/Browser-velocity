@@ -51,6 +51,9 @@ pub struct Tab {
     pub audible: bool,
     /// Zoom factor (1.0 = 100 %).
     pub zoom: f64,
+    /// Volume in percent of what the page plays (see `browser::volume`);
+    /// 100 unless the user made the tab louder.
+    pub volume: u16,
     pub state: TabState,
     /// Network context: [`DEFAULT_CONTEXT`] or `proxy:<id>` for a tab bound
     /// to its own proxy container.
@@ -82,6 +85,7 @@ impl Tab {
             muted: false,
             audible: false,
             zoom: 1.0,
+            volume: 100,
             state: TabState::Unloaded,
             context: DEFAULT_CONTEXT.to_string(),
             last_active_ms: 0,

@@ -211,8 +211,15 @@ impl BrowserWindow {
             }
             ViewEvent::LoadFinished { url } => {
                 self.apply_url(core, id, &url);
+                let mut louder = None;
                 if let Some(tab) = self.strip.get_mut(id) {
                     tab.loading = false;
+                    louder = (tab.volume != 100).then_some(tab.volume);
+                }
+                // A tab made louder stays louder on its next page; the page
+                // starts playing with a click of its own, and is louder then.
+                if let (Some(percent), Some(view)) = (louder, self.views.get(&id)) {
+                    view.eval(&super::volume::script(percent));
                 }
                 self.refresh_history_buttons(id);
                 self.offer_translation(core, id);
@@ -1842,6 +1849,40 @@ impl BrowserWindow {
             }
             self.mark_dirty();
         }
+    }
+
+    /// Makes the tab louder than its page plays (or back to 100%): see
+    /// `browser::volume`. Kept for the tab, and put back on each new page
+    /// it shows; the user is told when the page cannot be made louder yet.
+    pub fn set_tab_volume(&mut self, core: &mut Core, id: TabId, percent: u16) {
+        let percent = percent.clamp(100, 300);
+        let Some(tab) = self.strip.get_mut(id) else {
+            return;
+        };
+        tab.volume = percent;
+        self.mark_dirty();
+        let Some(view) = self.views.get(&id) else {
+            return;
+        };
+        let window = self.id();
+        let events = core.events.clone();
+        view.eval_with_result(&super::volume::script(percent), move |answer| {
+            let outcome = super::volume::outcome(&answer);
+            let _ = events.send_event(crate::app::shell::UserEvent::Task(Box::new(move |app| {
+                let Some(win) = app.windows.get(&window) else {
+                    return;
+                };
+                match outcome {
+                    super::volume::Outcome::Applied => {}
+                    super::volume::Outcome::NeedsClick => {
+                        win.toast("info", "toast.volume_needs_click", json!({}));
+                    }
+                    super::volume::Outcome::CrossOrigin => {
+                        win.toast("warn", "toast.volume_cross_origin", json!({}));
+                    }
+                }
+            })));
+        });
     }
 
     /// Changes the zoom of the active tab: "in", "out", "reset" or "none".

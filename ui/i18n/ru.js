@@ -151,6 +151,7 @@ export default {
   "tab.unpin": "Открепить",
   "tab.mute": "Отключить звук на вкладке",
   "tab.unmute": "Включить звук на вкладке",
+  "tab.volume": "Громкость",
   "tab.proxy_for_tab": "Прокси для вкладки",
   "tab.proxy_default": "По умолчанию",
   "tab.close": "Закрыть",
@@ -353,6 +354,8 @@ export default {
   "toast.default_browser_failed": "Не удалось открыть Параметры Windows",
   "toast.blocked_scheme": "Адреса такого вида открыть нельзя",
   "toast.tab_crashed": "Страница аварийно завершила работу. Обновите её, чтобы продолжить.",
+  "toast.volume_needs_click": "Щёлкните по странице один раз — и вкладка станет громче.",
+  "toast.volume_cross_origin": "Звук этой страницы идёт с другого сайта, усилить его нельзя.",
   "toast.zoom": "Масштаб: {percent}%",
 
   // ---- Site permissions ----

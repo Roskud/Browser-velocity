@@ -151,6 +151,7 @@ export default {
   "tab.unpin": "Unpin",
   "tab.mute": "Mute tab",
   "tab.unmute": "Unmute tab",
+  "tab.volume": "Volume",
   "tab.proxy_for_tab": "Proxy for this tab",
   "tab.proxy_default": "Default",
   "tab.close": "Close",
@@ -351,6 +352,8 @@ export default {
   "toast.default_browser_failed": "Could not open Windows Settings",
   "toast.blocked_scheme": "This kind of address can't be opened",
   "toast.tab_crashed": "The page crashed. Reload it to continue.",
+  "toast.volume_needs_click": "Click the page once, then the tab gets louder.",
+  "toast.volume_cross_origin": "This page's sound comes from another site and cannot be made louder.",
   "toast.zoom": "Zoom: {percent}%",
 
   // ---- Site permissions ----

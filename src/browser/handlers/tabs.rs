@@ -135,6 +135,16 @@ pub fn handle(
             win.set_tab_muted(mute.id, mute.muted);
             done()
         }
+        "tabs.volume" => {
+            #[derive(Deserialize)]
+            struct Volume {
+                id: TabId,
+                percent: u16,
+            }
+            let volume: Volume = parse!(raw);
+            win.set_tab_volume(core, volume.id, volume.percent);
+            done()
+        }
         "tabs.duplicate" => {
             let tab: TabArg = parse!(raw);
             win.duplicate_tab(core, tab.id);
