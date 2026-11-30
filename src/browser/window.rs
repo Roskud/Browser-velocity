@@ -161,6 +161,14 @@ pub struct NavMeta {
     /// translation of it (`translate::apply_script`) - cleared, with
     /// nothing more to do, the moment a new document starts loading.
     pub translated: bool,
+    /// The language the translation was made from (`None`: found by the
+    /// translator), for what follows it.
+    pub translated_from: Option<String>,
+    /// Counts translations begun, and given up, in this tab: an answer for
+    /// an older one is not put in (see `TranslateJob`).
+    pub translate_generation: u64,
+    /// A translation, or what follows one, is being asked for.
+    pub translate_busy: bool,
 }
 
 pub use super::infobars::{Infobar, InfobarAction, Infobars};

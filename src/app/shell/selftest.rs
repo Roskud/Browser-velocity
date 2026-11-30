@@ -3762,7 +3762,7 @@ fn step_translate(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             }
             let translated: Vec<Option<String>> =
                 texts.iter().map(|text| Some(text.to_uppercase())).collect();
-            view.eval(&crate::translate::apply_script(&translated));
+            view.eval(&crate::translate::apply_script(0, &translated));
             test.translate_phase = 2;
             view.eval_with_result("document.body.innerText", ask);
             Poll::Pending

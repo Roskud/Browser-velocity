@@ -40,24 +40,28 @@ const TRANSLATE_MAX_ANSWER_BYTES: usize = 1024 * 1024;
 /// an [`Arc`]) into each batch's own request.
 #[derive(Clone)]
 struct TranslateJob {
-    /// The address of the tab this job's text was collected from - every
-    /// batch answer is only good for this document (see
-    /// [`translate_job_is_current`]).
-    url: String,
+    /// Which translation of the tab this is (`NavMeta::translate_generation`
+    /// when it began). A new document, the original shown again, or a newer
+    /// translation each count one up, so an answer still on its way for an
+    /// older one puts nothing in - nor calls a new document "translated".
+    /// (Not the address: a page that changes its address without loading a
+    /// new document keeps its text, and its translation.)
+    generation: u64,
+    /// The number of the first of `texts` in the page's own list of texts:
+    /// 0 for a translation, more for what followed it.
+    start: usize,
+    /// What followed a translation already made: translated quietly.
+    follow: bool,
     texts: Arc<Vec<String>>,
     batches: Arc<Vec<std::ops::Range<usize>>>,
     from: Option<String>,
     target: String,
 }
 
-/// Whether a translation job started for `job_url` still belongs to the
-/// tab now showing `tab_url` (`None` when the tab itself is gone). A
-/// navigation during any of the job's network round trips - the first
-/// one, or a later batch's - makes every answer still in flight stale:
-/// there is no longer a document of that job's own to apply a
-/// translation to, or to call translated.
-fn translate_job_is_current(tab_url: Option<&str>, job_url: &str) -> bool {
-    tab_url == Some(job_url)
+/// Whether a translation that began as `job_generation` is still the one
+/// of a tab now at `tab_generation` (`None`: the tab is gone).
+fn translate_job_is_live(tab_generation: Option<u64>, job_generation: u64) -> bool {
+    tab_generation == Some(job_generation)
 }
 
 impl BrowserWindow {
@@ -164,6 +168,8 @@ impl BrowserWindow {
                 meta.error_page_due = false;
                 meta.restart_after_error_page = None;
                 meta.translated = false;
+                meta.translate_busy = false;
+                meta.translate_generation += 1;
                 self.apply_url(core, id, &url);
                 if let Some(tab) = self.strip.get_mut(id) {
                     tab.loading = true;
@@ -1381,78 +1387,149 @@ impl BrowserWindow {
         let Some(view) = self.views.get(&id) else {
             return;
         };
-        let Some(url) = self.strip.get(id).map(|tab| tab.url.clone()) else {
+        if !self
+            .strip
+            .get(id)
+            .is_some_and(|tab| crate::navigation::is_web_url(&tab.url))
+        {
             return;
-        };
+        }
+        let meta = self.nav.entry(id).or_default();
+        meta.translate_generation += 1;
+        meta.translate_busy = true;
+        let generation = meta.translate_generation;
         let target = crate::app::shell::state::translate_target(&core.settings, &core.language);
         let from = from.map(str::to_string);
         let window = self.id();
         let events = core.events.clone();
         view.eval_with_result(crate::translate::COLLECT_SCRIPT, move |answer| {
-            let url = url.clone();
             let from = from.clone();
             let target = target.clone();
             let _ = events.send_event(crate::app::shell::UserEvent::Task(Box::new(move |app| {
                 if let Some(win) = app.windows.get_mut(&window) {
-                    win.translate_collected(
-                        &mut app.core,
-                        id,
-                        &answer,
-                        &url,
-                        from.as_deref(),
-                        &target,
-                    );
+                    let texts = crate::translate::parse_collected(&answer);
+                    let job = TranslateJob {
+                        generation,
+                        start: 0,
+                        follow: false,
+                        texts: Arc::new(Vec::new()),
+                        batches: Arc::new(Vec::new()),
+                        from,
+                        target,
+                    };
+                    win.translate_collected(&mut app.core, id, texts, job);
                 }
             })));
         });
     }
 
-    /// The page's own text, read for translating ([`translate_tab`]):
-    /// starts translating it, batch by batch
-    /// ([`Self::translate_next_batch`]).
+    /// What follows a translation in the page now in view: text added since
+    /// (a chat's new messages, the next screen of an endless list, a run
+    /// the page rewrote) is asked for and translated too - quietly, as part
+    /// of a translation already made. Called every few seconds; asks the
+    /// page only while its tab shows a translation and none is being made.
+    pub fn follow_translation(&mut self, core: &mut Core) {
+        let Some(id) = self.strip.active_id() else {
+            return;
+        };
+        let Some(meta) = self.nav.get_mut(&id) else {
+            return;
+        };
+        if !meta.translated || meta.translate_busy {
+            return;
+        }
+        let Some(view) = self.views.get(&id) else {
+            return;
+        };
+        meta.translate_busy = true;
+        let generation = meta.translate_generation;
+        let from = meta.translated_from.clone();
+        let target = crate::app::shell::state::translate_target(&core.settings, &core.language);
+        let window = self.id();
+        let events = core.events.clone();
+        view.eval_with_result(crate::translate::FOLLOW_SCRIPT, move |answer| {
+            let from = from.clone();
+            let target = target.clone();
+            let _ = events.send_event(crate::app::shell::UserEvent::Task(Box::new(move |app| {
+                if let Some(win) = app.windows.get_mut(&window) {
+                    let followed = crate::translate::parse_followed(&answer);
+                    let (start, texts) = match followed {
+                        Some((start, texts)) => (start, Some(texts)),
+                        None => (0, None),
+                    };
+                    let job = TranslateJob {
+                        generation,
+                        start,
+                        follow: true,
+                        texts: Arc::new(Vec::new()),
+                        batches: Arc::new(Vec::new()),
+                        from,
+                        target,
+                    };
+                    win.translate_collected(&mut app.core, id, texts, job);
+                }
+            })));
+        });
+    }
+
+    /// Does a tab of this window show a translated page? (Only then is
+    /// what follows a translation asked for.)
+    pub fn shows_translation(&self) -> bool {
+        self.nav.values().any(|meta| meta.translated)
+    }
+
+    /// Is `job` still the translation of what `id` shows (see
+    /// `TranslateJob::generation`)?
+    fn translate_job_is_live(&self, id: TabId, job: &TranslateJob) -> bool {
+        translate_job_is_live(
+            self.nav.get(&id).map(|meta| meta.translate_generation),
+            job.generation,
+        )
+    }
+
+    /// The page's text, read for translating ([`Self::translate_tab`]) or
+    /// added since a translation ([`Self::follow_translation`]): starts
+    /// translating it, batch by batch ([`Self::translate_next_batch`]).
     fn translate_collected(
         &mut self,
         core: &mut Core,
         id: TabId,
-        answer: &str,
-        url: &str,
-        from: Option<&str>,
-        target: &str,
+        texts: Option<Vec<String>>,
+        mut job: TranslateJob,
     ) {
-        let texts = crate::translate::parse_collected(answer);
+        if !self.translate_job_is_live(id, &job) {
+            return;
+        }
         let Some(texts) = texts else {
-            self.toast("info", "toast.translate_unavailable", json!({}));
+            self.nav.entry(id).or_default().translate_busy = false;
+            if !job.follow {
+                self.toast("info", "toast.translate_unavailable", json!({}));
+            }
             return;
         };
-        // Said at once: a long page takes a few seconds.
-        let tag = format!("translate:{id}");
-        self.remove_infobars_tagged(&tag);
-        self.add_tab_infobar(
-            id,
-            "info",
-            &tag,
-            "infobar.translating",
-            json!({}),
-            Vec::new(),
-        );
-        let batches = crate::translate::batches(&texts);
+        if !job.follow {
+            // Said at once: a long page takes a few seconds.
+            let tag = format!("translate:{id}");
+            self.remove_infobars_tagged(&tag);
+            self.add_tab_infobar(
+                id,
+                "info",
+                &tag,
+                "infobar.translating",
+                json!({}),
+                Vec::new(),
+            );
+        }
         let accumulated = vec![None; texts.len()];
-        let job = TranslateJob {
-            url: url.to_string(),
-            texts: Arc::new(texts),
-            batches: Arc::new(batches),
-            from: from.map(str::to_string),
-            target: target.to_string(),
-        };
+        job.batches = Arc::new(crate::translate::batches(&texts));
+        job.texts = Arc::new(texts);
         self.translate_next_batch(core, id, &job, 0, accumulated, 0);
     }
 
-    /// Asks for the translation of one batch of the page's own text, and
-    /// goes on to the next once it answers (or does not: a batch that
-    /// fails, or whose answer cannot be read, leaves its own texts as they
-    /// were rather than guessing). Once every batch has had its turn, the
-    /// result - whatever of it was translated - replaces the page's text
-    /// in one call.
+    /// Asks for the translation of one batch of the page's text, and goes
+    /// on to the next once it answers (or does not: a batch that fails, or
+    /// whose answer cannot be read, leaves its own texts as they were
+    /// rather than guessing). Each batch is put into the page as it comes.
     fn translate_next_batch(
         &mut self,
         core: &mut Core,
@@ -1462,10 +1539,16 @@ impl BrowserWindow {
         accumulated: Vec<Option<String>>,
         translated_batches: usize,
     ) {
-        if !translate_job_is_current(self.strip.get(id).map(|tab| tab.url.as_str()), &job.url) {
+        if !self.translate_job_is_live(id, job) {
             return;
         }
         let Some(range) = job.batches.get(batch_index).cloned() else {
+            let meta = self.nav.entry(id).or_default();
+            meta.translate_busy = false;
+            if job.follow {
+                // A part of a translation already made: nothing to say.
+                return;
+            }
             if translated_batches == 0 {
                 // Not one batch came back translated: the translator did not
                 // answer, refused (it limits how often one address may ask)
@@ -1479,11 +1562,11 @@ impl BrowserWindow {
                 self.offer_translation(core, id);
                 return;
             }
-            // Each batch was put into the page as it came (see below).
+            meta.translated = true;
+            meta.translated_from = job.from.clone();
             if translated_batches < job.batches.len() {
                 self.toast("info", "toast.translate_partial", json!({}));
             }
-            self.nav.entry(id).or_default().translated = true;
             self.offer_translation(core, id);
             return;
         };
@@ -1550,14 +1633,12 @@ impl BrowserWindow {
                             // part at a time, not all at once at the end: a
                             // long page shows its first screens translated
                             // while the rest is still asked for.
-                            if arrived
-                                && translate_job_is_current(
-                                    win.strip.get(id).map(|tab| tab.url.as_str()),
-                                    &job.url,
-                                )
-                            {
+                            if arrived && win.translate_job_is_live(id, &job) {
                                 if let Some(view) = win.views.get(&id) {
-                                    view.eval(&crate::translate::apply_script(&accumulated));
+                                    view.eval(&crate::translate::apply_script(
+                                        job.start,
+                                        &accumulated,
+                                    ));
                                 }
                             }
                             win.translate_next_batch(
@@ -1581,7 +1662,11 @@ impl BrowserWindow {
             return;
         };
         view.eval(crate::translate::RESTORE_SCRIPT);
-        self.nav.entry(id).or_default().translated = false;
+        let meta = self.nav.entry(id).or_default();
+        meta.translated = false;
+        // Whatever of a translation is still on its way is not put in.
+        meta.translate_generation += 1;
+        meta.translate_busy = false;
         if let Some(url) = self.strip.get(id).map(|tab| tab.url.clone()) {
             let host = crate::navigation::host_of(&url);
             self.translate_declined
@@ -1818,19 +1903,13 @@ mod tests {
     }
 
     #[test]
-    fn a_translation_batch_is_not_believed_once_the_tab_has_moved_on() {
-        // Still the same document: the job's own answer is good.
-        assert!(translate_job_is_current(
-            Some("https://example.com/"),
-            "https://example.com/",
-        ));
-        // The tab navigated away while a batch was in flight.
-        assert!(!translate_job_is_current(
-            Some("https://other.example/"),
-            "https://example.com/",
-        ));
+    fn a_translation_answer_is_not_believed_once_the_tab_has_moved_on() {
+        // Still the translation the tab is at: its answer is good.
+        assert!(translate_job_is_live(Some(3), 3));
+        // A new document, the original shown, or a newer translation since.
+        assert!(!translate_job_is_live(Some(4), 3));
         // The tab itself is gone (closed mid-flight).
-        assert!(!translate_job_is_current(None, "https://example.com/"));
+        assert!(!translate_job_is_live(None, 3));
     }
 
     #[test]

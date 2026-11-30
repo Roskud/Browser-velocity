@@ -75,6 +75,9 @@ pub enum UserEvent {
 const SESSION_SAVE_DELAY: Duration = Duration::from_millis(1500);
 /// How often background tabs are checked against the sleep/discard policy.
 const HOUSEKEEPING_INTERVAL: Duration = Duration::from_secs(30);
+/// How often a translated page is asked for text added since (a chat's new
+/// messages, more of an endless list): only while one is shown.
+const TRANSLATE_FOLLOW_GAP: Duration = Duration::from_secs(2);
 /// Exit code when the Microsoft Edge WebView2 Runtime is not installed.
 pub const EXIT_NO_RUNTIME: i32 = 3;
 /// Delay before the popup WebView is created in the background.
@@ -109,6 +112,9 @@ pub struct App {
     spare_due: Option<Instant>,
     /// When to register the next portion of request filters.
     filters_due: Option<Instant>,
+    /// When to ask translated pages for text added since (see
+    /// `BrowserWindow::follow_translation`); `None` while no page is.
+    translate_follow_due: Option<Instant>,
     /// When to hide the views a tab switch left covered.
     hide_due: Option<Instant>,
     /// When to give the keyboard focus to a tab that was just shown.
@@ -133,6 +139,7 @@ impl App {
             warmup_due: Some(Instant::now() + WARMUP_DELAY),
             spare_due: Some(Instant::now() + SPARE_VIEW_STARTUP_DELAY),
             filters_due: None,
+            translate_follow_due: None,
             hide_due: None,
             focus_due: None,
             waker: None,
@@ -1286,6 +1293,17 @@ impl App {
             self.prepare_spare_view();
         }
 
+        if !self.windows.values().any(|win| win.shows_translation()) {
+            self.translate_follow_due = None;
+        } else if self.translate_follow_due.is_none() {
+            self.translate_follow_due = Some(now + TRANSLATE_FOLLOW_GAP);
+        } else if self.translate_follow_due.is_some_and(|due| now >= due) {
+            self.translate_follow_due = Some(now + TRANSLATE_FOLLOW_GAP);
+            for win in self.windows.values_mut() {
+                win.follow_translation(&mut self.core);
+            }
+        }
+
         if now >= self.next_housekeeping {
             self.next_housekeeping = now + HOUSEKEEPING_INTERVAL;
             self.housekeeping();
@@ -1371,6 +1389,7 @@ impl App {
             self.warmup_due,
             self.spare_due,
             self.filters_due,
+            self.translate_follow_due,
             self.hide_due,
             self.focus_due,
             self.core.next_deadline(),

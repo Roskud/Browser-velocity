@@ -174,13 +174,16 @@ pub fn offer(page: &PageText, user: &str) -> Option<Offer> {
 /// shadow root is not followed: `element.shadowRoot` reads `null` for one,
 /// by the same design that keeps it from any other outside script.
 pub const COLLECT_SCRIPT: &str = r#"(() => {
+  const previous = window.__velocityTranslate;
+  if (previous && previous.observer) previous.observer.disconnect();
   const SKIP = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEXTAREA', 'INPUT', 'SELECT', 'OPTION', 'TITLE',
     'CODE', 'PRE', 'KBD', 'SAMP', 'VAR']);
   const MAX = 2500;
   const LETTER = /\p{L}/u;
-  window.__velocityTranslate = [];
-  const texts = [];
-  const index = new Map();
+  const state = {
+    entries: [], byNode: new WeakMap(), index: new Map(), texts: [], translations: [],
+    dirty: false, stopped: false, observer: null,
+  };
   const isBad = (el) => {
     for (; el; el = el.parentElement) {
       if (SKIP.has(el.tagName) || el.isContentEditable || el.getAttribute('translate') === 'no' ||
@@ -190,30 +193,84 @@ pub const COLLECT_SCRIPT: &str = r#"(() => {
     }
     return false;
   };
-  const collect = (root) => {
+  // Adds the text runs of `root` not met before; the distinct texts not met
+  // before go to `fresh`, in the order of their numbers.
+  state.collect = (root, fresh) => {
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
     let node;
     while ((node = walker.nextNode())) {
       if (node.nodeType === Node.ELEMENT_NODE) {
-        if (node.shadowRoot && !isBad(node)) collect(node.shadowRoot);
+        if (node.shadowRoot && !isBad(node)) state.collect(node.shadowRoot, fresh);
         continue;
       }
+      if (state.byNode.has(node)) continue;
       const original = node.nodeValue;
       const text = original ? original.trim() : '';
       if (!text || !LETTER.test(text)) continue;
       if (isBad(node.parentElement)) continue;
-      let at = index.get(text);
+      let at = state.index.get(text);
       if (at === undefined) {
-        if (texts.length >= MAX) continue;
-        at = texts.length;
-        index.set(text, at);
-        texts.push(text);
+        if (state.texts.length >= MAX) continue;
+        at = state.texts.length;
+        state.index.set(text, at);
+        state.texts.push(text);
+        fresh.push(text);
       }
-      window.__velocityTranslate.push({ node, original, at });
+      const entry = { node, original, at, applied: null };
+      state.byNode.set(node, entry);
+      state.entries.push(entry);
     }
   };
-  collect(document.body || document.documentElement);
-  return JSON.stringify(texts);
+  // Puts every translation there is into every run of its text, with the
+  // space that was around the run.
+  state.apply = () => {
+    for (const entry of state.entries) {
+      const translated = state.translations[entry.at];
+      if (typeof translated !== 'string' || !entry.node.isConnected) continue;
+      const lead = entry.original.match(/^\s*/)[0];
+      const trail = entry.original.slice(lead.length).match(/\s*$/)[0];
+      const value = lead + translated + trail;
+      entry.applied = value;
+      if (entry.node.nodeValue !== value) entry.node.nodeValue = value;
+    }
+  };
+  // Text added later, or a run the page itself rewrote, is translated too
+  // (see FOLLOW_SCRIPT): noted here, read when the browser asks.
+  state.observer = new MutationObserver((records) => {
+    for (const record of records) {
+      if (record.type === 'characterData') {
+        const entry = state.byNode.get(record.target);
+        const now = record.target.nodeValue;
+        if (!entry || now === entry.applied || now === entry.original) continue;
+        state.byNode.delete(record.target);
+        entry.node = document.createTextNode('');
+      }
+      state.dirty = true;
+    }
+  });
+  state.observer.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
+  window.__velocityTranslate = state;
+  const fresh = [];
+  state.collect(document.body || document.documentElement, fresh);
+  return JSON.stringify(fresh);
+})()"#;
+
+/// Collects what was added to a translated page since it was last asked
+/// (new messages of a chat, the next screen of an endless list, a run the
+/// page rewrote), and puts in at once the texts already translated. Answers
+/// `{"start": n, "texts": [...]}` - the distinct texts never met before,
+/// numbered from `n` - or `start: -1` when nothing changed or the page has
+/// no translation going.
+pub const FOLLOW_SCRIPT: &str = r#"(() => {
+  const state = window.__velocityTranslate;
+  if (!state || state.stopped || !state.collect || !state.dirty) return JSON.stringify({ start: -1, texts: [] });
+  state.dirty = false;
+  if (state.entries.length > 20000) state.entries = state.entries.filter((entry) => entry.node.isConnected);
+  const start = state.texts.length;
+  const fresh = [];
+  state.collect(document.body || document.documentElement, fresh);
+  state.apply();
+  return JSON.stringify({ start, texts: fresh });
 })()"#;
 
 /// Reads what [`COLLECT_SCRIPT`] answered: the texts to translate. The
@@ -236,39 +293,64 @@ pub fn parse_collected(answer: &str) -> Option<Vec<String>> {
         .filter(|texts| !texts.is_empty())
 }
 
-/// Puts each translation [`COLLECT_SCRIPT`] asked for back everywhere its
-/// text stood, with the space that was around it there (`"Hello "` before a
-/// link stays apart from it: `"Привет "`) - built fresh for each answer
-/// (`{json}` is the JSON array of translated strings, one per distinct
-/// text; a safe literal, never page content, since it comes only from this
-/// module's own parsing of the translator's answer). A text not translated
-/// (yet) is `null` there and is left as it is.
-pub fn apply_script(translations: &[Option<String>]) -> String {
+/// Puts each translation [`COLLECT_SCRIPT`] (or [`FOLLOW_SCRIPT`]) asked for
+/// back everywhere its text stood, with the space that was around it there
+/// (`"Hello "` before a link stays apart from it: `"Привет "`).
+/// `translations` are those of the texts numbered from `start`; one not
+/// translated (yet) is `None` and its text is left as it is. `{json}` is a
+/// safe literal, never page content: it comes only from this module's own
+/// parsing of the translator's answer.
+pub fn apply_script(start: usize, translations: &[Option<String>]) -> String {
     let json = serde_json::to_string(translations).unwrap_or_else(|_| "[]".into());
     format!(
         r#"(() => {{
+  const state = window.__velocityTranslate;
+  if (!state || state.stopped || !state.apply) return;
   const translations = {json};
-  const entries = window.__velocityTranslate || [];
-  for (const entry of entries) {{
-    const translated = translations[entry.at];
-    if (typeof translated !== 'string' || !entry.node.isConnected) continue;
-    const lead = entry.original.match(/^\s*/)[0];
-    const trail = entry.original.slice(lead.length).match(/\s*$/)[0];
-    entry.node.nodeValue = lead + translated + trail;
+  for (let i = 0; i < translations.length; i++) {{
+    if (typeof translations[i] === 'string') state.translations[{start} + i] = translations[i];
   }}
+  state.apply();
 }})()"#
     )
 }
 
-/// Puts back every run [`COLLECT_SCRIPT`] cached its own original text for -
-/// nothing left to fetch again, since showing the original was never more
-/// than undoing what this page's own translation changed.
+/// The page's own text again: every run still showing the translation put
+/// there gets back the text it had (a run the page has changed since is
+/// left as the page made it), and nothing more is followed.
 pub const RESTORE_SCRIPT: &str = r#"(() => {
-  const entries = window.__velocityTranslate || [];
-  for (const entry of entries) {
-    if (entry.node.isConnected) entry.node.nodeValue = entry.original;
+  const state = window.__velocityTranslate;
+  if (!state) return;
+  state.stopped = true;
+  if (state.observer) state.observer.disconnect();
+  for (const entry of state.entries) {
+    if (entry.node.isConnected && entry.applied !== null && entry.node.nodeValue === entry.applied) {
+      entry.node.nodeValue = entry.original;
+    }
   }
+  window.__velocityTranslate = null;
 })()"#;
+
+/// Reads what [`FOLLOW_SCRIPT`] answered: the number of the first new text
+/// and the new texts, or `None` when there is nothing new to translate.
+pub fn parse_followed(answer: &str) -> Option<(usize, Vec<String>)> {
+    #[derive(serde::Deserialize)]
+    struct Followed {
+        start: i64,
+        texts: Vec<String>,
+    }
+    if answer.len() > 16 * 1024 * 1024 {
+        return None;
+    }
+    let inner = match serde_json::from_str::<serde_json::Value>(answer).ok()? {
+        serde_json::Value::String(text) => text,
+        serde_json::Value::Object(_) => answer.to_string(),
+        _ => return None,
+    };
+    let followed: Followed = serde_json::from_str(&inner).ok()?;
+    let start = usize::try_from(followed.start).ok()?;
+    (!followed.texts.is_empty()).then_some((start, followed.texts))
+}
 
 /// Google's translator for ordinary text, the one real Chromium's own
 /// in-page translator also calls, no key needed. Reached the same way any
@@ -420,6 +502,24 @@ mod tests {
             "{}",
         ] {
             assert_eq!(parse_collected(odd), None, "{odd}");
+        }
+    }
+
+    #[test]
+    fn what_follows_a_translation_is_read_as_the_engine_hands_it_over() {
+        let inner = r#"{"start":12,"texts":["New message","Ещё"]}"#;
+        let answered = serde_json::to_string(inner).unwrap();
+        let wanted = Some((12, vec!["New message".to_string(), "Ещё".to_string()]));
+        assert_eq!(parse_followed(&answered), wanted);
+        assert_eq!(parse_followed(inner), wanted);
+        for nothing in [
+            r#""{\"start\":-1,\"texts\":[]}""#,
+            r#""{\"start\":3,\"texts\":[]}""#,
+            "",
+            "null",
+            "[]",
+        ] {
+            assert_eq!(parse_followed(nothing), None, "{nothing}");
         }
     }
 
@@ -604,7 +704,7 @@ mod tests {
             None,
             Some("say \"hi\"\\n".to_string()),
         ];
-        let script = apply_script(&translations);
+        let script = apply_script(7, &translations);
         let expected_json = serde_json::to_string(&translations).unwrap();
         assert!(
             script.contains(&format!("const translations = {expected_json};")),
