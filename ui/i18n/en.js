@@ -858,6 +858,7 @@ export default {
   "error.setting_invalid": "Could not save: the value is not valid.",
   "error.generic": "Something went wrong. Try again.",
   "error.file_missing": "The file was moved or deleted.",
+  "error.folder_missing": "The folder was moved or deleted, or its drive is not connected.",
   "error.storage": "Couldn't read or save the data. Try again.",
   "error.not_found": "Not found — it may have been deleted.",
   "error.too_large": "That's too much data.",
