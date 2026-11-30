@@ -6,6 +6,7 @@ use super::{UpdateError, UpdateStatus};
 use crate::{
     app::shell::{state::Responder, App, Core, UserEvent},
     browser::{handlers::Handled, window::BrowserWindow},
+    downloads,
     ui::ipc::CmdError,
 };
 
@@ -97,21 +98,120 @@ pub fn handle(
     }
 }
 
+/// A safe-to-use file name for the installer, derived from the release
+/// asset's own name, that still ends in `.exe` (by the time this is called
+/// the name has already passed [`super::is_installer`], so this is never
+/// anything but cosmetic, but a free function with nothing else to do stays
+/// that way on purpose).
+fn installer_filename(name: &str) -> String {
+    let safe = downloads::sanitize_filename(name);
+    if safe.to_ascii_lowercase().ends_with(".exe") {
+        safe
+    } else {
+        format!("{safe}.exe")
+    }
+}
+
 /// Writes the installer to a temporary file and launches it. The browser
 /// quits afterwards so the installer can replace its own files.
 fn run_installer(name: &str, bytes: &[u8]) -> std::io::Result<()> {
-    // A plain file name: it cannot be steered out of the temporary directory.
-    let safe: String = name
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-        .collect();
-    let safe = if safe.is_empty() {
-        "velocity-setup.exe".to_string()
-    } else {
-        safe
-    };
-    let path = std::env::temp_dir().join(safe);
-    std::fs::write(&path, bytes)?;
+    // This process's id makes the path unpredictable: by the time it
+    // exists, nothing could have pre-created or been watching it in
+    // advance, unlike a name derived only from the (public) release
+    // version. The same reasoning is why app::paths, app::shell::data and
+    // app::shell::diagnose mix process::id() into their own temp paths.
+    let path = std::env::temp_dir().join(format!(
+        "velocity-update-{}-{}",
+        std::process::id(),
+        installer_filename(name)
+    ));
+    write_exclusively(&path, bytes)?;
     std::process::Command::new(&path).spawn()?;
     Ok(())
+}
+
+/// Creates `path` fresh (failing if anything is already there) and writes
+/// `bytes` to it with no other process able to open it meanwhile, so the
+/// already-verified bytes this function writes are exactly what ends up on
+/// disk at that path - nothing else can plant different ones at the same
+/// name first or in between.
+#[cfg(windows)]
+fn write_exclusively(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::{io::Write, os::windows::fs::OpenOptionsExt};
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .share_mode(0)
+        .open(path)?
+        .write_all(bytes)
+}
+
+#[cfg(not(windows))]
+fn write_exclusively(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?
+        .write_all(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn installer_filename_keeps_the_release_names_this_already_is() {
+        assert_eq!(
+            installer_filename("VelocityBrowser-0.1.7-setup.exe"),
+            "VelocityBrowser-0.1.7-setup.exe"
+        );
+    }
+
+    #[test]
+    fn installer_filename_cannot_steer_out_of_the_temporary_directory() {
+        // sanitize_filename keeps only the last path component.
+        assert_eq!(installer_filename("../../evil"), "evil.exe");
+        assert_eq!(installer_filename(r"C:\Windows\System32\cmd"), "cmd.exe");
+        assert_eq!(installer_filename(""), "download.exe");
+    }
+
+    #[test]
+    fn installer_filename_always_ends_in_exe() {
+        assert!(installer_filename("not-an-installer").ends_with(".exe"));
+        assert!(installer_filename("already.EXE")
+            .to_ascii_lowercase()
+            .ends_with(".exe"));
+    }
+
+    #[test]
+    fn write_exclusively_writes_exactly_the_given_bytes() {
+        let path = std::env::temp_dir().join(format!(
+            "velocity-update-test-write-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        write_exclusively(&path, b"hello installer").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"hello installer");
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn write_exclusively_refuses_to_overwrite_something_already_there() {
+        let path = std::env::temp_dir().join(format!(
+            "velocity-update-test-no-overwrite-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        std::fs::write(&path, b"planted by someone else").unwrap();
+        // The real bytes must never land on top of whatever was already
+        // sitting at this path - this is the TOCTOU the path's own
+        // unpredictability is meant to make moot, verified the one way
+        // that doesn't depend on actually winning or losing that race.
+        assert!(write_exclusively(&path, b"the real installer").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"planted by someone else");
+        std::fs::remove_file(&path).unwrap();
+    }
 }

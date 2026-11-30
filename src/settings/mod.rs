@@ -280,17 +280,41 @@ impl Settings {
         let rows = stmt.query_map([], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })?;
+        let mut parsed = Vec::new();
         for row in rows {
             let (key, raw) = row?;
             if !map.contains_key(&key) {
                 continue; // not a Settings field (other modules use this table too)
             }
-            let Ok(value) = serde_json::from_str::<Value>(&raw) else {
-                tracing::warn!(key, "ignoring unparsable setting");
-                continue;
-            };
-            // Accept the stored value only if the whole struct still
-            // deserializes and validates with it.
+            match serde_json::from_str::<Value>(&raw) {
+                Ok(value) => parsed.push((key, value)),
+                Err(_) => tracing::warn!(key, "ignoring unparsable setting"),
+            }
+        }
+
+        // The common case: every stored value is still valid together,
+        // exactly as it was when `save_all` last wrote it. Applying all of
+        // them at once and validating the whole struct a single time gets
+        // there regardless of the order SQLite happens to return rows in -
+        // unlike validating after each one, which breaks for a pair like
+        // proxy_mode/proxy_pac_url where one field's validity depends on
+        // another that may not have been applied yet.
+        let mut whole = map.clone();
+        for (key, value) in &parsed {
+            whole.insert(key.clone(), value.clone());
+        }
+        if let Ok(settings) = serde_json::from_value::<Settings>(Value::Object(whole)) {
+            if settings.validate().is_ok() {
+                return Ok(settings);
+            }
+        }
+
+        // The stored rows don't hold together as a whole - not just an
+        // artifact of application order, since that was already ruled out
+        // above. Fall back to accepting rows one at a time, keeping
+        // whatever still validates and reverting whatever doesn't, so one
+        // bad or stale key can't take any other setting down with it.
+        for (key, value) in parsed {
             let previous = map.insert(key.clone(), value);
             let ok = serde_json::from_value::<Settings>(Value::Object(map.clone()))
                 .ok()
@@ -538,6 +562,43 @@ mod tests {
         settings.clear_on_exit.cookies = true;
         settings.save_all(&conn).unwrap();
         assert_eq!(Settings::load(&conn).unwrap(), settings);
+    }
+
+    #[test]
+    fn pac_mode_survives_a_reload_regardless_of_row_order() {
+        let conn = conn();
+        let settings = Settings {
+            proxy_mode: ProxyMode::Pac,
+            proxy_pac_url: "https://example.com/proxy.pac".into(),
+            ..Settings::default()
+        };
+        settings.save_all(&conn).unwrap();
+        // save_all writes "proxy_mode" and "proxy_pac_url" as separate
+        // rows; load() must not care that SQLite's WITHOUT ROWID table
+        // returns them in key order, with "proxy_mode" first - the
+        // coupling runs the other way (mode needs the URL already set).
+        assert_eq!(Settings::load(&conn).unwrap(), settings);
+    }
+
+    #[test]
+    fn a_single_bad_row_still_falls_back_to_default_without_the_rest() {
+        let conn = conn();
+        let settings = Settings {
+            theme: Theme::Light,
+            ..Settings::default()
+        };
+        settings.save_all(&conn).unwrap();
+        conn.execute(
+            "UPDATE settings SET value = ? WHERE key = 'show_bookmarks_bar'",
+            rusqlite::params![json!("not a bool").to_string()],
+        )
+        .unwrap();
+        let loaded = Settings::load(&conn).unwrap();
+        assert_eq!(loaded.theme, Theme::Light);
+        assert_eq!(
+            loaded.show_bookmarks_bar,
+            Settings::default().show_bookmarks_bar
+        );
     }
 
     #[test]

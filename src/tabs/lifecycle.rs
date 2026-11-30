@@ -31,8 +31,14 @@ pub struct LifecyclePolicy {
 pub struct TabActivity {
     pub is_active: bool,
     pub has_active_download: bool,
-    /// The tab captures camera/microphone/screen or holds an open connection
-    /// the user depends on (reported by the WebView layer when available).
+    /// Whether the tab captures camera/microphone/screen, or holds some
+    /// other open connection the user depends on - meant to be reported by
+    /// the WebView layer. As of this writing nothing sets this to `true`:
+    /// the one caller (`App::housekeeping`) always passes `false`, so a
+    /// sustained in-page transfer that is not a WebView2 download (a page's
+    /// own `fetch`/`XHR` upload, for instance) has no detector here at all.
+    /// `decide` cannot make a promise this field cannot keep; see the floor
+    /// below that stands in for one regardless.
     pub is_capturing: bool,
 }
 
@@ -75,19 +81,35 @@ pub fn decide(
     } else {
         policy.discard_minutes
     };
-    if discard_at > 0 && idle_ms >= minutes(discard_at) {
+    // A web page is never discarded straight from Live. Nothing here can
+    // see whether a page's own script is still mid-upload or otherwise
+    // depends on staying put (is_capturing above is never actually set),
+    // so every web tab is made to Sleep first - which does stop its
+    // scripts, per LifecycleAction::Sleep's own doc comment - before the
+    // WebView is ever destroyed outright. Internal pages have no script of
+    // their own to protect and keep the direct path, as before.
+    if (internal || tab.state == TabState::Sleeping)
+        && discard_at > 0
+        && idle_ms >= minutes(discard_at)
+    {
         // POST results and similar web pages cannot be recreated by a
         // reload, but the model cannot tell; discarding is still what every
         // mainstream browser does after long inactivity, and it is
         // user-configurable.
         return LifecycleAction::Discard;
     }
-    if !internal
-        && tab.state == TabState::Live
-        && policy.sleep_minutes > 0
-        && idle_ms >= minutes(policy.sleep_minutes)
-    {
-        return LifecycleAction::Sleep;
+    if !internal && tab.state == TabState::Live {
+        // Falls back to the discard timer itself when sleeping is turned
+        // off (or set looser than discard_minutes) - the floor above still
+        // needs *some* idle_ms to have passed before a web tab may Sleep.
+        let sleep_at = if policy.sleep_minutes > 0 {
+            policy.sleep_minutes
+        } else {
+            discard_at
+        };
+        if sleep_at > 0 && idle_ms >= minutes(sleep_at) {
+            return LifecycleAction::Sleep;
+        }
     }
     LifecycleAction::Keep
 }
@@ -131,9 +153,12 @@ mod tests {
             decide(POLICY, &live_tab(), idle(), 119 * MIN),
             LifecycleAction::Sleep
         );
+        // Still Live at the discard mark: it must Sleep (not Discard)
+        // first, however long it has been idle - see
+        // a_live_web_tab_is_never_discarded_without_sleeping_first.
         assert_eq!(
             decide(POLICY, &live_tab(), idle(), 120 * MIN),
-            LifecycleAction::Discard
+            LifecycleAction::Sleep
         );
         let mut sleeping = live_tab();
         sleeping.state = TabState::Sleeping;
@@ -144,6 +169,45 @@ mod tests {
         assert_eq!(
             decide(POLICY, &sleeping, idle(), 121 * MIN),
             LifecycleAction::Discard
+        );
+    }
+
+    #[test]
+    fn a_live_web_tab_is_never_discarded_without_sleeping_first() {
+        // Sleeping turned off entirely: a web tab must still Sleep - using
+        // the discard timer as its floor - before it can ever Discard.
+        let discard_only = LifecyclePolicy {
+            sleep_minutes: 0,
+            discard_minutes: 120,
+        };
+        assert_eq!(
+            decide(discard_only, &live_tab(), idle(), 119 * MIN),
+            LifecycleAction::Keep
+        );
+        assert_eq!(
+            decide(discard_only, &live_tab(), idle(), 120 * MIN),
+            LifecycleAction::Sleep
+        );
+        let mut sleeping = live_tab();
+        sleeping.state = TabState::Sleeping;
+        assert_eq!(
+            decide(discard_only, &sleeping, idle(), 120 * MIN),
+            LifecycleAction::Discard
+        );
+
+        // Sleep set looser than discard: same floor applies, using
+        // whichever of the two thresholds a Live tab reaches.
+        let backwards = LifecyclePolicy {
+            sleep_minutes: 120,
+            discard_minutes: 15,
+        };
+        assert_eq!(
+            decide(backwards, &live_tab(), idle(), 15 * MIN),
+            LifecycleAction::Keep
+        );
+        assert_eq!(
+            decide(backwards, &live_tab(), idle(), 120 * MIN),
+            LifecycleAction::Sleep
         );
     }
 
@@ -276,9 +340,12 @@ mod tests {
             decide(discard_only, &live_tab(), idle(), 29 * MIN),
             LifecycleAction::Keep
         );
+        // Discarding with sleeping turned off still Sleeps a Live tab
+        // first (see a_live_web_tab_is_never_discarded_without_sleeping_first);
+        // it never jumps straight to Discard.
         assert_eq!(
             decide(discard_only, &live_tab(), idle(), 30 * MIN),
-            LifecycleAction::Discard
+            LifecycleAction::Sleep
         );
     }
 
