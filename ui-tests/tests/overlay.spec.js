@@ -252,6 +252,20 @@ test("address-bar palette queries suggestions and navigates", async ({ page }) =
   expect(errors).toEqual([]);
 });
 
+test("Ctrl+Enter makes a single word a site's name, as in other browsers", async ({ page }) => {
+  const errors = await openPopup(page, "omnibox", { text: "" }, { "omnibox.query": { items: [], autocomplete: null } });
+  const input = page.locator(".palette-input");
+  await input.pressSequentially("youtube");
+  await page.keyboard.press("Control+Enter");
+  expect(await page.evaluate(() => window.__mock.last("nav.go"))).toEqual({ input: "www.youtube.com", disposition: "current", typed: true });
+  // Anything but a single word goes as it was typed.
+  await openPopup(page, "omnibox", { text: "" }, { "omnibox.query": { items: [], autocomplete: null } });
+  await page.locator(".palette-input").pressSequentially("rust book");
+  await page.keyboard.press("Control+Enter");
+  expect(await page.evaluate(() => window.__mock.last("nav.go"))).toEqual({ input: "rust book", disposition: "current", typed: true });
+  expect(errors).toEqual([]);
+});
+
 test("palette arrow keys pick a suggestion; tab suggestions switch tabs", async ({ page }) => {
   await openPopup(page, "omnibox", { text: "" });
   const input = page.locator(".palette-input");

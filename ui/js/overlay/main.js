@@ -1510,7 +1510,10 @@ const views = {
         // inline completion); other rows mean that row.
         if (selected > 0 && item) commit(item, event.altKey);
         else if (text) {
-          send("nav.go", { input: text, disposition: event.altKey ? "foreground" : "current", typed: true });
+          // Ctrl+Enter, as in other browsers: a single word is a site's name
+          // ("youtube" -> www.youtube.com).
+          const input = event.ctrlKey && /^[\p{L}\p{N}-]+$/u.test(text) ? `www.${text}.com` : text;
+          send("nav.go", { input, disposition: event.altKey ? "foreground" : "current", typed: true });
           close();
         }
       } else if (event.key === "Escape") {
