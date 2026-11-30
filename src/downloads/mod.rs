@@ -249,9 +249,6 @@ fn row_to_download(row: &rusqlite::Row<'_>) -> rusqlite::Result<Download> {
 const COLUMNS: &str =
     "id, url, path, mime, total_bytes, received_bytes, state, error, started_at, ended_at";
 
-/// Records a new download and returns its id. `private`: it was started in
-/// a private window, and the record goes when those windows do
-/// ([`forget_private`]).
 /// The largest number a download was recorded under (0: none).
 pub fn max_id(conn: &Connection) -> Result<i64> {
     Ok(
@@ -289,6 +286,9 @@ pub fn insert_with_id(
     Ok(())
 }
 
+/// Records a new download and returns its id. `private`: it was started in
+/// a private window, and the record goes when those windows do
+/// ([`forget_private`]).
 pub fn insert(
     conn: &Connection,
     url: &str,
