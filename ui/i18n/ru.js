@@ -335,6 +335,7 @@ export default {
   "infobar.translate_unknown": "Страница на другом языке. Перевести на {to_lang}?",
   "infobar.translate_do": "Перевести",
   "infobar.translate_never": "Никогда не переводить: {from_lang}",
+  "infobar.translating": "Страница переводится…",
   "infobar.translated": "Страница переведена Google Переводчиком.",
   "infobar.translate_original": "Показать оригинал",
   "infobar.runtime_updated": "Движок браузера обновлён. Перезапустите Velocity, чтобы завершить обновление.",

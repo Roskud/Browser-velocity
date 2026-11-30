@@ -333,6 +333,7 @@ export default {
   "infobar.translate_unknown": "This page is in another language. Translate it into {to_lang}?",
   "infobar.translate_do": "Translate",
   "infobar.translate_never": "Never translate {from_lang}",
+  "infobar.translating": "Translating the page…",
   "infobar.translated": "This page was translated by Google Translate.",
   "infobar.translate_original": "Show original",
   "infobar.runtime_updated": "The browser engine was updated. Restart Velocity to finish.",

@@ -153,11 +153,19 @@ pub fn offer(page: &PageText, user: &str) -> Option<Offer> {
 /// Collects the page's own translatable text, each run tagged (so the
 /// answer that comes back for it can be put back exactly where it came
 /// from) and cached (so going back to the original needs no second trip to
-/// the page, let alone the network). Skips `<script>`, `<style>`, editable
-/// text, and anything marked `translate="no"` - the same opt-out real
-/// Chromium's own translator honours. At most `MAX` runs: a page with more
-/// has the rest left as it is, rather than one request growing without
-/// bound.
+/// the page, let alone the network). Answers the JSON array of the
+/// *distinct* texts to translate, each trimmed of the space around it.
+///
+/// - Skips `<script>`, `<style>`, form fields, editable text, code
+///   (`<code>`, `<pre>`, `<kbd>`, `<samp>`, `<var>`), and anything marked
+///   `translate="no"` or with the class `notranslate` - the opt-outs real
+///   Chromium's own translator honours.
+/// - Skips runs without a single letter (numbers, prices, punctuation,
+///   symbols): nothing to translate, and every one would cost a request.
+/// - The same text met again (a menu entry, a button repeated on every
+///   card) is sent once and put back everywhere it stood.
+/// - At most `MAX` distinct texts: a page with more has the rest left as it
+///   is, rather than the requests growing without bound.
 ///
 /// Follows an open shadow root the same way it follows the light DOM - a
 /// `TreeWalker` on its own stops at the shadow boundary, so a page built
@@ -166,13 +174,17 @@ pub fn offer(page: &PageText, user: &str) -> Option<Offer> {
 /// shadow root is not followed: `element.shadowRoot` reads `null` for one,
 /// by the same design that keeps it from any other outside script.
 pub const COLLECT_SCRIPT: &str = r#"(() => {
-  const SKIP = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEXTAREA', 'INPUT', 'SELECT', 'TITLE']);
-  const MAX = 400;
+  const SKIP = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEXTAREA', 'INPUT', 'SELECT', 'OPTION', 'TITLE',
+    'CODE', 'PRE', 'KBD', 'SAMP', 'VAR']);
+  const MAX = 2500;
+  const LETTER = /\p{L}/u;
   window.__velocityTranslate = [];
   const texts = [];
+  const index = new Map();
   const isBad = (el) => {
     for (; el; el = el.parentElement) {
-      if (SKIP.has(el.tagName) || el.isContentEditable || el.getAttribute('translate') === 'no') {
+      if (SKIP.has(el.tagName) || el.isContentEditable || el.getAttribute('translate') === 'no' ||
+          (el.classList && el.classList.contains('notranslate'))) {
         return true;
       }
     }
@@ -181,35 +193,48 @@ pub const COLLECT_SCRIPT: &str = r#"(() => {
   const collect = (root) => {
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
     let node;
-    while ((node = walker.nextNode()) && texts.length < MAX) {
+    while ((node = walker.nextNode())) {
       if (node.nodeType === Node.ELEMENT_NODE) {
         if (node.shadowRoot && !isBad(node)) collect(node.shadowRoot);
         continue;
       }
-      const text = node.nodeValue;
-      if (!text || !text.trim()) continue;
+      const original = node.nodeValue;
+      const text = original ? original.trim() : '';
+      if (!text || !LETTER.test(text)) continue;
       if (isBad(node.parentElement)) continue;
-      window.__velocityTranslate.push({ node, original: text });
-      texts.push(text);
+      let at = index.get(text);
+      if (at === undefined) {
+        if (texts.length >= MAX) continue;
+        at = texts.length;
+        index.set(text, at);
+        texts.push(text);
+      }
+      window.__velocityTranslate.push({ node, original, at });
     }
   };
   collect(document.body || document.documentElement);
   return JSON.stringify(texts);
 })()"#;
 
-/// Replaces each text [`COLLECT_SCRIPT`] found, in the same order, with its
-/// translation - built fresh for each answer (`{json}` is the JSON array
-/// of translated strings, one per collected run; a safe literal, never
-/// page content, since it comes only from this module's own parsing of the
-/// translator's answer).
-pub fn apply_script(translations: &[String]) -> String {
+/// Puts each translation [`COLLECT_SCRIPT`] asked for back everywhere its
+/// text stood, with the space that was around it there (`"Hello "` before a
+/// link stays apart from it: `"Привет "`) - built fresh for each answer
+/// (`{json}` is the JSON array of translated strings, one per distinct
+/// text; a safe literal, never page content, since it comes only from this
+/// module's own parsing of the translator's answer). A text not translated
+/// (yet) is `null` there and is left as it is.
+pub fn apply_script(translations: &[Option<String>]) -> String {
     let json = serde_json::to_string(translations).unwrap_or_else(|_| "[]".into());
     format!(
         r#"(() => {{
   const translations = {json};
   const entries = window.__velocityTranslate || [];
-  for (let i = 0; i < entries.length && i < translations.length; i++) {{
-    if (entries[i].node.isConnected) entries[i].node.nodeValue = translations[i];
+  for (const entry of entries) {{
+    const translated = translations[entry.at];
+    if (typeof translated !== 'string' || !entry.node.isConnected) continue;
+    const lead = entry.original.match(/^\s*/)[0];
+    const trail = entry.original.slice(lead.length).match(/\s*$/)[0];
+    entry.node.nodeValue = lead + translated + trail;
   }}
 }})()"#
     )
@@ -531,7 +556,11 @@ mod tests {
 
     #[test]
     fn the_apply_script_embeds_translations_as_a_safe_json_literal() {
-        let translations = vec!["</script>".to_string(), "say \"hi\"\\n".to_string()];
+        let translations = vec![
+            Some("</script>".to_string()),
+            None,
+            Some("say \"hi\"\\n".to_string()),
+        ];
         let script = apply_script(&translations);
         let expected_json = serde_json::to_string(&translations).unwrap();
         assert!(

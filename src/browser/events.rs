@@ -1426,8 +1426,19 @@ impl BrowserWindow {
             self.toast("info", "toast.translate_unavailable", json!({}));
             return;
         };
+        // Said at once: a long page takes a few seconds.
+        let tag = format!("translate:{id}");
+        self.remove_infobars_tagged(&tag);
+        self.add_tab_infobar(
+            id,
+            "info",
+            &tag,
+            "infobar.translating",
+            json!({}),
+            Vec::new(),
+        );
         let batches = crate::translate::batches(&texts);
-        let accumulated = texts.clone();
+        let accumulated = vec![None; texts.len()];
         let job = TranslateJob {
             url: url.to_string(),
             texts: Arc::new(texts),
@@ -1450,7 +1461,7 @@ impl BrowserWindow {
         id: TabId,
         job: &TranslateJob,
         batch_index: usize,
-        accumulated: Vec<String>,
+        accumulated: Vec<Option<String>>,
         translated_batches: usize,
     ) {
         if !translate_job_is_current(self.strip.get(id).map(|tab| tab.url.as_str()), &job.url) {
@@ -1470,9 +1481,7 @@ impl BrowserWindow {
                 self.offer_translation(core, id);
                 return;
             }
-            if let Some(view) = self.views.get(&id) {
-                view.eval(&crate::translate::apply_script(&accumulated));
-            }
+            // Each batch was put into the page as it came (see below).
             if translated_batches < job.batches.len() {
                 self.toast("info", "toast.translate_partial", json!({}));
             }
@@ -1528,11 +1537,31 @@ impl BrowserWindow {
                     events.send_event(crate::app::shell::UserEvent::Task(Box::new(move |app| {
                         let mut accumulated = accumulated;
                         let mut translated_batches = translated_batches;
+                        let mut arrived = false;
                         if let Some(translated) = translated {
-                            accumulated[range.clone()].clone_from_slice(&translated);
+                            for (slot, text) in
+                                accumulated[range.clone()].iter_mut().zip(translated)
+                            {
+                                *slot = Some(text);
+                            }
                             translated_batches += 1;
+                            arrived = true;
                         }
                         if let Some(win) = app.windows.get_mut(&window) {
+                            // The page changes as the translation comes in, a
+                            // part at a time, not all at once at the end: a
+                            // long page shows its first screens translated
+                            // while the rest is still asked for.
+                            if arrived
+                                && translate_job_is_current(
+                                    win.strip.get(id).map(|tab| tab.url.as_str()),
+                                    &job.url,
+                                )
+                            {
+                                if let Some(view) = win.views.get(&id) {
+                                    view.eval(&crate::translate::apply_script(&accumulated));
+                                }
+                            }
                             win.translate_next_batch(
                                 &mut app.core,
                                 id,
