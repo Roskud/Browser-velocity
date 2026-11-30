@@ -17,11 +17,12 @@ use crate::{
 };
 
 /// How names are resolved for the default route, as a code the UI explains.
-fn dns_path(core: &Core) -> &'static str {
-    match core.settings.proxy_mode {
-        ProxyMode::Fixed | ProxyMode::Rotation if core.proxy.default_gateway_port().is_some() => {
-            "proxy"
-        }
+/// `has_gateway`, not `core: &Core`: whether the gateway of the default
+/// route is already up (`core.proxy.default_gateway_port().is_some()`),
+/// its only other reading of `core` - so this can be tested on its own.
+fn dns_path(proxy_mode: ProxyMode, has_gateway: bool) -> &'static str {
+    match proxy_mode {
+        ProxyMode::Fixed | ProxyMode::Rotation if has_gateway => "proxy",
         ProxyMode::Fixed | ProxyMode::Rotation => "pending_restart",
         ProxyMode::Pac => "pac",
         ProxyMode::System => "system",
@@ -124,7 +125,10 @@ pub fn handle(
                     // script, where the switch cannot be enforced.
                     "kill_switch": core.settings.proxy_kill_switch
                         && core.settings.proxy_mode.is_proxied(),
-                    "dns": dns_path(core),
+                    "dns": dns_path(
+                        core.settings.proxy_mode,
+                        core.proxy.default_gateway_port().is_some()
+                    ),
                     "gateway": core.proxy.default_gateway_port().is_some(),
                 },
                 "private": win.private,
@@ -370,8 +374,23 @@ pub fn handle(
 
 #[cfg(test)]
 mod tests {
-    use super::{switch_site_protection, valid_host};
-    use crate::privacy::FilterShared;
+    use super::{dns_path, switch_site_protection, valid_host};
+    use crate::{privacy::FilterShared, proxy::config::ProxyMode};
+
+    #[test]
+    fn dns_path_follows_the_route_names_use_match() {
+        // A fixed or rotating proxy: through it once its gateway is up,
+        // otherwise still pending the restart that will bring it up.
+        assert_eq!(dns_path(ProxyMode::Fixed, true), "proxy");
+        assert_eq!(dns_path(ProxyMode::Fixed, false), "pending_restart");
+        assert_eq!(dns_path(ProxyMode::Rotation, true), "proxy");
+        assert_eq!(dns_path(ProxyMode::Rotation, false), "pending_restart");
+        // The other modes don't depend on the gateway at all.
+        assert_eq!(dns_path(ProxyMode::Pac, false), "pac");
+        assert_eq!(dns_path(ProxyMode::Pac, true), "pac");
+        assert_eq!(dns_path(ProxyMode::System, false), "system");
+        assert_eq!(dns_path(ProxyMode::Direct, false), "local");
+    }
 
     #[test]
     fn a_site_to_switch_is_named_as_the_address_bar_has_it() {

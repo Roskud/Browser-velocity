@@ -152,7 +152,11 @@ fn script_of(c: char) -> Option<Script> {
         return None;
     }
     Some(match c as u32 {
-        0x41..=0x5A | 0x61..=0x7A | 0xC0..=0x24F => Script::Latin,
+        // Latin-1 Supplement and Extended-A/B/Additional: every codepoint
+        // here is a visibly-marked letter (Vietnamese's precomposed
+        // vowel+tone-mark letters among them, U+1E00-U+1EFF), the same
+        // kind the eye already catches for "münchen.de"/"bucurești.ro".
+        0x41..=0x5A | 0x61..=0x7A | 0xC0..=0x24F | 0x1E00..=0x1EFF => Script::Latin,
         0x370..=0x3FF | 0x1F00..=0x1FFF => Script::Greek,
         0x400..=0x52F => Script::Cyrillic,
         0x590..=0x5FF => Script::Hebrew,
@@ -639,6 +643,10 @@ mod tests {
         assert_eq!(display_host(&german), "münchen.de");
         let romanian = idna::domain_to_ascii("bucurești.ro").unwrap();
         assert_eq!(display_host(&romanian), "bucurești.ro");
+        // Vietnamese's precomposed vowel+tone-mark letters (Latin Extended
+        // Additional, U+1E00-U+1EFF) are visibly marked the same way.
+        let vietnamese = idna::domain_to_ascii("việtnam.vn").unwrap();
+        assert_eq!(display_host(&vietnamese), "việtnam.vn");
         assert_eq!(display_host("xn--e1afmkfd.xn--p1ai"), "пример.рф");
         // Icelandic letters are at home under Iceland's own domain.
         let icelandic = idna::domain_to_ascii("þjóð.is").unwrap();
