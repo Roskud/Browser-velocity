@@ -875,12 +875,13 @@ impl BrowserWindow {
         // replaces its own content without a fresh navigation.
         open.view.eval(FILE_CLICK_SCRIPT);
         let generation = open.sizing.ask(Instant::now());
+        let view = open.view.id;
         let window = self.window.id();
         let events = core.events.clone();
         let asked = open.view.eval_with_result(MEASURE_SCRIPT, move |answer| {
             let _ = events.send_event(UserEvent::Task(Box::new(move |app| {
                 if let Some(win) = app.windows.get_mut(&window) {
-                    win.extension_popup_measured(&app.core, generation, &answer);
+                    win.extension_popup_measured(&app.core, view, generation, &answer);
                 }
             })));
         });
@@ -891,11 +892,25 @@ impl BrowserWindow {
 
     /// The page of the extension's window said how large it is: the window
     /// takes that size (within limits), under its button, and is shown.
-    pub(crate) fn extension_popup_measured(&mut self, core: &Core, generation: u64, answer: &str) {
+    pub(crate) fn extension_popup_measured(
+        &mut self,
+        core: &Core,
+        view: ViewId,
+        generation: u64,
+        answer: &str,
+    ) {
         let window = logical_size(&self.window);
         let Some(open) = self.extension_popup.as_mut() else {
             return;
         };
+        // Not necessarily still the window this was asked for at all: it
+        // may have closed and a different popup - another click of the
+        // same button, or of a different extension's - opened since, with
+        // a generation of its own that this stale answer's could collide
+        // with by coincidence.
+        if open.view.id != view {
+            return;
+        }
         match open
             .sizing
             .answered(generation, answer, window, Instant::now())
