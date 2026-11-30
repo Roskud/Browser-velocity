@@ -13,11 +13,35 @@ use crate::{
     browser::window::BrowserWindow,
     downloads::{self, OpenDecision},
     history,
-    navigation::SearchEngine,
+    navigation::{InternalPage, SearchEngine},
+    security::Principal,
     settings::{Settings, RESTART_KEYS},
     storage::now_ms,
     ui::ipc::{args, CmdError, CmdResult},
 };
+
+/// Whether `principal` may set `key` through `settings.set`. The capability
+/// table lets the Proxy and Privacy pages call the command at all (each
+/// owns a few settings of its own), but that is not the same as owning
+/// every setting there is: a page may set only its own, the same way
+/// `settings.reset` already keeps its hands off proxy_ keys for a reason
+/// of its own. The Settings page, which the rest of this file's "reset
+/// everything but proxy_" logic already treats as the owner of the whole
+/// list, may set anything.
+fn may_set_setting(principal: Principal, key: &str) -> bool {
+    match principal {
+        Principal::Page(InternalPage::Settings) => true,
+        Principal::Page(InternalPage::Proxy) => key.starts_with("proxy_"),
+        Principal::Page(InternalPage::Privacy) => matches!(
+            key,
+            "adblock_enabled"
+                | "tracking_prevention"
+                | "webrtc_policy"
+                | "block_notification_requests"
+        ),
+        _ => false,
+    }
+}
 
 macro_rules! parse {
     ($raw:expr) => {
@@ -180,7 +204,7 @@ fn range_start(range: &str) -> Option<i64> {
 pub fn handle(
     win: &mut BrowserWindow,
     core: &mut Core,
-    _caller: &Caller,
+    caller: &Caller,
     command: &str,
     raw: &Value,
     responder: Responder,
@@ -195,6 +219,9 @@ pub fn handle(
                 value: Value,
             }
             let set: Set = parse!(raw);
+            if !may_set_setting(caller.principal, &set.key) {
+                return Some(Err(CmdError::forbidden()));
+            }
             Some(
                 set_setting(win, core, &set.key, set.value)
                     .map(|restart| json!({ "restart_required": restart })),
@@ -742,5 +769,70 @@ mod download_tests {
         std::fs::remove_file(dir.path().join("report.pdf")).unwrap();
         assert_eq!(code(report, false, false), "file_missing");
         assert_eq!(code(report, false, true), "file_missing");
+    }
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::may_set_setting;
+    use crate::{navigation::InternalPage, security::Principal};
+
+    #[test]
+    fn the_settings_page_may_set_anything() {
+        let settings = Principal::Page(InternalPage::Settings);
+        for key in ["homepage", "proxy_kill_switch", "webrtc_policy", "made_up"] {
+            assert!(may_set_setting(settings, key), "{key}");
+        }
+    }
+
+    #[test]
+    fn the_proxy_page_may_set_only_its_own_proxy_prefixed_keys() {
+        let proxy = Principal::Page(InternalPage::Proxy);
+        for key in [
+            "proxy_kill_switch",
+            "proxy_rotation",
+            "proxy_engine",
+            "proxy_pac_url",
+        ] {
+            assert!(may_set_setting(proxy, key), "{key}");
+        }
+        // Not its own: the exact settings the hard rules protect, which
+        // have nothing to do with the Proxy page's own job.
+        for key in ["webrtc_policy", "tracking_prevention", "homepage"] {
+            assert!(!may_set_setting(proxy, key), "{key}");
+        }
+    }
+
+    #[test]
+    fn the_privacy_page_may_set_only_its_own_named_keys() {
+        let privacy = Principal::Page(InternalPage::Privacy);
+        for key in [
+            "adblock_enabled",
+            "tracking_prevention",
+            "webrtc_policy",
+            "block_notification_requests",
+        ] {
+            assert!(may_set_setting(privacy, key), "{key}");
+        }
+        // Not its own: a proxy setting the hard rules protect, which has
+        // nothing to do with the Privacy page's own job.
+        for key in ["proxy_kill_switch", "proxy_mode", "homepage"] {
+            assert!(!may_set_setting(privacy, key), "{key}");
+        }
+    }
+
+    #[test]
+    fn no_other_principal_may_set_any_setting_at_all() {
+        for principal in [
+            Principal::Chrome,
+            Principal::Overlay,
+            Principal::Page(InternalPage::NewTab),
+            Principal::Page(InternalPage::About),
+            Principal::Web,
+        ] {
+            for key in ["homepage", "proxy_kill_switch", "webrtc_policy"] {
+                assert!(!may_set_setting(principal, key), "{principal:?} / {key}");
+            }
+        }
     }
 }

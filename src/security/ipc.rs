@@ -143,6 +143,11 @@ const CAPABILITIES: &[(&str, &[Who])] = &[
             Who::Page(P::Performance),
         ],
     ),
+    // Proxy and Privacy may call this for the few settings of their own
+    // (proxy_* for Proxy; adblock_enabled/tracking_prevention/
+    // webrtc_policy/block_notification_requests for Privacy) - handlers
+    // ::data::may_set_setting enforces that narrower, per-key ownership,
+    // this table alone does not.
     (
         "settings.set",
         &[
