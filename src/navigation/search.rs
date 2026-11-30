@@ -102,6 +102,18 @@ impl SearchEngine {
             .expect("default search engine exists")
     }
 
+    /// The engine's name in text the browser writes itself in `language`
+    /// (the page's context menu). A built-in engine is named as the
+    /// interface's dictionaries name it (`set.search.name.<id>`, «Яндекс»),
+    /// so that the settings, the address bar and the menus agree; any other
+    /// keeps its own name, a custom one the host of its address.
+    pub fn name_in(&self, language: &str) -> String {
+        match (self.id.as_str(), language) {
+            ("yandex", "ru") => "Яндекс".into(),
+            _ => self.name.clone(),
+        }
+    }
+
     /// URL of the results page for `query`.
     pub fn search_url(&self, query: &str) -> String {
         let encoded: String = url::form_urlencoded::byte_serialize(query.as_bytes()).collect();
@@ -151,5 +163,36 @@ mod tests {
         );
         settings.search_engine = "does-not-exist".into();
         assert_eq!(SearchEngine::from_settings(&settings).id, "duckduckgo");
+    }
+
+    /// The names of ui/i18n/*.js (`set.search.name.*`): one name per engine
+    /// in each language.
+    #[test]
+    fn an_engine_is_named_as_the_interface_names_it() {
+        let yandex = SearchEngine::builtin("yandex").unwrap();
+        assert_eq!(yandex.name_in("ru"), "Яндекс");
+        assert_eq!(yandex.name_in("en"), "Yandex");
+        for id in BUILTIN_ENGINES.iter().filter(|id| **id != "yandex") {
+            let engine = SearchEngine::builtin(id).unwrap();
+            assert_eq!(engine.name_in("ru"), engine.name, "{id}");
+        }
+        let settings = Settings {
+            custom_search_url: "https://search.example/?query=%s".into(),
+            search_engine: "custom".into(),
+            ..Settings::default()
+        };
+        assert_eq!(
+            SearchEngine::from_settings(&settings).name_in("ru"),
+            "search.example"
+        );
+        // The dictionaries say the same.
+        for (file, name) in [("ru", "Яндекс"), ("en", "Yandex")] {
+            let path = format!("{}/ui/i18n/{file}.js", env!("CARGO_MANIFEST_DIR"));
+            let dictionary = std::fs::read_to_string(path).unwrap();
+            assert!(
+                dictionary.contains(&format!("\"set.search.name.yandex\": \"{name}\"")),
+                "{file}"
+            );
+        }
     }
 }

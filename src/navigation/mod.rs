@@ -166,17 +166,45 @@ fn script_of(c: char) -> Option<Script> {
     })
 }
 
+/// Latin letters drawn like another, plain letter of the alphabet. A name in
+/// which one stands for its ASCII twin (`faceƅook.com`, `ǀinkedin.com`,
+/// `lınkedin.com`) is all in one script, so nothing but the letter itself
+/// could give it away. Letters whose mark the eye sees (ü, é, ș) are not
+/// among them. (The names have been lower-cased by now: only lower case.)
+fn imitates_plain_letter(c: char) -> bool {
+    matches!(
+        c as u32,
+        // ı (dotless i) and ĸ (kra); ħ, ŋ and ŧ, whose stroke or tail reads
+        // as part of h, n and t.
+        0x127 | 0x131 | 0x138 | 0x14B | 0x167
+        // Latin Extended-B: letters with hooks, tails and bars (ƅ ƒ ƙ ƚ ƭ ȵ
+        // ȷ ...) and the click letters ǀ ǁ ǂ ǃ. Only Romanian's letters with
+        // a comma below (ș, ț) are kept.
+        | 0x180..=0x217 | 0x21C..=0x24F
+    )
+}
+
+/// Icelandic ð and þ, read as d and p (or b) anywhere but in Icelandic
+/// names, as Edge decides too.
+fn is_icelandic_letter(c: char) -> bool {
+    matches!(c, 'ð' | 'þ')
+}
+
 /// Decides how a (punycode/ASCII) host is shown to the user.
 ///
 /// Internationalized names are only shown in Unicode when doing so cannot be
 /// used to imitate another site:
 /// * every label uses a single script (Han + Kana may mix, as in Japanese),
-/// * no characters outside the scripts we can classify, and
+/// * no characters outside the scripts we can classify,
+/// * no Latin letter drawn like a plain one ([`imitates_plain_letter`]; ð
+///   and þ only under `.is`), and
 /// * a label made of Latin-lookalike scripts (Cyrillic, Greek) is only shown
 ///   in Unicode when the top-level domain itself is in that script
 ///   (`пример.рф` yes, `аррӏе.com` no).
 ///
-/// Everything else stays in its unambiguous punycode form.
+/// Everything else stays in its unambiguous punycode form. Every place that
+/// names a site to the user - the address bar, a permission or pop-up bar -
+/// names it through here, so all of them say the same.
 pub fn display_host(ascii_host: &str) -> String {
     if !ascii_host.contains("xn--") {
         return ascii_host.to_string();
@@ -190,9 +218,13 @@ pub fn display_host(ascii_host: &str) -> String {
         return ascii_host.to_string();
     };
     let tld_script = tld.chars().find_map(script_of);
+    let icelandic = *tld == "is";
     for label in &labels {
         let mut seen: Option<Script> = None;
         for c in label.chars() {
+            if imitates_plain_letter(c) || (is_icelandic_letter(c) && !icelandic) {
+                return ascii_host.to_string();
+            }
             let Some(script) = script_of(c) else { continue };
             if script == Script::Other {
                 return ascii_host.to_string();
@@ -576,6 +608,43 @@ mod tests {
         assert_eq!(display_host("example.com"), "example.com");
     }
 
+    /// Latin letters drawn like a plain letter of the alphabet. A name made of
+    /// ASCII letters and one of them is all one script, so only the letter
+    /// itself can give it away: such names stay in their punycode form.
+    #[test]
+    fn latin_letters_that_imitate_plain_ones_stay_in_punycode() {
+        for (host, imitated) in [
+            ("xn--faceook-1yb.com", "faceƅook.com"),   // U+0185 for b
+            ("xn--inkedin-fdc.com", "ǀinkedin.com"),   // U+01C0 for l
+            ("xn--lnkedin-rfb.com", "lınkedin.com"),   // U+0131 for i
+            ("xn--paypa-9tb.com", "paypaǀ.com"),       // U+01C0 for l
+            ("xn--aspersky-lmb.com", "ĸaspersky.com"), // U+0138 for k
+            ("xn--ava-gpb.com", "ȷava.com"),           // U+0237 for j
+            ("xn--acebook-w1b.com", "ƒacebook.com"),   // U+0192 for f
+            ("xn--witter-hlb.com", "ŧwitter.com"),     // U+0167 for t
+            ("xn--otmail-o7a.com", "ħotmail.com"),     // U+0127 for h
+            ("xn--etflix-vfb.com", "ŋetflix.com"),     // U+014B for n
+            ("xn--aypal-vva.com", "þaypal.com"),       // U+00FE for p
+            ("xn--ropbox-owa.com", "ðropbox.com"),     // U+00F0 for d
+        ] {
+            assert_eq!(idna::domain_to_unicode(host).0, imitated, "{host}");
+            assert_eq!(display_host(host), host, "{imitated}");
+            assert_eq!(
+                display_host(&format!("login.{host}")),
+                format!("login.{host}")
+            );
+        }
+        // Letters with a mark the eye sees are shown as they are written.
+        let german = idna::domain_to_ascii("münchen.de").unwrap();
+        assert_eq!(display_host(&german), "münchen.de");
+        let romanian = idna::domain_to_ascii("bucurești.ro").unwrap();
+        assert_eq!(display_host(&romanian), "bucurești.ro");
+        assert_eq!(display_host("xn--e1afmkfd.xn--p1ai"), "пример.рф");
+        // Icelandic letters are at home under Iceland's own domain.
+        let icelandic = idna::domain_to_ascii("þjóð.is").unwrap();
+        assert_eq!(display_host(&icelandic), "þjóð.is");
+    }
+
     #[test]
     fn display_url_applies_idn_policy() {
         let d = display_url("https://xn--80ak6aa92e.com/login");
@@ -597,6 +666,26 @@ mod tests {
         );
         assert_eq!(display_site("about:blank"), "");
         assert_eq!(display_site(""), "");
+        // A name that imitates another site's is named as the address bar
+        // shows it: in punycode, there and here alike.
+        for origin in [
+            "https://xn--faceook-1yb.com",
+            "https://xn--inkedin-fdc.com",
+            "https://xn--lnkedin-rfb.com",
+            "https://xn--paypa-9tb.com",
+            "https://xn--aspersky-lmb.com:8443",
+            "https://xn--80ak6aa92e.com",
+            "https://xn--e1afmkfd.xn--p1ai",
+            "https://xn--mnchen-3ya.de",
+        ] {
+            let bar = display_url(&format!("{origin}/"));
+            assert_eq!(display_site(origin), emphasized(&bar), "{origin}");
+        }
+        assert_eq!(
+            display_site("https://xn--faceook-1yb.com/login"),
+            "xn--faceook-1yb.com"
+        );
+        assert_eq!(display_site("https://xn--mnchen-3ya.de"), "münchen.de");
     }
 
     #[test]

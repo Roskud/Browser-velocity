@@ -360,4 +360,30 @@ mod tests {
         };
         assert_eq!(permission_answer(&broken, "allow"), None);
     }
+
+    /// A site whose name imitates another's ("faceƅook.com", with U+0185 for
+    /// the b) is named in the form the address bar shows it in: punycode.
+    /// The bar is the only question asked before the camera is given.
+    #[test]
+    fn a_name_that_imitates_another_site_is_shown_in_punycode() {
+        let mut bars = Infobars::default();
+        for (tab, origin) in [
+            (1, "https://xn--faceook-1yb.com"),
+            (2, "https://xn--inkedin-fdc.com"),
+            (3, "https://xn--lnkedin-rfb.com"),
+            (4, "https://xn--paypa-9tb.com"),
+        ] {
+            assert!(bars.ask_permission(tab, 1, origin, "camera"));
+            bars.note_blocked_popup(tab, &format!("{origin}/watch"), 1);
+            let host = origin.trim_start_matches("https://");
+            let named: Vec<&Value> = bars
+                .iter()
+                .filter(|bar| bar.tab == Some(tab))
+                .map(|bar| &bar.params["site"])
+                .collect();
+            assert_eq!(named, [host, host], "{origin}");
+            let address_bar = crate::navigation::display_url(&format!("{origin}/watch")).short;
+            assert_eq!(address_bar, format!("{host}/watch"));
+        }
+    }
 }

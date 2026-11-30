@@ -6,10 +6,29 @@ const { installMockHost, collectErrors, defaults, extensionList } = require("../
 
 const clone = (value) => JSON.parse(JSON.stringify(value));
 
-async function open(page, overrides = {}, { lang = "ru", section = "" } = {}) {
+/**
+ * Opens the settings with the mock host. `delays` holds the answer to a
+ * command back for so many milliseconds (a busy window thread); a delay of
+ * -1 never answers.
+ */
+async function open(page, overrides = {}, { lang = "ru", section = "", delays = {} } = {}) {
   const errors = collectErrors(page);
   const init = { ...defaults["page.init"], section };
   await installMockHost(page, { "page.init": init, "settings.set": { restart_required: false }, ...overrides });
+  if (Object.keys(delays).length) {
+    await page.addInitScript((delays) => {
+      const original = window.ipc.postMessage.bind(window.ipc);
+      window.ipc.postMessage = (text) => {
+        const wait = delays[JSON.parse(text).cmd] || 0;
+        if (wait < 0) {
+          const message = JSON.parse(text);
+          window.__mock.token = message.t;
+          window.__mock.calls.push({ cmd: message.cmd, args: message.args });
+        } else if (wait) setTimeout(() => original(text), wait);
+        else original(text);
+      };
+    }, delays);
+  }
   await page.goto(`/pages/settings.html?theme=dark&lang=${lang}`);
   await expect.poll(() => page.evaluate(() => window.__mock.count("settings.get"))).toBeGreaterThan(0);
   await expect(page.locator(".page-header h1")).not.toBeEmpty();
@@ -160,6 +179,45 @@ test.describe("section addresses", () => {
     await expect(page.locator('[data-action="search"]')).toHaveValue("");
     expect(errors).toEqual([]);
   });
+
+  // The entry of the tab's history is what the page writes. The navigation
+  // policy lets a step through the history return only to a document the
+  // browser itself opened in the tab; what follows "#" may differ
+  // (src/security/attribution.rs). So the page changes nothing else.
+  test("the page writes nothing but its section after #, and Back comes back to it", async ({ page }) => {
+    const errors = await open(page);
+    // The address the browser opened.
+    const opened = await page.evaluate(() => location.href);
+    const entries = await page.evaluate(() => history.length);
+    const written = [];
+    for (const id of ["privacy", "downloads", "about", "general", "tabs"]) {
+      await nav(page, id).click();
+      await expect(page.locator(".page-header h1")).toHaveText(id === "about" ? "О браузере Velocity" : NAV[id]);
+      written.push(await page.evaluate(() => location.href));
+    }
+    expect(written).toEqual([`${opened}#privacy`, `${opened}#downloads`, `${opened}#about`, opened, `${opened}#tabs`]);
+    expect(await page.evaluate(() => history.length)).toBe(entries);
+
+    // A row of the section opens another page in the tab; Back returns to
+    // the section, Forward to that page again. (The host tells a page that
+    // is loaded the section from the tab's address, velocity://settings/
+    // privacy for this one: page.init answers as it would.)
+    await page.addInitScript(() => {
+      const section = location.hash.slice(1);
+      if (window.__mock) window.__mock.fixtures["page.init"] = { ...window.__mock.fixtures["page.init"], section };
+    });
+    await nav(page, "privacy").click();
+    await page.goto("/pages/proxy.html?theme=dark&lang=ru");
+    await page.goBack();
+    expect(page.url()).toBe(`${opened}#privacy`);
+    await expect(page.locator(".page-header h1")).toHaveText("Конфиденциальность");
+    await expect(nav(page, "privacy")).toHaveClass(/active/);
+    await page.goForward();
+    expect(page.url()).toMatch(/\/pages\/proxy\.html/);
+    await page.goBack();
+    expect(page.url()).toBe(`${opened}#privacy`);
+    expect(errors).toEqual([]);
+  });
 });
 
 test.describe("fields keep what was typed", () => {
@@ -197,6 +255,53 @@ test.describe("fields keep what was typed", () => {
     expect(errors).toEqual([]);
   });
 
+  test("text a redraw carried into the field is saved when the field is left", async ({ page }) => {
+    const errors = await open(page);
+    const field = page.locator('[data-field="homepage"]');
+    await field.fill("https://half.example/page");
+    // A change made elsewhere (the theme, another window) draws the page
+    // anew: the field typed in is replaced by a new one.
+    await field.evaluate((node) => (node.__typedIn = true));
+    await page.evaluate(() => window.__mock.emit("settings.changed", {}));
+    await expect.poll(() => field.evaluate((node) => !node.__typedIn)).toBe(true);
+    await expect(field).toBeFocused();
+    await expect(field).toHaveValue("https://half.example/page");
+    await page.keyboard.press("Tab");
+    await expect.poll(() => last(page, "settings.set")).toEqual({ key: "homepage", value: "https://half.example/page" });
+    expect(await count(page, "settings.set")).toBe(1);
+    // Left again unchanged: nothing more is asked.
+    await field.focus();
+    await page.keyboard.press("Tab");
+    await page.waitForTimeout(100);
+    expect(await count(page, "settings.set")).toBe(1);
+    expect(errors).toEqual([]);
+  });
+
+  test("minutes typed while the host still answers for the field before are saved too", async ({ page }) => {
+    const errors = await open(page, {}, { section: "tabs", delays: { "settings.set": 150, "settings.get": 150 } });
+    const sleep = page.locator('[data-field="tab_sleep_minutes"]');
+    const discard = page.locator('[data-field="tab_discard_minutes"]');
+    await sleep.fill("30");
+    await page.keyboard.press("Tab");
+    await expect(discard).toBeFocused();
+    await page.keyboard.press("Control+A");
+    await page.keyboard.type("90");
+    // The first field's answer draws the page anew after the second is
+    // typed in: that field is replaced by a new one.
+    await discard.evaluate((node) => (node.__typedIn = true));
+    await expect.poll(() => discard.evaluate((node) => !node.__typedIn)).toBe(true);
+    await expect(discard).toBeFocused();
+    await expect(discard).toHaveValue("90");
+    await page.keyboard.press("Tab");
+    await expect
+      .poll(() => page.evaluate(() => window.__mock.calls.filter((call) => call.cmd === "settings.set").map((call) => call.args)))
+      .toEqual([
+        { key: "tab_sleep_minutes", value: 30 },
+        { key: "tab_discard_minutes", value: 90 },
+      ]);
+    expect(errors).toEqual([]);
+  });
+
   test("a home page typed without https:// is saved with it", async ({ page }) => {
     const errors = await open(page);
     const field = page.locator('[data-field="homepage"]');
@@ -227,6 +332,26 @@ test.describe("fields keep what was typed", () => {
     await expect(field).toHaveValue("ftp://ya.ru");
     expect(errors.filter((error) => !/settings\.set/.test(error))).toEqual([]);
   });
+});
+
+test("Install keeps the keyboard focus while the update installs; another Enter opens nothing", async ({ page }) => {
+  const newer = {
+    current: "0.1.10", latest: "0.1.11", newer: true, notes: "", installable: true, error: null,
+    url: "https://github.com/Roskud/Browser-velocity/releases/tag/v0.1.11",
+  };
+  // The installer is being fetched: no answer yet.
+  const errors = await open(page, { "update.state": newer }, { section: "about", delays: { "update.install": -1 } });
+  const install = page.locator('[data-action="install-update"]');
+  await install.focus();
+  await page.keyboard.press("Enter");
+  await expect(page.locator(".about-status")).toHaveText("Загрузка обновления…");
+  await expect(install).toHaveAttribute("aria-disabled", "true");
+  await expect(install).toBeFocused();
+  await page.keyboard.press("Enter");
+  await page.waitForTimeout(150);
+  expect(await count(page, "tabs.open")).toBe(0);
+  expect(await count(page, "update.install")).toBe(1);
+  expect(errors).toEqual([]);
 });
 
 test("About shows a pending restart like every other section", async ({ page }) => {
@@ -399,6 +524,19 @@ test.describe("ways to other pages, and the toolbar's switches together", () => 
     expect(errors).toEqual([]);
   });
 
+  test("the first profile, never named, is named as everywhere else", async ({ page }) => {
+    // The host keeps the first profile's name empty until the user gives it one.
+    const unnamed = { "page.init": { ...defaults["page.init"], profile: { id: "default", name: "", color: "#7c5cff" } } };
+    for (const [lang, words] of [
+      ["ru", "Открыт профиль «Профиль 1». "],
+      ["en", 'Profile "Profile 1" is open. '],
+    ]) {
+      const errors = await open(page, unnamed, { lang });
+      await expect(page.locator(".link-row").first().locator(".desc")).toContainText(words);
+      expect(errors).toEqual([]);
+    }
+  });
+
   test("the Home button is switched next to the bookmarks bar", async ({ page }) => {
     const errors = await open(page);
     await expect(page.locator(".row", { hasText: "Показывать кнопку «Домой»" })).toHaveCount(0);
@@ -438,6 +576,42 @@ test.describe("download folder", () => {
     await expect(field).toHaveValue("Загрузки");
     await expect(field).toHaveAttribute("aria-invalid", "true");
     expect(errors.filter((error) => !/settings\.set/.test(error))).toEqual([]);
+  });
+
+  test("Change… keeps the keyboard focus while the picker opens; another Enter opens nothing else", async ({ page }) => {
+    // The picker is still being prepared: the host has not answered yet.
+    const errors = await open(page, {}, { section: "downloads", delays: { "settings.choose_download_dir": -1 } });
+    const change = page.locator('[data-action="choose-folder"]');
+    await change.focus();
+    await page.keyboard.press("Enter");
+    await expect(change).toHaveAttribute("aria-disabled", "true");
+    await expect(change).toBeFocused();
+    await page.keyboard.press("Enter");
+    await page.keyboard.press("Space");
+    await page.waitForTimeout(150);
+    expect(await count(page, "downloads.open_dir")).toBe(0);
+    expect(await count(page, "settings.choose_download_dir")).toBe(1);
+    expect(errors).toEqual([]);
+  });
+
+  test("a picker open in another window is named as the reason", async ({ page }) => {
+    const errors = await open(page, {
+      "settings.choose_download_dir": { __error: { code: "folder_picker_open", message: "a folder picker is already open" } },
+    }, { section: "downloads" });
+    await page.locator('[data-action="choose-folder"]').click();
+    await expect(page.locator(".page-toast")).toHaveText("Окно выбора папки уже открыто в другом окне Velocity. Сначала закройте его.");
+    // The button can be pressed again once that one is closed.
+    await expect(page.locator('[data-action="choose-folder"]')).not.toHaveAttribute("aria-disabled", "true");
+    expect(errors).toEqual([]);
+  });
+
+  test("a network folder chosen in the picker is refused in words of its own", async ({ page }) => {
+    const errors = await open(page, {
+      "settings.choose_download_dir": { __error: { code: "network_folder", message: "downloads are saved to a drive of this computer" } },
+    }, { section: "downloads" });
+    await page.locator('[data-action="choose-folder"]').click();
+    await expect(page.locator(".page-toast")).toHaveText("Сетевая папка для загрузок не подходит. Выберите папку на диске этого компьютера.");
+    expect(errors).toEqual([]);
   });
 
   test("without a folder picker (the development shell) the field is all there is", async ({ page }) => {

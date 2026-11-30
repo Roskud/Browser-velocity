@@ -167,9 +167,11 @@ const openDialogs = [];
 const FOCUSABLE =
   'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
-/** Is `node` a one-line field, where Enter means "go ahead" as in a form? */
+/**
+ * Is `node` a one-line field, where Enter means "go ahead" as in a form? Not
+ * a list: there Enter is the list's own key (it opens it), as in Edge.
+ */
 function submitsOnEnter(node) {
-  if (node instanceof HTMLSelectElement) return true;
   if (!(node instanceof HTMLInputElement)) return false;
   return !["checkbox", "radio", "button", "submit", "reset", "file", "image", "range", "color"].includes(node.type);
 }
@@ -182,9 +184,11 @@ function submitsOnEnter(node) {
  * While a button's `onclick` runs, every button of the footer is disabled,
  * so a second click cannot do the work twice (the host may be slow to
  * answer); they come back when it fails or returns `false`. As in Edge's
- * dialogs, Enter in a one-line field or a list runs the primary button, Tab
- * goes round inside the dialog, and the focus goes back where it was when
- * the dialog closes.
+ * dialogs, Enter in a one-line field runs the primary button, Tab goes round
+ * inside the dialog, and the focus goes back where it was when the dialog
+ * closes. A button that deletes or removes (`danger`) answers only when it
+ * is pressed itself - clicked, or Enter or Space on it: Enter in a field of
+ * such a dialog does nothing, and the focus never starts on that button.
  */
 export function dialog({ title, iconName, build, buttons, large }) {
   return new Promise((resolve) => {
@@ -269,7 +273,9 @@ export function dialog({ title, iconName, build, buttons, large }) {
         finish(null);
       } else if (event.key === "Enter" && !event.isComposing && box.contains(event.target) && submitsOnEnter(event.target)) {
         event.preventDefault();
-        const primary = foot.querySelector(".btn.primary") || foot.querySelector(".btn.danger");
+        // A key held down since it opened the dialog answers nothing.
+        if (event.repeat) return;
+        const primary = foot.querySelector(".btn.primary");
         if (primary && !primary.disabled) primary.click();
       } else if (event.key === "Tab") {
         // The page behind is covered by the backdrop; the keyboard cannot
@@ -286,8 +292,15 @@ export function dialog({ title, iconName, build, buttons, large }) {
     window.addEventListener("keydown", onKey, true);
     document.body.appendChild(backdrop);
     openDialogs.push(backdrop);
-    const focusable = box.querySelector("input, select, textarea") || foot.querySelector(".btn.primary, .btn.danger, .btn");
+    // The first field, else the first button that does not delete: a key
+    // pressed at once - or still held from opening the dialog - must not
+    // be the answer to a question about deleting.
+    const focusable = box.querySelector("input, select, textarea") || footButtons.find((node) => !node.classList.contains("danger"));
     if (focusable) focusable.focus();
+    else {
+      box.tabIndex = -1;
+      box.focus();
+    }
   });
 }
 

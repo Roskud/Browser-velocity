@@ -1436,7 +1436,10 @@ const views = {
               item.detail ? h("span.detail", { text: item.detail }) : null
             ),
             item.type === "tab" ? h("span.kind", { text: t("omnibox.switch_tab") }) : null,
-            item.type === "search" ? h("span.kind", { text: item.engine || "" }) : null
+            // The engine under the name the settings give it (Яндекс).
+            item.type === "search"
+              ? h("span.kind", { text: has(`set.search.name.${item.engine_id}`) ? t(`set.search.name.${item.engine_id}`) : item.engine || "" })
+              : null
           );
           row.addEventListener("mousedown", (event) => {
             event.preventDefault();

@@ -109,8 +109,18 @@ fn choose_download_dir(win: &mut BrowserWindow, core: &mut Core, responder: Resp
                         return;
                     };
                     let path = folder.to_string_lossy().into_owned();
-                    set_setting(win, &mut app.core, "download_dir", json!(path))
-                        .map(|_| json!({ "path": path }))
+                    if crate::settings::is_download_folder(&path) {
+                        set_setting(win, &mut app.core, "download_dir", json!(path))
+                            .map(|_| json!({ "path": path }))
+                    } else {
+                        // The picker offers the network too; downloads stay
+                        // on this computer's drives (`Settings::validate`).
+                        // Said in words of its own: nothing was typed wrong.
+                        Err(CmdError::new(
+                            "network_folder",
+                            "downloads are saved to a drive of this computer",
+                        ))
+                    }
                 }
                 Err(err) => Err(CmdError::internal(err)),
             };
@@ -123,8 +133,11 @@ fn choose_download_dir(win: &mut BrowserWindow, core: &mut Core, responder: Resp
         Err(err) if err.kind() == std::io::ErrorKind::Unsupported => Some(Err(
             CmdError::unsupported("there is no folder picker on this system"),
         )),
+        // One picker at a time for all the windows: the one open is in
+        // another window (this window's button waits while its own opens).
+        // A code of its own, so that the page can say where it is.
         Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => Some(Err(CmdError::new(
-            "busy",
+            "folder_picker_open",
             "a folder picker is already open",
         ))),
         Err(err) => Some(Err(CmdError::internal(err))),

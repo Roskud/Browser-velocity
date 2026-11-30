@@ -87,6 +87,35 @@ test("new tab: a suggestion that switches tabs says so, and a search names its e
   expect(errors).toEqual([]);
 });
 
+test("new tab and the address bar name the search engine as the settings do", async ({ page }) => {
+  // The host names the engine and says which it is (engine_id).
+  const searching = (engine, engineId) => ({
+    "omnibox.query": { items: [{ type: "search", title: "rust", query: "rust", engine, engine_id: engineId, detail: "" }], autocomplete: null },
+  });
+  for (const [lang, engine, id, shown] of [
+    ["ru", "Yandex", "yandex", "Яндекс"],
+    ["en", "Yandex", "yandex", "Yandex"],
+    ["ru", "DuckDuckGo", "duckduckgo", "DuckDuckGo"],
+    // A custom engine is named by its host.
+    ["ru", "search.example", "custom", "search.example"],
+  ]) {
+    const errors = await open(page, "newtab", { lang, overrides: searching(engine, id) });
+    await page.locator(".nt-input").fill("rust");
+    await expect(page.locator(".nt-suggestion .kind"), `${lang} ${id}`).toHaveText(shown);
+    expect(errors).toEqual([]);
+
+    // The list under the address bar.
+    await installMockHost(page, searching(engine, id));
+    await page.goto(`/overlay.html?theme=dark&lang=${lang}`);
+    await expect.poll(() => page.evaluate(() => window.__mock.count("overlay.ready"))).toBe(1);
+    await page.evaluate(() =>
+      window.__mock.emit("overlay.show", { kind: "omnibox", data: { text: "" }, generation: 1, max_width: 900, max_height: 600, anchor_width: 640 })
+    );
+    await page.locator(".palette-input").pressSequentially("rust");
+    await expect(page.locator(".suggestion .kind"), `${lang} ${id}`).toHaveText(shown);
+  }
+});
+
 // ------------------------------------------------------------- dialogs --
 
 test("dialog: a double click on Save while the host is slow adds one bookmark", async ({ page }) => {
@@ -158,13 +187,17 @@ test("dialog: Enter in the address of a store extension fetches it", async ({ pa
   expect(errors).toEqual([]);
 });
 
-test("dialog: Enter in a list runs the primary button; in a text box it starts a new line", async ({ page }) => {
-  const errors = await open(page, "history", { overrides: { "history.clear": { removed: 0 } } });
-  await page.locator('.page-header [data-action="clear"]').click();
-  await page.locator(".dialog select").selectOption("week");
-  await page.locator(".dialog select").press("Enter");
-  await expect(page.locator(".dialog")).toHaveCount(0);
-  expect(await last(page, "history.clear")).toEqual({ range: "week" });
+test("dialog: Enter in a list does not answer the dialog; in a text box it starts a new line", async ({ page }) => {
+  // A list: Enter is the list's own key, as everywhere else (and in Edge).
+  const errors = await open(page, "bookmarks", { overrides: { "bookmarks.add": { id: 99 } } });
+  await page.locator('.page-header [data-action="add"]').click();
+  await page.locator('.dialog input[type="text"]').fill("Example");
+  await page.locator('.dialog input[type="url"]').fill("https://example.com/");
+  await page.locator(".dialog select").focus();
+  await page.keyboard.press("Enter");
+  await page.waitForTimeout(150);
+  await expect(page.locator(".dialog")).toHaveCount(1);
+  expect(await count(page, "bookmarks.add")).toBe(0);
   expect(errors).toEqual([]);
 
   // The import of the proxy manager: a text box of many lines.
@@ -179,6 +212,82 @@ test("dialog: Enter in a list runs the primary button; in a text box it starts a
   await expect(text).toHaveValue("203.0.113.1:8080\n203.0.113.2:8080");
   await expect(page.locator(".dialog")).toHaveCount(1);
   expect(await count(page, "proxy.import")).toBe(0);
+});
+
+test("dialog: Enter in the range list of Clear history clears nothing", async ({ page }) => {
+  const errors = await open(page, "history", { overrides: { "history.clear": { removed: 0 } } });
+  const dialog = page.locator(".dialog");
+  // A range picked, and Enter "to confirm it".
+  await page.locator('.page-header [data-action="clear"]').click();
+  await dialog.locator("select").selectOption("week");
+  await dialog.locator("select").press("Enter");
+  await page.waitForTimeout(150);
+  await expect(dialog).toHaveCount(1);
+  expect(await count(page, "history.clear")).toBe(0);
+  // Only the button itself deletes.
+  await dialog.getByRole("button", { name: "Clear history" }).click();
+  await expect(dialog).toHaveCount(0);
+  expect(await calls(page, "history.clear")).toEqual([{ range: "week" }]);
+  expect(errors).toEqual([]);
+});
+
+test("dialog: Enter held down on Clear history opens the dialog and clears nothing", async ({ page }) => {
+  const errors = await open(page, "history", { overrides: { "history.clear": { removed: 0 } } });
+  await page.locator('.page-header [data-action="clear"]').focus();
+  // The first press opens the dialog, on the list of ranges; the repeats of
+  // the key still held down go to the list.
+  await page.keyboard.down("Enter");
+  await expect(page.locator(".dialog select")).toBeFocused();
+  await page.keyboard.down("Enter");
+  await page.keyboard.down("Enter");
+  await page.keyboard.up("Enter");
+  await page.waitForTimeout(150);
+  await expect(page.locator(".dialog")).toHaveCount(1);
+  expect(await count(page, "history.clear")).toBe(0);
+  expect(errors).toEqual([]);
+});
+
+test("dialog: a field of a dialog that deletes does not delete on Enter; the button does, by Enter or Space", async ({ page }) => {
+  // Deleting a profile: its name is typed to confirm.
+  const errors = await open(page, "profiles", { overrides: { "profiles.delete": null } });
+  await page.locator(".profile-card", { hasText: "Work" }).getByTitle("Delete").click();
+  const dialog = page.locator(".dialog");
+  const field = dialog.locator("input");
+  await expect(field).toBeFocused();
+  await field.fill("Work");
+  await field.press("Enter");
+  await page.waitForTimeout(150);
+  await expect(dialog).toHaveCount(1);
+  expect(await count(page, "profiles.delete")).toBe(0);
+  // Tab to the button and press it: that is the answer.
+  const button = dialog.getByRole("button", { name: "Delete profile" });
+  while (!(await button.evaluate((node) => node === document.activeElement))) await page.keyboard.press("Tab");
+  await page.keyboard.press("Enter");
+  await expect(dialog).toHaveCount(0);
+  expect(await calls(page, "profiles.delete")).toEqual([{ id: "work-1a2b", confirm_name: "Work" }]);
+
+  // Space on the danger button of Clear history.
+  await open(page, "history", { overrides: { "history.clear": { removed: 0 } } });
+  await page.locator('.page-header [data-action="clear"]').click();
+  await page.keyboard.press("Tab");
+  await page.keyboard.press("Tab");
+  await expect(page.locator(".dialog").getByRole("button", { name: "Clear history" })).toBeFocused();
+  await page.keyboard.press("Space");
+  await expect(page.locator(".dialog")).toHaveCount(0);
+  expect(await calls(page, "history.clear")).toEqual([{ range: "hour" }]);
+  expect(errors).toEqual([]);
+});
+
+test("dialog: a question about deleting starts on Cancel, never on the button that deletes", async ({ page }) => {
+  const errors = await open(page, "settings", { overrides: { "settings.set": { restart_required: false } } });
+  await page.locator('.nav-item[data-section="advanced"]').click();
+  await page.locator(".btn.danger", { hasText: "Reset" }).click();
+  const dialog = page.locator(".dialog");
+  await expect(dialog.getByRole("button", { name: "Cancel" })).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(dialog).toHaveCount(0);
+  expect(await count(page, "settings.reset")).toBe(0);
+  expect(errors).toEqual([]);
 });
 
 test("dialog: Tab goes round inside, the page behind is out of reach, and the focus comes back", async ({ page }) => {

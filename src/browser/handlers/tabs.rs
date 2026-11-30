@@ -346,8 +346,11 @@ fn omnibox_query(
         NavTarget::Url { url, .. } => items.push(json!({
             "type": "nav", "title": navigation::display_url(&url).short, "url": url, "detail": "",
         })),
+        // The engine's id as well: the interface names a built-in engine in
+        // its own language (Яндекс), as the settings do.
         NavTarget::Search { query, .. } => items.push(json!({
-            "type": "search", "title": query, "query": query, "engine": engine.name, "detail": "",
+            "type": "search", "title": query, "query": query, "engine": engine.name,
+            "engine_id": engine.id, "detail": "",
         })),
         NavTarget::Internal { display } => items.push(json!({
             "type": "page", "title": display, "url": display, "detail": "",

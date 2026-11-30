@@ -3,6 +3,7 @@ import { call, on, send } from "../lib/bridge.js";
 import { debounce, h, icon, mount } from "../lib/dom.js";
 import { t, has, lang } from "../lib/i18n.js";
 import { VOT } from "../lib/recommended.js";
+import { profileName } from "../lib/profile.js";
 import {
   initPage,
   sidebar,
@@ -166,6 +167,21 @@ let refusals = 0;
  */
 let redrawing = false;
 
+/**
+ * Saves, when the field is left, text a redraw carried into it. The field
+ * is new, so the engine has seen no edit in it and leaving it reports no
+ * change; what the user typed would be shown and never saved. A real edit
+ * since makes the engine report the change itself.
+ */
+function commitCarried(input, commit) {
+  input.addEventListener("input", () => delete input.dataset.carried);
+  input.addEventListener("blur", () => {
+    if (redrawing || !input.dataset.carried) return;
+    delete input.dataset.carried;
+    commit();
+  });
+}
+
 /** Marks a field as refused; returns the words why, to go under it. */
 function markInvalid(input, problem) {
   const id = `field-problem-${++refusals}`;
@@ -237,6 +253,7 @@ function textField(key, { placeholder = "", type = "text", normalize = (text) =>
   input.addEventListener("change", () => {
     if (!redrawing) commit(false);
   });
+  commitCarried(input, () => commit(false));
   return { input, error };
 }
 
@@ -250,12 +267,15 @@ function textRow(label, description, key, options) {
 
 function minutes(key) {
   const input = h("input.input.number", { type: "number", min: 0, max: 1440, value: value(key), attrs: { "data-field": key } });
-  input.addEventListener("change", () => {
-    if (redrawing) return;
+  const commit = () => {
     const number = Math.min(1440, Math.max(0, Math.round(Number(input.value) || 0)));
     input.value = number;
-    set(key, number);
+    if (number !== value(key)) set(key, number);
+  };
+  input.addEventListener("change", () => {
+    if (!redrawing) commit();
   });
+  commitCarried(input, commit);
   return h("div.with-unit", input, h("span.unit", { text: t("unit.min") }));
 }
 
@@ -1021,10 +1041,12 @@ function aboutView() {
   const problem = updateProblem();
   const actions = [];
   if (s.newer && s.installable && !updater.checking) {
+    // While it installs, the button keeps the keyboard focus and ignores
+    // another press: disabled, it would lose the focus to "What's new", and
+    // the next Enter would take the tab away from the installation.
     actions.push(
       h("button.btn.primary", {
-        disabled: updater.installing,
-        attrs: { "data-action": "install-update" },
+        attrs: { "data-action": "install-update", "aria-disabled": updater.installing ? "true" : null },
         text: t("about.update.install"),
         onclick: () => installUpdate(),
       })
@@ -1214,8 +1236,15 @@ function downloadFolderRow() {
     h(
       "div.inline-form",
       input,
+      // While the picker opens, the button keeps the keyboard focus and
+      // ignores another press: disabled, it would lose the focus to "Open
+      // downloads folder", and the next Enter would open that.
       info.platform === "windows"
-        ? h("button.btn", { attrs: { "data-action": "choose-folder" }, disabled: choosingFolder, text: t("set.downloads.dir.change"), onclick: chooseFolder })
+        ? h("button.btn", {
+            attrs: { "data-action": "choose-folder", "aria-disabled": choosingFolder ? "true" : null },
+            text: t("set.downloads.dir.change"),
+            onclick: chooseFolder,
+          })
         : null,
       h("button.btn", { attrs: { "data-action": "open-folder" }, text: t("dl.open_folder"), onclick: () => call("downloads.open_dir").catch(showError) })
     ),
@@ -1237,7 +1266,7 @@ const views = {
       "",
       h(
         "div.group",
-        linkRow(t("page.profiles"), t("set.open_profiles.desc", { name: info.profile.name }), "velocity://profiles", t("set.find.profiles.keywords"))
+        linkRow(t("page.profiles"), t("set.open_profiles.desc", { name: profileName(info.profile) }), "velocity://profiles", t("set.find.profiles.keywords"))
       )
     ),
     section(
@@ -1628,7 +1657,9 @@ function searchView() {
 // The page is drawn anew after every change. Keyboard focus stays where it
 // was: on the same control of the row with the same name.
 
-const FOCUSABLE = 'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex="0"]';
+// The controls of a row, enabled or not: one drawn disabled keeps its
+// place, so that the one after it is not taken for it.
+const CONTROLS = 'button, input, select, textarea, [tabindex="0"]';
 
 const rowName = (node) => {
   const label = node.querySelector(".label, .about-name");
@@ -1653,9 +1684,10 @@ function focusSpot() {
   }
   return {
     name: rowName(item),
-    index: [item, ...item.querySelectorAll(FOCUSABLE)].indexOf(active),
+    index: [item, ...item.querySelectorAll(CONTROLS)].indexOf(active),
     radio: active.getAttribute("role") === "radio",
     field: active.dataset.field || "",
+    action: active.dataset.action || "",
     value: active.value,
     selection,
   };
@@ -1664,13 +1696,21 @@ function focusSpot() {
 function restoreFocus(spot) {
   if (!spot || pane.contains(document.activeElement)) return;
   let target = spot.field ? pane.querySelector(`[data-field="${spot.field}"]`) : null;
-  if (target && target.value !== spot.value) target.value = spot.value;
+  if (target && target.value !== spot.value) {
+    target.value = spot.value;
+    // Saved when the field is left (see commitCarried).
+    target.dataset.carried = "1";
+  }
   if (!target) {
     const item = [...pane.querySelectorAll(".row")].find((node) => rowName(node) === spot.name);
     if (!item) return;
-    target = spot.radio ? item.querySelector('[role="radio"][tabindex="0"]') : [item, ...item.querySelectorAll(FOCUSABLE)][spot.index];
+    // The same control: by its name, else by its place among the row's.
+    const named = spot.action ? item.querySelector(`[data-action="${spot.action}"]`) : null;
+    target = spot.radio ? item.querySelector('[role="radio"][tabindex="0"]') : named || [item, ...item.querySelectorAll(CONTROLS)][spot.index];
   }
-  if (!target) return;
+  // A control that cannot be used now does not get the focus - nor does
+  // another one in its place, which the next key would then press.
+  if (!target || target.disabled) return;
   target.focus({ preventScroll: true });
   if (spot.selection) {
     try {

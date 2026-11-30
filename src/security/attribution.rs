@@ -11,11 +11,13 @@
 //!   by the first navigation that matches, so the server's redirect that
 //!   follows is not the browser's any more.
 //! * Internal pages the browser opened in a view can be returned to - by a
-//!   step through the view's history or by a reload, and only so. The same
-//!   address reached any other way (a link, a script, a redirect) is a page's
-//!   navigation like any other. Where the engine tells how a navigation came
-//!   about, that is what decides ([`Attribution::confirm`]); where it does
-//!   not, only a step the browser itself just asked for counts.
+//!   step through the view's history or by a reload, and only so - with
+//!   whatever the page itself has written after "#" since (the settings
+//!   page keeps its section there). The same address reached any other way
+//!   (a link, a script, a redirect) is a page's navigation like any other.
+//!   Where the engine tells how a navigation came about, that is what
+//!   decides ([`Attribution::confirm`]); where it does not, only a step the
+//!   browser itself just asked for counts.
 //!
 //! What a tab currently shows gives no rights at all: while an internal page
 //! is still on screen, the navigation in flight may already be a redirect.
@@ -80,6 +82,11 @@ fn normalized(url: &str) -> String {
         .unwrap_or_else(|_| url.to_string())
 }
 
+/// The document an address names: everything before "#".
+fn without_fragment(url: &str) -> &str {
+    url.split('#').next().unwrap_or(url)
+}
+
 impl Attribution {
     /// `initial` is the address the view is created with, if any.
     pub fn new(flavor: UrlFlavor, initial: Option<&str>) -> Attribution {
@@ -124,11 +131,15 @@ impl Attribution {
     /// being on the internal origin is necessary for that, not sufficient.
     /// Fragments are not compared (the bridge reports addresses without).
     pub fn opened_by_browser(&self, url: &str) -> bool {
-        fn without_fragment(url: &str) -> &str {
-            url.split('#').next().unwrap_or(url)
-        }
-        let wanted = normalized(url);
-        let wanted = without_fragment(&wanted);
+        self.remembers_document(&normalized(url))
+    }
+
+    /// Is the document at `normalized_url` (fragment aside) one the browser
+    /// opened in this view? What follows "#" is the document's own business:
+    /// the settings page writes its section there (`history.replaceState`),
+    /// and the entry Back returns to carries what it wrote.
+    fn remembers_document(&self, normalized_url: &str) -> bool {
+        let wanted = without_fragment(normalized_url);
         self.remembered
             .borrow()
             .iter()
@@ -185,7 +196,11 @@ impl Attribution {
             };
         }
         drop(expected);
-        if !(is_internal && self.remembered.borrow().contains(&target_normalized)) {
+        // Only a document the browser opened here can be returned to; its
+        // fragment may be one the page wrote since. How the navigation came
+        // about still decides below, so a link, a script or a redirect to
+        // the same address stays the page's.
+        if !(is_internal && self.remembers_document(&target_normalized)) {
             return Verdict::Decide {
                 browser_initiated: false,
             };
@@ -434,6 +449,84 @@ mod tests {
         assert_eq!(view.begin(SITE), BROWSER);
         view.expect_history_step();
         assert_eq!(view.begin(SITE), PAGE);
+    }
+
+    /// The settings page writes its section into its own address with
+    /// `history.replaceState` (what follows "#"): the entry the view keeps
+    /// is then the opened address with a fragment the browser never asked
+    /// for. Back and Forward to it are still returns.
+    #[test]
+    fn a_section_the_page_wrote_into_its_address_can_be_returned_to() {
+        use crate::security::url_policy::{decide_navigation, DenyReason, NavContext, NavDecision};
+        // What the tab's navigation policy makes of the answer, as the view
+        // asks it (`ContentShared::decide`).
+        let policy = |answer: Option<(String, bool)>| {
+            let (target, browser_initiated) = answer.expect("a navigation left open");
+            let context = NavContext {
+                current_url: SITE,
+                browser_initiated,
+                file_urls_enabled: false,
+                flavor: WIN,
+            };
+            decide_navigation(&target, &context)
+        };
+        let privacy = format!("{SETTINGS}#privacy");
+        let view = Attribution::new(WIN, Some(SETTINGS));
+        view.set_kind_reported();
+        assert_eq!(view.begin(SETTINGS), BROWSER);
+        // A row of the section opens the proxy manager in the same tab.
+        view.expect(SITE);
+        assert_eq!(view.begin(SITE), BROWSER);
+        // Back, by the toolbar, a mouse button or a gesture.
+        assert_eq!(view.begin(&privacy), Verdict::AwaitKind);
+        assert_eq!(
+            view.confirm(&privacy, NavKind::BackOrForward, false),
+            Some((privacy.clone(), true))
+        );
+        assert_eq!(view.begin(&privacy), Verdict::AwaitKind);
+        assert_eq!(
+            policy(view.confirm(&privacy, NavKind::BackOrForward, false)),
+            NavDecision::Allow
+        );
+        assert_eq!(view.begin(&privacy), Verdict::AwaitKind);
+        assert_eq!(
+            policy(view.confirm(&privacy, NavKind::NewDocument, false)),
+            NavDecision::Deny(DenyReason::InternalFromWeb)
+        );
+        // The engine's own reload of the section.
+        assert_eq!(view.begin(&privacy), Verdict::AwaitKind);
+        assert_eq!(
+            view.confirm(&privacy, NavKind::Reload, false),
+            Some((privacy.clone(), true))
+        );
+        // The same address in a link, a script or a redirect is not a return.
+        assert_eq!(view.begin(&privacy), Verdict::AwaitKind);
+        assert_eq!(
+            view.confirm(&privacy, NavKind::NewDocument, false),
+            Some((privacy.clone(), false))
+        );
+        assert_eq!(view.begin(&privacy), Verdict::AwaitKind);
+        assert_eq!(
+            view.confirm(&privacy, NavKind::BackOrForward, true),
+            Some((privacy.clone(), false))
+        );
+        // Only the fragment may differ: another query is still a forgery.
+        let forged = format!("{SETTINGS}&x=1#privacy");
+        assert_eq!(view.begin(&forged), PAGE);
+
+        // Without the engine's word, the browser's own step returns there.
+        let view = Attribution::new(WIN, Some(SETTINGS));
+        assert_eq!(view.begin(SETTINGS), BROWSER);
+        view.expect(SITE);
+        assert_eq!(view.begin(SITE), BROWSER);
+        assert_eq!(view.begin(&privacy), PAGE);
+        view.expect_history_step();
+        assert_eq!(view.begin(&privacy), BROWSER);
+        // Opened at a section, returned to the first one (no fragment).
+        let view = Attribution::new(WIN, Some(&format!("{SETTINGS}#about")));
+        assert_eq!(view.begin(&format!("{SETTINGS}#about")), BROWSER);
+        view.expect_history_step();
+        assert_eq!(view.begin(SETTINGS), BROWSER);
     }
 
     #[test]

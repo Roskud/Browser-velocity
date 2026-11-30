@@ -459,7 +459,7 @@ impl Core {
         proxies.sort_by_key(|proxy| !proxy.favorite);
         crate::browser::context_menu::MenuConfig {
             language: self.language.clone(),
-            search_engine: self.search_engine().name,
+            search_engine: self.search_engine().name_in(&self.language),
             proxies: proxies
                 .into_iter()
                 .map(|proxy| (proxy.id, proxy.name.clone()))

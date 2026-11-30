@@ -2,7 +2,7 @@
 
 import { call, send } from "../lib/bridge.js";
 import { h, icon, mount, favicon, debounce } from "../lib/dom.js";
-import { t } from "../lib/i18n.js";
+import { t, has } from "../lib/i18n.js";
 import { initPage, openUrl } from "../lib/page.js";
 
 const info = await initPage("page.newtab");
@@ -21,6 +21,13 @@ const sites = h("div.nt-sites");
 let items = [];
 let selected = -1;
 let seq = 0;
+
+/**
+ * The engine of a search, under the name the settings give it in this
+ * language (Яндекс); the host's own name otherwise (a brand, or the host of
+ * a custom engine).
+ */
+const engineName = (item) => (has(`set.search.name.${item.engine_id}`) ? t(`set.search.name.${item.engine_id}`) : item.engine);
 
 function go(text, event) {
   const value = (text || "").trim();
@@ -44,7 +51,7 @@ function renderSuggestions() {
         // As in the address bar: a row that switches to another tab says
         // so, and a search names its engine.
         item.type === "tab" ? h("span.kind", { text: t("omnibox.switch_tab") }) : null,
-        item.type === "search" && item.engine ? h("span.kind", { text: item.engine }) : null
+        item.type === "search" && item.engine ? h("span.kind", { text: engineName(item) }) : null
       );
       row.addEventListener("mousedown", (event) => {
         event.preventDefault();

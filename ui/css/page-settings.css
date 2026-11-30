@@ -317,3 +317,20 @@ mark.found {
     justify-content: flex-start;
   }
 }
+
+/* A button whose work is under way (the folder picker opening, an update
+   installing): it looks unavailable, but keeps the keyboard focus - the next
+   key press must not land on the button beside it. A press is ignored. */
+.btn[aria-disabled="true"] {
+  opacity: 0.5;
+  cursor: default;
+}
+.btn[aria-disabled="true"]:hover,
+.btn[aria-disabled="true"]:active {
+  filter: none;
+  transform: none;
+}
+.btn:not(.primary):not(.danger):not(.ghost)[aria-disabled="true"]:hover,
+.btn:not(.primary):not(.danger):not(.ghost)[aria-disabled="true"]:active {
+  background: var(--bg-2);
+}

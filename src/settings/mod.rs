@@ -429,11 +429,7 @@ impl Settings {
         if self.download_dir.len() > 1024 {
             return Err("download folder path is too long".into());
         }
-        // A relative path would be taken from the folder the browser was
-        // started in (for the Start menu shortcut, the program's own folder)
-        // and could change from one start to the next.
-        if !self.download_dir.is_empty() && !std::path::Path::new(&self.download_dir).is_absolute()
-        {
+        if !self.download_dir.is_empty() && !is_download_folder(&self.download_dir) {
             return Err("the download folder must be a full path".into());
         }
         Ok(())
@@ -450,6 +446,31 @@ impl Settings {
     pub fn proxy_is_mandatory(&self) -> bool {
         self.proxy_kill_switch && matches!(self.proxy_mode, ProxyMode::Fixed | ProxyMode::Rotation)
     }
+}
+
+/// May downloads be saved into `path`? It must be a full path: a relative one
+/// would be taken from the folder the browser was started in (for the Start
+/// menu shortcut, the program's own folder) and could change from one start
+/// to the next. On Windows it must also be on a drive of this computer
+/// ([`is_drive_path`]).
+pub fn is_download_folder(path: &str) -> bool {
+    if cfg!(windows) {
+        is_drive_path(path)
+    } else {
+        std::path::Path::new(path).is_absolute()
+    }
+}
+
+/// Is `path` a full path on a drive, as Windows writes one: a drive letter,
+/// a colon and a separator (`D:\Загрузки`)? Not a network folder
+/// (`\\server\share`, `//server/share`): saving there makes Windows connect
+/// to that computer by itself - past any proxy, and offering it the user's
+/// credentials - as opening a file there would (see
+/// `navigation::is_local_file_url`). Nor the forms the system keeps for
+/// itself (`\\?\`, `\\.\`), nor one relative to a drive's current folder
+/// (`D:Загрузки`).
+pub fn is_drive_path(path: &str) -> bool {
+    matches!(path.as_bytes(), [letter, b':', b'\\' | b'/', ..] if letter.is_ascii_alphabetic())
 }
 
 fn is_http_url(value: &str) -> bool {
@@ -590,15 +611,65 @@ mod tests {
         #[cfg(windows)]
         {
             assert!(s.with("download_dir", json!("D:\\Загрузки")).is_ok());
-            assert!(s
-                .with("download_dir", json!("\\\\server\\share\\x"))
-                .is_ok());
+            assert!(s.with("download_dir", json!("c:/Users/me/x")).is_ok());
+            // A network folder, the system's own forms: not a drive here.
+            for elsewhere in [
+                "\\\\server\\share\\x",
+                "//server/share/x",
+                "\\\\?\\C:\\Downloads",
+                "\\\\?\\UNC\\server\\share",
+                "\\\\.\\pipe\\x",
+            ] {
+                assert!(
+                    s.with("download_dir", json!(elsewhere)).is_err(),
+                    "{elsewhere}"
+                );
+            }
             // On the current drive, but from its root only: still relative.
             assert!(s.with("download_dir", json!("\\Downloads")).is_err());
             assert!(s.with("download_dir", json!("D:Downloads")).is_err());
         }
         #[cfg(not(windows))]
         assert!(s.with("download_dir", json!("/home/me/Загрузки")).is_ok());
+    }
+
+    /// What Windows reads as a folder on a drive of this computer, checked
+    /// wherever the tests run.
+    #[test]
+    fn a_download_folder_on_windows_is_on_a_drive() {
+        for drive in ["D:\\Загрузки", "C:\\", "c:/Users/me", "Z:\\shared"] {
+            assert!(is_drive_path(drive), "{drive}");
+        }
+        for other in [
+            "",
+            "Загрузки",
+            "D:",
+            "D:Загрузки",
+            "\\Downloads",
+            "\\\\server\\share\\Downloads",
+            "//server/share/Downloads",
+            "\\\\?\\C:\\Downloads",
+            "\\\\?\\UNC\\server\\share",
+            "\\\\.\\C:\\Downloads",
+            "1:\\x",
+            "Ж:\\x",
+            "/home/me",
+        ] {
+            assert!(!is_drive_path(other), "{other}");
+        }
+    }
+
+    /// A network folder saved by a version that took any text is not used:
+    /// the downloads go to the default folder again. (Elsewhere than on
+    /// Windows the same text is a relative path, refused all the same.)
+    #[test]
+    fn a_stored_network_download_folder_falls_back_to_the_default() {
+        let conn = conn();
+        conn.execute_batch(
+            r#"INSERT INTO settings (key, value) VALUES ('download_dir', '"\\\\server\\share\\x"');"#,
+        )
+        .unwrap();
+        assert_eq!(Settings::load(&conn).unwrap().download_dir, "");
     }
 
     #[test]
