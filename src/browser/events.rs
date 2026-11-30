@@ -52,6 +52,9 @@ struct TranslateJob {
     start: usize,
     /// What followed a translation already made: translated quietly.
     follow: bool,
+    /// The batch already asked for a second time after the translator
+    /// could not be reached: one more try, not more.
+    retried: Option<usize>,
     texts: Arc<Vec<String>>,
     batches: Arc<Vec<std::ops::Range<usize>>>,
     from: Option<String>,
@@ -1506,6 +1509,7 @@ impl BrowserWindow {
                         generation,
                         start: 0,
                         follow: false,
+                        retried: None,
                         texts: Arc::new(Vec::new()),
                         batches: Arc::new(Vec::new()),
                         from,
@@ -1555,6 +1559,7 @@ impl BrowserWindow {
                         generation,
                         start,
                         follow: true,
+                        retried: None,
                         texts: Arc::new(Vec::new()),
                         batches: Arc::new(Vec::new()),
                         from,
@@ -1689,6 +1694,7 @@ impl BrowserWindow {
             TRANSLATE_MAX_ANSWER_BYTES,
             TRANSLATE_TIMEOUT,
             move |result| {
+                let unreachable = result.is_err();
                 let translated = match result {
                     Ok(bytes) => {
                         let split = crate::translate::split_translated_batch(&bytes, count);
@@ -1710,6 +1716,26 @@ impl BrowserWindow {
                 };
                 let _ =
                     events.send_event(crate::app::shell::UserEvent::Task(Box::new(move |app| {
+                        // The translator could not be reached (a dropped
+                        // connection, a timeout): that batch is asked for
+                        // once more. (An answer that was not a translation -
+                        // most often "too many requests" - is not: asking
+                        // again would only prolong that.)
+                        if unreachable && job.retried != Some(batch_index) {
+                            if let Some(win) = app.windows.get_mut(&window) {
+                                let mut again = job.clone();
+                                again.retried = Some(batch_index);
+                                win.translate_next_batch(
+                                    &mut app.core,
+                                    id,
+                                    &again,
+                                    batch_index,
+                                    accumulated,
+                                    translated_batches,
+                                );
+                            }
+                            return;
+                        }
                         let mut accumulated = accumulated;
                         let mut translated_batches = translated_batches;
                         let mut arrived = false;
