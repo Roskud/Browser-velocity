@@ -109,6 +109,7 @@ fn store_error(err: StoreError) -> CmdError {
         StoreError::Blocked(_) => error("extension_blocked", err),
         StoreError::Io(_) => error("extension_write_failed", err),
         StoreError::AnotherIdentity => error("extension_another_identity", err),
+        StoreError::OlderVersion(..) => error("extension_older_version", err),
         StoreError::Storage(err) => err.into(),
     }
 }

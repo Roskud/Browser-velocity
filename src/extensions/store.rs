@@ -15,7 +15,7 @@ use base64::Engine;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 
-use super::{id::is_valid_id, package::Package, permissions::Blocker};
+use super::{id::is_valid_id, manifest::compare_versions, package::Package, permissions::Blocker};
 use crate::storage::{self, now_ms};
 
 #[derive(Debug, thiserror::Error)]
@@ -28,6 +28,11 @@ pub enum StoreError {
         "an extension of this identifier is installed whose identity was established differently"
     )]
     AnotherIdentity,
+    /// `(installed, offered)`: the version just staged is older than the
+    /// one already there - remove it first to go back to an older one on
+    /// purpose, rather than this replacing it without saying so.
+    #[error("the version offered ({1}) is older than the one installed ({0})")]
+    OlderVersion(String, String),
     #[error(transparent)]
     Storage(#[from] storage::Error),
 }
@@ -321,11 +326,11 @@ pub fn stage(
 /// disabled, and on the toolbar or off it, as it was.
 pub fn record(conn: &mut Connection, staged: &Staged) -> Result<Recorded, StoreError> {
     let tx = conn.transaction()?;
-    let previous: Option<(String, bool)> = tx
+    let previous: Option<(String, bool, String)> = tx
         .query_row(
-            "SELECT directory, verified FROM extensions WHERE id = ?1",
+            "SELECT directory, verified, version FROM extensions WHERE id = ?1",
             [&staged.id],
-            |row| Ok((row.get(0)?, row.get::<_, i64>(1)? != 0)),
+            |row| Ok((row.get(0)?, row.get::<_, i64>(1)? != 0, row.get(2)?)),
         )
         .optional()?;
     // Identifiers of signed and unsigned packages never meet (see
@@ -334,9 +339,20 @@ pub fn record(conn: &mut Connection, staged: &Staged) -> Result<Recorded, StoreE
     // was established in another way.
     if previous
         .as_ref()
-        .is_some_and(|(_, verified)| *verified != staged.verified)
+        .is_some_and(|(_, verified, _)| *verified != staged.verified)
     {
         return Err(StoreError::AnotherIdentity);
+    }
+    // Replacing with the same version (reinstalling it, say) is fine; going
+    // back to an older one is not done silently - nothing here calls for
+    // it, and `compare_versions` has had no caller that would.
+    if let Some((_, _, installed)) = &previous {
+        if compare_versions(&staged.version, installed) == std::cmp::Ordering::Less {
+            return Err(StoreError::OlderVersion(
+                installed.clone(),
+                staged.version.clone(),
+            ));
+        }
     }
     tx.execute(
         "INSERT INTO extensions (id, name, version, description, enabled, directory, origin,
@@ -377,7 +393,7 @@ pub fn record(conn: &mut Connection, staged: &Staged) -> Result<Recorded, StoreE
     Ok(Recorded {
         installed,
         replaced: previous
-            .map(|(directory, _)| directory)
+            .map(|(directory, _, _)| directory)
             .filter(|directory| *directory != staged.directory),
     })
 }
@@ -755,6 +771,32 @@ mod tests {
         let wanted_now = wanted(&conn, &root).unwrap();
         assert_eq!(wanted_now.len(), 1);
         assert!(!wanted_now[0].enabled);
+    }
+
+    #[test]
+    fn an_older_version_does_not_quietly_replace_a_newer_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = root_of(dir.path());
+        let mut conn = conn();
+        let newer = MANIFEST.replace("1.2.3", "1.3.0");
+        let first = install(&mut conn, &root, &package(&newer), "").unwrap();
+
+        let err = install(&mut conn, &root, &package(MANIFEST), "").unwrap_err();
+        let StoreError::OlderVersion(installed, offered) = err else {
+            panic!("not refused as an older version: {err:?}");
+        };
+        assert_eq!((installed.as_str(), offered.as_str()), ("1.3.0", "1.2.3"));
+        // Neither its row nor its just-written files were touched.
+        assert_eq!(list(&conn).unwrap(), std::slice::from_ref(&first));
+        assert!(root
+            .join(&first.id)
+            .join(&first.directory)
+            .join("manifest.json")
+            .is_file());
+
+        // The same version again - a plain reinstall - still goes through.
+        let same = install(&mut conn, &root, &package(&newer), "").unwrap();
+        assert_eq!(same.version, "1.3.0");
     }
 
     #[test]
