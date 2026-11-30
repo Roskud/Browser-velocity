@@ -185,11 +185,18 @@ const FILE_CLICK_SCRIPT: &str = r#"(() => {
 /// is reported the moment it is made - before Windows has had any chance
 /// to take the focus for it. The call itself is untouched; its result (or
 /// its rejection) is passed straight through.
+///
+/// Unlike `FILE_CLICK_SCRIPT`, which can defer its own `window.ipc` check
+/// to the moment of a click (long after installing), the wrap here has to
+/// happen at install time - so the done-once guard is only set once that
+/// has actually succeeded. Re-evaluating this (`measure_extension_popup`
+/// does, on every measurement) is how a page that was not quite ready
+/// the first time around still gets wrapped once it is.
 const WEBAUTHN_SCRIPT: &str = r#"(() => {
   if (window.__velocityWebAuthnHook) return;
-  window.__velocityWebAuthnHook = true;
   const creds = navigator.credentials;
   if (!creds || !window.ipc || !window.ipc.postMessage) return;
+  window.__velocityWebAuthnHook = true;
   for (const name of ['get', 'create']) {
     const original = creds[name];
     if (typeof original !== 'function') continue;
@@ -1350,6 +1357,20 @@ mod tests {
         // Neither script answers to the other's signal.
         assert!(!FILE_CLICK_SCRIPT.contains(WEBAUTHN_SIGNAL));
         assert!(!WEBAUTHN_SCRIPT.contains(FILE_CLICK_SIGNAL));
+    }
+
+    #[test]
+    fn the_webauthn_hook_is_only_marked_done_once_it_could_actually_wrap() {
+        // Unlike FILE_CLICK_SCRIPT (whose `window.ipc` check waits for a
+        // real click), the wrap here must happen at install time - so a
+        // page not yet ready for it must not be marked done, or a later,
+        // ready re-eval (`measure_extension_popup` tries on every
+        // measurement) would never try again.
+        let readiness_check = WEBAUTHN_SCRIPT.find("!window.ipc").unwrap();
+        let guard_set = WEBAUTHN_SCRIPT
+            .find("__velocityWebAuthnHook = true")
+            .unwrap();
+        assert!(readiness_check < guard_set);
     }
 
     #[test]
