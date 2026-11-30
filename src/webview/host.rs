@@ -48,6 +48,21 @@ pub const BACKGROUND: (u8, u8, u8, u8) = (12, 13, 17, 255);
 /// in `ui/css/tokens.css`.
 pub const LIGHT_BACKGROUND: (u8, u8, u8, u8) = (232, 234, 240, 255);
 
+/// Matches `--radius-m` in `ui/css/tokens.css`: the corner radius the
+/// overlay's own page draws its popup box with. Windows clips the window
+/// itself to the same curve (`win::round_window_corners`), so the plain
+/// rectangle WebView2 otherwise gives it does not show a sharp corner past
+/// the page's own rounded border.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const POPUP_RADIUS_DIP: f64 = 10.0;
+
+/// A CSS radius, in the document's own DPI-independent pixels, as the
+/// physical pixels a window-clipping API needs at `dpi` (96 = 100%).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn physical_radius_px(radius_dip: f64, dpi: u32) -> i32 {
+    (radius_dip * dpi as f64 / 96.0).round().max(0.0) as i32
+}
+
 /// How windows and views are to look around what they show.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Appearance {
@@ -505,12 +520,18 @@ pub struct UiSpec {
     pub flavor: UrlFlavor,
     pub devtools: bool,
     pub appearance: Appearance,
+    /// Whether the window is to be clipped to `POPUP_RADIUS_DIP`'s rounded
+    /// corners - a floating popup wants this; the toolbar, square itself
+    /// and as wide as the window, does not.
+    pub rounded: bool,
 }
 
 /// A WebView showing the trusted browser UI.
 pub struct UiView {
     pub id: ViewId,
     webview: WebView,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    rounded: bool,
 }
 
 pub fn create_ui_view(
@@ -560,10 +581,14 @@ pub fn create_ui_view(
     let view = UiView {
         id: spec.id,
         webview,
+        rounded: spec.rounded,
     };
     #[cfg(windows)]
     {
         super::win::attach_ui(&view.webview, sink);
+        if spec.rounded {
+            super::win::round_window_corners(&view.webview, POPUP_RADIUS_DIP);
+        }
         if let Err(err) = view.webview.load_url(&url) {
             tracing::error!(%err, "the UI document could not be loaded");
         }
@@ -693,6 +718,12 @@ impl UiView {
 
     pub fn set_bounds(&self, bounds: Rect) {
         let _ = self.webview.set_bounds(to_wry_rect(bounds));
+        // A region fits one size: a popup resized as its page is measured
+        // needs it clipped again, or the old one fits the wrong rectangle.
+        #[cfg(windows)]
+        if self.rounded {
+            super::win::round_window_corners(&self.webview, POPUP_RADIUS_DIP);
+        }
     }
 
     pub fn set_visible(&self, visible: bool) {
@@ -758,6 +789,12 @@ pub struct ExtensionPopupSpec {
     pub general_autofill: bool,
     #[cfg_attr(not(windows), allow(dead_code))]
     pub password_autosave: bool,
+    /// Folder a file the window's own page saves (an extension's "Export",
+    /// say) is saved to - the setting as it is when the window opens; a
+    /// change while it is still open reaches the next one, as a popup is
+    /// opened fresh every time.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub download_dir: PathBuf,
 }
 
 /// What an extension's window shows behind a page that paints no background
@@ -777,6 +814,11 @@ pub struct ExtensionPopupView {
     pub id: ViewId,
     webview: WebView,
     _live: LiveView,
+    /// What only Windows needs of the window: its downloads, same as a
+    /// tab's, kept between the browser's own download commands and the
+    /// engine (opaque to this module, as `ContentView::win` is).
+    #[cfg(windows)]
+    pub(super) win: super::win::PopupExtras,
 }
 
 pub fn create_extension_popup_view(
@@ -822,18 +864,21 @@ pub fn create_extension_popup_view(
         builder
     })?;
     #[cfg(windows)]
-    {
-        super::win::attach_extension_popup(&webview, sink, &spec);
+    let win = {
+        let win = super::win::attach_extension_popup(&webview, sink, &spec);
         if let Err(err) = webview.load_url(&url) {
             tracing::warn!(%err, "an extension's window failed to start loading");
         }
-    }
+        win
+    };
     #[cfg(not(windows))]
     let _ = sink;
     Ok(ExtensionPopupView {
         id: spec.id,
         webview,
         _live: LiveView::new(&context.live),
+        #[cfg(windows)]
+        win,
     })
 }
 
@@ -944,8 +989,12 @@ pub struct ContentShared {
     pub rejected_messages: Cell<u64>,
     /// Navigations refused by the policy.
     pub denied_navigations: Cell<u64>,
-    /// Folder new downloads are saved to.
-    pub download_dir: RefCell<PathBuf>,
+    /// Folder new downloads are saved to. Reference-counted so that
+    /// `attach_downloads` can be given just this cell - live, so a change
+    /// of setting still reaches it - instead of the whole `ContentShared`,
+    /// which carries navigation-attribution and filter state a download
+    /// has no business touching.
+    pub download_dir: Rc<RefCell<PathBuf>>,
     /// Downloads in progress (development shell bookkeeping).
     pub active_downloads: Cell<u32>,
     pub flavor: UrlFlavor,
@@ -1103,7 +1152,7 @@ pub fn create_content_view(
         file_urls_enabled: Cell::new(spec.settings.file_urls),
         rejected_messages: Cell::new(0),
         denied_navigations: Cell::new(0),
-        download_dir: RefCell::new(spec.settings.download_dir.clone()),
+        download_dir: Rc::new(RefCell::new(spec.settings.download_dir.clone())),
         active_downloads: Cell::new(0),
         flavor,
     });
@@ -1742,9 +1791,43 @@ impl ContentView {
     }
 }
 
+impl ExtensionPopupView {
+    /// Pauses, resumes or cancels a download its own page started (its
+    /// "Export", say) - the same command a tab's downloads answer to.
+    #[cfg(windows)]
+    pub fn control_download(&self, key: u64, action: DownloadAction) -> bool {
+        use super::win::DownloadControl;
+        self.win.control_download(
+            key,
+            match action {
+                DownloadAction::Pause => DownloadControl::Pause,
+                DownloadAction::Resume => DownloadControl::Resume,
+                DownloadAction::Cancel => DownloadControl::Cancel,
+            },
+        )
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DownloadAction {
     Pause,
     Resume,
     Cancel,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_css_radius_scales_with_the_windows_dpi() {
+        // 100%: the document's own pixels are the window's.
+        assert_eq!(physical_radius_px(10.0, 96), 10);
+        // 150% and 200%: the same curve, as many physical pixels wide.
+        assert_eq!(physical_radius_px(10.0, 144), 15);
+        assert_eq!(physical_radius_px(10.0, 192), 20);
+        // Rounds rather than truncating, and never goes negative.
+        assert_eq!(physical_radius_px(10.0, 120), 13);
+        assert_eq!(physical_radius_px(0.0, 192), 0);
+    }
 }

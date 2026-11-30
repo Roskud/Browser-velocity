@@ -35,7 +35,7 @@ use crate::{
     },
 };
 
-mod extension_popup;
+pub(crate) mod extension_popup;
 
 /// The least time between two states sent to the toolbar.
 const STATE_GAP: std::time::Duration = std::time::Duration::from_millis(33);
@@ -409,6 +409,7 @@ impl BrowserWindow {
                     flavor,
                     devtools,
                     appearance,
+                    rounded: false,
                 },
                 sink,
             )
@@ -1852,6 +1853,7 @@ impl BrowserWindow {
                         flavor,
                         devtools,
                         appearance,
+                        rounded: true,
                     },
                     sink,
                 )

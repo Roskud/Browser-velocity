@@ -13,7 +13,7 @@
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
-    path::Path,
+    path::{Path, PathBuf},
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -24,8 +24,10 @@ use windows::{
     core::{Interface, BOOL, HSTRING, PCWSTR, PWSTR},
     Win32::{
         Foundation::{HWND, RECT},
+        Graphics::Gdi::{CreateRoundRectRgn, DeleteObject, SetWindowRgn, HGDIOBJ},
         System::Com::{CoInitializeEx, IStream, COINIT_APARTMENTTHREADED},
         UI::{
+            HiDpi::GetDpiForWindow,
             Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT},
             Shell::SHCreateMemStream,
             WindowsAndMessaging::{
@@ -43,7 +45,10 @@ use super::{
     host::{ContentSettings, ContentShared, DataKinds, ViewSink},
 };
 use crate::{
-    browser::shortcuts::{self, KeyStroke},
+    browser::{
+        shortcuts::{self, KeyStroke},
+        window::extension_popup::extension_window_permission,
+    },
     navigation::errors::web_error_status as status,
     privacy::plan::{FilterOp, FilterPlan},
     security::{
@@ -372,17 +377,35 @@ pub fn raise(webview: &WebView) {
     }
 }
 
-/// Wires a view showing an extension's window: its keys (the browser's
-/// shortcuts, Escape among them), its focus coming and going, its closing,
-/// its page loading, links it opens and its developer tools are reported;
-/// what would need the user's say - permissions, downloads - is refused, as
-/// the window closes as soon as anything else is clicked. Each part
-/// degrades on its own on a runtime that lacks it.
+/// WebView2 state owned by an extension's own window: just its downloads -
+/// its permissions are decided on the spot, with nothing kept waiting (see
+/// `attach_extension_popup_events`).
+pub struct PopupExtras {
+    downloads: Rc<RefCell<HashMap<u64, ICoreWebView2DownloadOperation>>>,
+}
+
+impl PopupExtras {
+    pub fn control_download(&self, key: u64, action: DownloadControl) -> bool {
+        let Some(operation) = self.downloads.borrow().get(&key).cloned() else {
+            return false;
+        };
+        // SAFETY: plain method calls on a live download operation.
+        unsafe {
+            match action {
+                DownloadControl::Pause => operation.Pause(),
+                DownloadControl::Resume => operation.Resume(),
+                DownloadControl::Cancel => operation.Cancel(),
+            }
+            .is_ok()
+        }
+    }
+}
+
 pub fn attach_extension_popup(
     webview: &WebView,
     sink: ViewSink,
     spec: &super::host::ExtensionPopupSpec,
-) {
+) -> PopupExtras {
     log_failure(
         "extension window settings",
         apply_extension_popup_settings(webview, spec),
@@ -403,10 +426,24 @@ pub fn attach_extension_popup(
         "extension window menu",
         attach_extension_popup_menu(webview, sink.clone()),
     );
+    // Its page saving a file ("Export", in a password or cookie manager) is
+    // a real download, kept and shown exactly as a tab's - it used to be
+    // cancelled outright, which left such a button doing nothing.
+    let downloads = Rc::new(RefCell::new(HashMap::new()));
+    log_failure(
+        "extension window downloads",
+        attach_downloads(
+            webview,
+            Rc::new(RefCell::new(spec.download_dir.clone())),
+            sink.clone(),
+            downloads.clone(),
+        ),
+    );
     log_failure(
         "extension window",
         attach_extension_popup_events(webview, sink),
     );
+    PopupExtras { downloads }
 }
 
 fn apply_extension_popup_settings(
@@ -620,6 +657,12 @@ pub fn placement(webview: &WebView, parent: HWND) -> Option<Placement> {
     }
 }
 
+/// Wires what the window itself needs: its focus coming and going, its
+/// closing, a crashed engine process, and permissions - decided on the
+/// spot, since a window this short-lived gets no infobar of its own (see
+/// `extension_window_permission`). Its downloads go through `attach_downloads`
+/// instead, called separately in `attach_extension_popup`, since they are
+/// kept and shown exactly like a tab's.
 fn attach_extension_popup_events(webview: &WebView, sink: ViewSink) -> WinResult<()> {
     let core = webview.webview();
     let controller = webview.controller();
@@ -672,27 +715,63 @@ fn attach_extension_popup_events(webview: &WebView, sink: ViewSink) -> WinResult
                 if let Ok(args3) = args.cast::<ICoreWebView2PermissionRequestedEventArgs3>() {
                     let _ = args3.SetSavesInProfile(false);
                 }
-                args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY)
+                let mut kind = COREWEBVIEW2_PERMISSION_KIND::default();
+                args.PermissionKind(&mut kind)?;
+                let user_initiated = com_bool(|v| args.IsUserInitiated(v));
+                let state =
+                    if extension_window_permission(permission_kind_name(kind), user_initiated) {
+                        COREWEBVIEW2_PERMISSION_STATE_ALLOW
+                    } else {
+                        COREWEBVIEW2_PERMISSION_STATE_DENY
+                    };
+                args.SetState(state)
             })),
             &mut token,
         )?;
-
-        if let Ok(core4) = core.cast::<ICoreWebView2_4>() {
-            core4.add_DownloadStarting(
-                &DownloadStartingEventHandler::create(Box::new(move |_, args| {
-                    let Some(args) = args else { return Ok(()) };
-                    args.SetCancel(true)?;
-                    args.SetHandled(true)
-                })),
-                &mut token,
-            )?;
-        }
     }
     Ok(())
 }
 
 pub fn attach_ui(webview: &WebView, sink: ViewSink) {
     log_failure("ui accelerators", attach_accelerators(webview, sink, true));
+}
+
+/// Clips the window to the same rounded corners its own page draws around
+/// itself, so the plain rectangle WebView2 gives a child control does not
+/// show its sharp corners past that curve - all that was left visible
+/// before, since only the page's own border was ever rounded. Call again
+/// on every resize: a region fits one size, and a popup is resized as its
+/// page is measured.
+pub fn round_window_corners(webview: &WebView, radius_dip: f64) {
+    // SAFETY: GDI calls against the live child HWND this webview owns.
+    unsafe {
+        let hwnd = webview.hwnd();
+        let mut rect = RECT::default();
+        if GetClientRect(hwnd, &mut rect).is_err() {
+            return;
+        }
+        let dpi = GetDpiForWindow(hwnd);
+        // The last two arguments of `CreateRoundRectRgn` are the full
+        // width and height of the ellipse that rounds each corner, not
+        // its radius - so twice the radius, in this window's own pixels.
+        let ellipse = 2 * super::host::physical_radius_px(radius_dip, dpi);
+        let region = CreateRoundRectRgn(
+            0,
+            0,
+            rect.right.max(1),
+            rect.bottom.max(1),
+            ellipse,
+            ellipse,
+        );
+        if region.is_invalid() {
+            return;
+        }
+        // `SetWindowRgn` takes ownership of the region once it accepts it;
+        // only a region it refused is still this call's to free.
+        if SetWindowRgn(hwnd, Some(region), true) == 0 {
+            let _ = DeleteObject(HGDIOBJ::from(region));
+        }
+    }
 }
 
 pub fn stop(webview: &WebView) {
@@ -983,7 +1062,12 @@ pub fn attach_content(
     let shared_filter = shared.filter.clone();
     log_failure(
         "downloads",
-        attach_downloads(webview, shared, sink.clone(), extras.downloads.clone()),
+        attach_downloads(
+            webview,
+            shared.download_dir.clone(),
+            sink.clone(),
+            extras.downloads.clone(),
+        ),
     );
     log_failure(
         "permissions",
@@ -1512,9 +1596,12 @@ pub fn read_cookies(
     }
 }
 
+/// Wires real downloads: started from a tab, or from an extension's own
+/// window (its popup, which has no `ContentShared` of its own - only the
+/// one cell its downloads are saved under).
 fn attach_downloads(
     webview: &WebView,
-    shared: Rc<ContentShared>,
+    download_dir: Rc<RefCell<PathBuf>>,
     sink: ViewSink,
     operations: Rc<RefCell<HashMap<u64, ICoreWebView2DownloadOperation>>>,
 ) -> WinResult<()> {
@@ -1558,7 +1645,7 @@ fn attach_downloads(
                     }));
                     return Ok(());
                 }
-                let dir = shared.download_dir.borrow().clone();
+                let dir = download_dir.borrow().clone();
                 let _ = std::fs::create_dir_all(&dir);
                 let path = crate::downloads::unique_path(&dir, &file_name, |p| p.exists());
                 args.SetResultFilePath(&HSTRING::from(path.as_os_str()))?;

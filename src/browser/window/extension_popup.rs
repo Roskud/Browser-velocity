@@ -384,6 +384,26 @@ fn after_navigation(own_page: bool, success: bool, superseded: bool, shown: bool
     }
 }
 
+/// Whether an extension's own window (its popup, not a tab) may have what
+/// it is asking for. It gets no infobar of its own - a prompt over a
+/// 25x600px window a click away from closing would be unusable, and the
+/// engine offers no deferral path that still resolves once the window is
+/// gone - so the decision is made on the spot, from the kind alone.
+///
+/// Only what a user's own click can trigger is allowed, same as real
+/// Chromium needs no extra prompt for: reading back what that click just
+/// put on the clipboard, and `showOpenFilePicker`/`showSaveFilePicker`,
+/// whose native file dialog is itself the consent the user gives (the
+/// engine's `file_access` kind). Everything else - camera, microphone,
+/// geolocation, notifications, autoplay, sensors - stays denied: an
+/// extension's own window has no business asking a site visitor for those,
+/// and a kind that is not user-initiated is never a reaction to a click to
+/// begin with.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn extension_window_permission(kind: &str, user_initiated: bool) -> bool {
+    user_initiated && matches!(kind, "clipboard_read" | "file_access")
+}
+
 /// Why an extension's window is not opened.
 fn unavailable() -> CmdError {
     CmdError::new(
@@ -459,6 +479,7 @@ impl BrowserWindow {
             devtools: core.settings.devtools_enabled,
             general_autofill: core.settings.general_autofill,
             password_autosave: core.settings.password_autosave,
+            download_dir: core.download_dir(),
         };
         let created = {
             let parent = self.parent();
@@ -689,6 +710,12 @@ impl BrowserWindow {
                     self.open_tab(core, &url, at, true, tab, &context);
                 }
             },
+            // A file its own page saved (its "Export", say): a real
+            // download, tracked and shown exactly like a tab's.
+            ViewEvent::Download(download_event) => {
+                let id = open.view.id;
+                self.on_download_event(core, id, download_event);
+            }
             _ => {}
         }
     }
@@ -1000,5 +1027,39 @@ mod tests {
         assert_eq!(after_navigation(true, false, false, false), Loaded::Close);
         assert_eq!(after_navigation(false, true, false, false), Loaded::Close);
         assert_eq!(after_navigation(true, false, false, true), Loaded::Nothing);
+    }
+
+    #[test]
+    fn an_extension_window_only_gets_what_a_click_of_its_own_can_ask_for() {
+        // Reading the clipboard back, or its own file dialog opening: both
+        // are what let an Import/Export button in an extension's window
+        // (a password or cookie manager, say) work at all - but only as the
+        // reaction to the click that is asking.
+        assert!(extension_window_permission("clipboard_read", true));
+        assert!(extension_window_permission("file_access", true));
+        // The same kinds, without a click behind them: never allowed - a
+        // kind that is not user-initiated is not a reaction to one.
+        assert!(!extension_window_permission("clipboard_read", false));
+        assert!(!extension_window_permission("file_access", false));
+        // Everything else stays denied, clicked or not: a window this
+        // short-lived has no business asking a site visitor for a camera,
+        // a microphone, their location, notifications, autoplay, fonts,
+        // MIDI, window placement, or any kind the engine does not name.
+        for kind in [
+            "camera",
+            "microphone",
+            "geolocation",
+            "notifications",
+            "sensors",
+            "automatic_downloads",
+            "autoplay",
+            "local_fonts",
+            "midi",
+            "window_management",
+            "other",
+        ] {
+            assert!(!extension_window_permission(kind, true), "{kind}");
+            assert!(!extension_window_permission(kind, false), "{kind}");
+        }
     }
 }

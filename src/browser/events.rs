@@ -692,7 +692,12 @@ impl BrowserWindow {
 
     // ------------------------------------------------------------- downloads --
 
-    fn on_download_event(&mut self, core: &mut Core, view: ViewId, event: DownloadEvent) {
+    pub(crate) fn on_download_event(
+        &mut self,
+        core: &mut Core,
+        view: ViewId,
+        event: DownloadEvent,
+    ) {
         match event {
             DownloadEvent::Started {
                 key,
