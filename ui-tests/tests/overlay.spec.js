@@ -412,6 +412,37 @@ test("the tab menu offers to close other tabs only when there are some it would 
   await expect(others(page)).toBeEnabled();
 });
 
+test("the tab menu's Pin and Mute rows read and toggle the tab's own state", async ({ page }) => {
+  // "Pin" matches inside "Unpin", and "Mute tab" inside "Unmute tab" - exact
+  // text, not a plain hasText: substring, tells the two rows apart.
+  const row = (page, text) => page.locator(".menu-item", { hasText: new RegExp(`^${text}$`) });
+
+  // Tab 2 starts unpinned and unmuted (it is only audible, which is not
+  // the same thing - the row goes by muted, not by whether it is heard).
+  await openPopup(page, "tab_menu", { id: 2 });
+  await expect(row(page, "Unpin")).toHaveCount(0);
+  await row(page, "Pin").click();
+  expect(await page.evaluate(() => window.__mock.last("tabs.pin"))).toEqual({ id: 2, pinned: true });
+  await openPopup(page, "tab_menu", { id: 2 });
+  await expect(row(page, "Unmute tab")).toHaveCount(0);
+  await row(page, "Mute tab").click();
+  expect(await page.evaluate(() => window.__mock.last("tabs.mute"))).toEqual({ id: 2, muted: true });
+
+  // Tab 1 starts pinned: the row reads, and acts, the other way around.
+  await openPopup(page, "tab_menu", { id: 1 });
+  await expect(row(page, "Pin")).toHaveCount(0);
+  await row(page, "Unpin").click();
+  expect(await page.evaluate(() => window.__mock.last("tabs.pin"))).toEqual({ id: 1, pinned: false });
+
+  // A tab already muted offers to unmute it instead, and says so.
+  const tabs = defaults["tabs.list"].tabs.map((tab) => (tab.id === 3 ? { ...tab, muted: true } : tab));
+  const list = { "tabs.list": { ...defaults["tabs.list"], tabs } };
+  await openPopup(page, "tab_menu", { id: 3 }, list);
+  await expect(row(page, "Mute tab")).toHaveCount(0);
+  await row(page, "Unmute tab").click();
+  expect(await page.evaluate(() => window.__mock.last("tabs.mute"))).toEqual({ id: 3, muted: false });
+});
+
 const PIXEL = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
 
 test("a folder of bookmarks opens the folders inside it in place", async ({ page }) => {

@@ -499,6 +499,72 @@ test("state pushed by the host updates the view", async ({ page }) => {
   await expect.poll(() => page.evaluate(() => window.__mock.last("find.start"))).toEqual({ text: "webview" });
 });
 
+test("the find bar's prev/next/close buttons, and their keyboard equivalents, act on the current search text", async ({ page }) => {
+  await open(page);
+  const next = JSON.parse(JSON.stringify(snapshot));
+  next.find = { open: true, text: "rust", matches: 12, active: 3, counted: true };
+  await page.evaluate((state) => window.__mock.emit("state", state), next);
+  await expect(page.locator("#findbar")).toBeVisible();
+
+  await page.locator("#find-next").click();
+  expect(await page.evaluate(() => window.__mock.last("find.next"))).toEqual({ text: "rust" });
+  await page.locator("#find-prev").click();
+  expect(await page.evaluate(() => window.__mock.last("find.prev"))).toEqual({ text: "rust" });
+  await page.locator("#find-close").click();
+  expect(await page.evaluate(() => window.__mock.count("find.stop"))).toBe(1);
+
+  // Enter and Shift+Enter in the field do the same as the buttons; Escape
+  // closes the bar, none of the three needing a click of their own.
+  await page.locator("#find-input").press("Enter");
+  expect(await page.evaluate(() => window.__mock.count("find.next"))).toBe(2);
+  await page.locator("#find-input").press("Shift+Enter");
+  expect(await page.evaluate(() => window.__mock.count("find.prev"))).toBe(2);
+  await page.locator("#find-input").press("Escape");
+  expect(await page.evaluate(() => window.__mock.count("find.stop"))).toBe(2);
+});
+
+test("the window control buttons send minimize, maximize and close", async ({ page }) => {
+  const errors = await open(page);
+  await page.locator("#wc-min").click();
+  expect(await page.evaluate(() => window.__mock.count("window.minimize"))).toBe(1);
+  await page.locator("#wc-max").click();
+  expect(await page.evaluate(() => window.__mock.count("window.maximize"))).toBe(1);
+  await page.locator("#wc-close").click();
+  expect(await page.evaluate(() => window.__mock.count("window.close"))).toBe(1);
+  expect(errors).toEqual([]);
+});
+
+test("empty tab-strip space drags the window, and a double click there maximizes it instead", async ({ page }) => {
+  const errors = await open(page);
+  // Past the end of the (short, four-tab) strip and before the window
+  // buttons: bare #tabstrip background, not a tab or any other control.
+  const tabsBox = await page.locator("#tabs").boundingBox();
+  const newTabBox = await page.locator("#new-tab").boundingBox();
+  const x = (tabsBox.x + tabsBox.width + newTabBox.x) / 2;
+  const y = tabsBox.y + tabsBox.height / 2;
+
+  await page.mouse.click(x, y);
+  expect(await page.evaluate(() => window.__mock.count("window.drag"))).toBe(1);
+  expect(await page.evaluate(() => window.__mock.count("window.maximize"))).toBe(0);
+
+  await page.mouse.dblclick(x, y);
+  expect(await page.evaluate(() => window.__mock.count("window.maximize"))).toBe(1);
+  expect(errors).toEqual([]);
+});
+
+test("with a native window frame, that same empty space is left to the OS: no drag, no maximize", async ({ page }) => {
+  const errors = await open(page, {}, "theme=dark&accent=violet&lang=en&frame=native&platform=windows");
+  const tabsBox = await page.locator("#tabs").boundingBox();
+  const newTabBox = await page.locator("#new-tab").boundingBox();
+  const x = (tabsBox.x + tabsBox.width + newTabBox.x) / 2;
+  const y = tabsBox.y + tabsBox.height / 2;
+
+  await page.mouse.dblclick(x, y);
+  expect(await page.evaluate(() => window.__mock.count("window.drag"))).toBe(0);
+  expect(await page.evaluate(() => window.__mock.count("window.maximize"))).toBe(0);
+  expect(errors).toEqual([]);
+});
+
 test("favicons arrive separately and are shown as data images only", async ({ page }) => {
   await open(page);
   const pixel =

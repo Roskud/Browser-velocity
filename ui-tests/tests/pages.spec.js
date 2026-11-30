@@ -625,6 +625,42 @@ test("profiles: deleting needs the profile's name typed", async ({ page }) => {
   expect(errors).toEqual([]);
 });
 
+test("profiles: a profile that is not current offers Open, which switches to it", async ({ page }) => {
+  const errors = await open(page, "profiles");
+  const current = page.locator(".profile-card.current");
+  await expect(current).toContainText("Personal");
+  await expect(current.getByRole("button", { name: "Open" })).toHaveCount(0);
+
+  const work = page.locator(".profile-card", { hasText: "Work" });
+  await expect(work.locator(".sub")).toHaveText("Closed");
+  await work.getByRole("button", { name: "Open" }).click();
+  expect(await last(page, "profiles.open")).toEqual({ id: "work-1a2b" });
+  await expect(page.locator(".page-toast")).toContainText('Opening "Work"…');
+  expect(errors).toEqual([]);
+});
+
+test("profiles: a profile already running elsewhere can still be opened, but not deleted", async ({ page }) => {
+  const running = {
+    "profiles.list": {
+      profiles: [
+        { id: "default", name: "Personal", color: "#7c5cff", running: true },
+        { id: "work-1a2b", name: "Work", color: "#3b82f6", running: true },
+      ],
+      current: "default",
+      colors: ["#7c5cff", "#3b82f6"],
+    },
+  };
+  const errors = await open(page, "profiles", running);
+  const work = page.locator(".profile-card", { hasText: "Work" });
+  // The status line says "Open" too, same word as the button below it.
+  await expect(work.locator(".sub")).toHaveText("Open");
+  await expect(work.getByTitle("Delete")).toHaveCount(0);
+  await expect(work.getByTitle("Edit")).toHaveCount(1);
+  await work.getByRole("button", { name: "Open" }).click();
+  expect(await last(page, "profiles.open")).toEqual({ id: "work-1a2b" });
+  expect(errors).toEqual([]);
+});
+
 test("profiles: a new profile needs a name, and the host's English never shows", async ({ page }) => {
   const errors = await open(page, "profiles", { "profiles.create": null }, "ru");
   await page.locator(".page-header .btn.primary").click();
