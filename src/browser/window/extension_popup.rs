@@ -66,6 +66,15 @@ const SETTLE: Duration = Duration::from_millis(150);
 /// the size most extensions' windows have.
 const MEASURE_LIMIT: Duration = Duration::from_millis(1500);
 const FALLBACK_SIZE: (f64, f64) = (360.0, 480.0);
+/// Narrower than any extension's window is really designed to be. A page
+/// built to fill whatever width it is given, not its own - a header of
+/// icons around a spacer, an empty state, a custom element with none of
+/// its component's styles applied yet - answers the measuring script
+/// (see its own doc) with whatever that happened to collapse to, not a
+/// width anyone chose. Answered this narrow, it is shown at the size most
+/// extensions' windows have instead, the same as a page that did not
+/// answer at all.
+const MIN_PLAUSIBLE_WIDTH: f64 = 200.0;
 
 /// Measures the page: the width it takes when nothing holds it in (the way
 /// Chromium sizes an extension's window to its page), and the height it has
@@ -302,6 +311,13 @@ impl Sizing {
             return Measured::Nothing;
         };
         let largest = largest(window, self.anchor);
+        // A width this narrow is never one a page's design chose - see
+        // MIN_PLAUSIBLE_WIDTH.
+        let width = if width < MIN_PLAUSIBLE_WIDTH {
+            FALLBACK_SIZE.0
+        } else {
+            width
+        };
         let size = (
             width.clamp(MIN_SIZE, largest.0),
             height.clamp(MIN_SIZE, largest.1),
@@ -930,6 +946,41 @@ mod tests {
         };
         // The room under the button: 400 - 80 (its bottom and the gap) - 6.
         assert_eq!((bounds.width, bounds.height), (800.0, 314.0));
+    }
+
+    #[test]
+    fn a_width_too_narrow_to_be_anyone_s_design_is_shown_at_the_fallback_width() {
+        let now = Instant::now();
+        let (mut sizing, _) = Sizing::new(WINDOW, BUTTON, now);
+        // A header of icons around a spacer, say, measured in real
+        // Chromium: nothing of its own width to answer with, so the page
+        // answers with whatever that collapsed to - not a design anyone
+        // chose.
+        let first = sizing.ask(now);
+        let Measured::MeasureAgain(bounds) = sizing.answered(first, "[88, 340]", WINDOW, now)
+        else {
+            panic!("not measured again");
+        };
+        // The fallback width, not the answer - its height is kept, since
+        // only a page's width can be measured this way.
+        assert_eq!((bounds.width, bounds.height), (FALLBACK_SIZE.0, MIN_SIZE));
+        let second = sizing.ask(now);
+        let Measured::Reveal(bounds) = sizing.answered(second, "[88, 340]", WINDOW, now) else {
+            panic!("not shown");
+        };
+        assert_eq!((bounds.width, bounds.height), (FALLBACK_SIZE.0, 340.0));
+    }
+
+    #[test]
+    fn a_width_right_at_the_edge_of_plausible_is_kept() {
+        let now = Instant::now();
+        let (mut sizing, _) = Sizing::new(WINDOW, BUTTON, now);
+        let first = sizing.ask(now);
+        let Measured::MeasureAgain(bounds) = sizing.answered(first, "[200, 150]", WINDOW, now)
+        else {
+            panic!("not measured again");
+        };
+        assert_eq!((bounds.width, bounds.height), (200.0, MIN_SIZE));
     }
 
     #[test]
