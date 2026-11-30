@@ -184,6 +184,12 @@ fn classify_host_input(text: &str) -> Option<HostKind> {
         return None;
     }
     if labels.len() == 1 {
+        // A bare number is not a host name, whatever follows it: "10:30" is
+        // a time and "3/4" a fraction, not the addresses 0.0.0.10 and
+        // 0.0.0.3 that a URL parser would make of them.
+        if host.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
         // A single word is a search unless it is clearly meant as a host
         // (`intranet/`, `nas:5000`).
         return (has_path || port.is_some()).then_some(HostKind::PlainHttp);
@@ -397,6 +403,19 @@ mod tests {
         assert_eq!(
             resolve("example.com:443"),
             url("https://example.com/", true)
+        );
+    }
+
+    #[test]
+    fn a_bare_number_with_a_port_or_a_path_is_searched_for() {
+        for input in ["10:30", "23:59", "3/4", "2026/11", "42?", "7#"] {
+            assert!(is_search(&resolve(input)), "{input}: {:?}", resolve(input));
+        }
+        // Names and full addresses still open.
+        assert_eq!(resolve("nas:5000"), url("http://nas:5000/", false));
+        assert_eq!(
+            resolve("192.168.1.1:8080"),
+            url("http://192.168.1.1:8080/", false)
         );
     }
 
