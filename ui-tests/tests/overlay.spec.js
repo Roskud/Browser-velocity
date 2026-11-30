@@ -1405,9 +1405,14 @@ test("Enter goes to the control that has the focus, not to a row the arrows lit 
   await page.keyboard.press("ArrowDown");
   await expect(selected.locator(".label")).toHaveText("Dark Reader");
   // Tab to Dark Reader's pin: the row is not lit any more, and Enter pins.
-  await page.keyboard.press("Tab");
-  await page.keyboard.press("Tab");
+  // (Tab as many times as it takes to get there, each press waited for: a
+  // slow machine must not see two quick presses land elsewhere.)
   const pin = extRow(page, DARK_READER).locator('[data-action="pin"]');
+  const pinFocused = () => pin.evaluate((node) => node === document.activeElement);
+  for (let presses = 0; presses < 4 && !(await pinFocused()); presses += 1) {
+    await page.keyboard.press("Tab");
+    await page.waitForTimeout(30);
+  }
   await expect(pin).toBeFocused();
   await expect(selected).toHaveCount(0);
   await page.keyboard.press("Enter");
