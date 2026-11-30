@@ -75,7 +75,8 @@ function menuItem(spec) {
   if (spec.title) return h("div.menu-title", { text: spec.title });
   const button = h(
     "button.menu-item",
-    { class: spec.danger ? "danger" : "", disabled: !!spec.disabled },
+    // `name`: what the row does, for a menu drawn anew to find it again.
+    { class: spec.danger ? "danger" : "", disabled: !!spec.disabled, attrs: { "data-action": spec.name || null } },
     // Rows without an icon of their own keep the column empty.
     spec.checked !== undefined
       ? spec.checked
@@ -98,6 +99,13 @@ function menu(items) {
   return h("div.menu", items.filter(Boolean).map(menuItem));
 }
 
+/** A control of the popup that has the keyboard focus, if one has. */
+function focusedControl(container) {
+  const focused = document.activeElement;
+  if (!focused || focused === document.body || !container.contains(focused)) return null;
+  return focused.matches("button, input, select, textarea, a[href], [tabindex]") ? focused : null;
+}
+
 /**
  * Arrow-key navigation over `.menu-item` / `.suggestion` rows.
  *
@@ -106,27 +114,46 @@ function menu(items) {
  * redrawn by the host) start again from the top, and Enter never picks a
  * row that is no longer shown. With no rows at all (a menu replaced by an
  * editor), the keys are left to the fields.
+ *
+ * Enter is the selected row's only while the keyboard is on the rows: a
+ * control reached with Tab (a row's own buttons, say) takes Enter as a
+ * button does, and the row lit before is no longer lit; an arrow key takes
+ * the keyboard back to the rows.
  */
 function enableRowKeys(container, selector) {
+  const unselect = () => {
+    for (const row of container.querySelectorAll(`${selector}.selected`)) row.classList.remove("selected");
+  };
   const handler = (event) => {
     if (!["ArrowDown", "ArrowUp", "Enter"].includes(event.key)) return;
     const list = Array.from(container.querySelectorAll(selector)).filter((row) => !row.disabled);
     if (list.length === 0) return;
     const index = list.findIndex((row) => row.classList.contains("selected"));
+    const control = focusedControl(container);
     if (event.key === "Enter") {
-      if (index < 0) return;
+      if (index < 0 || (control && control !== list[index])) return;
       event.preventDefault();
       list[index].click();
       return;
     }
     event.preventDefault();
     const next = event.key === "ArrowDown" ? (index + 1) % list.length : index <= 0 ? list.length - 1 : index - 1;
-    for (const row of container.querySelectorAll(`${selector}.selected`)) row.classList.remove("selected");
+    // A button keeps no focus the arrows have moved away from; a field
+    // keeps it, for what is typed next.
+    if (control && control.matches("button, a[href]")) control.blur();
+    unselect();
     list[next].classList.add("selected");
     list[next].scrollIntoView({ block: "nearest" });
   };
+  const moved = (event) => {
+    if (!event.target.classList || !event.target.classList.contains("selected")) unselect();
+  };
   window.addEventListener("keydown", handler);
-  current.cleanup.push(() => window.removeEventListener("keydown", handler));
+  container.addEventListener("focusin", moved);
+  current.cleanup.push(() => {
+    window.removeEventListener("keydown", handler);
+    container.removeEventListener("focusin", moved);
+  });
 }
 
 // The popups whose rows are menu rows, driven with the arrow keys: the menus
@@ -252,13 +279,19 @@ async function pinExtension(item) {
 function removalQuestion(item, removed, cancel) {
   const text = h("div.text", { text: t("ext.remove.title", { name: item.name || item.id }) });
   const ok = h("button.btn.small.danger", { attrs: { "data-action": "remove-ok" }, text: t("ext.remove") });
+  // While the host answers the button only looks disabled: a disabled
+  // button loses the keyboard focus, which would be on nothing afterwards.
+  let asking = false;
   ok.addEventListener("click", async () => {
-    ok.disabled = true;
+    if (asking) return;
+    asking = true;
+    ok.setAttribute("aria-disabled", "true");
     try {
       await call("extensions.remove", { id: item.id });
     } catch (error) {
       console.warn("extensions.remove", error.code, error.message);
-      ok.disabled = false;
+      asking = false;
+      ok.removeAttribute("aria-disabled");
       text.textContent = t("error.generic");
       text.classList.add("failed");
       if (text.isConnected) reportSize();
@@ -281,23 +314,35 @@ function removalQuestion(item, removed, cancel) {
 /**
  * The actions of one extension, as menu rows: its pages, its place on the
  * toolbar and its removal, and the extensions page - in groups divided by
- * separators when `grouped`.
+ * separators when `grouped`. The pages of one that did not start are not
+ * there to open (the engine refused it), as on the extensions page.
  */
 function extensionActions(item, { pin, remove, grouped }) {
+  const stopped = !!item.problem;
   const pages = [
     // The host closes the popup itself and opens the extension's window.
-    item.popup ? { icon: "window", label: t("ext.popup"), action: () => send("extensions.popup", { id: item.id }) } : null,
-    item.options ? { icon: "settings", label: t("ext.options"), action: () => openExtensionOptions(item.id) } : null,
+    item.popup
+      ? { name: "popup", icon: "window", label: t("ext.popup"), disabled: stopped, action: () => send("extensions.popup", { id: item.id }) }
+      : null,
+    item.options
+      ? { name: "options", icon: "settings", label: t("ext.options"), disabled: stopped, action: () => openExtensionOptions(item.id) }
+      : null,
   ].filter(Boolean);
   const own = [
-    { icon: "pin", label: t(item.pinned ? "extmenu.unpin" : "extmenu.pin"), action: pin },
-    { icon: "trash", label: t("extmenu.remove"), danger: true, action: remove },
+    { name: "pin-row", icon: "pin", label: t(item.pinned ? "extmenu.unpin" : "extmenu.pin"), action: pin },
+    { name: "remove-row", icon: "trash", label: t("extmenu.remove"), danger: true, action: remove },
   ];
   // Every way to the extensions page has the puzzle of the toolbar's button;
   // the sliders stand for the extension's own options here.
-  const manage = { icon: "puzzle", label: t("extmenu.manage"), command: "open_extensions" };
+  const manage = { name: "manage", icon: "puzzle", label: t("extmenu.manage"), command: "open_extensions" };
   if (!grouped) return [...pages, ...own, manage];
   return [...pages, pages.length ? "-" : null, ...own, "-", manage].filter(Boolean);
+}
+
+/** Why an extension that did not start does nothing: a warning, in words. */
+function problemNote(item) {
+  if (!item || !item.problem) return null;
+  return h("div.ext-note.warn", icon("alert"), h("span.text", { text: t("ext.problem") }));
 }
 
 // ------------------------------------------------------------------ views --
@@ -1116,18 +1161,30 @@ const views = {
       button.setAttribute("aria-pressed", pinned ? "true" : "false");
       button.title = t(pinned ? "extmenu.unpin" : "extmenu.pin");
     };
-    const redraw = () => {
+    // Gives the focus to the control `action` of extension `id` - in its
+    // row, its actions or the question about it - as drawn now.
+    const focusOn = ([id, action]) => {
+      for (const node of list.querySelectorAll("[data-extension]")) {
+        if (node.dataset.extension !== id) continue;
+        const control = node.querySelector(`[data-action="${action}"]`);
+        if (control) {
+          control.focus();
+          return true;
+        }
+      }
+      return false;
+    };
+    // Draws the list anew. The control that had the focus keeps it, drawn
+    // anew; `next` names another one to give it to instead (the question's
+    // Cancel once it is asked, the row that asked it once it is answered).
+    const redraw = (next) => {
       if (current !== mine) return;
-      // The button that had the focus keeps it, in its row drawn anew.
       const focused = document.activeElement;
-      const owner = focused && focused.dataset && focused.dataset.action ? focused.closest(".ext-row") : null;
+      const owner = focused && focused.dataset && focused.dataset.action ? focused.closest("[data-extension]") : null;
       const before = owner ? [owner.dataset.extension, focused.dataset.action] : null;
       draw();
-      if (before) {
-        const row = Array.from(list.querySelectorAll(".ext-row")).find((node) => node.dataset.extension === before[0]);
-        const button = row && row.querySelector(`[data-action="${before[1]}"]`);
-        if (button) button.focus();
-      }
+      if (next) focusOn(next);
+      else if (before) focusOn(before);
       reportSize();
     };
     const togglePin = async (item) => {
@@ -1144,7 +1201,13 @@ const views = {
       else reportSize();
     };
     const run = (item) => {
-      if (item.popup) send("extensions.popup", { id: item.id });
+      // One that did not start has nothing to open: its actions open (or
+      // close) under it instead, which say why.
+      if (item.problem) {
+        openId = openId === item.id ? null : item.id;
+        askingId = null;
+        redraw();
+      } else if (item.popup) send("extensions.popup", { id: item.id });
       else if (item.options) openExtensionOptions(item.id);
       else runCommand("open_extensions");
     };
@@ -1164,7 +1227,7 @@ const views = {
           : null;
       const open = h(
         "button.menu-item.ext-open",
-        { title: name, onclick: () => run(item) },
+        { title: name, attrs: { "data-action": "open" }, onclick: () => run(item) },
         favicon(item.icon, name),
         h("span.label", { text: name }),
         hint
@@ -1194,24 +1257,37 @@ const views = {
         return removalQuestion(
           item,
           () => {
+            // Removed: the keyboard goes on from the row now in its place
+            // (or the one before it), else from the link to the extensions
+            // page.
+            const at = items.findIndex((other) => other.id === item.id);
             items = items.filter((other) => other.id !== item.id);
             openId = askingId = null;
+            const asked = list.contains(document.activeElement);
             redraw();
+            if (asked) {
+              const rows = list.querySelectorAll(".ext-open");
+              (rows[Math.min(at, rows.length - 1)] || manage).focus();
+            }
           },
           () => {
+            // Not removed: back to the row that asked.
             askingId = null;
-            redraw();
+            redraw([item.id, "remove-row"]);
           }
         );
       }
       return h(
         "div.ext-more",
         { dataset: { extension: item.id } },
+        problemNote(item),
         extensionActions(item, {
           pin: () => togglePin(item),
           remove: () => {
+            // Asked in place of its actions; Cancel, the answer that
+            // changes nothing, has the focus.
             askingId = item.id;
-            redraw();
+            redraw([item.id, "remove-cancel"]);
           },
         }).map(menuItem)
       );
@@ -1238,6 +1314,7 @@ const views = {
       })
     );
 
+    const manage = menuItem({ icon: "puzzle", label: t("extmenu.manage"), command: "open_extensions" });
     draw();
     return h(
       "div.menu.ext-menu",
@@ -1245,7 +1322,7 @@ const views = {
       notes,
       list,
       h("div.menu-sep"),
-      menuItem({ icon: "puzzle", label: t("extmenu.manage"), command: "open_extensions" }),
+      manage,
       menuItem({ icon: "external", label: t("extmenu.store"), action: () => openPage(STORE_URL, "foreground") })
     );
   },
@@ -1266,14 +1343,18 @@ const views = {
       return mount(box, extensionNote(data.state), h("div.empty", { text: t("extmenu.empty") }), menuItem("-"), menuItem(manage));
     }
     const name = item.name || item.id;
-    const draw = (asking) => {
+    // Drawn with its actions, or with the question about its removal in
+    // their place; `focus` names the control to give the focus to (the
+    // question's Cancel, or the row that asked it once it is answered no).
+    const draw = (asking, focus) => {
       mount(
         box,
         h("div.menu-title", { text: name, title: name }),
         extensionNote(data.state),
+        problemNote(item),
         asking
           ? removalQuestion(item, done, () => {
-              draw(false);
+              draw(false, "remove-row");
               reportSize();
             })
           : extensionActions(item, {
@@ -1283,11 +1364,12 @@ const views = {
                 done();
               },
               remove: () => {
-                draw(true);
+                draw(true, "remove-cancel");
                 reportSize();
               },
             }).map(menuItem)
       );
+      if (focus) box.querySelector(`[data-action="${focus}"]`)?.focus();
     };
     draw(false);
     return box;

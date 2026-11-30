@@ -374,10 +374,19 @@ pub fn raise(webview: &WebView) {
 
 /// Wires a view showing an extension's window: its keys (the browser's
 /// shortcuts, Escape among them), its focus coming and going, its closing,
-/// its page loading, and links it opens are reported; what would need the
-/// user's say - permissions, downloads - is refused, as the window closes as
-/// soon as anything else is clicked.
-pub fn attach_extension_popup(webview: &WebView, sink: ViewSink) {
+/// its page loading, links it opens and its developer tools are reported;
+/// what would need the user's say - permissions, downloads - is refused, as
+/// the window closes as soon as anything else is clicked. Each part
+/// degrades on its own on a runtime that lacks it.
+pub fn attach_extension_popup(
+    webview: &WebView,
+    sink: ViewSink,
+    spec: &super::host::ExtensionPopupSpec,
+) {
+    log_failure(
+        "extension window settings",
+        apply_extension_popup_settings(webview, spec),
+    );
     log_failure(
         "extension window keys",
         attach_accelerators(webview, sink.clone(), true),
@@ -387,22 +396,236 @@ pub fn attach_extension_popup(webview: &WebView, sink: ViewSink) {
         attach_new_window(webview, sink.clone()),
     );
     log_failure(
+        "extension window navigations",
+        attach_extension_popup_navigation(webview, sink.clone()),
+    );
+    log_failure(
+        "extension window menu",
+        attach_extension_popup_menu(webview, sink.clone()),
+    );
+    log_failure(
         "extension window",
         attach_extension_popup_events(webview, sink),
     );
+}
+
+fn apply_extension_popup_settings(
+    webview: &WebView,
+    spec: &super::host::ExtensionPopupSpec,
+) -> WinResult<()> {
+    // SAFETY: plain property setters on a live WebView.
+    unsafe {
+        let settings = webview.webview().Settings()?;
+        // No message channel at all: nothing it says reaches the browser.
+        settings.SetIsWebMessageEnabled(false)?;
+        settings.SetIsStatusBarEnabled(false)?;
+        if let Ok(s4) = settings.cast::<ICoreWebView2Settings4>() {
+            // What the user chose for forms holds here as in tabs.
+            s4.SetIsPasswordAutosaveEnabled(spec.password_autosave)?;
+            s4.SetIsGeneralAutofillEnabled(spec.general_autofill)?;
+        }
+        if let Ok(s9) = settings.cast::<ICoreWebView2Settings9>() {
+            // Its page must not be able to declare parts of itself as the
+            // window's drag regions - title bar, system menu and all (wry
+            // enables this for every WebView), no more than a site in a tab.
+            s9.SetIsNonClientRegionSupportEnabled(false)?;
+        }
+    }
+    Ok(())
+}
+
+/// Follows the navigations of an extension's window. wry's handler, which
+/// runs first (handlers run in the order they were added), keeps it on its
+/// extension's pages; this one notes the latest navigation that handler let
+/// start, so that the end of an earlier one - replaced by a newer one, or
+/// never let start - is reported as superseded, not as the end of the page
+/// it is loading. And where one it was not let make was going to, if that
+/// is a site, is reported as a request for a tab, with whether the user
+/// asked for it (a click) or its script did on its own.
+fn attach_extension_popup_navigation(webview: &WebView, sink: ViewSink) -> WinResult<()> {
+    let core = webview.webview();
+    let latest = Rc::new(Cell::new(0u64));
+    let mut token = 0i64;
+    // SAFETY: registering event handlers on a live WebView.
+    unsafe {
+        let started = latest.clone();
+        let link_sink = sink.clone();
+        core.add_NavigationStarting(
+            &NavigationStartingEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else { return Ok(()) };
+                // Unreadable counts as "let start", as it did before this
+                // handler: the window then closes if that navigation fails.
+                if !com_bool(|v| args.Cancel(v)) {
+                    let mut number = 0u64;
+                    if args.NavigationId(&mut number).is_ok() {
+                        started.set(number);
+                    }
+                    return Ok(());
+                }
+                let target = com_string(|v| args.Uri(v));
+                if crate::navigation::is_web_url(&target) {
+                    link_sink.send(ViewEvent::NewWindow {
+                        url: target,
+                        // Unreadable counts as "no gesture": the cautious side.
+                        user_gesture: com_bool(|v| args.IsUserInitiated(v)),
+                    });
+                }
+                Ok(())
+            })),
+            &mut token,
+        )?;
+
+        let done_sink = sink;
+        core.add_NavigationCompleted(
+            &NavigationCompletedEventHandler::create(Box::new(move |webview, args| {
+                let (Some(webview), Some(args)) = (webview, args) else {
+                    return Ok(());
+                };
+                let mut number = 0u64;
+                let numbered = args.NavigationId(&mut number).is_ok();
+                let current = latest.get();
+                let mut error = COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN;
+                let _ = args.WebErrorStatus(&mut error);
+                done_sink.send(ViewEvent::NavResult {
+                    url: com_string(|v| webview.Source(v)),
+                    success: com_bool(|v| args.IsSuccess(v)),
+                    error_status: error.0,
+                    http_status: 0,
+                    superseded: numbered && current != 0 && number != current,
+                    engine_error_page: false,
+                });
+                Ok(())
+            })),
+            &mut token,
+        )?;
+    }
+    Ok(())
+}
+
+/// Puts an entry of the browser's in the place of the engine's "Inspect" in
+/// the context menu of an extension's window: the same words, but the
+/// browser is told when it is chosen (as `Command::DevTools`), and opens
+/// the window's developer tools itself - knowing that they will take the
+/// focus, which must not close the window they inspect.
+fn attach_extension_popup_menu(webview: &WebView, sink: ViewSink) -> WinResult<()> {
+    use crate::browser::commands::Command;
+
+    let core = webview.webview().cast::<ICoreWebView2_11>()?;
+    let environment = webview.environment().cast::<ICoreWebView2Environment9>()?;
+    let mut token = 0i64;
+    // SAFETY: registering an event handler on a live WebView; the COM calls
+    // inside it are made on objects the engine passes to the handler.
+    unsafe {
+        core.add_ContextMenuRequested(
+            &ContextMenuRequestedEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else { return Ok(()) };
+                let items = args.MenuItems()?;
+                let mut count = 0u32;
+                items.Count(&mut count)?;
+                for index in 0..count {
+                    let item = items.GetValueAtIndex(index)?;
+                    if com_string(|v| item.Name(v)) != "inspectElement" {
+                        continue;
+                    }
+                    let inspect = environment.CreateContextMenuItem(
+                        &HSTRING::from(com_string(|v| item.Label(v))),
+                        None::<&IStream>,
+                        COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND,
+                    )?;
+                    let chosen = sink.clone();
+                    let mut token = 0i64;
+                    inspect.add_CustomItemSelected(
+                        &CustomItemSelectedEventHandler::create(Box::new(move |_, _| {
+                            chosen.send(ViewEvent::Command(Command::DevTools));
+                            Ok(())
+                        })),
+                        &mut token,
+                    )?;
+                    items.RemoveValueAtIndex(index)?;
+                    items.InsertValueAtIndex(index, &inspect)?;
+                    break;
+                }
+                Ok(())
+            })),
+            &mut token,
+        )
+    }
+}
+
+/// What the engine has of the settings of an extension's window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PopupSettings {
+    /// What it paints behind a page that paints no background.
+    pub background: (u8, u8, u8, u8),
+    /// Its page may declare drag regions of the window.
+    pub drag_regions: bool,
+    pub general_autofill: bool,
+    pub password_autosave: bool,
+}
+
+/// Reads back what the engine has of the settings of an extension's window
+/// (the self-test), or None if a runtime too old to say.
+pub fn popup_settings(webview: &WebView) -> Option<PopupSettings> {
+    // SAFETY: plain property getters on a live WebView.
+    unsafe {
+        let mut color = COREWEBVIEW2_COLOR::default();
+        webview
+            .controller()
+            .cast::<ICoreWebView2Controller2>()
+            .ok()?
+            .DefaultBackgroundColor(&mut color)
+            .ok()?;
+        let settings = webview.webview().Settings().ok()?;
+        let s4 = settings.cast::<ICoreWebView2Settings4>().ok()?;
+        let s9 = settings.cast::<ICoreWebView2Settings9>().ok()?;
+        Some(PopupSettings {
+            background: (color.R, color.G, color.B, color.A),
+            drag_regions: com_bool(|v| s9.IsNonClientRegionSupportEnabled(v)),
+            general_autofill: com_bool(|v| s4.IsGeneralAutofillEnabled(v)),
+            password_autosave: com_bool(|v| s4.IsPasswordAutosaveEnabled(v)),
+        })
+    }
+}
+
+/// Where a view is: its rectangle `(x, y, width, height)` in its parent's
+/// client area, and whether it is the topmost of the parent's child windows
+/// at its middle (nothing of the browser's covers it there), in physical
+/// pixels.
+pub type Placement = ((i32, i32, i32, i32), bool);
+
+/// Where a view is, as Windows has it (the self-test).
+pub fn placement(webview: &WebView, parent: HWND) -> Option<Placement> {
+    use windows::Win32::{
+        Foundation::POINT,
+        Graphics::Gdi::ClientToScreen,
+        UI::WindowsAndMessaging::{ChildWindowFromPointEx, CWP_SKIPINVISIBLE},
+    };
+    let mut rect = RECT::default();
+    let mut origin = POINT::default();
+    // SAFETY: both handles are live windows of this process; the out
+    // parameters are valid.
+    unsafe {
+        GetWindowRect(webview.hwnd(), &mut rect).ok()?;
+        if !ClientToScreen(parent, &mut origin).as_bool() {
+            return None;
+        }
+        let (x, y) = (rect.left - origin.x, rect.top - origin.y);
+        let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
+        let middle = POINT {
+            x: x + width / 2,
+            y: y + height / 2,
+        };
+        let topmost = ChildWindowFromPointEx(parent, middle, CWP_SKIPINVISIBLE) == webview.hwnd();
+        Some(((x, y, width, height), topmost))
+    }
 }
 
 fn attach_extension_popup_events(webview: &WebView, sink: ViewSink) -> WinResult<()> {
     let core = webview.webview();
     let controller = webview.controller();
     let mut token = 0i64;
-    // SAFETY: settings and event handlers of a live WebView.
+    // SAFETY: event handlers of a live WebView.
     unsafe {
-        let settings = core.Settings()?;
-        settings.SetIsStatusBarEnabled(false)?;
-        // No message channel at all: nothing it says reaches the browser.
-        settings.SetIsWebMessageEnabled(false)?;
-
         let got_sink = sink.clone();
         controller.add_GotFocus(
             &FocusChangedEventHandler::create(Box::new(move |_, _| {
@@ -424,27 +647,6 @@ fn attach_extension_popup_events(webview: &WebView, sink: ViewSink) -> WinResult
         core.add_WindowCloseRequested(
             &WindowCloseRequestedEventHandler::create(Box::new(move |_, _| {
                 close_sink.send(ViewEvent::CloseRequested);
-                Ok(())
-            })),
-            &mut token,
-        )?;
-
-        let done_sink = sink.clone();
-        core.add_NavigationCompleted(
-            &NavigationCompletedEventHandler::create(Box::new(move |webview, args| {
-                let (Some(webview), Some(args)) = (webview, args) else {
-                    return Ok(());
-                };
-                let mut error = COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN;
-                let _ = args.WebErrorStatus(&mut error);
-                done_sink.send(ViewEvent::NavResult {
-                    url: com_string(|v| webview.Source(v)),
-                    success: com_bool(|v| args.IsSuccess(v)),
-                    error_status: error.0,
-                    http_status: 0,
-                    superseded: false,
-                    engine_error_page: false,
-                });
                 Ok(())
             })),
             &mut token,

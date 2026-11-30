@@ -7,12 +7,15 @@
 //! one of the copy that works on that tab. It stays hidden until its page
 //! has loaded and been measured, then it is placed under the button the way
 //! the browser's own popups are, as large as its page asks, up to the
-//! 800 x 600 Chromium allows an extension's window.
+//! 800 x 600 Chromium allows an extension's window. While it is hidden it
+//! is kept at the least height, as Chromium measures from there: a page
+//! as tall as its view then says how tall its content is.
 //!
 //! It closes when anything else gets the focus (the page, the toolbar,
 //! another application), on Escape, when its page closes itself, when the
 //! window changes size or another tab is shown, when another popup opens -
-//! and when the extension may not run any more.
+//! and when the extension may not run any more. Once its developer tools
+//! are open, a loss of focus does not close it: they take the focus.
 
 use std::time::{Duration, Instant};
 
@@ -44,6 +47,10 @@ const SAME_CLICK: Duration = Duration::from_millis(400);
 /// How often the page of an open window is measured again: it can grow or
 /// shrink as it is used.
 const REMEASURE: Duration = Duration::from_millis(400);
+/// How long an answer of the page is waited for before it is asked again:
+/// the engine drops a question it could not put, and its answer never
+/// comes.
+const ANSWER_LIMIT: Duration = Duration::from_secs(2);
 /// How long the engine gets to show the page before the window is given up.
 const LOAD_LIMIT: Duration = Duration::from_secs(10);
 /// A loss of focus right after the window was shown is the focus being
@@ -59,27 +66,52 @@ const FALLBACK_SIZE: (f64, f64) = (360.0, 480.0);
 /// at the width it is shown with. The height is that of the page's root
 /// element, of what overflows its body, or of the lowest of its first few
 /// hundred absolutely placed elements - never the root's scrollHeight: in
-/// Chromium that is at least the height of the view, and the view is still
-/// at its largest when it is first measured, so every window came out 600 px
-/// tall.
+/// Chromium that is at least the height of the view.
+///
+/// The view is at the least height while it is measured (see the module),
+/// so a page taller than that would get a scroll bar that narrows it, and
+/// its text would take more lines than it does in the window. While it is
+/// measured it has none, as in Chromium's own measuring. Whatever the
+/// script changes is put back before it returns - the root's style, and
+/// where the page was scrolled to - so the page never shows it. (A root
+/// that had no style attribute gets none: Chromium writes the attribute of
+/// a style changed by script only when it is read, so it is read before it
+/// is removed, or it would be written back empty.)
 pub const MEASURE_SCRIPT: &str = r#"(() => {
   const d = document.documentElement, b = document.body;
   if (!d || !b) return [0, 0];
   const style = d.style;
-  const width = style.getPropertyValue('width');
-  const priority = style.getPropertyPriority('width');
-  style.setProperty('width', 'max-content', 'important');
-  const w = Math.ceil(Math.max(d.getBoundingClientRect().width, b.scrollWidth));
-  if (width) style.setProperty('width', width, priority); else style.removeProperty('width');
-  const s = getComputedStyle(b);
-  const margins = (parseFloat(s.marginTop) || 0) + (parseFloat(s.marginBottom) || 0);
-  let low = 0;
-  const all = b.getElementsByTagName('*');
-  for (let i = 0, n = Math.min(all.length, 400); i < n; i++) {
-    if (getComputedStyle(all[i]).position === 'absolute') low = Math.max(low, all[i].getBoundingClientRect().bottom + scrollY);
+  const keep = (name) => [name, style.getPropertyValue(name), style.getPropertyPriority(name)];
+  const restore = ([name, value, priority]) => {
+    if (value) style.setProperty(name, value, priority); else style.removeProperty(name);
+  };
+  const x = scrollX, y = scrollY, styled = d.hasAttribute('style');
+  const width = keep('width'), bar = keep('scrollbar-width');
+  let widthBack = false;
+  try {
+    style.setProperty('scrollbar-width', 'none', 'important');
+    style.setProperty('width', 'max-content', 'important');
+    const w = Math.ceil(Math.max(d.getBoundingClientRect().width, b.scrollWidth));
+    restore(width);
+    widthBack = true;
+    const s = getComputedStyle(b);
+    const margins = (parseFloat(s.marginTop) || 0) + (parseFloat(s.marginBottom) || 0);
+    let low = 0;
+    const all = b.getElementsByTagName('*');
+    for (let i = 0, n = Math.min(all.length, 400); i < n; i++) {
+      if (getComputedStyle(all[i]).position === 'absolute') low = Math.max(low, all[i].getBoundingClientRect().bottom + scrollY);
+    }
+    const h = Math.ceil(Math.max(d.getBoundingClientRect().height, b.scrollHeight + margins, low));
+    return [w, h];
+  } finally {
+    if (!widthBack) restore(width);
+    restore(bar);
+    if (!styled && !style.length) {
+      d.getAttribute('style');
+      d.removeAttribute('style');
+    }
+    if (scrollX !== x || scrollY !== y) scrollTo(x, y);
   }
-  const h = Math.ceil(Math.max(d.getBoundingClientRect().height, b.scrollHeight + margins, low));
-  return [w, h];
 })()"#;
 
 /// An extension's window that is open (or opening) in a browser window.
@@ -91,23 +123,224 @@ pub(crate) struct ExtensionPopup {
     tab: Option<TabId>,
     /// The engine it was made in.
     context: String,
+    /// Where it goes, how large it is, and when its page is next measured.
+    sizing: Sizing,
+    /// Has had the focus since it was shown.
+    focused: bool,
+    /// Its developer tools were opened.
+    inspected: bool,
+}
+
+/// Where an extension's window goes and how large it is, and when its page
+/// is asked for its size: the rules, apart from the view they are carried
+/// out on.
+#[derive(Debug)]
+struct Sizing {
     /// The button it hangs from, in window coordinates.
     anchor: Rect,
     /// Placed and revealed.
     shown: Option<Instant>,
-    /// Has had the focus since it was shown.
-    focused: bool,
-    /// The size it was last given.
+    /// The size it was given, or is to have once it is shown.
     size: (f64, f64),
     /// Its width has been set from a measurement of its page.
     sized: bool,
-    /// Numbers the measurements, so that a late answer of an earlier one is
+    /// Numbers the questions, so that a late answer to an earlier one is
     /// not taken for the latest.
     generation: u64,
     /// Its page loaded and was asked for its size, when it was not shown yet.
     measuring_since: Option<Instant>,
     opened: Instant,
+    /// When its page is to be asked (again).
     next_measure: Option<Instant>,
+}
+
+/// What the view of the window is to do after its page answered.
+#[derive(Debug, PartialEq)]
+enum Measured {
+    Nothing,
+    /// Still hidden: given these bounds, and its page asked again.
+    MeasureAgain(Rect),
+    /// Shown, at these bounds.
+    Reveal(Rect),
+    /// Already shown: given these bounds.
+    Resize(Rect),
+}
+
+/// What is due for the window at a moment.
+#[derive(Debug, PartialEq)]
+enum Due {
+    Nothing,
+    /// Its page never came: it is given up.
+    GiveUp,
+    /// Its page did not say its size: shown at these bounds, the size most
+    /// extensions' windows have.
+    Fallback(Rect),
+    /// Its page is to be asked for its size.
+    Measure,
+}
+
+/// What the end of a navigation of the window's view means for it.
+#[derive(Debug, PartialEq)]
+enum Loaded {
+    /// A page of its extension is there: it is measured.
+    Measure,
+    /// Its page did not come, and it was never shown: it closes.
+    Close,
+    Nothing,
+}
+
+/// The largest window an extension gets under `anchor`.
+fn largest(window: (f64, f64), anchor: Rect) -> (f64, f64) {
+    let room = popup_room(window.1, anchor, PopupAlign::End);
+    (
+        MAX_WIDTH.min(window.0 - 12.0).max(MIN_SIZE),
+        MAX_HEIGHT.min(room).max(MIN_SIZE),
+    )
+}
+
+impl Sizing {
+    /// A window opening under `anchor`, and the bounds its view is made
+    /// with: as wide as it may be, so that its page takes the width it
+    /// wants, and as low as it may be.
+    fn new(window: (f64, f64), anchor: Rect, now: Instant) -> (Sizing, Rect) {
+        let largest = largest(window, anchor);
+        let sizing = Sizing {
+            anchor,
+            shown: None,
+            size: largest,
+            sized: false,
+            generation: 0,
+            measuring_since: None,
+            opened: now,
+            next_measure: None,
+        };
+        let bounds = popup_rect(window, anchor, (largest.0, MIN_SIZE), PopupAlign::End);
+        (sizing, bounds)
+    }
+
+    fn bounds(&self, window: (f64, f64)) -> Rect {
+        popup_rect(window, self.anchor, self.size, PopupAlign::End)
+    }
+
+    /// Its page is asked for its size: the number of the question.
+    fn ask(&mut self, now: Instant) -> u64 {
+        self.generation += 1;
+        if self.shown.is_none() {
+            self.measuring_since.get_or_insert(now);
+        }
+        // Should the answer never come, the page is asked again.
+        self.next_measure = Some(now + ANSWER_LIMIT);
+        self.generation
+    }
+
+    /// The question could not be put to the page: it is put again later.
+    fn not_asked(&mut self, now: Instant) {
+        self.next_measure = Some(now + REMEASURE);
+    }
+
+    /// The page answered question `generation`.
+    fn answered(
+        &mut self,
+        generation: u64,
+        answer: &str,
+        window: (f64, f64),
+        now: Instant,
+    ) -> Measured {
+        if generation != self.generation {
+            return Measured::Nothing;
+        }
+        let Some((width, height)) = parse_size(answer) else {
+            // Nothing to go by - a page with nothing in it yet, say: it is
+            // asked again, shown or not, as it may fill up.
+            self.next_measure = Some(now + REMEASURE);
+            return Measured::Nothing;
+        };
+        let largest = largest(window, self.anchor);
+        let size = (
+            width.clamp(MIN_SIZE, largest.0),
+            height.clamp(MIN_SIZE, largest.1),
+        );
+        let changed = (size.0 - self.size.0).abs() > 1.0 || (size.1 - self.size.1).abs() > 1.0;
+        self.size = size;
+        if self.shown.is_some() {
+            self.next_measure = Some(now + REMEASURE);
+            return if changed {
+                Measured::Resize(self.bounds(window))
+            } else {
+                Measured::Nothing
+            };
+        }
+        if !self.sized {
+            // The height was read at the largest width: it is read again at
+            // the width the window has now - still at the least height.
+            self.sized = true;
+            return Measured::MeasureAgain(popup_rect(
+                window,
+                self.anchor,
+                (size.0, MIN_SIZE),
+                PopupAlign::End,
+            ));
+        }
+        Measured::Reveal(self.bounds(window))
+    }
+
+    fn revealed(&mut self, now: Instant) {
+        self.shown = Some(now);
+        self.next_measure = Some(now + REMEASURE);
+    }
+
+    /// What is due at `now`.
+    fn tick(&mut self, now: Instant, window: (f64, f64)) -> Due {
+        if self.shown.is_none() && now.duration_since(self.opened) >= LOAD_LIMIT {
+            return Due::GiveUp;
+        }
+        if self.shown.is_none()
+            && self
+                .measuring_since
+                .is_some_and(|since| now.duration_since(since) >= MEASURE_LIMIT)
+        {
+            let largest = largest(window, self.anchor);
+            self.size = (
+                FALLBACK_SIZE.0.min(largest.0),
+                FALLBACK_SIZE.1.min(largest.1),
+            );
+            return Due::Fallback(self.bounds(window));
+        }
+        if self.next_measure.is_some_and(|due| now >= due) {
+            self.next_measure = None;
+            return Due::Measure;
+        }
+        Due::Nothing
+    }
+
+    /// When the window next wants attention.
+    fn due(&self) -> Option<Instant> {
+        let limit = (self.shown.is_none()).then_some(self.opened + LOAD_LIMIT);
+        let measured = self
+            .measuring_since
+            .filter(|_| self.shown.is_none())
+            .map(|since| since + MEASURE_LIMIT);
+        [self.next_measure, limit, measured]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+}
+
+/// What a navigation of the window's view that ended means for it.
+/// `superseded`: it is not the navigation the view is busy with - a newer
+/// one replaced it (its page went on to another of its pages while it
+/// loaded, say), or it was never let start (a page of somewhere else); its
+/// failure says nothing of the page the window is loading, which is given
+/// up only when it fails itself or takes too long.
+fn after_navigation(own_page: bool, success: bool, superseded: bool, shown: bool) -> Loaded {
+    if success && own_page {
+        Loaded::Measure
+    } else if shown || (!success && superseded) {
+        Loaded::Nothing
+    } else {
+        Loaded::Close
+    }
 }
 
 /// Why an extension's window is not opened.
@@ -116,6 +349,16 @@ fn unavailable() -> CmdError {
         "extension_page_unavailable",
         "this extension has no window, or does not run",
     )
+}
+
+/// The page of extension `id`'s window, if the window may open now. Not for
+/// an extension the engine refused: it has none of its pages, and its button
+/// opens its menu instead, which says why.
+fn popup_url(core: &Core, id: &str) -> Option<String> {
+    if core.extension_problems.contains_key(id) {
+        return None;
+    }
+    core.extension_popup_url(id)
 }
 
 impl BrowserWindow {
@@ -155,7 +398,7 @@ impl BrowserWindow {
             // Only WebView2 runs extensions.
             return Err(unavailable());
         }
-        let url = core.extension_popup_url(id).ok_or_else(unavailable)?;
+        let url = popup_url(core, id).ok_or_else(unavailable)?;
         let tab = self.strip.active_id();
         let context = self.context_of(tab);
         // One popup at a time: the browser's own goes, without handing the
@@ -164,13 +407,7 @@ impl BrowserWindow {
         self.close_extension_popup("another extension's window opens", false);
         core.ensure_context(&context).map_err(CmdError::internal)?;
 
-        let size = logical_size(&self.window);
-        let room = popup_room(size.1, anchor, PopupAlign::End);
-        let largest = (
-            MAX_WIDTH.min(size.0 - 12.0).max(MIN_SIZE),
-            MAX_HEIGHT.min(room).max(MIN_SIZE),
-        );
-        let bounds = popup_rect(size, anchor, largest, PopupAlign::End);
+        let (sizing, bounds) = Sizing::new(logical_size(&self.window), anchor, Instant::now());
         let view_id = core.allocate_view_id();
         let sink = core.sink(self.window.id(), view_id);
         let spec = ExtensionPopupSpec {
@@ -179,6 +416,8 @@ impl BrowserWindow {
             bounds,
             appearance: core.appearance(),
             devtools: core.settings.devtools_enabled,
+            general_autofill: core.settings.general_autofill,
+            password_autosave: core.settings.password_autosave,
         };
         let created = {
             let parent = self.parent();
@@ -192,28 +431,23 @@ impl BrowserWindow {
             CmdError::internal("the extension's window could not be made")
         })?;
         tracing::debug!(extension = id, %context, "an extension's window opens");
-        let now = Instant::now();
         self.extension_popup = Some(ExtensionPopup {
             view,
             extension: id.to_string(),
             tab,
             context,
-            anchor,
-            shown: None,
+            sizing,
             focused: false,
-            size: largest,
-            sized: false,
-            generation: 0,
-            measuring_since: None,
-            opened: now,
-            next_measure: None,
+            inspected: false,
         });
         Ok(())
     }
 
     /// Closes the extension's window, if one is open. `refocus`: the page
     /// gets the focus back (the window was closed with Escape, or closed
-    /// itself); not when something else was clicked, which has it now.
+    /// itself); not when something else was clicked, which has it now - nor
+    /// when the window was never shown, as it never had the focus to give
+    /// back, and what has it now keeps it.
     pub fn close_extension_popup(&mut self, why: &'static str, refocus: bool) {
         let Some(open) = self.extension_popup.take() else {
             return;
@@ -223,6 +457,7 @@ impl BrowserWindow {
         if !refocus {
             self.extension_popup_closed = Some((open.extension.clone(), Instant::now()));
         }
+        let refocus = refocus && open.sizing.shown.is_some();
         drop(open);
         if refocus {
             if let Some(view) = self.active_view() {
@@ -240,16 +475,22 @@ impl BrowserWindow {
 
     /// Is the extension's window placed and visible?
     pub fn extension_popup_shown(&self) -> bool {
+        self.extension_popup_shown_for().is_some()
+    }
+
+    /// How long the extension's window has been shown, if it is.
+    pub fn extension_popup_shown_for(&self) -> Option<Duration> {
         self.extension_popup
             .as_ref()
-            .is_some_and(|open| open.shown.is_some())
+            .and_then(|open| open.sizing.shown)
+            .map(|shown| shown.elapsed())
     }
 
     /// Has the extension's window had the focus since it was shown?
     pub fn extension_popup_focused(&self) -> bool {
         self.extension_popup
             .as_ref()
-            .is_some_and(|open| open.shown.is_some() && open.focused)
+            .is_some_and(|open| open.sizing.shown.is_some() && open.focused)
     }
 
     /// The view of the open extension's window.
@@ -262,10 +503,7 @@ impl BrowserWindow {
     pub fn extension_popup_placement(&self) -> Option<(Rect, Rect)> {
         let open = self.extension_popup.as_ref()?;
         let size = logical_size(&self.window);
-        Some((
-            popup_rect(size, open.anchor, open.size, PopupAlign::End),
-            open.anchor,
-        ))
+        Some((open.sizing.bounds(size), open.sizing.anchor))
     }
 
     /// What the extensions menu shows in this window.
@@ -306,12 +544,13 @@ impl BrowserWindow {
     }
 
     /// The extensions changed: an open window whose page may not be shown
-    /// any more (turned off, removed, held back) closes.
+    /// any more (turned off, removed, held back, refused by the engine)
+    /// closes.
     pub fn check_extension_popup(&mut self, core: &Core) {
         let gone = self
             .extension_popup
             .as_ref()
-            .is_some_and(|open| core.extension_popup_url(&open.extension).is_none());
+            .is_some_and(|open| popup_url(core, &open.extension).is_none());
         if gone {
             self.close_extension_popup("the extension may not run any more", false);
         }
@@ -325,16 +564,21 @@ impl BrowserWindow {
         match event {
             // A page of the extension is there (the first, or one it went
             // on to): measure it.
-            ViewEvent::NavResult { url, success, .. } => {
-                if success
-                    && crate::extensions::id::extension_of_url(&url)
-                        == Some(open.extension.as_str())
-                {
-                    open.next_measure = None;
-                    self.measure_extension_popup(core);
-                } else if open.shown.is_none() {
-                    tracing::warn!(extension = %open.extension, "an extension's window did not load");
-                    self.close_extension_popup("its page did not load", true);
+            ViewEvent::NavResult {
+                url,
+                success,
+                superseded,
+                ..
+            } => {
+                let own_page =
+                    crate::extensions::id::extension_of_url(&url) == Some(open.extension.as_str());
+                match after_navigation(own_page, success, superseded, open.sizing.shown.is_some()) {
+                    Loaded::Measure => self.measure_extension_popup(core),
+                    Loaded::Close => {
+                        tracing::warn!(extension = %open.extension, "an extension's window did not load");
+                        self.close_extension_popup("its page did not load", true);
+                    }
+                    Loaded::Nothing => {}
                 }
             }
             ViewEvent::LoadFinished { url } => {
@@ -344,8 +588,11 @@ impl BrowserWindow {
             }
             ViewEvent::Focused { .. } => open.focused = true,
             ViewEvent::FocusLost => {
-                let settled = open.shown.is_some_and(|shown| shown.elapsed() >= SETTLE);
-                if settled && open.focused {
+                let settled = open
+                    .sizing
+                    .shown
+                    .is_some_and(|shown| shown.elapsed() >= SETTLE);
+                if settled && open.focused && !open.inspected {
                     self.close_extension_popup("something else got the focus", false);
                 }
             }
@@ -355,6 +602,16 @@ impl BrowserWindow {
                 self.close_extension_popup("its engine process failed", true);
             }
             ViewEvent::Command(Command::Escape) => self.close_extension_popup("Escape", true),
+            // Inspect, from its menu or its keys: the developer tools of this
+            // window, not of the tab under it. They are a window of their
+            // own and take the focus, which does not close this one from
+            // then on.
+            ViewEvent::Command(Command::DevTools) => {
+                if core.settings.devtools_enabled {
+                    open.inspected = true;
+                    open.view.open_devtools();
+                }
+            }
             ViewEvent::Command(command) => {
                 // The browser's shortcuts work in it, as anywhere.
                 self.close_extension_popup("a shortcut was used", true);
@@ -362,11 +619,20 @@ impl BrowserWindow {
             }
             // A link to a site: a tab, next to the one it was opened over.
             ViewEvent::NewWindow { url, user_gesture } => {
-                let (tab, context) = (open.tab, open.context.clone());
-                if !user_gesture || !crate::navigation::is_web_url(&url) {
+                if !crate::navigation::is_web_url(&url) {
                     return;
                 }
+                let (tab, context) = (open.tab, open.context.clone());
                 let tab = tab.filter(|tab| self.strip.get(*tab).is_some());
+                if !user_gesture {
+                    // Asked for by its script alone - on a timer, or while
+                    // it loads: not opened, as a page's pop-up is not. The
+                    // tab it was opened over says so, and offers it.
+                    if let Some(tab) = tab {
+                        self.note_blocked_popup(tab, url);
+                    }
+                    return;
+                }
                 if tab.is_some_and(|tab| !self.popup_allowance(tab)) {
                     return;
                 }
@@ -383,20 +649,19 @@ impl BrowserWindow {
         let Some(open) = self.extension_popup.as_mut() else {
             return;
         };
-        open.generation += 1;
-        if open.shown.is_none() {
-            open.measuring_since.get_or_insert_with(Instant::now);
-        }
-        let generation = open.generation;
+        let generation = open.sizing.ask(Instant::now());
         let window = self.window.id();
         let events = core.events.clone();
-        open.view.eval_with_result(MEASURE_SCRIPT, move |answer| {
+        let asked = open.view.eval_with_result(MEASURE_SCRIPT, move |answer| {
             let _ = events.send_event(UserEvent::Task(Box::new(move |app| {
                 if let Some(win) = app.windows.get_mut(&window) {
                     win.extension_popup_measured(&app.core, generation, &answer);
                 }
             })));
         });
+        if !asked {
+            open.sizing.not_asked(Instant::now());
+        }
     }
 
     /// The page of the extension's window said how large it is: the window
@@ -406,36 +671,21 @@ impl BrowserWindow {
         let Some(open) = self.extension_popup.as_mut() else {
             return;
         };
-        if open.generation != generation {
-            return;
-        }
-        let Some((width, height)) = parse_size(answer) else {
-            return;
-        };
-        let room = popup_room(window.1, open.anchor, PopupAlign::End);
-        let size = (
-            width.clamp(MIN_SIZE, MAX_WIDTH.min(window.0 - 12.0).max(MIN_SIZE)),
-            height.clamp(MIN_SIZE, MAX_HEIGHT.min(room).max(MIN_SIZE)),
-        );
-        let changed = (size.0 - open.size.0).abs() > 1.0 || (size.1 - open.size.1).abs() > 1.0;
-        open.size = size;
-        let rect = popup_rect(window, open.anchor, size, PopupAlign::End);
-        if open.shown.is_some() {
-            if changed {
-                open.view.set_bounds(rect);
+        match open
+            .sizing
+            .answered(generation, answer, window, Instant::now())
+        {
+            Measured::Nothing => {}
+            Measured::Resize(bounds) => open.view.set_bounds(bounds),
+            Measured::MeasureAgain(bounds) => {
+                open.view.set_bounds(bounds);
+                self.measure_extension_popup(core);
             }
-            open.next_measure = Some(Instant::now() + REMEASURE);
-            return;
+            Measured::Reveal(bounds) => {
+                open.view.set_bounds(bounds);
+                self.reveal_extension_popup();
+            }
         }
-        open.view.set_bounds(rect);
-        if !open.sized {
-            // The height was read at the largest width: it is read again at
-            // the width the window has now, before it is shown.
-            open.sized = true;
-            self.measure_extension_popup(core);
-            return;
-        }
-        self.reveal_extension_popup();
     }
 
     /// Shows the extension's window where it was placed, and gives it the
@@ -447,12 +697,11 @@ impl BrowserWindow {
         open.view.raise();
         open.view.set_visible(true);
         open.view.focus();
-        open.shown = Some(Instant::now());
-        open.next_measure = Some(Instant::now() + REMEASURE);
+        open.sizing.revealed(Instant::now());
         self.focus_later.set(false);
         tracing::debug!(
-            width = open.size.0,
-            height = open.size.1,
+            width = open.sizing.size.0,
+            height = open.sizing.size.1,
             "an extension's window is shown"
         );
     }
@@ -460,53 +709,28 @@ impl BrowserWindow {
     /// Measures an open extension's window again when it is time, and gives
     /// up on one whose page never came.
     pub fn extension_popup_tick(&mut self, core: &Core, now: Instant) {
-        let Some(open) = self.extension_popup.as_ref() else {
+        let window = logical_size(&self.window);
+        let Some(open) = self.extension_popup.as_mut() else {
             return;
         };
-        if open.shown.is_none() && now.duration_since(open.opened) >= LOAD_LIMIT {
-            tracing::warn!(extension = %open.extension, "an extension's window took too long to load");
-            self.close_extension_popup("its page took too long", true);
-            return;
-        }
-        if open.shown.is_none()
-            && open
-                .measuring_since
-                .is_some_and(|since| now.duration_since(since) >= MEASURE_LIMIT)
-        {
-            tracing::warn!(extension = %open.extension, "the page of an extension's window did not say its size");
-            let window = logical_size(&self.window);
-            if let Some(open) = self.extension_popup.as_mut() {
-                let room = popup_room(window.1, open.anchor, PopupAlign::End);
-                open.size = (
-                    FALLBACK_SIZE.0.min(window.0 - 12.0).max(MIN_SIZE),
-                    FALLBACK_SIZE.1.min(room).max(MIN_SIZE),
-                );
-                open.view
-                    .set_bounds(popup_rect(window, open.anchor, open.size, PopupAlign::End));
+        match open.sizing.tick(now, window) {
+            Due::Nothing => {}
+            Due::GiveUp => {
+                tracing::warn!(extension = %open.extension, "an extension's window took too long to load");
+                self.close_extension_popup("its page took too long", true);
             }
-            self.reveal_extension_popup();
-            return;
-        }
-        if open.next_measure.is_some_and(|due| now >= due) {
-            if let Some(open) = self.extension_popup.as_mut() {
-                open.next_measure = None;
+            Due::Fallback(bounds) => {
+                tracing::warn!(extension = %open.extension, "the page of an extension's window did not say its size");
+                open.view.set_bounds(bounds);
+                self.reveal_extension_popup();
             }
-            self.measure_extension_popup(core);
+            Due::Measure => self.measure_extension_popup(core),
         }
     }
 
     /// When the extension's window next wants attention.
     pub fn extension_popup_due(&self) -> Option<Instant> {
-        let open = self.extension_popup.as_ref()?;
-        let limit = (open.shown.is_none()).then_some(open.opened + LOAD_LIMIT);
-        let measured = open
-            .measuring_since
-            .filter(|_| open.shown.is_none())
-            .map(|since| since + MEASURE_LIMIT);
-        [open.next_measure, limit, measured]
-            .into_iter()
-            .flatten()
-            .min()
+        self.extension_popup.as_ref()?.sizing.due()
     }
 }
 
@@ -523,6 +747,10 @@ fn parse_size(answer: &str) -> Option<(f64, f64)> {
 mod tests {
     use super::*;
 
+    const WINDOW: (f64, f64) = (1280.0, 800.0);
+    /// A button on the toolbar, near the window's right edge.
+    const BUTTON: Rect = Rect::new(1100.0, 44.0, 32.0, 32.0);
+
     #[test]
     fn the_size_a_page_answers_is_read() {
         assert_eq!(parse_size("[320, 480]"), Some((320.0, 480.0)));
@@ -530,5 +758,162 @@ mod tests {
         assert_eq!(parse_size("null"), None);
         assert_eq!(parse_size("\"[1,2]\""), None);
         assert_eq!(parse_size("[1e400, 3]"), None);
+    }
+
+    #[test]
+    fn a_window_is_measured_at_the_least_height_and_shown_at_the_size_of_its_page() {
+        let now = Instant::now();
+        let (mut sizing, made) = Sizing::new(WINDOW, BUTTON, now);
+        // Made as wide as an extension's window may be, and as low.
+        assert_eq!((made.width, made.height), (800.0, MIN_SIZE));
+        assert_eq!(made.y, BUTTON.bottom() + 4.0);
+        // The page takes 300 px; at 800 px it is not as tall as it will be.
+        let first = sizing.ask(now);
+        let again = sizing.answered(first, "[300, 120]", WINDOW, now);
+        // Measured again at its own width - and still at the least height,
+        // so that a page as tall as its view is not taken to be that tall.
+        let Measured::MeasureAgain(bounds) = again else {
+            panic!("the window was not measured again: {again:?}");
+        };
+        assert_eq!((bounds.width, bounds.height), (300.0, MIN_SIZE));
+        assert_eq!(bounds.right(), BUTTON.right());
+        assert!(sizing.shown.is_none());
+        let second = sizing.ask(now);
+        let shown = sizing.answered(second, "[300, 180]", WINDOW, now);
+        assert_eq!(
+            shown,
+            Measured::Reveal(Rect::new(832.0, BUTTON.bottom() + 4.0, 300.0, 180.0))
+        );
+        sizing.revealed(now);
+        // Shown, it follows its page: larger, then smaller again.
+        let third = sizing.ask(now);
+        assert!(matches!(
+            sizing.answered(third, "[300, 240]", WINDOW, now),
+            Measured::Resize(bounds) if bounds.height == 240.0
+        ));
+        let fourth = sizing.ask(now);
+        assert!(matches!(
+            sizing.answered(fourth, "[300, 180]", WINDOW, now),
+            Measured::Resize(bounds) if bounds.height == 180.0
+        ));
+        let fifth = sizing.ask(now);
+        assert_eq!(
+            sizing.answered(fifth, "[300, 180]", WINDOW, now),
+            Measured::Nothing
+        );
+    }
+
+    #[test]
+    fn a_window_is_no_larger_than_chromium_allows_nor_than_the_room_under_its_button() {
+        let now = Instant::now();
+        let (mut sizing, _) = Sizing::new((1280.0, 400.0), BUTTON, now);
+        let first = sizing.ask(now);
+        let Measured::MeasureAgain(bounds) =
+            sizing.answered(first, "[2000, 900]", (1280.0, 400.0), now)
+        else {
+            panic!("not measured again");
+        };
+        assert_eq!((bounds.width, bounds.height), (800.0, MIN_SIZE));
+        let second = sizing.ask(now);
+        let Measured::Reveal(bounds) = sizing.answered(second, "[2000, 900]", (1280.0, 400.0), now)
+        else {
+            panic!("not shown");
+        };
+        // The room under the button: 400 - 80 (its bottom and the gap) - 6.
+        assert_eq!((bounds.width, bounds.height), (800.0, 314.0));
+    }
+
+    #[test]
+    fn a_late_answer_is_not_taken_for_the_latest() {
+        let now = Instant::now();
+        let (mut sizing, _) = Sizing::new(WINDOW, BUTTON, now);
+        let first = sizing.ask(now);
+        let second = sizing.ask(now);
+        assert_eq!(
+            sizing.answered(first, "[300, 180]", WINDOW, now),
+            Measured::Nothing
+        );
+        assert!(!sizing.sized);
+        assert!(matches!(
+            sizing.answered(second, "[300, 180]", WINDOW, now),
+            Measured::MeasureAgain(_)
+        ));
+    }
+
+    #[test]
+    fn a_page_that_answers_with_nothing_is_asked_again_shown_or_not() {
+        let now = Instant::now();
+        let (mut sizing, _) = Sizing::new(WINDOW, BUTTON, now);
+        // Hidden: an empty page answers [0, 0].
+        let first = sizing.ask(now);
+        assert_eq!(
+            sizing.answered(first, "[0, 0]", WINDOW, now),
+            Measured::Nothing
+        );
+        assert_eq!(sizing.next_measure, Some(now + REMEASURE));
+        assert_eq!(sizing.tick(now + REMEASURE, WINDOW), Due::Measure);
+        // Shown at the size most windows have, as it never said its own.
+        let second = sizing.ask(now + REMEASURE);
+        sizing.answered(second, "[0, 0]", WINDOW, now + REMEASURE);
+        let Due::Fallback(bounds) = sizing.tick(now + MEASURE_LIMIT, WINDOW) else {
+            panic!("not shown at the fallback size");
+        };
+        assert_eq!((bounds.width, bounds.height), FALLBACK_SIZE);
+        sizing.revealed(now + MEASURE_LIMIT);
+        // Shown: an unreadable answer, or one that never comes, does not end
+        // the measuring - the page is asked until it says its size.
+        let mut at = now + MEASURE_LIMIT;
+        for answer in ["[0, 0]", "null", ""] {
+            at += REMEASURE;
+            assert_eq!(sizing.tick(at, WINDOW), Due::Measure);
+            let asked = sizing.ask(at);
+            assert_eq!(
+                sizing.answered(asked, answer, WINDOW, at),
+                Measured::Nothing
+            );
+            assert_eq!(sizing.due(), Some(at + REMEASURE));
+        }
+        at += REMEASURE;
+        assert_eq!(sizing.tick(at, WINDOW), Due::Measure);
+        sizing.ask(at);
+        // No answer at all.
+        assert_eq!(sizing.tick(at + REMEASURE, WINDOW), Due::Nothing);
+        assert_eq!(sizing.tick(at + ANSWER_LIMIT, WINDOW), Due::Measure);
+        // A question that could not be put.
+        sizing.not_asked(at + ANSWER_LIMIT);
+        assert_eq!(sizing.due(), Some(at + ANSWER_LIMIT + REMEASURE));
+        // And once it has content, it gets its size.
+        at += ANSWER_LIMIT + REMEASURE;
+        assert_eq!(sizing.tick(at, WINDOW), Due::Measure);
+        let asked = sizing.ask(at);
+        assert!(matches!(
+            sizing.answered(asked, "[300, 150]", WINDOW, at),
+            Measured::Resize(bounds) if (bounds.width, bounds.height) == (300.0, 150.0)
+        ));
+    }
+
+    #[test]
+    fn a_page_that_never_comes_is_given_up() {
+        let now = Instant::now();
+        let (mut sizing, _) = Sizing::new(WINDOW, BUTTON, now);
+        assert_eq!(sizing.due(), Some(now + LOAD_LIMIT));
+        assert_eq!(sizing.tick(now + SETTLE, WINDOW), Due::Nothing);
+        assert_eq!(sizing.tick(now + LOAD_LIMIT, WINDOW), Due::GiveUp);
+    }
+
+    #[test]
+    fn only_the_failure_of_the_page_it_is_loading_closes_a_window_never_shown() {
+        // A page of its own extension is there: measured, shown or not.
+        assert_eq!(after_navigation(true, true, false, false), Loaded::Measure);
+        assert_eq!(after_navigation(true, true, true, true), Loaded::Measure);
+        // Its page went on to another of its pages while it loaded, or tried
+        // to go somewhere it may not: the end of that navigation is not the
+        // end of the page it is loading.
+        assert_eq!(after_navigation(true, false, true, false), Loaded::Nothing);
+        assert_eq!(after_navigation(false, false, true, false), Loaded::Nothing);
+        // Its own page failed: it closes, if it was never shown.
+        assert_eq!(after_navigation(true, false, false, false), Loaded::Close);
+        assert_eq!(after_navigation(false, true, false, false), Loaded::Close);
+        assert_eq!(after_navigation(true, false, false, true), Loaded::Nothing);
     }
 }

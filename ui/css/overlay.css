@@ -717,6 +717,11 @@ body.overlay {
   justify-content: flex-end;
   gap: 8px;
 }
+/* Waiting for the host: looks disabled, and keeps the keyboard focus. */
+.ext-confirm-actions .btn[aria-disabled="true"] {
+  opacity: 0.5;
+  pointer-events: none;
+}
 /* Why extensions do not run here: one note under the heading. */
 .ext-notes {
   padding: 0 0 6px;

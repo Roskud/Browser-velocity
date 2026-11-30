@@ -750,15 +750,29 @@ pub struct ExtensionPopupSpec {
     /// The page the extension's manifest names for its toolbar button.
     pub url: String,
     pub bounds: Rect,
+    /// Its color scheme, which pages are offered (on Windows).
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub appearance: Appearance,
     pub devtools: bool,
+    /// What the user chose for forms, as in tabs.
+    pub general_autofill: bool,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub password_autosave: bool,
 }
+
+/// What an extension's window shows behind a page that paints no background
+/// of its own: white in either theme, as in Chrome's extension windows -
+/// such pages are made for that, and their text is black. (The browser's
+/// graphite would leave it unreadable.) A page that declares a dark color
+/// scheme gets the engine's dark canvas all the same. The window is hidden
+/// until its page has been measured, so this is never seen as a flash.
+pub const EXTENSION_BACKGROUND: (u8, u8, u8, u8) = (255, 255, 255, 255);
 
 /// A WebView showing an extension's window: the page its toolbar button
 /// opens, under that button. It is created hidden and shown once its page
 /// has been measured; it has no bridge to the browser, and shows only pages
-/// of its own extension. A link it follows to a site is reported, to become
-/// a tab.
+/// of its own extension. A site it is to show is reported (on Windows), to
+/// become a tab.
 pub struct ExtensionPopupView {
     pub id: ViewId,
     webview: WebView,
@@ -780,29 +794,21 @@ pub fn create_extension_popup_view(
         #[cfg(not(windows))]
         let builder = builder.with_url(url.clone());
         let nav_extension = extension.clone();
-        let nav_sink = sink.clone();
         let builder = builder
             .with_bounds(to_wry_rect(spec.bounds))
             .with_visible(false)
             .with_focused(false)
-            .with_background_color(spec.appearance.background())
+            .with_background_color(EXTENSION_BACKGROUND)
             .with_devtools(spec.devtools)
             .with_hotkeys_zoom(false)
             .with_back_forward_navigation_gestures(false)
-            // Pages of its own extension only. A site it is asked to show
-            // opens as a tab instead; anything else goes nowhere.
+            .with_general_autofill_enabled(spec.general_autofill)
+            // Pages of its own extension only; anything else goes nowhere
+            // here. A site it was to go to is reported by a handler that
+            // runs after this one and knows whether the user asked for it
+            // (`win::attach_extension_popup`).
             .with_navigation_handler(move |target: String| {
-                if crate::extensions::id::extension_of_url(&target) == Some(nav_extension.as_str())
-                {
-                    return true;
-                }
-                if crate::navigation::is_web_url(&target) {
-                    nav_sink.send(ViewEvent::NewWindow {
-                        url: target,
-                        user_gesture: true,
-                    });
-                }
-                false
+                crate::extensions::id::extension_of_url(&target) == Some(nav_extension.as_str())
             })
             .with_new_window_req_handler(|_url, _features| NewWindowResponse::Deny);
         #[cfg(windows)]
@@ -817,7 +823,7 @@ pub fn create_extension_popup_view(
     })?;
     #[cfg(windows)]
     {
-        super::win::attach_extension_popup(&webview, sink);
+        super::win::attach_extension_popup(&webview, sink, &spec);
         if let Err(err) = webview.load_url(&url) {
             tracing::warn!(%err, "an extension's window failed to start loading");
         }
@@ -832,11 +838,38 @@ pub fn create_extension_popup_view(
 }
 
 impl ExtensionPopupView {
-    /// Evaluates script and passes the JSON result to `done`.
-    pub fn eval_with_result(&self, script: &str, done: impl Fn(String) + Send + 'static) {
-        if let Err(err) = self.webview.evaluate_script_with_callback(script, done) {
-            tracing::debug!(%err, "a script in an extension's window failed");
+    /// Evaluates script and passes the JSON result to `done`. False when the
+    /// script could not be handed to the engine (`done` is never called).
+    pub fn eval_with_result(&self, script: &str, done: impl Fn(String) + Send + 'static) -> bool {
+        match self.webview.evaluate_script_with_callback(script, done) {
+            Ok(()) => true,
+            Err(err) => {
+                tracing::debug!(%err, "a script in an extension's window failed");
+                false
+            }
         }
+    }
+
+    /// Opens the developer tools of the window's page.
+    pub fn open_devtools(&self) {
+        self.webview.open_devtools();
+    }
+
+    /// What the engine has of the window's settings (the self-test reads
+    /// them back).
+    #[cfg(windows)]
+    pub fn engine_settings(&self) -> Option<super::win::PopupSettings> {
+        super::win::popup_settings(&self.webview)
+    }
+
+    /// Where the window is in its parent, in physical pixels, and whether it
+    /// is the topmost of the parent's views at its middle.
+    #[cfg(windows)]
+    pub fn placement(
+        &self,
+        parent: windows::Win32::Foundation::HWND,
+    ) -> Option<super::win::Placement> {
+        super::win::placement(&self.webview, parent)
     }
 
     pub fn set_bounds(&self, bounds: Rect) {

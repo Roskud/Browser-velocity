@@ -1399,6 +1399,149 @@ test("the extensions menu can be driven with the keyboard, the rows and the link
   await expect(more).toBeFocused();
 });
 
+test("Enter goes to the control that has the focus, not to a row the arrows lit before", async ({ page }) => {
+  await openPopup(page, "extensions_menu", extensionsMenu);
+  const selected = page.locator(".menu-item.selected");
+  await page.keyboard.press("ArrowDown");
+  await expect(selected.locator(".label")).toHaveText("Dark Reader");
+  // Tab to Dark Reader's pin: the row is not lit any more, and Enter pins.
+  await page.keyboard.press("Tab");
+  await page.keyboard.press("Tab");
+  const pin = extRow(page, DARK_READER).locator('[data-action="pin"]');
+  await expect(pin).toBeFocused();
+  await expect(selected).toHaveCount(0);
+  await page.keyboard.press("Enter");
+  await expect.poll(() => calls(page, "extensions.pin")).toBe(1);
+  expect(await lastCall(page, "extensions.pin")).toEqual({ id: DARK_READER, pinned: true });
+  // Its other actions open from their own button the same way.
+  await page.keyboard.press("Tab");
+  await expect(extRow(page, DARK_READER).locator('[data-action="more"]')).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(page.locator(".ext-more")).toHaveCount(1);
+  expect(await calls(page, "extensions.popup")).toBe(0);
+  // An arrow takes the keyboard back to the rows: Enter is the lit row's.
+  await page.keyboard.press("ArrowDown");
+  await expect(selected.locator(".label")).toHaveText("Dark Reader");
+  await page.keyboard.press("Enter");
+  expect(await lastCall(page, "extensions.popup")).toEqual({ id: DARK_READER });
+  expect(await calls(page, "extensions.pin")).toBe(1);
+});
+
+test("the keyboard stays in the extensions menu through the question before a removal", async ({ page }) => {
+  const errors = await openPopup(page, "extensions_menu", extensionsMenu);
+  const focusedText = () => page.evaluate(() => (document.activeElement.textContent || "").trim() || document.activeElement.tagName);
+  // Tab to Dark Reader's ⋯ and open its actions; Tab down to the removal.
+  for (let step = 0; step < 3; step += 1) await page.keyboard.press("Tab");
+  await expect(extRow(page, DARK_READER).locator('[data-action="more"]')).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(page.locator(".ext-more")).toHaveCount(1);
+  for (let step = 0; step < 4; step += 1) await page.keyboard.press("Tab");
+  expect(await focusedText()).toBe("Remove from Velocity");
+  // The question: its Cancel has the focus, and the next Tab is its Remove.
+  await page.keyboard.press("Enter");
+  const confirm = page.locator(".ext-confirm");
+  await expect(confirm).toHaveCount(1);
+  await expect(confirm.locator('[data-action="remove-cancel"]')).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(confirm.locator('[data-action="remove-ok"]')).toBeFocused();
+  await page.keyboard.press("Shift+Tab");
+  // No: back to the row that asked.
+  await page.keyboard.press("Enter");
+  await expect(confirm).toHaveCount(0);
+  await expect(page.locator('.ext-more [data-action="remove-row"]')).toBeFocused();
+  expect(await calls(page, "extensions.remove")).toBe(0);
+  // Pinned from its actions: the focus stays on that row as it is drawn anew.
+  await page.keyboard.press("Shift+Tab");
+  await expect(page.locator('.ext-more [data-action="pin-row"]')).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(page.locator('.ext-more [data-action="pin-row"]')).toHaveText("Unpin from toolbar");
+  await expect(page.locator('.ext-more [data-action="pin-row"]')).toBeFocused();
+  // Yes: removed, and the keyboard goes on from the row in its place.
+  await page.keyboard.press("Tab");
+  await page.keyboard.press("Enter");
+  await expect(confirm.locator('[data-action="remove-cancel"]')).toBeFocused();
+  await page.keyboard.press("Tab");
+  await page.keyboard.press("Enter");
+  await expect(extRow(page, DARK_READER)).toHaveCount(0);
+  expect(await lastCall(page, "extensions.remove")).toEqual({ id: DARK_READER });
+  await expect(extRow(page, NOTES).locator('[data-action="open"]')).toBeFocused();
+  expect(errors).toEqual([]);
+});
+
+test("a removal the host takes its time over keeps the keyboard in the extensions menu", async ({ page }) => {
+  const errors = await openPopup(page, "extensions_menu", extensionsMenu);
+  // The real host answers after its database: here, 150 ms later.
+  await page.evaluate(() => {
+    const post = window.ipc.postMessage;
+    window.ipc.postMessage = (text) => {
+      if (JSON.parse(text).cmd === "extensions.remove") setTimeout(() => post(text), 150);
+      else post(text);
+    };
+  });
+  const remove = async () => {
+    await extRow(page, NOTES).locator('[data-action="more"]').focus();
+    await page.keyboard.press("Enter");
+    await page.locator('.ext-more [data-action="remove-row"]').focus();
+    await page.keyboard.press("Enter");
+    await page.keyboard.press("Tab");
+    await expect(page.locator('.ext-confirm [data-action="remove-ok"]')).toBeFocused();
+    await page.keyboard.press("Enter");
+  };
+  // A failure: said in the question's place, and Remove has the focus again.
+  await page.evaluate(() => (window.__mock.fixtures["extensions.remove"] = { __error: { code: "extension_write_failed", message: "x" } }));
+  await remove();
+  await expect(page.locator(".ext-confirm .text")).toHaveText("Something went wrong. Try again.");
+  await expect(page.locator('.ext-confirm [data-action="remove-ok"]')).toBeFocused();
+  // Removed: the keyboard goes on from the row now in its place.
+  await page.evaluate(() => (window.__mock.fixtures["extensions.remove"] = null));
+  await page.keyboard.press("Enter");
+  await expect(extRow(page, NOTES)).toHaveCount(0);
+  await expect(extRow(page, UBLOCK).locator('[data-action="open"]')).toBeFocused();
+  expect(errors).toEqual([]);
+});
+
+test("the menu of one extension keeps the keyboard through the question before its removal", async ({ page }) => {
+  const errors = await openPopup(page, "extension_menu", { state: EXT_STATE, item: extensionsMenu.items[2] });
+  await page.locator(".menu-item.danger").focus();
+  await page.keyboard.press("Enter");
+  await expect(page.locator('[data-action="remove-cancel"]')).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(page.locator(".ext-confirm")).toHaveCount(0);
+  await expect(page.locator('[data-action="remove-row"]')).toBeFocused();
+  expect(await calls(page, "extensions.remove")).toBe(0);
+  expect(errors).toEqual([]);
+});
+
+test("an extension the engine did not start: its menus say why, and offer no page of it", async ({ page }) => {
+  const item = { ...extensionsMenu.items[2], problem: "Manifest is not valid (0x80004004)" };
+  // The menu of its button (which the toolbar opens when the window is refused).
+  let errors = await openPopup(page, "extension_menu", { state: EXT_STATE, item });
+  const words_en = await words(page);
+  await expect(page.locator(".ext-note.warn .text")).toHaveText(words_en["ext.problem"]);
+  // The engine's own words are not shown.
+  await expect(page.locator("#popup")).not.toContainText("0x80004004");
+  await expect(page.locator('[data-action="popup"]')).toBeDisabled();
+  await expect(page.locator('[data-action="options"]')).toBeDisabled();
+  await expect(page.locator('[data-action="remove-row"]')).toBeEnabled();
+  await page.locator('[data-action="popup"]').click({ force: true });
+  expect(await calls(page, "extensions.popup")).toBe(0);
+  expect(errors).toEqual([]);
+  // In the extensions menu its row opens its actions, which say why.
+  const data = clone(extensionsMenu);
+  data.items[2] = item;
+  errors = await openPopup(page, "extensions_menu", data);
+  await extRow(page, UBLOCK).locator(".ext-open").click();
+  expect(await calls(page, "extensions.popup")).toBe(0);
+  await expect(page.locator(".ext-more .ext-note.warn .text")).toHaveText(words_en["ext.problem"]);
+  await expect(page.locator('.ext-more [data-action="popup"]')).toBeDisabled();
+  await extRow(page, UBLOCK).locator(".ext-open").click();
+  await expect(page.locator(".ext-more")).toHaveCount(0);
+  // The others open their windows as before.
+  await extRow(page, DARK_READER).locator(".ext-open").click();
+  expect(await lastCall(page, "extensions.popup")).toEqual({ id: DARK_READER });
+  expect(errors).toEqual([]);
+});
+
 test("a long list of extensions scrolls; the heading and the links stay in view", async ({ page }) => {
   const data = clone(extensionsMenu);
   data.items = Array.from({ length: 30 }, (_, index) => ({

@@ -509,9 +509,12 @@ pub struct SelfTest {
     extension_package: String,
     extension_tab: Option<TabId>,
     /// What the toolbar, the extensions menu or the extension's window last
-    /// answered a question of the step, and when the question was asked.
-    extension_ui: Arc<std::sync::Mutex<Option<String>>>,
+    /// answered a question of the step (with the phase it was asked in), and
+    /// when the question was asked.
+    extension_ui: Arc<std::sync::Mutex<Option<(u8, String)>>>,
     extension_ui_asked: Option<Instant>,
+    /// When the test last closed the extension's window.
+    extension_closed: Option<Instant>,
     /// What was seen of the extension's window, for the report.
     extension_window: String,
     /// Progress of the content-filter step.
@@ -867,6 +870,7 @@ impl SelfTest {
             extension_tab: None,
             extension_ui: Arc::new(std::sync::Mutex::new(None)),
             extension_ui_asked: None,
+            extension_closed: None,
             extension_window: String::new(),
             blocking_phase: 0,
             blocking_under_catch_all: false,
@@ -932,10 +936,15 @@ impl SelfTest {
         tracing::info!(step = name, status, detail = %detail, "self-test step");
         if status == "fail" {
             // Whatever the step left behind must not fail the next ones: a
-            // popup on screen, or a proxy mode that holds tabs back.
+            // popup on screen, a proxy mode that holds tabs back, or a
+            // private window (the steps that use one look for theirs among
+            // the windows that are private).
             let core = &mut app.core;
             let direct = core.settings.proxy_mode == crate::proxy::config::ProxyMode::Direct;
-            for win in app.windows.values_mut() {
+            for (id, win) in app.windows.iter_mut() {
+                if win.private {
+                    core.queue(super::state::AppAction::ForceCloseWindow(*id));
+                }
                 if win.overlay_kind().is_some() {
                     win.dismiss_overlay(core, "self-test");
                 }
@@ -2646,6 +2655,93 @@ const EXTENSION_ICON: &str =
 /// What the host asks the extension's window: where it is, and its mark.
 const EXTENSION_POPUP_PROBE: &str =
     "[location.href, document.documentElement.getAttribute('data-velocity-selftest-popup')]";
+/// What the host asks the toolbar of a private window: does it show that
+/// window's state (its private badge), and are the extensions button and
+/// the pins hidden? Both are hidden until a state says otherwise, so only
+/// an answer that shows the badge says anything.
+const PRIVATE_TOOLBAR_PROBE: &str = "(() => { const badge = document.getElementById('private-badge'); const menu = document.getElementById('btn-extensions'); const pins = document.getElementById('ext-pins'); return [!!badge && !badge.classList.contains('hidden'), !!menu && menu.hidden, !!pins && pins.hidden]; })()";
+
+/// Where Windows has the extension's window, against `rect`, where the
+/// browser placed it (logical pixels): the same rectangle within 2 px at the
+/// window's scale, and the topmost of the window's views at its middle, not
+/// under the tab. What was seen, for the report.
+#[cfg(windows)]
+fn extension_window_on_screen(
+    win: &BrowserWindow,
+    rect: crate::browser::layout::Rect,
+) -> Result<String, String> {
+    use tao::platform::windows::WindowExtWindows;
+    let parent = windows::Win32::Foundation::HWND(win.window.hwnd() as _);
+    let scale = win.window.scale_factor();
+    let Some(((x, y, width, height), topmost)) = win
+        .extension_popup_view()
+        .and_then(|view| view.placement(parent))
+    else {
+        return Err("Windows did not say where the extension's window is".into());
+    };
+    let seen = [x, y, width, height];
+    let placed =
+        [rect.x, rect.y, rect.width, rect.height].map(|value| (value * scale).round() as i32);
+    if seen
+        .iter()
+        .zip(placed)
+        .any(|(seen, placed)| (seen - placed).abs() > 2)
+    {
+        return Err(format!(
+            "Windows has the extension's window at {seen:?} px (x, y, width, height), not where it was placed: {placed:?} px ({rect:?} at scale {scale})"
+        ));
+    }
+    if !topmost {
+        return Err(format!(
+            "Windows has the extension's window at {seen:?} px, but another of the browser's views covers its middle"
+        ));
+    }
+    Ok(format!(
+        "Windows has it there, {width}x{height} px at ({x}, {y}) at scale {scale}, with nothing of the browser's over its middle"
+    ))
+}
+
+#[cfg(not(windows))]
+fn extension_window_on_screen(
+    _win: &BrowserWindow,
+    _rect: crate::browser::layout::Rect,
+) -> Result<String, String> {
+    Err("extension windows are WebView2's".into())
+}
+
+/// What the engine has of the extension window's settings, against what the
+/// browser gives it: white behind a page that paints no background, no drag
+/// regions of the window declared by its page, and forms as the user chose.
+#[cfg(windows)]
+fn extension_window_settings(win: &BrowserWindow, core: &super::Core) -> Result<String, String> {
+    let Some(seen) = win
+        .extension_popup_view()
+        .and_then(|view| view.engine_settings())
+    else {
+        return Err("the engine did not say how the extension's window is set up".into());
+    };
+    let wanted = crate::webview::win::PopupSettings {
+        background: crate::webview::host::EXTENSION_BACKGROUND,
+        drag_regions: false,
+        general_autofill: core.settings.general_autofill,
+        password_autosave: core.settings.password_autosave,
+    };
+    if seen != wanted {
+        return Err(format!(
+            "the engine has the extension's window set up as {seen:?}, expected {wanted:?}"
+        ));
+    }
+    Ok(format!(
+        "the engine has white behind its page, no drag regions of the window for it, and form filling {} and password saving {} as chosen",
+        if seen.general_autofill { "on" } else { "off" },
+        if seen.password_autosave { "on" } else { "off" }
+    ))
+}
+
+#[cfg(not(windows))]
+fn extension_window_settings(_win: &BrowserWindow, _core: &super::Core) -> Result<String, String> {
+    Err("extension windows are WebView2's".into())
+}
 
 /// What a document answered to `EXTENSION_PROBE`.
 struct ExtensionMarks {
@@ -2812,15 +2908,22 @@ fn step_extension(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     let again = |since: Option<Instant>, ms: u64| {
         since.is_none_or(|since| since.elapsed() >= Duration::from_millis(ms))
     };
-    // The last answer of the toolbar, the menu or the extension's window.
+    // The last answer of the toolbar, the menu or the extension's window to
+    // a question of this phase: one asked in an earlier phase, and answered
+    // late, is about something else and is dropped.
     fn take_ui(test: &mut SelfTest) -> Option<String> {
-        test.extension_ui.lock().ok()?.take()
+        let phase = test.extension_phase;
+        match test.extension_ui.lock().ok()?.take() {
+            Some((asked_in, answer)) if asked_in == phase => Some(answer),
+            _ => None,
+        }
     }
     fn answer_ui(test: &SelfTest) -> impl Fn(String) + Send + 'static {
         let slot = test.extension_ui.clone();
+        let phase = test.extension_phase;
         move |answer| {
             if let Ok(mut slot) = slot.lock() {
-                *slot = Some(answer);
+                *slot = Some((phase, answer));
             }
         }
     }
@@ -3207,13 +3310,26 @@ fn step_extension(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             Poll::Pending
         }
         // A click on its button opens its window, under the button, with
-        // the page its manifest names and of the size that page has.
+        // the page its manifest names and of the size that page has. Then
+        // the test reports to the window's handler what the engine reports
+        // for Escape, a loss of focus and a click into the page, one in
+        // each phase - always after the time in which a loss of focus is
+        // the focus being handed to the window.
         42 | 44 | 46 => {
             let Some(win) = app.windows.values().next() else {
                 return Poll::Fail("no window".into());
             };
             if !win.extension_popup_shown() {
-                if win.extension_popup_of().is_none() && again(test.extension_since, 3000) {
+                // A click on its button this soon after the test closed its
+                // window would count as the click that closed it
+                // (`extension_popup::SAME_CLICK`) and open nothing.
+                let closed_before = test
+                    .extension_closed
+                    .is_none_or(|closed| closed.elapsed() >= Duration::from_millis(500));
+                if win.extension_popup_of().is_none()
+                    && closed_before
+                    && again(test.extension_since, 3000)
+                {
                     win.chrome_view().eval(&format!(
                         "document.querySelector('.ext-pin[data-extension=\"{extension}\"]')?.click()"
                     ));
@@ -3221,9 +3337,19 @@ fn step_extension(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                 }
                 return Poll::Pending;
             }
+            // Well past the 150 ms after it was shown in which a loss of
+            // focus counts as the focus being handed to it
+            // (`extension_popup::SETTLE`): nothing is reported inside them.
+            let settled = win
+                .extension_popup_shown_for()
+                .is_some_and(|shown| shown >= Duration::from_millis(400));
+            if !settled {
+                return Poll::Pending;
+            }
             if test.extension_phase == 44 {
-                // Shown, and given the focus: losing it closes the window.
-                if !win.extension_popup_focused() || !waited(test.extension_since, 400) {
+                // Given the focus by the engine: a loss of it closes the
+                // window.
+                if !win.extension_popup_focused() {
                     return Poll::Pending;
                 }
                 let core = &mut app.core;
@@ -3236,18 +3362,16 @@ fn step_extension(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                 win.on_view_event(core, view, crate::webview::events::ViewEvent::FocusLost);
                 if win.extension_popup_of().is_some() {
                     return Poll::Fail(
-                        "the extension's window stayed open when it lost the focus".into(),
+                        "the extension's window stayed open when a loss of its focus was reported to it".into(),
                     );
                 }
+                test.extension_closed = Some(Instant::now());
                 test.extension_since = None;
                 test.extension_phase = 46;
                 return Poll::Pending;
             }
             if test.extension_phase == 46 {
                 // A click into the page closes it.
-                if !waited(test.extension_since, 400) {
-                    return Poll::Pending;
-                }
                 let core = &mut app.core;
                 let Some(win) = app.windows.values_mut().next() else {
                     return Poll::Fail("no window".into());
@@ -3262,7 +3386,7 @@ fn step_extension(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                 );
                 if win.extension_popup_of().is_some() {
                     return Poll::Fail(
-                        "the extension's window stayed open when the page was clicked".into(),
+                        "the extension's window stayed open when a click into the page was reported".into(),
                     );
                 }
                 // The same web page again, in a private window.
@@ -3299,11 +3423,21 @@ fn step_extension(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             let sized = (290.0..=360.0).contains(&rect.width) && (170.0..=260.0).contains(&rect.height);
             if !fits || !under || !sized {
                 return Poll::Fail(format!(
-                    "the extension's window is at {rect:?} for the button at {anchor:?} in a window of {width}x{height}: expected under the button, inside the window, about 300x180"
+                    "the extension's window was placed at {rect:?} for the button at {anchor:?} in a window of {width}x{height}: expected under the button, inside the window, about 300x180"
                 ));
             }
+            // That is what the browser asked for; where Windows has it, and
+            // what the engine was given for it, are read back.
+            let on_screen = match extension_window_on_screen(win, rect) {
+                Ok(seen) => seen,
+                Err(why) => return Poll::Fail(why),
+            };
+            let set_up = match extension_window_settings(win, &app.core) {
+                Ok(seen) => seen,
+                Err(why) => return Poll::Fail(why),
+            };
             test.extension_window = format!(
-                "{}x{} px under its button",
+                "placed {}x{} under its button; {on_screen}; {set_up}",
                 rect.width.round(),
                 rect.height.round()
             );
@@ -3321,14 +3455,17 @@ fn step_extension(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                 crate::webview::events::ViewEvent::Command(crate::browser::commands::Command::Escape),
             );
             if win.extension_popup_of().is_some() {
-                return Poll::Fail("Escape did not close the extension's window".into());
+                return Poll::Fail("Escape, reported to the extension's window, did not close it".into());
             }
+            test.extension_closed = Some(Instant::now());
             test.extension_since = None;
             test.extension_ui_asked = None;
             test.extension_phase = 44;
             Poll::Pending
         }
-        // A private window: the extension does not run there.
+        // A private window: the extension does not run there. Whatever is
+        // found wrong, the window is closed first: the steps that follow
+        // look for a private window of their own.
         4 => {
             let Some((private_id, private_title)) = app
                 .windows
@@ -3350,36 +3487,83 @@ fn step_extension(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                 test.extension_since.get_or_insert_with(Instant::now);
                 return Poll::Pending;
             }
-            // Nor is it offered there: no button, no window.
+            let fail = |app: &mut App, why: String| {
+                app.core
+                    .queue(super::state::AppAction::ForceCloseWindow(private_id));
+                Poll::Fail(why)
+            };
+            if private_title != "Velocity Test Page 3" {
+                return fail(
+                    app,
+                    format!("the extension ran in a private window: the page's title is {private_title:?}"),
+                );
+            }
+            // Nor does its window open there.
             let core = &mut app.core;
-            if let Some(private) = app.windows.get_mut(&private_id) {
-                if private.snapshot(core)["extensions"]["shown"] != json!(false) {
-                    return Poll::Fail("a private window's toolbar offers extensions".into());
-                }
-                let anchor = crate::browser::layout::Rect::new(0.0, 0.0, 32.0, 32.0);
-                match private.open_extension_popup(core, &extension, anchor) {
-                    Err(err) if err.code == "extension_private" => {}
-                    other => {
-                        return Poll::Fail(format!(
+            let refused = match app.windows.get_mut(&private_id) {
+                Some(private) => {
+                    let anchor = crate::browser::layout::Rect::new(0.0, 0.0, 32.0, 32.0);
+                    match private.open_extension_popup(core, &extension, anchor) {
+                        Err(err) if err.code == "extension_private" => Ok(()),
+                        other => Err(format!(
                             "an extension's window was asked for in a private window: {other:?}"
-                        ))
+                        )),
                     }
                 }
+                None => Err("the private window went away".into()),
+            };
+            if let Err(why) = refused {
+                return fail(app, why);
             }
-            app.core
-                .queue(super::state::AppAction::ForceCloseWindow(private_id));
-            if private_title != "Velocity Test Page 3" {
-                return Poll::Fail(format!(
-                    "the extension ran in a private window: the page's title is {private_title:?}"
-                ));
+            test.extension_ui_asked = None;
+            test.extension_phase = 48;
+            Poll::Pending
+        }
+        // Nor is it offered there: once the private window's toolbar shows
+        // that window's state, it shows no extensions button and no pins.
+        48 => {
+            let Some(private_id) = app
+                .windows
+                .iter()
+                .find(|(_, win)| win.private)
+                .map(|(id, _)| *id)
+            else {
+                return Poll::Fail("the private window went away".into());
+            };
+            let fail = |app: &mut App, why: String| {
+                app.core
+                    .queue(super::state::AppAction::ForceCloseWindow(private_id));
+                Poll::Fail(why)
+            };
+            if let Some(answer) = take_ui(test) {
+                let seen: Value = serde_json::from_str(&answer).unwrap_or(Value::Null);
+                if seen[0] == json!(true) {
+                    if seen[1] != json!(true) || seen[2] != json!(true) {
+                        return fail(
+                            app,
+                            format!("a private window's toolbar offers extensions: its button hidden, pins hidden: {seen}"),
+                        );
+                    }
+                    app.core
+                        .queue(super::state::AppAction::ForceCloseWindow(private_id));
+                    let slot = test.extension_report.clone();
+                    let disabled = extension.clone();
+                    app.core.db_then(
+                        move |conn| store::set_enabled(conn, &disabled, false),
+                        move |app, _| sync(app, slot),
+                    );
+                    test.extension_phase = 5;
+                    return Poll::Pending;
+                }
             }
-            let slot = test.extension_report.clone();
-            let disabled = extension.clone();
-            app.core.db_then(
-                move |conn| store::set_enabled(conn, &disabled, false),
-                move |app, _| sync(app, slot),
-            );
-            test.extension_phase = 5;
+            if again(test.extension_ui_asked, 300) {
+                if let Some(private) = app.windows.get(&private_id) {
+                    private
+                        .chrome_view()
+                        .eval_with_result(PRIVATE_TOOLBAR_PROBE, answer_ui(test));
+                    test.extension_ui_asked = Some(Instant::now());
+                }
+            }
             Poll::Pending
         }
         // Disabled: a web page stays as its site sent it.
@@ -3460,7 +3644,7 @@ fn step_extension(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                 };
                 let window = &test.extension_window;
                 Poll::Pass(format!(
-                    "the extensions page sent a package to the host in pieces, was told what it asks for, and installed it while the browser ran; given every website, the extension marked a web page with its content script; {asked}; {own}, loaded while the extension ran and asked directly, carried neither mark; {hold}; its button was on the toolbar and in the extensions menu, and a click on it opened its window ({window}) showing its own page; Escape, a loss of focus and a click into the page each closed that window; it did not run in a private window, which offered neither button nor window; disabled, it left pages alone; removed, the engine had it no more{left}"
+                    "the extensions page sent a package to the host in pieces, was told what it asks for, and installed it while the browser ran; given every website, the extension marked a web page with its content script; {asked}; {own}, loaded while the extension ran and asked directly, carried neither mark; {hold}; its button was on the toolbar and in the extensions menu, and a click on it opened its window showing its own page ({window}); the window's own handler closed it for Escape, a loss of focus and a click into the page, each passed to it by the test as the engine reports them (the engine itself produced none of the three), and each only after the window had been shown for 400 ms, past the 150 ms in which a loss of focus counts as the focus being handed to it; it did not run in a private window, which would not open its window, and whose toolbar, showing that window's state, showed neither the extensions button nor its pins; disabled, it left pages alone; removed, the engine had it no more{left}"
                 ))
             }
             Ok(Some(Some(_))) => Poll::Fail("the engine still has the removed extension".into()),
