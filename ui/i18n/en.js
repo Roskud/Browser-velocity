@@ -864,6 +864,8 @@ export default {
   "error.storage": "Couldn't read or save the data. Try again.",
   "error.not_found": "Not found — it may have been deleted.",
   "error.too_large": "That's too much data.",
+  "error.read_failed": "Could not read the selected file.",
+  "error.picker_failed": "Could not open the file picker.",
   "error.url_not_allowed": "This kind of address can't be bookmarked.",
   "error.bookmark_cycle": "A folder can't be moved into itself or into a folder inside it.",
   "error.last_profile": "The only profile can't be deleted.",
