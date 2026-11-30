@@ -813,6 +813,50 @@ test("with more tabs than fit, the strip scrolls with buttons at its ends and th
   expect(errors).toEqual([]);
 });
 
+test("a toolbar that grows or shrinks leaves the tab strip where the user scrolled it; a narrower window still shows the active tab", async ({ page }) => {
+  const errors = await open(page);
+  await page.setViewportSize({ width: 1000, height: 500 });
+  await page.evaluate((state) => window.__mock.emit("state", state), manyTabs(50, 45));
+  await expect(page.locator(".tab")).toHaveCount(50);
+  await expect.poll(async () => (await stripView(page)).activeInView).toBe(true);
+  expect((await stripView(page)).scroll).toBeGreaterThan(0);
+  const toStart = async () => {
+    const strip = await page.locator("#tabs").boundingBox();
+    await page.mouse.move(strip.x + strip.width / 2, strip.y + strip.height / 2);
+    for (let turns = 0; turns < 20 && (await stripView(page)).scroll > 0; turns += 1) await page.mouse.wheel(0, -400);
+    await expect.poll(async () => (await stripView(page)).scroll).toBe(0);
+  };
+  const height = () => page.evaluate(() => document.getElementById("chrome").getBoundingClientRect().height);
+  await toStart();
+  // The page in the active tab offers a translation meanwhile: the toolbar
+  // grows by a bar, and the strip stays at the start.
+  const before = await height();
+  const barred = manyTabs(50, 45);
+  barred.infobars = [{ id: 1, kind: "info", text: "Translate this page?", actions: [{ id: "translate", label: "Translate", primary: true }] }];
+  await page.evaluate((state) => window.__mock.emit("state", state), barred);
+  await expect(page.locator(".infobar")).toHaveCount(1);
+  await expect.poll(height).toBeGreaterThan(before);
+  await settle(page);
+  expect((await stripView(page)).scroll).toBe(0);
+  // The find bar opens, then the bars go: the toolbar changes height
+  // twice more, and the strip stays.
+  const finding = JSON.parse(JSON.stringify(barred));
+  finding.find = { open: true, text: "", matches: 0, active: 0, counted: false };
+  await page.evaluate((state) => window.__mock.emit("state", state), finding);
+  await expect(page.locator("#findbar")).toBeVisible();
+  await settle(page);
+  expect((await stripView(page)).scroll).toBe(0);
+  await page.evaluate((state) => window.__mock.emit("state", state), manyTabs(50, 45));
+  await expect(page.locator(".infobar")).toHaveCount(0);
+  await expect.poll(height).toBe(before);
+  await settle(page);
+  expect((await stripView(page)).scroll).toBe(0);
+  // A narrower window brings the active tab into view.
+  await page.setViewportSize({ width: 800, height: 500 });
+  await expect.poll(async () => (await stripView(page)).activeInView).toBe(true);
+  expect(errors).toEqual([]);
+});
+
 test("a tab is dragged into place in a strip that scrolls, also past its visible end", async ({ page }) => {
   const errors = await open(page);
   await page.setViewportSize({ width: 900, height: 400 });
@@ -1170,6 +1214,13 @@ function toolbarFit(page) {
       profile: [box("#btn-profile").left, box("#btn-profile").right],
       nav: ["#btn-back", "#btn-forward", "#btn-reload"].every((selector) => !gone(selector) && box(selector).right <= innerWidth),
       omnibox: box("#omnibox").width,
+      // The room the address itself has, inside the address bar.
+      url: box("#url").width,
+      // The words of a warning in the address bar ("Not secure"), on a page
+      // that has them; its picture; its tooltip.
+      siteWords: document.querySelector("#site-info span") ? !gone("#site-info span") : null,
+      siteIcon: !gone("#site-info .icon"),
+      siteTitle: document.getElementById("site-info").title,
       // In the order they give way.
       given: {
         pins: pins.every((pin) => pin.getClientRects().length === 0),
@@ -1213,7 +1264,7 @@ test("in a narrow window the menu, the profile and a usable address bar stay; th
       expect(fit.menu[1], where).toBeLessThanOrEqual(width);
       expect(fit.profile[1], where).toBeLessThanOrEqual(fit.menu[0]);
       expect(fit.nav, where).toBe(true);
-      expect(fit.omnibox, where).toBeGreaterThanOrEqual(200);
+      expect(fit.url, where).toBeGreaterThanOrEqual(120);
       // Things give way in order: nothing goes while one before it is there.
       const order = home ? ["pins", "chip", "home", "puzzle", "downloads", "shield"] : ["pins", "chip", "puzzle", "downloads", "shield"];
       const given = order.map((name) => fit.given[name]);
@@ -1245,6 +1296,59 @@ test("in a narrow window the menu, the profile and a usable address bar stay; th
     await expect.poll(async () => Object.values((await toolbarFit(page)).given).filter(Boolean).length).toBe(home ? 0 : 1);
   }
   expect(errors).toEqual([]);
+});
+
+test("in a narrow window the address keeps room for the site's name, also next to a warning and a zoom level", async ({ page }) => {
+  // Where the host is what tells a real site from a lookalike: a page
+  // without encryption, or with a certificate that was not accepted.
+  const short = "news.example.org/world/2026/11/30/story";
+  for (const lang of ["ru", "en"]) {
+    const errors = await open(page, {}, `theme=dark&accent=violet&lang=${lang}&frame=custom&platform=windows`);
+    const dictionary = await page.evaluate(async (code) => (await import(`/i18n/${code}.js`)).default, lang);
+    for (const [security, zoom] of [["insecure", 1], ["insecure", 1.25], ["certificate_error", 1], ["certificate_error", 1.25], ["secure", 1.25]]) {
+      const state = JSON.parse(JSON.stringify(snapshot));
+      state.settings.show_home_button = true;
+      state.nav.display = { full: `https://${short}`, short, host_start: 0, host_end: 16, security };
+      state.nav.zoom = zoom;
+      state.proxy = { ...state.proxy, label: "Нидерланды — Амстердам 2", country: "NL" };
+      const words = { insecure: "security.not_secure", certificate_error: "security.cert_error" }[security];
+      const tooltip = dictionary[{ insecure: "security.insecure", certificate_error: "security.cert_error_long", secure: "security.secure" }[security]];
+      await page.setViewportSize({ width: 1366, height: 400 });
+      await page.evaluate((next) => window.__mock.emit("state", next), state);
+      await settle(page);
+      // A wide window: the warning has its words.
+      let fit = await toolbarFit(page);
+      if (words) {
+        await expect(page.locator("#site-info span")).toHaveText(dictionary[words]);
+        expect(fit.siteWords).toBe(true);
+      }
+      for (const width of [683, 600, 520, 480]) {
+        await page.setViewportSize({ width, height: 400 });
+        await settle(page);
+        fit = await toolbarFit(page);
+        const where = `${lang}, ${security}, zoom ${zoom * 100}%, ${width} px`;
+        expect(fit.overflow, where).toBeLessThanOrEqual(0);
+        expect(fit.menu[1], where).toBeLessThanOrEqual(width);
+        expect(fit.profile[1], where).toBeLessThanOrEqual(fit.menu[0]);
+        expect(fit.nav, where).toBe(true);
+        // The address has its room, whatever sits next to it.
+        expect(fit.url, where).toBeGreaterThanOrEqual(120);
+        // The warning keeps its picture, and its tooltip says what it is.
+        expect(fit.siteIcon, where).toBe(true);
+        expect(fit.siteTitle, where).toBe(tooltip);
+        // Things give way in order: the pins, the route chip's words, the
+        // warning's words, then the buttons.
+        const order = ["pins", "chip", ...(words ? ["words"] : []), "home", "puzzle", "downloads", "shield"];
+        const given = order.map((name) => (name === "words" ? !fit.siteWords : fit.given[name]));
+        expect(given.indexOf(false) === -1 || given.slice(given.indexOf(false)).every((on) => !on), `${where}: ${JSON.stringify(order)} ${JSON.stringify(given)}`).toBe(true);
+      }
+      // Wider again: the words are back.
+      await page.setViewportSize({ width: 1366, height: 400 });
+      await settle(page);
+      if (words) expect((await toolbarFit(page)).siteWords).toBe(true);
+    }
+    expect(errors).toEqual([]);
+  }
 });
 
 test("what gives way in a narrow window stays in the main menu", async ({ page }) => {
@@ -1287,6 +1391,10 @@ function toastPlace(page) {
       overHost: crosses(document.querySelector("#url .host").getBoundingClientRect()),
       overButtons: buttons.filter((node) => crosses(node.getBoundingClientRect())).map((node) => node.id || node.className),
       overTabs: Array.from(document.querySelectorAll("#tabs .tab")).filter((node) => crosses(node.getBoundingClientRect())).length,
+      // The strip's own buttons: a new tab, and the window's.
+      overStripButtons: Array.from(document.querySelectorAll("#new-tab, #window-controls button"))
+        .filter((node) => node.getClientRects().length > 0 && crosses(node.getBoundingClientRect()))
+        .map((node) => node.id),
       inWindow: box.left >= 0 && box.right <= innerWidth && box.top >= 0,
     };
   });
@@ -1339,7 +1447,7 @@ test("a toast never takes a click meant for the toolbar, and goes at the first c
 });
 
 test("a toast sits where it covers neither the address nor the toolbar's buttons", async ({ page }) => {
-  for (const [width, height] of [[1366, 768], [900, 700]]) {
+  for (const [width, height] of [[1366, 768], [900, 700], [480, 500]]) {
     await page.setViewportSize({ width, height });
     for (const [url, bar, notice] of [
       [null, true, ZOOM_TOAST],
@@ -1360,9 +1468,11 @@ test("a toast sits where it covers neither the address nor the toolbar's buttons
       expect(place.overAddress, where).toBe(false);
       expect(place.overHost, where).toBe(false);
       expect(place.overButtons, where).toEqual([]);
+      // Over the tabs, it ends before the new-tab button.
+      expect(place.overStripButtons, where).toEqual([]);
       // Only with no free stretch anywhere (a narrow window, a long
       // address and no bookmarks bar) does it sit over tabs.
-      if (!(width === 900 && url && !bar)) expect(place.overTabs, where).toBe(0);
+      if (width > 480 && !(width === 900 && url && !bar)) expect(place.overTabs, where).toBe(0);
       expect(errors).toEqual([]);
     }
   }

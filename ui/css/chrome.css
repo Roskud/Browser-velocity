@@ -423,6 +423,12 @@ body.chrome {
 .site-info.internal {
   color: var(--accent);
 }
+/* In a narrow window a warning is its picture alone, so that the address
+   keeps room for the site's name; its tooltip says what the words said
+   (the script decides when). */
+.site-info.compact span {
+  display: none;
+}
 .url {
   flex: 1 1 auto;
   min-width: 0;

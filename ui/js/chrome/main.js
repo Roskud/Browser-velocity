@@ -419,7 +419,9 @@ function renderSiteInfo(display) {
   const signature = kind + "|" + root.lang;
   if (els.siteInfo.dataset.sig === signature) return;
   els.siteInfo.dataset.sig = signature;
-  els.siteInfo.className = "site-info " + kind;
+  // In a narrow window the words stay hidden until the toolbar is fitted
+  // again; the tooltip says what they say.
+  els.siteInfo.className = "site-info " + kind + (els.siteInfo.classList.contains("compact") ? " compact" : "");
   els.siteInfo.title = t(info.title);
   const label = info.label ? (info.raw ? info.label : t(info.label)) : "";
   mount(els.siteInfo, icon(info.icon), label ? h("span", { text: label }) : null);
@@ -547,9 +549,11 @@ function renderToolbar() {
 // The address bar keeps at least this width: pinned extensions that leave it
 // less are hidden (they are still in the menu of the puzzle button).
 const OMNIBOX_MIN_WIDTH = 280;
-// Below this width the address bar has no room left for a site's name next
-// to its icons; the toolbar's own buttons give way before it gets there.
-const OMNIBOX_LEAST_WIDTH = 200;
+// The address itself keeps at least this much room, enough for a site's
+// name. It is the address that is measured, not the bar: next to it the bar
+// can hold a warning's words ("Not secure"), a zoom level and the star, and
+// those are the pages where the name matters most.
+const ADDRESS_LEAST_WIDTH = 120;
 
 function createPin(id) {
   const node = h("button.icon-btn.ext-pin", { dataset: { extension: id } });
@@ -622,14 +626,17 @@ function setChipCompact(on) {
 }
 
 // A narrow window: the toolbar's parts give way, in this order, so that the
-// main menu, the profile button and an address bar with room for a site's
-// name always stay in the window (down to its least width, 480 px).
+// main menu, the profile button and an address with room for a site's name
+// always stay in the window (down to its least width, 480 px).
 //   1. The pinned extensions, the last first, while the address bar is
-//      narrower than 280 px (they stay in the puzzle button's menu).
-//   2. While it is narrower than 200 px: the route chip's words (its
-//      picture stays, and its tooltip names the route), then the home
-//      button (Alt+Home), the puzzle button (Extensions in the main menu),
-//      the downloads button (Downloads in the main menu, Ctrl+J) and the
+//      narrower than 280 px or the address has less than 120 px (they stay
+//      in the puzzle button's menu).
+//   2. While the address has less than 120 px: the route chip's words (its
+//      picture stays, and its tooltip names the route), the words of the
+//      address bar's warning ("Not secure", "Certificate error": its
+//      picture stays, and its tooltip says it), then the home button
+//      (Alt+Home), the puzzle button (Extensions in the main menu), the
+//      downloads button (Downloads in the main menu, Ctrl+J) and the
 //      protection button (Privacy in the main menu). A running download
 //      keeps its button longer than the protection button.
 // Each time, everything is put back first and gives way again from the
@@ -638,20 +645,29 @@ function fitToolbar() {
   const pins = els.extPins.hidden ? [] : Array.from(els.extPins.children);
   const optional = [els.home, els.extensions, els.downloads, els.shield];
   const width = () => els.omnibox.getBoundingClientRect().width;
+  const room = () => els.url.getBoundingClientRect().width;
+  const cramped = () => width() < OMNIBOX_MIN_WIDTH || room() < ADDRESS_LEAST_WIDTH;
   const folded = optional.filter((node) => node.classList.contains("folded"));
-  const given = folded.length > 0 || els.proxy.classList.contains("compact") || pins.some((pin) => pin.hidden);
-  if (!given && width() >= OMNIBOX_MIN_WIDTH) return;
+  const given =
+    folded.length > 0 ||
+    els.proxy.classList.contains("compact") ||
+    els.siteInfo.classList.contains("compact") ||
+    pins.some((pin) => pin.hidden);
+  if (!given && !cramped()) return;
   for (const pin of pins) pin.hidden = false;
   setChipCompact(false);
+  els.siteInfo.classList.remove("compact");
   for (const node of folded) node.classList.remove("folded");
 
-  for (let index = pins.length - 1; index >= 0 && width() < OMNIBOX_MIN_WIDTH; index -= 1) pins[index].hidden = true;
-  if (width() >= OMNIBOX_LEAST_WIDTH) return;
+  for (let index = pins.length - 1; index >= 0 && cramped(); index -= 1) pins[index].hidden = true;
+  if (room() >= ADDRESS_LEAST_WIDTH) return;
   setChipCompact(true);
+  if (room() >= ADDRESS_LEAST_WIDTH) return;
+  els.siteInfo.classList.add("compact");
   const busy = els.downloads.classList.contains("busy");
   const order = [els.home, els.extensions, ...(busy ? [els.shield, els.downloads] : [els.downloads, els.shield])];
   for (const node of order) {
-    if (width() >= OMNIBOX_LEAST_WIDTH) return;
+    if (room() >= ADDRESS_LEAST_WIDTH) return;
     if (shown(node)) node.classList.add("folded");
   }
 }
@@ -936,12 +952,21 @@ function placeToast() {
       slot = widest;
       toast.style.maxWidth = `${Math.floor(slot.right - slot.left)}px`;
       size = toast.getBoundingClientRect();
-    } else if (shown(els.bookmarks)) {
-      const row = els.bookmarks.getBoundingClientRect();
-      slot = { row, left: row.left, right: row.right - TOAST_GAP };
     } else {
-      const row = $("#tabstrip").getBoundingClientRect();
-      slot = { row, left: row.left, right: els.newTab.getBoundingClientRect().left - TOAST_GAP };
+      if (shown(els.bookmarks)) {
+        const row = els.bookmarks.getBoundingClientRect();
+        slot = { row, left: row.left, right: row.right - TOAST_GAP };
+      } else {
+        const row = $("#tabstrip").getBoundingClientRect();
+        slot = { row, left: row.left, right: els.newTab.getBoundingClientRect().left - TOAST_GAP };
+      }
+      // Cut short to end where it should, if it would start before the
+      // window's edge otherwise (never so short it cannot be read).
+      const room = Math.floor(slot.right - TOAST_GAP);
+      if (size.width > room) {
+        toast.style.maxWidth = `${Math.max(TOAST_LEAST_WIDTH, room)}px`;
+        size = toast.getBoundingClientRect();
+      }
     }
   }
   toast.style.left = `${Math.round(Math.max(TOAST_GAP, slot.right - size.width))}px`;
@@ -1141,12 +1166,18 @@ function wire() {
   window.addEventListener("pointerdown", hideToast, true);
   window.addEventListener("keydown", hideToast, true);
   els.omnibox.addEventListener("focus", hideToast);
+  // The toolbar's width when it was last fitted to the window.
+  let fittedWidth = -1;
   new ResizeObserver(() => {
+    const width = els.chrome.clientWidth;
+    const resized = width !== fittedWidth;
+    fittedWidth = width;
     if (state) {
       // A narrower window may need the tabs to scroll; the active one
-      // stays in view.
+      // stays in view. A toolbar that only grows or shrinks (an info bar,
+      // the find bar) leaves the strip where the user scrolled it.
       fitTabScroll();
-      revealActiveTab();
+      if (resized) revealActiveTab();
     }
     // A narrower window leaves the address bar less room.
     fitToolbar();

@@ -30,11 +30,28 @@ fn dns_path(core: &Core) -> &'static str {
 }
 
 fn valid_host(host: &str) -> bool {
-    !host.is_empty()
-        && host.len() <= 253
-        && host
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-._:".contains(&b))
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    // An IPv6 address is in brackets, as the address bar has it
+    // (`http://[::1]:8080/`) and the content filter looks it up; written,
+    // as addresses always are, in hexadecimal groups.
+    if let Some(address) = host
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+    {
+        return !address.is_empty() && address.bytes().all(|b| b.is_ascii_hexdigit() || b == b':');
+    }
+    host.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"-._:".contains(&b))
+}
+
+/// Switches blocking on or off for the pages of `host`, and says whether
+/// they are protected now: a site switched on stays off while a domain it
+/// belongs to is switched off, and nothing is protected with blocking off.
+fn switch_site_protection(filter: &super::FilterShared, host: &str, protect: bool) -> bool {
+    filter.set_site_protection(host, protect);
+    filter.protects(host)
 }
 
 pub fn handle(
@@ -150,7 +167,8 @@ pub fn handle(
             if !valid_host(&host) {
                 return Some(Err(CmdError::invalid("no site to change")));
             }
-            core.filter.set_site_protection(&host, protect.protect);
+            // What the shield's popup shows: what holds now, not what was asked.
+            let protection = switch_site_protection(&core.filter, &host, protect.protect);
             // The shield of every window that shows this site says whether
             // it is protected, not only this window's.
             win.mark_dirty();
@@ -175,7 +193,7 @@ pub fn handle(
                 }
                 Ok(())
             });
-            Some(Ok(json!({ "host": host, "protection": protect.protect })))
+            Some(Ok(json!({ "host": host, "protection": protection })))
         }
         "privacy.set_rules" => {
             #[derive(Deserialize)]
@@ -347,5 +365,60 @@ pub fn handle(
             "unknown_command",
             format!("no handler for '{command}'"),
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{switch_site_protection, valid_host};
+    use crate::privacy::FilterShared;
+
+    #[test]
+    fn a_site_to_switch_is_named_as_the_address_bar_has_it() {
+        for host in [
+            "www.rust-lang.org",
+            "xn--e1afmkfd.xn--p1ai",
+            "192.168.0.1",
+            "localhost",
+        ] {
+            assert!(valid_host(host), "{host}");
+        }
+        // An IPv6 address in brackets, as `host_of` gives it.
+        for host in ["[::1]", "[2001:db8::7]", "[fe80::1ff:fe23:4567:890a]"] {
+            assert!(valid_host(host), "{host}");
+        }
+        for host in [
+            "",
+            "[]",
+            "[::1",
+            "::1]",
+            "[::1]:8080",
+            "[example.com]",
+            "a/b",
+            "a b",
+            "[::1]]",
+        ] {
+            assert!(!valid_host(host), "{host}");
+        }
+        assert!(!valid_host(&"a".repeat(254)));
+    }
+
+    #[test]
+    fn switching_a_site_answers_what_holds_now() {
+        let filter = FilterShared::default();
+        // Off, and on again.
+        assert!(!switch_site_protection(&filter, "news.example", false));
+        assert!(switch_site_protection(&filter, "news.example", true));
+        // A subdomain of a site switched off as a whole stays off.
+        assert!(!switch_site_protection(&filter, "example.com", false));
+        assert!(!switch_site_protection(&filter, "shop.example.com", true));
+        assert!(!filter.protects("shop.example.com"));
+        // An IPv6 address, under the name the filter looks its pages up by.
+        assert!(!switch_site_protection(&filter, "[::1]", false));
+        assert!(!filter.protects("[::1]"));
+        assert!(switch_site_protection(&filter, "[::1]", true));
+        // With blocking off everywhere, nothing is protected.
+        filter.set_enabled(false);
+        assert!(!switch_site_protection(&filter, "news.example", true));
     }
 }

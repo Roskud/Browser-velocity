@@ -726,14 +726,18 @@ test("the shield says when blocking is off for the site, and follows its switch"
   await expect(page.locator(".switch input")).not.toBeChecked();
   expect(await drawnIcon(title)).toEqual(shield);
   await expect(adblock).toHaveText("Off on this site");
-  // Switched on: the checked shield, and on.
+  // Switched on, as the host answers: the checked shield, and on.
+  const answer = (protection) =>
+    page.evaluate((on) => (window.__mock.fixtures["privacy.set_site_protection"] = { host: "www.rust-lang.org", protection: on }), protection);
   const sizes = await page.evaluate(() => window.__mock.count("overlay.resize"));
+  await answer(true);
   await page.locator(".switch").click();
   expect(await page.evaluate(() => window.__mock.last("privacy.set_site_protection"))).toEqual({ host: "www.rust-lang.org", protect: true });
   await expect(adblock).toHaveText("On");
   expect(await drawnIcon(title)).toEqual(checked);
   await expect.poll(() => page.evaluate(() => window.__mock.count("overlay.resize"))).toBeGreaterThan(sizes);
   // And off again.
+  await answer(false);
   await page.locator(".switch").click();
   await expect(adblock).toHaveText("Off on this site");
   expect(await drawnIcon(title)).toEqual(shield);
@@ -753,6 +757,43 @@ test("the shield says when blocking is off for the site, and follows its switch"
   await expect.poll(() => page.evaluate(() => window.__mock.count("overlay.ready"))).toBe(1);
   await page.evaluate(() => window.__mock.emit("overlay.show", { kind: "shield", data: {}, generation: 2, max_width: 900, max_height: 600, anchor_width: 0 }));
   await expect(adblock).toHaveText("Выкл. на этом сайте");
+  expect(errors).toEqual([]);
+});
+
+test("the shield's switch shows what the host did, not what was asked", async ({ page }) => {
+  const title = page.locator(".bubble-title");
+  const adblock = page.locator(".kv dd").last();
+  const toggle = page.locator(".switch input");
+  const asked = () => page.evaluate(() => window.__mock.count("privacy.set_site_protection"));
+  // A subdomain of a site switched off as a whole: switched on, it stays
+  // off, as the host answers.
+  const errors = await openPopup(page, "shield", {}, {
+    "privacy.site_state": { ...defaults["privacy.site_state"], host: "shop.example.com", protection: false },
+    "privacy.set_site_protection": { host: "shop.example.com", protection: false },
+  });
+  const shield = await iconPaths(page, "shield");
+  const checked = await iconPaths(page, "shield-check");
+  await expect(toggle).not.toBeChecked();
+  await page.locator(".switch").click();
+  await expect.poll(asked).toBe(1);
+  expect(await page.evaluate(() => window.__mock.last("privacy.set_site_protection"))).toEqual({ host: "shop.example.com", protect: true });
+  await expect(toggle).not.toBeChecked();
+  await expect(adblock).toHaveText("Off on this site");
+  expect(await drawnIcon(title)).toEqual(shield);
+  // A change the host refuses: the switch goes back, and nothing is said
+  // to be off.
+  await openPopup(page, "shield", {}, {
+    "privacy.site_state": { ...defaults["privacy.site_state"], host: "[::1]", security: "insecure", protection: true },
+    "privacy.set_site_protection": { __error: { code: "invalid_argument", message: "no site to change" } },
+  });
+  await expect(toggle).toBeChecked();
+  await page.locator(".switch").click();
+  await expect.poll(asked).toBe(1);
+  await expect(toggle).toBeChecked();
+  await expect(adblock).toHaveText("On");
+  expect(await drawnIcon(title)).toEqual(checked);
+  // The host's English stays in the console.
+  await expect(page.locator(".bubble")).not.toContainText("no site to change");
   expect(errors).toEqual([]);
 });
 
@@ -1475,14 +1516,24 @@ test("the keyboard stays in the extensions menu through the question before a re
 
 test("a removal the host takes its time over keeps the keyboard in the extensions menu", async ({ page }) => {
   const errors = await openPopup(page, "extensions_menu", extensionsMenu);
-  // The real host answers after its database: here, 150 ms later.
-  await page.evaluate(() => {
+  // As the real host does it: once the extension is out, the open menu is
+  // sent the new list ("extensions.update"), and the answer to the removal
+  // comes after the database, here 150 ms later. A removal that fails sends
+  // no new list.
+  await page.evaluate((menu) => {
     const post = window.ipc.postMessage;
     window.ipc.postMessage = (text) => {
-      if (JSON.parse(text).cmd === "extensions.remove") setTimeout(() => post(text), 150);
-      else post(text);
+      const message = JSON.parse(text);
+      if (message.cmd !== "extensions.remove") return post(text);
+      const fixture = window.__mock.fixtures["extensions.remove"];
+      if (!(fixture && fixture.__error)) {
+        const items = menu.items.filter((item) => item.id !== message.args.id);
+        setTimeout(() => window.__mock.emit("extensions.update", { ...menu, items }), 20);
+      }
+      setTimeout(() => post(text), 150);
     };
-  });
+  }, extensionsMenu);
+  const resizes = () => calls(page, "overlay.resize");
   const remove = async () => {
     await extRow(page, NOTES).locator('[data-action="more"]').focus();
     await page.keyboard.press("Enter");
@@ -1497,10 +1548,17 @@ test("a removal the host takes its time over keeps the keyboard in the extension
   await remove();
   await expect(page.locator(".ext-confirm .text")).toHaveText("Something went wrong. Try again.");
   await expect(page.locator('.ext-confirm [data-action="remove-ok"]')).toBeFocused();
-  // Removed: the keyboard goes on from the row now in its place.
+  // Removed: the new list comes first, and the keyboard goes on from the
+  // row now in its place.
   await page.evaluate(() => (window.__mock.fixtures["extensions.remove"] = null));
+  const before = await resizes();
   await page.keyboard.press("Enter");
   await expect(extRow(page, NOTES)).toHaveCount(0);
+  await expect(extRow(page, UBLOCK).locator('[data-action="open"]')).toBeFocused();
+  // The answer, once it comes, leaves it there (the menu is drawn again
+  // for it: one size report for the new list, one for the answer).
+  await expect.poll(resizes).toBeGreaterThanOrEqual(before + 2);
+  expect(await page.evaluate(() => document.activeElement.closest(".ext-row")?.dataset.extension)).toBe(UBLOCK);
   await expect(extRow(page, UBLOCK).locator('[data-action="open"]')).toBeFocused();
   expect(errors).toEqual([]);
 });
@@ -1514,6 +1572,66 @@ test("the menu of one extension keeps the keyboard through the question before i
   await expect(page.locator(".ext-confirm")).toHaveCount(0);
   await expect(page.locator('[data-action="remove-row"]')).toBeFocused();
   expect(await calls(page, "extensions.remove")).toBe(0);
+  expect(errors).toEqual([]);
+});
+
+test("the arrow keys go on from the row that has the focus: after a No, after a removal, after Tab", async ({ page }) => {
+  const errors = await openPopup(page, "extensions_menu", extensionsMenu);
+  const selected = page.locator(".menu-item.selected .label");
+  // uBlock's actions, its removal asked and answered no: the keyboard is
+  // back on "Remove from Velocity"; up is the row above it, and down from
+  // there the row below that.
+  await extRow(page, UBLOCK).locator('[data-action="more"]').focus();
+  await page.keyboard.press("Enter");
+  await page.locator('.ext-more [data-action="remove-row"]').focus();
+  await page.keyboard.press("Enter");
+  await expect(page.locator('[data-action="remove-cancel"]')).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(page.locator('.ext-more [data-action="remove-row"]')).toBeFocused();
+  await page.keyboard.press("ArrowUp");
+  await expect(selected).toHaveText("Unpin from toolbar");
+  await page.locator('.ext-more [data-action="remove-row"]').focus();
+  await expect(selected).toHaveCount(0);
+  await page.keyboard.press("ArrowDown");
+  await expect(selected).toHaveText("Manage extensions");
+  await expect(page.locator(".ext-more .menu-item.selected")).toHaveCount(1);
+  // Enter on a row that has the focus is that row's: nothing else opens.
+  await page.locator('.ext-more [data-action="pin-row"]').focus();
+  await page.keyboard.press("Enter");
+  await expect.poll(() => calls(page, "extensions.pin")).toBe(1);
+  expect(await calls(page, "tabs.open")).toBe(0);
+  // Removed: the keyboard is on the row now in its place, and up is the
+  // row above it.
+  await openPopup(page, "extensions_menu", extensionsMenu);
+  await extRow(page, NOTES).locator('[data-action="more"]').focus();
+  await page.keyboard.press("Enter");
+  await page.locator('.ext-more [data-action="remove-row"]').focus();
+  await page.keyboard.press("Enter");
+  await page.keyboard.press("Tab");
+  await page.keyboard.press("Enter");
+  await expect(extRow(page, NOTES)).toHaveCount(0);
+  await expect(extRow(page, UBLOCK).locator('[data-action="open"]')).toBeFocused();
+  await page.keyboard.press("ArrowUp");
+  await expect(selected).toHaveText("Dark Reader");
+  // The menu of one extension, after a No.
+  await openPopup(page, "extension_menu", { state: EXT_STATE, item: extensionsMenu.items[2] });
+  await page.locator(".menu-item.danger").focus();
+  await page.keyboard.press("Enter");
+  await page.keyboard.press("Enter");
+  await expect(page.locator('[data-action="remove-row"]')).toBeFocused();
+  await page.keyboard.press("ArrowUp");
+  await expect(selected).toHaveText("Unpin from toolbar");
+  // The main menu, after Tab.
+  await openPopup(page, "main_menu", { zoom: 1, show_bookmarks_bar: true, devtools: true, web_page: true });
+  const privateWindow = page.locator(".menu-item", { hasText: "New private window" });
+  for (let presses = 0; presses < 4 && !(await privateWindow.evaluate((node) => node === document.activeElement)); presses += 1) {
+    await page.keyboard.press("Tab");
+  }
+  await expect(privateWindow).toBeFocused();
+  await page.keyboard.press("ArrowDown");
+  await expect(selected).toHaveText("History");
+  await page.keyboard.press("ArrowUp");
+  await expect(selected).toHaveText("New private window");
   expect(errors).toEqual([]);
 });
 
@@ -1742,6 +1860,57 @@ test("downloads popup updates a running download in place: a press on its button
   expect(await page.evaluate(() => window.__mock.last("downloads.pause"))).toEqual({ id: 1 });
   // Progress alone changes no size: the host is not told again.
   expect(await page.evaluate(() => window.__mock.count("overlay.resize"))).toBe(resizes);
+  expect(errors).toEqual([]);
+});
+
+test("downloads popup keeps the other rows when one download finishes or pauses, or another starts", async ({ page }) => {
+  const iso = (state, received) => ({
+    id: 1, url: "https://example.com/big.iso", path: "C:\\Users\\me\\Downloads\\big.iso", mime: "", total_bytes: 1048576, received_bytes: received,
+    state, danger: "safe", error: null, started_at: 1, ended_at: state === "completed" ? 3 : null,
+  });
+  const pdf = { id: 2, url: "https://example.com/report.pdf", path: "C:\\Users\\me\\Downloads\\report.pdf", mime: "application/pdf", total_bytes: 20480, received_bytes: 20480, state: "completed", danger: "safe", error: null, started_at: 1, ended_at: 2 };
+  const zip = { ...iso("in_progress", 1000), id: 3, path: "C:\\Users\\me\\Downloads\\photos.zip" };
+  const push = async (list) => {
+    await page.evaluate((next) => {
+      window.__mock.fixtures["downloads.list"] = next;
+      window.__mock.emit("downloads.changed", null);
+    }, list);
+  };
+  const report = () => page.locator('.dl-item[data-id="2"]');
+  const show = () => report().getByRole("button", { name: "Show in folder" });
+  // Is the keyboard still on the report's "Show in folder", the very button
+  // it was put on?
+  const kept = () => page.evaluate(() => window.__show.isConnected && document.activeElement === window.__show);
+
+  // The keyboard on the finished report's "Show in folder".
+  const errors = await openPopup(page, "downloads", {}, { "downloads.list": [iso("in_progress", 262144), pdf], "downloads.show": null });
+  await show().focus();
+  await page.evaluate(() => (window.__show = document.activeElement));
+  // The other download finishes: its row is drawn anew, the report's stays.
+  await push([iso("completed", 1048576), pdf]);
+  await expect(page.locator('.dl-item[data-id="1"]')).toHaveClass(/completed/);
+  expect(await kept()).toBe(true);
+  // A new one starts, at the top.
+  await push([zip, iso("completed", 1048576), pdf]);
+  await expect(page.locator(".dl-item")).toHaveCount(3);
+  await expect(page.locator(".dl-item").first()).toHaveAttribute("data-id", "3");
+  expect(await kept()).toBe(true);
+  // One goes from the list.
+  await push([zip, pdf]);
+  await expect(page.locator(".dl-item")).toHaveCount(2);
+  expect(await kept()).toBe(true);
+
+  // The pointer goes down on the report's "Show in folder"; the other
+  // download pauses before it goes up: the click still lands.
+  await openPopup(page, "downloads", {}, { "downloads.list": [iso("in_progress", 262144), pdf], "downloads.show": null });
+  const box = await show().boundingBox();
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await page.mouse.down();
+  await push([iso("paused", 262144), pdf]);
+  await expect(page.locator('.dl-item[data-id="1"]')).toHaveClass(/paused/);
+  await page.mouse.up();
+  await expect.poll(() => page.evaluate(() => window.__mock.count("downloads.show"))).toBe(1);
+  expect(await page.evaluate(() => window.__mock.last("downloads.show"))).toEqual({ id: 2 });
   expect(errors).toEqual([]);
 });
 

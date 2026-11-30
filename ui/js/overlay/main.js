@@ -118,7 +118,9 @@ function focusedControl(container) {
  * Enter is the selected row's only while the keyboard is on the rows: a
  * control reached with Tab (a row's own buttons, say) takes Enter as a
  * button does, and the row lit before is no longer lit; an arrow key takes
- * the keyboard back to the rows.
+ * the keyboard back to the rows. With no row lit, the arrows go on from a
+ * row that has the focus (reached with Tab, or given it after a question
+ * or a removal), which takes Enter as a button does.
  */
 function enableRowKeys(container, selector) {
   const unselect = () => {
@@ -128,15 +130,16 @@ function enableRowKeys(container, selector) {
     if (!["ArrowDown", "ArrowUp", "Enter"].includes(event.key)) return;
     const list = Array.from(container.querySelectorAll(selector)).filter((row) => !row.disabled);
     if (list.length === 0) return;
-    const index = list.findIndex((row) => row.classList.contains("selected"));
+    const lit = list.findIndex((row) => row.classList.contains("selected"));
     const control = focusedControl(container);
     if (event.key === "Enter") {
-      if (index < 0 || (control && control !== list[index])) return;
+      if (lit < 0 || (control && control !== list[lit])) return;
       event.preventDefault();
-      list[index].click();
+      list[lit].click();
       return;
     }
     event.preventDefault();
+    const index = lit >= 0 ? lit : control ? list.indexOf(control) : -1;
     const next = event.key === "ArrowDown" ? (index + 1) % list.length : index <= 0 ? list.length - 1 : index - 1;
     // A button keeps no focus the arrows have moved away from; a field
     // keeps it, for what is typed next.
@@ -935,7 +938,10 @@ const views = {
     };
     // Rows by download, with what they were made from: progress updates a
     // row in place, so a button under the pointer or with the keyboard
-    // focus is not replaced between a press and its release.
+    // focus is not replaced between a press and its release. A row whose
+    // download changed in kind (finished, paused, failed) is drawn anew in
+    // its place; the other rows stay in the list as they are, as moving a
+    // row out of the list and back drops a press or the focus on it.
     const rows = new Map();
     const shapeOf = (item) =>
       [item.state, item.path, item.danger, item.total_bytes > 0, asking === item.id, notes.get(item.id) || ""].join("|");
@@ -975,7 +981,17 @@ const views = {
       const order = items.map((item) => `${item.id}:${rows.get(item.id).shape}`).join(",");
       if (order === shown) return;
       shown = order;
-      mount(list, nodes);
+      // What is no longer wanted goes (rows drawn anew, downloads gone, the
+      // empty list's words); what is wanted goes where it is not already,
+      // which moves a row only when the order of the downloads changed.
+      const wanted = nodes.flat();
+      const keep = new Set(wanted);
+      for (const child of Array.from(list.children)) if (!keep.has(child)) child.remove();
+      let at = list.firstChild;
+      for (const node of wanted) {
+        if (node === at) at = at.nextSibling;
+        else list.insertBefore(node, at);
+      }
       for (const id of rows.keys()) if (!items.some((item) => item.id === id)) rows.delete(id);
     };
     // Every running download reports its progress several times a second,
@@ -1027,6 +1043,7 @@ const views = {
   },
 
   async shield() {
+    const mine = current;
     const site = await call("privacy.site_state");
     // The shield of the title is the toolbar's: checked while the page is
     // protected - blocking on, and not switched off for its site. A page of
@@ -1047,9 +1064,21 @@ const views = {
       adblock.textContent = t(!site.adblock_enabled ? "common.off" : site.protection ? "common.on" : "shield.adblock_off_here");
     };
     show();
-    toggle.addEventListener("change", () => {
-      send("privacy.set_site_protection", { host: site.host, protect: toggle.checked });
-      site.protection = toggle.checked && !!site.adblock_enabled;
+    // The switch and the rows say what the host did, not what was asked: a
+    // site under a domain switched off as a whole stays off, and a change
+    // the host refuses changes nothing. Each answer is what holds now (the
+    // host answers in turn); the switch follows the answer to the last click.
+    let clicks = 0;
+    toggle.addEventListener("change", async () => {
+      const click = ++clicks;
+      try {
+        const answer = await call("privacy.set_site_protection", { host: site.host, protect: toggle.checked });
+        site.protection = !!(answer && answer.protection);
+      } catch (error) {
+        console.warn("privacy.set_site_protection", error.code, error.message);
+      }
+      if (current !== mine || click !== clicks) return;
+      toggle.checked = !!site.protection;
       show();
       reportSize();
     });
@@ -1162,14 +1191,15 @@ const views = {
       button.title = t(pinned ? "extmenu.unpin" : "extmenu.pin");
     };
     // Gives the focus to the control `action` of extension `id` - in its
-    // row, its actions or the question about it - as drawn now.
+    // row, its actions or the question about it - as drawn now. False if
+    // there is none, or it cannot take the focus (a row that is disabled).
     const focusOn = ([id, action]) => {
       for (const node of list.querySelectorAll("[data-extension]")) {
         if (node.dataset.extension !== id) continue;
         const control = node.querySelector(`[data-action="${action}"]`);
         if (control) {
           control.focus();
-          return true;
+          return document.activeElement === control;
         }
       }
       return false;
@@ -1177,14 +1207,21 @@ const views = {
     // Draws the list anew. The control that had the focus keeps it, drawn
     // anew; `next` names another one to give it to instead (the question's
     // Cancel once it is asked, the row that asked it once it is answered).
+    // A control that is not drawn any more (its extension removed, here or
+    // by the host, whichever is heard of first) leaves the keyboard on the
+    // row now in its extension's place, or the one before it, else on the
+    // link to the extensions page.
     const redraw = (next) => {
       if (current !== mine) return;
       const focused = document.activeElement;
       const owner = focused && focused.dataset && focused.dataset.action ? focused.closest("[data-extension]") : null;
       const before = owner ? [owner.dataset.extension, focused.dataset.action] : null;
+      const place = before ? Array.from(list.querySelectorAll(".ext-row"), (row) => row.dataset.extension).indexOf(before[0]) : -1;
       draw();
-      if (next) focusOn(next);
-      else if (before) focusOn(before);
+      if (!(next && focusOn(next)) && before && !focusOn(before)) {
+        const rows = list.querySelectorAll(".ext-open");
+        (rows[Math.min(place, rows.length - 1)] || manage).focus();
+      }
       reportSize();
     };
     const togglePin = async (item) => {
@@ -1257,18 +1294,12 @@ const views = {
         return removalQuestion(
           item,
           () => {
-            // Removed: the keyboard goes on from the row now in its place
-            // (or the one before it), else from the link to the extensions
-            // page.
-            const at = items.findIndex((other) => other.id === item.id);
+            // Removed: drawn without it, and the keyboard goes on from the
+            // row now in its place (redraw). The host's new list may have
+            // come first and done so already; the keyboard stays there.
             items = items.filter((other) => other.id !== item.id);
-            openId = askingId = null;
-            const asked = list.contains(document.activeElement);
+            if (openId === item.id) openId = askingId = null;
             redraw();
-            if (asked) {
-              const rows = list.querySelectorAll(".ext-open");
-              (rows[Math.min(at, rows.length - 1)] || manage).focus();
-            }
           },
           () => {
             // Not removed: back to the row that asked.
