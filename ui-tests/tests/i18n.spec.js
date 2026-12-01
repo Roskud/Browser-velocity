@@ -22,32 +22,40 @@ function walk(dir) {
 
 const en = loadDictionary("en");
 const ru = loadDictionary("ru");
+const uk = loadDictionary("uk");
+const translations = { ru, uk };
 const plural = (key) => key.replace(/#(one|few|many|other)$/, "");
 
-test("English and Russian dictionaries define the same strings", () => {
+test("every interface language defines the same strings as English", () => {
   const enKeys = new Set(Object.keys(en).map(plural));
-  const ruKeys = new Set(Object.keys(ru).map(plural));
-  expect([...enKeys].filter((key) => !ruKeys.has(key))).toEqual([]);
-  expect([...ruKeys].filter((key) => !enKeys.has(key))).toEqual([]);
+  for (const [name, dict] of Object.entries(translations)) {
+    const keys = new Set(Object.keys(dict).map(plural));
+    expect([...enKeys].filter((key) => !keys.has(key)), `${name} lacks`).toEqual([]);
+    expect([...keys].filter((key) => !enKeys.has(key)), `${name} has extra`).toEqual([]);
+  }
 });
 
 test("placeholders match between languages", () => {
   const placeholders = (text) => (text.match(/\{\w+\}/g) || []).sort().join(",");
-  const mismatched = Object.keys(en).filter((key) => ru[key] !== undefined && placeholders(en[key]) !== placeholders(ru[key]));
-  expect(mismatched).toEqual([]);
+  for (const [name, dict] of Object.entries(translations)) {
+    const mismatched = Object.keys(en).filter((key) => dict[key] !== undefined && placeholders(en[key]) !== placeholders(dict[key]));
+    expect(mismatched, name).toEqual([]);
+  }
 });
 
 test("no string is empty", () => {
-  for (const dict of [en, ru]) {
+  for (const dict of [en, ru, uk]) {
     expect(Object.entries(dict).filter(([, value]) => typeof value !== "string" || value.trim() === "")).toEqual([]);
   }
 });
 
-test("Russian plural forms cover every category", () => {
-  const bases = new Set(Object.keys(ru).filter((key) => key.includes("#")).map(plural));
-  for (const base of bases) {
-    for (const category of ["one", "few", "many", "other"]) {
-      expect(ru[`${base}#${category}`], `${base}#${category}`).toBeDefined();
+test("Russian and Ukrainian plural forms cover every category", () => {
+  for (const [name, dict] of Object.entries(translations)) {
+    const bases = new Set(Object.keys(dict).filter((key) => key.includes("#")).map(plural));
+    for (const base of bases) {
+      for (const category of ["one", "few", "many", "other"]) {
+        expect(dict[`${base}#${category}`], `${name} ${base}#${category}`).toBeDefined();
+      }
     }
   }
 });

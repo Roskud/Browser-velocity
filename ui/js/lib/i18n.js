@@ -3,10 +3,11 @@
 
 import en from "../../i18n/en.js";
 import ru from "../../i18n/ru.js";
+import uk from "../../i18n/uk.js";
 
-const dictionaries = { en, ru };
+const dictionaries = { en, ru, uk };
 
-export const lang = document.documentElement.lang === "ru" ? "ru" : "en";
+export const lang = Object.hasOwn(dictionaries, document.documentElement.lang) ? document.documentElement.lang : "en";
 const dict = dictionaries[lang];
 const pluralRules = new Intl.PluralRules(lang);
 

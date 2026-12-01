@@ -772,6 +772,7 @@ export default {
   "set.language.auto": "Same as Windows",
   "set.language.en": "English",
   "set.language.ru": "Русский",
+  "set.language.uk": "Українська",
   "set.theme.mode": "Theme",
   "set.theme.dark": "Dark",
   "set.theme.light": "Light",

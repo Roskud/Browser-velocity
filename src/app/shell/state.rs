@@ -729,10 +729,14 @@ pub fn resolve_language(setting: &str) -> String {
 fn resolve_language_for(setting: &str, system_language: &str) -> String {
     match setting {
         "ru" => "ru".into(),
+        "uk" => "uk".into(),
         "en" => "en".into(),
         _ => {
-            if system_language.to_ascii_lowercase().starts_with("ru") {
+            let system = system_language.to_ascii_lowercase();
+            if system.starts_with("ru") {
                 "ru".into()
+            } else if system.starts_with("uk") {
+                "uk".into()
             } else {
                 "en".into()
             }
@@ -770,6 +774,7 @@ mod tests {
     fn resolve_language_prefers_an_explicit_setting_over_the_system_locale() {
         assert_eq!(resolve_language_for("ru", "en-US"), "ru");
         assert_eq!(resolve_language_for("en", "ru-RU"), "en");
+        assert_eq!(resolve_language_for("uk", "en-US"), "uk");
     }
 
     #[test]
@@ -777,9 +782,10 @@ mod tests {
         assert_eq!(resolve_language_for("auto", "ru-RU"), "ru");
         assert_eq!(resolve_language_for("auto", "RU"), "ru");
         assert_eq!(resolve_language_for("auto", "ru_RU.UTF-8"), "ru");
+        assert_eq!(resolve_language_for("auto", "uk-UA"), "uk");
         assert_eq!(resolve_language_for("auto", "en-US"), "en");
-        // Anything that is not "ru" or "en" falls through the same way an
-        // unset or unrecognized locale does: to "en".
+        // Anything that is not one of the interface languages falls through
+        // the same way an unset or unrecognized locale does: to "en".
         assert_eq!(resolve_language_for("", ""), "en");
         assert_eq!(resolve_language_for("fr", "fr-FR"), "en");
     }

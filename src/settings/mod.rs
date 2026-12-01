@@ -103,7 +103,7 @@ pub struct Settings {
     pub search_engine: String,
     /// Search URL template with `%s` for the query (used when engine = custom).
     pub custom_search_url: String,
-    /// "auto" (system language) or a UI language code ("en", "ru").
+    /// "auto" (system language) or a UI language code ("en", "ru", "uk").
     pub language: String,
 
     // ---- Appearance ------------------------------------------------------
@@ -265,7 +265,7 @@ pub const RESTART_KEYS: &[&str] = &[
 ];
 
 pub const ACCENTS: &[&str] = &["violet", "blue", "cyan", "emerald", "amber", "rose"];
-pub const LANGUAGES: &[&str] = &["auto", "en", "ru"];
+pub const LANGUAGES: &[&str] = &["auto", "en", "ru", "uk"];
 
 impl Settings {
     fn to_map(&self) -> Map<String, Value> {

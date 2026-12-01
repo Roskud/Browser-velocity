@@ -17,7 +17,7 @@
   if (accent && /^[a-z]{3,10}$/.test(accent)) root.dataset.accent = accent;
   root.dataset.density = params.get("density") === "compact" ? "compact" : "comfortable";
   var lang = params.get("lang");
-  root.lang = lang === "ru" ? "ru" : "en";
+  root.lang = lang === "ru" || lang === "uk" ? lang : "en";
   root.dataset.frame = params.get("frame") === "native" ? "native" : "custom";
   if (params.get("private") === "1") root.dataset.private = "1";
   root.dataset.platform = params.get("platform") === "windows" ? "windows" : "other";

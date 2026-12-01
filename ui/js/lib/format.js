@@ -2,7 +2,7 @@
 
 import { lang, t } from "./i18n.js";
 
-const locale = lang === "ru" ? "ru-RU" : "en-US";
+const locale = { ru: "ru-RU", uk: "uk-UA", en: "en-US" }[lang];
 
 /** 1536 -> "1.5 KB" ("1,5 КБ"); the number and the unit never part. */
 export function formatBytes(bytes) {
