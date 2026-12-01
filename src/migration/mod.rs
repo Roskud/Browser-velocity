@@ -48,7 +48,9 @@ mod discover;
 pub mod extensions;
 mod files;
 mod firefox;
+mod mozlz4;
 mod pages;
+mod sessions;
 #[doc(hidden)]
 pub mod testkit;
 #[cfg(test)]
@@ -137,6 +139,9 @@ pub struct Source {
     /// counts first (`Secure Preferences`, `Preferences`; the Chromium
     /// family). Empty: there are none to take over.
     pub preferences: Vec<PathBuf>,
+    /// The file the browser saves its open tabs in, if the profile has one
+    /// (Firefox's last session).
+    pub session: Option<PathBuf>,
 }
 
 /// The language the names the import makes up are in.
@@ -210,6 +215,9 @@ pub struct Options {
     pub bookmarks: bool,
     pub history: bool,
     pub cookies: bool,
+    /// The tabs that were open in the other browser at its last save: they
+    /// go into a bookmarks folder of their own.
+    pub tabs: bool,
 }
 
 /// One of the kinds of data.
@@ -220,6 +228,8 @@ pub enum Part {
     Cookies,
     /// Which extensions there are (read on its own, see [`extensions`]).
     Extensions,
+    /// The tabs open in the last session (see [`sessions`]).
+    Tabs,
 }
 
 impl Part {
@@ -229,6 +239,7 @@ impl Part {
             Part::History => "history",
             Part::Cookies => "cookies",
             Part::Extensions => "extensions",
+            Part::Tabs => "tabs",
         }
     }
 }
@@ -274,23 +285,28 @@ impl ImportError {
             ImportError::Missing(Part::History) => "migration_history_missing",
             ImportError::Missing(Part::Cookies) => "migration_cookies_missing",
             ImportError::Missing(Part::Extensions) => "migration_extensions_missing",
+            ImportError::Missing(Part::Tabs) => "migration_tabs_missing",
             ImportError::Unreadable(Part::Bookmarks, _) => "migration_bookmarks_unreadable",
             ImportError::Unreadable(Part::History, _) => "migration_history_unreadable",
             ImportError::Unreadable(Part::Cookies, _) => "migration_cookies_unreadable",
             ImportError::Unreadable(Part::Extensions, _) => "migration_extensions_unreadable",
+            ImportError::Unreadable(Part::Tabs, _) => "migration_tabs_unreadable",
             ImportError::Locked(Part::Bookmarks) => "migration_bookmarks_locked",
             ImportError::Locked(Part::History) => "migration_history_locked",
             ImportError::Locked(Part::Cookies) => "migration_cookies_locked",
             ImportError::Locked(Part::Extensions) => "migration_extensions_locked",
+            ImportError::Locked(Part::Tabs) => "migration_tabs_locked",
             ImportError::Scratch(_) => "migration_scratch",
             ImportError::TooLarge(Part::Bookmarks) => "migration_bookmarks_too_large",
             ImportError::TooLarge(Part::History) => "migration_history_too_large",
             ImportError::TooLarge(Part::Cookies) => "migration_cookies_too_large",
             ImportError::TooLarge(Part::Extensions) => "migration_extensions_too_large",
+            ImportError::TooLarge(Part::Tabs) => "migration_tabs_too_large",
             ImportError::Malformed(Part::Bookmarks) => "migration_bookmarks_malformed",
             ImportError::Malformed(Part::History) => "migration_history_malformed",
             ImportError::Malformed(Part::Cookies) => "migration_cookies_malformed",
             ImportError::Malformed(Part::Extensions) => "migration_extensions_malformed",
+            ImportError::Malformed(Part::Tabs) => "migration_tabs_malformed",
             ImportError::Storage(_) => "storage",
         }
     }
@@ -323,6 +339,28 @@ pub struct Report {
     /// Present if cookies were asked for. Filled in once the web engine has
     /// taken them (see [`CookieReport`]).
     pub cookies: Option<CookieReport>,
+    /// Present if the open tabs were asked for.
+    pub tabs: Option<TabReport>,
+}
+
+/// What came of the open tabs: they are written as a bookmarks folder of
+/// their own, and counted as bookmarks are.
+#[derive(Serialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct TabReport {
+    /// Tabs put into the folder.
+    pub imported: usize,
+    /// Tabs whose address is bookmarked already, so they are not put in
+    /// again.
+    pub already_present: usize,
+    /// Tabs left out: private, of a container, not a web address, or
+    /// without a page.
+    pub skipped: usize,
+    /// The session had more tabs than the import takes.
+    pub truncated: bool,
+    /// The folder the tabs went into, by its name.
+    pub folder: Option<String>,
+    /// Why no tabs were imported, as a code the page has words for.
+    pub error: Option<String>,
 }
 
 /// What came of the cookies: they go into the web engine's own store, not
@@ -638,6 +676,7 @@ pub struct Gathered {
     marks: Option<Result<BookmarkSet, ImportError>>,
     pages: Option<Result<HistorySet, ImportError>>,
     cookies: Option<Result<CookieSet, ImportError>>,
+    tabs: Option<Result<sessions::TabSet, ImportError>>,
 }
 
 impl Gathered {
@@ -660,13 +699,14 @@ pub fn gather(
     own_dir: &Path,
     language: Language,
 ) -> Result<Gathered, ImportError> {
-    if !options.bookmarks && !options.history && !options.cookies {
+    if !options.bookmarks && !options.history && !options.cookies && !options.tabs {
         return Err(ImportError::NothingChosen);
     }
     // What a run that was cut short may have left.
     remove_leftover_copies(own_dir);
     let (marks, pages) = read_source(source, options, own_dir, language);
     let cookies = options.cookies.then(|| read_cookies(source, own_dir));
+    let tabs = options.tabs.then(|| sessions::read_tabs(source));
     for (part, failed) in [
         (
             Part::Bookmarks,
@@ -680,6 +720,10 @@ pub fn gather(
             Part::Cookies,
             cookies.as_ref().and_then(|read| read.as_ref().err()),
         ),
+        (
+            Part::Tabs,
+            tabs.as_ref().and_then(|read| read.as_ref().err()),
+        ),
     ] {
         if let Some(err) = failed {
             tracing::info!(%part, code = err.code(), %err, "a part of the import was not read");
@@ -691,6 +735,7 @@ pub fn gather(
         marks.as_ref().map(Result::is_err),
         pages.as_ref().map(Result::is_err),
         cookies.as_ref().map(Result::is_err),
+        tabs.as_ref().map(Result::is_err),
     ]
     .into_iter()
     .flatten()
@@ -699,7 +744,8 @@ pub fn gather(
         let first = marks
             .and_then(Result::err)
             .or_else(|| pages.and_then(Result::err))
-            .or_else(|| cookies.and_then(Result::err));
+            .or_else(|| cookies.and_then(Result::err))
+            .or_else(|| tabs.and_then(Result::err));
         return Err(first.unwrap_or(ImportError::NothingChosen));
     }
     Ok(Gathered {
@@ -710,6 +756,7 @@ pub fn gather(
         marks,
         pages,
         cookies,
+        tabs,
     })
 }
 
@@ -743,12 +790,25 @@ pub fn write(
         }),
         None => None,
     };
+    let tabs = match gathered.tabs {
+        Some(Ok(set)) => {
+            let profile = (!gathered.sole).then_some(gathered.profile.as_str());
+            let title = tabs_folder_title(language, gathered.short, profile);
+            Some(write_tabs(&tx, &title, set, language)?)
+        }
+        Some(Err(err)) => Some(TabReport {
+            error: Some(err.code().to_string()),
+            ..TabReport::default()
+        }),
+        None => None,
+    };
     tx.commit()?;
 
     tracing::info!(
         browser = gathered.short,
         bookmarks = bookmarks.as_ref().map(|report| report.imported),
         history = history.as_ref().map(|report| report.imported),
+        tabs = tabs.as_ref().map(|report| report.imported),
         "imported data from another browser"
     );
     Ok(Report {
@@ -757,6 +817,51 @@ pub fn write(
         bookmarks,
         history,
         cookies: None,
+        tabs,
+    })
+}
+
+/// The title of the folder the open tabs of a profile go into.
+fn tabs_folder_title(language: Language, browser: &str, profile: Option<&str>) -> String {
+    let from = match language {
+        Language::English => format!("Open tabs of the last session: {browser}"),
+        Language::Russian => format!("Вкладки прошлой сессии: {browser}"),
+    };
+    match profile {
+        Some(profile) if !profile.is_empty() => format!("{from} — {profile}"),
+        _ => from,
+    }
+}
+
+/// Writes the open tabs as a folder of their own, the way bookmarks are
+/// written: nothing already bookmarked is put in again.
+fn write_tabs(
+    conn: &Connection,
+    title: &str,
+    set: sessions::TabSet,
+    language: Language,
+) -> Result<TabReport, ImportError> {
+    if set.items.is_empty() {
+        return Ok(TabReport {
+            skipped: set.skipped,
+            truncated: set.truncated,
+            ..TabReport::default()
+        });
+    }
+    let bookmarks = BookmarkSet {
+        bar: Vec::new(),
+        roots: set.items,
+        skipped: set.skipped,
+        truncated: set.truncated,
+    };
+    let report = write_bookmarks(conn, title, bookmarks, language)?;
+    Ok(TabReport {
+        imported: report.imported,
+        already_present: report.already_present,
+        skipped: report.skipped,
+        truncated: report.truncated,
+        folder: report.folder,
+        error: None,
     })
 }
 
@@ -917,8 +1022,9 @@ fn write_bookmarks(
         });
     }
     rest.extend(roots);
-    // One root alone needs no folder of its own inside the import's.
-    if rest.len() == 1 {
+    // One root alone needs no folder of its own inside the import's. Only a
+    // folder is unwrapped: a single bookmark is kept as it is.
+    if matches!(rest.as_slice(), [Item::Folder { .. }]) {
         if let Some(Item::Folder { children, .. }) = rest.pop() {
             rest = children;
         }

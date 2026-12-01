@@ -339,6 +339,9 @@ const migration = {
   // private window does not use.
   cookies: !info.private,
   extensions: true,
+  // The tabs of the last session: off until asked for, since they make a
+  // bookmarks folder.
+  tabs: false,
   /** The extensions of the chosen profile: `{id, items, truncated}`, null until read. */
   extensionList: null,
   extensionsFailure: null,
@@ -439,6 +442,7 @@ function importWanted(source) {
   return (
     (source.bookmarks && migration.bookmarks) ||
     (source.history && migration.history) ||
+    (!!source.tabs && migration.tabs) ||
     (!!source.cookies && migration.cookies && !info.private) ||
     extensionsToTake(source).length > 0
   );
@@ -450,6 +454,7 @@ async function runImport() {
   const bookmarks = !!source.bookmarks && migration.bookmarks;
   const history = !!source.history && migration.history;
   const cookies = !!source.cookies && migration.cookies && !info.private;
+  const tabs = !!source.tabs && migration.tabs;
   const ids = extensionsToTake(source).slice(0, MAX_EXTENSIONS_AT_ONCE);
   migration.running = true;
   migration.report = null;
@@ -458,9 +463,9 @@ async function runImport() {
   migration.handFailure = null;
   migration.outcomeBrowser = source.browser;
   render();
-  if (bookmarks || history || cookies) {
+  if (bookmarks || history || cookies || tabs) {
     try {
-      migration.report = await call("migration.run", { id: source.id, bookmarks, history, cookies });
+      migration.report = await call("migration.run", { id: source.id, bookmarks, history, cookies, tabs });
     } catch (error) {
       migration.failure = error;
     }
@@ -557,6 +562,16 @@ function importReport(report) {
       if (cookies.skipped > 0) lines.push(t("set.import.done.cookies_skipped", { n: cookies.skipped }));
       if (cookies.truncated) lines.push(t("set.import.done.cookies_truncated"));
     }
+  }
+  const tabs = report ? report.tabs : null;
+  if (tabs && tabs.error) partFailure("tabs", tabs.error);
+  else if (tabs) {
+    if (tabs.imported > 0) lines.push(t("set.import.done.tabs", { n: tabs.imported }));
+    else lines.push(t(tabs.already_present > 0 ? "set.import.done.tabs_known" : "set.import.done.tabs_none", { n: tabs.already_present }));
+    if (tabs.imported > 0 && tabs.already_present > 0) lines.push(t("set.import.done.tabs_known", { n: tabs.already_present }));
+    if (tabs.folder) lines.push(t("set.import.done.tabs_folder", { folder: tabs.folder }));
+    if (tabs.skipped > 0) lines.push(t("set.import.done.tabs_skipped", { n: tabs.skipped }));
+    if (tabs.truncated) lines.push(t("set.import.done.tabs_truncated"));
   }
   if (migration.handed !== null) {
     lines.push(t("set.import.done.extensions", { n: migration.handed }));
@@ -690,6 +705,7 @@ function importView() {
       if (kind === "bookmarks" && chosen.bookmarks_encrypted) return "set.import.kind.bookmarks.encrypted";
       if (kind === "cookies" && info.private) return "set.import.kind.cookies.private";
       if (kind === "extensions" && isFirefox(chosen)) return "set.import.kind.extensions.firefox";
+      if (kind === "tabs") return isFirefox(chosen) ? "set.import.kind.tabs.none" : "set.import.kind.tabs.not_read";
       if (kind === "extensions" && chosen.extensions && info.platform !== "windows") return "set.import.kind.extensions.unsupported";
       return `set.import.kind.${kind}.none`;
     }
@@ -756,7 +772,7 @@ function importView() {
           )
         )
       ),
-      h("div.group.import-kinds", kindBox("bookmarks"), kindBox("history"), kindBox("cookies"), kindBox("extensions")),
+      h("div.group.import-kinds", kindBox("bookmarks"), kindBox("history"), kindBox("tabs"), kindBox("cookies"), kindBox("extensions")),
       chosen && available("extensions") && migration.extensions
         ? [
             extensionChoice(chosen),

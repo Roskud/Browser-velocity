@@ -391,6 +391,8 @@ fn chromium_profiles(known: &Known, user_data: &Path) -> Vec<Source> {
             cookies_app_bound: state.app_bound,
             local_state,
             preferences,
+            // Chromium keeps its sessions in a form this version does not read.
+            session: None,
             last_used,
         });
     };
@@ -517,6 +519,9 @@ fn firefox_profiles(known: &Known, base: &Path) -> Vec<Source> {
             clean_label(readable)
         });
         let cookies = Some(dir.join("cookies.sqlite")).filter(|file| real_file(file));
+        // Where Firefox keeps the tabs of its last session.
+        let session = Some(dir.join("sessionstore-backups").join("recovery.jsonlz4"))
+            .filter(|file| real_file(file));
         profiles.push(Source {
             family: known.family,
             browser: known.browser,
@@ -531,6 +536,7 @@ fn firefox_profiles(known: &Known, base: &Path) -> Vec<Source> {
             // Firefox's extensions are of another kind and are not taken
             // over.
             preferences: Vec::new(),
+            session,
             bookmarks: Some(places.clone()),
             bookmarks_encrypted: false,
             history: Some(places),

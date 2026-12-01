@@ -25,7 +25,7 @@ use super::{
     browser_name, discover,
     extensions::{read_extensions, HandoverError},
     gather, write, BookmarkReport, CookieReport, CookieSet, Family, HistoryReport, ImportError,
-    Language, Options, Part, Report, Source, HISTORY_LIMIT,
+    Language, Options, Part, Report, Source, TabReport, HISTORY_LIMIT,
 };
 use crate::{
     app::shell::{
@@ -88,6 +88,8 @@ pub fn handle(
                 history: bool,
                 #[serde(default)]
                 cookies: bool,
+                #[serde(default)]
+                tabs: bool,
             }
             let run: Run = match args(raw) {
                 Ok(run) => run,
@@ -105,6 +107,7 @@ pub fn handle(
                 bookmarks: run.bookmarks,
                 history: run.history,
                 cookies: run.cookies,
+                tabs: run.tabs,
             };
             let window = win.id();
             let tab = caller.tab;
@@ -266,6 +269,7 @@ pub fn find_sources(
                             "history": source.history.is_some(),
                             "cookies": source.cookies.is_some(),
                             "cookies_app_bound": source.cookies_app_bound,
+                            "tabs": source.session.is_some(),
                             "extensions": !source.preferences.is_empty(),
                             "family": match source.family {
                                 Family::Chromium => "chromium",
@@ -305,6 +309,10 @@ fn finish_report(
                 bookmarks: options.bookmarks.then(|| BookmarkReport {
                     error: Some(code.clone()),
                     ..BookmarkReport::default()
+                }),
+                tabs: options.tabs.then(|| TabReport {
+                    error: Some(code.clone()),
+                    ..TabReport::default()
                 }),
                 history: options.history.then(|| HistoryReport {
                     error: Some(code),
@@ -576,6 +584,7 @@ mod tests {
             last_used: 0.0,
             local_state: None,
             preferences: Vec::new(),
+            session: None,
         }
     }
 
@@ -587,6 +596,7 @@ mod tests {
             bookmarks: Some(BookmarkReport::default()),
             history: None,
             cookies: None,
+            tabs: None,
         };
         let out = finish_report(
             &source(),
@@ -603,6 +613,7 @@ mod tests {
             bookmarks: true,
             history: true,
             cookies: true,
+            tabs: false,
         };
         let err = ImportError::Storage(crate::storage::Error::Invalid("disk full".into()));
         let code = err.code().to_string();
@@ -623,6 +634,7 @@ mod tests {
             bookmarks: true,
             history: false,
             cookies: false,
+            tabs: false,
         };
         let out = finish_report(
             &source(),

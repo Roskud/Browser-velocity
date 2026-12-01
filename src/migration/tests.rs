@@ -27,21 +27,25 @@ const ALL: Options = Options {
     bookmarks: true,
     history: true,
     cookies: false,
+    tabs: false,
 };
 const BOOKMARKS: Options = Options {
     bookmarks: true,
     history: false,
     cookies: false,
+    tabs: false,
 };
 const HISTORY: Options = Options {
     bookmarks: false,
     history: true,
     cookies: false,
+    tabs: false,
 };
 const COOKIES: Options = Options {
     bookmarks: false,
     history: false,
     cookies: true,
+    tabs: false,
 };
 
 fn conn() -> Connection {
@@ -822,6 +826,132 @@ fn a_history_longer_than_the_limit_is_cut_at_the_older_end() {
     assert!(history::find_url(&conn, "https://site0.example/")
         .unwrap()
         .is_none());
+}
+
+/// A `recovery.jsonlz4` holding `json`, packed the way Firefox packs it: the
+/// block here is literals only (valid, if not as small as Firefox's).
+fn pack_session(json: &str) -> Vec<u8> {
+    let bytes = json.as_bytes();
+    let len = bytes.len();
+    let mut block = Vec::new();
+    if len < 15 {
+        block.push((len as u8) << 4);
+    } else {
+        block.push(0xf0);
+        let mut rest = len - 15;
+        while rest >= 255 {
+            block.push(255);
+            rest -= 255;
+        }
+        block.push(rest as u8);
+    }
+    block.extend_from_slice(bytes);
+    let mut file = b"mozLz40\0".to_vec();
+    file.extend_from_slice(&(len as u32).to_le_bytes());
+    file.extend_from_slice(&block);
+    file
+}
+
+#[test]
+fn firefox_open_tabs_come_into_a_folder_of_their_own() {
+    let computer = Computer::new();
+    let base = computer.roaming("Mozilla/Firefox");
+    let profile_dir = base.join("Profiles/abcd1234.default-release");
+    write_firefox_profile(
+        &profile_dir,
+        &FirefoxProfile {
+            toolbar: vec![],
+            menu: vec![],
+            unfiled: vec![],
+            mobile: vec![],
+            tags: vec![],
+            pages: vec![],
+        },
+    )
+    .unwrap();
+    write_profiles_ini(
+        &base,
+        &[("default-release", "Profiles/abcd1234.default-release")],
+    )
+    .unwrap();
+    let session = r#"{"windows":[
+        {"tabs":[
+            {"index":2,"entries":[{"url":"https://first.example/"},
+                                  {"url":"https://news.example/story","title":"Story"}]},
+            {"index":1,"userContextId":3,"entries":[{"url":"https://bank.example/"}]}
+        ]},
+        {"isPrivate":true,"tabs":[{"index":1,"entries":[{"url":"https://private.example/"}]}]}
+    ]}"#;
+    let dir = profile_dir.join("sessionstore-backups");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("recovery.jsonlz4"), pack_session(session)).unwrap();
+
+    let source = computer.source("Firefox");
+    assert!(source.session.is_some());
+    let mut conn = conn();
+    let options = Options {
+        tabs: true,
+        ..Options::default()
+    };
+    let report = run_import(
+        &mut conn,
+        &source,
+        options,
+        &computer.own,
+        Language::English,
+    )
+    .unwrap();
+    assert_eq!(
+        outline(&conn, OTHER_ID),
+        [
+            "Open tabs of the last session: Firefox/",
+            "  Story -> https://news.example/story",
+        ]
+    );
+    let tabs = report.tabs.unwrap();
+    assert_eq!((tabs.imported, tabs.skipped), (1, 2));
+    assert_eq!(tabs.error, None);
+    // Only the tabs were asked for: no bookmarks are reported.
+    assert!(report.bookmarks.is_none());
+}
+
+#[test]
+fn asking_for_open_tabs_where_there_is_no_session_file_says_so() {
+    let computer = Computer::new();
+    let base = computer.roaming("Mozilla/Firefox");
+    write_firefox_profile(
+        &base.join("Profiles/abcd1234.default-release"),
+        &FirefoxProfile {
+            toolbar: vec![],
+            menu: vec![],
+            unfiled: vec![],
+            mobile: vec![],
+            tags: vec![],
+            pages: vec![],
+        },
+    )
+    .unwrap();
+    write_profiles_ini(
+        &base,
+        &[("default-release", "Profiles/abcd1234.default-release")],
+    )
+    .unwrap();
+    let source = computer.source("Firefox");
+    assert!(source.session.is_none());
+    let mut conn = conn();
+    let options = Options {
+        tabs: true,
+        ..Options::default()
+    };
+    let err = run_import(
+        &mut conn,
+        &source,
+        options,
+        &computer.own,
+        Language::English,
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), "migration_tabs_missing");
 }
 
 #[test]

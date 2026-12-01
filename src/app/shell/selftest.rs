@@ -2354,6 +2354,7 @@ fn step_import(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                     bookmarks: true,
                     history: true,
                     cookies: true,
+                    tabs: false,
                 },
                 move |app, outcome| match outcome {
                     Ok(imported) => crate::migration::commands::put_cookies(
@@ -2385,6 +2386,7 @@ fn step_import(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                     bookmarks: true,
                     history: false,
                     cookies: false,
+                    tabs: false,
                 },
                 |_, _| {},
             );
@@ -2557,6 +2559,7 @@ fn step_import(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                         bookmarks: true,
                         history: false,
                         cookies: true,
+                        tabs: false,
                     },
                     move |app, outcome| match outcome {
                         Ok(imported) => crate::migration::commands::put_cookies(

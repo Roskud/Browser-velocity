@@ -155,7 +155,7 @@ test("settings: import lists the other browsers and names the chosen one by its 
   // Nor the cookies of a profile that has none.
   await expect(page.locator('[data-kind="cookies"]')).toBeDisabled();
   await page.locator('[data-action="import-run"]').click();
-  expect(await last(page, "migration.run")).toEqual({ id: "0f1e2d3c4b5a6978", bookmarks: false, history: true, cookies: false });
+  expect(await last(page, "migration.run")).toEqual({ id: "0f1e2d3c4b5a6978", bookmarks: false, history: true, cookies: false, tabs: false });
 
   // What was done is told in full.
   const report = page.locator(".notice.ok");
@@ -180,7 +180,7 @@ test("settings: import lists the other browsers and names the chosen one by its 
   await expect(page.locator('[data-action="import-run"]')).toBeDisabled();
   await page.locator('[data-kind="bookmarks"]').check();
   await page.locator('[data-action="import-run"]').click();
-  expect(await last(page, "migration.run")).toEqual({ id: "a1b2c3d4e5f60718", bookmarks: true, history: false, cookies: false });
+  expect(await last(page, "migration.run")).toEqual({ id: "a1b2c3d4e5f60718", bookmarks: true, history: false, cookies: false, tabs: false });
 
   await page.locator('[data-action="import-refresh"]').click();
   await expect.poll(() => count(page, "migration.sources")).toBe(2);
@@ -241,7 +241,7 @@ test("settings: the browser used last is offered first, and sign-ins it keeps to
   await expect(page.locator('[data-kind="cookies"]')).not.toBeChecked();
   await expect(page.locator('[data-note="app-bound"]')).toContainText("Microsoft Edge шифрует их так, что прочитать может только он сам");
   await page.locator('[data-action="import-run"]').click();
-  expect(await last(page, "migration.run")).toEqual({ id: "e1e2e3e4e5e6e7e8", bookmarks: true, history: true, cookies: false });
+  expect(await last(page, "migration.run")).toEqual({ id: "e1e2e3e4e5e6e7e8", bookmarks: true, history: true, cookies: false, tabs: false });
   // Chrome keeps no such key: its sign-ins are asked for again.
   await page.locator(".import-source", { hasText: "Google Chrome" }).click();
   await expect(page.locator('[data-kind="cookies"]')).toBeChecked();
@@ -304,7 +304,7 @@ test("settings: bookmarks a browser keeps encrypted are explained, not offered",
   await expect(page.locator(".check-row.unavailable").first()).toContainText("keeps them encrypted for itself");
   await expect(page.locator(".check-row.unavailable").first()).toContainText("HTML file");
   await page.locator('[data-action="import-run"]').click();
-  expect(await last(page, "migration.run")).toEqual({ id: "00aa11bb22cc33dd", bookmarks: false, history: true, cookies: false });
+  expect(await last(page, "migration.run")).toEqual({ id: "00aa11bb22cc33dd", bookmarks: false, history: true, cookies: false, tabs: false });
   expect(errors).toEqual([]);
 });
 

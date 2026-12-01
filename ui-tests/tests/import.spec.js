@@ -23,7 +23,7 @@ const EDGE = {
 };
 const CHROME = { id: "a1b2c3d4e5f60718", browser: "Google Chrome", profile: "Мария", sole: false, bookmarks: true, history: true, cookies: true, extensions: true, family: "chromium", last_used: 1600000000 };
 const CHROME_WORK = { id: "0f1e2d3c4b5a6978", browser: "Google Chrome", profile: "Work", sole: false, bookmarks: false, history: true, cookies: false, family: "chromium", last_used: 1 };
-const FIREFOX = { id: "1122334455667788", browser: "Mozilla Firefox", profile: "default-release", sole: true, bookmarks: true, history: true, cookies: true, family: "firefox", last_used: 2 };
+const FIREFOX = { id: "1122334455667788", browser: "Mozilla Firefox", profile: "default-release", sole: true, bookmarks: true, history: true, cookies: true, tabs: true, family: "firefox", last_used: 2 };
 const SOURCES = { sources: [EDGE, CHROME, CHROME_WORK, FIREFOX] };
 
 // What the host reads from Edge's preference files (src/migration/extensions.rs).
@@ -152,7 +152,7 @@ test("an import of sign-ins alone that fails says why in the page's words, namin
     await expect(failure).not.toContainText("the other browser");
     await expect(failure).not.toContainText("os error");
   }
-  expect(await last(page, "migration.run")).toEqual({ id: EDGE.id, bookmarks: false, history: false, cookies: true });
+  expect(await last(page, "migration.run")).toEqual({ id: EDGE.id, bookmarks: false, history: false, cookies: true, tabs: false });
   // The host's own words went to the console, for whoever looks there.
   expect(lines.some((line) => line.startsWith("warning:") && line.includes("os error 5"))).toBe(true);
   expect(errors.filter((error) => !error.includes("migration.run"))).toEqual([]);
@@ -311,7 +311,7 @@ test("pressing Import runs the import, then hands the chosen extensions to their
   await expect(page.locator(".import-extension")).toHaveCount(9);
   await page.locator('[data-action="import-run"]').click();
   await expect.poll(() => count(page, "migration.extensions_take")).toBe(1);
-  expect(await last(page, "migration.run")).toEqual({ id: EDGE.id, bookmarks: true, history: true, cookies: false });
+  expect(await last(page, "migration.run")).toEqual({ id: EDGE.id, bookmarks: true, history: true, cookies: false, tabs: false });
   expect(await last(page, "migration.extensions_take")).toEqual({ id: EDGE.id, ids: ["odfafepnkmbhccpbejgmiehpchacaeak", "nngceckbapebfimnlniiiahkandclblb"] });
   // Settings installs nothing itself.
   for (const command of ["extensions.fetch", "extensions.install", "extensions.install_many"]) expect(await count(page, command)).toBe(0);
@@ -383,7 +383,7 @@ test("Firefox's extensions are not offered, and the page says so", async ({ page
   // Only Edge's list was ever asked for.
   expect(await count(page, "migration.extensions")).toBe(1);
   await page.locator('[data-action="import-run"]').click();
-  expect(await last(page, "migration.run")).toEqual({ id: CHROME_WORK.id, bookmarks: false, history: true, cookies: false });
+  expect(await last(page, "migration.run")).toEqual({ id: CHROME_WORK.id, bookmarks: false, history: true, cookies: false, tabs: false });
   expect(await count(page, "migration.extensions_take")).toBe(0);
   expect(errors).toEqual([]);
 });
@@ -455,4 +455,33 @@ test("the import screen in English, with extensions", async ({ page }) => {
     "Bookmarks can also be imported from an HTML file: on the Bookmarks page, open the ⋯ menu and choose Import bookmarks…"
   );
   expect(errors).toEqual([]);
+});
+
+test("the open tabs of a Firefox session are an option of their own, off until asked for", async ({ page }) => {
+  const report = clone(defaults["migration.run"]);
+  report.browser = "Mozilla Firefox";
+  report.bookmarks = null;
+  report.history = null;
+  report.cookies = null;
+  report.tabs = { imported: 3, already_present: 1, skipped: 2, truncated: false, folder: "Вкладки прошлой сессии: Firefox", error: null };
+  const errors = await open(page, { "migration.run": report });
+  // Only Firefox has them; a Chromium browser says they are not read yet.
+  await page.locator(".import-source", { hasText: "Microsoft Edge" }).click();
+  await expect(page.locator('[data-kind="tabs"]')).toBeDisabled();
+  await expect(page.locator(".import-kinds")).toContainText("пока переносятся только вкладки Firefox");
+  await page.locator(".import-source", { hasText: "Mozilla Firefox" }).click();
+  const box = page.locator('[data-kind="tabs"]');
+  await expect(box).toBeEnabled();
+  await expect(box).not.toBeChecked();
+  await untick(page, "bookmarks", "history", "cookies", "extensions");
+  await expect(page.locator('[data-action="import-run"]')).toBeDisabled();
+  await box.check();
+  await page.locator('[data-action="import-run"]').click();
+  expect(await last(page, "migration.run")).toEqual({ id: FIREFOX.id, bookmarks: false, history: false, cookies: false, tabs: true });
+  const done = page.locator(".import-report");
+  await expect(done).toContainText("Вкладок вынесено в папку: 3.");
+  await expect(done).toContainText("Уже есть в закладках, поэтому не добавлено повторно: 1.");
+  await expect(done).toContainText("Папка «Вкладки прошлой сессии: Firefox» добавлена в закладки.");
+  await expect(done).toContainText("Вкладок пропущено: 2");
+  expect(errors.filter((error) => !error.includes("migration.run"))).toEqual([]);
 });
