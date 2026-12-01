@@ -189,6 +189,16 @@ const MULTI_LABEL_PUBLIC_SUFFIXES: &[&str] = &[
     "blogspot.com",
     "wordpress.com",
     "tumblr.com",
+    "s3.amazonaws.com",
+    "storage.googleapis.com",
+    "cloudfront.net",
+    "googleusercontent.com",
+    "workers.dev",
+    "ngrok-free.app",
+    "ngrok.io",
+    "surge.sh",
+    "repl.co",
+    "glitch.me",
 ];
 
 /// Most hosts listed by name; an extension that names more is told to have
@@ -363,6 +373,19 @@ mod tests {
             &["https://*.co.uk/*"][..],
             &["https://*.github.io/*"],
             &["*://*.blogspot.com/*"],
+            // Multi-tenant cloud storage/hosting domains are exactly the
+            // same shape of problem - a wildcard directly under one of
+            // these reaches as many unrelated buckets/tunnels/apps as a
+            // bare "*.com" would.
+            &["https://*.s3.amazonaws.com/*"],
+            &["https://*.storage.googleapis.com/*"],
+            &["https://*.cloudfront.net/*"],
+            &["https://*.googleusercontent.com/*"],
+            &["https://*.workers.dev/*"],
+            &["https://*.ngrok-free.app/*"],
+            &["https://*.surge.sh/*"],
+            &["https://*.repl.co/*"],
+            &["https://*.glitch.me/*"],
         ] {
             assert_eq!(sites(all), SiteAccess::All, "{all:?}");
         }
