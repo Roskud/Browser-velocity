@@ -10,14 +10,17 @@
 //! * [`vision`] - the `xtls-rprx-vision` flow: padding of the first packets
 //!   and the switch to passing inner TLS records as they are.
 //!
-//! What is implemented is the TCP transport with no outer security, with TLS
-//! 1.3, or with REALITY, and the plain and Vision flows. Links that ask for
-//! anything else are refused when they are added, by name.
+//! What is implemented is the TCP transport and the gRPC transport, with no
+//! outer security, with TLS 1.3, or with REALITY, and the plain flow; Vision
+//! on TCP. Links that ask for anything else are refused when they are added,
+//! by name.
 
 pub mod codec;
 pub mod conn;
+pub mod grpc;
 pub mod keys;
 pub mod link;
+pub mod outer;
 pub mod reality;
 pub mod subscription;
 #[cfg(test)]

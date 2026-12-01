@@ -2636,6 +2636,7 @@ mod tests {
     fn a_vpn_key_carries_the_default_route_through_the_gateway() {
         use crate::proxy::vless::{
             link,
+            link::Transport,
             testkit::{Outer, Setup, VlessServer},
             Flow, Security, VlessConfig,
         };
@@ -2672,6 +2673,7 @@ mod tests {
                 public_key: public,
                 short_id: [1, 2, 3, 4, 0, 0, 0, 0],
             },
+            transport: Transport::Tcp,
             name: String::new(),
         }) + "#Test%20VPN";
         let keys = crate::proxy::vless::keys::read(&pasted, false);

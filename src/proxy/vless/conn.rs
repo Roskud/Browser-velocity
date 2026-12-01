@@ -49,8 +49,9 @@ use tokio::{
 };
 
 use super::{
-    codec,
-    link::{Flow, Security, VlessConfig},
+    codec, grpc,
+    link::{Flow, Security, Transport, VlessConfig},
+    outer::OuterIo,
     reality,
     vision::{Padder, Traffic, Unpadder, Via},
 };
@@ -133,6 +134,32 @@ pub async fn connect(
         }
     };
 
+    // A transport that runs HTTP/2 inside the outer connection takes the
+    // connection as an ordinary byte stream; the VLESS stream travels in it.
+    if let Transport::Grpc {
+        service_name,
+        authority,
+    } = &config.transport
+    {
+        let authority = authority
+            .clone()
+            .unwrap_or_else(|| config.server_name().unwrap_or(&config.host).to_string());
+        let stream = match outer {
+            Some(layer) => {
+                let secured = OuterIo::new(socket, layer, inbound);
+                grpc::connect(secured, "https", &authority, service_name, request).await?
+            }
+            None => grpc::connect(socket, "http", &authority, service_name, request).await?,
+        };
+        return Ok((
+            stream,
+            Timings {
+                connect,
+                ready: started.elapsed(),
+            },
+        ));
+    }
+
     let (ours, theirs) = tokio::io::duplex(PIPE);
     let (read, write) = socket.into_split();
     let link = Arc::new(Link::new(outer, write, config.id));
@@ -169,7 +196,12 @@ fn prepare_outer(
             } else {
                 (*tls.config()).clone()
             };
-            settings.alpn_protocols = alpn.iter().map(|name| name.as_bytes().to_vec()).collect();
+            settings.alpn_protocols = if alpn.is_empty() && config.transport != Transport::Tcp {
+                // gRPC is HTTP/2: the server is asked for it.
+                vec![b"h2".to_vec()]
+            } else {
+                alpn.iter().map(|name| name.as_bytes().to_vec()).collect()
+            };
             let layer = ClientConnection::new(Arc::new(settings), name)
                 .map_err(|err| invalid(format!("TLS could not be started: {err}")))?;
             Ok(Some((layer, Vec::new())))
@@ -746,6 +778,7 @@ mod tests {
             port: server.port(),
             flow,
             security,
+            transport: Transport::Tcp,
             name: String::new(),
         }
     }
@@ -1283,6 +1316,7 @@ mod tests {
             port,
             flow: Flow::Plain,
             security: Security::None,
+            transport: Transport::Tcp,
             name: String::new(),
         };
         let failure = connect(

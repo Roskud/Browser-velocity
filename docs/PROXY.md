@@ -143,11 +143,11 @@ VPN-ключ — это ссылка `vless://…`, которую выдаёт 
 
 | Что | Поддержка |
 | --- | --- |
-| Транспорт | только TCP (`type=tcp`, `raw`) |
+| Транспорт | TCP (`type=tcp`, `raw`) и gRPC (`type=grpc`, режим `gun`, имя службы `serviceName` из букв, цифр и `-_.`; необязательный `authority`); gRPC идёт поверх HTTP/2 без шифрования, поверх TLS (ALPN `h2`) или поверх REALITY |
 | Защита соединения с сервером | без защиты (`security=none`), TLS 1.3/1.2 (`tls`), REALITY (`reality`) |
 | Поток | обычный и Vision (`flow=xtls-rprx-vision`; только поверх TLS 1.3 или REALITY) |
 | Что переносится | TCP-соединения браузера (HTTP и HTTPS-сайты) |
-| Не поддерживается | транспорты WebSocket, gRPC, HTTPUpgrade, XHTTP, mKCP, QUIC; шифрование VLESS (`encryption` кроме `none`); дополнительные проверки `pqv`, `pcs`, `ech`; другие протоколы (VMess, Trojan, Shadowsocks); UDP |
+| Не поддерживается | транспорты WebSocket, HTTPUpgrade, XHTTP, mKCP, QUIC; gRPC в режиме `multi` и с путём вместо имени службы; поток Vision поверх gRPC; шифрование VLESS (`encryption` кроме `none`); дополнительные проверки `pqv`, `pcs`, `ech`; другие протоколы (VMess, Trojan, Shadowsocks, Hysteria2); UDP |
 
 Ключ, который использует неподдерживаемое, не добавляется: лучше отказ с
 названной причиной, чем прокси, который не подключается. Параметр `fp`

@@ -42,6 +42,20 @@ impl Flow {
     }
 }
 
+/// How the VLESS stream is carried to the server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Transport {
+    /// Directly: the stream as it is (TCP).
+    Tcp,
+    /// gRPC: the stream in messages of a bidirectional gRPC call over
+    /// HTTP/2, under `/<service_name>/Tun` (Xray's `grpc` transport).
+    Grpc {
+        service_name: String,
+        /// The `:authority` of the calls, if the link names one.
+        authority: Option<String>,
+    },
+}
+
 /// What protects the connection to the server.
 #[derive(Clone, PartialEq, Eq)]
 pub enum Security {
@@ -90,6 +104,7 @@ pub struct VlessConfig {
     pub port: u16,
     pub flow: Flow,
     pub security: Security,
+    pub transport: Transport,
     /// The name after `#`, if any.
     pub name: String,
 }
@@ -101,6 +116,7 @@ impl fmt::Debug for VlessConfig {
             .field("port", &self.port)
             .field("flow", &self.flow)
             .field("security", &self.security)
+            .field("transport", &self.transport)
             .finish_non_exhaustive()
     }
 }
@@ -118,9 +134,13 @@ impl VlessConfig {
             Security::Tls { .. } => "TLS",
             Security::Reality { .. } => "REALITY",
         };
+        let carried = match self.transport {
+            Transport::Tcp => security.to_string(),
+            Transport::Grpc { .. } => format!("{security} + gRPC"),
+        };
         match self.flow {
-            Flow::Plain => security.to_string(),
-            Flow::Vision => format!("{security} + Vision"),
+            Flow::Plain => carried,
+            Flow::Vision => format!("{carried} + Vision"),
         }
     }
 
@@ -247,10 +267,11 @@ pub fn parse(link: &str, allow_insecure: bool) -> Result<VlessConfig, LinkError>
         "" | "none" => {}
         other => return Err(LinkError::UnsupportedEncryption(shorten(other))),
     }
-    match params.get("type").unwrap_or("tcp") {
-        "" | "tcp" | "raw" => {}
+    let transport = match params.get("type").unwrap_or("tcp") {
+        "" | "tcp" | "raw" => Transport::Tcp,
+        "grpc" => grpc_transport(&params)?,
         other => return Err(LinkError::UnsupportedTransport(shorten(other))),
-    }
+    };
     match params.get("headerType").unwrap_or("none") {
         "" | "none" => {}
         _ => return Err(LinkError::UnsupportedOption("headerType")),
@@ -324,6 +345,9 @@ pub fn parse(link: &str, allow_insecure: bool) -> Result<VlessConfig, LinkError>
     if flow == Flow::Vision && security == Security::None {
         return Err(LinkError::VisionWithoutTls);
     }
+    if flow == Flow::Vision && transport != Transport::Tcp {
+        return Err(LinkError::UnsupportedOption("flow with this transport"));
+    }
 
     Ok(VlessConfig {
         id,
@@ -331,7 +355,37 @@ pub fn parse(link: &str, allow_insecure: bool) -> Result<VlessConfig, LinkError>
         port,
         flow,
         security,
+        transport,
         name: decode(fragment).trim().chars().take(80).collect(),
+    })
+}
+
+/// The gRPC settings of a link: the service name, and the authority if the
+/// link names one. Multi-mode and custom paths are not implemented.
+fn grpc_transport(params: &Params) -> Result<Transport, LinkError> {
+    match params.get("mode").unwrap_or("") {
+        "" | "gun" => {}
+        _ => return Err(LinkError::UnsupportedOption("grpc mode")),
+    }
+    let service_name = params.get("serviceName").unwrap_or("").to_string();
+    let plain_name = service_name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.');
+    if !plain_name || service_name.len() > 128 {
+        return Err(LinkError::UnsupportedOption("serviceName"));
+    }
+    let authority = params
+        .get("authority")
+        .filter(|value| !value.is_empty())
+        .map(|value| value.to_string());
+    if let Some(authority) = &authority {
+        if authority.len() > 255 || authority.contains(['/', '?', '#', ' ']) {
+            return Err(LinkError::UnsupportedOption("authority"));
+        }
+    }
+    Ok(Transport::Grpc {
+        service_name,
+        authority,
     })
 }
 
@@ -344,7 +398,20 @@ pub fn format(config: &VlessConfig) -> String {
     } else {
         config.host.clone()
     };
-    let mut query = vec!["encryption=none".to_string(), "type=tcp".to_string()];
+    let mut query = vec!["encryption=none".to_string()];
+    match &config.transport {
+        Transport::Tcp => query.push("type=tcp".into()),
+        Transport::Grpc {
+            service_name,
+            authority,
+        } => {
+            query.push("type=grpc".into());
+            query.push(format!("serviceName={}", encode(service_name)));
+            if let Some(authority) = authority {
+                query.push(format!("authority={}", encode(authority)));
+            }
+        }
+    }
     match &config.security {
         Security::None => query.push("security=none".into()),
         Security::Tls {
@@ -708,16 +775,51 @@ mod tests {
     }
 
     #[test]
+    fn a_grpc_link_names_its_service_and_round_trips() {
+        let link = format!(
+            "vless://{ID}@198.51.100.1:443?type=grpc&serviceName=GunService&security=reality&pbk={PBK}&sid=6ba85179e30d4fc2&sni=www.example.com#belgium"
+        );
+        let config = parse(&link, false).unwrap();
+        assert_eq!(
+            config.transport,
+            Transport::Grpc {
+                service_name: "GunService".into(),
+                authority: None,
+            }
+        );
+        assert_eq!(config.summary(), "REALITY + gRPC");
+        let again = parse(&format(&config), false).unwrap();
+        assert_eq!(again.transport, config.transport);
+        assert_eq!(again.security, config.security);
+    }
+
+    #[test]
+    fn grpc_options_this_build_does_not_do_are_refused() {
+        let base = format!("vless://{ID}@198.51.100.1:443?type=grpc&security=reality&pbk={PBK}&sid=6ba85179e30d4fc2&sni=www.example.com");
+        assert_eq!(
+            parse(&format!("{base}&mode=multi"), false),
+            Err(LinkError::UnsupportedOption("grpc mode"))
+        );
+        assert_eq!(
+            parse(&format!("{base}&serviceName=a%2Fb"), false),
+            Err(LinkError::UnsupportedOption("serviceName"))
+        );
+        assert_eq!(
+            parse(
+                &format!("{base}&flow=xtls-rprx-vision&serviceName=GunService"),
+                false
+            ),
+            Err(LinkError::UnsupportedOption("flow with this transport"))
+        );
+    }
+
+    #[test]
     fn unsupported_variants_are_refused_by_name() {
         let base = format!("vless://{ID}@198.51.100.1:443");
         for (query, expected) in [
             (
                 "type=ws&path=%2Fws&security=tls",
                 LinkError::UnsupportedTransport("ws".into()),
-            ),
-            (
-                "type=grpc&security=reality",
-                LinkError::UnsupportedTransport("grpc".into()),
             ),
             (
                 "type=xhttp&security=reality",

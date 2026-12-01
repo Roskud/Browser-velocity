@@ -49,6 +49,11 @@ ml-kem = { version = "0.3.4", features = ["zeroize"] }
 ring = "0.17"
 # Unpacking extension packages (the deflate of ZIP archives).
 miniz_oxide = "0.9"
+# HTTP/2 for the XHTTP transport of VLESS links (the request and response
+# framing that Xray's XHTTP uses; see src/proxy/vless/xhttp.rs).
+h2 = "0.4"
+http = "1"
+bytes = "1"
 
 [target.'cfg(windows)'.dependencies]
 wry = { version = "0.58", default-features = false, features = ["os-webview", "devtools"] }
