@@ -1,5 +1,13 @@
 /* Styles specific to velocity://settings */
 
+/* A short fade when the section actually changes (sidebar click, search
+   closing, the address bar's "#section"). Not on every re-render: a field
+   you just changed in the open section must not flash the whole pane -
+   settings.js only adds this class when the section itself changed. */
+.settings-pane.section-enter {
+  animation: fade-in var(--fast) var(--ease);
+}
+
 /* Import from another browser */
 .import-sources .import-source {
   padding: 10px 16px;

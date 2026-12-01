@@ -27,6 +27,7 @@ const SECTIONS = ["general", "appearance", "tabs", "downloads", "privacy", "exte
 let current = SECTIONS.includes(info.section) ? info.section : "general";
 let data = null;
 let query = "";
+let lastPlace = null;
 
 // The search box heads the list of sections, as in Edge. In a narrow window
 // that list shows only icons; the box then goes under the title of the page.
@@ -1805,6 +1806,17 @@ function render() {
       : null,
     searching ? searchView() : views[current](),
   ];
+  // Only where the user actually moved to a different place (a sidebar
+  // click, a closed search, "#section" from the address bar) - never on a
+  // field they just changed in the section they are already looking at,
+  // which re-renders through this same function.
+  const place = searching ? "__search__" : current;
+  if (place !== lastPlace) {
+    lastPlace = place;
+    pane.classList.remove("section-enter");
+    void pane.offsetWidth;
+    pane.classList.add("section-enter");
+  }
   redrawing = true;
   try {
     mount(pane, content);

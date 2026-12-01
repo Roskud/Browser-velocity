@@ -431,6 +431,58 @@ test.describe("names for assistive technology and the keyboard", () => {
   });
 });
 
+test.describe("moving between sections fades the pane in", () => {
+  /**
+   * Starts counting the "fade-in" animations of the pane from here on. The
+   * page's own first fade is still running when open() returns, so the wait
+   * for it to end comes first: otherwise it would be counted as a move.
+   */
+  async function watchFades(page) {
+    await page.waitForFunction(() => document.querySelector(".settings-pane").getAnimations().length === 0);
+    await page.evaluate(() => {
+      window.__fades = 0;
+      document.querySelector(".settings-pane").addEventListener("animationstart", (event) => {
+        if (event.animationName === "fade-in") window.__fades++;
+      });
+    });
+  }
+  const fades = (page) => page.evaluate(() => window.__fades);
+
+  test("a sidebar click fades the pane in, once", async ({ page }) => {
+    const errors = await open(page);
+    await watchFades(page);
+    await nav(page, "appearance").click();
+    await expect(page.getByRole("radiogroup", { name: "Тема" })).toBeVisible();
+    await expect.poll(() => fades(page)).toBe(1);
+    expect(errors).toEqual([]);
+  });
+
+  test("a field changed in the open section does not fade the whole pane again", async ({ page }) => {
+    const errors = await open(page, {}, { section: "tabs" });
+    await watchFades(page);
+    const toggle = page.getByRole("switch", { name: "Аппаратное ускорение" });
+    await toggle.focus();
+    await page.keyboard.press("Space");
+    await expect.poll(() => count(page, "settings.get")).toBeGreaterThan(1);
+    // The section itself never changed, so the pane was redrawn without
+    // fading in again - unlike an actual move to another section.
+    expect(await fades(page)).toBe(0);
+    expect(errors).toEqual([]);
+  });
+
+  test("entering and leaving search each fades the pane in", async ({ page }) => {
+    const errors = await open(page);
+    await watchFades(page);
+    const search = page.locator('[data-action="search"]');
+    await search.fill("тема");
+    await expect.poll(() => fades(page)).toBe(1);
+    await page.waitForFunction(() => document.querySelector(".settings-pane").getAnimations().length === 0);
+    await search.fill("");
+    await expect.poll(() => fades(page)).toBe(2);
+    expect(errors).toEqual([]);
+  });
+});
+
 test.describe("narrow window", () => {
   test.use({ viewport: { width: 720, height: 700 } });
 
