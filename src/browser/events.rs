@@ -355,6 +355,23 @@ impl BrowserWindow {
                     }
                 }
             }
+            // "See All Options" of an extension's menu: its options page, as a
+            // tab of this window, in the engine the tab belongs to.
+            ViewEvent::NewWindow { url, user_gesture }
+                if crate::extensions::id::options_request_of(&url).is_some() =>
+            {
+                if let (true, Some(extension)) = (
+                    user_gesture,
+                    crate::extensions::id::options_request_of(&url),
+                ) {
+                    let context = self
+                        .strip
+                        .get(id)
+                        .map(|tab| tab.context.clone())
+                        .unwrap_or_else(|| crate::tabs::DEFAULT_CONTEXT.to_string());
+                    crate::extensions::commands::open_options_tab(self, core, extension, &context);
+                }
+            }
             ViewEvent::NewWindow { url, user_gesture } => {
                 // Popups open as tabs next to their opener, in its context.
                 // The address is the page's choice: only a web address (or

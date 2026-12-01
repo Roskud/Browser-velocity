@@ -1925,6 +1925,10 @@ fn attach_new_window(webview: &WebView, sink: ViewSink) -> WinResult<()> {
         webview.webview().add_NewWindowRequested(
             &NewWindowRequestedEventHandler::create(Box::new(move |_, args| {
                 let Some(args) = args else { return Ok(()) };
+                // The browser decides what a new window becomes: a tab, a
+                // notice, or nothing. The engine's own window would be none of
+                // those, and it cannot show an address the browser does not serve.
+                args.SetHandled(true)?;
                 sink.send(ViewEvent::NewWindow {
                     url: com_string(|v| args.Uri(v)),
                     // Unreadable counts as "no gesture": the cautious side.

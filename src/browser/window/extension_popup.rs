@@ -890,6 +890,20 @@ impl BrowserWindow {
                 self.close_extension_popup("a shortcut was used", true);
                 self.run_command(core, command);
             }
+            // "See All Options" in the window's own menu: the options page, as
+            // a tab. Not for a script that asks on its own.
+            ViewEvent::NewWindow { url, user_gesture }
+                if crate::extensions::id::options_request_of(&url).is_some() =>
+            {
+                if let (true, Some(extension)) = (
+                    user_gesture,
+                    crate::extensions::id::options_request_of(&url),
+                ) {
+                    let context = open.context.clone();
+                    self.close_extension_popup("it opened an options page", false);
+                    crate::extensions::commands::open_options_tab(self, core, extension, &context);
+                }
+            }
             // A link to a site: a tab, next to the one it was opened over.
             ViewEvent::NewWindow { url, user_gesture } => match site_request(&url, user_gesture) {
                 SiteRequest::Nothing => {}

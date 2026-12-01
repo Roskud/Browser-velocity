@@ -37,6 +37,16 @@ pub fn page_url(id: &str, path: &str) -> String {
     format!("{EXTENSION_SCHEME}://{id}/{path}")
 }
 
+/// The extension whose options page an engine's own address asks for, as
+/// the engine writes it when an extension says "options" -
+/// `edge://extensions/?options=<identifier>` (or the chrome:// spelling).
+pub fn options_request_of(url: &str) -> Option<&str> {
+    let id = url
+        .strip_prefix("edge://extensions/?options=")
+        .or_else(|| url.strip_prefix("chrome://extensions/?options="))?;
+    is_valid_id(id).then_some(id)
+}
+
 /// The extension an address belongs to, if it is the address of a page of
 /// an extension: `chrome-extension://<identifier>/...`, spelled exactly so.
 pub fn extension_of_url(url: &str) -> Option<&str> {
@@ -48,6 +58,28 @@ pub fn extension_of_url(url: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_engine_address_of_an_options_page_names_its_extension() {
+        let id = "a".repeat(32);
+        assert_eq!(
+            options_request_of(&format!("edge://extensions/?options={id}")),
+            Some(id.as_str())
+        );
+        assert_eq!(
+            options_request_of(&format!("chrome://extensions/?options={id}")),
+            Some(id.as_str())
+        );
+        assert_eq!(
+            options_request_of(&format!("edge://extensions/?options={id}x")),
+            None
+        );
+        assert_eq!(options_request_of("edge://extensions/"), None);
+        assert_eq!(
+            options_request_of("https://example.com/?options=aaaa"),
+            None
+        );
+    }
 
     #[test]
     fn addresses_of_extension_pages() {

@@ -485,6 +485,28 @@ fn wanted_page_url(wanted: &[store::Wanted], id: &str, page: &str) -> Option<Str
         .map(|page| page_url(id, page))
 }
 
+/// Opens an extension's options page as a tab of `context`, for the request
+/// its own menu made (the engine asked for it under its own address). The
+/// same checks as `extensions.open`: not in a private window, an extension
+/// that runs, and a page the manifest named.
+pub(crate) fn open_options_tab(
+    win: &mut BrowserWindow,
+    core: &mut Core,
+    id: &str,
+    context: &str,
+) -> bool {
+    if win.private || core.extension_problems.contains_key(id) {
+        return false;
+    }
+    let url = wanted_page_url(&core.extensions_wanted, id, "options")
+        .filter(|url| core.is_offered_extension_page(url));
+    let Some(url) = url else {
+        return false;
+    };
+    win.open_tab(core, &url, InsertAt::End, true, None, context);
+    true
+}
+
 pub fn handle(
     win: &mut BrowserWindow,
     core: &mut Core,
