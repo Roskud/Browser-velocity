@@ -34,11 +34,7 @@ use std::{
 };
 
 use rustls::{
-    client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
-    crypto::WebPkiSupportedAlgorithms,
-    pki_types::{CertificateDer, ServerName, UnixTime},
-    CertificateError, ClientConfig, ClientConnection, Connection, DigitallySignedStruct,
-    ProtocolVersion, SignatureScheme,
+    pki_types::ServerName, CertificateError, ClientConnection, Connection, ProtocolVersion,
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream},
@@ -220,7 +216,7 @@ fn prepare_outer(
             let name = ServerName::try_from(server_name.clone())
                 .map_err(|_| invalid(format!("'{server_name}' is not a valid TLS server name")))?;
             let mut settings = if *allow_insecure {
-                unverified_config()
+                crate::proxy::certs::unverified()
             } else {
                 (*tls.config()).clone()
             };
@@ -724,56 +720,6 @@ fn absorb(
     }
 }
 
-/// A TLS configuration that accepts any certificate: for links that say so
-/// (`allowInsecure`) and whose user agreed to that when adding the link.
-/// The handshake's signature is still checked against the certificate.
-fn unverified_config() -> ClientConfig {
-    #[derive(Debug)]
-    struct AnyCertificate(WebPkiSupportedAlgorithms);
-    impl ServerCertVerifier for AnyCertificate {
-        fn verify_server_cert(
-            &self,
-            _end_entity: &CertificateDer<'_>,
-            _intermediates: &[CertificateDer<'_>],
-            _server_name: &ServerName<'_>,
-            _ocsp_response: &[u8],
-            _now: UnixTime,
-        ) -> Result<ServerCertVerified, rustls::Error> {
-            Ok(ServerCertVerified::assertion())
-        }
-
-        fn verify_tls12_signature(
-            &self,
-            message: &[u8],
-            cert: &CertificateDer<'_>,
-            dss: &DigitallySignedStruct,
-        ) -> Result<HandshakeSignatureValid, rustls::Error> {
-            rustls::crypto::verify_tls12_signature(message, cert, dss, &self.0)
-        }
-
-        fn verify_tls13_signature(
-            &self,
-            message: &[u8],
-            cert: &CertificateDer<'_>,
-            dss: &DigitallySignedStruct,
-        ) -> Result<HandshakeSignatureValid, rustls::Error> {
-            rustls::crypto::verify_tls13_signature(message, cert, dss, &self.0)
-        }
-
-        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-            self.0.supported_schemes()
-        }
-    }
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let algorithms = provider.signature_verification_algorithms;
-    ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .expect("the provider supports the default protocol versions")
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(AnyCertificate(algorithms)))
-        .with_no_client_auth()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -781,6 +727,7 @@ mod tests {
         testkit::{self, HttpOrigin, OriginBehavior},
         vless::testkit::{Outer, Setup, VlessServer},
     };
+    use rustls::ClientConfig;
     use tokio::io::{AsyncRead, AsyncWrite};
 
     const ID: [u8; 16] = *b"velocity-test-id";

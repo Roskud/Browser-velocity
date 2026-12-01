@@ -666,7 +666,7 @@ const views = {
     const detail = pool
       ? tn("proxy.pool", Number(state.pool_size) || 0)
       : current
-        ? `${current.kind === "vless" ? t("pm.key.kind") : current.kind.toUpperCase()} · ${current.host.includes(":") ? `[${current.host}]` : current.host}:${current.port}`
+        ? `${["vless", "hysteria2"].includes(current.kind) ? t("pm.key.kind") : current.kind.toUpperCase()} · ${current.host.includes(":") ? `[${current.host}]` : current.host}:${current.port}`
         : "";
     // "No direct connections" only where it is what happens: a proxy that
     // is in force, with the kill switch on.

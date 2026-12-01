@@ -1155,6 +1155,7 @@ mod tests {
                         port: proxy.port(),
                         credentials: None,
                         vless: None,
+                        hysteria2: None,
                     }),
                 );
                 proxies.push(proxy);

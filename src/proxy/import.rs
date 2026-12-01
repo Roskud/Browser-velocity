@@ -62,6 +62,8 @@ pub enum LineError {
     Invalid(#[from] ModelError),
     #[error("the line is too long")]
     TooLong,
+    #[error("a VPN key is added by its link, not as a line of a list")]
+    KeyNeedsLink,
 }
 
 impl LineError {
@@ -71,6 +73,7 @@ impl LineError {
             LineError::UnknownScheme(_) => "unknown_scheme",
             LineError::Invalid(err) => err.code(),
             LineError::TooLong => "too_long",
+            LineError::KeyNeedsLink => "key_needs_link",
         }
     }
 }
@@ -157,6 +160,11 @@ fn parse_line(line: &str, options: &ImportOptions) -> Result<ProxyDraft, LineErr
         ),
         None => (options.kind, line),
     };
+    // A VPN key is its whole link, which the list does not hold: it is added
+    // from its link, and a line of a list cannot stand for it.
+    if kind.is_key() {
+        return Err(LineError::KeyNeedsLink);
+    }
     let shape = LineError::WrongShape(options.format.example());
     let fields = match options.format {
         ListFormat::HostPort => {
@@ -604,6 +612,21 @@ mod tests {
         assert_eq!(report.accepted[0].kind, ProxyKind::Socks5);
         assert_eq!(report.accepted[1].kind, ProxyKind::Http);
         assert_eq!(report.rejected[0].code, "unknown_scheme");
+    }
+
+    #[test]
+    fn a_vpn_key_scheme_in_a_list_is_refused_and_says_so() {
+        let report = parse_list(
+            "vless://198.51.100.1:443\nhysteria2://198.51.100.2:443\nsocks5://1.2.3.4:1080\n",
+            &options(ListFormat::HostPort),
+        );
+        assert_eq!(report.accepted.len(), 1);
+        assert_eq!(report.accepted[0].kind, ProxyKind::Socks5);
+        assert_eq!(report.rejected.len(), 2);
+        assert!(report
+            .rejected
+            .iter()
+            .all(|line| line.code == "key_needs_link"));
     }
 
     #[test]

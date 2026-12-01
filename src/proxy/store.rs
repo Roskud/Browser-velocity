@@ -236,7 +236,7 @@ pub fn update(
             // A password without a user name is meaningless; drop it with
             // the name. (The secret of a VLESS profile is its link, which
             // has no user name beside it.)
-            if username.is_none() && draft.kind != ProxyKind::Vless {
+            if username.is_none() && !draft.kind.is_key() {
                 tx.execute("UPDATE proxies SET secret = NULL WHERE id = ?1", [id])?;
             }
         }
@@ -384,30 +384,30 @@ pub struct KeysOutcome {
     pub ids: Vec<i64>,
 }
 
-/// Stores VLESS links as profiles, in one transaction.
+/// Stores VPN keys as profiles, in one transaction.
 ///
-/// A server is one profile: a link for an address that already has a VLESS
-/// profile replaces that profile's link (a subscription fetched again
-/// brings the current keys), and its name if the link carries one.
+/// A server is one profile: a key for an address that already has a profile
+/// of the same protocol replaces that profile's link (a subscription fetched
+/// again brings the current keys), and its name if the link carries one.
 pub fn save_keys(
     conn: &mut Connection,
     vault: &dyn SecretVault,
-    keys: &[super::vless::VlessConfig],
+    keys: &[super::keys::ServerKey],
     group: &str,
 ) -> Result<KeysOutcome> {
-    use super::vless::link;
     let group: String = group.trim().chars().take(super::model::MAX_GROUP).collect();
     let tx = conn.transaction()?;
     let mut outcome = KeysOutcome::default();
     for key in keys {
-        let text = link::format(key);
+        let kind = key.kind();
+        let text = key.link();
         let secret = Secret::new(text.clone());
-        let name: String = if key.name.is_empty() {
-            super::model::format_endpoint(&key.host, key.port)
+        let name: String = if key.name().is_empty() {
+            super::model::format_endpoint(key.host(), key.port())
         } else {
-            key.name.chars().take(super::model::MAX_NAME).collect()
+            key.name().chars().take(super::model::MAX_NAME).collect()
         };
-        match find_identity(&tx, ProxyKind::Vless, &key.host, key.port, "")? {
+        match find_identity(&tx, kind, key.host(), key.port(), "")? {
             Some(id) => {
                 let stored: Option<Vec<u8>> =
                     tx.query_row("SELECT secret FROM proxies WHERE id = ?1", [id], |row| {
@@ -425,7 +425,7 @@ pub fn save_keys(
                     "UPDATE proxies SET secret = ?2, updated_at = ?3 WHERE id = ?1",
                     params![id, blob, now_ms()],
                 )?;
-                if !key.name.is_empty() {
+                if !key.name().is_empty() {
                     tx.execute(
                         "UPDATE proxies SET name = ?2 WHERE id = ?1",
                         params![id, name],
@@ -437,9 +437,9 @@ pub fn save_keys(
             None => {
                 let draft = ProxyDraft {
                     name,
-                    kind: ProxyKind::Vless,
-                    host: key.host.clone(),
-                    port: key.port,
+                    kind,
+                    host: key.host().to_string(),
+                    port: key.port(),
                     username: String::new(),
                     password: PasswordChange::Set(secret),
                     group: group.clone(),
@@ -468,7 +468,7 @@ fn upstream_from(
     profile: &ProxyProfile,
     secret: Option<Vec<u8>>,
 ) -> std::result::Result<Upstream, Unusable> {
-    if profile.kind == ProxyKind::Vless {
+    if profile.kind.is_key() {
         // The link was read, and anything it asked consent for agreed to,
         // when it was added. A link that cannot be read any more - by the
         // vault, or by this version - leaves the profile unusable rather
@@ -476,16 +476,29 @@ fn upstream_from(
         let link = secret
             .and_then(|blob| vault.unprotect(&blob).ok())
             .ok_or(Unusable::SecretUnavailable)?;
-        let config = super::vless::link::parse(link.expose(), true)
-            .map_err(|_| Unusable::SecretUnavailable)?;
+        let key = match profile.kind {
+            ProxyKind::Hysteria2 => super::hysteria2::link::parse(link.expose(), true)
+                .ok()
+                .map(super::keys::ServerKey::Hysteria2),
+            _ => super::vless::link::parse(link.expose(), true)
+                .ok()
+                .map(super::keys::ServerKey::Vless),
+        }
+        .ok_or(Unusable::SecretUnavailable)?;
+        let (host, port) = (key.host().to_string(), key.port());
+        let (vless, hysteria2) = match key {
+            super::keys::ServerKey::Vless(config) => (Some(std::sync::Arc::new(config)), None),
+            super::keys::ServerKey::Hysteria2(config) => (None, Some(std::sync::Arc::new(config))),
+        };
         return Ok(Upstream {
             id: profile.id,
             name: profile.name.clone(),
             kind: profile.kind,
-            host: config.host.clone(),
-            port: config.port,
+            host,
+            port,
             credentials: None,
-            vless: Some(std::sync::Arc::new(config)),
+            vless,
+            hysteria2,
         });
     }
     let credentials = if profile.username.is_empty() {
@@ -510,6 +523,7 @@ fn upstream_from(
         port: profile.port,
         credentials,
         vless: None,
+        hysteria2: None,
     })
 }
 
@@ -551,12 +565,19 @@ pub fn upstreams(
         .into_iter()
         .map(|mut profile| {
             let usable = upstream_from(vault, &profile, secrets.remove(&profile.id));
-            if let Ok(Upstream {
-                vless: Some(config),
-                ..
-            }) = &usable
-            {
-                profile.detail = config.summary();
+            let summary = match &usable {
+                Ok(Upstream {
+                    vless: Some(config),
+                    ..
+                }) => Some(config.summary()),
+                Ok(Upstream {
+                    hysteria2: Some(config),
+                    ..
+                }) => Some(config.summary()),
+                _ => None,
+            };
+            if let Some(summary) = summary {
+                profile.detail = summary;
             }
             (profile, usable)
         })
@@ -1461,12 +1482,14 @@ mod tests {
     const KEY_ID: &str = "b831381d-6324-4d53-ad4f-8cda48b30811";
     const KEY_PBK: &str = "Z84J2IelR9ch3k8VtlVhhs5ycBUlXA7wHBWcBrjqnAw";
 
-    fn key(host: &str, sid: &str, name: &str) -> crate::proxy::vless::VlessConfig {
-        crate::proxy::vless::link::parse(
-            &format!("vless://{KEY_ID}@{host}:443?security=reality&pbk={KEY_PBK}&sni=www.example.com&sid={sid}&flow=xtls-rprx-vision#{name}"),
-            false,
+    fn key(host: &str, sid: &str, name: &str) -> crate::proxy::keys::ServerKey {
+        crate::proxy::keys::ServerKey::Vless(
+            crate::proxy::vless::link::parse(
+                &format!("vless://{KEY_ID}@{host}:443?security=reality&pbk={KEY_PBK}&sni=www.example.com&sid={sid}&flow=xtls-rprx-vision#{name}"),
+                false,
+            )
+            .unwrap(),
         )
-        .unwrap()
     }
 
     #[test]

@@ -1,0 +1,419 @@
+//! The connection to a Hysteria 2 server.
+//!
+//! One QUIC connection to the server carries every TCP connection made
+//! through it: each is a bidirectional stream. The connection is made, and
+//! the password proved, once; it is then kept for as long as it lives, and a
+//! new one is made only after it has closed (the server closed it, or the
+//! network dropped it).
+
+use std::{
+    collections::HashMap,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::{Arc, Mutex as StdMutex, OnceLock},
+    time::{Duration, Instant},
+};
+
+use bytes::Bytes;
+use http::{header::HeaderValue, Method, Request};
+use quinn::crypto::rustls::QuicClientConfig;
+use tokio::sync::Mutex;
+
+use super::{
+    frame::{self, Answer},
+    link::{Hysteria2Config, Verification},
+};
+use crate::proxy::{
+    certs,
+    upstream::{BoxIo, ConnectError, ConnectOptions, FailureKind, Target, Timings, TlsSettings},
+};
+
+/// The status the server answers the password with when it is accepted.
+const AUTH_OK: u16 = 233;
+/// The padding of the authentication request, in bytes.
+const AUTH_PADDING: (usize, usize) = (256, 2048);
+/// Pings keep an idle connection (and the NAT on the way to it) open.
+const KEEP_ALIVE: Duration = Duration::from_secs(15);
+/// A connection that hears nothing for this long is closed.
+const IDLE: Duration = Duration::from_secs(60);
+
+/// A connection that has proved the password, and what keeps it authenticated.
+struct Session {
+    /// Kept so that the UDP socket lives as long as the connection.
+    _endpoint: quinn::Endpoint,
+    connection: quinn::Connection,
+    /// The HTTP/3 side of the connection. Kept so that the HTTP/3 layer does
+    /// not close the connection once the authentication request is answered.
+    _requests: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
+}
+
+type Slot = Arc<Mutex<Option<Session>>>;
+
+/// The session slot of a server. Each server has its own: the connection to
+/// one server does not wait for the connection to another.
+fn slot(config: &Hysteria2Config) -> Slot {
+    static SLOTS: OnceLock<StdMutex<HashMap<Hysteria2Config, Slot>>> = OnceLock::new();
+    // The name is for listing only: it does not change the connection.
+    let mut key = config.clone();
+    key.name.clear();
+    let slots = SLOTS.get_or_init(Default::default);
+    let mut slots = slots
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    slots.entry(key).or_default().clone()
+}
+
+/// Opens a TCP connection to `target` through the server.
+///
+/// The server's answer is read: a refusal in it is an error. Servers differ
+/// in when they answer. One that connects to the destination first answers
+/// after that, and reports a failure in its answer. The reference server
+/// (Xray) answers at once and closes the stream if the destination cannot be
+/// reached: that shows as the end of the stream, with no data in it.
+pub async fn connect(
+    config: &Hysteria2Config,
+    target: &Target,
+    tls: &TlsSettings,
+    options: &ConnectOptions,
+) -> Result<(BoxIo, Timings), ConnectError> {
+    let started = Instant::now();
+    let request = frame::tcp_request(&address(target)).map_err(|err| {
+        ConnectError::target(
+            FailureKind::Protocol,
+            format!("the destination cannot be asked for: {err}"),
+        )
+    })?;
+
+    // A connection that has gone since it was last used is replaced, once.
+    let mut attempt = 0;
+    let (connect, send, mut recv) = loop {
+        let (connection, connect) = live_connection(config, tls, options).await?;
+        match open_stream(&connection, &request).await {
+            Ok((send, recv)) => break (connect, send, recv),
+            Err(_) if attempt == 0 => {
+                connection.close(0u32.into(), b"the stream could not be opened");
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    };
+
+    let answer = tokio::time::timeout(options.handshake_timeout, frame::read_answer(&mut recv))
+        .await
+        .map_err(|_| {
+            ConnectError::target(FailureKind::Timeout, "no answer through the server in time")
+        })?
+        .map_err(|err| {
+            ConnectError::target(
+                FailureKind::Closed,
+                format!("the server's answer could not be read: {err}"),
+            )
+        })?;
+    if let Answer::Refused(message) = answer {
+        let message: String = message.chars().take(200).collect();
+        return Err(ConnectError::target(
+            FailureKind::Unreachable,
+            format!("the server could not reach the destination: {message}"),
+        ));
+    }
+    Ok((
+        Box::new(tokio::io::join(recv, send)),
+        Timings {
+            connect,
+            ready: started.elapsed(),
+        },
+    ))
+}
+
+/// `host:port` for the request, with the brackets an IPv6 address needs.
+fn address(target: &Target) -> String {
+    if target.host.contains(':') {
+        format!("[{}]:{}", target.host, target.port)
+    } else {
+        format!("{}:{}", target.host, target.port)
+    }
+}
+
+/// The connection to `config`'s server: the one kept, or a new one. Also
+/// how long it took to make a new one (zero when it was kept).
+async fn live_connection(
+    config: &Hysteria2Config,
+    tls: &TlsSettings,
+    options: &ConnectOptions,
+) -> Result<(quinn::Connection, Duration), ConnectError> {
+    let slot = slot(config);
+    let mut session = slot.lock().await;
+    if let Some(live) = session
+        .as_ref()
+        .filter(|live| live.connection.close_reason().is_none())
+    {
+        return Ok((live.connection.clone(), Duration::ZERO));
+    }
+    // Whatever was there has closed: its place is taken by a new connection.
+    session.take();
+    let started = Instant::now();
+    let fresh = dial(config, tls, options).await?;
+    let connection = fresh.connection.clone();
+    *session = Some(fresh);
+    Ok((connection, started.elapsed()))
+}
+
+/// One bidirectional stream, with the request already sent on it.
+async fn open_stream(
+    connection: &quinn::Connection,
+    request: &[u8],
+) -> Result<(quinn::SendStream, quinn::RecvStream), ConnectError> {
+    let (mut send, recv) = connection.open_bi().await.map_err(|err| {
+        ConnectError::proxy(
+            FailureKind::Closed,
+            format!("the connection to the server was closed: {err}"),
+        )
+    })?;
+    send.write_all(request).await.map_err(|err| {
+        ConnectError::proxy(
+            FailureKind::Closed,
+            format!("the request could not be sent: {err}"),
+        )
+    })?;
+    Ok((send, recv))
+}
+
+/// Makes a QUIC connection to the server and proves the password on it.
+async fn dial(
+    config: &Hysteria2Config,
+    tls: &TlsSettings,
+    options: &ConnectOptions,
+) -> Result<Session, ConnectError> {
+    let remote = resolve(&config.host, config.port).await?;
+    let client = client_config(config, tls)?;
+    let bind = match remote {
+        SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+        SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+    };
+    let endpoint = quinn::Endpoint::client(bind).map_err(|err| {
+        ConnectError::proxy(
+            FailureKind::Io,
+            format!("the UDP socket could not be opened: {err}"),
+        )
+    })?;
+    let connecting = endpoint
+        .connect_with(client, remote, &config.server_name)
+        .map_err(|err| {
+            ConnectError::proxy(
+                FailureKind::Tls,
+                format!("the connection could not start: {err}"),
+            )
+        })?;
+    let connection = match tokio::time::timeout(options.connect_timeout, connecting).await {
+        Ok(Ok(connection)) => connection,
+        Ok(Err(err)) => return Err(handshake_error(err)),
+        Err(_) => {
+            return Err(ConnectError::proxy(
+                FailureKind::Timeout,
+                "the server did not answer in time",
+            ))
+        }
+    };
+
+    let (mut driver, mut requests) = h3::client::new(h3_quinn::Connection::new(connection.clone()))
+        .await
+        .map_err(|err| {
+            ConnectError::proxy(
+                FailureKind::Protocol,
+                format!("HTTP/3 could not start: {err}"),
+            )
+        })?;
+    // The HTTP/3 layer runs for as long as the connection does.
+    tokio::spawn(async move {
+        let _ = driver.wait_idle().await;
+    });
+
+    match tokio::time::timeout(
+        options.handshake_timeout,
+        authenticate(&mut requests, &config.auth),
+    )
+    .await
+    {
+        Ok(Ok(())) => Ok(Session {
+            _endpoint: endpoint,
+            connection,
+            _requests: requests,
+        }),
+        Ok(Err(err)) => {
+            connection.close(0u32.into(), b"the password was not accepted");
+            Err(err)
+        }
+        Err(_) => {
+            connection.close(0u32.into(), b"no answer to the password");
+            Err(ConnectError::proxy(
+                FailureKind::Timeout,
+                "the server did not answer the password in time",
+            ))
+        }
+    }
+}
+
+/// The authentication request: `POST https://hysteria/auth` with the password
+/// in a header, answered with the status [`AUTH_OK`].
+async fn authenticate(
+    requests: &mut h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
+    auth: &str,
+) -> Result<(), ConnectError> {
+    let password = HeaderValue::from_bytes(auth.as_bytes()).map_err(|_| {
+        ConnectError::proxy(
+            FailureKind::AuthFailed,
+            "the password is not a valid header",
+        )
+    })?;
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("https://hysteria/auth")
+        .header("Hysteria-Auth", password)
+        // No bandwidth is declared: the server picks the congestion control.
+        .header("Hysteria-CC-RX", "0")
+        .header("Hysteria-Padding", padding_header()?)
+        .body(())
+        .map_err(|err| {
+            ConnectError::proxy(
+                FailureKind::Protocol,
+                format!("the authentication request could not be made: {err}"),
+            )
+        })?;
+    let mut stream = requests.send_request(request).await.map_err(|err| {
+        ConnectError::proxy(
+            FailureKind::Protocol,
+            format!("the authentication request could not be sent: {err}"),
+        )
+    })?;
+    stream.finish().await.map_err(|err| {
+        ConnectError::proxy(
+            FailureKind::Protocol,
+            format!("the authentication request could not be finished: {err}"),
+        )
+    })?;
+    let response = stream.recv_response().await.map_err(|err| {
+        ConnectError::proxy(
+            FailureKind::Protocol,
+            format!("the authentication answer could not be read: {err}"),
+        )
+    })?;
+    let status = response.status().as_u16();
+    if status == AUTH_OK {
+        Ok(())
+    } else {
+        // Any other answer is the server's own page, which is how it treats a
+        // password it does not know.
+        Err(ConnectError::proxy(
+            FailureKind::AuthFailed,
+            format!("the server did not accept the password (it answered {status})"),
+        ))
+    }
+}
+
+/// Random padding for the authentication request, as a header value.
+fn padding_header() -> Result<HeaderValue, ConnectError> {
+    const LETTERS: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    let mut bytes = frame::padding(AUTH_PADDING)
+        .map_err(|_| ConnectError::proxy(FailureKind::Io, "random bytes could not be made"))?;
+    for byte in &mut bytes {
+        *byte = LETTERS[usize::from(*byte) % LETTERS.len()];
+    }
+    HeaderValue::from_bytes(&bytes).map_err(|_| {
+        ConnectError::proxy(FailureKind::Protocol, "the padding is not a valid header")
+    })
+}
+
+/// The address of the server: an IPv4 one if there is one, else the first.
+async fn resolve(host: &str, port: u16) -> Result<SocketAddr, ConnectError> {
+    let addresses: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|err| {
+            ConnectError::proxy(
+                FailureKind::Dns,
+                format!("the server's address could not be looked up: {err}"),
+            )
+        })?
+        .collect();
+    addresses
+        .iter()
+        .find(|address| address.is_ipv4())
+        .or(addresses.first())
+        .copied()
+        .ok_or_else(|| {
+            ConnectError::proxy(FailureKind::Dns, "the server's address has no IP address")
+        })
+}
+
+/// The QUIC settings for the server: TLS 1.3 over `h3`, and the certificate
+/// check the link asks for.
+fn client_config(
+    config: &Hysteria2Config,
+    tls: &TlsSettings,
+) -> Result<quinn::ClientConfig, ConnectError> {
+    let mut settings = match config.verification {
+        Verification::Roots => (*tls.config()).clone(),
+        Verification::Pinned(pin) => certs::pinned(pin),
+        Verification::Unverified => certs::unverified(),
+    };
+    settings.alpn_protocols = vec![b"h3".to_vec()];
+    let crypto = QuicClientConfig::try_from(settings).map_err(|err| {
+        ConnectError::proxy(FailureKind::Tls, format!("TLS could not be started: {err}"))
+    })?;
+    let mut client = quinn::ClientConfig::new(Arc::new(crypto));
+    let mut transport = quinn::TransportConfig::default();
+    transport.keep_alive_interval(Some(KEEP_ALIVE));
+    transport.max_idle_timeout(Some(quinn::IdleTimeout::try_from(IDLE).map_err(|err| {
+        ConnectError::proxy(
+            FailureKind::Io,
+            format!("the idle timeout is not valid: {err}"),
+        )
+    })?));
+    client.transport_config(Arc::new(transport));
+    Ok(client)
+}
+
+/// What a failed QUIC handshake says, as the browser's failure kinds.
+fn handshake_error(err: quinn::ConnectionError) -> ConnectError {
+    match err {
+        quinn::ConnectionError::TimedOut => {
+            ConnectError::proxy(FailureKind::Timeout, "the server did not answer in time")
+        }
+        // A transport error during the handshake is the TLS layer or a QUIC
+        // rule the server broke: either way, the server is not reached.
+        quinn::ConnectionError::TransportError(error) => ConnectError::proxy(
+            FailureKind::Tls,
+            format!("the connection to the server failed: {error}"),
+        ),
+        other => ConnectError::proxy(
+            FailureKind::Unreachable,
+            format!("the server did not accept the connection: {other}"),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_address_of_a_target_brackets_an_ipv6_host() {
+        assert_eq!(address(&Target::new("example.com", 443)), "example.com:443");
+        assert_eq!(address(&Target::new("2001:db8::1", 80)), "[2001:db8::1]:80");
+    }
+
+    #[test]
+    fn the_padding_header_is_letters_and_digits_of_the_right_length() {
+        for _ in 0..16 {
+            let header = padding_header().unwrap();
+            let text = header.to_str().unwrap();
+            assert!((AUTH_PADDING.0..=AUTH_PADDING.1).contains(&text.len()));
+            assert!(text.bytes().all(|byte| byte.is_ascii_alphanumeric()));
+        }
+    }
+
+    #[test]
+    fn a_server_that_is_not_there_is_an_unreachable_one_not_a_protocol_error() {
+        let error = handshake_error(quinn::ConnectionError::TimedOut);
+        assert_eq!(error.kind, FailureKind::Timeout);
+        assert_eq!(error.stage, crate::proxy::upstream::Stage::Proxy);
+    }
+}

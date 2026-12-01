@@ -1,34 +1,104 @@
 //! Text that holds VPN keys: what a user pastes, or what a subscription
 //! address returns.
 //!
-//! It is one `vless://` link, several of them on lines of their own, or the
-//! same in base64 (which is how subscriptions are served). Every line is
-//! judged by itself: a list may mix keys this browser can use with keys of
-//! other protocols, and those are named rather than making the whole text
-//! unusable.
+//! It is one link, several of them on lines of their own, or the same in
+//! base64 (which is how subscriptions are served). The links are `vless://`
+//! or `hysteria2://` (`hy2://`). Every line is judged by itself: a list may
+//! mix keys this browser can use with keys of other protocols, and those are
+//! named rather than making the whole text unusable.
 
 use base64::Engine;
 
-use super::link::{self, LinkError, VlessConfig};
+use super::hysteria2::{self, link::Hysteria2Config};
+use super::model::ProxyKind;
+use super::vless::{self, link::VlessConfig};
 
 /// Most keys taken from one text.
 pub const MAX_KEYS: usize = 200;
 /// The largest text looked at.
 pub const MAX_TEXT_BYTES: usize = 1024 * 1024;
 
+/// A key this browser can use: the server a link names, for either protocol.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerKey {
+    Vless(VlessConfig),
+    Hysteria2(Hysteria2Config),
+}
+
+impl ServerKey {
+    /// The kind of profile the key is stored as.
+    pub fn kind(&self) -> ProxyKind {
+        match self {
+            ServerKey::Vless(_) => ProxyKind::Vless,
+            ServerKey::Hysteria2(_) => ProxyKind::Hysteria2,
+        }
+    }
+
+    pub fn host(&self) -> &str {
+        match self {
+            ServerKey::Vless(config) => &config.host,
+            ServerKey::Hysteria2(config) => &config.host,
+        }
+    }
+
+    pub fn port(&self) -> u16 {
+        match self {
+            ServerKey::Vless(config) => config.port,
+            ServerKey::Hysteria2(config) => config.port,
+        }
+    }
+
+    /// The name the link gives the server; may be empty.
+    pub fn name(&self) -> &str {
+        match self {
+            ServerKey::Vless(config) => &config.name,
+            ServerKey::Hysteria2(config) => &config.name,
+        }
+    }
+
+    /// The link that describes the key. It holds the secret of the key, so
+    /// it is only ever stored in the vault.
+    pub fn link(&self) -> String {
+        match self {
+            ServerKey::Vless(config) => vless::link::format(config),
+            ServerKey::Hysteria2(config) => hysteria2::link::format(config),
+        }
+    }
+
+    /// What the key is, for listings.
+    pub fn summary(&self) -> String {
+        match self {
+            ServerKey::Vless(config) => config.summary(),
+            ServerKey::Hysteria2(config) => config.summary(),
+        }
+    }
+
+    /// What the key says about its connection, for the page to show.
+    pub fn notes(&self) -> Vec<&'static str> {
+        match self {
+            ServerKey::Vless(config) => super::model::vless_notes(config),
+            ServerKey::Hysteria2(config) => super::model::hysteria2_notes(config),
+        }
+    }
+}
+
 /// One line of the text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Key {
     /// Number of the line it came from, counting from one.
     pub line: usize,
-    pub outcome: Result<VlessConfig, KeyError>,
+    pub outcome: Result<ServerKey, KeyError>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum KeyError {
     #[error(transparent)]
-    Link(#[from] LinkError),
-    #[error("the key is for the protocol '{0}', which is not supported (VLESS is)")]
+    Vless(#[from] vless::link::LinkError),
+    #[error(transparent)]
+    Hysteria2(#[from] hysteria2::link::LinkError),
+    #[error(
+        "the key is for the protocol '{0}', which is not supported (VLESS and Hysteria 2 are)"
+    )]
     OtherProtocol(String),
     #[error("this line is not a key")]
     NotAKey,
@@ -38,7 +108,8 @@ impl KeyError {
     /// Stable code for the UI.
     pub fn code(&self) -> &'static str {
         match self {
-            KeyError::Link(error) => error.code(),
+            KeyError::Vless(error) => error.code(),
+            KeyError::Hysteria2(error) => error.code(),
             KeyError::OtherProtocol(_) => "other_protocol",
             KeyError::NotAKey => "not_a_key",
         }
@@ -47,7 +118,8 @@ impl KeyError {
     /// What exactly is not supported, for messages that name it.
     pub fn subject(&self) -> Option<&str> {
         match self {
-            KeyError::Link(error) => error.subject(),
+            KeyError::Vless(error) => error.subject(),
+            KeyError::Hysteria2(error) => error.subject(),
             KeyError::OtherProtocol(protocol) => Some(protocol),
             KeyError::NotAKey => None,
         }
@@ -99,8 +171,14 @@ pub fn read(text: &str, allow_insecure: bool) -> Vec<Key> {
         if keys.len() >= MAX_KEYS {
             break;
         }
-        let outcome = if link::looks_like_link(line) {
-            link::parse(line, allow_insecure).map_err(KeyError::from)
+        let outcome = if vless::link::looks_like_link(line) {
+            vless::link::parse(line, allow_insecure)
+                .map(ServerKey::Vless)
+                .map_err(KeyError::from)
+        } else if hysteria2::link::looks_like_link(line) {
+            hysteria2::link::parse(line, allow_insecure)
+                .map(ServerKey::Hysteria2)
+                .map_err(KeyError::from)
         } else {
             match line.split_once("://") {
                 Some((scheme, _))
@@ -133,27 +211,45 @@ mod tests {
         format!("vless://{ID}@{host}:443?type=tcp&security=reality&pbk={PBK}&fp=chrome&sni=www.example.com&sid=6ba85179&flow=xtls-rprx-vision#{name}")
     }
 
+    fn hysteria(host: &str, name: &str) -> String {
+        format!("hysteria2://secret-password@{host}:443/?sni=cdn.example.com#{name}")
+    }
+
     #[test]
     fn one_link() {
         let keys = read(&format!("  {}\n", reality("198.51.100.1", "One")), false);
         assert_eq!(keys.len(), 1);
-        let config = keys[0].outcome.as_ref().unwrap();
+        let ServerKey::Vless(config) = keys[0].outcome.as_ref().unwrap() else {
+            panic!("a vless link is read as a vless key");
+        };
         assert_eq!(config.name, "One");
         assert_eq!(config.flow, Flow::Vision);
         assert!(matches!(config.security, Security::Reality { .. }));
     }
 
     #[test]
+    fn a_hysteria_link_is_a_key_of_its_own() {
+        let keys = read(&hysteria("198.51.100.9", "Fast"), false);
+        let key = keys[0].outcome.as_ref().unwrap();
+        assert_eq!(key.kind(), ProxyKind::Hysteria2);
+        assert_eq!(key.host(), "198.51.100.9");
+        assert_eq!(key.port(), 443);
+        // The link it is stored as reads back as the same key.
+        assert_eq!(read(&key.link(), false)[0].outcome.as_ref().unwrap(), key);
+    }
+
+    #[test]
     fn a_list_with_keys_of_other_protocols() {
         let text = format!(
-            "{}\n\n# a comment\nvmess://eyJ2IjoiMiJ9\n{}\nss://YWVzLTI1Ni1nY206cGFzcw@198.51.100.3:8388#S\ngarbage line\n{}",
+            "{}\n\n# a comment\nvmess://eyJ2IjoiMiJ9\n{}\nss://YWVzLTI1Ni1nY206cGFzcw@198.51.100.3:8388#S\ngarbage line\n{}\n{}",
             reality("198.51.100.1", "A"),
             format_args!("vless://{ID}@198.51.100.2:443?type=ws&security=tls&path=%2Fws#B"),
             reality("198.51.100.4", "C"),
+            hysteria("198.51.100.5", "D"),
         );
         let keys = read(&text, false);
         let lines: Vec<usize> = keys.iter().map(|key| key.line).collect();
-        assert_eq!(lines, vec![1, 4, 5, 6, 7, 8]);
+        assert_eq!(lines, vec![1, 4, 5, 6, 7, 8, 9]);
         assert!(keys[0].outcome.is_ok());
         assert_eq!(
             keys[1].outcome,
@@ -167,7 +263,11 @@ mod tests {
             "other_protocol"
         );
         assert_eq!(keys[4].outcome, Err(KeyError::NotAKey));
-        assert_eq!(keys[5].outcome.as_ref().unwrap().host, "198.51.100.4");
+        assert_eq!(keys[5].outcome.as_ref().unwrap().host(), "198.51.100.4");
+        assert_eq!(
+            keys[6].outcome.as_ref().unwrap().kind(),
+            ProxyKind::Hysteria2
+        );
     }
 
     #[test]
@@ -175,7 +275,7 @@ mod tests {
         let list = format!(
             "{}\n{}\n",
             reality("198.51.100.1", "A"),
-            reality("198.51.100.2", "B")
+            hysteria("198.51.100.2", "B")
         );
         for engine in [
             &base64::engine::general_purpose::STANDARD,
@@ -191,7 +291,8 @@ mod tests {
                 .join("\r\n");
             let keys = read(&wrapped, false);
             assert_eq!(keys.len(), 2, "{wrapped}");
-            assert_eq!(keys[1].outcome.as_ref().unwrap().name, "B");
+            assert_eq!(keys[0].outcome.as_ref().unwrap().kind(), ProxyKind::Vless);
+            assert_eq!(keys[1].outcome.as_ref().unwrap().name(), "B");
         }
     }
 
@@ -215,6 +316,13 @@ mod tests {
         assert!(keys[1].outcome.is_ok());
         let keys = read(&text, true);
         assert!(keys.iter().all(|key| key.outcome.is_ok()));
+
+        let careless = "hysteria2://pw@vpn.example.org/?insecure=1";
+        let keys = read(careless, false);
+        assert_eq!(
+            keys[0].outcome.as_ref().unwrap_err().code(),
+            "insecure_needs_consent"
+        );
     }
 
     #[test]
@@ -235,6 +343,7 @@ mod tests {
         assert!(subscription_address(" https://198.51.100.1:2096/sub/abcdef ").is_some());
         assert!(subscription_address("http://sub.example/x").is_some());
         assert!(subscription_address(&reality("198.51.100.1", "A")).is_none());
+        assert!(subscription_address(&hysteria("198.51.100.1", "A")).is_none());
         assert!(subscription_address("https://a.example/x\nhttps://b.example/y").is_none());
         assert!(subscription_address("ftp://a.example/x").is_none());
         assert!(subscription_address("just text").is_none());

@@ -1,8 +1,8 @@
 //! VLESS: connecting through a server named by a `vless://` link ("VPN key").
 //!
 //! * [`link`] - reading the link;
-//! * [`keys`] - reading a text of links, as pasted or as a subscription
-//!   serves it, and [`subscription`] - fetching such a text;
+//! * [`subscription`] - fetching a text of keys from a subscription address
+//!   (reading the keys is [`crate::proxy::keys`]);
 //! * [`codec`] - the request and response headers of the protocol;
 //! * [`conn`] - connecting through a server and carrying a stream;
 //! * [`reality`] - the REALITY handshake: a TLS 1.3 client hello the server
@@ -19,7 +19,6 @@ pub mod codec;
 pub mod conn;
 pub mod grpc;
 pub mod h2link;
-pub mod keys;
 pub mod link;
 pub mod outer;
 pub mod reality;

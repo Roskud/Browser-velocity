@@ -1230,6 +1230,7 @@ mod tests {
                 password: Secret::new(p),
             }),
             vless: None,
+            hysteria2: None,
         })
     }
 

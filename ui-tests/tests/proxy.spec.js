@@ -441,7 +441,7 @@ test("keys that cannot be used are named, and a careless key needs consent", asy
   await expect(dialog.locator(".key-row.ok .key-name")).toHaveText("[2001:db8::1]:8443");
   const bad = dialog.locator(".key-row.bad");
   await expect(bad.nth(0)).toHaveText("Line 2: the transport “ws” is not supported (only TCP is)");
-  await expect(bad.nth(1)).toHaveText("Line 3: a key of the protocol “vmess” — only VLESS is supported");
+  await expect(bad.nth(1)).toHaveText("Line 3: a key of the protocol “vmess” — only VLESS and Hysteria 2 are supported");
   await expect(bad.nth(2)).toContainText("Line 5: the key switches off the verification");
   await expect(dialog.locator(".key-count")).toHaveText("Can be added: 1 of 4");
 

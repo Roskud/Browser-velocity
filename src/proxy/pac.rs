@@ -25,7 +25,7 @@ fn directive(profile: &ProxyProfile) -> String {
         ProxyKind::Socks5 => format!("SOCKS5 {endpoint}; SOCKS {endpoint}"),
         // A PAC script has no word for a VLESS server. Refusing is the one
         // answer that does not send the site some other way.
-        ProxyKind::Vless => REFUSE.to_string(),
+        ProxyKind::Vless | ProxyKind::Hysteria2 => REFUSE.to_string(),
     }
 }
 

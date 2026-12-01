@@ -22,14 +22,18 @@ pub enum ProxyKind {
     /// about it - the user id, how the connection is protected - is in the
     /// link, which is what the vault keeps as this profile's secret.
     Vless,
+    /// A Hysteria 2 server named by a `hysteria2://` link (a "VPN key"). As
+    /// with VLESS, the link - which holds the password - is the secret.
+    Hysteria2,
 }
 
 impl ProxyKind {
-    pub const ALL: [ProxyKind; 4] = [
+    pub const ALL: [ProxyKind; 5] = [
         ProxyKind::Http,
         ProxyKind::Https,
         ProxyKind::Socks5,
         ProxyKind::Vless,
+        ProxyKind::Hysteria2,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -38,6 +42,7 @@ impl ProxyKind {
             ProxyKind::Https => "https",
             ProxyKind::Socks5 => "socks5",
             ProxyKind::Vless => "vless",
+            ProxyKind::Hysteria2 => "hysteria2",
         }
     }
 
@@ -48,6 +53,7 @@ impl ProxyKind {
             "https" => Some(ProxyKind::Https),
             "socks5" | "socks5h" | "socks" => Some(ProxyKind::Socks5),
             "vless" => Some(ProxyKind::Vless),
+            "hysteria2" | "hy2" => Some(ProxyKind::Hysteria2),
             _ => None,
         }
     }
@@ -58,7 +64,13 @@ impl ProxyKind {
             ProxyKind::Https => 443,
             ProxyKind::Socks5 => 1080,
             ProxyKind::Vless => 443,
+            ProxyKind::Hysteria2 => 443,
         }
+    }
+
+    /// Is the profile a VPN key: a server whose link is all there is to it?
+    pub const fn is_key(self) -> bool {
+        matches!(self, ProxyKind::Vless | ProxyKind::Hysteria2)
     }
 
     /// Can a plain-HTTP request be handed to this proxy as it is (in
@@ -68,10 +80,9 @@ impl ProxyKind {
     }
 
     /// Is the profile described by an address, a user name and a password
-    /// that can be typed into a form? A VLESS profile is not: it is its
-    /// link.
+    /// that can be typed into a form? A VPN key is not: it is its link.
     pub const fn has_form(self) -> bool {
-        !matches!(self, ProxyKind::Vless)
+        !self.is_key()
     }
 }
 
@@ -483,9 +494,9 @@ pub fn security_notes(kind: ProxyKind, has_auth: bool) -> Vec<&'static str> {
             }
         }
         ProxyKind::Https => notes.push("link_encrypted"),
-        // What can be said of a VLESS link depends on the link; see
-        // `vless_notes`.
-        ProxyKind::Vless => {}
+        // What can be said of a VPN key depends on its link; see
+        // `vless_notes` and `hysteria2_notes`.
+        ProxyKind::Vless | ProxyKind::Hysteria2 => {}
     }
     // True of every proxy: its operator sees which hosts are contacted, and
     // the content of anything that is not HTTPS.
@@ -511,6 +522,20 @@ pub fn vless_notes(config: &super::vless::VlessConfig) -> Vec<&'static str> {
         // a web browser would send: an observer can tell.
         notes.push("vless_tls_fingerprint");
     }
+    notes.push("operator_sees_destinations");
+    notes
+}
+
+/// The same for a Hysteria 2 profile, from what its link says.
+pub fn hysteria2_notes(config: &super::hysteria2::Hysteria2Config) -> Vec<&'static str> {
+    use super::hysteria2::Verification;
+    let mut notes = Vec::new();
+    match config.verification {
+        Verification::Unverified => notes.push("hysteria2_certificate_unverified"),
+        Verification::Roots | Verification::Pinned(_) => notes.push("link_encrypted"),
+    }
+    // The handshake is the QUIC library's, not the one a browser sends.
+    notes.push("hysteria2_tls_fingerprint");
     notes.push("operator_sees_destinations");
     notes
 }

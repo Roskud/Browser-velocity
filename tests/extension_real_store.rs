@@ -66,6 +66,7 @@ async fn a_real_extension_is_fetched_from_a_store() {
                 port: port.parse().expect("the port of the proxy"),
                 credentials: None,
                 vless: None,
+                hysteria2: None,
             })
         });
     let visited = Arc::new(Mutex::new(Vec::new()));

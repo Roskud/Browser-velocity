@@ -18,7 +18,7 @@ use tokio::{sync::mpsc, task::JoinHandle};
 use super::{
     config::{ProxyEngine, ProxyMode, RotationSettings},
     gateway::{self, Gateway, GatewayOptions, PeerCheck},
-    model::{security_notes, vless_notes, CheckResult, CheckStatus, ProxyKind, ProxyProfile},
+    model::{hysteria2_notes, security_notes, vless_notes, CheckResult, CheckStatus, ProxyProfile},
     router::{self, Decision, HostProblem, Router, RouterEvent, Scope, SwitchReason, Via, Why},
     rules::{self, SiteRule},
     store::{self, Unusable},
@@ -1399,18 +1399,22 @@ impl ProxyService {
                         "checking".into(),
                         self.checking.contains(&profile.id).into(),
                     );
-                    let notes = match self
-                        .upstream(profile.id)
-                        .as_ref()
-                        .and_then(|upstream| upstream.vless.as_ref())
-                    {
-                        Some(config) => vless_notes(config),
-                        None => security_notes(profile.kind, profile.has_auth()),
+                    let upstream = self.upstream(profile.id);
+                    let notes = match upstream.as_deref() {
+                        Some(Upstream {
+                            vless: Some(config),
+                            ..
+                        }) => vless_notes(config),
+                        Some(Upstream {
+                            hysteria2: Some(config),
+                            ..
+                        }) => hysteria2_notes(config),
+                        _ => security_notes(profile.kind, profile.has_auth()),
                     };
                     // Under a name of their own: "notes" is the user's
                     // own note about the proxy.
                     object.insert("safety".into(), json!(notes));
-                    object.insert("is_key".into(), (profile.kind == ProxyKind::Vless).into());
+                    object.insert("is_key".into(), profile.kind.is_key().into());
                     object.insert("traffic".into(), json!(totals));
                     object.insert(
                         "reliability_percent".into(),
@@ -2676,7 +2680,7 @@ mod tests {
             transport: Transport::Tcp,
             name: String::new(),
         }) + "#Test%20VPN";
-        let keys = crate::proxy::vless::keys::read(&pasted, false);
+        let keys = crate::proxy::keys::read(&pasted, false);
         let config = keys[0].outcome.clone().unwrap();
         let vault = fx.vault.clone();
         let id = fx

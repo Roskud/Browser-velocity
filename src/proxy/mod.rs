@@ -5,16 +5,23 @@
 //! * [`upstream`] - speaking HTTP CONNECT, HTTPS and SOCKS5 to proxies.
 //! * [`vless`] - speaking VLESS (with TLS, REALITY and Vision) to a server
 //!   named by a `vless://` link.
+//! * [`hysteria2`] - speaking Hysteria 2 (over QUIC) to a server named by a
+//!   `hysteria2://` link.
+//! * [`keys`] - reading the VPN keys a text holds, whatever their protocol.
+//! * [`certs`] - the certificate checks that a link can ask for.
 //! * [`router`] - which route a connection takes: rules, rotation, failover
 //!   and the kill switch.
 //! * [`gateway`] - the loopback proxy the browser engine is pointed at.
 //! * [`tester`] - proxy checks.
 //! * [`service`] - the facade the rest of the browser uses.
 
+pub mod certs;
 pub mod config;
 pub mod download;
 pub mod gateway;
+pub mod hysteria2;
 pub mod import;
+pub mod keys;
 pub mod model;
 pub mod pac;
 pub mod peer;

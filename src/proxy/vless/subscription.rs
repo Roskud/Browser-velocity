@@ -2,7 +2,7 @@
 //!
 //! A subscription is an `https://` address a VPN server (or its panel)
 //! hands out instead of a key: fetching it returns the keys, usually as a
-//! base64 text ([`super::keys`] reads it).
+//! base64 text ([`crate::proxy::keys`] reads it).
 //!
 //! The address is itself a secret - whoever has it gets the keys - so it is
 //! not logged and not kept: this module fetches once, when asked.
@@ -18,7 +18,7 @@
 
 use std::time::Duration;
 
-use super::keys::MAX_TEXT_BYTES;
+use crate::proxy::keys::MAX_TEXT_BYTES;
 use crate::proxy::{
     tester::{self, Client},
     upstream::{ConnectError, ConnectOptions, TlsSettings, Upstream},

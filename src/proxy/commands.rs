@@ -14,12 +14,13 @@ use rusqlite::Connection;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use super::keys;
 use super::{
     import::{self, ExportEntry, ExportFormat, ImportOptions, ImportReport, ListFormat},
     model::{ProxyInput, ProxyKind},
     pac, rules, service, store,
     upstream::{Credentials, Upstream},
-    vless::{keys, subscription},
+    vless::subscription,
 };
 use crate::{
     app::shell::{state::Responder, Core},
@@ -244,14 +245,15 @@ fn keys_preview(text: &str, allow_insecure: bool) -> Value {
         .iter()
         .take(100)
         .map(|key| match &key.outcome {
-            Ok(config) => json!({
+            Ok(server) => json!({
                 "line": key.line,
                 "ok": true,
-                "name": config.name,
-                "host": config.host,
-                "port": config.port,
-                "summary": config.summary(),
-                "notes": super::model::vless_notes(config),
+                "kind": server.kind().as_str(),
+                "name": server.name(),
+                "host": server.host(),
+                "port": server.port(),
+                "summary": server.summary(),
+                "notes": server.notes(),
             }),
             Err(err) => json!({
                 "line": key.line,
@@ -391,7 +393,7 @@ pub fn handle(
                 Ok(draft) => draft,
                 Err(err) => return Some(Err(invalid(err.code(), err))),
             };
-            if draft.kind == ProxyKind::Vless && !update {
+            if draft.kind.is_key() && !update {
                 return Some(Err(invalid(
                     "key_needs_link",
                     "a VPN key is added by its link",
@@ -403,14 +405,14 @@ pub fn handle(
                     // listed can be edited here. And nothing else turns
                     // into a key.
                     match store::get(conn, id)? {
-                        Some(stored) if stored.kind == ProxyKind::Vless => {
+                        Some(stored) if stored.kind.is_key() => {
                             draft.kind = stored.kind;
                             draft.host = stored.host;
                             draft.port = stored.port;
                             draft.username = String::new();
                             draft.password = super::model::PasswordChange::Keep;
                         }
-                        Some(_) if draft.kind == ProxyKind::Vless => {
+                        Some(_) if draft.kind.is_key() => {
                             return Err(invalid(
                                 "key_needs_link",
                                 "a VPN key is added by its link",
@@ -421,7 +423,7 @@ pub fn handle(
                     // Retargeting a save onto another proxy's exact identity
                     // is refused here just as it is when adding one - unless
                     // what it now matches is the row being saved itself.
-                    if draft.kind != ProxyKind::Vless {
+                    if !draft.kind.is_key() {
                         if let Some(existing) = store::find_identity(
                             conn,
                             draft.kind,
@@ -759,7 +761,7 @@ pub fn handle(
             if let Some(stored) = draft
                 .id
                 .and_then(|id| core.proxy.upstream(id))
-                .filter(|stored| stored.kind == ProxyKind::Vless)
+                .filter(|stored| stored.kind.is_key())
             {
                 core.proxy
                     .check_route(Some((*stored).clone()), move |result| {
@@ -812,6 +814,7 @@ pub fn handle(
                 port: valid.port,
                 credentials,
                 vless: None,
+                hysteria2: None,
             };
             core.proxy.check_route(Some(upstream), move |result| {
                 responder.send(serde_json::to_value(result).map_err(CmdError::internal));

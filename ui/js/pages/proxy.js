@@ -571,6 +571,8 @@ const NOTE_CLASS = {
   vless_unencrypted: "warn",
   vless_certificate_unverified: "warn",
   vless_tls_fingerprint: "",
+  hysteria2_certificate_unverified: "warn",
+  hysteria2_tls_fingerprint: "",
   operator_sees_destinations: "",
 };
 
@@ -596,9 +598,13 @@ function noteList(kind, hasAuth) {
   return safetyNotes(notes);
 }
 
+/** The kinds whose profile is a VPN key: its link is all there is to it. */
+const KEY_KINDS = ["vless", "hysteria2"];
+const isKeyKind = (kind) => KEY_KINDS.includes(kind);
+
 /** "HTTP", "SOCKS5" - and "VPN" for a key. */
 function kindLabel(kind) {
-  return kind === "vless" ? t("pm.key.kind") : kind.toUpperCase();
+  return isKeyKind(kind) ? t("pm.key.kind") : kind.toUpperCase();
 }
 
 /** What protects a key's connection, in the user's language. */
@@ -846,7 +852,7 @@ async function editKey(proxy) {
           try {
             const checked = await call("proxy.test_draft", {
               id: proxy.id,
-              proxy: { name: proxy.name, kind: "vless", host: proxy.host, port: proxy.port },
+              proxy: { name: proxy.name, kind: proxy.kind, host: proxy.host, port: proxy.port },
             });
             mount(result, checkSummary(checked));
           } catch (error) {
@@ -863,7 +869,7 @@ async function editKey(proxy) {
         onclick: async () => {
           await call("proxy.update", {
             id: proxy.id,
-            proxy: { name: name.value, kind: "vless", host: proxy.host, port: proxy.port, group: group.value, favorite: favorite.checked, notes: notes.value },
+            proxy: { name: name.value, kind: proxy.kind, host: proxy.host, port: proxy.port, group: group.value, favorite: favorite.checked, notes: notes.value },
           });
         },
       },
@@ -873,7 +879,7 @@ async function editKey(proxy) {
 }
 
 async function editProxy(proxy) {
-  if (proxy && proxy.kind === "vless") return editKey(proxy);
+  if (proxy && isKeyKind(proxy.kind)) return editKey(proxy);
   const editing = !!proxy;
   const name = h("input.input", { type: "text", maxLength: 80, value: proxy ? proxy.name : "", placeholder: t("pm.field.name_placeholder") });
   const host = h("input.input", { type: "text", value: proxy ? proxy.host : "", placeholder: "proxy.example.com", spellcheck: false });

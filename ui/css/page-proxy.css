@@ -205,7 +205,8 @@
   background: var(--accent-soft);
   color: var(--accent-hover);
 }
-.kind.vless {
+.kind.vless,
+.kind.hysteria2 {
   background: var(--accent);
   color: #fff;
 }

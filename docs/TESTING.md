@@ -16,6 +16,7 @@
 | Нет WebView2 Runtime | шаг CI с подменой каталога движка | Windows (CI) |
 | Установщик | тихая установка → самотест установленной копии → тихое удаление | Windows (CI) |
 | Совместимость VLESS с эталонным сервером | `VELOCITY_XRAY=<путь к xray> cargo test --test vless_interop -- --ignored` | только вручную; в CI не выполняется |
+| Совместимость gRPC, XHTTP и Hysteria 2 с эталонным сервером | `VELOCITY_XRAY=<путь к xray> cargo test --test grpc_interop --test xhttp_interop --test hysteria2_interop -- --ignored` | только вручную; в CI не выполняется |
 | Настоящий пакет расширения | `VELOCITY_REAL_PACKAGE=… cargo test --test extension_real_package -- --ignored --nocapture` | только вручную; в CI не выполняется |
 | Загрузка расширения из настоящего магазина | `VELOCITY_REAL_STORE=… cargo test --test extension_real_store -- --ignored --nocapture` | только вручную; в CI не выполняется |
 | Перенос с профиля, записанного настоящим браузером | `VELOCITY_REAL_ROOTS=… cargo test --test import_real_browser -- --ignored --nocapture` | только вручную; в CI не выполняется |
@@ -93,6 +94,11 @@
   выполняется автоматически**: нужен путь к собственной копии `xray` в
   `VELOCITY_XRAY`. Пока он не пройден, поддержка VPN-ключей считается
   экспериментальной (см. `docs/PROXY.md`).
+- `grpc_interop.rs`, `xhttp_interop.rs`, `hysteria2_interop.rs` — то же для
+  транспорта gRPC (без защиты, TLS и REALITY), XHTTP (stream-one под REALITY)
+  и Hysteria 2 (по QUIC: пароль, закреплённый отпечаток сертификата, отказ
+  при неверном пароле и при недоступной цели). Тоже только вручную, с
+  `VELOCITY_XRAY`.
 - `extension_real_package.rs` — чтение настоящего пакета расширения: подпись,
   идентификатор, манифест, оценка разрешений, распаковка. **Не выполняется
   автоматически**: ему нужен файл пакета (см. раздел «Расширения» ниже).

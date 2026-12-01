@@ -27,6 +27,7 @@ use tokio::{
 };
 
 use super::{
+    hysteria2::Hysteria2Config,
     model::{format_endpoint, CheckStatus, ProxyKind},
     vless::VlessConfig,
 };
@@ -63,6 +64,9 @@ pub struct Upstream {
     /// What the link of a VLESS profile says ([`ProxyKind::Vless`]); `None`
     /// for the other kinds.
     pub vless: Option<Arc<VlessConfig>>,
+    /// What the link of a Hysteria 2 profile says
+    /// ([`ProxyKind::Hysteria2`]); `None` for the other kinds.
+    pub hysteria2: Option<Arc<Hysteria2Config>>,
 }
 
 impl Upstream {
@@ -167,11 +171,11 @@ impl ConnectError {
         }
     }
 
-    fn proxy(kind: FailureKind, detail: impl Into<String>) -> ConnectError {
+    pub(crate) fn proxy(kind: FailureKind, detail: impl Into<String>) -> ConnectError {
         ConnectError::new(kind, Stage::Proxy, detail)
     }
 
-    fn target(kind: FailureKind, detail: impl Into<String>) -> ConnectError {
+    pub(crate) fn target(kind: FailureKind, detail: impl Into<String>) -> ConnectError {
         ConnectError::new(kind, Stage::Target, detail)
     }
 
@@ -933,6 +937,15 @@ pub async fn open_tunnel(
         };
         return super::vless::connect(config, target, tls, options).await;
     }
+    if upstream.kind == ProxyKind::Hysteria2 {
+        let Some(config) = &upstream.hysteria2 else {
+            return Err(ConnectError::proxy(
+                FailureKind::Protocol,
+                "the VPN key of this profile is not available",
+            ));
+        };
+        return super::hysteria2::connect(config, target, tls, options).await;
+    }
     let (mut stream, connect) = reach_proxy(upstream, tls, options).await?;
     let negotiate = async {
         match upstream.kind {
@@ -940,10 +953,16 @@ pub async fn open_tunnel(
                 let tunneled = http_connect(stream, upstream, target).await?;
                 Ok::<BoxIo, ConnectError>(Box::new(tunneled))
             }
-            ProxyKind::Socks5 | ProxyKind::Vless => {
+            ProxyKind::Socks5 => {
                 socks5_connect(&mut stream, upstream, target).await?;
                 Ok(stream)
             }
+            // The two VPN keys are connected to above, before any proxy is
+            // reached: nothing here is ever theirs.
+            ProxyKind::Vless | ProxyKind::Hysteria2 => Err(ConnectError::proxy(
+                FailureKind::Protocol,
+                "a VPN key is not reached as a proxy",
+            )),
         }
     };
     let stream = tokio::time::timeout(options.handshake_timeout, negotiate)
@@ -1006,6 +1025,7 @@ mod tests {
                 password: Secret::new(p),
             }),
             vless: None,
+            hysteria2: None,
         }
     }
 

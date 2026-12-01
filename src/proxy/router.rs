@@ -1332,6 +1332,7 @@ mod tests {
             port: 8080,
             credentials: None,
             vless: None,
+            hysteria2: None,
         })
     }
 
