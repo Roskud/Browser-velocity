@@ -335,6 +335,12 @@ fn real_file(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())
 }
 
+/// Whether `path` is a directory of its own - not a link or a junction to
+/// one, which the directory's contents would be read through.
+fn real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
+}
+
 /// The profiles in a user-data directory of the Chromium family.
 fn chromium_profiles(known: &Known, user_data: &Path) -> Vec<Source> {
     let state = LocalState::read(user_data);
@@ -352,10 +358,14 @@ fn chromium_profiles(known: &Known, user_data: &Path) -> Vec<Source> {
         // readable file. Should a browser keep only that one, the user is
         // told why its bookmarks are not offered.
         let bookmarks_encrypted = !has_bookmarks && has_encrypted_bookmarks(dir);
-        // Newer versions keep the cookies under "Network".
-        let cookies = [dir.join("Network").join("Cookies"), dir.join("Cookies")]
-            .into_iter()
-            .find(|file| real_file(file));
+        // Newer versions keep the cookies under "Network", which must be a
+        // directory of its own for the file to be looked for in it.
+        let mut candidates = Vec::new();
+        if real_dir(&dir.join("Network")) {
+            candidates.push(dir.join("Network").join("Cookies"));
+        }
+        candidates.push(dir.join("Cookies"));
+        let cookies = candidates.into_iter().find(|file| real_file(file));
         let local_state = Some(user_data.join("Local State")).filter(|file| real_file(file));
         // Where the profile records its extensions (only looked at when the
         // user picks the profile).
@@ -519,8 +529,12 @@ fn firefox_profiles(known: &Known, base: &Path) -> Vec<Source> {
             clean_label(readable)
         });
         let cookies = Some(dir.join("cookies.sqlite")).filter(|file| real_file(file));
-        // Where Firefox keeps the tabs of its last session.
-        let session = Some(dir.join("sessionstore-backups").join("recovery.jsonlz4"))
+        // Where Firefox keeps the tabs of its last session. The directory
+        // on the way must be a real one too: a link in it would be followed
+        // on the way to the file, whatever the file's own name.
+        let backups = dir.join("sessionstore-backups");
+        let session = real_dir(&backups)
+            .then(|| backups.join("recovery.jsonlz4"))
             .filter(|file| real_file(file));
         profiles.push(Source {
             family: known.family,
@@ -570,9 +584,14 @@ fn firefox_profiles(known: &Known, base: &Path) -> Vec<Source> {
     }
     // ...and those that lie where profiles usually do, should the list be
     // missing or out of date.
-    for parent in [base.join("Profiles"), base.to_path_buf()] {
-        for (_, dir) in sub_directories(&parent) {
-            add(dir, None);
+    let profiles_dir = base.join("Profiles");
+    for parent in [profiles_dir.clone(), base.to_path_buf()] {
+        // The listing of a link would be read through it: only a directory
+        // of its own is listed.
+        if parent != profiles_dir || real_dir(&parent) {
+            for (_, dir) in sub_directories(&parent) {
+                add(dir, None);
+            }
         }
     }
     profiles

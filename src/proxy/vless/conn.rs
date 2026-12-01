@@ -54,6 +54,7 @@ use super::{
     outer::OuterIo,
     reality,
     vision::{Padder, Traffic, Unpadder, Via},
+    xhttp,
 };
 use crate::proxy::upstream::{
     connect_tcp, BoxIo, ConnectError, ConnectOptions, FailureKind, Stage, Target, Timings,
@@ -151,6 +152,33 @@ pub async fn connect(
             }
             None => grpc::connect(socket, "http", &authority, service_name, request).await?,
         };
+        return Ok((
+            stream,
+            Timings {
+                connect,
+                ready: started.elapsed(),
+            },
+        ));
+    }
+
+    if let Transport::Xhttp {
+        path,
+        host,
+        no_grpc_header,
+    } = &config.transport
+    {
+        let authority = host
+            .clone()
+            .unwrap_or_else(|| config.server_name().unwrap_or(&config.host).to_string());
+        let Some(layer) = outer else {
+            return Err(ConnectError::new(
+                FailureKind::Protocol,
+                Stage::Proxy,
+                "XHTTP needs TLS or REALITY, which this link does not have",
+            ));
+        };
+        let secured = OuterIo::new(socket, layer, inbound);
+        let stream = xhttp::connect(secured, &authority, path, *no_grpc_header, request).await?;
         return Ok((
             stream,
             Timings {

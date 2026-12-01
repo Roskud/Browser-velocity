@@ -54,6 +54,15 @@ pub enum Transport {
         /// The `:authority` of the calls, if the link names one.
         authority: Option<String>,
     },
+    /// XHTTP in its stream-one form (Xray's `splithttp`), over HTTP/2.
+    Xhttp {
+        /// The path of the server's inbound, with its query if any.
+        path: String,
+        /// The host the requests name, if the link names one.
+        host: Option<String>,
+        /// The requests carry no gRPC content type (`noGRPCHeader`).
+        no_grpc_header: bool,
+    },
 }
 
 /// What protects the connection to the server.
@@ -137,6 +146,7 @@ impl VlessConfig {
         let carried = match self.transport {
             Transport::Tcp => security.to_string(),
             Transport::Grpc { .. } => format!("{security} + gRPC"),
+            Transport::Xhttp { .. } => format!("{security} + XHTTP"),
         };
         match self.flow {
             Flow::Plain => carried,
@@ -267,11 +277,6 @@ pub fn parse(link: &str, allow_insecure: bool) -> Result<VlessConfig, LinkError>
         "" | "none" => {}
         other => return Err(LinkError::UnsupportedEncryption(shorten(other))),
     }
-    let transport = match params.get("type").unwrap_or("tcp") {
-        "" | "tcp" | "raw" => Transport::Tcp,
-        "grpc" => grpc_transport(&params)?,
-        other => return Err(LinkError::UnsupportedTransport(shorten(other))),
-    };
     match params.get("headerType").unwrap_or("none") {
         "" | "none" => {}
         _ => return Err(LinkError::UnsupportedOption("headerType")),
@@ -342,6 +347,12 @@ pub fn parse(link: &str, allow_insecure: bool) -> Result<VlessConfig, LinkError>
         }
         other => return Err(LinkError::UnsupportedSecurity(shorten(other))),
     };
+    let transport = match params.get("type").unwrap_or("tcp") {
+        "" | "tcp" | "raw" => Transport::Tcp,
+        "grpc" => grpc_transport(&params)?,
+        "xhttp" | "splithttp" => xhttp_transport(&params, &security)?,
+        other => return Err(LinkError::UnsupportedTransport(shorten(other))),
+    };
     if flow == Flow::Vision && security == Security::None {
         return Err(LinkError::VisionWithoutTls);
     }
@@ -357,6 +368,86 @@ pub fn parse(link: &str, allow_insecure: bool) -> Result<VlessConfig, LinkError>
         security,
         transport,
         name: decode(fragment).trim().chars().take(80).collect(),
+    })
+}
+
+/// The XHTTP settings of a link. Only the stream-one form is implemented; it
+/// is what the default (`auto`) mode uses under REALITY, and it is asked for
+/// explicitly under TLS. The settings of the link that do not change how
+/// that form works are accepted; anything else is refused by name.
+fn xhttp_transport(params: &Params, security: &Security) -> Result<Transport, LinkError> {
+    if matches!(security, Security::None) {
+        return Err(LinkError::UnsupportedOption("xhttp without TLS or REALITY"));
+    }
+    match params.get("mode").unwrap_or("") {
+        "" | "auto" => {
+            if matches!(security, Security::Tls { .. }) {
+                // Xray uses packet-up for this combination.
+                return Err(LinkError::UnsupportedOption("xhttp mode auto over TLS"));
+            }
+        }
+        "stream-one" => {}
+        _ => return Err(LinkError::UnsupportedOption("xhttp mode")),
+    }
+    let mut no_grpc_header = false;
+    if let Some(extra) = params.get("extra").filter(|extra| !extra.is_empty()) {
+        let value: serde_json::Value =
+            serde_json::from_str(extra).map_err(|_| LinkError::UnsupportedOption("xhttp extra"))?;
+        let settings = value
+            .as_object()
+            .ok_or(LinkError::UnsupportedOption("xhttp extra"))?;
+        for (key, value) in settings {
+            match key.as_str() {
+                "noGRPCHeader" => {
+                    no_grpc_header = value
+                        .as_bool()
+                        .ok_or(LinkError::UnsupportedOption("xhttp extra"))?;
+                }
+                // Only the sizes of packet-up and stream-up, and the
+                // connection reuse of the client: nothing stream-one needs.
+                "scMaxEachPostBytes" | "scMinPostsIntervalMs" | "scStreamUpServerSecs" | "xmux" => {
+                }
+                // The padding is fixed at what the server accepts.
+                "xPaddingBytes" if value.as_str() == Some("100-1000") => {}
+                _ => return Err(LinkError::UnsupportedOption("xhttp extra")),
+            }
+        }
+    }
+    let path = params.get("path").unwrap_or("");
+    if path.len() > 512 || path.contains(['#', ' ', '\\']) {
+        return Err(LinkError::UnsupportedOption("xhttp path"));
+    }
+    // Xray's path of an inbound always ends in a slash: its sessions are
+    // placed in the path by default, and the path is then taken with one.
+    let (route, query) = match path.split_once('?') {
+        Some((route, query)) => (route, Some(query)),
+        None => (path, None),
+    };
+    let mut route = if route.starts_with('/') {
+        route.to_string()
+    } else {
+        format!("/{route}")
+    };
+    if !route.ends_with('/') {
+        route.push('/');
+    }
+    let path = match query {
+        Some(query) => format!("{route}?{query}"),
+        None => route,
+    };
+    let host = params
+        .get("host")
+        .filter(|host| !host.is_empty())
+        .map(str::to_string);
+    if let Some(host) = &host {
+        if host.len() > 255 || host.contains(['/', '?', '#', ' ']) {
+            return Err(LinkError::UnsupportedOption("xhttp host"));
+        }
+    }
+    Ok(Transport::Xhttp {
+        path,
+        host,
+        no_grpc_header,
     })
 }
 
@@ -409,6 +500,21 @@ pub fn format(config: &VlessConfig) -> String {
             query.push(format!("serviceName={}", encode(service_name)));
             if let Some(authority) = authority {
                 query.push(format!("authority={}", encode(authority)));
+            }
+        }
+        Transport::Xhttp {
+            path,
+            host,
+            no_grpc_header,
+        } => {
+            query.push("type=xhttp".into());
+            query.push("mode=stream-one".into());
+            query.push(format!("path={}", encode(path)));
+            if let Some(host) = host {
+                query.push(format!("host={}", encode(host)));
+            }
+            if *no_grpc_header {
+                query.push(format!("extra={}", encode(r#"{"noGRPCHeader":true}"#)));
             }
         }
     }
@@ -775,6 +881,63 @@ mod tests {
     }
 
     #[test]
+    fn an_xhttp_link_under_reality_is_accepted_and_round_trips() {
+        let link = format!(
+            "vless://{ID}@198.51.100.1:443?type=xhttp&path=%2Fxhttp&host=cdn.example&mode=auto&security=reality&pbk={PBK}&sid=6ba85179e30d4fc2&sni=www.example.com#xhttp"
+        );
+        let config = parse(&link, false).unwrap();
+        assert_eq!(
+            config.transport,
+            Transport::Xhttp {
+                path: "/xhttp/".into(),
+                host: Some("cdn.example".into()),
+                no_grpc_header: false,
+            }
+        );
+        assert_eq!(config.summary(), "REALITY + XHTTP");
+        let again = parse(&format(&config), false).unwrap();
+        assert_eq!(again.transport, config.transport);
+    }
+
+    #[test]
+    fn xhttp_settings_this_build_does_not_do_are_refused() {
+        let base = format!("vless://{ID}@198.51.100.1:443?type=xhttp&security=reality&pbk={PBK}&sid=6ba85179e30d4fc2&sni=www.example.com");
+        // Auto over TLS is packet-up, which is not implemented.
+        assert_eq!(
+            parse(
+                &format!("vless://{ID}@198.51.100.1:443?type=xhttp&security=tls&sni=a.example"),
+                false
+            ),
+            Err(LinkError::UnsupportedOption("xhttp mode auto over TLS"))
+        );
+        // Without any outer security there is no HTTP/2 to run it in.
+        assert_eq!(
+            parse(
+                &format!("vless://{ID}@198.51.100.1:443?type=xhttp&path=%2Fx"),
+                false
+            ),
+            Err(LinkError::UnsupportedOption("xhttp without TLS or REALITY"))
+        );
+        assert_eq!(
+            parse(&format!("{base}&mode=stream-up"), false),
+            Err(LinkError::UnsupportedOption("xhttp mode"))
+        );
+        assert_eq!(
+            parse(
+                &format!("{base}&extra=%7B%22downloadSettings%22%3A%7B%7D%7D"),
+                false
+            ),
+            Err(LinkError::UnsupportedOption("xhttp extra"))
+        );
+        // The extra settings that do not change stream-one are accepted.
+        assert!(parse(
+            &format!("{base}&mode=stream-one&extra=%7B%22noGRPCHeader%22%3Atrue%2C%22xPaddingBytes%22%3A%22100-1000%22%7D"),
+            false
+        )
+        .is_ok());
+    }
+
+    #[test]
     fn a_grpc_link_names_its_service_and_round_trips() {
         let link = format!(
             "vless://{ID}@198.51.100.1:443?type=grpc&serviceName=GunService&security=reality&pbk={PBK}&sid=6ba85179e30d4fc2&sni=www.example.com#belgium"
@@ -820,10 +983,6 @@ mod tests {
             (
                 "type=ws&path=%2Fws&security=tls",
                 LinkError::UnsupportedTransport("ws".into()),
-            ),
-            (
-                "type=xhttp&security=reality",
-                LinkError::UnsupportedTransport("xhttp".into()),
             ),
             (
                 "security=xtls",

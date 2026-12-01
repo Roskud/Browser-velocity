@@ -18,6 +18,7 @@
 pub mod codec;
 pub mod conn;
 pub mod grpc;
+pub mod h2link;
 pub mod keys;
 pub mod link;
 pub mod outer;
@@ -26,6 +27,7 @@ pub mod subscription;
 #[cfg(test)]
 pub(crate) mod testkit;
 pub mod vision;
+pub mod xhttp;
 
 pub use conn::connect;
 pub use link::{Flow, LinkError, Security, VlessConfig};

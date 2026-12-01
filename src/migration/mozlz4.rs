@@ -11,7 +11,7 @@ const MAGIC: &[u8; 8] = b"mozLz40\0";
 
 /// The most text an unpacked file may hold. A session of a few thousand
 /// tabs is well below this.
-pub const MAX_OUTPUT: usize = 32 * 1024 * 1024;
+pub const MAX_OUTPUT: usize = 8 * 1024 * 1024;
 
 /// The most compressed bytes a file may have (the same bound as the rest of
 /// the import's files, far above any real session).
@@ -64,7 +64,9 @@ fn lz4_block(input: &[u8], size: usize) -> Result<Vec<u8>, Error> {
             Err(Error::Truncated)
         };
     }
-    let mut out: Vec<u8> = Vec::with_capacity(size);
+    // The most one input byte can unpack to is 255 bytes, so the space is
+    // reserved only as far as the input allows, not as the header claims.
+    let mut out: Vec<u8> = Vec::with_capacity(size.min(input.len().saturating_mul(255)));
     let mut pos = 0usize;
     loop {
         let token = *input.get(pos).ok_or(Error::Truncated)?;
@@ -173,6 +175,15 @@ mod tests {
     }
 
     #[test]
+    fn a_match_with_a_length_extension_repeats_its_byte() {
+        // One literal "a", then a match whose length nibble is 15: 15 + 0
+        // extension + 4 = 19 more bytes at offset 1; then the closing token.
+        let block = [0x1f, b'a', 1, 0, 0, 0x00];
+        let bytes = file(20, &block);
+        assert_eq!(decompress(&bytes).unwrap(), vec![b'a'; 20]);
+    }
+
+    #[test]
     fn an_empty_text_is_an_empty_block() {
         assert_eq!(decompress(&file(0, b"")).unwrap(), Vec::<u8>::new());
     }
@@ -219,7 +230,7 @@ mod tests {
         // Announces 4, holds 5.
         let bytes = file(4, b"\x50hello");
         assert_eq!(decompress(&bytes), Err(Error::SizeMismatch));
-        // Announces 9 and a match would take it past that.
+        // Announces 3; the match would take the text to 9.
         let bytes = file(3, &[0x32, b'a', b'b', b'c', 3, 0, 0x00]);
         assert_eq!(decompress(&bytes), Err(Error::SizeMismatch));
         // Announces 5 but holds none at all.
@@ -227,9 +238,10 @@ mod tests {
     }
 
     #[test]
-    fn a_huge_extension_cannot_overflow_the_length() {
-        // Every byte is 255: the claimed run is far longer than the input,
-        // so it is refused as truncated before anything is copied.
+    fn a_long_extension_past_the_end_of_the_input_is_truncated() {
+        // Extension bytes of 255 that never end in a smaller one, then a
+        // closing byte: the claimed run is far longer than the input, so it
+        // is refused as truncated before anything is copied.
         let mut block = vec![0xf0];
         block.extend(std::iter::repeat_n(255u8, 1000));
         block.push(1);
