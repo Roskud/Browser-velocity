@@ -324,6 +324,17 @@ fn sub_directories(dir: &Path) -> Vec<(String, PathBuf)> {
     found
 }
 
+/// Whether a fixed, well-known leaf name (`Bookmarks`, `History`,
+/// `Cookies`, `places.sqlite`, ...) names a real file - never one reached
+/// only through a link or a junction, which a symlink-following
+/// `Path::is_file` would otherwise happily follow: on Windows, resolving a
+/// link to a UNC path makes the OS connect there by itself, with the
+/// user's own credentials, merely to answer "is it there" for the profile
+/// picker, before any import was ever asked for.
+fn real_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())
+}
+
 /// The profiles in a user-data directory of the Chromium family.
 fn chromium_profiles(known: &Known, user_data: &Path) -> Vec<Source> {
     let state = LocalState::read(user_data);
@@ -331,9 +342,9 @@ fn chromium_profiles(known: &Known, user_data: &Path) -> Vec<Source> {
     let mut profiles = Vec::new();
     let mut add = |dir: &Path, name: &str| {
         let bookmarks = dir.join("Bookmarks");
-        let has_bookmarks = bookmarks.is_file() || dir.join(ACCOUNT_FILE).is_file();
+        let has_bookmarks = real_file(&bookmarks) || real_file(&dir.join(ACCOUNT_FILE));
         let history = dir.join("History");
-        let has_history = history.is_file();
+        let has_history = real_file(&history);
         if !has_bookmarks && !has_history {
             return;
         }
@@ -344,14 +355,14 @@ fn chromium_profiles(known: &Known, user_data: &Path) -> Vec<Source> {
         // Newer versions keep the cookies under "Network".
         let cookies = [dir.join("Network").join("Cookies"), dir.join("Cookies")]
             .into_iter()
-            .find(|file| file.is_file());
-        let local_state = Some(user_data.join("Local State")).filter(|file| file.is_file());
+            .find(|file| real_file(file));
+        let local_state = Some(user_data.join("Local State")).filter(|file| real_file(file));
         // Where the profile records its extensions (only looked at when the
         // user picks the profile).
         let preferences = PREFERENCE_FILES
             .iter()
             .map(|file| dir.join(file))
-            .filter(|file| file.is_file())
+            .filter(|file| real_file(file))
             .collect();
         let shown = names.get(name).cloned().unwrap_or_default();
         // When the profile was last used: as the browser says, else when its
@@ -470,9 +481,14 @@ impl LocalState {
     }
 }
 
-/// When a file was last written, in seconds since 1970.
+/// When a file was last written, in seconds since 1970 - `None` for a path
+/// that is itself a link, same as [`real_file`] and for the same reason.
 fn modified_secs(file: &Path) -> Option<f64> {
-    let modified = fs::metadata(file).ok()?.modified().ok()?;
+    let metadata = fs::symlink_metadata(file).ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    let modified = metadata.modified().ok()?;
     Some(
         modified
             .duration_since(std::time::UNIX_EPOCH)
@@ -486,7 +502,7 @@ fn firefox_profiles(known: &Known, base: &Path) -> Vec<Source> {
     let mut profiles: Vec<Source> = Vec::new();
     let mut add = |dir: PathBuf, name: Option<String>| {
         let places = dir.join("places.sqlite");
-        if !places.is_file() || profiles.iter().any(|listed| listed.dir == dir) {
+        if !real_file(&places) || profiles.iter().any(|listed| listed.dir == dir) {
             return;
         }
         let name = name.filter(|name| !name.is_empty()).unwrap_or_else(|| {
@@ -500,7 +516,7 @@ fn firefox_profiles(known: &Known, base: &Path) -> Vec<Source> {
                 .map_or(directory, |(_, rest)| rest);
             clean_label(readable)
         });
-        let cookies = Some(dir.join("cookies.sqlite")).filter(|file| file.is_file());
+        let cookies = Some(dir.join("cookies.sqlite")).filter(|file| real_file(file));
         profiles.push(Source {
             family: known.family,
             browser: known.browser,

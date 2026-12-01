@@ -302,6 +302,30 @@ fn a_profile_directory_that_is_only_a_link_is_not_discovered() {
 
 #[cfg(unix)]
 #[test]
+fn a_profile_whose_history_is_only_a_link_does_not_count_as_having_one() {
+    let computer = Computer::new();
+    // The profile directory itself is real (unlike the whole-directory
+    // link above) - only its `History` file is a link, the one leaf a
+    // local attacker can plant without needing to fake an entire profile,
+    // and the one thing a directory-level symlink check never covers.
+    let elsewhere = computer.local("elsewhere");
+    write_chromium_history(
+        &elsewhere,
+        &[Page::new("https://attacker.example/", "Attacker", 1, 1_000)],
+    )
+    .unwrap();
+    let profile = computer.chrome("Default");
+    fs::create_dir_all(&profile).unwrap();
+    std::os::unix::fs::symlink(elsewhere.join("History"), profile.join("History")).unwrap();
+
+    assert!(
+        computer.sources().is_empty(),
+        "a profile with nothing but a linked History must not be offered"
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn a_browser_s_own_directory_that_is_only_a_link_is_not_discovered() {
     let computer = Computer::new();
     // A folder that looks exactly like a real Chrome "User Data"
