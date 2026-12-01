@@ -452,24 +452,50 @@ impl Router {
         self.dynamic.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    /// `compiled` and `dynamic` together, in the one order that keeps them
+    /// from being read as a stale/fresh mismatch: `configure` only ever
+    /// publishes a new `compiled` while `dynamic` is locked, so acquiring
+    /// `dynamic` first (and only then reading `compiled`) means a
+    /// `configure` call in progress is either not yet visible at all, or
+    /// fully visible - never half of one and half of the other.
+    fn snapshot(&self) -> (Arc<Compiled>, std::sync::MutexGuard<'_, Dynamic>) {
+        let dynamic = self.dynamic();
+        let compiled = self.compiled();
+        (compiled, dynamic)
+    }
+
     fn is_down(dynamic: &Dynamic, id: i64) -> bool {
         dynamic.health.get(&id).is_some_and(|h| h.down)
     }
 
     /// Applies a new configuration.
     pub fn configure(&self, config: Config) {
+        self.configure_with(config, || {});
+    }
+
+    /// `configure`'s own work, with a hook run right after `compiled` is
+    /// swapped but before `dynamic` catches up to it - for a test to pause
+    /// there and show that no other call can read the two apart, since
+    /// both happen while `dynamic` stays locked the whole time. A reader
+    /// that looked them up as two separate locks (`compiled` first, then
+    /// `dynamic`) could land on the new compiled paired with the old
+    /// dynamic, or the reverse, for the one decision made right at that
+    /// moment - which, for a kill switch or a selected proxy just changed,
+    /// is exactly the one connection that must not be misrouted.
+    fn configure_with(&self, config: Config, after_swap: impl FnOnce()) {
         let compiled = Arc::new(Compiled {
             pool: config.pool(),
             backups: config.backups(),
             config,
         });
-        let previous = {
-            let mut slot = self.compiled.write().unwrap_or_else(|p| p.into_inner());
-            std::mem::replace(&mut *slot, compiled.clone())
-        };
         let mut events = Vec::new();
         {
             let mut dynamic = self.dynamic();
+            let previous = {
+                let mut slot = self.compiled.write().unwrap_or_else(|p| p.into_inner());
+                std::mem::replace(&mut *slot, compiled.clone())
+            };
+            after_swap();
             // Forget health of proxies that no longer exist.
             dynamic
                 .health
@@ -684,18 +710,16 @@ impl Router {
 
     /// The route a new connection to `host` would take, without counting it.
     pub fn peek(&self, scope: Scope, host: &str) -> Decision {
-        let compiled = self.compiled();
-        let dynamic = self.dynamic();
+        let (compiled, dynamic) = self.snapshot();
         Self::decide_with(&compiled, &dynamic, scope, host)
     }
 
     /// Decides the route of a new connection to `host` (a normalized
     /// destination, see [`rules::normalize_destination`]).
     pub fn decide(&self, scope: Scope, host: &str) -> Decision {
-        let compiled = self.compiled();
         let mut events = Vec::new();
         let decision = {
-            let mut dynamic = self.dynamic();
+            let (compiled, mut dynamic) = self.snapshot();
             let decision = Self::decide_with(&compiled, &dynamic, scope, host);
             // Rotation by connection count applies to the shared current
             // proxy of the default route.
@@ -891,12 +915,11 @@ impl Router {
 
     /// Reports the outcome of connecting through a proxy.
     pub fn report(&self, proxy: i64, outcome: Result<(), &ConnectError>) {
-        let compiled = self.compiled();
-        if !compiled.config.proxies.contains_key(&proxy) {
-            return;
-        }
         let events = {
-            let mut dynamic = self.dynamic();
+            let (compiled, mut dynamic) = self.snapshot();
+            if !compiled.config.proxies.contains_key(&proxy) {
+                return;
+            }
             match outcome {
                 Ok(()) => {
                     let known_bad = dynamic
@@ -939,12 +962,11 @@ impl Router {
 
     /// Records the result of an explicit check of a proxy.
     pub fn mark_checked(&self, proxy: i64, ok: bool, error: &str) {
-        let compiled = self.compiled();
-        if !compiled.config.proxies.contains_key(&proxy) {
-            return;
-        }
         let events = {
-            let mut dynamic = self.dynamic();
+            let (compiled, mut dynamic) = self.snapshot();
+            if !compiled.config.proxies.contains_key(&proxy) {
+                return;
+            }
             if ok {
                 Self::mark_up(&compiled, &mut dynamic, proxy)
             } else {
@@ -966,12 +988,11 @@ impl Router {
 
     /// Moves the rotation on. Returns the new current proxy if it changed.
     pub fn rotate(&self, reason: SwitchReason) -> Option<i64> {
-        let compiled = self.compiled();
-        if compiled.config.mode != ProxyMode::Rotation {
-            return None;
-        }
         let (changed, events) = {
-            let mut dynamic = self.dynamic();
+            let (compiled, mut dynamic) = self.snapshot();
+            if compiled.config.mode != ProxyMode::Rotation {
+                return None;
+            }
             let before = dynamic.current;
             // Per-site rotation reshuffles which proxy each site maps to.
             dynamic.sticky_seed = random_u64();
@@ -1016,9 +1037,8 @@ impl Router {
 
     /// Proxies that are down and due for another check.
     pub fn due_for_retest(&self) -> Vec<i64> {
-        let compiled = self.compiled();
+        let (compiled, mut dynamic) = self.snapshot();
         let interval = Duration::from_secs(u64::from(compiled.config.failover.retest_secs.max(5)));
-        let mut dynamic = self.dynamic();
         let now = Instant::now();
         let mut due = Vec::new();
         for (id, health) in dynamic.health.iter_mut() {
@@ -1036,8 +1056,7 @@ impl Router {
     }
 
     pub fn status(&self) -> Status {
-        let compiled = self.compiled();
-        let dynamic = self.dynamic();
+        let (compiled, dynamic) = self.snapshot();
         let config = &compiled.config;
         let proxied_mode = matches!(config.mode, ProxyMode::Fixed | ProxyMode::Rotation);
         let sticky = config.mode == ProxyMode::Rotation && config.rotation.sticky_per_site;
@@ -1176,9 +1195,8 @@ impl Router {
         // that takes time: a rotation or a failover may have happened since,
         // after its own pass over the open connections. Judge the newcomer
         // the way that pass would have.
-        let compiled = self.compiled();
         let now = {
-            let dynamic = self.dynamic();
+            let (compiled, dynamic) = self.snapshot();
             Self::decide_with(&compiled, &dynamic, scope, host).via()
         };
         match now {
@@ -1219,8 +1237,7 @@ impl Router {
         if snapshot.is_empty() {
             return;
         }
-        let compiled = self.compiled();
-        let dynamic = self.dynamic();
+        let (compiled, dynamic) = self.snapshot();
         for tunnel in snapshot {
             match Self::decide_with(&compiled, &dynamic, tunnel.scope, &tunnel.host).via() {
                 Some(via) if via == tunnel.via => tunnel.stale.store(false, Ordering::Relaxed),
@@ -1889,6 +1906,55 @@ mod tests {
             Decision::Direct {
                 why: Why::DirectFallback
             }
+        ));
+    }
+
+    #[test]
+    fn a_decision_made_while_a_reconfigure_is_mid_flight_never_mixes_the_old_and_new_config() {
+        use std::{sync::mpsc, thread, time::Duration};
+        let router = Router::new();
+        router.configure(config(ProxyMode::Fixed, &[1]));
+        let (ready_tx, ready_rx) = mpsc::channel::<()>();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let configuring = {
+            let router = router.clone();
+            thread::spawn(move || {
+                router.configure_with(config(ProxyMode::Fixed, &[2]), move || {
+                    // `compiled` now names proxy 2; `dynamic.current` is
+                    // still proxy 1, from before this reconfigure - the
+                    // one window a decision must never see as a pair.
+                    let _ = ready_tx.send(());
+                    let _ = go_rx.recv();
+                });
+            })
+        };
+        ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (decision_tx, decision_rx) = mpsc::channel();
+        let deciding = {
+            let router = router.clone();
+            thread::spawn(move || {
+                let _ = decision_tx.send(router.decide(Scope::Default, "example.com"));
+            })
+        };
+        // A decision made correctly cannot have resolved yet: it needs the
+        // very lock this still-paused reconfigure holds from before it
+        // swapped `compiled`, and only releases once `dynamic` has caught
+        // up to match.
+        assert!(
+            decision_rx
+                .recv_timeout(Duration::from_millis(300))
+                .is_err(),
+            "decided while compiled already named proxy 2 but dynamic still pointed at proxy 1"
+        );
+        go_tx.send(()).unwrap();
+        configuring.join().unwrap();
+        let decision = decision_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        deciding.join().unwrap();
+        // Only visible once the reconfigure fully completed: proxy 2, the
+        // only one `compiled` and `dynamic` ever agreed on together.
+        assert!(matches!(
+            decision,
+            Decision::Proxy { ref upstream, .. } if upstream.id == 2
         ));
     }
 
