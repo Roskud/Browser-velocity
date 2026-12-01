@@ -4,7 +4,7 @@
 Microsoft Edge WebView2 (Chromium); вокруг него — собственная оболочка:
 вкладки, адресная строка, менеджер прокси, защита приватности, профили.
 
-Версия 0.1.19. Что именно проверено и где — в разделе [«Что проверено»](#что-проверено).
+Версия 0.1.20. Что именно проверено и где — в разделе [«Что проверено»](#что-проверено).
 
 ![Панель вкладок и адресная строка Velocity Browser: вкладки, адресная строка, индикатор прокси, значок приватности, профиль](docs/screenshot-chrome.png)
 
@@ -176,7 +176,7 @@ cargo build --release
 Готовый файл: `target\release\velocity.exe`. Установщик (нужен NSIS 3):
 
 ```bash
-makensis /DVERSION=0.1.19 /DBIN_DIR=target\release installer\velocity.nsi
+makensis /DVERSION=0.1.20 /DBIN_DIR=target\release installer\velocity.nsi
 ```
 
 ## Использование
