@@ -319,7 +319,11 @@ async fn the_reference_server_understands_this_client() {
                 "streamSettings": { "network": "raw", "security": "none" },
             },
         ],
-        "outbounds": [{ "protocol": "freedom" }],
+        // The destinations are on loopback, which freedom refuses by default.
+        "outbounds": [{
+            "protocol": "freedom",
+            "settings": { "firewall": [{ "action": "allow" }] }
+        }],
     });
     let config_file = dir.path().join("config.json");
     std::fs::write(&config_file, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
