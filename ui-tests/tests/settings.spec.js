@@ -461,11 +461,22 @@ test.describe("moving between sections fades the pane in", () => {
     const errors = await open(page, {}, { section: "tabs" });
     await watchFades(page);
     const toggle = page.getByRole("switch", { name: "Аппаратное ускорение" });
+    await page.evaluate(() => {
+      window.__drawn = document.querySelector(".settings-pane").firstElementChild;
+    });
     await toggle.focus();
     await page.keyboard.press("Space");
     await expect.poll(() => count(page, "settings.get")).toBeGreaterThan(1);
+    // mount() replaces the pane's children, so the old one being detached
+    // means the redraw has happened - only then is "no fade" a real answer.
+    await page.waitForFunction(() => !window.__drawn.isConnected);
     // The section itself never changed, so the pane was redrawn without
-    // fading in again - unlike an actual move to another section.
+    // fading in again - unlike an actual move to another section. A fade
+    // that started would still be running this soon after the redraw.
+    const running = await page.evaluate(() =>
+      document.querySelector(".settings-pane").getAnimations().filter((a) => a.animationName === "fade-in").length,
+    );
+    expect(running).toBe(0);
     expect(await fades(page)).toBe(0);
     expect(errors).toEqual([]);
   });
