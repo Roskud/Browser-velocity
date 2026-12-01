@@ -26,7 +26,7 @@ use std::{
 
 use rusqlite::{Connection, OpenFlags};
 
-use super::{ImportError, Part};
+use super::{extensions::stays_on_this_computer, ImportError, Part};
 
 /// The sub-directory of the profile directory the copies are made in.
 const SCRATCH: &str = "import-tmp";
@@ -248,6 +248,13 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 
 /// Copies at most `limit` bytes of a file that may be growing.
 fn copy_limited(from: &Path, to: &Path, limit: u64) -> Result<(), SnapshotError> {
+    // Nothing of another browser's is opened before the way to it - not
+    // only the profile directory discovery already checked, but the file
+    // itself, which can be swapped for a link between that check and this
+    // read - is known to stay on this computer: a link to a share would
+    // make Windows connect there by itself, with the user's own
+    // credentials, for a file this import never asked to leave the disk.
+    stays_on_this_computer(from).map_err(|_| SnapshotError::Unreadable(io::ErrorKind::NotFound))?;
     let mut source = File::open(from)?;
     if source.metadata()?.len() > limit {
         return Err(SnapshotError::TooLarge);
@@ -274,6 +281,8 @@ fn copy_limited(from: &Path, to: &Path, limit: u64) -> Result<(), SnapshotError>
 
 /// Reads a whole file of at most `limit` bytes.
 pub(crate) fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>, SnapshotError> {
+    // See `copy_limited`: the same check, for the same reason.
+    stays_on_this_computer(path).map_err(|_| SnapshotError::Unreadable(io::ErrorKind::NotFound))?;
     let mut source = File::open(path)?;
     if source.metadata()?.len() > limit {
         return Err(SnapshotError::TooLarge);
@@ -354,6 +363,62 @@ mod tests {
             missing,
             SnapshotError::Unreadable(io::ErrorKind::NotFound)
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_source_file_reached_only_through_stays_on_this_computer_is_not_opened() {
+        // The profile *directory* a source's path is built from is already
+        // checked, elsewhere, for exactly this - but the directory being
+        // real does not make the file inside it real too: a local attacker
+        // could still plant the database itself, or its own `-wal`, as a
+        // link to a share, after that check and before this read opens it
+        // (not only before the very first one: the next import of the same
+        // profile reads it again).
+        //
+        // `stays_on_this_computer`'s own drive-vs-share distinction only
+        // exists on real Windows (see extensions.rs's own tests of it,
+        // which inject a fake `starts_local` to test the link-following on
+        // every platform instead of that one check); what this proves,
+        // cross-platform, is the integration - that `copy_limited` and
+        // `read_limited` actually call it before opening anything, by
+        // giving it something it refuses for a reason every platform
+        // shares instead: more links than it ever follows.
+        let other = tempfile::tempdir().unwrap();
+        let own = tempfile::tempdir().unwrap();
+        let real = other.path().join("real");
+        fs::write(&real, b"must never be reached").unwrap();
+        let mut target = real;
+        for n in 0..20 {
+            let link = other.path().join(format!("link{n}"));
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            target = link;
+        }
+
+        let failure = Snapshot::take(&target, own.path())
+            .err()
+            .expect("too many links to follow");
+        assert!(
+            matches!(failure, SnapshotError::Unreadable(io::ErrorKind::NotFound)),
+            "{failure:?}"
+        );
+        assert_eq!(
+            fs::read_dir(scratch_dir(own.path())).unwrap().count(),
+            0,
+            "nothing at the end of the link chain was copied"
+        );
+
+        let failure = read_limited(&target, 1024).expect_err("too many links to follow");
+        assert!(
+            matches!(failure, SnapshotError::Unreadable(io::ErrorKind::NotFound)),
+            "{failure:?}"
+        );
+
+        // An ordinary file, not a link at all, reads as normal: the check
+        // does not reject every file, only one it cannot vouch for.
+        let plain = other.path().join("Bookmarks");
+        fs::write(&plain, b"ordinary file").unwrap();
+        assert_eq!(read_limited(&plain, 1024).unwrap(), b"ordinary file");
     }
 
     #[test]
