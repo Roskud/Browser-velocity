@@ -10,17 +10,28 @@ const path = require("path");
 const fs = require("fs");
 const { chromium } = require("@playwright/test");
 const server = require("./server");
-const { installMockHost } = require("./mock-host");
+const { installMockHost, defaults } = require("./mock-host");
 
 const port = Number(process.env.PORT || 4175);
 const outDir = path.resolve(__dirname, "..", "docs");
+const viewport = { width: 1180, height: 760 };
+
+// `ready` is a selector that appears once the page has its data; `page` holds
+// the page.init fields a page needs (the settings page opens a section).
+const PAGES = [
+  { name: "proxy", file: "proxy.html", ready: ".proxy-table tbody tr" },
+  { name: "privacy", file: "privacy.html", ready: ".page-header h1" },
+  { name: "extensions", file: "extensions.html", ready: ".ext-card" },
+  { name: "settings", file: "settings.html", init: { section: "appearance" }, ready: ".page-header h1" },
+  { name: "newtab", file: "newtab.html", ready: "#app > *" },
+  { name: "history", file: "history.html", ready: ".history-list .title" },
+  { name: "bookmarks", file: "bookmarks.html", ready: ".list-item" },
+  { name: "performance", file: "performance.html", ready: ".tile" },
+];
 
 async function shootChrome(browser) {
   const outFile = path.join(outDir, "screenshot-chrome.png");
-  const page = await browser.newPage({
-    viewport: { width: 1280, height: 800 },
-    colorScheme: "dark",
-  });
+  const page = await browser.newPage({ viewport: { width: 1280, height: 800 }, colorScheme: "dark" });
   await installMockHost(page, {});
   await page.goto(
     `http://127.0.0.1:${port}/chrome.html?theme=dark&accent=violet&lang=en&frame=custom&platform=windows`,
@@ -30,10 +41,8 @@ async function shootChrome(browser) {
   await page.waitForTimeout(150);
   // This document is only the toolbar/tabstrip/bookmarks-bar strip; the page
   // content below it is a separate, native WebView2 surface this harness has
-  // nothing to show in place of. Crop to the strip itself instead of a
-  // screenshot that is mostly an empty void.
-  const chrome = page.locator("#chrome");
-  const box = await chrome.boundingBox();
+  // nothing to show in place of. Crop to the strip itself.
+  const box = await page.locator("#chrome").boundingBox();
   await page.screenshot({
     path: outFile,
     clip: { x: 0, y: 0, width: 1280, height: Math.ceil(box.height) },
@@ -42,18 +51,37 @@ async function shootChrome(browser) {
   console.log(`wrote ${outFile}`);
 }
 
-/** A standalone internal page (Proxy Manager, Privacy, ...): the whole page, not a crop. */
-async function shootPage(browser, { file, name, overrides, waitFor }) {
-  const outFile = path.join(outDir, `screenshot-${name}.png`);
-  const page = await browser.newPage({
-    viewport: { width: 1180, height: 760 },
-    colorScheme: "dark",
+/** An internal page, cropped to where its content ends (not to the empty flex stretch). */
+async function shootPage(browser, target) {
+  const outFile = path.join(outDir, `screenshot-${target.name}.png`);
+  const page = await browser.newPage({ viewport, colorScheme: "dark" });
+  const pageInit = { ...defaults["page.init"], ...(target.init || {}) };
+  await installMockHost(page, { "page.init": pageInit });
+  await page.goto(`http://127.0.0.1:${port}/pages/${target.file}?theme=dark&accent=violet&lang=en`);
+  await page.locator(target.ready).first().waitFor();
+  await page.waitForTimeout(200);
+  // The page's own container stretches to fill the viewport with flex even
+  // when its content is short, so measure what actually renders: controls,
+  // media, and elements with text of their own - not the boxes around them.
+  const bottom = await page.evaluate(() => {
+    let max = 0;
+    const consider = (el) => {
+      const box = el.getBoundingClientRect();
+      if (box.width > 0 && box.height > 0) max = Math.max(max, box.bottom);
+    };
+    document
+      .querySelectorAll("#app button, #app input, #app select, #app textarea, #app svg, #app img")
+      .forEach(consider);
+    document.querySelectorAll("#app *").forEach((el) => {
+      const ownText = Array.from(el.childNodes).some((node) => node.nodeType === 3 && node.textContent.trim());
+      if (ownText) consider(el);
+    });
+    return max;
   });
-  await installMockHost(page, overrides || {});
-  await page.goto(`http://127.0.0.1:${port}/pages/${file}?theme=dark&accent=violet&lang=en`);
-  await waitFor(page);
-  await page.waitForTimeout(150);
-  await page.screenshot({ path: outFile, fullPage: true });
+  await page.screenshot({
+    path: outFile,
+    clip: { x: 0, y: 0, width: viewport.width, height: Math.ceil(Math.min(bottom + 24, viewport.height)) },
+  });
   await page.close();
   console.log(`wrote ${outFile}`);
 }
@@ -64,16 +92,7 @@ async function main() {
   const browser = await chromium.launch();
   try {
     await shootChrome(browser);
-    await shootPage(browser, {
-      file: "proxy.html",
-      name: "proxy",
-      waitFor: (page) => page.locator(".proxy-table tbody tr").first().waitFor(),
-    });
-    await shootPage(browser, {
-      file: "privacy.html",
-      name: "privacy",
-      waitFor: (page) => page.locator(".page-header h1").waitFor(),
-    });
+    for (const target of PAGES) await shootPage(browser, target);
   } finally {
     await browser.close();
     srv.close();
