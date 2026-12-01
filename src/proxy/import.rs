@@ -398,7 +398,12 @@ pub fn parse_json(text: &str, group: &str) -> Result<ImportReport, String> {
     #[derive(Deserialize)]
     struct File {
         format: String,
-        proxies: Vec<Item>,
+        // Each entry is deserialized into `Item` on its own, below - not as
+        // part of this one `serde_json::from_str`, or one entry with, say,
+        // a `port` that will not fit `u32` would fail the whole file and
+        // discard every other, valid entry with it, unlike the line-based
+        // formats (`parse_list`), which reject only the one bad line.
+        proxies: Vec<serde_json::Value>,
     }
     #[derive(Deserialize)]
     struct Item {
@@ -424,11 +429,22 @@ pub fn parse_json(text: &str, group: &str) -> Result<ImportReport, String> {
     }
     let mut report = ImportReport::default();
     let mut seen = std::collections::HashSet::new();
-    for (index, item) in file.proxies.into_iter().enumerate() {
+    for (index, value) in file.proxies.into_iter().enumerate() {
         if index >= MAX_LINES {
             report.truncated += 1;
             continue;
         }
+        let item: Item = match serde_json::from_value(value) {
+            Ok(item) => item,
+            Err(err) => {
+                report.rejected.push(Rejected {
+                    line: index + 1,
+                    code: "wrong_shape",
+                    message: err.to_string(),
+                });
+                continue;
+            }
+        };
         let input = super::model::ProxyInput {
             name: item.name,
             kind: Some(item.kind),
@@ -710,6 +726,31 @@ mod tests {
 
         assert!(parse_json("{\"format\":\"other\",\"proxies\":[]}", "").is_err());
         assert!(parse_json("not json", "").is_err());
+    }
+
+    #[test]
+    fn one_malformed_json_entry_does_not_discard_the_rest() {
+        // `port` does not fit a negative number or a string; a single such
+        // entry anywhere in the array must reject only itself, the same
+        // way one bad line does in the line-based formats - not fail the
+        // whole array and discard every entry around it.
+        let report = parse_json(
+            r#"{"format":"velocity-proxies","proxies":[
+                {"host":"good-one.example","port":1080},
+                {"host":"bad-port.example","port":-1},
+                {"host":"bad-type.example","port":"not a number"},
+                {"host":"good-two.example","port":1081}
+            ]}"#,
+            "",
+        )
+        .unwrap();
+        assert_eq!(
+            report.accepted.iter().map(|p| &p.host).collect::<Vec<_>>(),
+            vec!["good-one.example", "good-two.example"]
+        );
+        assert_eq!(report.rejected.len(), 2);
+        assert_eq!(report.rejected[0].line, 2);
+        assert_eq!(report.rejected[1].line, 3);
     }
 
     #[test]
