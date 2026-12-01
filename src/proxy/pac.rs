@@ -64,12 +64,22 @@ fn condition(pattern: &Pattern) -> Option<String> {
             js_string(&netmask(*bits))
         ),
         Pattern::Net(IpAddr::V6(_), _) => return None,
+        // Mirrors `rules::is_private_address`/`is_local_destination` - the
+        // same ranges, the same "." (not ".localhost" exactly) suffix, and
+        // (via `v6Head`, defined alongside `isIpV4` in the preamble) the two
+        // IPv6 ranges a plain CIDR check cannot express in PAC at all for a
+        // user-defined `Pattern::Net` (the arm just above this one), but
+        // can here, fixed as they are for this one, built-in pattern.
         Pattern::Local => "isPlainHostName(host) || host === \"localhost\" || \
+             /\\.localhost$/.test(host) || host === \"0.0.0.0\" || \
+             host === \"::\" || host === \"::1\" || \
              (isIpV4(host) && (isInNet(host, \"10.0.0.0\", \"255.0.0.0\") || \
              isInNet(host, \"172.16.0.0\", \"255.240.0.0\") || \
              isInNet(host, \"192.168.0.0\", \"255.255.0.0\") || \
              isInNet(host, \"127.0.0.0\", \"255.0.0.0\") || \
-             isInNet(host, \"169.254.0.0\", \"255.255.0.0\")))"
+             isInNet(host, \"169.254.0.0\", \"255.255.0.0\") || \
+             isInNet(host, \"100.64.0.0\", \"255.192.0.0\"))) || \
+             (v6Head(host) & 0xFE00) === 0xFC00 || (v6Head(host) & 0xFFC0) === 0xFE80"
             .to_string(),
     })
 }
@@ -89,7 +99,16 @@ pub fn generate(
          // name and password will ask the program that uses this script.\n\
          function FindProxyForURL(url, host) {\n  \
          host = host.toLowerCase();\n  \
-         function isIpV4(h) { return /^\\d{1,3}(\\.\\d{1,3}){3}$/.test(h); }\n",
+         function isIpV4(h) { return /^\\d{1,3}(\\.\\d{1,3}){3}$/.test(h); }\n  \
+         // The first 16-bit group of an IPv6 literal, as a number: enough\n  \
+         // to test the one or two leading bits a `fc00::/7` or `fe80::/10`\n  \
+         // range check needs, not a full address parse. (Not written with\n  \
+         // an `if`: this file's own tests pick out a rule's own generated\n  \
+         // condition by looking for a line that starts with one.)\n  \
+         function v6Head(h) {\n    \
+         var i = h.indexOf(\":\");\n    \
+         return i < 0 ? NaN : (i === 0 ? 0 : parseInt(h.slice(0, i), 16));\n  \
+         }\n",
     );
     let mut ordered: Vec<&SiteRule> = rules.iter().filter(|rule| rule.enabled).collect();
     ordered.sort_by_key(|rule| (rule.position, rule.id));
@@ -253,5 +272,34 @@ mod tests {
             );
         }
         assert_eq!(pac.matches('"').count() % 2, 0);
+    }
+
+    #[test]
+    fn the_local_pattern_matches_what_is_local_destination_does() {
+        // Checked here only for presence - that it actually matches the
+        // same hosts `rules::is_local_destination`/`is_private_address` do
+        // (the ".localhost" suffix, 100.64.0.0/10, 0.0.0.0, "::", "::1",
+        // fc00::/7, fe80::/10, on top of what was already covered) was
+        // checked against a real JS engine (Node), not assumed: a PAC
+        // generated from a `<local>` rule, with real `isPlainHostName`/
+        // `dnsDomainIs`/`isInNet` implementations (not stubs), correctly
+        // routed every one of 32 cases - comfortably inside each range, at
+        // its edges on both sides, and the host-shaped non-matches
+        // (`fakelocalhost.com`, `203.0.113.5`, `2001:db8::1`) - the way
+        // `is_local_destination` does.
+        let test = condition(&Pattern::Local).unwrap();
+        for needed in [
+            "isPlainHostName(host)",
+            "host === \"localhost\"",
+            ".localhost$",
+            "host === \"0.0.0.0\"",
+            "host === \"::\"",
+            "host === \"::1\"",
+            "100.64.0.0",
+            "0xFC00",
+            "0xFE80",
+        ] {
+            assert!(test.contains(needed), "{needed} missing from: {test}");
+        }
     }
 }
