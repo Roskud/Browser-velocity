@@ -595,6 +595,8 @@ struct ProxyFixture {
     tab: TabId,
     /// Requests the test web server had seen before the failure scenario.
     hits_before_failure: u64,
+    /// Requests recorded by the test web server before the failure scenario.
+    paths_before_failure: usize,
 }
 
 /// A host name that exists nowhere: the page can only load if the request
@@ -4477,6 +4479,7 @@ fn step_tab_proxy(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             id,
             tab,
             hits_before_failure: 0,
+            paths_before_failure: 0,
         });
         return Poll::Pending;
     }
@@ -4719,6 +4722,7 @@ fn step_tab_proxy_down(test: &mut SelfTest, app: &mut App, first: bool) -> Poll 
     if first {
         fixture.mock.set_failing(true);
         fixture.hits_before_failure = hits;
+        fixture.paths_before_failure = test.server.paths.lock().map(|p| p.len()).unwrap_or(0);
         win.navigate_display(
             core,
             fixture.tab,
@@ -4753,8 +4757,14 @@ fn step_tab_proxy_down(test: &mut SelfTest, app: &mut App, first: bool) -> Poll 
         ));
     }
     if hits != fixture.hits_before_failure {
+        let requested: Vec<String> = test
+            .server
+            .paths
+            .lock()
+            .map(|p| p[fixture.paths_before_failure.min(p.len())..].to_vec())
+            .unwrap_or_default();
         return Poll::Fail(format!(
-            "the test server was contacted {} time(s) while the proxy was down",
+            "the test server was contacted {} time(s) while the proxy was down; requests it parsed in that time: {requested:?}",
             hits - fixture.hits_before_failure
         ));
     }
