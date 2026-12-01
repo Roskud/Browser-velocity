@@ -156,6 +156,10 @@
   gap: 16px;
   margin-top: 8px;
 }
+/* The report of a passwords import, faded in once when it appears (settings.js). */
+.import-report.report-enter {
+  animation: fade-in var(--fast) var(--ease);
+}
 
 /* Search: at the top of the list of sections, as in Edge, and drawn like
  * the search boxes of the other pages. A narrow window shows only the icons

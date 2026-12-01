@@ -212,6 +212,9 @@ function statusNotices() {
   return out;
 }
 
+/** The mode the description was last drawn for. */
+let shownMode = null;
+
 function modeControl() {
   const modes = [
     ["direct", t("proxy.direct")],
@@ -220,11 +223,19 @@ function modeControl() {
     ["rotation", t("proxy.rotation")],
     ["pac", t("proxy.pac")],
   ];
+  // The description fades in only when the mode changed to another one - not
+  // on the first draw, nor on a redraw that leaves the mode as it was.
+  const changed = shownMode !== null && shownMode !== state.mode;
+  shownMode = state.mode;
   return h(
     "div.mode-card",
     h(
       "div.mode-head",
-      h("div", h("div.mode-title", { text: t("pm.mode.title") }), h("div.mode-desc", { text: t(`pm.mode.desc.${state.mode}`) })),
+      h(
+        "div",
+        h("div.mode-title", { text: t("pm.mode.title") }),
+        h(changed ? "div.mode-desc.mode-enter" : "div.mode-desc", { text: t(`pm.mode.desc.${state.mode}`) })
+      ),
       segmented(modes, state.mode, async (mode) => {
         if (mode === "pac" && !state.pac_url) {
           toast(t("pm.pac_needs_url"), "danger");

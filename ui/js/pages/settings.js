@@ -1069,8 +1069,15 @@ function importFailureText(error) {
   return errorText(error);
 }
 
+/** The report drawn last: a report that is not this one has just appeared. */
+let shownPasswordReport = null;
+
 /** What an import did: the counts, the first skipped rows and why, what was not read. */
 function passwordReport(report) {
+  // It fades in when it first appears, not on the redraws after that (the
+  // list being read again, a password shown on the privacy page).
+  const appeared = report !== shownPasswordReport;
+  shownPasswordReport = report;
   const skipped = report.skipped || [];
   const lines = [h("b", { text: t("set.passwords.import.done", { n: report.imported, known: report.duplicates, skipped: skipped.length }) })];
   for (const skip of skipped.slice(0, PASSWORD_SKIPS_LISTED)) {
@@ -1082,7 +1089,7 @@ function passwordReport(report) {
   if (report.not_read > 0) {
     lines.push(h("div", { text: t("set.passwords.import.not_read", { n: report.not_read, limit: PASSWORD_ROWS_LIMIT }) }));
   }
-  return h("div.import-report", lines);
+  return h(appeared ? "div.import-report.report-enter" : "div.import-report", lines);
 }
 
 /** Reads the chosen export and hands it to the host, which stores what it can. */

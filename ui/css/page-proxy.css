@@ -27,6 +27,10 @@
   color: var(--text-2);
   font-size: var(--font-size-s);
 }
+/* The description of a mode, faded in once when the mode is picked (proxy.js). */
+.mode-desc.mode-enter {
+  animation: fade-in var(--fast) var(--ease);
+}
 .mode-card .notice {
   margin: 0;
 }
