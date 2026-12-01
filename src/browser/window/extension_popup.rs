@@ -207,6 +207,30 @@ const WEBAUTHN_SCRIPT: &str = r#"(() => {
   }
 })()"#;
 
+/// What the window's page sends when its own script asks for the options page
+/// (`OPTIONS_SCRIPT`): the engine would open that page in a window of its
+/// own, which WebView2 does not report as a new window, so it is opened here,
+/// as a tab, instead.
+const OPTIONS_SIGNAL: &str = "velocity:options-page";
+
+/// Installed once per document: `chrome.runtime.openOptionsPage()` of the
+/// page is replaced by a message to the browser, which opens the extension's
+/// own options page as a tab (`OPTIONS_SIGNAL`). The page's call is not
+/// passed on to the engine at all; the browser decides what it becomes.
+/// Nothing is installed where the page has no `chrome.runtime` to replace.
+const OPTIONS_SCRIPT: &str = r#"(() => {
+  if (window.__velocityOptionsHook) return;
+  const runtime = window.chrome && window.chrome.runtime;
+  if (!runtime || typeof runtime.openOptionsPage !== 'function') return;
+  if (!window.ipc || !window.ipc.postMessage) return;
+  window.__velocityOptionsHook = true;
+  runtime.openOptionsPage = function (callback) {
+    window.ipc.postMessage('velocity:options-page');
+    if (typeof callback === 'function') callback();
+    return Promise.resolve();
+  };
+})()"#;
+
 /// Whether an IPC message from an extension's window counts as its own
 /// page reporting that a native dialog ([`FILE_CLICK_SCRIPT`]) or a
 /// security-key/passkey ceremony ([`WEBAUTHN_SCRIPT`]) is, or is about to
@@ -861,7 +885,14 @@ impl BrowserWindow {
             // (`FILE_CLICK_SCRIPT`) or a security-key/passkey ceremony
             // (`WEBAUTHN_SCRIPT`) about to take the focus the same way.
             ViewEvent::Ipc { source_url, body } => {
-                if is_dialog_open_signal(&body, &source_url, &open.view.url()) {
+                if body == OPTIONS_SIGNAL && source_url == open.view.url() {
+                    // Its own page asked for its options page: a tab, as
+                    // "See All Options" should give, and this window goes.
+                    let extension = open.extension.clone();
+                    let context = open.context.clone();
+                    self.close_extension_popup("it opened an options page", false);
+                    crate::extensions::commands::open_options_tab(self, core, &extension, &context);
+                } else if is_dialog_open_signal(&body, &source_url, &open.view.url()) {
                     open.dialog_open_since = Some(Instant::now());
                 }
             }
@@ -956,6 +987,7 @@ impl BrowserWindow {
         // replaces its own content without a fresh navigation.
         open.view.eval(FILE_CLICK_SCRIPT);
         open.view.eval(WEBAUTHN_SCRIPT);
+        open.view.eval(OPTIONS_SCRIPT);
         let generation = open.sizing.ask(Instant::now());
         let view = open.view.id;
         let window = self.window.id();
@@ -1342,6 +1374,18 @@ mod tests {
             assert!(!extension_window_permission(kind, true), "{kind}");
             assert!(!extension_window_permission(kind, false), "{kind}");
         }
+    }
+
+    #[test]
+    fn the_options_request_is_its_own_signal_and_not_a_dialog_one() {
+        assert!(!is_dialog_open_signal(
+            OPTIONS_SIGNAL,
+            "https://ext/popup.html",
+            "https://ext/popup.html",
+        ));
+        assert!(OPTIONS_SCRIPT.contains(OPTIONS_SIGNAL));
+        assert!(!OPTIONS_SCRIPT.contains(FILE_CLICK_SIGNAL));
+        assert!(!OPTIONS_SCRIPT.contains(WEBAUTHN_SIGNAL));
     }
 
     #[test]
