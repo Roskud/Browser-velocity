@@ -15,9 +15,12 @@ $desktop = [Environment]::GetFolderPath("Desktop")
 $report = Join-Path $desktop ("velocity-options-test-" + $stamp + ".txt")
 $script:lines = New-Object System.Collections.Generic.List[string]
 
-# SHA-256 of velocity.exe in the CI artifact for commit f25ee5b
-# (run 46712544940, artifact velocity-browser-windows-x64).
-$ciHash = "bedf2cd678e412dde32d9c3feb4d82b286e7bb09e23f3d67752b71bd74bea022"
+# SHA-256 of velocity.exe in the CI artifacts (velocity-browser-windows-x64):
+# commit f25ee5b (run 46712544940) and commit bc9eae6 (run 46738365091).
+$ciHashes = @{
+    "bedf2cd678e412dde32d9c3feb4d82b286e7bb09e23f3d67752b71bd74bea022" = "f25ee5b"
+    "320e1487b5bd8c77b803b39c44138d568be8bbc9e2a74f6f62fed5ab646ef017" = "bc9eae6"
+}
 
 function Say([string]$text) {
     $script:lines.Add($text)
@@ -37,10 +40,10 @@ function Describe-Exe([string]$path) {
     Say (Clean ("  path: " + $path))
     Say ("  file version: " + $item.VersionInfo.FileVersion + ", size: " + $item.Length + " bytes, modified: " + $item.LastWriteTime)
     Say ("  sha256: " + $hash)
-    if ($hash -eq $ciHash) {
-        Say "  result: SAME as the CI build of commit f25ee5b (has the options-page fix)"
+    if ($ciHashes.ContainsKey($hash)) {
+        Say ("  result: SAME as the CI build of commit " + $ciHashes[$hash])
     } else {
-        Say "  result: DIFFERENT from the CI build of commit f25ee5b (older or other build)"
+        Say "  result: NOT one of the CI builds (f25ee5b, bc9eae6); an older or other build"
     }
 }
 
