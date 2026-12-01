@@ -1,5 +1,5 @@
 // velocity://settings
-import { call, on, send } from "../lib/bridge.js";
+import { call, on, send, MAX_MESSAGE_BYTES } from "../lib/bridge.js";
 import { debounce, h, icon, mount } from "../lib/dom.js";
 import { t, has, lang } from "../lib/i18n.js";
 import { VOT } from "../lib/recommended.js";
@@ -798,7 +798,338 @@ function importView() {
       h("p.section-note", { text: t("set.import.where") }),
       h("p.section-note", { text: t("set.import.file_hint") })
     ),
+    passwordImportSection(),
   ];
+}
+
+// ---- Saved passwords -----------------------------------------------------------
+//
+// The passwords the browser keeps, from an export of another browser: a card
+// on the import page takes a CSV file, and the privacy page lists what is kept
+// - searched, revealed one at a time (hidden again after a while), copied,
+// deleted. A password is shown or copied here and nowhere else: it is never
+// sent to a site or filled into a form.
+
+/** Entries drawn at most; a longer list is narrowed by the search. */
+const PASSWORD_LIST_LIMIT = 200;
+/** How long a revealed password stays on the screen. */
+const PASSWORD_SHOWN_MS = 10_000;
+/** Data rows the host reads from one export; the rest are counted, not read. */
+const PASSWORD_ROWS_LIMIT = 20_000;
+/** Skipped rows listed in the report of an import; the rest are counted. */
+const PASSWORD_SKIPS_LISTED = 5;
+
+/** What the privacy page knows of the saved passwords. */
+const savedPasswords = {
+  /** `{id, site, username, created_ms}` for each, never the password; null until read. */
+  list: null,
+  /** Whether they survive a restart, as the host's vault says: true, false, or null until it has said. */
+  persistent: null,
+  /** The first read has been asked for (it is not asked again by itself). */
+  requested: false,
+  failure: null,
+  query: "",
+  /** The passwords on the screen now: id -> { password, timer }. */
+  revealed: new Map(),
+};
+
+const passwordFile = {
+  /** The export chosen on the import page, or null. */
+  file: null,
+  running: false,
+  /** What the host answered to the last import, or why it failed. */
+  report: null,
+  failure: null,
+};
+
+// The file input and the search box are made once and kept: a redraw moves
+// them rather than making new ones, so what was chosen or typed stays (a file
+// input cannot be given its file back).
+const passwordFileInput = h("input", {
+  type: "file",
+  accept: ".csv,text/csv",
+  attrs: { "aria-label": t("set.passwords.import.file"), "data-action": "passwords-file" },
+  onchange: () => {
+    passwordFile.file = passwordFileInput.files && passwordFileInput.files[0] ? passwordFileInput.files[0] : null;
+    passwordFile.report = null;
+    passwordFile.failure = null;
+    render();
+  },
+});
+
+const passwordSearch = h("input.input", {
+  type: "search",
+  spellcheck: false,
+  placeholder: t("set.passwords.search"),
+  attrs: { "aria-label": t("set.passwords.search"), "data-action": "passwords-search" },
+  oninput: () => {
+    savedPasswords.query = passwordSearch.value;
+    drawSavedPasswords();
+  },
+});
+
+const savedPasswordList = h("ul.saved-password-list");
+const savedPasswordNote = h("p.saved-password-note");
+
+/** Forgets a revealed password: its timer stops and the text goes from the page. */
+function forgetPassword(id) {
+  const shown = savedPasswords.revealed.get(id);
+  if (!shown) return;
+  clearTimeout(shown.timer);
+  savedPasswords.revealed.delete(id);
+}
+
+function forgetAllPasswords() {
+  for (const id of [...savedPasswords.revealed.keys()]) forgetPassword(id);
+}
+
+/** Reads the list of saved passwords from the host. */
+async function loadSavedPasswords() {
+  try {
+    const answer = await call("passwords.list");
+    savedPasswords.list = (answer && answer.passwords) || [];
+    const persistent = answer && answer.persistent;
+    savedPasswords.persistent = typeof persistent === "boolean" ? persistent : null;
+    savedPasswords.failure = null;
+  } catch (error) {
+    savedPasswords.failure = error;
+  }
+  render();
+}
+
+/** Draws the entries that match the search, the first few of them. */
+function drawSavedPasswords() {
+  const all = savedPasswords.list || [];
+  const words = savedPasswords.query.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
+  const matches = all.filter((entry) => {
+    const text = `${entry.site} ${entry.username}`.toLocaleLowerCase();
+    return words.every((word) => text.includes(word));
+  });
+  // Keep the keyboard focus on the same button of the same entry.
+  const focused = document.activeElement;
+  const spot = focused && savedPasswordList.contains(focused) ? { id: focused.dataset.id, action: focused.dataset.action } : null;
+  mount(savedPasswordList, matches.slice(0, PASSWORD_LIST_LIMIT).map(passwordItem));
+  if (spot) {
+    const again = [...savedPasswordList.querySelectorAll("button")].find(
+      (node) => node.dataset.id === spot.id && node.dataset.action === spot.action
+    );
+    if (again) again.focus({ preventScroll: true });
+  }
+  let note = "";
+  if (!all.length) note = t("set.passwords.empty");
+  else if (!matches.length) note = t("set.passwords.not_found");
+  else if (matches.length > PASSWORD_LIST_LIMIT) note = t("set.passwords.shown", { n: PASSWORD_LIST_LIMIT, total: matches.length });
+  savedPasswordNote.textContent = note;
+  savedPasswordNote.classList.toggle("hidden", !note);
+}
+
+/** One saved password: its site and user name, what is shown, and the actions. */
+function passwordItem(entry) {
+  const shown = savedPasswords.revealed.get(entry.id);
+  return h(
+    "li.saved-password",
+    h("div.saved-password-text", h("div.saved-password-site", { text: entry.site }), h("div.saved-password-user", { text: entry.username || "—" })),
+    h(
+      "div.saved-password-value",
+      shown ? h("code.mono", { text: shown.password }) : h("span.muted", { text: "••••••••" })
+    ),
+    h(
+      "div.saved-password-actions",
+      h("button.btn.small", {
+        text: shown ? t("set.passwords.hide") : t("set.passwords.show"),
+        dataset: { id: entry.id, action: "show" },
+        onclick: () => togglePassword(entry),
+      }),
+      h("button.btn.small", {
+        text: t("common.copy"),
+        dataset: { id: entry.id, action: "copy" },
+        onclick: () => copyPassword(entry),
+      }),
+      h("button.btn.small", {
+        text: t("common.delete"),
+        dataset: { id: entry.id, action: "delete" },
+        onclick: () => deletePassword(entry),
+      })
+    )
+  );
+}
+
+async function togglePassword(entry) {
+  if (savedPasswords.revealed.has(entry.id)) {
+    forgetPassword(entry.id);
+    drawSavedPasswords();
+    return;
+  }
+  try {
+    const answer = await call("passwords.reveal", { id: entry.id });
+    forgetPassword(entry.id);
+    const timer = setTimeout(() => {
+      forgetPassword(entry.id);
+      drawSavedPasswords();
+    }, PASSWORD_SHOWN_MS);
+    savedPasswords.revealed.set(entry.id, { password: answer.password, timer });
+    drawSavedPasswords();
+  } catch (error) {
+    showError(error);
+  }
+}
+
+/** Copies the password to the clipboard; it does not appear on the page. */
+async function copyPassword(entry) {
+  let answer;
+  try {
+    answer = await call("passwords.reveal", { id: entry.id });
+  } catch (error) {
+    showError(error);
+    return;
+  }
+  try {
+    await navigator.clipboard.writeText(answer.password);
+  } catch {
+    showError({ code: "clipboard_failed" });
+    return;
+  }
+  toast(t("common.copied"), "ok");
+}
+
+async function deletePassword(entry) {
+  try {
+    const answer = await call("passwords.delete", { id: entry.id });
+    forgetPassword(entry.id);
+    // Nothing was removed: the entry was gone already, so say so and read the list again.
+    if (!answer || !answer.deleted) {
+      showError({ code: "not_found" });
+    } else {
+      toast(t("set.passwords.deleted"), "ok");
+    }
+    await loadSavedPasswords();
+  } catch (error) {
+    showError(error);
+  }
+}
+
+async function clearSavedPasswords() {
+  const ok = await confirmDialog({
+    title: t("set.passwords.clear.title"),
+    text: t("set.passwords.clear.confirm"),
+    confirmLabel: t("common.delete"),
+    danger: true,
+  });
+  if (!ok) return;
+  try {
+    const answer = await call("passwords.clear");
+    forgetAllPasswords();
+    toast(t("set.passwords.cleared", { n: answer.removed }), "ok");
+  } catch (error) {
+    showError(error);
+  }
+  await loadSavedPasswords();
+}
+
+/** The card of the privacy page: the count, the search, the list. */
+function savedPasswordsSection() {
+  if (!savedPasswords.requested) {
+    savedPasswords.requested = true;
+    setTimeout(loadSavedPasswords, 0);
+  }
+  const count = savedPasswords.list ? savedPasswords.list.length : null;
+  const loaded = count !== null;
+  if (loaded) drawSavedPasswords();
+  const failure = savedPasswords.failure;
+  // The encryption is claimed only where the vault keeps the passwords across restarts.
+  const persistent = savedPasswords.persistent;
+  return section(
+    t("set.passwords.title"),
+    persistent === false ? notice("warn", t("set.passwords.session_only")) : null,
+    failure ? notice("danger", errorText(failure), h("button.btn", { text: t("set.import.retry"), onclick: loadSavedPasswords })) : null,
+    h(
+      "div.group",
+      row(
+        loaded ? t("set.passwords.count", { n: count }) : failure ? "—" : t("common.loading"),
+        persistent === true ? t("set.passwords.note") : "",
+        h("button.btn.danger", {
+          text: t("set.passwords.clear"),
+          attrs: { "data-action": "passwords-clear" },
+          disabled: !count,
+          onclick: clearSavedPasswords,
+        })
+      ),
+      loaded && count > 0 ? h("div.saved-passwords-tools", passwordSearch) : null,
+      loaded && count > 0 ? savedPasswordList : null,
+      loaded ? savedPasswordNote : null
+    )
+  );
+}
+
+/** Why an import failed, in words. */
+function importFailureText(error) {
+  if (error && error.code === "too_large") return t("set.passwords.import.too_large");
+  if (error && error.code === "no_header") return t("set.passwords.import.no_header");
+  if (error && error.code === "read_failed") return t("error.read_failed");
+  return errorText(error);
+}
+
+/** What an import did: the counts, the first skipped rows and why, what was not read. */
+function passwordReport(report) {
+  const skipped = report.skipped || [];
+  const lines = [h("b", { text: t("set.passwords.import.done", { n: report.imported, known: report.duplicates, skipped: skipped.length }) })];
+  for (const skip of skipped.slice(0, PASSWORD_SKIPS_LISTED)) {
+    lines.push(h("div", { text: t(`set.passwords.import.skip.${skip.reason}`, { line: skip.line }) }));
+  }
+  if (skipped.length > PASSWORD_SKIPS_LISTED) {
+    lines.push(h("div", { text: t("set.passwords.import.more", { n: skipped.length - PASSWORD_SKIPS_LISTED }) }));
+  }
+  if (report.not_read > 0) {
+    lines.push(h("div", { text: t("set.passwords.import.not_read", { n: report.not_read, limit: PASSWORD_ROWS_LIMIT }) }));
+  }
+  return h("div.import-report", lines);
+}
+
+/** Reads the chosen export and hands it to the host, which stores what it can. */
+async function importPasswords() {
+  const file = passwordFile.file;
+  if (!file || passwordFile.running) return;
+  passwordFile.running = true;
+  passwordFile.report = null;
+  passwordFile.failure = null;
+  render();
+  let text = null;
+  try {
+    text = await file.text();
+  } catch {
+    // The browser could not read the file: it was moved, or another program holds it.
+    passwordFile.failure = { code: "read_failed" };
+  }
+  if (text !== null) {
+    try {
+      passwordFile.report = await call("passwords.import", { text });
+    } catch (error) {
+      passwordFile.failure = error;
+    }
+  }
+  passwordFile.running = false;
+  await loadSavedPasswords();
+}
+
+/** The card of the import page: a CSV file of passwords, and what came of it. */
+function passwordImportSection() {
+  const file = passwordFile.file;
+  // A file over what one message can carry is not read at all.
+  const tooLarge = !!file && file.size > MAX_MESSAGE_BYTES;
+  const run = h("button.btn.primary", {
+    attrs: { "data-action": "passwords-import" },
+    disabled: !file || tooLarge || passwordFile.running,
+    text: passwordFile.running ? t("set.passwords.import.running") : t("set.passwords.import.run"),
+    onclick: importPasswords,
+  });
+  return section(
+    t("set.passwords.import.title"),
+    h("p.section-note", { text: t("set.passwords.import.note") }),
+    tooLarge ? notice("warn", t("set.passwords.import.too_large")) : null,
+    h("div.import-actions", passwordFileInput, run, passwordFile.running ? h("span.spinner") : null),
+    passwordFile.failure ? notice("danger", importFailureText(passwordFile.failure)) : null,
+    passwordFile.report ? passwordReport(passwordFile.report) : null
+  );
 }
 
 // ---- Search engine -------------------------------------------------------------
@@ -1520,6 +1851,7 @@ const views = {
         t("set.forms"),
         h("div.group", row(t("set.passwords"), t("set.passwords.desc"), bool("password_autosave")), row(t("set.autofill"), "", bool("general_autofill")))
       ),
+      savedPasswordsSection(),
       section(
         t("set.clear"),
         h(

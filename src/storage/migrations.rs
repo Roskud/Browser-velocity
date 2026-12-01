@@ -300,6 +300,24 @@ UPDATE history_urls SET search_text = replace(search_text, 'ё', 'е') WHERE ins
 UPDATE bookmarks SET search_text = replace(search_text, 'ё', 'е') WHERE instr(search_text, 'ё') > 0;
 "#,
     },
+    Migration {
+        version: 7,
+        name: "saved passwords",
+        // Passwords imported from a browser's export. The site is kept as
+        // scheme://host[:port]; the password only as the OS vault returned
+        // it (DPAPI on Windows), never in plaintext.
+        sql: r#"
+CREATE TABLE saved_passwords (
+    id         INTEGER PRIMARY KEY,
+    site       TEXT NOT NULL,
+    username   TEXT NOT NULL,
+    -- Password protected by the OS vault. Never plaintext.
+    secret     BLOB NOT NULL,
+    created_ms INTEGER NOT NULL,
+    UNIQUE (site, username)
+);
+"#,
+    },
 ];
 
 /// Schema of the installation-wide database (`global.db`).

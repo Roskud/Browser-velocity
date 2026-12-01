@@ -69,6 +69,9 @@ impl fmt::Display for Secret {
 pub trait SecretVault: Send + Sync {
     fn protect(&self, secret: &Secret) -> Result<Vec<u8>, VaultError>;
     fn unprotect(&self, blob: &[u8]) -> Result<Secret, VaultError>;
+    /// Releases the secret a blob stands for, once the blob is deleted. Only
+    /// a vault that keeps secrets in memory has anything to release.
+    fn forget(&self, _blob: &[u8]) {}
     /// Human-readable description for the security page.
     fn description(&self) -> &'static str;
     /// Do protected blobs survive a restart?
@@ -127,6 +130,20 @@ impl MemoryVault {
             secrets: Mutex::new(HashMap::new()),
         }
     }
+
+    /// The handle a blob of this run stands for. Garbage, a DPAPI blob on a
+    /// non-Windows build, or a blob of another run is an error.
+    fn handle_of(&self, blob: &[u8]) -> Result<u64, VaultError> {
+        if blob.len() != 20 || &blob[..4] != MEMORY_MAGIC {
+            return Err(VaultError::Unavailable);
+        }
+        let run_id = u64::from_le_bytes(blob[4..12].try_into().map_err(|_| VaultError::Corrupt)?);
+        let handle = u64::from_le_bytes(blob[12..20].try_into().map_err(|_| VaultError::Corrupt)?);
+        if run_id != self.run_id {
+            return Err(VaultError::Unavailable);
+        }
+        Ok(handle)
+    }
 }
 
 impl Default for MemoryVault {
@@ -152,21 +169,23 @@ impl SecretVault for MemoryVault {
     }
 
     fn unprotect(&self, blob: &[u8]) -> Result<Secret, VaultError> {
-        if blob.len() != 20 || &blob[..4] != MEMORY_MAGIC {
-            // A DPAPI blob on a non-Windows build, or garbage.
-            return Err(VaultError::Unavailable);
-        }
-        let run_id = u64::from_le_bytes(blob[4..12].try_into().map_err(|_| VaultError::Corrupt)?);
-        let handle = u64::from_le_bytes(blob[12..20].try_into().map_err(|_| VaultError::Corrupt)?);
-        if run_id != self.run_id {
-            return Err(VaultError::Unavailable);
-        }
+        let handle = self.handle_of(blob)?;
         self.secrets
             .lock()
             .map_err(|_| VaultError::Corrupt)?
             .get(&handle)
             .cloned()
             .ok_or(VaultError::Unavailable)
+    }
+
+    fn forget(&self, blob: &[u8]) {
+        let Ok(handle) = self.handle_of(blob) else {
+            return;
+        };
+        if let Ok(mut secrets) = self.secrets.lock() {
+            // Dropping the entry wipes its copy of the secret.
+            secrets.remove(&handle);
+        }
     }
 
     fn description(&self) -> &'static str {
@@ -390,6 +409,24 @@ mod tests {
         let mut tampered = blob.clone();
         tampered[15] ^= 0xff;
         assert_eq!(a.unprotect(&tampered), Err(VaultError::Unavailable));
+    }
+
+    #[test]
+    fn memory_vault_forget_releases_only_its_own_secret() {
+        let vault = MemoryVault::new();
+        let kept = vault.protect(&Secret::new("kept")).unwrap();
+        let gone = vault.protect(&Secret::new("gone")).unwrap();
+        vault.forget(&gone);
+        assert_eq!(vault.unprotect(&gone), Err(VaultError::Unavailable));
+        assert_eq!(vault.unprotect(&kept).unwrap().expose(), "kept");
+        // Forgetting what this vault does not hold changes nothing.
+        vault.forget(b"");
+        vault.forget(&[0u8; 20]);
+        let other = MemoryVault::new();
+        let theirs = other.protect(&Secret::new("theirs")).unwrap();
+        vault.forget(&theirs);
+        assert_eq!(other.unprotect(&theirs).unwrap().expose(), "theirs");
+        assert_eq!(vault.unprotect(&kept).unwrap().expose(), "kept");
     }
 
     #[test]

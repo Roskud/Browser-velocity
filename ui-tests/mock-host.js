@@ -308,6 +308,28 @@ const defaults = {
     tabs: 4,
     views: 3,
   },
+  // Saved passwords, as the host lists them: never the password itself.
+  "passwords.list": {
+    passwords: [
+      { id: 1, site: "https://forum.example:8443", username: "", created_ms: 1700000000000 },
+      { id: 2, site: "https://shop.example", username: "carol", created_ms: 1700000000000 },
+      { id: 3, site: "https://www.example.com", username: "alice", created_ms: 1700000000000 },
+    ],
+    persistent: true,
+  },
+  // What an import of a CSV export answers: counts, and the rows skipped with why.
+  "passwords.import": {
+    imported: 2,
+    duplicates: 1,
+    skipped: [
+      { line: 4, reason: "bad_address" },
+      { line: 9, reason: "empty_password" },
+    ],
+    not_read: 0,
+  },
+  "passwords.reveal": { password: "hunter2" },
+  "passwords.delete": { deleted: true },
+  "passwords.clear": { removed: 3 },
   "app.info": {
     name: "Velocity Browser", version: "0.1.0", engine: "Microsoft Edge WebView2 (Chromium)", engine_version: "157.0.4341.60",
     os: "Windows 11", os_build: 26100, profile: { id: "default", name: "Personal" }, data_dir: "C:\\Users\\me\\AppData\\Local\\Velocity Browser",

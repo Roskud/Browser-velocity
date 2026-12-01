@@ -205,6 +205,11 @@ const CAPABILITIES: &[(&str, &[Who])] = &[
         "downloads.",
         &[Who::Chrome, Who::Overlay, Who::Page(P::Downloads)],
     ),
+    // --- saved passwords -----------------------------------------------------
+    // The Settings page alone: it lists, imports, reveals one at a time, and
+    // deletes them. No other page, the browser's own UI and no web content
+    // reach them.
+    ("passwords.", &[Who::Page(P::Settings)]),
     // --- proxy ---------------------------------------------------------------
     (
         "proxy.state",
@@ -369,6 +374,9 @@ mod tests {
         "proxy.export",
         "proxy.state",
         "proxy.activate",
+        "passwords.list",
+        "passwords.import",
+        "passwords.reveal",
         "privacy.clear_data",
         "privacy.site_state",
         "perf.snapshot",
@@ -442,6 +450,8 @@ mod tests {
             "proxy.export",
             "profiles.delete",
             "settings.set",
+            "passwords.list",
+            "passwords.reveal",
         ] {
             assert!(!is_allowed(Principal::Chrome, command), "{command}");
         }
@@ -645,6 +655,11 @@ mod tests {
                     "settings.choose_download_dir",
                     "settings.default_browser",
                     "settings.make_default_browser",
+                    "passwords.list",
+                    "passwords.import",
+                    "passwords.reveal",
+                    "passwords.delete",
+                    "passwords.clear",
                 ],
                 &[
                     "proxy.add",
@@ -678,6 +693,8 @@ mod tests {
                     "proxy.list",
                     "nav.go",
                     "downloads.list",
+                    "passwords.list",
+                    "passwords.reveal",
                 ],
             ),
             (
@@ -716,6 +733,11 @@ mod tests {
                     "history.query",
                 ],
             ),
+            (
+                P::Privacy,
+                &["privacy.state", "page.init"],
+                &["passwords.list", "passwords.reveal", "passwords.import"],
+            ),
         ];
         for (page, allowed, denied) in cases {
             for command in *allowed {
@@ -750,6 +772,35 @@ mod tests {
             Principal::Page(P::NewTab),
         ] {
             assert!(!is_allowed(principal, command), "{principal:?}");
+        }
+    }
+
+    /// The saved passwords: the Settings page alone may list, import, reveal,
+    /// delete or clear them - no other page, the browser's UI, or web content.
+    #[test]
+    fn only_the_settings_page_reaches_the_saved_passwords() {
+        for command in [
+            "passwords.list",
+            "passwords.import",
+            "passwords.reveal",
+            "passwords.delete",
+            "passwords.clear",
+        ] {
+            assert!(
+                is_allowed(Principal::Page(P::Settings), command),
+                "{command}"
+            );
+            for principal in [Principal::Web, Principal::Chrome, Principal::Overlay] {
+                assert!(!is_allowed(principal, command), "{principal:?} {command}");
+            }
+            for page in InternalPage::ALL {
+                if page != P::Settings {
+                    assert!(
+                        !is_allowed(Principal::Page(page), command),
+                        "{page:?} {command}"
+                    );
+                }
+            }
         }
     }
 

@@ -342,3 +342,77 @@ mark.found {
 .btn:not(.primary):not(.danger):not(.ghost)[aria-disabled="true"]:active {
   background: var(--bg-2);
 }
+
+/* Saved passwords: the search and the list inside the card of the privacy
+ * page. An entry is its site and user name, what is shown, and three
+ * buttons; a narrow window puts the buttons under it. */
+.saved-passwords-tools {
+  padding: 10px 16px;
+  border-top: 1px solid var(--line);
+}
+.saved-passwords-tools .input {
+  width: 100%;
+}
+.saved-password-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.saved-password {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px 16px;
+  padding: 10px 16px;
+  border-top: 1px solid var(--line);
+}
+.saved-password-text,
+.saved-password-value {
+  min-width: 0;
+}
+.saved-password-site {
+  color: var(--text-1);
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+.saved-password-user {
+  margin-top: 2px;
+  color: var(--text-2);
+  font-size: var(--font-size-s);
+  overflow-wrap: anywhere;
+}
+.saved-password-value {
+  grid-column: 1;
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+.saved-password-value .mono {
+  color: var(--text-1);
+  user-select: all;
+}
+.saved-password-actions {
+  grid-column: 2;
+  grid-row: 1 / span 2;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+}
+.saved-password-note {
+  margin: 0;
+  padding: 10px 16px;
+  border-top: 1px solid var(--line);
+  color: var(--text-2);
+  font-size: var(--font-size-s);
+  line-height: 1.55;
+}
+@media (max-width: 760px) {
+  .saved-password {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .saved-password-actions {
+    grid-column: 1;
+    grid-row: auto;
+    justify-content: flex-start;
+  }
+}
