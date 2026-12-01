@@ -487,8 +487,13 @@ fn apply_extension_popup_settings(
     // SAFETY: plain property setters on a live WebView.
     unsafe {
         let settings = webview.webview().Settings()?;
-        // No message channel at all: nothing it says reaches the browser.
-        settings.SetIsWebMessageEnabled(false)?;
+        // The message channel stays open for this window's own page only: the
+        // host accepts a message only from the extension's own origin and
+        // only the two exact signals in extension_popup.rs (a native file
+        // dialog about to open, a passkey ceremony). Without the channel the
+        // page's hooks could not report either, and the window would close on
+        // the focus change of those dialogs.
+        settings.SetIsWebMessageEnabled(true)?;
         settings.SetIsStatusBarEnabled(false)?;
         if let Ok(s4) = settings.cast::<ICoreWebView2Settings4>() {
             // What the user chose for forms holds here as in tabs.
@@ -1807,6 +1812,9 @@ fn attach_downloads(
 
                 let state_sink = sink.clone();
                 let state_operations = operations.clone();
+                // The empty file claimed above for this name; the engine may
+                // write its data under another name if it found this one taken.
+                let claimed = path.clone();
                 operation.add_StateChanged(
                     &StateChangedEventHandler::create(Box::new(move |operation, _| {
                         let Some(operation) = operation else {
@@ -1851,11 +1859,18 @@ fn attach_downloads(
                                 == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED,
                             error: (!success).then(|| format!("interrupt_reason_{}", reason.0)),
                         }));
-                        // An unfinished download leaves no file behind: the
-                        // engine keeps the empty file of a cancelled download
-                        // in the folder, under the name it was given.
+                        // Our claimed name stays an empty file unless the
+                        // engine wrote there: remove it when the data went
+                        // elsewhere, and any partial file of a download that
+                        // did not finish. Never a file that holds data.
+                        let result = std::path::PathBuf::from(&result_path);
+                        if result != claimed
+                            && std::fs::metadata(&claimed).is_ok_and(|m| m.len() == 0)
+                        {
+                            let _ = std::fs::remove_file(&claimed);
+                        }
                         if !success && !result_path.is_empty() {
-                            let _ = std::fs::remove_file(&result_path);
+                            let _ = std::fs::remove_file(&result);
                         }
                         Ok(())
                     })),
