@@ -565,6 +565,24 @@ impl fmt::Debug for Verifier {
     }
 }
 
+impl Verifier {
+    /// `auth_key` seals the client hello's session id and HMAC-verifies the
+    /// server's proof certificate for as long as the connection lives - the
+    /// same HKDF-derived secret `Secrets`/`Script` already clear their own
+    /// copies of once a key exchange has wrapped or dropped them; this is
+    /// the one copy that lives for the connection's own lifetime instead,
+    /// so it is cleared here rather than right after deriving it.
+    fn clear_auth_key(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.auth_key);
+    }
+}
+
+impl Drop for Verifier {
+    fn drop(&mut self) {
+        self.clear_auth_key();
+    }
+}
+
 impl ServerCertVerifier for Verifier {
     fn verify_server_cert(
         &self,
@@ -823,6 +841,16 @@ mod tests {
         // Not secret, and not this method's business: untouched.
         assert_ne!(secrets.random, [0; 32]);
         assert_eq!(secrets.extension_order, [0x12, 0x34]);
+    }
+
+    #[test]
+    fn a_dropped_verifier_no_longer_holds_its_auth_key() {
+        let mut verifier = Verifier {
+            auth_key: [7; 32],
+            algorithms: provider().signature_verification_algorithms,
+        };
+        verifier.clear_auth_key();
+        assert_eq!(verifier.auth_key, [0; 32]);
     }
 
     #[test]
