@@ -1605,16 +1605,29 @@ fn a_torn_cookie_copy_is_retried_like_bookmarks_and_history() {
     // fixed only a little later, well inside the retry window, the same
     // race read_copy already absorbs for bookmarks and history.
     fs::write(&cookies_file, b"not a database at all").unwrap();
+    // The whole database is built beside it first and then put in place in
+    // one rename: a reader sees the torn file or the finished one, never a
+    // database still being written (which would read as valid but empty).
+    let staged = computer.chrome("Staged");
+    write_chromium_cookies(
+        &staged,
+        &[FixtureCookie::new(".example.org", "token", "value")],
+    )
+    .unwrap();
+    let staged_file = staged.join("Network").join("Cookies");
     let fixed = {
-        let chrome = chrome.clone();
+        let cookies_file = cookies_file.clone();
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(100));
-            fs::remove_file(chrome.join("Network").join("Cookies")).unwrap();
-            write_chromium_cookies(
-                &chrome,
-                &[FixtureCookie::new(".example.org", "token", "value")],
-            )
-            .unwrap();
+            // A rename can be refused while the reader holds the torn file
+            // open (Windows); it is simply tried again.
+            for _ in 0..400 {
+                if fs::rename(&staged_file, &cookies_file).is_ok() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            panic!("the finished cookie database could not be put in place");
         })
     };
     let source = computer.source("Chrome");
