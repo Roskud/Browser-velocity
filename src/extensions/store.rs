@@ -217,8 +217,25 @@ fn is_directory_name(name: &str) -> bool {
 }
 
 fn new_directory_name(version: &str) -> String {
+    directory_name_with_random(version, getrandom::fill)
+}
+
+/// `new_directory_name`'s own work, with the source of randomness passed in
+/// so a failure of it can be exercised without needing the real RNG to
+/// fail. On that failure the name must still not collide with one minted
+/// moments before: a process-wide counter steps in, since the timestamp
+/// alone repeats for as long as a millisecond lasts.
+fn directory_name_with_random(
+    version: &str,
+    random_fill: impl FnOnce(&mut [u8]) -> Result<(), getrandom::Error>,
+) -> String {
+    static FALLBACK_COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let mut random = [0u8; 4];
-    let _ = getrandom::fill(&mut random);
+    if random_fill(&mut random).is_err() {
+        random = FALLBACK_COUNTER
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .to_be_bytes();
+    }
     let random: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
     let version: String = version
         .chars()
@@ -1351,5 +1368,19 @@ mod tests {
         ];
         let wanted_now = [bare_wanted("present")];
         assert_eq!(files_missing_problems(&installed, &wanted_now).count(), 0);
+    }
+
+    #[test]
+    fn a_directory_name_still_differs_when_the_random_source_fails() {
+        // Two names minted back to back, in the same millisecond, with a
+        // random source that always fails - the one real circumstance a
+        // discarded getrandom result collapses into pure duplicates,
+        // since the timestamp component alone repeats for as long as the
+        // millisecond lasts.
+        let a = directory_name_with_random("1.2.3", |_| Err(getrandom::Error::UNSUPPORTED));
+        let b = directory_name_with_random("1.2.3", |_| Err(getrandom::Error::UNSUPPORTED));
+        assert_ne!(a, b);
+        assert!(is_directory_name(&a), "{a:?}");
+        assert!(is_directory_name(&b), "{b:?}");
     }
 }
