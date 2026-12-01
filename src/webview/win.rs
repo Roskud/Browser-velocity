@@ -1842,14 +1842,21 @@ fn attach_downloads(
                         let success = state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED;
                         let mut reason = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON::default();
                         let _ = operation.InterruptReason(&mut reason);
+                        let result_path = com_string(|v| operation.ResultFilePath(v));
                         state_sink.send(ViewEvent::Download(DownloadEvent::Finished {
                             key,
-                            path: success.then(|| com_string(|v| operation.ResultFilePath(v))),
+                            path: success.then(|| result_path.clone()),
                             success,
                             cancelled: reason
                                 == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED,
                             error: (!success).then(|| format!("interrupt_reason_{}", reason.0)),
                         }));
+                        // An unfinished download leaves no file behind: the
+                        // engine keeps the empty file of a cancelled download
+                        // in the folder, under the name it was given.
+                        if !success && !result_path.is_empty() {
+                            let _ = std::fs::remove_file(&result_path);
+                        }
                         Ok(())
                     })),
                     &mut inner_token,
