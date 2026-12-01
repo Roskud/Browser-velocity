@@ -902,6 +902,11 @@ impl BrowserWindow {
                     let context = open.context.clone();
                     self.close_extension_popup("it opened an options page", false);
                     crate::extensions::commands::open_options_tab(self, core, extension, &context);
+                } else {
+                    tracing::info!(
+                        user_gesture,
+                        "an options page was asked for in a popup without a user gesture; not opened"
+                    );
                 }
             }
             // A link to a site: a tab, next to the one it was opened over.

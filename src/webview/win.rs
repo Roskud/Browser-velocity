@@ -1929,10 +1929,19 @@ fn attach_new_window(webview: &WebView, sink: ViewSink) -> WinResult<()> {
                 // notice, or nothing. The engine's own window would be none of
                 // those, and it cannot show an address the browser does not serve.
                 args.SetHandled(true)?;
+                let url = com_string(|v| args.Uri(v));
+                let user_gesture = com_bool(|v| args.IsUserInitiated(v));
+                // Engine addresses are logged as they are (they name only an
+                // extension); web addresses are not written to the log.
+                if url.starts_with("edge://") || url.starts_with("chrome://") {
+                    tracing::info!(%url, user_gesture, "the engine asked for a new window");
+                } else {
+                    tracing::debug!(user_gesture, "a page asked for a new window");
+                }
                 sink.send(ViewEvent::NewWindow {
-                    url: com_string(|v| args.Uri(v)),
+                    url,
                     // Unreadable counts as "no gesture": the cautious side.
-                    user_gesture: com_bool(|v| args.IsUserInitiated(v)),
+                    user_gesture,
                 });
                 Ok(())
             })),

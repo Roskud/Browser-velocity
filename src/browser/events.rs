@@ -370,6 +370,11 @@ impl BrowserWindow {
                         .map(|tab| tab.context.clone())
                         .unwrap_or_else(|| crate::tabs::DEFAULT_CONTEXT.to_string());
                     crate::extensions::commands::open_options_tab(self, core, extension, &context);
+                } else {
+                    tracing::info!(
+                        user_gesture,
+                        "an options page was asked for in a tab without a user gesture; not opened"
+                    );
                 }
             }
             ViewEvent::NewWindow { url, user_gesture } => {
