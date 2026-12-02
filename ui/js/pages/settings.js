@@ -462,6 +462,7 @@ async function runImport() {
   migration.handed = null;
   migration.handFailure = null;
   migration.outcomeBrowser = source.browser;
+  migration.outcomeAppBound = !!source.cookies_app_bound;
   render();
   if (bookmarks || history || cookies || tabs) {
     try {
@@ -579,6 +580,14 @@ function importReport(report) {
     failed.push("extensions");
     lines.push(t("set.import.part_failed.extensions", { reason: failureText(migration.handFailure, browser) }));
   }
+  const needFileCookieHint =
+    !!migration.outcomeAppBound &&
+    cookies &&
+    !cookies.unsupported &&
+    (cookies.error === "migration_cookies_locked" || cookies.app_bound > 0 || cookies.imported === 0);
+  if (needFileCookieHint) {
+    lines.push(t("set.import.done.cookies_app_bound_hint"));
+  }
   return notice(
     failed.length ? "warn" : "ok",
     h(
@@ -587,9 +596,21 @@ function importReport(report) {
       lines.map((line) => h("div", { text: line })),
       h(
         "div.import-links",
-        marks && !marks.error ? h("button.linkish", { text: t("set.import.open_bookmarks"), onclick: (event) => openUrl("velocity://bookmarks", event) }) : null,
+        (marks && !marks.error) || (tabs && !tabs.error && tabs.imported > 0)
+          ? h("button.linkish", { text: t("set.import.open_bookmarks"), onclick: (event) => openUrl("velocity://bookmarks", event) })
+          : null,
         pages && !pages.error ? h("button.linkish", { text: t("set.import.open_history"), onclick: (event) => openUrl("velocity://history", event) }) : null,
-        migration.handed ? h("button.linkish", { text: t("set.import.ext.open"), onclick: (event) => openUrl("velocity://extensions", event) }) : null
+        migration.handed ? h("button.linkish", { text: t("set.import.ext.open"), onclick: (event) => openUrl("velocity://extensions", event) }) : null,
+        needFileCookieHint
+          ? h("button.btn.ghost.small", {
+              attrs: { "data-action": "goto-cookies-file" },
+              text: t("set.import.goto_cookies_file"),
+              onclick: () => {
+                cookieFileInput.scrollIntoView({ behavior: "smooth", block: "center" });
+                cookieFileInput.focus({ preventScroll: true });
+              },
+            })
+          : null
       )
     )
   );
@@ -866,6 +887,64 @@ function cookieFileReport(report) {
   return h(appeared ? "div.import-report.report-enter" : "div.import-report", lines);
 }
 
+const MAX_COOKIE_FILE_BYTES = 16 * 1024 * 1024;
+// Keep each JSON IPC payload comfortably below the 2 MiB message envelope.
+const COOKIE_CHUNK_BYTES = Math.floor(MAX_MESSAGE_BYTES * 0.7);
+const utf8Bytes = (text) => new Blob([text]).size;
+
+function splitCookieChunks(text) {
+  const clean = text.replace(/^\uFEFF/, "");
+  if (utf8Bytes(clean) <= COOKIE_CHUNK_BYTES) return [text];
+  const trimmed = clean.trim();
+  if (trimmed.startsWith("[") || trimmed.startsWith("{")) {
+    let parsed;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      throw { code: "migration_cookies_file_malformed" };
+    }
+    const items = Array.isArray(parsed) ? parsed : parsed && Array.isArray(parsed.cookies) ? parsed.cookies : null;
+    if (!items) throw { code: "migration_cookies_file_malformed" };
+    if (items.length === 0) return ["[]"];
+    const chunks = [];
+    let batch = [];
+    let batchBytes = 2;
+    for (const item of items) {
+      const encoded = JSON.stringify(item);
+      const itemBytes = utf8Bytes(encoded);
+      if (itemBytes + 2 > MAX_MESSAGE_BYTES - 1024) throw { code: "too_large" };
+      if (batch.length > 0 && batchBytes + 1 + itemBytes > COOKIE_CHUNK_BYTES) {
+        chunks.push(`[${batch.join(",")}]`);
+        batch = [];
+        batchBytes = 2;
+      }
+      batch.push(encoded);
+      batchBytes += (batch.length > 1 ? 1 : 0) + itemBytes;
+    }
+    if (batch.length > 0) chunks.push(`[${batch.join(",")}]`);
+    return chunks;
+  }
+  const chunks = [];
+  let lines = [];
+  let bytes = 0;
+  for (const line of clean.split(/\r?\n/)) {
+    const trimmedLine = line.trim();
+    if (!trimmedLine || (trimmedLine.startsWith("#") && !trimmedLine.startsWith("#HttpOnly_"))) continue;
+    const lineBytes = utf8Bytes(line) + 1;
+    if (lineBytes > MAX_MESSAGE_BYTES - 1024) throw { code: "too_large" };
+    if (lines.length > 0 && bytes + lineBytes > COOKIE_CHUNK_BYTES) {
+      chunks.push(`# Netscape HTTP Cookie File\n${lines.join("\n")}\n`);
+      lines = [];
+      bytes = 0;
+    }
+    lines.push(line);
+    bytes += lineBytes;
+  }
+  if (lines.length > 0) chunks.push(`# Netscape HTTP Cookie File\n${lines.join("\n")}\n`);
+  if (!chunks.length) throw { code: "migration_cookies_file_malformed" };
+  return chunks;
+}
+
 async function importCookiesFromFile() {
   const file = cookieFile.file;
   if (!file || cookieFile.running || info.private) return;
@@ -880,10 +959,31 @@ async function importCookiesFromFile() {
     cookieFile.failure = { code: "read_failed" };
   }
   if (text !== null) {
+    let chunks = [];
     try {
-      cookieFile.report = await call("migration.import_cookies_file", { text });
+      chunks = splitCookieChunks(text);
+      text = null;
+      const total = { imported: 0, app_bound: 0, unreadable: 0, skipped: 0, truncated: false, error: null, unsupported: false };
+      for (let i = 0; i < chunks.length; i += 1) {
+        const part = await call("migration.import_cookies_file", { text: chunks[i] });
+        chunks[i] = "";
+        total.imported += part.imported || 0;
+        total.skipped += part.skipped || 0;
+        total.truncated = total.truncated || !!part.truncated;
+        if (part.unsupported) {
+          total.unsupported = true;
+          break;
+        }
+        if (part.error) {
+          total.error = part.error;
+          break;
+        }
+      }
+      cookieFile.report = total;
     } catch (error) {
       cookieFile.failure = error;
+    } finally {
+      chunks.length = 0;
     }
   }
   cookieFile.running = false;
@@ -892,7 +992,7 @@ async function importCookiesFromFile() {
 
 function cookieImportSection() {
   const file = cookieFile.file;
-  const tooLarge = !!file && file.size > MAX_MESSAGE_BYTES;
+  const tooLarge = !!file && file.size > MAX_COOKIE_FILE_BYTES;
   cookieFileInput.disabled = info.private || cookieFile.running;
   const run = h("button.btn.primary", {
     attrs: { "data-action": "cookies-import" },

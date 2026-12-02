@@ -174,8 +174,16 @@ fn parse_cookie_json(text: &str, now_unix_s: i64) -> Result<CookieSet, CookieFil
             _ => "/".to_string(),
         };
         if let Some(pk) = obj.get("partitionKey") {
-            let empty_obj = matches!(pk, Value::Object(m) if m.is_empty());
-            if !pk.is_null() && !empty_obj {
+            let partitioned = match pk {
+                Value::Null => false,
+                Value::String(s) => !s.is_empty(),
+                Value::Object(m) => m
+                    .get("topLevelSite")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty()),
+                _ => true,
+            };
+            if partitioned {
                 set.skipped += 1;
                 continue;
             }
@@ -187,7 +195,10 @@ fn parse_cookie_json(text: &str, now_unix_s: i64) -> Result<CookieSet, CookieFil
             match obj.get("expirationDate").or_else(|| obj.get("expires")) {
                 None | Some(Value::Null) => None,
                 Some(v) => {
-                    let Some(mut num) = v.as_f64() else {
+                    let parsed = v
+                        .as_f64()
+                        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()));
+                    let Some(mut num) = parsed else {
                         set.skipped += 1;
                         continue;
                     };
@@ -1001,6 +1012,15 @@ mod tests {
         assert_eq!(set.cookies[2].host, ".yandex.ru");
         assert_eq!(set.cookies[2].same_site, SameSite::None);
         assert_eq!(set.cookies[2].expires_unix_s, Some(future));
+
+        // MV3 partitionKey with null topLevelSite must not be treated as partitioned.
+        let mv3 = format!(
+            r#"[{{"domain":".yandex.ru","name":"yandexuid","value":"u1","partitionKey":{{"topLevelSite":null,"hasCrossSiteAncestor":false}},"expirationDate":"{future}"}}]"#
+        );
+        let mv3_set = parse_import_file(mv3.as_bytes(), NOW).unwrap();
+        assert_eq!(mv3_set.cookies.len(), 1);
+        assert_eq!(mv3_set.skipped, 0);
+        assert_eq!(mv3_set.cookies[0].expires_unix_s, Some(future));
     }
 
     #[test]

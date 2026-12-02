@@ -520,7 +520,7 @@ test("cookies from a JSON or Netscape file can be imported from its own card", a
   expect(errors).toEqual([]);
 });
 
-test("a cookie file over 2 MB or malformed or in a private window is handled cleanly", async ({ page }) => {
+test("a cookie file over 16 MB or malformed or in a private window is handled cleanly, and large JSON files chunk across messages", async ({ page }) => {
   const card = page.locator(".section", { has: page.locator("h2", { hasText: "Cookie (входы на сайты) из файла" }) });
   const errors = await open(page, {
     "migration.import_cookies_file": { __error: { code: "migration_cookies_file_malformed", message: "malformed" } },
@@ -528,9 +528,9 @@ test("a cookie file over 2 MB or malformed or in a private window is handled cle
   await page.locator('[data-action="cookies-file"]').setInputFiles({
     name: "big.json",
     mimeType: "application/json",
-    buffer: Buffer.alloc(2 * 1024 * 1024 + 1, "a"),
+    buffer: Buffer.alloc(16 * 1024 * 1024 + 1, "a"),
   });
-  await expect(card.locator(".notice.warn")).toContainText("Файл больше 2 МБ");
+  await expect(card.locator(".notice.warn")).toContainText("Файл больше 16 МБ");
   await expect(page.locator('[data-action="cookies-import"]')).toBeDisabled();
 
   await page.locator('[data-action="cookies-file"]').setInputFiles({
@@ -542,10 +542,40 @@ test("a cookie file over 2 MB or malformed or in a private window is handled cle
   await expect(card.locator(".notice.danger")).toContainText("Файл не распознан как JSON");
   expect(errors.filter((error) => !error.includes("migration.import_cookies_file"))).toEqual([]);
 
+  // Large pretty-printed JSON (> 1.4 MB) splits cleanly into multiple valid chunks.
+  await page.goto("about:blank");
+  const chunkErrors = await open(page, {
+    "migration.import_cookies_file": { imported: 250, app_bound: 0, unreadable: 0, skipped: 0, truncated: false, error: null, unsupported: false },
+  });
+  const bigEntry = { domain: ".yandex.ru", name: "k", value: "v".repeat(2000) };
+  const bigJson = JSON.stringify(Array.from({ length: 850 }, (_, idx) => ({ ...bigEntry, name: `k${idx}` })), null, 2);
+  await page.locator('[data-action="cookies-file"]').setInputFiles({
+    name: "cookies_all.json",
+    mimeType: "application/json",
+    buffer: Buffer.from(bigJson),
+  });
+  await page.locator('[data-action="cookies-import"]').click();
+  await expect.poll(() => count(page, "migration.import_cookies_file")).toBe(2);
+  await expect(card.locator(".import-report")).toContainText("Перенесено cookie: 500.");
+  expect(chunkErrors).toEqual([]);
+
   await page.goto("about:blank");
   const privErrors = await open(page, { "page.init": { ...defaults["page.init"], ui: { ...defaults["page.init"].ui, lang: "ru" }, private: true, section: "import" } });
   await expect(page.locator('[data-action="cookies-file"]')).toBeDisabled();
   await expect(page.locator('[data-action="cookies-import"]')).toBeDisabled();
   await expect(card.locator(".notice.warn")).toContainText("В приватном окне cookie не переносятся.");
   expect(privErrors).toEqual([]);
+});
+
+test("an app-bound browser report points directly to the file cookie importer", async ({ page }) => {
+  const report = clone(defaults["migration.run"]);
+  report.browser = "Microsoft Edge";
+  report.cookies = { imported: 0, app_bound: 0, unreadable: 0, skipped: 0, truncated: false, error: "migration_cookies_locked", unsupported: false };
+  const errors = await open(page, { "migration.run": report });
+  await page.locator('[data-action="import-run"]').click();
+  const btn = page.locator('[data-action="goto-cookies-file"]');
+  await expect(btn).toBeVisible();
+  await btn.click();
+  await expect(page.locator('[data-action="cookies-file"]')).toBeFocused();
+  expect(errors).toEqual([]);
 });
