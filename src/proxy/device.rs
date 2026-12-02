@@ -4,22 +4,27 @@
 //! they have counted. Such a server asks the client for a device identifier,
 //! the `x-hwid` header; without it the answer is a notice that the
 //! application does not support device control, and no keys. Velocity makes
-//! up its own identifier: 16 random bytes, written once to `device-id` in the
-//! data root and kept there. It is never taken from the hardware. It leaves
-//! this computer only in requests to the subscription server the user asked
-//! for, and only when that fetch is made with the device option.
+//! up its own identifier: 16 random bytes, written to `device-id` in the data
+//! root when it is first needed, and again only when that file is missing or
+//! damaged. It is never taken from the hardware. It leaves this computer only
+//! in requests to the subscription server the user asked for, and only when
+//! that fetch is made with the device option.
 
 use std::{
     fmt, fs,
     io::{self, Write},
     path::{Path, PathBuf},
     sync::{Mutex, PoisonError},
+    time::Duration,
 };
 
 /// The file in the data root that keeps the identifier.
 const FILE: &str = "device-id";
 /// The name the panel's list of devices shows for this application.
 const MODEL: &str = "Velocity";
+/// The age from which a temporary file is taken for the leftover of a crashed
+/// process. A call takes milliseconds, so no file in use is that old.
+const STALE: Duration = Duration::from_secs(60 * 60);
 
 /// What a subscription request says about the device.
 #[derive(Clone, PartialEq, Eq)]
@@ -93,8 +98,12 @@ pub fn identifier(root: &Path) -> io::Result<String> {
             {
                 use std::os::unix::fs::PermissionsExt;
                 // Best effort: the identifier is for this user alone, so its file is
-                // made owner-only even when it was made with looser permissions.
-                let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+                // made owner-only even when it was made with looser permissions. A
+                // symbolic link is left alone: setting its mode would change the file
+                // it points to.
+                if fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_file()) {
+                    let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+                }
             }
             return Ok(text.trim().to_string());
         }
@@ -153,11 +162,13 @@ impl Drop for Temporary {
 }
 
 /// Writes `text` to a new file `device-id.<process id>.tmp` in `root`, synced
-/// to disk, readable by its owner only on Unix. A file of that name left by an
-/// earlier crash is removed first (best effort): calls in this process are
-/// serialised, so no other call is using it. The returned guard removes the
-/// file when it is dropped.
+/// to disk, readable by its owner only on Unix. The leftovers of crashed
+/// processes in `root` are removed first (see `remove_stale_temporaries`), and
+/// so is a file of this name left by an earlier call (best effort): calls in
+/// this process are serialised, so no other call is using it. The returned
+/// guard removes the file when it is dropped.
 fn write_temporary(root: &Path, text: &str) -> io::Result<Temporary> {
+    remove_stale_temporaries(root);
     let temporary = Temporary {
         path: root.join(format!("{FILE}.{}.tmp", std::process::id())),
     };
@@ -166,8 +177,36 @@ fn write_temporary(root: &Path, text: &str) -> io::Result<Temporary> {
     Ok(temporary)
 }
 
+/// Removes the temporary files that crashed processes left in `root`: those
+/// named `device-id.<something>.tmp` and last written more than an hour ago.
+/// Best effort: every error is ignored.
+fn remove_stale_temporaries(root: &Path) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    let prefix = format!("{FILE}.");
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if !(name.starts_with(&prefix) && name.ends_with(".tmp")) {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|modified| modified.elapsed().is_ok_and(|age| age > STALE));
+        if stale {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// Writes `text` to a new file at `path`, synced to disk, readable by its owner
-/// only on Unix. It fails with `AlreadyExists` when `path` is taken.
+/// only on Unix. It fails with `AlreadyExists` when `path` is taken. When the
+/// write or the sync fails after this call made the file, the file is removed
+/// (best effort), so that no truncated text is left behind.
 fn write_new(path: &Path, text: &str) -> io::Result<()> {
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -177,8 +216,15 @@ fn write_new(path: &Path, text: &str) -> io::Result<()> {
         options.mode(0o600);
     }
     let mut file = options.open(path)?;
-    file.write_all(text.as_bytes())?;
-    file.sync_all()
+    let written = file
+        .write_all(text.as_bytes())
+        .and_then(|()| file.sync_all());
+    if written.is_err() {
+        // Closed first: Windows does not remove a file that is open.
+        drop(file);
+        let _ = fs::remove_file(path);
+    }
+    written
 }
 
 fn random_identifier() -> io::Result<String> {
@@ -332,6 +378,58 @@ mod tests {
             .filter(|name| name.to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    /// Leaves a file named `name` in `root`, last written `written_ago` ago.
+    fn leave_file(root: &Path, name: &str, written_ago: Duration) -> PathBuf {
+        let path = root.join(name);
+        std::fs::write(&path, "garbage left by a crash").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - written_ago)
+            .unwrap();
+        path
+    }
+
+    #[test]
+    fn a_stale_temporary_file_of_another_process_is_removed() {
+        let root = tempfile::tempdir().unwrap();
+        let two_hours = Duration::from_secs(2 * 60 * 60);
+        let stale = leave_file(root.path(), &format!("{FILE}.4000000.tmp"), two_hours);
+        let other = leave_file(root.path(), "notes.4000000.tmp", two_hours);
+        let id = identifier(root.path()).unwrap();
+        assert!(well_formed(&id), "the identifier is not well formed");
+        assert!(!stale.exists(), "the stale temporary file is kept");
+        assert!(other.exists(), "a file with another name is removed");
+    }
+
+    #[test]
+    fn a_recent_temporary_file_of_another_process_is_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let recent = leave_file(root.path(), &format!("{FILE}.4000001.tmp"), Duration::ZERO);
+        let id = identifier(root.path()).unwrap();
+        assert!(well_formed(&id), "the identifier is not well formed");
+        assert!(recent.exists(), "a temporary file in use is removed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symbolic_link_to_the_identifier_keeps_the_mode_of_its_target() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("elsewhere");
+        let kept = "0123456789abcdef0123456789abcdef";
+        std::fs::write(&target, kept).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        symlink(&target, root.path().join(FILE)).unwrap();
+        assert!(
+            identifier(root.path()).unwrap() == kept,
+            "the identifier changed"
+        );
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o644);
     }
 
     #[test]
