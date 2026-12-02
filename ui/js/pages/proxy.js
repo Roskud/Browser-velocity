@@ -698,12 +698,33 @@ async function keyDialog(initial) {
   // Keys fetched from a subscription address, and the address they are
   // from: what is added is then the fetched text, not the address.
   let fetched = null;
+  // Address whose status notice is currently owned by fetchKeys (pending,
+  // untrusted certificate prompt, or fetch error) so a concurrent or later
+  // preview refresh for that same address cannot overwrite it.
+  let fetchOwner = null;
+  let previewSeq = 0;
+  let fetchSeq = 0;
   let usable = 0;
   let addButton = null;
 
   const source = () => (fetched && fetched.address === text.value.trim() ? fetched.text : text.value);
+  const resetStaleFetch = (value) => {
+    let changed = false;
+    if (fetched && fetched.address !== value) {
+      fetched = null;
+      changed = true;
+    }
+    if (fetchOwner !== null && fetchOwner !== value) {
+      fetchOwner = null;
+      fetchSeq++;
+      changed = true;
+    }
+    if (changed) previewSeq++;
+  };
   const refresh = async () => {
     const value = text.value.trim();
+    resetStaleFetch(value);
+    const seq = ++previewSeq;
     if (!value) {
       mount(status, null);
       mount(preview, null);
@@ -713,7 +734,7 @@ async function keyDialog(initial) {
       try {
         result = await call("proxy.key_preview", { text: source(), allow_insecure: consent.checked });
       } catch (error) {
-        if (text.value.trim() !== value) return;
+        if (seq !== previewSeq || text.value.trim() !== value) return;
         // Not a fetch failure: the fetch (if any) already succeeded and
         // its own notice is still in status, untouched. This is reported
         // on its own, as the other two callers of refresh() already do,
@@ -722,31 +743,39 @@ async function keyDialog(initial) {
         if (addButton) addButton.disabled = usable === 0;
         return;
       }
-      if (text.value.trim() !== value) return;
+      if (seq !== previewSeq || text.value.trim() !== value) return;
       usable = result.usable;
       consentRow.classList.toggle("hidden", result.needs_consent === 0 && !consent.checked);
       deviceRow.classList.toggle("hidden", !result.subscription);
-      if (result.subscription && !(fetched && fetched.address === value)) {
-        mount(
-          status,
-          notice(
-            "info",
-            t("pm.key.subscription"),
-            h("button.btn.small.primary", { attrs: { "data-action": "fetch" }, onclick: () => fetchKeys(value) }, t("pm.key.fetch"))
-          )
-        );
+      const fetchedCurrent = Boolean(fetched && fetched.address === value);
+      const fetchOwnsStatus = fetchOwner === value;
+      if (result.subscription && !fetchedCurrent) {
+        if (!fetchOwnsStatus) {
+          mount(
+            status,
+            notice(
+              "info",
+              t("pm.key.subscription"),
+              h("button.btn.small.primary", { attrs: { "data-action": "fetch" }, onclick: () => fetchKeys(value) }, t("pm.key.fetch"))
+            )
+          );
+        }
         mount(preview, null);
       } else if (result.total === 0) {
-        mount(status, notice("warn", t("pm.key.none")));
+        if (!fetchOwnsStatus) mount(status, notice("warn", t("pm.key.none")));
         mount(preview, null);
       } else {
-        if (!(fetched && fetched.address === value)) mount(status, null);
+        if (!fetchedCurrent && !fetchOwnsStatus) mount(status, null);
         mount(preview, keyPreview(result));
       }
     }
     if (addButton) addButton.disabled = usable === 0;
   };
   const fetchKeys = async (address, trusted) => {
+    const seq = ++fetchSeq;
+    // Supersede any in-flight preview request before replacing status.
+    previewSeq++;
+    fetchOwner = address;
     mount(status, h("div.probe.pending", h("span.spinner"), h("span", { text: t("pm.key.fetching") })));
     try {
       const answer = await call("proxy.key_fetch", {
@@ -754,7 +783,7 @@ async function keyDialog(initial) {
         ...(trusted ? { trusted } : {}),
         device: device.checked,
       });
-      if (text.value.trim() !== address) return;
+      if (seq !== fetchSeq || text.value.trim() !== address) return;
       if (answer.untrusted) {
         // Not fetched: the user decides about exactly this certificate.
         mount(
@@ -776,11 +805,13 @@ async function keyDialog(initial) {
         );
         return;
       }
+      fetchOwner = null;
+      previewSeq++;
       fetched = { address, text: answer.text };
       mount(status, answer.unprotected ? notice("warn", t("pm.key.unprotected")) : notice("ok", t("pm.key.fetched")));
       await refresh();
     } catch (error) {
-      if (text.value.trim() !== address) return;
+      if (seq !== fetchSeq || text.value.trim() !== address) return;
       const known = `pm.key.fetch_error.${error && error.code}`;
       if (!has(known)) console.warn("key fetch failed:", (error && error.message) || String(error));
       // The panel's own notice about the device is shown as it wrote it.
@@ -799,7 +830,10 @@ async function keyDialog(initial) {
     }
   };
   const later = debounce(() => refresh().catch(showError), 250);
-  text.addEventListener("input", later);
+  text.addEventListener("input", () => {
+    resetStaleFetch(text.value.trim());
+    later();
+  });
   consent.addEventListener("change", () => refresh().catch(showError));
 
   const added = await dialog({

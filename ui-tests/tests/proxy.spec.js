@@ -539,6 +539,60 @@ test("a transient preview failure right after a successful fetch is not shown as
   expect(errors).toEqual([]);
 });
 
+test("a late preview refresh does not overwrite the untrusted certificate prompt", async ({ page }) => {
+  const address = "https://sub.example/untrusted-race";
+  const fingerprint = "AA:BB:CC:11:22:33";
+  const errors = await open(page, {
+    "proxy.key_preview": { subscription: true, total: 0, usable: 0, needs_consent: 0, keys: [] },
+    "proxy.key_fetch": { untrusted: { fingerprint } },
+  });
+  await page.getByRole("button", { name: "VPN key" }).click();
+  const dialog = page.locator(".dialog");
+  await dialog.locator("textarea").fill(address);
+  await expect(dialog.locator('[data-action="fetch"]')).toBeVisible();
+
+  // Hold the next preview response so it resolves only after fetchKeys has
+  // already mounted the untrusted certificate fingerprint.
+  await page.evaluate(() => {
+    const orig = window.ipc.postMessage;
+    window.__heldPreviews = [];
+    let holdNext = true;
+    window.ipc.postMessage = (text) => {
+      const msg = JSON.parse(text);
+      if (msg.cmd === "proxy.key_preview" && holdNext) {
+        holdNext = false;
+        window.__mock.token = msg.t;
+        window.__mock.calls.push({ cmd: msg.cmd, args: msg.args });
+        window.__heldPreviews.push(() => {
+          const receive = window["__vb_" + msg.t];
+          receive({ id: msg.id, ok: true, data: window.__mock.fixtures["proxy.key_preview"] });
+        });
+        return;
+      }
+      orig(text);
+    };
+  });
+
+  // Trimming preserves the address while queueing an overlapping preview refresh.
+  await dialog.locator("textarea").fill(`${address} `);
+  await expect.poll(() => page.evaluate(() => window.__heldPreviews.length)).toBe(1);
+
+  await dialog.locator('[data-action="fetch"]').click();
+  await expect(dialog.locator(".fingerprint")).toHaveText(fingerprint);
+  await expect(dialog.locator('[data-action="trust"]')).toBeVisible();
+
+  // Resolving the stale preview and triggering another same-address refresh
+  // must keep the certificate prompt intact.
+  await page.evaluate(() => {
+    for (const finish of window.__heldPreviews) finish();
+  });
+  await dialog.locator("textarea").fill(address);
+  await page.waitForTimeout(350);
+  await expect(dialog.locator(".fingerprint")).toHaveText(fingerprint);
+  await expect(dialog.locator('[data-action="trust"]')).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
 test("a failed fetch says why and adds nothing", async ({ page }) => {
   await open(page, {
     "proxy.key_preview": { subscription: true, total: 0, usable: 0, needs_consent: 0, keys: [] },
