@@ -318,6 +318,17 @@ CREATE TABLE saved_passwords (
 );
 "#,
     },
+    Migration {
+        version: 8,
+        name: "hidden new-tab sites",
+        // Removing a tile from the New Tab page hides only that host on the
+        // New Tab page; it must never delete browsing history for the site.
+        sql: r#"
+CREATE TABLE newtab_hidden_sites (
+    host TEXT PRIMARY KEY
+) WITHOUT ROWID;
+"#,
+    },
 ];
 
 /// Schema of the installation-wide database (`global.db`).

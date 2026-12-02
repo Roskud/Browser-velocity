@@ -157,16 +157,14 @@ pub fn handle(
         }
         "tabs.close_others" => {
             let tab: TabArg = parse!(raw);
-            for id in win.strip.others(tab.id) {
-                win.close_tab(core, id);
-            }
+            let ids = win.strip.others(tab.id);
+            win.close_tabs(core, &ids);
             done()
         }
         "tabs.close_right" => {
             let tab: TabArg = parse!(raw);
-            for id in win.strip.right_of(tab.id) {
-                win.close_tab(core, id);
-            }
+            let ids = win.strip.right_of(tab.id);
+            win.close_tabs(core, &ids);
             done()
         }
         "tabs.discard" => {

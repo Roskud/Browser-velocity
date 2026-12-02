@@ -429,6 +429,7 @@ pub fn top_sites(conn: &Connection, limit: u32) -> Result<Vec<HistoryUrl>> {
                       SUM(visit_count + typed_count * 2) AS weight
                FROM history_urls
                WHERE host != ''
+                 AND NOT EXISTS (SELECT 1 FROM newtab_hidden_sites h WHERE h.host = history_urls.host)
                GROUP BY host
                ORDER BY weight DESC, recent DESC
                LIMIT ?1) g
@@ -452,6 +453,19 @@ pub fn top_sites(conn: &Connection, limit: u32) -> Result<Vec<HistoryUrl>> {
     })?;
     rows.collect::<rusqlite::Result<Vec<_>>>()
         .map_err(Into::into)
+}
+
+/// Hides a site from the New Tab page's top sites without deleting its
+/// browsing history.
+pub fn hide_top_site(conn: &Connection, host: &str) -> Result<()> {
+    if host.is_empty() {
+        return Ok(());
+    }
+    conn.execute(
+        "INSERT OR IGNORE INTO newtab_hidden_sites (host) VALUES (?1)",
+        [host],
+    )?;
+    Ok(())
 }
 
 /// Deletes the visits that `removed` selects (a condition on
@@ -530,6 +544,7 @@ pub fn clear(conn: &mut Connection) -> Result<()> {
     let tx = conn.transaction()?;
     tx.execute("DELETE FROM history_visits", [])?;
     tx.execute("DELETE FROM history_urls", [])?;
+    tx.execute("DELETE FROM newtab_hidden_sites", [])?;
     tx.execute("DELETE FROM closed_tabs", [])?;
     tx.execute("DELETE FROM sessions WHERE kind = 'previous'", [])?;
     let kept = bookmarked_hosts(&tx)?;
@@ -890,6 +905,29 @@ mod tests {
         assert_eq!(top[0].url, "https://a.example/home");
         assert_eq!(top[0].visit_count, 6);
         assert_eq!(top[1].host, "b.example");
+    }
+
+    #[test]
+    fn hide_top_site_hides_tile_without_deleting_history() {
+        let mut conn = conn();
+        record_visit(&conn, "https://a.example/page", "A", 100, Transition::Typed).unwrap();
+        record_visit(&conn, "https://b.example/", "B", 200, Transition::Link).unwrap();
+        hide_top_site(&conn, "a.example").unwrap();
+
+        let top = top_sites(&conn, 8).unwrap();
+        assert_eq!(top.len(), 1);
+        assert_eq!(top[0].host, "b.example");
+        // All visits and autocomplete data for the hidden site stay in history.
+        let kept = find_url(&conn, "https://a.example/page").unwrap();
+        assert!(kept.is_some());
+        assert_eq!(counts(&conn).unwrap(), (2, 2));
+
+        // Clearing all history forgets the hidden list too so revisiting can surface it again.
+        clear(&mut conn).unwrap();
+        record_visit(&conn, "https://a.example/page", "A", 300, Transition::Link).unwrap();
+        let top_after_clear = top_sites(&conn, 8).unwrap();
+        assert_eq!(top_after_clear.len(), 1);
+        assert_eq!(top_after_clear[0].host, "a.example");
     }
 
     #[test]

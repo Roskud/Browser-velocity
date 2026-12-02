@@ -323,8 +323,7 @@ pub fn handle(
             }
             let site: Site = parse!(raw);
             db(core, responder, move |conn| {
-                conn.execute("DELETE FROM history_urls WHERE host = ?1", [&site.host])
-                    .map_err(crate::storage::Error::from)?;
+                history::hide_top_site(conn, &site.host)?;
                 Ok(Value::Null)
             })
         }

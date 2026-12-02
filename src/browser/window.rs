@@ -782,6 +782,7 @@ impl BrowserWindow {
         let context_name = tab.context.clone();
         let display_url = tab.url.clone();
         let zoom = tab.zoom;
+        let muted = tab.muted;
         if let Err(err) = core.ensure_context(&context_name) {
             tracing::error!(%err, context = %context_name, "cannot create network context");
             return false;
@@ -821,7 +822,7 @@ impl BrowserWindow {
                     .record_prepared_view_used(started.elapsed().as_secs_f64() * 1000.0);
                 core.spare_wanted = true;
                 tracing::debug!("spare view taken by a tab");
-                self.install_view(id, view, zoom, &display_url);
+                self.install_view(id, view, zoom, muted, &display_url);
                 return true;
             }
         }
@@ -848,7 +849,7 @@ impl BrowserWindow {
             Ok(view) => {
                 core.metrics.record_webview_creation(elapsed_ms);
                 core.filter_work = true;
-                self.install_view(id, view, zoom, &display_url);
+                self.install_view(id, view, zoom, muted, &display_url);
                 true
             }
             Err(err) => {
@@ -863,9 +864,19 @@ impl BrowserWindow {
     }
 
     /// Makes `view` the WebView of tab `id`.
-    fn install_view(&mut self, id: TabId, view: ContentView, zoom: f64, display_url: &str) {
+    fn install_view(
+        &mut self,
+        id: TabId,
+        view: ContentView,
+        zoom: f64,
+        muted: bool,
+        display_url: &str,
+    ) {
         if (zoom - 1.0).abs() > 0.005 {
             view.zoom(zoom);
+        }
+        if muted {
+            let _ = view.set_muted(true);
         }
         self.view_tabs.insert(view.id, id);
         self.views.insert(id, view);
@@ -1270,21 +1281,47 @@ impl BrowserWindow {
 
     /// Closes a tab. Queues closing the window when it was the last one.
     pub fn close_tab(&mut self, core: &mut Core, id: TabId) {
-        let Some(outcome) = self.strip.close(id, now_ms()) else {
-            return;
-        };
-        if self.private {
-            // Private windows do not remember closed tabs.
-            self.strip.clear_closed();
+        self.close_tabs(core, &[id]);
+    }
+
+    /// Closes a sequence of tabs without waking intermediate neighbors that are
+    /// themselves being closed, then activates the final surviving tab once.
+    pub fn close_tabs(&mut self, core: &mut Core, ids: &[TabId]) {
+        let before_active = self.strip.active_id();
+        let mut closed_any = false;
+        let mut active_closed = false;
+        for &id in ids {
+            let Some(outcome) = self.strip.close(id, now_ms()) else {
+                continue;
+            };
+            closed_any = true;
+            if self.private {
+                // Private windows do not remember closed tabs.
+                self.strip.clear_closed();
+            }
+            self.remove_view(id);
+            self.popup_times.remove(&id);
+            self.page_tokens.remove(&id);
+            self.nav.remove(&id);
+            if before_active == Some(id) || outcome.activated.is_some() {
+                active_closed = true;
+            }
         }
-        self.remove_view(id);
-        self.popup_times.remove(&id);
-        self.page_tokens.remove(&id);
-        self.nav.remove(&id);
-        if self.strip.active_id().is_none() || outcome.activated.is_some() {
+        if !closed_any {
+            return;
+        }
+        let next_active = self.strip.active_id();
+        if next_active.is_none() || active_closed {
             self.close_extension_popup("its tab was closed", false);
         }
-        if let Some(next) = outcome.activated {
+        if active_closed && next_active != before_active {
+            self.close_overlay(core, "the active tab was closed");
+            if self.find.open {
+                self.find = FindState::default();
+            }
+            self.set_page_fullscreen(false);
+        }
+        if let Some(next) = next_active.filter(|_| active_closed) {
             self.activate_tab(core, next);
         }
         if self.strip.is_empty() {

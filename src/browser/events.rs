@@ -400,8 +400,10 @@ impl BrowserWindow {
                 };
                 tab.favicon = data_url.clone();
                 let host = navigation::host_of(&tab.url);
-                if let Some(data) = &data_url {
-                    core.remember_favicon(&host, data, !self.private);
+                if !self.private {
+                    if let Some(data) = &data_url {
+                        core.remember_favicon(&host, data, true);
+                    }
                 }
                 self.chrome_event("favicon", &json!({ "id": id, "data": data_url }));
             }
@@ -887,20 +889,22 @@ impl BrowserWindow {
         if !history::should_record(&url) || is_error {
             return;
         }
-        core.metrics.record_navigation(
-            &navigation::host_of(&url),
-            started.elapsed().as_secs_f64() * 1000.0,
-            success,
-        );
-        if success && !self.private {
-            let transition = if typed {
-                Transition::Typed
-            } else {
-                Transition::Link
-            };
-            core.db.execute("record history visit", move |conn| {
-                history::record_visit(conn, &url, &title, now_ms(), transition).map(|_| ())
-            });
+        if !self.private {
+            core.metrics.record_navigation(
+                &navigation::host_of(&url),
+                started.elapsed().as_secs_f64() * 1000.0,
+                success,
+            );
+            if success {
+                let transition = if typed {
+                    Transition::Typed
+                } else {
+                    Transition::Link
+                };
+                core.db.execute("record history visit", move |conn| {
+                    history::record_visit(conn, &url, &title, now_ms(), transition).map(|_| ())
+                });
+            }
         }
     }
 
@@ -1918,14 +1922,17 @@ impl BrowserWindow {
     }
 
     pub fn set_tab_muted(&mut self, id: TabId, muted: bool) {
-        let supported = self
-            .view(id)
-            .map(|view| view.set_muted(muted))
-            .unwrap_or(false);
-        if supported {
-            if let Some(tab) = self.strip.get_mut(id) {
-                tab.muted = muted;
+        if let Some(view) = self.view(id) {
+            if view.set_muted(muted) {
+                if let Some(tab) = self.strip.get_mut(id) {
+                    tab.muted = muted;
+                }
+                self.mark_dirty();
             }
+        } else if let Some(tab) = self.strip.get_mut(id) {
+            // Unloaded or crashed tab: remember the state and apply it when
+            // its WebView is created.
+            tab.muted = muted;
             self.mark_dirty();
         }
     }
