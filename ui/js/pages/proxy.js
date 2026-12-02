@@ -674,6 +674,7 @@ function keyPreview(preview) {
   });
   return [
     h("div.key-count", { text: t("pm.key.usable", { usable: preview.usable, total: preview.total }) }),
+    ...(preview.truncated ? [notice("warn", t("pm.key.truncated", { limit: preview.limit || preview.total }))] : []),
     h("div.key-list", rows),
   ];
 }
@@ -746,7 +747,10 @@ async function keyDialog(initial) {
       if (seq !== previewSeq || text.value.trim() !== value) return;
       usable = result.usable;
       consentRow.classList.toggle("hidden", result.needs_consent === 0 && !consent.checked);
-      deviceRow.classList.toggle("hidden", !result.subscription);
+      const canSendDevice =
+        Boolean(result.subscription) &&
+        (result.device_eligible !== undefined ? Boolean(result.device_eligible) : /^https:\/\//i.test(value));
+      deviceRow.classList.toggle("hidden", !canSendDevice);
       const fetchedCurrent = Boolean(fetched && fetched.address === value);
       const fetchOwnsStatus = fetchOwner === value;
       if (result.subscription && !fetchedCurrent) {
@@ -781,7 +785,7 @@ async function keyDialog(initial) {
       const answer = await call("proxy.key_fetch", {
         url: address,
         ...(trusted ? { trusted } : {}),
-        device: device.checked,
+        device: /^https:\/\//i.test(address) && device.checked,
       });
       if (seq !== fetchSeq || text.value.trim() !== address) return;
       if (answer.untrusted) {
@@ -869,7 +873,11 @@ async function keyDialog(initial) {
         action: "add-keys",
         onclick: async () => {
           const report = await call("proxy.key_add", { text: source(), allow_insecure: consent.checked, group: group.value });
-          toast(t("pm.key.done", { added: report.added, updated: report.updated, existing: report.existing, rejected: report.rejected }), "ok");
+          const summary = t("pm.key.done", { added: report.added, updated: report.updated, existing: report.existing, rejected: report.rejected });
+          toast(
+            report.truncated ? `${summary} ${t("pm.key.truncated", { limit: report.limit || report.added })}` : summary,
+            report.truncated ? "warn" : "ok"
+          );
         },
       },
     ],

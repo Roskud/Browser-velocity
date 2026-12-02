@@ -44,18 +44,32 @@ export function link(url, content, className) {
 
 let toastTimer = 0;
 let toastNode = null;
+let toastRegion = null;
+
+function ensureToastRegion() {
+  if (toastRegion && toastRegion.isConnected) return toastRegion;
+  toastRegion = h("div.page-toast-region", { attrs: { "aria-live": "polite", "aria-atomic": "true" } });
+  document.body.appendChild(toastRegion);
+  return toastRegion;
+}
 
 /** Shows a transient message at the bottom of the page. */
 export function toast(text, kind) {
   clearTimeout(toastTimer);
   if (toastNode) toastNode.remove();
+  const urgent = kind === "danger" || kind === "warn";
+  const region = ensureToastRegion();
+  region.setAttribute("aria-live", urgent ? "assertive" : "polite");
   toastNode = h(
     "div.page-toast",
-    { class: kind || "" },
+    {
+      class: kind || "",
+      attrs: { role: urgent ? "alert" : "status", "aria-live": urgent ? "assertive" : "polite", "aria-atomic": "true" },
+    },
     icon(kind === "danger" ? "alert" : kind === "ok" ? "check" : "info"),
     h("span", { text })
   );
-  document.body.appendChild(toastNode);
+  region.appendChild(toastNode);
   toastTimer = setTimeout(() => {
     if (toastNode) toastNode.remove();
     toastNode = null;

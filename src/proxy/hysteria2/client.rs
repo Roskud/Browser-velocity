@@ -16,7 +16,7 @@ use std::{
 use bytes::Bytes;
 use http::{header::HeaderValue, Method, Request};
 use quinn::crypto::rustls::QuicClientConfig;
-use tokio::sync::Mutex;
+use tokio::sync::watch;
 
 use super::{
     frame::{self, Answer},
@@ -46,7 +46,42 @@ struct Session {
     _requests: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
 }
 
-type Slot = Arc<Mutex<Option<Session>>>;
+type DialOutcome = Result<quinn::Connection, ConnectError>;
+
+struct Dialing {
+    id: u64,
+    rx: watch::Receiver<Option<DialOutcome>>,
+}
+
+#[derive(Default)]
+struct SlotState {
+    session: Option<Session>,
+    dialing: Option<Dialing>,
+    next_dial_id: u64,
+}
+
+type Slot = Arc<StdMutex<SlotState>>;
+
+struct DialGuard {
+    slot: Slot,
+    id: u64,
+    armed: bool,
+}
+
+impl Drop for DialGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut state = self
+            .slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.dialing.as_ref().is_some_and(|d| d.id == self.id) {
+            state.dialing = None;
+        }
+    }
+}
 
 /// The session slot of a server. Each server has its own: the connection to
 /// one server does not wait for the connection to another.
@@ -135,26 +170,77 @@ fn address(target: &Target) -> String {
 
 /// The connection to `config`'s server: the one kept, or a new one. Also
 /// how long it took to make a new one (zero when it was kept).
+///
+/// Concurrent callers share one dial attempt so an unreachable server fails
+/// all of them in a single timeout instead of queueing them one after another.
 async fn live_connection(
     config: &Hysteria2Config,
     tls: &TlsSettings,
     options: &ConnectOptions,
 ) -> Result<(quinn::Connection, Duration), ConnectError> {
     let slot = slot(config);
-    let mut session = slot.lock().await;
-    if let Some(live) = session
-        .as_ref()
-        .filter(|live| live.connection.close_reason().is_none())
-    {
-        return Ok((live.connection.clone(), Duration::ZERO));
+    loop {
+        let action = {
+            let mut state = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(live) = state
+                .session
+                .as_ref()
+                .filter(|live| live.connection.close_reason().is_none())
+            {
+                return Ok((live.connection.clone(), Duration::ZERO));
+            }
+            // Whatever was there has closed: its place is taken by a new connection.
+            state.session = None;
+            if let Some(dialing) = &state.dialing {
+                Ok(dialing.rx.clone())
+            } else {
+                state.next_dial_id += 1;
+                let id = state.next_dial_id;
+                let (tx, rx) = watch::channel(None);
+                state.dialing = Some(Dialing { id, rx });
+                Err((id, tx))
+            }
+        };
+        match action {
+            Ok(mut rx) => loop {
+                if let Some(outcome) = rx.borrow().as_ref() {
+                    return match outcome {
+                        Ok(connection) => Ok((connection.clone(), Duration::ZERO)),
+                        Err(err) => Err(err.clone()),
+                    };
+                }
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            },
+            Err((id, tx)) => {
+                let mut guard = DialGuard {
+                    slot: slot.clone(),
+                    id,
+                    armed: true,
+                };
+                let started = Instant::now();
+                let outcome = dial(config, tls, options).await;
+                let mut state = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                if state.dialing.as_ref().is_some_and(|d| d.id == id) {
+                    state.dialing = None;
+                }
+                guard.armed = false;
+                return match outcome {
+                    Ok(fresh) => {
+                        let connection = fresh.connection.clone();
+                        state.session = Some(fresh);
+                        let _ = tx.send(Some(Ok(connection.clone())));
+                        Ok((connection, started.elapsed()))
+                    }
+                    Err(err) => {
+                        let _ = tx.send(Some(Err(err.clone())));
+                        Err(err)
+                    }
+                };
+            }
+        }
     }
-    // Whatever was there has closed: its place is taken by a new connection.
-    session.take();
-    let started = Instant::now();
-    let fresh = dial(config, tls, options).await?;
-    let connection = fresh.connection.clone();
-    *session = Some(fresh);
-    Ok((connection, started.elapsed()))
 }
 
 /// One bidirectional stream, with the request already sent on it.
@@ -183,7 +269,14 @@ async fn dial(
     tls: &TlsSettings,
     options: &ConnectOptions,
 ) -> Result<Session, ConnectError> {
-    let remote = resolve(&config.host, config.port).await?;
+    let remote = tokio::time::timeout(options.connect_timeout, resolve(&config.host, config.port))
+        .await
+        .map_err(|_| {
+            ConnectError::proxy(
+                FailureKind::Timeout,
+                "the server's address took too long to look up",
+            )
+        })??;
     let client = client_config(config, tls)?;
     let bind = match remote {
         SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
@@ -214,26 +307,27 @@ async fn dial(
         }
     };
 
-    let (mut driver, mut requests) = h3::client::new(h3_quinn::Connection::new(connection.clone()))
-        .await
-        .map_err(|err| {
-            ConnectError::proxy(
-                FailureKind::Protocol,
-                format!("HTTP/3 could not start: {err}"),
-            )
-        })?;
-    // The HTTP/3 layer runs for as long as the connection does.
-    tokio::spawn(async move {
-        let _ = driver.wait_idle().await;
-    });
+    let negotiate = async {
+        let (mut driver, mut requests) =
+            h3::client::new(h3_quinn::Connection::new(connection.clone()))
+                .await
+                .map_err(|err| {
+                    ConnectError::proxy(
+                        FailureKind::Protocol,
+                        format!("HTTP/3 could not start: {err}"),
+                    )
+                })?;
+        // The HTTP/3 layer runs for as long as the connection does.
+        tokio::spawn(async move {
+            let _ = driver.wait_idle().await;
+        });
+        authenticate(&mut requests, &config.auth)
+            .await
+            .map(|()| requests)
+    };
 
-    match tokio::time::timeout(
-        options.handshake_timeout,
-        authenticate(&mut requests, &config.auth),
-    )
-    .await
-    {
-        Ok(Ok(())) => Ok(Session {
+    match tokio::time::timeout(options.handshake_timeout, negotiate).await {
+        Ok(Ok(requests)) => Ok(Session {
             _endpoint: endpoint,
             connection,
             _requests: requests,
@@ -415,5 +509,39 @@ mod tests {
         let error = handshake_error(quinn::ConnectionError::TimedOut);
         assert_eq!(error.kind, FailureKind::Timeout);
         assert_eq!(error.stage, crate::proxy::upstream::Stage::Proxy);
+    }
+
+    #[tokio::test]
+    async fn concurrent_calls_to_an_unreachable_server_share_one_timeout() {
+        let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = silent.local_addr().unwrap().port();
+        let config = Hysteria2Config {
+            host: "127.0.0.1".into(),
+            port,
+            auth: "pw".into(),
+            server_name: "localhost".into(),
+            verification: Verification::Unverified,
+            name: String::new(),
+        };
+        let tls = TlsSettings::pinned([0u8; 32]);
+        let options = ConnectOptions {
+            connect_timeout: Duration::from_millis(250),
+            handshake_timeout: Duration::from_millis(250),
+        };
+        let target = Target::new("example.com", 443);
+
+        let started = Instant::now();
+        let (r1, r2, r3, r4) = tokio::join!(
+            connect(&config, &target, &tls, &options),
+            connect(&config, &target, &tls, &options),
+            connect(&config, &target, &tls, &options),
+            connect(&config, &target, &tls, &options),
+        );
+        let elapsed = started.elapsed();
+        assert!(r1.is_err() && r2.is_err() && r3.is_err() && r4.is_err());
+        assert!(
+            elapsed < Duration::from_millis(750),
+            "expected shared timeout rather than 4x serialized delays, got {elapsed:?}"
+        );
     }
 }

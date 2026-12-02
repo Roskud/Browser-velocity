@@ -14,7 +14,7 @@ use super::model::ProxyKind;
 use super::vless::{self, link::VlessConfig};
 
 /// Most keys taken from one text.
-pub const MAX_KEYS: usize = 200;
+pub const MAX_KEYS: usize = 1000;
 /// The largest text looked at.
 pub const MAX_TEXT_BYTES: usize = 1024 * 1024;
 
@@ -136,13 +136,30 @@ pub fn subscription_address(text: &str) -> Option<url::Url> {
     (matches!(url.scheme(), "https" | "http") && url.host_str().is_some()).then_some(url)
 }
 
+/// Parsed keys from a text together with whether more key lines remained past
+/// [`MAX_KEYS`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeysRead {
+    pub keys: Vec<Key>,
+    pub truncated: bool,
+}
+
 /// Reads the keys in `text`. `allow_insecure` is the user's consent to
 /// links that switch off certificate verification.
 ///
 /// Returns nothing for a text that holds no key at all.
 pub fn read(text: &str, allow_insecure: bool) -> Vec<Key> {
+    read_limited(text, allow_insecure).keys
+}
+
+/// Like [`read`], and also reports whether more non-empty lines remained
+/// beyond [`MAX_KEYS`].
+pub fn read_limited(text: &str, allow_insecure: bool) -> KeysRead {
     if text.len() > MAX_TEXT_BYTES {
-        return Vec::new();
+        return KeysRead {
+            keys: Vec::new(),
+            truncated: false,
+        };
     }
     let decoded;
     let mut text = text.trim();
@@ -159,16 +176,23 @@ pub fn read(text: &str, allow_insecure: bool) -> Vec<Key> {
                 decoded = inner;
                 text = decoded.trim();
             }
-            _ => return Vec::new(),
+            _ => {
+                return KeysRead {
+                    keys: Vec::new(),
+                    truncated: false,
+                }
+            }
         }
     }
     let mut keys = Vec::new();
+    let mut truncated = false;
     for (index, line) in text.lines().enumerate() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
         if keys.len() >= MAX_KEYS {
+            truncated = true;
             break;
         }
         let outcome = if vless::link::looks_like_link(line) {
@@ -196,7 +220,7 @@ pub fn read(text: &str, allow_insecure: bool) -> Vec<Key> {
             outcome,
         });
     }
-    keys
+    KeysRead { keys, truncated }
 }
 
 #[cfg(test)]

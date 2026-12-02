@@ -240,8 +240,10 @@ struct KeysArgs {
 /// What a text of VPN keys holds, for the page to show before anything is
 /// stored. Nothing secret is in it: neither user ids nor keys.
 fn keys_preview(text: &str, allow_insecure: bool) -> Value {
-    let read = keys::read(text, allow_insecure);
+    let read = keys::read_limited(text, allow_insecure);
+    let subscription = keys::subscription_address(text);
     let list: Vec<Value> = read
+        .keys
         .iter()
         .take(100)
         .map(|key| match &key.outcome {
@@ -265,10 +267,14 @@ fn keys_preview(text: &str, allow_insecure: bool) -> Value {
         })
         .collect();
     json!({
-        "subscription": keys::subscription_address(text).is_some(),
-        "total": read.len(),
-        "usable": read.iter().filter(|key| key.outcome.is_ok()).count(),
+        "subscription": subscription.is_some(),
+        "device_eligible": subscription.is_some_and(|url| url.scheme() == "https"),
+        "total": read.keys.len(),
+        "usable": read.keys.iter().filter(|key| key.outcome.is_ok()).count(),
+        "truncated": read.truncated,
+        "limit": keys::MAX_KEYS,
         "needs_consent": read
+            .keys
             .iter()
             .filter(|key| key.outcome.as_ref().is_err_and(|err| err.code() == "insecure_needs_consent"))
             .count(),
@@ -583,8 +589,9 @@ pub fn handle(
         }
         "proxy.key_add" => {
             let request = parse!(KeysArgs);
-            let read = keys::read(&request.text, request.allow_insecure);
+            let read = keys::read_limited(&request.text, request.allow_insecure);
             let accepted: Vec<_> = read
+                .keys
                 .iter()
                 .filter_map(|key| key.outcome.as_ref().ok().cloned())
                 .collect();
@@ -594,7 +601,8 @@ pub fn handle(
                     "the text holds no key that can be used",
                 )));
             }
-            let rejected = read.len() - accepted.len();
+            let rejected = read.keys.len() - accepted.len();
+            let truncated = read.truncated;
             mutate(core, responder, move |conn, vault| {
                 let outcome = store::save_keys(conn, vault, &accepted, &request.group)?;
                 Ok(json!({
@@ -602,6 +610,8 @@ pub fn handle(
                     "updated": outcome.updated,
                     "existing": outcome.existing,
                     "rejected": rejected,
+                    "truncated": truncated,
+                    "limit": keys::MAX_KEYS,
                     "ids": outcome.ids,
                 }))
             })
@@ -633,7 +643,7 @@ pub fn handle(
                     None => return Some(Err(CmdError::invalid("bad fingerprint"))),
                 },
             };
-            let device = if fetch.device {
+            let device = if fetch.device && address.scheme() == "https" {
                 match crate::proxy::device::DeviceHeaders::for_this_install(core.paths.root()) {
                     Ok(headers) => Some(headers),
                     Err(_) => {
@@ -1087,6 +1097,24 @@ mod tests {
     fn keys_preview_of_empty_text_holds_no_key() {
         let preview = keys_preview("", false);
         assert_eq!(preview["total"], json!(0));
+        assert_eq!(preview["truncated"], json!(false));
         assert!(preview["keys"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn keys_preview_marks_http_subscriptions_as_not_device_eligible_and_reports_truncation() {
+        assert_eq!(
+            keys_preview("http://sub.example/keys", false)["device_eligible"],
+            json!(false)
+        );
+        assert_eq!(
+            keys_preview("https://sub.example/keys", false)["device_eligible"],
+            json!(true)
+        );
+        let many = "vless://not-a-real-key\n".repeat(keys::MAX_KEYS + 5);
+        let preview = keys_preview(&many, false);
+        assert_eq!(preview["total"], json!(keys::MAX_KEYS));
+        assert_eq!(preview["truncated"], json!(true));
+        assert_eq!(preview["limit"], json!(keys::MAX_KEYS));
     }
 }

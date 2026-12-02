@@ -897,7 +897,10 @@ function hideToast() {
 
 function showToast(toast) {
   clearTimeout(toastTimer);
+  const urgent = toast.kind === "danger" || toast.kind === "warn";
   els.toast.className = "toast " + (toast.kind || "info");
+  els.toast.setAttribute("role", urgent ? "alert" : "status");
+  els.toast.setAttribute("aria-live", urgent ? "assertive" : "polite");
   const iconName = { ok: "check", warn: "alert", danger: "alert" }[toast.kind] || "info";
   const text = toast.text_key ? t(toast.text_key, toast.params) : toast.text || "";
   // One line; a long name ends in an ellipsis.

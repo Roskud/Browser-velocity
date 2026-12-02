@@ -659,6 +659,36 @@ test("the device option can be left off, and then nothing about the device is se
   expect(await last(page, "proxy.key_fetch")).toEqual({ url: "https://sub.example/x", device: false });
 });
 
+test("an http subscription hides the device option and sends no device identifier, and truncated key lists warn", async ({ page }) => {
+  await open(page, {
+    "proxy.key_preview": { subscription: true, device_eligible: false, total: 0, usable: 0, needs_consent: 0, keys: [] },
+    "proxy.key_fetch": { text: "FETCHED-KEYS", unprotected: true },
+  });
+  await page.getByRole("button", { name: "VPN key" }).click();
+  const dialog = page.locator(".dialog");
+  await expect(dialog).toContainText("gRPC");
+  await expect(dialog).toContainText("XHTTP");
+  await dialog.locator("textarea").fill("http://sub.example/x");
+  await expect(dialog.locator("label.check-row", { hasText: "identifier" })).toBeHidden();
+  await dialog.locator('[data-action="fetch"]').click();
+  expect(await last(page, "proxy.key_fetch")).toEqual({ url: "http://sub.example/x", device: false });
+
+  await page.evaluate(() => {
+    window.__mock.fixtures["proxy.key_preview"] = {
+      subscription: false,
+      total: 1000,
+      usable: 1000,
+      truncated: true,
+      limit: 1000,
+      needs_consent: 0,
+      keys: [],
+    };
+  });
+  await dialog.locator("textarea").fill("vless://test");
+  await expect(dialog.locator(".notice.warn")).toContainText("Only the first 1000 keys were read");
+  await expect(page.locator(".page-toast-region")).toHaveCount(0);
+});
+
 function withKey() {
   const state = JSON.parse(JSON.stringify(defaults["proxy.state"]));
   state.proxies.push({

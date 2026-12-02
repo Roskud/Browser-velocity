@@ -2171,8 +2171,9 @@ mod tests {
         assert_eq!(chip["proxied"], false);
         assert_eq!(chip["via"], "rule");
 
-        // The rule's proxy stops answering: the page does not load any
-        // other way, and the chip does not pretend otherwise.
+        // The rule's proxy stops answering: once its failure threshold is hit,
+        // the page does not load any other way, and the chip does not pretend otherwise.
+        fx.service.shared.router.mark_checked(id, false, "refused");
         fx.service.shared.router.mark_checked(id, false, "refused");
         let chip = fx.service.chip(&fx.settings, Some(&ruled));
         assert_eq!(chip["label"], "proxy-1");

@@ -960,7 +960,9 @@ impl Router {
         self.emit(events);
     }
 
-    /// Records the result of an explicit check of a proxy.
+    /// Records the result of a check of a proxy. A working proxy honors the
+    /// configured failure threshold just like regular connection failures; an
+    /// already-down proxy stays down until a check succeeds.
     pub fn mark_checked(&self, proxy: i64, ok: bool, error: &str) {
         let events = {
             let (compiled, mut dynamic) = self.snapshot();
@@ -970,11 +972,23 @@ impl Router {
             if ok {
                 Self::mark_up(&compiled, &mut dynamic, proxy)
             } else {
-                let events = Self::mark_down(&compiled, &mut dynamic, proxy, error);
-                if let Some(health) = dynamic.health.get_mut(&proxy) {
-                    health.last_retest = Some(Instant::now());
+                let threshold = compiled.config.failover.failure_threshold.max(1);
+                let (was_down, failures) = {
+                    let health = dynamic.health.entry(proxy).or_default();
+                    health.last_error = Some(error.to_string());
+                    if health.down {
+                        health.last_retest = Some(Instant::now());
+                        (true, health.failures)
+                    } else {
+                        health.failures += 1;
+                        (false, health.failures)
+                    }
+                };
+                if !was_down && failures >= threshold {
+                    Self::mark_down(&compiled, &mut dynamic, proxy, error)
+                } else {
+                    Vec::new()
                 }
-                events
             }
         };
         if events
@@ -2203,6 +2217,25 @@ mod tests {
         assert_eq!(router.due_for_retest(), vec![1]);
         // Handed out once per interval.
         assert!(router.due_for_retest().is_empty());
+    }
+
+    #[test]
+    fn failed_check_respects_failure_threshold_before_marking_down() {
+        let router = Router::new();
+        let mut cfg = config(ProxyMode::Fixed, &[1, 2]);
+        cfg.failover.backups = vec![2];
+        cfg.failover.failure_threshold = 2;
+        router.configure(cfg);
+
+        // One failed probe must not bring down or fail over off a working proxy.
+        router.mark_checked(1, false, "timeout");
+        assert!(router.status().down.is_empty());
+        assert_eq!(router.status().current, Some(1));
+
+        // Hitting the threshold marks it down and fails over cleanly.
+        router.mark_checked(1, false, "timeout");
+        assert_eq!(router.status().down, vec![1]);
+        assert_eq!(router.status().current, Some(2));
     }
 
     #[test]
