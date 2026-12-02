@@ -15,7 +15,7 @@ cargo build --release
 ## Установщик
 
 ```bash
-makensis /DVERSION=0.1.23 /DBIN_DIR=target\release installer\velocity.nsi
+makensis /DVERSION=0.1.24 /DBIN_DIR=target\release installer\velocity.nsi
 ```
 
 Номер версии в команде должен совпадать с `Cargo.toml`: тесты репозитория
