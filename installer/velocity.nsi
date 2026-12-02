@@ -2,7 +2,7 @@
 ;
 ; Build (from the repository root, after `cargo build --release`):
 ;
-;   makensis /DVERSION=0.1.22 /DBIN_DIR=target\release installer\velocity.nsi
+;   makensis /DVERSION=0.1.23 /DBIN_DIR=target\release installer\velocity.nsi
 ;
 ; BIN_DIR is the folder that contains velocity.exe. If WebView2Loader.dll is
 ; present there (GNU toolchain builds) it is installed next to the executable;
@@ -25,7 +25,7 @@ Unicode true
 RequestExecutionLevel user
 
 !ifndef VERSION
-  !define VERSION "0.1.22"
+  !define VERSION "0.1.23"
 !endif
 !ifndef BIN_DIR
   !define BIN_DIR "..\target\release"
