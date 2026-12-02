@@ -3,7 +3,7 @@
 Быстрый браузер для Windows на движке Microsoft Edge (WebView2). Вкладки,
 менеджер прокси, защита приватности и профили — в одном окне.
 
-Версия 0.1.24. [Скачать последнюю сборку](https://github.com/Roskud/Browser-velocity/releases/latest).
+Версия 0.1.25. [Скачать последнюю сборку](https://github.com/Roskud/Browser-velocity/releases/latest).
 
 ![Вкладки и адресная строка Velocity Browser](docs/screenshot-chrome.png)
 
