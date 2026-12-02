@@ -131,6 +131,17 @@ pub(super) fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
     })
 }
 
+/// Every value of the header `name`, in the order they came, trimmed.
+pub(super) fn header_values<'a>(head: &'a str, name: &str) -> Vec<&'a str> {
+    head.lines()
+        .skip(1)
+        .filter_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.trim().eq_ignore_ascii_case(name).then(|| value.trim())
+        })
+        .collect()
+}
+
 /// The body of a response, if `data` (head included) holds all of it.
 fn complete_body(data: &[u8], limit: usize) -> Option<(u16, Vec<u8>)> {
     let head_end = find_head_end(data)?;
@@ -185,7 +196,8 @@ pub(super) struct Client<'a> {
     pub(super) agent: &'a str,
     /// Largest answer read.
     pub(super) limit: usize,
-    /// Further request headers, as name and value; neither may hold a line break.
+    /// Further request headers, as name and value. A name may not hold a
+    /// colon; neither a name nor a value may hold a control character.
     pub(super) extra: &'a [(&'a str, &'a str)],
 }
 
@@ -255,9 +267,14 @@ pub(super) async fn fetch(
     )
     .into_bytes();
     for (name, value) in client.extra {
-        if name.contains([':', '\r', '\n']) || value.contains(['\r', '\n']) {
+        // A control character would end the head early (CR, LF) or be read
+        // as something else (TAB, NUL, DEL); a colon would end the name.
+        if name.contains(':')
+            || name.chars().any(char::is_control)
+            || value.chars().any(char::is_control)
+        {
             return Err(FetchError::Exchange(
-                "a request header has a line break".into(),
+                "a request header has a control character, or a colon in its name".into(),
             ));
         }
         request.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
@@ -815,5 +832,41 @@ mod tests {
         assert_eq!(result.status, CheckStatus::Timeout);
         assert!(started.elapsed() < Duration::from_secs(2));
         assert!(result.total_ms >= 300);
+    }
+
+    #[test]
+    fn every_value_of_a_header_is_read_in_order() {
+        let head = "HTTP/1.1 200 OK\r\nX-Flag: false\r\nx-flag:  true \r\nX-Other: 1\r\n";
+        assert_eq!(header_values(head, "X-FLAG"), vec!["false", "true"]);
+        assert_eq!(header_values(head, "x-missing"), Vec::<&str>::new());
+        assert_eq!(header(head, "x-flag"), Some("false"));
+    }
+
+    #[tokio::test]
+    async fn a_request_header_with_a_control_character_is_never_sent() {
+        let origin = HttpOrigin::start(OriginBehavior::text("ok")).await;
+        let url = url::Url::parse(&format!("http://127.0.0.1:{}/", origin.port())).unwrap();
+        let options = ConnectOptions {
+            connect_timeout: TIMEOUT,
+            handshake_timeout: TIMEOUT,
+        };
+        for (name, value) in [
+            ("x-test", "a\0b"),
+            ("x-test", "a\tb"),
+            ("x-test", "a\u{7f}b"),
+            ("x-test", "a\r\nb"),
+            ("x:test", "ok"),
+            ("x\u{1}test", "ok"),
+        ] {
+            let extra = [(name, value)];
+            let client = Client {
+                agent: "Velocity-Test",
+                limit: MAX_ANSWER,
+                extra: &extra,
+            };
+            let refused = fetch(None, &url, &tls(), &options, &client).await;
+            assert!(matches!(refused, Err(FetchError::Exchange(_))), "{name:?}");
+        }
+        assert!(origin.requests().is_empty(), "nothing was sent");
     }
 }

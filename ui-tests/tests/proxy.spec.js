@@ -570,6 +570,28 @@ test("a subscription that does not take this device says so in its own words, an
   await expect(dialog.locator('[data-action="add-keys"]')).toBeDisabled();
 });
 
+test("a device identifier that cannot be kept says so in the dialog, and adds nothing", async ({ page }) => {
+  // The host could not read or create its identifier file. That error is not
+  // a panel notice, so the host's own words stay out of the dialog and the
+  // Velocity text is shown instead.
+  const errors = await open(page, {
+    "proxy.key_preview": { subscription: true, total: 0, usable: 0, needs_consent: 0, keys: [] },
+    "proxy.key_fetch": { __error: { code: "device_id", message: "the identifier of this installation could not be kept" } },
+  });
+  await page.getByRole("button", { name: "VPN key" }).click();
+  const dialog = page.locator(".dialog");
+  await dialog.locator("textarea").fill("https://sub.example/x");
+  await dialog.locator('[data-action="fetch"]').click();
+  expect(await last(page, "proxy.key_fetch")).toEqual({ url: "https://sub.example/x", device: true });
+  await expect(dialog.locator(".notice.danger")).toHaveText(
+    "The keys could not be fetched: Velocity could not read or create its device identifier in the data folder; check that the folder is writable."
+  );
+  await expect(dialog.locator(".notice.danger .mono")).toHaveCount(0);
+  await expect(dialog.locator('[data-action="add-keys"]')).toBeDisabled();
+  expect(await count(page, "proxy.key_add")).toBe(0);
+  expect(errors).toEqual([]);
+});
+
 test("the device option can be left off, and then nothing about the device is sent", async ({ page }) => {
   await open(page, {
     "proxy.key_preview": { subscription: true, total: 0, usable: 0, needs_consent: 0, keys: [] },

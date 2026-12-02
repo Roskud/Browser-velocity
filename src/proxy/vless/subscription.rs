@@ -109,7 +109,8 @@ pub fn parse_fingerprint(text: &str) -> Option<[u8; 32]> {
 /// `trusted` is a certificate the user chose to accept for the host of
 /// `address`; it is not applied to a host a redirect leads to. `device` is
 /// what this installation tells the server about itself; it is sent only
-/// when the user let the fetch do that, and only to the host of `address`.
+/// when the user let the fetch do that, and only over https to the host of
+/// `address`.
 pub async fn fetch(
     address: &url::Url,
     route: Option<&Upstream>,
@@ -147,12 +148,14 @@ async fn fetch_within(
         let same_host = url.host_str().map(str::to_string) == first_host;
         let pinned = trusted.filter(|_| same_host).map(TlsSettings::pinned);
         let settings = pinned.as_ref().unwrap_or(tls);
-        // The device is named to the host the user typed, and to no other:
-        // a redirect to another host gets the request without it.
+        // The device is named to the host the user typed, and to no other,
+        // and only over https: a redirect to another host, or a request in
+        // plain http, gets the request without it.
+        let send_device = same_host && url.scheme() == "https";
         let client = Client {
             agent: "Velocity-Browser",
             limit: MAX_TEXT_BYTES,
-            extra: if same_host { extra } else { &[] },
+            extra: if send_device { extra } else { &[] },
         };
         let fetched = match tester::fetch(route, &url, settings, &options, &client).await {
             Ok(fetched) => fetched,
@@ -216,18 +219,31 @@ async fn presented(
     fingerprint
 }
 
+/// Whether the flag `name` is set in the answer's head. Every occurrence of
+/// the header counts: the flag is set when one of its values is neither empty
+/// nor a false-like word (`false`, `0`, `no`, `off`), in any letter case.
+fn flag_set(head: &str, name: &str) -> bool {
+    tester::header_values(head, name).into_iter().any(|value| {
+        !matches!(
+            value.to_ascii_lowercase().as_str(),
+            "" | "false" | "0" | "no" | "off"
+        )
+    })
+}
+
 /// What the panel answers instead of keys when it does not take this
 /// device, or when all devices of the subscription are in use. The notice
 /// is the panel's own text, which the user needs to read.
+///
+/// `x-hwid-active` (this device is counted) and `subscription-always-hwid-enable`
+/// (the panel asks for the identifier) are informational: neither refuses
+/// anything, so neither is acted on here.
 fn device_refusal(head: &str) -> Option<FetchError> {
-    let says = |name: &str| {
-        tester::header(head, name)
-            .is_some_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "true" | "1"))
-    };
-    if says("x-hwid-max-devices-reached") {
+    // The legacy `x-hwid-limit` means the same as `x-hwid-max-devices-reached`.
+    if flag_set(head, "x-hwid-max-devices-reached") || flag_set(head, "x-hwid-limit") {
         return Some(FetchError::DeviceLimit(panel_notice(head)));
     }
-    if says("x-hwid-not-supported") {
+    if flag_set(head, "x-hwid-not-supported") {
         return Some(FetchError::DeviceNotAccepted(panel_notice(head)));
     }
     None
@@ -372,10 +388,12 @@ mod tests {
 
     #[tokio::test]
     async fn the_device_headers_are_sent_only_when_asked() {
-        let origin = HttpOrigin::start(OriginBehavior::text("keys")).await;
-        let address = url::Url::parse(&format!("http://127.0.0.1:{}/sub", origin.port())).unwrap();
+        let (origin, roots) =
+            HttpOrigin::start_tls(OriginBehavior::text("keys"), "localhost").await;
+        let address = url::Url::parse(&format!("https://localhost:{}/sub", origin.port())).unwrap();
+        let trusted = TlsSettings::with_roots(roots).unwrap();
 
-        fetch(&address, None, &no_roots(), None, Some(&device()))
+        fetch(&address, None, &trusted, None, Some(&device()))
             .await
             .unwrap();
         let request = &origin.requests()[0];
@@ -386,9 +404,7 @@ mod tests {
         assert_eq!(request.header("x-device-os"), Some("Windows"));
         assert_eq!(request.header("x-device-model"), Some("Velocity"));
 
-        fetch(&address, None, &no_roots(), None, None)
-            .await
-            .unwrap();
+        fetch(&address, None, &trusted, None, None).await.unwrap();
         let request = &origin.requests()[1];
         assert_eq!(request.header("x-hwid"), None);
         assert_eq!(request.header("x-device-model"), None);
@@ -396,19 +412,26 @@ mod tests {
 
     #[tokio::test]
     async fn a_redirect_to_another_host_does_not_get_the_device() {
-        let target = HttpOrigin::start(OriginBehavior::text("dmxlc3M6Ly9h")).await;
-        let first = HttpOrigin::start(OriginBehavior {
-            status: 302,
-            headers: vec![(
-                "location".into(),
-                format!("http://localhost:{}/sub", target.port()),
-            )],
-            ..OriginBehavior::text("")
-        })
+        let (target, target_roots) =
+            HttpOrigin::start_tls(OriginBehavior::text("dmxlc3M6Ly9h"), "127.0.0.1").await;
+        let (first, first_roots) = HttpOrigin::start_tls(
+            OriginBehavior {
+                status: 302,
+                headers: vec![(
+                    "location".into(),
+                    format!("https://127.0.0.1:{}/sub", target.port()),
+                )],
+                ..OriginBehavior::text("")
+            },
+            "localhost",
+        )
         .await;
-        let address = url::Url::parse(&format!("http://127.0.0.1:{}/sub", first.port())).unwrap();
+        let mut roots = first_roots;
+        roots.roots.extend(target_roots.roots);
+        let trusted = TlsSettings::with_roots(roots).unwrap();
+        let address = url::Url::parse(&format!("https://localhost:{}/sub", first.port())).unwrap();
         assert_eq!(
-            fetch(&address, None, &no_roots(), None, Some(&device()))
+            fetch(&address, None, &trusted, None, Some(&device()))
                 .await
                 .unwrap(),
             "dmxlc3M6Ly9h"
@@ -425,18 +448,25 @@ mod tests {
 
     #[tokio::test]
     async fn a_redirect_within_the_same_host_keeps_the_device() {
-        let target = HttpOrigin::start(OriginBehavior::text("dmxlc3M6Ly9h")).await;
-        let first = HttpOrigin::start(OriginBehavior {
-            status: 301,
-            headers: vec![(
-                "location".into(),
-                format!("http://127.0.0.1:{}/moved", target.port()),
-            )],
-            ..OriginBehavior::text("")
-        })
+        let (target, target_roots) =
+            HttpOrigin::start_tls(OriginBehavior::text("dmxlc3M6Ly9h"), "localhost").await;
+        let (first, first_roots) = HttpOrigin::start_tls(
+            OriginBehavior {
+                status: 301,
+                headers: vec![(
+                    "location".into(),
+                    format!("https://localhost:{}/moved", target.port()),
+                )],
+                ..OriginBehavior::text("")
+            },
+            "localhost",
+        )
         .await;
-        let address = url::Url::parse(&format!("http://127.0.0.1:{}/sub", first.port())).unwrap();
-        fetch(&address, None, &no_roots(), None, Some(&device()))
+        let mut roots = first_roots;
+        roots.roots.extend(target_roots.roots);
+        let trusted = TlsSettings::with_roots(roots).unwrap();
+        let address = url::Url::parse(&format!("https://localhost:{}/sub", first.port())).unwrap();
+        fetch(&address, None, &trusted, None, Some(&device()))
             .await
             .unwrap();
         assert_eq!(
@@ -447,13 +477,15 @@ mod tests {
 
     #[tokio::test]
     async fn a_device_header_with_a_line_break_is_never_sent() {
-        let origin = HttpOrigin::start(OriginBehavior::text("keys")).await;
-        let address = url::Url::parse(&format!("http://127.0.0.1:{}/sub", origin.port())).unwrap();
+        let (origin, roots) =
+            HttpOrigin::start_tls(OriginBehavior::text("keys"), "localhost").await;
+        let address = url::Url::parse(&format!("https://localhost:{}/sub", origin.port())).unwrap();
+        let trusted = TlsSettings::with_roots(roots).unwrap();
         let broken = DeviceHeaders {
             hwid: "a\r\nX-Injected: 1".into(),
             os: "Windows",
         };
-        let failure = fetch(&address, None, &no_roots(), None, Some(&broken))
+        let failure = fetch(&address, None, &trusted, None, Some(&broken))
             .await
             .unwrap_err();
         assert_eq!(failure.code(), "bad_response", "{failure:?}");
@@ -492,9 +524,19 @@ mod tests {
 
     #[tokio::test]
     async fn a_used_up_device_limit_is_reported_whatever_the_status() {
+        let notice = "Все устройства этой подписки уже подключены";
         let origin = HttpOrigin::start(OriginBehavior {
             status: 404,
-            headers: vec![("x-hwid-max-devices-reached".into(), "true".into())],
+            headers: vec![
+                ("x-hwid-max-devices-reached".into(), "true".into()),
+                (
+                    "announce".into(),
+                    format!(
+                        "base64:{}",
+                        base64::engine::general_purpose::STANDARD.encode(notice)
+                    ),
+                ),
+            ],
             ..OriginBehavior::text("no")
         })
         .await;
@@ -503,6 +545,104 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(failure.code(), "device_limit", "{failure:?}");
+        assert_eq!(failure, FetchError::DeviceLimit(notice.into()));
+    }
+
+    /// A body of the kind a subscription holds: one key per line.
+    const KEY_LINES: &str = "vless://0a0b@203.0.113.7:443?encryption=none#key\n";
+
+    #[tokio::test]
+    async fn the_legacy_limit_flag_is_a_used_up_device_limit_whatever_the_body() {
+        let notice = "Лимит устройств исчерпан, удалите одно из устройств";
+        let origin = HttpOrigin::start(OriginBehavior {
+            headers: vec![
+                ("x-hwid-limit".into(), "true".into()),
+                (
+                    "announce".into(),
+                    format!(
+                        "base64:{}",
+                        base64::engine::general_purpose::STANDARD.encode(notice)
+                    ),
+                ),
+            ],
+            ..OriginBehavior::text(KEY_LINES)
+        })
+        .await;
+        let address = url::Url::parse(&format!("http://127.0.0.1:{}/sub", origin.port())).unwrap();
+        let failure = fetch(&address, None, &no_roots(), None, Some(&device()))
+            .await
+            .unwrap_err();
+        assert_eq!(failure, FetchError::DeviceLimit(notice.into()));
+    }
+
+    #[tokio::test]
+    async fn a_device_flag_is_set_by_any_occurrence_that_is_not_false_like() {
+        for flags in [
+            vec![
+                ("x-hwid-not-supported", "false"),
+                ("x-hwid-not-supported", "true"),
+            ],
+            vec![("x-hwid-not-supported", "yes")],
+        ] {
+            let origin = HttpOrigin::start(OriginBehavior {
+                headers: flags
+                    .into_iter()
+                    .map(|(name, value)| (name.into(), value.into()))
+                    .collect(),
+                ..OriginBehavior::text(KEY_LINES)
+            })
+            .await;
+            let address =
+                url::Url::parse(&format!("http://127.0.0.1:{}/sub", origin.port())).unwrap();
+            let failure = fetch(&address, None, &no_roots(), None, Some(&device()))
+                .await
+                .unwrap_err();
+            assert_eq!(failure.code(), "device_not_accepted", "{failure:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_informational_device_flags_refuse_nothing() {
+        for flags in [
+            vec![
+                ("x-hwid-active", "true"),
+                ("subscription-always-hwid-enable", "true"),
+            ],
+            vec![("x-hwid-limit", "false")],
+        ] {
+            let origin = HttpOrigin::start(OriginBehavior {
+                headers: flags
+                    .into_iter()
+                    .map(|(name, value)| (name.into(), value.into()))
+                    .collect(),
+                ..OriginBehavior::text(KEY_LINES)
+            })
+            .await;
+            let address =
+                url::Url::parse(&format!("http://127.0.0.1:{}/sub", origin.port())).unwrap();
+            assert_eq!(
+                fetch(&address, None, &no_roots(), None, Some(&device()))
+                    .await
+                    .unwrap(),
+                KEY_LINES
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_device_is_never_sent_over_plain_http() {
+        let origin = HttpOrigin::start(OriginBehavior::text("dmxlc3M6Ly9h")).await;
+        let address = url::Url::parse(&format!("http://127.0.0.1:{}/sub", origin.port())).unwrap();
+        assert_eq!(
+            fetch(&address, None, &no_roots(), None, Some(&device()))
+                .await
+                .unwrap(),
+            "dmxlc3M6Ly9h"
+        );
+        let request = &origin.requests()[0];
+        assert_eq!(request.header("x-hwid"), None);
+        assert_eq!(request.header("x-device-os"), None);
+        assert_eq!(request.header("x-device-model"), None);
     }
 
     #[test]
