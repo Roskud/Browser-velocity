@@ -553,7 +553,7 @@ export default {
   "pm.key.error.bad_link": "the key is not a valid link",
   "pm.key.error.unsupported_obfuscation": "the obfuscation “{what}” is not supported",
   "pm.key.error.bad_pin": "the fingerprint of the server’s certificate (pinSHA256) is not valid",
-  "pm.key.error.unsupported_transport": "the transport “{what}” is not supported (only TCP is)",
+  "pm.key.error.unsupported_transport": "the transport “{what}” is not supported (TCP, gRPC and XHTTP are)",
   "pm.key.error.unsupported_security": "the security “{what}” is not supported",
   "pm.key.error.unsupported_flow": "the flow “{what}” is not supported",
   "pm.key.error.unsupported_encryption": "the encryption “{what}” is not supported",

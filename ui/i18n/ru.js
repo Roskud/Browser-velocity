@@ -555,7 +555,7 @@ export default {
   "pm.key.error.bad_link": "ключ — не ссылка нужного вида",
   "pm.key.error.unsupported_obfuscation": "обфускация «{what}» не поддерживается",
   "pm.key.error.bad_pin": "отпечаток сертификата сервера (pinSHA256) не годится",
-  "pm.key.error.unsupported_transport": "транспорт «{what}» не поддерживается (только TCP)",
+  "pm.key.error.unsupported_transport": "транспорт «{what}» не поддерживается (поддерживаются TCP, gRPC и XHTTP)",
   "pm.key.error.unsupported_security": "защита «{what}» не поддерживается",
   "pm.key.error.unsupported_flow": "поток «{what}» не поддерживается",
   "pm.key.error.unsupported_encryption": "шифрование «{what}» не поддерживается",

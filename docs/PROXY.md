@@ -143,11 +143,11 @@ VPN-ключ — это ссылка `vless://…` или `hysteria2://…` (`hy
 
 | Что | Поддержка |
 | --- | --- |
-| Транспорт | TCP (`type=tcp`, `raw`); gRPC (`type=grpc`, режим `gun`, имя службы `serviceName` из букв, цифр и `-_.`; необязательный `authority`), поверх HTTP/2 без шифрования, поверх TLS (ALPN `h2`) или поверх REALITY; XHTTP (`type=xhttp`, путь `path`, `host`; только `mode=stream-one` - под REALITY `auto` тоже; поверх TLS нужен явный `stream-one`; `extra` только с `noGRPCHeader` и настройками, не меняющими stream-one) |
+| Транспорт | TCP (`type=tcp`, `raw`); gRPC (`type=grpc`, режим `gun`, имя службы `serviceName` из букв, цифр и `-_.`; необязательный `authority`), поверх HTTP/2 без шифрования, поверх TLS (ALPN `h2`) или поверх REALITY; XHTTP (`type=xhttp`, путь `path`, `host`; только форма stream-one: режимы `auto` (по умолчанию) и `stream-one` принимаются и под REALITY, и под TLS - сервер в режиме `auto` принимает эту форму, проверено с Xray; `extra` только с `noGRPCHeader` и настройками, не меняющими stream-one) |
 | Защита соединения с сервером | без защиты (`security=none`), TLS 1.3/1.2 (`tls`), REALITY (`reality`) |
 | Поток | обычный и Vision (`flow=xtls-rprx-vision`; только поверх TLS 1.3 или REALITY) |
 | Что переносится | TCP-соединения браузера (HTTP и HTTPS-сайты) |
-| Не поддерживается | транспорты WebSocket, HTTPUpgrade, mKCP, QUIC; XHTTP в режимах `packet-up` и `stream-up`, `auto` поверх TLS, без TLS и REALITY; `downloadSettings` XHTTP; gRPC в режиме `multi` и с путём вместо имени службы; поток Vision поверх gRPC и XHTTP; шифрование VLESS (`encryption` кроме `none`); дополнительные проверки `pqv`, `pcs`, `ech`; другие протоколы (VMess, Trojan, Shadowsocks); UDP |
+| Не поддерживается | транспорты WebSocket, HTTPUpgrade, mKCP, QUIC; XHTTP в режимах `packet-up` и `stream-up`, без TLS и REALITY (сервер, который принимает только `packet-up`, с ключом в режиме `auto` работать не будет); `downloadSettings` XHTTP; gRPC в режиме `multi` и с путём вместо имени службы; поток Vision поверх gRPC и XHTTP; шифрование VLESS (`encryption` кроме `none`); дополнительные проверки `pqv`, `pcs`, `ech`; другие протоколы (VMess, Trojan, Shadowsocks); UDP |
 
 **Hysteria 2** (`hysteria2://…`, `hy2://…`) — отдельный вид ключа, с тем же
 хранением и теми же правилами, что у VLESS. Соединение идёт по QUIC, то есть

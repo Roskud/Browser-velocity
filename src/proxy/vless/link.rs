@@ -180,7 +180,7 @@ pub enum LinkError {
     BadHost,
     #[error("the server port in the link is not valid")]
     BadPort,
-    #[error("the link uses the transport '{0}', which is not supported (only tcp is)")]
+    #[error("the link uses the transport '{0}', which is not supported (tcp, grpc and xhttp are)")]
     UnsupportedTransport(String),
     #[error("the link uses the security '{0}', which is not supported")]
     UnsupportedSecurity(String),
@@ -371,22 +371,18 @@ pub fn parse(link: &str, allow_insecure: bool) -> Result<VlessConfig, LinkError>
     })
 }
 
-/// The XHTTP settings of a link. Only the stream-one form is implemented; it
-/// is what the default (`auto`) mode uses under REALITY, and it is asked for
-/// explicitly under TLS. The settings of the link that do not change how
-/// that form works are accepted; anything else is refused by name.
+/// The XHTTP settings of a link. Only the stream-one form is implemented.
+/// Xray's clients use it for `auto` under REALITY; under TLS they would use
+/// packet-up, but a server in `auto` mode takes the stream-one form too
+/// (checked against Xray in tests/xhttp_tls_interop.rs), so `auto` under TLS
+/// is accepted and sent as stream-one. The settings of the link that do not
+/// change how that form works are accepted; anything else is refused by name.
 fn xhttp_transport(params: &Params, security: &Security) -> Result<Transport, LinkError> {
     if matches!(security, Security::None) {
         return Err(LinkError::UnsupportedOption("xhttp without TLS or REALITY"));
     }
     match params.get("mode").unwrap_or("") {
-        "" | "auto" => {
-            if matches!(security, Security::Tls { .. }) {
-                // Xray uses packet-up for this combination.
-                return Err(LinkError::UnsupportedOption("xhttp mode auto over TLS"));
-            }
-        }
-        "stream-one" => {}
+        "" | "auto" | "stream-one" => {}
         _ => return Err(LinkError::UnsupportedOption("xhttp mode")),
     }
     let mut no_grpc_header = false;
@@ -900,15 +896,35 @@ mod tests {
     }
 
     #[test]
+    fn an_xhttp_link_over_tls_in_auto_mode_is_sent_as_stream_one() {
+        // A subscription panel's key: XHTTP over TLS, mode auto (the default).
+        let link = format!(
+            "vless://{ID}@198.51.100.1:443?type=xhttp&path=%2Fxhttp&mode=auto&security=tls&sni=a.example&alpn=h2&fp=firefox"
+        );
+        let config = parse(&link, false).unwrap();
+        assert!(matches!(config.security, Security::Tls { .. }));
+        assert!(matches!(config.transport, Transport::Xhttp { .. }));
+        // Without a mode, the link means auto.
+        let no_mode = parse(
+            &format!(
+                "vless://{ID}@198.51.100.1:443?type=xhttp&path=%2Fxhttp&security=tls&sni=a.example"
+            ),
+            false,
+        )
+        .unwrap();
+        assert_eq!(no_mode.transport, config.transport);
+    }
+
+    #[test]
     fn xhttp_settings_this_build_does_not_do_are_refused() {
         let base = format!("vless://{ID}@198.51.100.1:443?type=xhttp&security=reality&pbk={PBK}&sid=6ba85179e30d4fc2&sni=www.example.com");
-        // Auto over TLS is packet-up, which is not implemented.
+        // Packet-up is not implemented, under TLS as under REALITY.
         assert_eq!(
             parse(
-                &format!("vless://{ID}@198.51.100.1:443?type=xhttp&security=tls&sni=a.example"),
+                &format!("vless://{ID}@198.51.100.1:443?type=xhttp&security=tls&sni=a.example&mode=packet-up"),
                 false
             ),
-            Err(LinkError::UnsupportedOption("xhttp mode auto over TLS"))
+            Err(LinkError::UnsupportedOption("xhttp mode"))
         );
         // Without any outer security there is no HTTP/2 to run it in.
         assert_eq!(
