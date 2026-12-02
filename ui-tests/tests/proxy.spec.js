@@ -685,7 +685,7 @@ test("an http subscription hides the device option and sends no device identifie
     };
   });
   await dialog.locator("textarea").fill("vless://test");
-  await expect(dialog.locator(".notice.warn")).toContainText("Only the first 1000 keys were read");
+  await expect(dialog.locator(".notice.warn", { hasText: "Only the first 1000 keys were read" })).toBeVisible();
   await expect(page.locator(".page-toast-region")).toHaveCount(0);
 });
 

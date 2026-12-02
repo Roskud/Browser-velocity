@@ -457,25 +457,40 @@ test("the import screen in English, with extensions", async ({ page }) => {
   expect(errors).toEqual([]);
 });
 
-test("the open tabs of a Firefox session are an option of their own, off until asked for", async ({ page }) => {
+test("the open tabs of a session are an option of their own for Chromium and Firefox, off until asked for", async ({ page }) => {
   const report = clone(defaults["migration.run"]);
   report.browser = "Mozilla Firefox";
   report.bookmarks = null;
   report.history = null;
   report.cookies = null;
   report.tabs = { imported: 3, already_present: 1, skipped: 2, truncated: false, folder: "Вкладки прошлой сессии: Firefox", error: null };
-  const errors = await open(page, { "migration.run": report });
-  // Only Firefox has them; a Chromium browser says they are not read yet.
-  await page.locator(".import-source", { hasText: "Microsoft Edge" }).click();
+  const chromiumTabs = clone(CHROME);
+  chromiumTabs.tabs = true;
+  const errors = await open(page, {
+    "migration.sources": { sources: [EDGE, chromiumTabs, CHROME_WORK, FIREFOX] },
+    "migration.run": report,
+  });
+  // Without a saved session in the profile, the checkbox is disabled and says none.
   await expect(page.locator('[data-kind="tabs"]')).toBeDisabled();
-  await expect(page.locator(".import-kinds")).toContainText("пока переносятся только вкладки Firefox");
+  await expect(page.locator(".import-kinds")).toContainText("в этом профиле их нет");
+  // Firefox offers open tabs, off by default until asked for.
   await page.locator(".import-source", { hasText: "Mozilla Firefox" }).click();
   const box = page.locator('[data-kind="tabs"]');
+  await expect(box).toBeEnabled();
+  await expect(box).not.toBeChecked();
+  // A Chromium profile with a saved session offers its open tabs too, also off by default.
+  await page.locator(".import-source", { hasText: "Мария" }).click();
   await expect(box).toBeEnabled();
   await expect(box).not.toBeChecked();
   await untick(page, "bookmarks", "history", "cookies", "extensions");
   await expect(page.locator('[data-action="import-run"]')).toBeDisabled();
   await box.check();
+  await page.locator('[data-action="import-run"]').click();
+  expect(await last(page, "migration.run")).toEqual({ id: CHROME.id, bookmarks: false, history: false, cookies: false, tabs: true });
+  // And importing Firefox's session tabs likewise.
+  await page.locator(".import-source", { hasText: "Mozilla Firefox" }).click();
+  await expect(box).toBeChecked();
+  await untick(page, "bookmarks", "history", "cookies", "extensions");
   await page.locator('[data-action="import-run"]').click();
   expect(await last(page, "migration.run")).toEqual({ id: FIREFOX.id, bookmarks: false, history: false, cookies: false, tabs: true });
   const done = page.locator(".import-report");
@@ -484,4 +499,53 @@ test("the open tabs of a Firefox session are an option of their own, off until a
   await expect(done).toContainText("Папка «Вкладки прошлой сессии: Firefox» добавлена в закладки.");
   await expect(done).toContainText("Вкладок пропущено: 2");
   expect(errors.filter((error) => !error.includes("migration.run"))).toEqual([]);
+});
+
+test("cookies from a JSON or Netscape file can be imported from its own card", async ({ page }) => {
+  const card = page.locator(".section", { has: page.locator("h2", { hasText: "Cookie (входы на сайты) из файла" }) });
+  const errors = await open(page, {
+    "migration.import_cookies_file": { imported: 8, app_bound: 0, unreadable: 0, skipped: 2, truncated: false, error: null, unsupported: false },
+  });
+  const run = page.locator('[data-action="cookies-import"]');
+  await expect(run).toBeDisabled();
+  const json = '[{"domain":".yandex.ru","name":"Session_id","value":"x"}]';
+  await page.locator('[data-action="cookies-file"]').setInputFiles({ name: "cookies.json", mimeType: "application/json", buffer: Buffer.from(json) });
+  await expect(run).toBeEnabled();
+  await run.click();
+  await expect.poll(() => count(page, "migration.import_cookies_file")).toBe(1);
+  expect(await last(page, "migration.import_cookies_file")).toEqual({ text: json });
+  const report = card.locator(".import-report");
+  await expect(report).toContainText("Перенесено cookie: 8.");
+  await expect(report).toContainText("Пропущено cookie: 2");
+  expect(errors).toEqual([]);
+});
+
+test("a cookie file over 2 MB or malformed or in a private window is handled cleanly", async ({ page }) => {
+  const card = page.locator(".section", { has: page.locator("h2", { hasText: "Cookie (входы на сайты) из файла" }) });
+  const errors = await open(page, {
+    "migration.import_cookies_file": { __error: { code: "migration_cookies_file_malformed", message: "malformed" } },
+  });
+  await page.locator('[data-action="cookies-file"]').setInputFiles({
+    name: "big.json",
+    mimeType: "application/json",
+    buffer: Buffer.alloc(2 * 1024 * 1024 + 1, "a"),
+  });
+  await expect(card.locator(".notice.warn")).toContainText("Файл больше 2 МБ");
+  await expect(page.locator('[data-action="cookies-import"]')).toBeDisabled();
+
+  await page.locator('[data-action="cookies-file"]').setInputFiles({
+    name: "bad.txt",
+    mimeType: "text/plain",
+    buffer: Buffer.from("not cookies"),
+  });
+  await page.locator('[data-action="cookies-import"]').click();
+  await expect(card.locator(".notice.danger")).toContainText("Файл не распознан как JSON");
+  expect(errors.filter((error) => !error.includes("migration.import_cookies_file"))).toEqual([]);
+
+  await page.goto("about:blank");
+  const privErrors = await open(page, { "page.init": { ...defaults["page.init"], ui: { ...defaults["page.init"].ui, lang: "ru" }, private: true, section: "import" } });
+  await expect(page.locator('[data-action="cookies-file"]')).toBeDisabled();
+  await expect(page.locator('[data-action="cookies-import"]')).toBeDisabled();
+  await expect(card.locator(".notice.warn")).toContainText("В приватном окне cookie не переносятся.");
+  expect(privErrors).toEqual([]);
 });

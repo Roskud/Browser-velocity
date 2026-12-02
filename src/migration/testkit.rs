@@ -763,3 +763,90 @@ pub fn write_local_state_key(user_data: &Path, wrapped: &[u8]) -> Outcome {
     });
     fs::write(user_data.join("Local State"), document.to_string()).map_err(text)
 }
+
+/// One tab for [`write_chromium_session`]: window id, position, URL and title.
+pub struct SessionTab<'a> {
+    pub window_id: i32,
+    pub tab_id: i32,
+    pub index: i32,
+    pub url: &'a str,
+    pub title: &'a str,
+}
+
+impl<'a> SessionTab<'a> {
+    pub fn new(window_id: i32, tab_id: i32, index: i32, url: &'a str, title: &'a str) -> Self {
+        Self {
+            window_id,
+            tab_id,
+            index,
+            url,
+            title,
+        }
+    }
+}
+
+/// Packs one Chromium SNSS command record (`[size: u16 LE][cmd: u8][body]`).
+pub fn snss_command(cmd: u8, body: &[u8]) -> Vec<u8> {
+    let size = u16::try_from(1 + body.len()).expect("SNSS command fits u16");
+    let mut out = size.to_le_bytes().to_vec();
+    out.push(cmd);
+    out.extend_from_slice(body);
+    out
+}
+
+/// Packs `cmd = 6` (`UpdateTabNavigation`) in Chromium's `base::Pickle` wire shape.
+pub fn snss_nav_command(tab_id: i32, nav_index: i32, url: &str, title: &str) -> Vec<u8> {
+    let mut pickle = Vec::new();
+    pickle.extend_from_slice(&tab_id.to_le_bytes());
+    pickle.extend_from_slice(&nav_index.to_le_bytes());
+    let u = url.as_bytes();
+    pickle.extend_from_slice(&(i32::try_from(u.len()).unwrap()).to_le_bytes());
+    pickle.extend_from_slice(u);
+    pickle.resize((pickle.len() + 3) & !3, 0);
+    let t16: Vec<u16> = title.encode_utf16().collect();
+    pickle.extend_from_slice(&(i32::try_from(t16.len()).unwrap()).to_le_bytes());
+    for unit in t16 {
+        pickle.extend_from_slice(&unit.to_le_bytes());
+    }
+    pickle.resize((pickle.len() + 3) & !3, 0);
+
+    let mut body = u32::try_from(pickle.len()).unwrap().to_le_bytes().to_vec();
+    body.extend_from_slice(&pickle);
+    snss_command(6, &body)
+}
+
+/// Encodes open tabs into a Chromium `SNSS` v3 binary stream.
+pub fn encode_chromium_session(tabs: &[SessionTab<'_>]) -> Vec<u8> {
+    let mut out = b"SNSS".to_vec();
+    out.extend_from_slice(&3i32.to_le_bytes());
+    let mut seen_windows = Vec::new();
+    for tab in tabs {
+        if !seen_windows.contains(&tab.window_id) {
+            seen_windows.push(tab.window_id);
+            let mut body = tab.window_id.to_le_bytes().to_vec();
+            body.extend_from_slice(&0i32.to_le_bytes()); // TYPE_NORMAL
+            out.extend_from_slice(&snss_command(9, &body));
+        }
+        let mut tw = tab.window_id.to_le_bytes().to_vec();
+        tw.extend_from_slice(&tab.tab_id.to_le_bytes());
+        out.extend_from_slice(&snss_command(0, &tw));
+
+        let mut ti = tab.tab_id.to_le_bytes().to_vec();
+        ti.extend_from_slice(&tab.index.to_le_bytes());
+        out.extend_from_slice(&snss_command(2, &ti));
+
+        out.extend_from_slice(&snss_nav_command(tab.tab_id, 0, tab.url, tab.title));
+
+        let mut sel = tab.tab_id.to_le_bytes().to_vec();
+        sel.extend_from_slice(&0i32.to_le_bytes());
+        out.extend_from_slice(&snss_command(7, &sel));
+    }
+    out
+}
+
+/// Writes `Sessions/Session_<stamp>` inside a Chromium `profile`.
+pub fn write_chromium_session(profile: &Path, stamp: &str, bytes: &[u8]) -> Outcome {
+    let dir = profile.join("Sessions");
+    fs::create_dir_all(&dir).map_err(text)?;
+    fs::write(dir.join(format!("Session_{stamp}")), bytes).map_err(text)
+}

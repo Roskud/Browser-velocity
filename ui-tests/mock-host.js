@@ -261,6 +261,7 @@ const defaults = {
     history: { imported: 5310, already_present: 40, skipped: 7, truncated: true, limit: 20000 },
     cookies: { imported: 812, app_bound: 0, unreadable: 0, skipped: 3, truncated: false, error: null, unsupported: false },
   },
+  "migration.import_cookies_file": { imported: 12, app_bound: 0, unreadable: 0, skipped: 1, truncated: false, error: null, unsupported: false },
   "extensions.take_offer": { id: null },
   "extensions.list": extensionList,
   "extensions.set_enabled": extensionList,

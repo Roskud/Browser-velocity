@@ -128,6 +128,83 @@ pub fn handle(
                 Err(err) => Some(Err(err)),
             }
         }
+        "migration.import_cookies_file" => {
+            #[derive(Deserialize)]
+            struct CookieFileImport {
+                text: String,
+            }
+            let import: CookieFileImport = match args(raw) {
+                Ok(import) => import,
+                Err(err) => return Some(Err(err)),
+            };
+            let mut raw_text = import.text;
+            if win.private {
+                zeroize::Zeroize::zeroize(&mut raw_text);
+                return Some(Err(CmdError::new(
+                    "migration_cookies_private",
+                    "cookies are not imported into a private window",
+                )));
+            }
+            if core.migration_running {
+                zeroize::Zeroize::zeroize(&mut raw_text);
+                return Some(Err(CmdError::new(
+                    "migration_busy",
+                    "an import is under way already",
+                )));
+            }
+            let now_unix_s = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs() as i64);
+            let parsed = super::cookies::parse_import_file(raw_text.as_bytes(), now_unix_s);
+            zeroize::Zeroize::zeroize(&mut raw_text);
+            let set = match parsed {
+                Ok(set) => set,
+                Err(super::cookies::CookieFileError::TooLarge) => {
+                    return Some(Err(CmdError::new(
+                        "too_large",
+                        "the file is larger than 2 MB",
+                    )));
+                }
+                Err(super::cookies::CookieFileError::Malformed) => {
+                    return Some(Err(CmdError::new(
+                        "migration_cookies_file_malformed",
+                        "the cookie file is damaged or in an unknown format",
+                    )));
+                }
+            };
+            let window = win.id();
+            let tab = caller.tab;
+            let imported = Imported {
+                report: Report {
+                    browser: String::new(),
+                    profile: String::new(),
+                    bookmarks: None,
+                    history: None,
+                    cookies: None,
+                    tabs: None,
+                },
+                cookies: Some(Ok(set)),
+            };
+            core.migration_running = true;
+            match core.events.send_event(UserEvent::Task(Box::new(move |app| {
+                put_cookies(
+                    app,
+                    window,
+                    tab,
+                    imported,
+                    Box::new(move |_, report| {
+                        let outcome = report.cookies.unwrap_or_default();
+                        responder.send(serde_json::to_value(outcome).map_err(CmdError::internal))
+                    }),
+                );
+            }))) {
+                Ok(()) => None,
+                Err(err) => {
+                    core.migration_running = false;
+                    Some(Err(CmdError::internal(err)))
+                }
+            }
+        }
         // Which extensions the profile listed under `id` has.
         "migration.extensions" => {
             #[derive(Deserialize)]
@@ -342,7 +419,7 @@ pub fn start_import(
     let Some(source) = core.migration.get(id).cloned() else {
         return Err(unknown_source());
     };
-    if !options.bookmarks && !options.history && !options.cookies {
+    if !options.bookmarks && !options.history && !options.cookies && !options.tabs {
         return Err(command_error(ImportError::NothingChosen));
     }
     let own_dir = core.profile_paths.dir().to_path_buf();
@@ -480,7 +557,7 @@ fn put_portion(
     app: &mut App,
     window: tao::window::WindowId,
     tab: Option<TabId>,
-    cookies: Vec<super::Cookie>,
+    mut cookies: Vec<super::Cookie>,
     from: usize,
     mut outcome: CookieReport,
     report: Report,
@@ -503,16 +580,26 @@ fn put_portion(
         report.cookies = Some(outcome);
         done(app, report)
     };
-    match view.map(|view| view.add_cookies(&cookies[from..end])) {
+    let result = view.map(|view| view.add_cookies(&cookies[from..end]));
+    for cookie in &mut cookies[from..end] {
+        zeroize::Zeroize::zeroize(&mut cookie.value);
+    }
+    match result {
         Some(Some((added, refused))) => {
             outcome.imported += added;
             outcome.skipped += refused;
         }
         Some(None) => {
+            for cookie in &mut cookies[end..] {
+                zeroize::Zeroize::zeroize(&mut cookie.value);
+            }
             outcome.unsupported = true;
             return finish(app, outcome, report, done);
         }
         None => {
+            for cookie in &mut cookies[end..] {
+                zeroize::Zeroize::zeroize(&mut cookie.value);
+            }
             // The window or its ordinary tabs are gone.
             if outcome.imported == 0 {
                 outcome.error = Some("migration_cookies_no_view".into());

@@ -64,10 +64,14 @@ use std::{
 use rusqlite::Connection;
 use serde::Serialize;
 
+#[cfg(shell)]
+pub(crate) use cookies::parse_import_file as parse_cookie_import_file;
 pub use cookies::{Cookie, CookieSet, SameSite};
 pub use discover::{discover, Roots};
 pub use files::{remove_leftover_copies, scratch_dir};
 pub use pages::{chromium_time_to_unix_ms, firefox_time_to_unix_ms};
+#[cfg(shell)]
+pub(crate) use sessions::chromium_tabs;
 
 use crate::{
     bookmarks::{self, BookmarkError, NewBookmark},

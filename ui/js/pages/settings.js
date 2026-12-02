@@ -705,7 +705,7 @@ function importView() {
       if (kind === "bookmarks" && chosen.bookmarks_encrypted) return "set.import.kind.bookmarks.encrypted";
       if (kind === "cookies" && info.private) return "set.import.kind.cookies.private";
       if (kind === "extensions" && isFirefox(chosen)) return "set.import.kind.extensions.firefox";
-      if (kind === "tabs") return isFirefox(chosen) ? "set.import.kind.tabs.none" : "set.import.kind.tabs.not_read";
+      if (kind === "tabs") return "set.import.kind.tabs.none";
       if (kind === "extensions" && chosen.extensions && info.platform !== "windows") return "set.import.kind.extensions.unsupported";
       return `set.import.kind.${kind}.none`;
     }
@@ -814,8 +814,101 @@ function importView() {
       h("p.section-note", { text: t("set.import.where") }),
       h("p.section-note", { text: t("set.import.file_hint") })
     ),
+    cookieImportSection(),
     passwordImportSection(),
   ];
+}
+
+const cookieFile = {
+  file: null,
+  running: false,
+  report: null,
+  failure: null,
+};
+
+const cookieFileInput = h("input", {
+  type: "file",
+  accept: ".json,.txt,application/json,text/plain",
+  attrs: { "aria-label": t("set.cookies.import.file"), "data-action": "cookies-file" },
+  onchange: () => {
+    cookieFile.file = cookieFileInput.files && cookieFileInput.files[0] ? cookieFileInput.files[0] : null;
+    cookieFile.report = null;
+    cookieFile.failure = null;
+    render();
+  },
+});
+
+function cookieImportFailureText(error) {
+  if (error && error.code === "too_large") return t("set.cookies.import.too_large");
+  if (error && error.code === "migration_cookies_file_malformed") return t("set.cookies.import.malformed");
+  if (error && error.code === "migration_cookies_private") return t("error.migration_cookies_private");
+  if (error && error.code === "read_failed") return t("error.read_failed");
+  return errorText(error);
+}
+
+let shownCookieReport = null;
+
+function cookieFileReport(report) {
+  if (report.unsupported) return notice("warn", t("set.import.done.cookies_unsupported"));
+  if (report.error) {
+    const key = `set.import.done.${report.error}`;
+    return notice("danger", has(key) ? t(key, { browser: "" }) : t("set.import.done.cookies_failed"));
+  }
+  const appeared = report !== shownCookieReport;
+  shownCookieReport = report;
+  const lines = [
+    h("b", {
+      text: report.imported > 0 ? t("set.import.done.cookies", { n: report.imported }) : t("set.import.done.cookies_none"),
+    }),
+  ];
+  if (report.skipped > 0) lines.push(h("div", { text: t("set.import.done.cookies_skipped", { n: report.skipped }) }));
+  if (report.truncated) lines.push(h("div", { text: t("set.import.done.cookies_truncated") }));
+  return h(appeared ? "div.import-report.report-enter" : "div.import-report", lines);
+}
+
+async function importCookiesFromFile() {
+  const file = cookieFile.file;
+  if (!file || cookieFile.running || info.private) return;
+  cookieFile.running = true;
+  cookieFile.report = null;
+  cookieFile.failure = null;
+  render();
+  let text = null;
+  try {
+    text = await file.text();
+  } catch {
+    cookieFile.failure = { code: "read_failed" };
+  }
+  if (text !== null) {
+    try {
+      cookieFile.report = await call("migration.import_cookies_file", { text });
+    } catch (error) {
+      cookieFile.failure = error;
+    }
+  }
+  cookieFile.running = false;
+  render();
+}
+
+function cookieImportSection() {
+  const file = cookieFile.file;
+  const tooLarge = !!file && file.size > MAX_MESSAGE_BYTES;
+  cookieFileInput.disabled = info.private || cookieFile.running;
+  const run = h("button.btn.primary", {
+    attrs: { "data-action": "cookies-import" },
+    disabled: info.private || !file || tooLarge || cookieFile.running,
+    text: cookieFile.running ? t("set.cookies.import.running") : t("set.cookies.import.run"),
+    onclick: importCookiesFromFile,
+  });
+  return section(
+    t("set.cookies.import.title"),
+    h("p.section-note", { text: t("set.cookies.import.note") }),
+    info.private ? notice("warn", t("error.migration_cookies_private")) : null,
+    tooLarge ? notice("warn", t("set.cookies.import.too_large")) : null,
+    h("div.import-actions", cookieFileInput, run, cookieFile.running ? h("span.spinner") : null),
+    cookieFile.failure ? notice("danger", cookieImportFailureText(cookieFile.failure)) : null,
+    cookieFile.report ? cookieFileReport(cookieFile.report) : null
+  );
 }
 
 // ---- Saved passwords -----------------------------------------------------------

@@ -2644,6 +2644,74 @@ fn step_import(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                     "with the cookie database locked, the report says {cookies:?}"
                 ));
             }
+            // Also check Chromium SNSS session parsing and exported cookie-file
+            // parsing (Cookie-Editor JSON + Netscape cookies.txt -> WebView2).
+            let snss = crate::migration::testkit::encode_chromium_session(&[
+                crate::migration::testkit::SessionTab::new(
+                    1,
+                    1,
+                    0,
+                    "https://import-tab.velocity-selftest.invalid/",
+                    "Imported Tab",
+                ),
+            ]);
+            let tabs = crate::migration::chromium_tabs(&snss)
+                .map_err(|_| "chromium SNSS parser rejected self-test stream".to_string());
+            match tabs {
+                Ok(set) if set.items.len() == 1 => {}
+                Ok(set) => {
+                    return Poll::Fail(format!(
+                        "chromium SNSS parser returned {} tab(s), expected 1",
+                        set.items.len()
+                    ));
+                }
+                Err(err) => return Poll::Fail(err),
+            }
+            let now_s = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs() as i64);
+            let future = now_s + 3600;
+            let json_cookies = format!(
+                r#"[{{"domain":"{COOKIE_HOST}","name":"__Host-file-gap","value":"{}","path":"/","secure":true,"httpOnly":true,"hostOnly":true,"session":true,"sameSite":"lax"}},{{"domain":"{COOKIE_DOMAIN}","name":"file_domain","value":"{}","path":"/","secure":true,"httpOnly":false,"hostOnly":false,"expirationDate":{future}}}]"#,
+                test.import_cookie_value, test.import_cookie_value
+            );
+            let netscape_cookies = format!(
+                "# Netscape HTTP Cookie File\n#HttpOnly_{COOKIE_DOMAIN}\tTRUE\t/\tTRUE\t{future}\tfile_netscape\t{}\n",
+                test.import_cookie_value
+            );
+            let mut file_cookies = match (
+                crate::migration::parse_cookie_import_file(json_cookies.as_bytes(), now_s),
+                crate::migration::parse_cookie_import_file(netscape_cookies.as_bytes(), now_s),
+            ) {
+                (Ok(a), Ok(b)) if a.cookies.len() == 2 && b.cookies.len() == 1 => {
+                    let mut all = a.cookies;
+                    all.extend(b.cookies);
+                    all
+                }
+                other => {
+                    return Poll::Fail(format!("cookie file import parser returned {other:?}"));
+                }
+            };
+            #[cfg(windows)]
+            {
+                let view = win
+                    .strip
+                    .tabs()
+                    .iter()
+                    .find(|t| t.context == crate::tabs::DEFAULT_CONTEXT)
+                    .and_then(|t| win.view(t.id));
+                match view.and_then(|v| v.add_cookies(&file_cookies)) {
+                    Some((3, 0)) => {}
+                    other => {
+                        return Poll::Fail(format!(
+                            "engine refused exported file cookies: {other:?}"
+                        ));
+                    }
+                }
+                file_cookies.clear();
+            }
+            let _ = &file_cookies;
+
             test.import_locked = Some(
                 "with the cookie database held by the other browser alone the bookmarks still came, and the report said the cookies were locked by a running browser".into(),
             );

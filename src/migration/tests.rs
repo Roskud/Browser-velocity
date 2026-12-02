@@ -955,6 +955,51 @@ fn asking_for_open_tabs_where_there_is_no_session_file_says_so() {
 }
 
 #[test]
+fn chromium_open_tabs_come_into_a_folder_from_newest_session() {
+    use super::testkit::{encode_chromium_session, write_chromium_session, SessionTab};
+
+    let computer = Computer::new();
+    let profile = computer.local("Microsoft/Edge/User Data/Default");
+    write_chromium_bookmarks(&profile, &[], &[], &[]).unwrap();
+
+    let older =
+        encode_chromium_session(&[SessionTab::new(1, 10, 0, "https://old.example/", "Old tab")]);
+    write_chromium_session(&profile, "13440695231218824", &older).unwrap();
+
+    // Slightly newer Session_ suffix picks the active session cleanly.
+    let newer = encode_chromium_session(&[
+        SessionTab::new(1, 20, 0, "https://yandex.ru/", "Яндекс"),
+        SessionTab::new(1, 21, 1, "edge://settings/", "Settings"),
+    ]);
+    write_chromium_session(&profile, "13440696852627893", &newer).unwrap();
+
+    let source = computer.source("Edge");
+    assert!(source.session.is_some());
+    let mut conn = conn();
+    let report = run_import(
+        &mut conn,
+        &source,
+        Options {
+            tabs: true,
+            ..Options::default()
+        },
+        &computer.own,
+        Language::Russian,
+    )
+    .unwrap();
+    assert_eq!(
+        outline(&conn, OTHER_ID),
+        [
+            "Вкладки прошлой сессии: Edge/",
+            "  Яндекс -> https://yandex.ru/",
+        ]
+    );
+    let tabs = report.tabs.unwrap();
+    assert_eq!((tabs.imported, tabs.skipped), (1, 1));
+    assert_eq!(tabs.error, None);
+}
+
+#[test]
 fn firefox_bookmarks_and_history_come_from_one_copy() {
     let computer = Computer::new();
     let base = computer.roaming("Mozilla/Firefox");

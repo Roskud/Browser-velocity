@@ -99,6 +99,271 @@ impl CookieSet {
     }
 }
 
+/// Why an exported cookie file could not be read.
+#[cfg(any(shell, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CookieFileError {
+    TooLarge,
+    Malformed,
+}
+
+/// Parses an exported cookie file — either Cookie-Editor / DevTools JSON
+/// (`[...]` or `{"cookies":[...]}`) or Netscape `cookies.txt` — filtering out
+/// expired, partitioned, oversized and localhost entries cleanly.
+#[cfg(any(shell, test))]
+pub(crate) fn parse_import_file(
+    bytes: &[u8],
+    now_unix_s: i64,
+) -> Result<CookieSet, CookieFileError> {
+    if bytes.len() > crate::security::ipc::MAX_MESSAGE_BYTES {
+        return Err(CookieFileError::TooLarge);
+    }
+    let text = std::str::from_utf8(bytes).map_err(|_| CookieFileError::Malformed)?;
+    let trimmed = text.trim_start_matches('\u{FEFF}').trim();
+    if trimmed.is_empty() {
+        return Err(CookieFileError::Malformed);
+    }
+    if trimmed.starts_with('[') || trimmed.starts_with('{') {
+        parse_cookie_json(trimmed, now_unix_s)
+    } else {
+        parse_cookie_netscape(trimmed, now_unix_s)
+    }
+}
+
+#[cfg(any(shell, test))]
+fn parse_cookie_json(text: &str, now_unix_s: i64) -> Result<CookieSet, CookieFileError> {
+    use serde_json::Value;
+
+    let value: Value = serde_json::from_str(text).map_err(|_| CookieFileError::Malformed)?;
+    let items = match &value {
+        Value::Array(items) => items,
+        Value::Object(map) => match map.get("cookies").and_then(Value::as_array) {
+            Some(items) => items,
+            None => return Err(CookieFileError::Malformed),
+        },
+        _ => return Err(CookieFileError::Malformed),
+    };
+
+    let mut set = CookieSet::default();
+    let mut cookie_shaped = 0usize;
+    for entry in items {
+        let Some(obj) = entry.as_object() else {
+            set.skipped += 1;
+            continue;
+        };
+        let Some(domain) = obj.get("domain").and_then(Value::as_str) else {
+            set.skipped += 1;
+            continue;
+        };
+        let Some(name) = obj.get("name").and_then(Value::as_str) else {
+            set.skipped += 1;
+            continue;
+        };
+        cookie_shaped += 1;
+
+        let val_str = match obj.get("value") {
+            Some(Value::String(s)) => s.as_str(),
+            None | Some(Value::Null) => "",
+            Some(_) => {
+                set.skipped += 1;
+                continue;
+            }
+        };
+        let path = match obj.get("path").and_then(Value::as_str) {
+            Some(p) if !p.is_empty() => p.to_string(),
+            _ => "/".to_string(),
+        };
+        if let Some(pk) = obj.get("partitionKey") {
+            let empty_obj = matches!(pk, Value::Object(m) if m.is_empty());
+            if !pk.is_null() && !empty_obj {
+                set.skipped += 1;
+                continue;
+            }
+        }
+        let session = obj.get("session").and_then(Value::as_bool) == Some(true);
+        let expires_unix_s = if session {
+            None
+        } else {
+            match obj.get("expirationDate").or_else(|| obj.get("expires")) {
+                None | Some(Value::Null) => None,
+                Some(v) => {
+                    let Some(mut num) = v.as_f64() else {
+                        set.skipped += 1;
+                        continue;
+                    };
+                    if !num.is_finite() {
+                        set.skipped += 1;
+                        continue;
+                    }
+                    if num <= 0.0 {
+                        None
+                    } else {
+                        if num > 1_000_000_000_000.0 {
+                            num /= 1000.0;
+                        }
+                        Some((num.min(i64::MAX as f64)).floor() as i64)
+                    }
+                }
+            }
+        };
+
+        let raw_host = domain.trim();
+        let host = match obj.get("hostOnly").and_then(Value::as_bool) {
+            Some(true) => raw_host.trim_start_matches('.').to_string(),
+            Some(false) => {
+                if name.starts_with("__Host-") || raw_host.starts_with('.') {
+                    if name.starts_with("__Host-") {
+                        raw_host.trim_start_matches('.').to_string()
+                    } else {
+                        raw_host.to_string()
+                    }
+                } else {
+                    format!(".{raw_host}")
+                }
+            }
+            None => {
+                if name.starts_with("__Host-") {
+                    raw_host.trim_start_matches('.').to_string()
+                } else {
+                    raw_host.to_string()
+                }
+            }
+        };
+
+        let same_site = match obj
+            .get("sameSite")
+            .and_then(Value::as_str)
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("none" | "no_restriction") => SameSite::None,
+            Some("lax") => SameSite::Lax,
+            Some("strict") => SameSite::Strict,
+            _ => SameSite::Unspecified,
+        };
+
+        let cookie = Cookie {
+            host,
+            name: name.to_string(),
+            value: val_str.to_string(),
+            path,
+            expires_unix_s,
+            secure: obj.get("secure").and_then(Value::as_bool).unwrap_or(false),
+            http_only: obj
+                .get("httpOnly")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            same_site,
+        };
+        if !set.offer(cookie, now_unix_s) {
+            break;
+        }
+    }
+    if !items.is_empty() && cookie_shaped == 0 {
+        return Err(CookieFileError::Malformed);
+    }
+    Ok(set)
+}
+
+#[cfg(any(shell, test))]
+fn parse_cookie_netscape(text: &str, now_unix_s: i64) -> Result<CookieSet, CookieFileError> {
+    fn parse_bool(s: &str) -> Option<bool> {
+        let trimmed = s.trim();
+        if trimmed.eq_ignore_ascii_case("true") {
+            Some(true)
+        } else if trimmed.eq_ignore_ascii_case("false") {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    let mut set = CookieSet::default();
+    let mut saw_header = false;
+    let mut parsed_rows = 0usize;
+    let mut bad_rows = 0usize;
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.trim().is_empty() {
+            continue;
+        }
+        let (http_only, row) = if let Some(rest) = line.strip_prefix("#HttpOnly_") {
+            (true, rest)
+        } else if line.starts_with('#') {
+            let lower = line.to_ascii_lowercase();
+            if lower.contains("netscape") || lower.contains("http cookie file") {
+                saw_header = true;
+            }
+            continue;
+        } else {
+            (false, line)
+        };
+
+        let mut cols = row.splitn(7, '\t');
+        let (
+            Some(raw_host),
+            Some(sub_s),
+            Some(raw_path),
+            Some(sec_s),
+            Some(exp_s),
+            Some(name),
+            Some(value),
+        ) = (
+            cols.next(),
+            cols.next(),
+            cols.next(),
+            cols.next(),
+            cols.next(),
+            cols.next(),
+            cols.next(),
+        )
+        else {
+            bad_rows += 1;
+            continue;
+        };
+        let (Some(include_subdomains), Some(secure), Ok(exp)) = (
+            parse_bool(sub_s),
+            parse_bool(sec_s),
+            exp_s.trim().parse::<i64>(),
+        ) else {
+            bad_rows += 1;
+            continue;
+        };
+        parsed_rows += 1;
+        let raw_host = raw_host.trim();
+        let host = if name.starts_with("__Host-") || !include_subdomains {
+            raw_host.trim_start_matches('.').to_string()
+        } else if raw_host.starts_with('.') {
+            raw_host.to_string()
+        } else {
+            format!(".{raw_host}")
+        };
+        let cookie = Cookie {
+            host,
+            name: name.to_string(),
+            value: value.to_string(),
+            path: if raw_path.is_empty() {
+                "/".to_string()
+            } else {
+                raw_path.to_string()
+            },
+            expires_unix_s: (exp > 0).then_some(exp),
+            secure,
+            http_only,
+            same_site: SameSite::Unspecified,
+        };
+        if !set.offer(cookie, now_unix_s) {
+            break;
+        }
+    }
+    if parsed_rows == 0 && !saw_header {
+        return Err(CookieFileError::Malformed);
+    }
+    set.skipped += bad_rows;
+    Ok(set)
+}
+
 /// Is a cookie one to hand to the engine?
 fn usable(cookie: &Cookie, now_unix_s: i64) -> bool {
     let host = cookie.host.trim_start_matches('.').to_ascii_lowercase();
@@ -708,5 +973,67 @@ mod tests {
         });
         let unwrapped = os_crypt_key(local_state.to_string().as_bytes()).unwrap();
         assert_eq!(*unwrapped, key);
+    }
+
+    #[test]
+    fn parse_import_file_reads_cookie_editor_json_shapes() {
+        let future = NOW + 86_400;
+        let past = NOW - 86_400;
+        let input = format!(
+            "\u{FEFF}[
+                {{\"domain\":\".google.com\",\"name\":\"SID\",\"value\":\"g-sid\",\"path\":\"/\",\"secure\":true,\"httpOnly\":true,\"hostOnly\":false,\"sameSite\":\"lax\",\"expirationDate\":{future}.5}},
+                {{\"domain\":\"accounts.google.com\",\"name\":\"__Host-GAPS\",\"value\":\"gap\",\"path\":\"/\",\"secure\":true,\"httpOnly\":true,\"hostOnly\":true,\"sameSite\":\"unspecified\",\"session\":true}},
+                {{\"domain\":\"yandex.ru\",\"name\":\"Session_id\",\"value\":\"y-sess\",\"path\":\"/\",\"secure\":true,\"httpOnly\":true,\"hostOnly\":false,\"sameSite\":\"no_restriction\",\"expirationDate\":{ms}}},
+                {{\"domain\":\".example.com\",\"name\":\"old\",\"value\":\"v\",\"expirationDate\":{past}}},
+                {{\"domain\":\".example.com\",\"name\":\"chip\",\"value\":\"v\",\"partitionKey\":{{\"topLevelSite\":\"https://site.example\"}}}},
+                {{\"domain\":\"localhost\",\"name\":\"own\",\"value\":\"v\"}}
+            ]",
+            ms = future * 1000
+        );
+        let set = parse_import_file(input.as_bytes(), NOW).unwrap();
+        assert_eq!(set.cookies.len(), 3);
+        assert_eq!(set.skipped, 3);
+        assert_eq!(set.cookies[0].host, ".google.com");
+        assert_eq!(set.cookies[0].same_site, SameSite::Lax);
+        assert_eq!(set.cookies[0].expires_unix_s, Some(future));
+        assert_eq!(set.cookies[1].host, "accounts.google.com");
+        assert_eq!(set.cookies[1].expires_unix_s, None);
+        assert_eq!(set.cookies[2].host, ".yandex.ru");
+        assert_eq!(set.cookies[2].same_site, SameSite::None);
+        assert_eq!(set.cookies[2].expires_unix_s, Some(future));
+    }
+
+    #[test]
+    fn parse_import_file_reads_netscape_cookies_txt_and_rejects_garbage() {
+        let future = NOW + 3600;
+        let past = NOW - 10;
+        let txt = format!(
+            "# Netscape HTTP Cookie File\n\
+             #HttpOnly_.yandex.ru\tTRUE\t/\tTRUE\t{future}\tSession_id\tabc\n\
+             accounts.google.com\tFALSE\t/\tTRUE\t0\t__Host-1\tsess\n\
+             .expired.example\tTRUE\t/\tFALSE\t{past}\told\t1\n\
+             not-enough-columns\n"
+        );
+        let set = parse_import_file(txt.as_bytes(), NOW).unwrap();
+        assert_eq!(set.cookies.len(), 2);
+        assert_eq!(set.skipped, 2);
+        assert!(set.cookies[0].http_only);
+        assert_eq!(set.cookies[0].host, ".yandex.ru");
+        assert!(!set.cookies[1].http_only);
+        assert_eq!(set.cookies[1].expires_unix_s, None);
+
+        // Object wrapper also accepted, while non-cookie JSON / plain text / >2MB rejected.
+        let wrapped = br#"{"cookies":[]}"#;
+        assert_eq!(parse_import_file(wrapped, NOW).unwrap().cookies.len(), 0);
+        assert_eq!(
+            parse_import_file(br#"[{"url":"https://a.example"}]"#, NOW),
+            Err(CookieFileError::Malformed)
+        );
+        assert_eq!(
+            parse_import_file(b"just some random text", NOW),
+            Err(CookieFileError::Malformed)
+        );
+        let big = vec![b'a'; crate::security::ipc::MAX_MESSAGE_BYTES + 1];
+        assert_eq!(parse_import_file(&big, NOW), Err(CookieFileError::TooLarge));
     }
 }

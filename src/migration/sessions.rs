@@ -114,18 +114,249 @@ pub(crate) fn firefox_tabs(json: &[u8]) -> Result<TabSet, Malformed> {
     })
 }
 
+/// Decodes Chromium's binary session stream (`SNSS`, version 1 or 3), taking
+/// currently open tabs of normal browser windows and leaving closed windows,
+/// closed tabs, popups and internal browser pages out.
+pub(crate) fn chromium_tabs(bytes: &[u8]) -> Result<TabSet, Malformed> {
+    use std::collections::{BTreeMap, HashMap, HashSet};
+
+    const SNSS_MAGIC: &[u8; 4] = b"SNSS";
+    const CMD_SET_TAB_WINDOW: u8 = 0;
+    const CMD_SET_TAB_INDEX: u8 = 2;
+    const CMD_UPDATE_NAV: u8 = 6;
+    const CMD_SELECTED_NAV: u8 = 7;
+    const CMD_SET_WINDOW_TYPE: u8 = 9;
+    const CMD_TAB_CLOSED: u8 = 16;
+    const CMD_WINDOW_CLOSED: u8 = 17;
+    const WINDOW_TYPE_NORMAL: i32 = 0;
+
+    #[derive(Default)]
+    struct TabState {
+        first_seen: usize,
+        window_id: Option<i32>,
+        index: i32,
+        navs: BTreeMap<i32, (String, String)>,
+        selected: Option<i32>,
+    }
+
+    fn i32_le(bytes: &[u8], at: usize) -> Option<i32> {
+        let slice = bytes.get(at..at + 4)?;
+        Some(i32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+    }
+
+    fn parse_nav_pickle(body: &[u8]) -> Option<(i32, i32, String, String)> {
+        let payload_len = u32::from_le_bytes(*body.get(..4)?.first_chunk::<4>()?) as usize;
+        let p = body.get(4..4usize.checked_add(payload_len)?)?;
+        let mut off = 0usize;
+        let read_i32 = |p: &[u8], off: &mut usize| -> Option<i32> {
+            let v = i32_le(p, *off)?;
+            *off += 4;
+            Some(v)
+        };
+        let tab_id = read_i32(p, &mut off)?;
+        let nav_index = read_i32(p, &mut off)?;
+        let url_len = usize::try_from(read_i32(p, &mut off)?).ok()?;
+        let url_end = off.checked_add(url_len)?;
+        let url = std::str::from_utf8(p.get(off..url_end)?).ok()?.to_string();
+        off = off.checked_add((url_len + 3) & !3)?;
+
+        let title_units = usize::try_from(read_i32(p, &mut off)?).ok()?;
+        let title_bytes = title_units.checked_mul(2)?;
+        let title_end = off.checked_add(title_bytes)?;
+        let raw_title = p.get(off..title_end)?;
+        let (pairs, _) = raw_title.as_chunks::<2>();
+        let units: Vec<u16> = pairs.iter().map(|c| u16::from_le_bytes(*c)).collect();
+        let title = String::from_utf16_lossy(&units);
+        Some((tab_id, nav_index, url, title))
+    }
+
+    let header = bytes.get(..8).ok_or(Malformed)?;
+    if &header[..4] != SNSS_MAGIC {
+        return Err(Malformed);
+    }
+    let version = i32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+    if !matches!(version, 1 | 3) {
+        return Err(Malformed);
+    }
+
+    let mut windows_order: HashMap<i32, usize> = HashMap::new();
+    let mut window_types: HashMap<i32, i32> = HashMap::new();
+    let mut closed_windows: HashSet<i32> = HashSet::new();
+    let mut tabs: HashMap<i32, TabState> = HashMap::new();
+    let mut closed_tabs: HashSet<i32> = HashSet::new();
+    let mut seen_seq = 0usize;
+
+    let mut ensure_window = |wid: i32| {
+        let len = windows_order.len();
+        *windows_order.entry(wid).or_insert(len)
+    };
+
+    let mut off = 8usize;
+    let mut records = 0usize;
+    while off + 2 <= bytes.len() {
+        let size = u16::from_le_bytes([bytes[off], bytes[off + 1]]) as usize;
+        off += 2;
+        if size == 0 {
+            break;
+        }
+        let Some(record) = bytes.get(off..off + size) else {
+            if records == 0 {
+                return Err(Malformed);
+            }
+            break;
+        };
+        off += size;
+        records += 1;
+
+        let cmd = record[0];
+        let body = &record[1..];
+        match cmd {
+            CMD_SET_TAB_WINDOW => {
+                if let (Some(wid), Some(tid)) = (i32_le(body, 0), i32_le(body, 4)) {
+                    ensure_window(wid);
+                    closed_tabs.remove(&tid);
+                    let entry = tabs.entry(tid).or_insert_with(|| {
+                        let seq = seen_seq;
+                        seen_seq += 1;
+                        TabState {
+                            first_seen: seq,
+                            ..TabState::default()
+                        }
+                    });
+                    entry.window_id = Some(wid);
+                }
+            }
+            CMD_SET_TAB_INDEX => {
+                if let (Some(tid), Some(index)) = (i32_le(body, 0), i32_le(body, 4)) {
+                    let entry = tabs.entry(tid).or_insert_with(|| {
+                        let seq = seen_seq;
+                        seen_seq += 1;
+                        TabState {
+                            first_seen: seq,
+                            ..TabState::default()
+                        }
+                    });
+                    entry.index = index;
+                }
+            }
+            CMD_UPDATE_NAV => {
+                if let Some((tid, nav_index, url, title)) = parse_nav_pickle(body) {
+                    let entry = tabs.entry(tid).or_insert_with(|| {
+                        let seq = seen_seq;
+                        seen_seq += 1;
+                        TabState {
+                            first_seen: seq,
+                            ..TabState::default()
+                        }
+                    });
+                    entry.navs.insert(nav_index, (url, title));
+                }
+            }
+            CMD_SELECTED_NAV => {
+                if let (Some(tid), Some(selected)) = (i32_le(body, 0), i32_le(body, 4)) {
+                    let entry = tabs.entry(tid).or_insert_with(|| {
+                        let seq = seen_seq;
+                        seen_seq += 1;
+                        TabState {
+                            first_seen: seq,
+                            ..TabState::default()
+                        }
+                    });
+                    entry.selected = Some(selected);
+                }
+            }
+            CMD_SET_WINDOW_TYPE => {
+                if let (Some(wid), Some(wtype)) = (i32_le(body, 0), i32_le(body, 4)) {
+                    ensure_window(wid);
+                    closed_windows.remove(&wid);
+                    window_types.insert(wid, wtype);
+                }
+            }
+            CMD_TAB_CLOSED => {
+                if let Some(tid) = i32_le(body, 0) {
+                    closed_tabs.insert(tid);
+                }
+            }
+            CMD_WINDOW_CLOSED => {
+                if let Some(wid) = i32_le(body, 0) {
+                    closed_windows.insert(wid);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut ordered: Vec<(usize, i32, usize, TabState)> = tabs
+        .into_iter()
+        .filter_map(|(tid, state)| {
+            if closed_tabs.contains(&tid) {
+                return None;
+            }
+            let wid = state.window_id?;
+            if closed_windows.contains(&wid) {
+                return None;
+            }
+            let win_order = *windows_order.get(&wid)?;
+            Some((win_order, state.index, state.first_seen, state))
+        })
+        .collect();
+    ordered.sort_by_key(|(win_order, index, first_seen, _)| (*win_order, *index, *first_seen));
+
+    let mut tally = Tally::default();
+    let mut items = Vec::new();
+    for (win_order, _, _, state) in ordered {
+        let wid = state.window_id.expect("filtered above");
+        let wtype = window_types
+            .get(&wid)
+            .copied()
+            .unwrap_or(WINDOW_TYPE_NORMAL);
+        let _ = win_order;
+        if wtype != WINDOW_TYPE_NORMAL {
+            tally.skipped += 1;
+            continue;
+        }
+        let chosen = state
+            .selected
+            .and_then(|idx| state.navs.get(&idx))
+            .or_else(|| state.navs.values().next_back());
+        let Some((url, title)) = chosen else {
+            tally.skipped += 1;
+            continue;
+        };
+        if !is_web_address(url) {
+            tally.skipped += 1;
+            continue;
+        }
+        if let Some(item) = tally.link(title, url) {
+            items.push(item);
+        }
+    }
+    Ok(TabSet {
+        items,
+        skipped: tally.skipped,
+        truncated: tally.truncated,
+    })
+}
+
 /// Reads the open tabs of `source` from its session file.
 pub(crate) fn read_tabs(source: &Source) -> Result<TabSet, ImportError> {
     let Some(file) = &source.session else {
         return Err(ImportError::Missing(Part::Tabs));
     };
-    let packed =
+    let bytes =
         files::read_limited(file, mozlz4::MAX_INPUT).map_err(|err| err.for_part(Part::Tabs))?;
-    let json = mozlz4::decompress(&packed).map_err(|err| {
-        tracing::debug!(?err, "a session file did not unpack");
-        ImportError::Malformed(Part::Tabs)
-    })?;
-    firefox_tabs(&json).map_err(|_| ImportError::Malformed(Part::Tabs))
+    match source.family {
+        super::Family::Firefox => {
+            let json = mozlz4::decompress(&bytes).map_err(|err| {
+                tracing::debug!(?err, "a session file did not unpack");
+                ImportError::Malformed(Part::Tabs)
+            })?;
+            firefox_tabs(&json).map_err(|_| ImportError::Malformed(Part::Tabs))
+        }
+        super::Family::Chromium => {
+            chromium_tabs(&bytes).map_err(|_| ImportError::Malformed(Part::Tabs))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -240,5 +471,122 @@ mod tests {
     fn json_of_another_shape_is_refused() {
         assert!(firefox_tabs(b"not json").is_err());
         assert!(firefox_tabs(br#"{"windows":"nope"}"#).is_err());
+    }
+
+    #[test]
+    fn chromium_snss_takes_open_tabs_in_order_at_selected_entry() {
+        use crate::migration::testkit::{snss_command, snss_nav_command};
+        let mut bytes = b"SNSS".to_vec();
+        bytes.extend_from_slice(&3i32.to_le_bytes());
+        // Window 1 normal, Window 2 devtools (wtype = 3)
+        bytes.extend_from_slice(&snss_command(
+            9,
+            &[1i32.to_le_bytes(), 0i32.to_le_bytes()].concat(),
+        ));
+        bytes.extend_from_slice(&snss_command(
+            9,
+            &[2i32.to_le_bytes(), 3i32.to_le_bytes()].concat(),
+        ));
+        // Tab 10 at index 1 in window 1, two nav entries with index 1 selected
+        bytes.extend_from_slice(&snss_command(
+            0,
+            &[1i32.to_le_bytes(), 10i32.to_le_bytes()].concat(),
+        ));
+        bytes.extend_from_slice(&snss_command(
+            2,
+            &[10i32.to_le_bytes(), 1i32.to_le_bytes()].concat(),
+        ));
+        bytes.extend_from_slice(&snss_nav_command(10, 0, "https://first.example/", "First"));
+        bytes.extend_from_slice(&snss_nav_command(
+            10,
+            1,
+            "https://second.example/",
+            "Second — Вкладка",
+        ));
+        bytes.extend_from_slice(&snss_command(
+            7,
+            &[10i32.to_le_bytes(), 1i32.to_le_bytes()].concat(),
+        ));
+        // Tab 11 at index 0 in window 1, no title -> URL
+        bytes.extend_from_slice(&snss_command(
+            0,
+            &[1i32.to_le_bytes(), 11i32.to_le_bytes()].concat(),
+        ));
+        bytes.extend_from_slice(&snss_command(
+            2,
+            &[11i32.to_le_bytes(), 0i32.to_le_bytes()].concat(),
+        ));
+        bytes.extend_from_slice(&snss_nav_command(11, 0, "https://zero.example/", ""));
+        // Tab 12 in window 1 is closed (ignored, not counted skipped)
+        bytes.extend_from_slice(&snss_command(
+            0,
+            &[1i32.to_le_bytes(), 12i32.to_le_bytes()].concat(),
+        ));
+        bytes.extend_from_slice(&snss_nav_command(
+            12,
+            0,
+            "https://closed.example/",
+            "Closed",
+        ));
+        bytes.extend_from_slice(&snss_command(16, &12i32.to_le_bytes()));
+        // Tab 13 in window 1 is internal URL (skipped)
+        bytes.extend_from_slice(&snss_command(
+            0,
+            &[1i32.to_le_bytes(), 13i32.to_le_bytes()].concat(),
+        ));
+        bytes.extend_from_slice(&snss_command(
+            2,
+            &[13i32.to_le_bytes(), 2i32.to_le_bytes()].concat(),
+        ));
+        bytes.extend_from_slice(&snss_nav_command(13, 0, "edge://settings/", "Settings"));
+        // Tab 14 in devtools window 2 (skipped)
+        bytes.extend_from_slice(&snss_command(
+            0,
+            &[2i32.to_le_bytes(), 14i32.to_le_bytes()].concat(),
+        ));
+        bytes.extend_from_slice(&snss_nav_command(
+            14,
+            0,
+            "https://inspected.example/",
+            "DevTools",
+        ));
+
+        let set = chromium_tabs(&bytes).unwrap();
+        assert_eq!(set.skipped, 2);
+        match &set.items[..] {
+            [Item::Link { title: t0, url: u0 }, Item::Link { title: t1, url: u1 }] => {
+                assert_eq!(u0, "https://zero.example/");
+                assert_eq!(t0, "https://zero.example/");
+                assert_eq!(u1, "https://second.example/");
+                assert_eq!(t1, "Second — Вкладка");
+            }
+            other => panic!("unexpected items: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn chromium_snss_ignores_closed_windows_and_validates_headers() {
+        use crate::migration::testkit::{snss_command, snss_nav_command};
+        assert!(chromium_tabs(b"").is_err());
+        assert!(chromium_tabs(b"BAD!\x03\0\0\0").is_err());
+        assert!(chromium_tabs(b"SNSS\x09\0\0\0").is_err());
+        // Truncated first record is malformed; empty valid SNSS v1 is empty TabSet.
+        assert!(chromium_tabs(b"SNSS\x03\0\0\0\x10\0").is_err());
+        assert_eq!(chromium_tabs(b"SNSS\x01\0\0\0").unwrap(), TabSet::default());
+
+        let mut bytes = b"SNSS".to_vec();
+        bytes.extend_from_slice(&1i32.to_le_bytes());
+        bytes.extend_from_slice(&snss_command(
+            9,
+            &[5i32.to_le_bytes(), 0i32.to_le_bytes()].concat(),
+        ));
+        bytes.extend_from_slice(&snss_command(
+            0,
+            &[5i32.to_le_bytes(), 1i32.to_le_bytes()].concat(),
+        ));
+        bytes.extend_from_slice(&snss_nav_command(1, 0, "https://gone.example/", "Gone"));
+        bytes.extend_from_slice(&snss_command(17, &5i32.to_le_bytes()));
+        let set = chromium_tabs(&bytes).unwrap();
+        assert_eq!(set, TabSet::default());
     }
 }

@@ -401,8 +401,7 @@ fn chromium_profiles(known: &Known, user_data: &Path) -> Vec<Source> {
             cookies_app_bound: state.app_bound,
             local_state,
             preferences,
-            // Chromium keeps its sessions in a form this version does not read.
-            session: None,
+            session: chromium_session(dir),
             last_used,
         });
     };
@@ -645,4 +644,36 @@ fn read_profiles_ini(base: &Path) -> Vec<ListedProfile> {
     }
     finish(current.take(), &mut listed);
     listed
+}
+
+/// The newest `Sessions/Session_*` file inside a Chromium profile directory.
+fn chromium_session(dir: &Path) -> Option<PathBuf> {
+    let sessions = dir.join("Sessions");
+    if !real_dir(&sessions) {
+        return None;
+    }
+    let entries = fs::read_dir(&sessions).ok()?;
+    let mut best: Option<(Option<std::time::SystemTime>, String, PathBuf)> = None;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("Session_") {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() || stays_on_this_computer(&path).is_err() {
+            continue;
+        }
+        let modified = meta.modified().ok();
+        let replace = match &best {
+            None => true,
+            Some((best_mod, best_name, _)) => (modified, &name) > (*best_mod, best_name),
+        };
+        if replace {
+            best = Some((modified, name, path));
+        }
+    }
+    best.map(|(_, _, path)| path)
 }
