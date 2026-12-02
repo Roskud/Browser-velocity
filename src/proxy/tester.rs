@@ -124,7 +124,7 @@ fn decode_chunked(mut data: &[u8], limit: usize) -> Option<Vec<u8>> {
     }
 }
 
-fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+pub(super) fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
     head.lines().skip(1).find_map(|line| {
         let (key, value) = line.split_once(':')?;
         key.trim().eq_ignore_ascii_case(name).then(|| value.trim())
@@ -159,6 +159,8 @@ pub(super) struct Fetched {
     pub(super) body: Vec<u8>,
     /// The value of the `Location` header, if the answer has one.
     pub(super) location: Option<String>,
+    /// The answer's head: the status line and the headers, as text.
+    pub(super) head: String,
     /// Whether this was a plain HTTP request forwarded by `upstream`
     /// itself, as opposed to a tunnel to the real destination - so a
     /// status line in the answer can be attributed to the proxy only when
@@ -183,11 +185,14 @@ pub(super) struct Client<'a> {
     pub(super) agent: &'a str,
     /// Largest answer read.
     pub(super) limit: usize,
+    /// Further request headers, as name and value; neither may hold a line break.
+    pub(super) extra: &'a [(&'a str, &'a str)],
 }
 
 const CHECK: Client<'static> = Client {
     agent: "Velocity-ProxyCheck",
     limit: MAX_ANSWER,
+    extra: &[],
 };
 
 /// One `GET` over a route: through `upstream`, or directly.
@@ -249,6 +254,14 @@ pub(super) async fn fetch(
         crate::VERSION
     )
     .into_bytes();
+    for (name, value) in client.extra {
+        if name.contains([':', '\r', '\n']) || value.contains(['\r', '\n']) {
+            return Err(FetchError::Exchange(
+                "a request header has a line break".into(),
+            ));
+        }
+        request.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
+    }
     if forward {
         if let Some(value) = upstream.and_then(|u| u.proxy_authorization()) {
             request.extend_from_slice(b"Proxy-Authorization: ");
@@ -286,13 +299,15 @@ pub(super) async fn fetch(
             return Err(FetchError::Exchange("the answer is too large".into()));
         }
     };
-    let location = find_head_end(&data).and_then(|end| {
-        header(&String::from_utf8_lossy(&data[..end]), "location").map(str::to_string)
-    });
+    let head = find_head_end(&data)
+        .map(|end| String::from_utf8_lossy(&data[..end]).into_owned())
+        .unwrap_or_default();
+    let location = header(&head, "location").map(str::to_string);
     Ok(Fetched {
         status,
         body,
         location,
+        head,
         forward,
         connect: timings.connect,
         ready,

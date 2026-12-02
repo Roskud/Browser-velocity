@@ -598,6 +598,9 @@ function noteList(kind, hasAuth) {
   return safetyNotes(notes);
 }
 
+/** The subscription errors that come with the panel's own notice. */
+const DEVICE_CODES = ["device_not_accepted", "device_limit"];
+
 /** The kinds whose profile is a VPN key: its link is all there is to it. */
 const KEY_KINDS = ["vless", "hysteria2"];
 const isKeyKind = (kind) => KEY_KINDS.includes(kind);
@@ -685,6 +688,11 @@ async function keyDialog(initial) {
   const group = h("input.input", { type: "text", maxLength: 40, attrs: { list: "pm-groups" } });
   const consent = h("input.check", { type: "checkbox" });
   const consentRow = h("label.check-row.hidden", consent, h("span", { text: t("pm.key.consent") }));
+  // Some subscriptions count devices and give their keys only to the devices
+  // they have counted: the fetch tells the server which device this is, unless
+  // the user turns that off. On by default, since such keys need it.
+  const device = h("input.check", { type: "checkbox", checked: true });
+  const deviceRow = h("label.check-row.hidden", device, h("span", { text: t("pm.key.device") }));
   const status = h("div.key-status");
   const preview = h("div.key-preview");
   // Keys fetched from a subscription address, and the address they are
@@ -717,6 +725,7 @@ async function keyDialog(initial) {
       if (text.value.trim() !== value) return;
       usable = result.usable;
       consentRow.classList.toggle("hidden", result.needs_consent === 0 && !consent.checked);
+      deviceRow.classList.toggle("hidden", !result.subscription);
       if (result.subscription && !(fetched && fetched.address === value)) {
         mount(
           status,
@@ -740,7 +749,11 @@ async function keyDialog(initial) {
   const fetchKeys = async (address, trusted) => {
     mount(status, h("div.probe.pending", h("span.spinner"), h("span", { text: t("pm.key.fetching") })));
     try {
-      const answer = await call("proxy.key_fetch", trusted ? { url: address, trusted } : { url: address });
+      const answer = await call("proxy.key_fetch", {
+        url: address,
+        ...(trusted ? { trusted } : {}),
+        device: device.checked,
+      });
       if (text.value.trim() !== address) return;
       if (answer.untrusted) {
         // Not fetched: the user decides about exactly this certificate.
@@ -770,7 +783,19 @@ async function keyDialog(initial) {
       if (text.value.trim() !== address) return;
       const known = `pm.key.fetch_error.${error && error.code}`;
       if (!has(known)) console.warn("key fetch failed:", (error && error.message) || String(error));
-      mount(status, notice("danger", t("pm.key.fetch_failed", { reason: t(has(known) ? known : "pm.key.fetch_error.unknown") })));
+      // The panel's own notice about the device is shown as it wrote it.
+      const panelNotice = DEVICE_CODES.includes(error && error.code) && error.message ? error.message : "";
+      mount(
+        status,
+        notice(
+          "danger",
+          h(
+            "div",
+            h("div", { text: t("pm.key.fetch_failed", { reason: t(has(known) ? known : "pm.key.fetch_error.unknown") }) }),
+            ...(panelNotice ? [h("div.mono", { text: panelNotice })] : [])
+          )
+        )
+      );
     }
   };
   const later = debounce(() => refresh().catch(showError), 250);
@@ -797,6 +822,7 @@ async function keyDialog(initial) {
         status,
         preview,
         consentRow,
+        deviceRow,
         h("label.field", h("span.field-label", { text: t("pm.field.group") }), group, groupList()),
         h("div.hint", { text: t("pm.key.supported") })
       );

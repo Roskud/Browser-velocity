@@ -209,7 +209,11 @@ async fn follow(
         connect_timeout: Duration::from_secs(15),
         handshake_timeout: Duration::from_secs(20),
     };
-    let client = Client { agent, limit };
+    let client = Client {
+        agent,
+        limit,
+        extra: &[],
+    };
     let mut url = address.clone();
     let mut plain = false;
     for _ in 0..=MAX_HOPS {

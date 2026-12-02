@@ -17,6 +17,7 @@
 
 pub mod certs;
 pub mod config;
+pub mod device;
 pub mod download;
 pub mod gateway;
 pub mod hysteria2;

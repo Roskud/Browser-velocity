@@ -614,6 +614,10 @@ pub fn handle(
                 /// accept for this address, as it was shown to them.
                 #[serde(default)]
                 trusted: Option<String>,
+                /// Whether the fetch tells the server which device this is
+                /// (the user's choice, given with the address).
+                #[serde(default)]
+                device: bool,
             }
             let fetch = parse!(Fetch);
             let Some(address) = keys::subscription_address(&fetch.url) else {
@@ -629,24 +633,38 @@ pub fn handle(
                     None => return Some(Err(CmdError::invalid("bad fingerprint"))),
                 },
             };
+            let device = if fetch.device {
+                match crate::proxy::device::DeviceHeaders::for_this_install(core.paths.root()) {
+                    Ok(headers) => Some(headers),
+                    Err(_) => {
+                        return Some(Err(invalid(
+                            "device_id",
+                            "the identifier of this installation could not be kept",
+                        )))
+                    }
+                }
+            } else {
+                None
+            };
             let plain = address.scheme() == "http";
-            core.proxy.fetch_keys(address, trusted, move |result| {
-                responder.send(match result {
-                    Ok(text) => Ok(json!({ "text": text, "unprotected": plain })),
-                    // Not a failure to report and forget: a question for
-                    // the user, with what they would be trusting.
-                    Err(subscription::FetchError::Untrusted {
-                        fingerprint,
-                        detail,
-                    }) => Ok(json!({
-                        "untrusted": {
-                            "fingerprint": subscription::format_fingerprint(&fingerprint),
-                            "detail": detail,
-                        }
-                    })),
-                    Err(err) => Err(invalid(err.code(), err)),
+            core.proxy
+                .fetch_keys(address, trusted, device, move |result| {
+                    responder.send(match result {
+                        Ok(text) => Ok(json!({ "text": text, "unprotected": plain })),
+                        // Not a failure to report and forget: a question for
+                        // the user, with what they would be trusting.
+                        Err(subscription::FetchError::Untrusted {
+                            fingerprint,
+                            detail,
+                        }) => Ok(json!({
+                            "untrusted": {
+                                "fingerprint": subscription::format_fingerprint(&fingerprint),
+                                "detail": detail,
+                            }
+                        })),
+                        Err(err) => Err(invalid(err.code(), err)),
+                    });
                 });
-            });
             None
         }
         "proxy.export" => {

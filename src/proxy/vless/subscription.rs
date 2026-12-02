@@ -18,6 +18,9 @@
 
 use std::time::Duration;
 
+use base64::Engine;
+
+use crate::proxy::device::DeviceHeaders;
 use crate::proxy::keys::MAX_TEXT_BYTES;
 use crate::proxy::{
     tester::{self, Client},
@@ -28,11 +31,6 @@ use crate::proxy::{
 const MAX_HOPS: usize = 4;
 /// The whole fetch.
 pub const TIMEOUT: Duration = Duration::from_secs(30);
-
-const CLIENT: Client<'static> = Client {
-    agent: "Velocity-Browser",
-    limit: MAX_TEXT_BYTES,
-};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum FetchError {
@@ -57,6 +55,13 @@ pub enum FetchError {
     TooManyRedirects,
     #[error("no answer in time")]
     Timeout,
+    /// The panel does not take this installation as a device. Its own
+    /// notice is the text; such an answer holds no keys.
+    #[error("{0}")]
+    DeviceNotAccepted(String),
+    /// All devices of the subscription are in use. The panel's notice is the text.
+    #[error("{0}")]
+    DeviceLimit(String),
 }
 
 impl FetchError {
@@ -71,6 +76,8 @@ impl FetchError {
             FetchError::Status(_) => "bad_status",
             FetchError::TooManyRedirects => "too_many_redirects",
             FetchError::Timeout => "timeout",
+            FetchError::DeviceNotAccepted(_) => "device_not_accepted",
+            FetchError::DeviceLimit(_) => "device_limit",
         }
     }
 }
@@ -100,14 +107,17 @@ pub fn parse_fingerprint(text: &str) -> Option<[u8; 32]> {
 /// Fetches the text behind `address`, through `route` (directly if `None`).
 ///
 /// `trusted` is a certificate the user chose to accept for the host of
-/// `address`; it is not applied to a host a redirect leads to.
+/// `address`; it is not applied to a host a redirect leads to. `device` is
+/// what this installation tells the server about itself; it is sent only
+/// when the user let the fetch do that, and only to the host of `address`.
 pub async fn fetch(
     address: &url::Url,
     route: Option<&Upstream>,
     tls: &TlsSettings,
     trusted: Option<[u8; 32]>,
+    device: Option<&DeviceHeaders>,
 ) -> Result<String, FetchError> {
-    tokio::time::timeout(TIMEOUT, fetch_within(address, route, tls, trusted))
+    tokio::time::timeout(TIMEOUT, fetch_within(address, route, tls, trusted, device))
         .await
         .unwrap_or(Err(FetchError::Timeout))
 }
@@ -117,10 +127,16 @@ async fn fetch_within(
     route: Option<&Upstream>,
     tls: &TlsSettings,
     trusted: Option<[u8; 32]>,
+    device: Option<&DeviceHeaders>,
 ) -> Result<String, FetchError> {
     let options = ConnectOptions {
         connect_timeout: Duration::from_secs(10),
         handshake_timeout: Duration::from_secs(15),
+    };
+    let pairs = device.map(DeviceHeaders::pairs);
+    let extra: &[(&str, &str)] = match &pairs {
+        Some(pairs) => &pairs[..],
+        None => &[],
     };
     let first_host = address.host_str().map(str::to_string);
     let mut url = address.clone();
@@ -131,7 +147,14 @@ async fn fetch_within(
         let same_host = url.host_str().map(str::to_string) == first_host;
         let pinned = trusted.filter(|_| same_host).map(TlsSettings::pinned);
         let settings = pinned.as_ref().unwrap_or(tls);
-        let fetched = match tester::fetch(route, &url, settings, &options, &CLIENT).await {
+        // The device is named to the host the user typed, and to no other:
+        // a redirect to another host gets the request without it.
+        let client = Client {
+            agent: "Velocity-Browser",
+            limit: MAX_TEXT_BYTES,
+            extra: if same_host { extra } else { &[] },
+        };
+        let fetched = match tester::fetch(route, &url, settings, &options, &client).await {
             Ok(fetched) => fetched,
             Err(tester::FetchError::Connect(err)) => return Err(FetchError::Connect(err)),
             Err(tester::FetchError::Exchange(detail)) => return Err(FetchError::Exchange(detail)),
@@ -150,6 +173,10 @@ async fn fetch_within(
                 return Err(FetchError::Tls(detail));
             }
         };
+        // The panel's refusal comes with any status: it is never keys.
+        if let Some(refusal) = device_refusal(&fetched.head) {
+            return Err(refusal);
+        }
         match fetched.status {
             200 => return Ok(String::from_utf8_lossy(&fetched.body).into_owned()),
             301 | 302 | 303 | 307 | 308 => {
@@ -179,9 +206,47 @@ async fn presented(
     options: &ConnectOptions,
 ) -> Option<[u8; 32]> {
     let (settings, seen) = TlsSettings::presenting();
-    let _ = tester::fetch(route, url, &settings, options, &CLIENT).await;
+    let client = Client {
+        agent: "Velocity-Browser",
+        limit: MAX_TEXT_BYTES,
+        extra: &[],
+    };
+    let _ = tester::fetch(route, url, &settings, options, &client).await;
     let fingerprint = *seen.lock().ok()?;
     fingerprint
+}
+
+/// What the panel answers instead of keys when it does not take this
+/// device, or when all devices of the subscription are in use. The notice
+/// is the panel's own text, which the user needs to read.
+fn device_refusal(head: &str) -> Option<FetchError> {
+    let says = |name: &str| {
+        tester::header(head, name)
+            .is_some_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "true" | "1"))
+    };
+    if says("x-hwid-max-devices-reached") {
+        return Some(FetchError::DeviceLimit(panel_notice(head)));
+    }
+    if says("x-hwid-not-supported") {
+        return Some(FetchError::DeviceNotAccepted(panel_notice(head)));
+    }
+    None
+}
+
+/// The panel's notice: its `announce` header, which is base64 of UTF-8 text
+/// when it starts with `base64:`. Shown as one line.
+fn panel_notice(head: &str) -> String {
+    let raw = tester::header(head, "announce").unwrap_or_default();
+    let text = match raw.strip_prefix("base64:") {
+        Some(encoded) => base64::engine::general_purpose::STANDARD
+            .decode(encoded.trim())
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .unwrap_or_default(),
+        None => raw.to_string(),
+    };
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    flat.chars().take(300).collect()
 }
 
 #[cfg(test)]
@@ -198,7 +263,9 @@ mod tests {
         let origin = HttpOrigin::start(OriginBehavior::text("dmxlc3M6Ly9h")).await;
         let address =
             url::Url::parse(&format!("http://127.0.0.1:{}/sub/abc?x=1", origin.port())).unwrap();
-        let text = fetch(&address, None, &no_roots(), None).await.unwrap();
+        let text = fetch(&address, None, &no_roots(), None, None)
+            .await
+            .unwrap();
         assert_eq!(text, "dmxlc3M6Ly9h");
         let request = &origin.requests()[0];
         assert_eq!(request.path, "/sub/abc?x=1");
@@ -215,7 +282,9 @@ mod tests {
         let address = url::Url::parse(&format!("https://localhost:{}/sub", origin.port())).unwrap();
 
         // The system (here: nobody) does not vouch for the certificate.
-        let failure = fetch(&address, None, &no_roots(), None).await.unwrap_err();
+        let failure = fetch(&address, None, &no_roots(), None, None)
+            .await
+            .unwrap_err();
         let FetchError::Untrusted { fingerprint, .. } = failure else {
             panic!("{failure:?}");
         };
@@ -230,7 +299,7 @@ mod tests {
         assert_eq!(parse_fingerprint(&shown), Some(fingerprint));
 
         // Accepted by the user: fetched.
-        let text = fetch(&address, None, &no_roots(), Some(fingerprint))
+        let text = fetch(&address, None, &no_roots(), Some(fingerprint), None)
             .await
             .unwrap();
         assert_eq!(text, "keys");
@@ -239,7 +308,7 @@ mod tests {
         // Another certificate than the accepted one is still refused.
         let mut other = fingerprint;
         other[0] ^= 1;
-        let failure = fetch(&address, None, &no_roots(), Some(other))
+        let failure = fetch(&address, None, &no_roots(), Some(other), None)
             .await
             .unwrap_err();
         assert!(
@@ -263,7 +332,10 @@ mod tests {
             HttpOrigin::start_tls(OriginBehavior::text("keys"), "localhost").await;
         let address = url::Url::parse(&format!("https://localhost:{}/sub", origin.port())).unwrap();
         let trusted = TlsSettings::with_roots(roots).unwrap();
-        assert_eq!(fetch(&address, None, &trusted, None).await.unwrap(), "keys");
+        assert_eq!(
+            fetch(&address, None, &trusted, None, None).await.unwrap(),
+            "keys"
+        );
     }
 
     #[tokio::test]
@@ -275,18 +347,162 @@ mod tests {
         .await;
         let address = url::Url::parse(&format!("http://127.0.0.1:{}/sub", origin.port())).unwrap();
         assert_eq!(
-            fetch(&address, None, &no_roots(), None).await,
+            fetch(&address, None, &no_roots(), None, None).await,
             Err(FetchError::Status(404))
         );
         let closed = crate::proxy::testkit::closed_port().await;
         let address = url::Url::parse(&format!("http://127.0.0.1:{closed}/sub")).unwrap();
-        let failure = fetch(&address, None, &no_roots(), None).await.unwrap_err();
+        let failure = fetch(&address, None, &no_roots(), None, None)
+            .await
+            .unwrap_err();
         assert_eq!(failure.code(), "unreachable");
         let address = url::Url::parse("ftp://127.0.0.1/sub").unwrap();
         assert_eq!(
-            fetch(&address, None, &no_roots(), None).await,
+            fetch(&address, None, &no_roots(), None, None).await,
             Err(FetchError::BadAddress)
         );
+    }
+
+    fn device() -> DeviceHeaders {
+        DeviceHeaders {
+            hwid: "0123456789abcdef0123456789abcdef".into(),
+            os: "Windows",
+        }
+    }
+
+    #[tokio::test]
+    async fn the_device_headers_are_sent_only_when_asked() {
+        let origin = HttpOrigin::start(OriginBehavior::text("keys")).await;
+        let address = url::Url::parse(&format!("http://127.0.0.1:{}/sub", origin.port())).unwrap();
+
+        fetch(&address, None, &no_roots(), None, Some(&device()))
+            .await
+            .unwrap();
+        let request = &origin.requests()[0];
+        assert_eq!(
+            request.header("x-hwid"),
+            Some("0123456789abcdef0123456789abcdef")
+        );
+        assert_eq!(request.header("x-device-os"), Some("Windows"));
+        assert_eq!(request.header("x-device-model"), Some("Velocity"));
+
+        fetch(&address, None, &no_roots(), None, None)
+            .await
+            .unwrap();
+        let request = &origin.requests()[1];
+        assert_eq!(request.header("x-hwid"), None);
+        assert_eq!(request.header("x-device-model"), None);
+    }
+
+    #[tokio::test]
+    async fn a_redirect_to_another_host_does_not_get_the_device() {
+        let target = HttpOrigin::start(OriginBehavior::text("dmxlc3M6Ly9h")).await;
+        let first = HttpOrigin::start(OriginBehavior {
+            status: 302,
+            headers: vec![(
+                "location".into(),
+                format!("http://localhost:{}/sub", target.port()),
+            )],
+            ..OriginBehavior::text("")
+        })
+        .await;
+        let address = url::Url::parse(&format!("http://127.0.0.1:{}/sub", first.port())).unwrap();
+        assert_eq!(
+            fetch(&address, None, &no_roots(), None, Some(&device()))
+                .await
+                .unwrap(),
+            "dmxlc3M6Ly9h"
+        );
+        // The host the user typed gets the identifier; the host the redirect
+        // names does not.
+        assert_eq!(
+            first.requests()[0].header("x-hwid"),
+            Some("0123456789abcdef0123456789abcdef")
+        );
+        assert_eq!(target.requests()[0].header("x-hwid"), None);
+        assert_eq!(target.requests()[0].header("x-device-model"), None);
+    }
+
+    #[tokio::test]
+    async fn a_redirect_within_the_same_host_keeps_the_device() {
+        let target = HttpOrigin::start(OriginBehavior::text("dmxlc3M6Ly9h")).await;
+        let first = HttpOrigin::start(OriginBehavior {
+            status: 301,
+            headers: vec![(
+                "location".into(),
+                format!("http://127.0.0.1:{}/moved", target.port()),
+            )],
+            ..OriginBehavior::text("")
+        })
+        .await;
+        let address = url::Url::parse(&format!("http://127.0.0.1:{}/sub", first.port())).unwrap();
+        fetch(&address, None, &no_roots(), None, Some(&device()))
+            .await
+            .unwrap();
+        assert_eq!(
+            target.requests()[0].header("x-hwid"),
+            Some("0123456789abcdef0123456789abcdef")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_device_header_with_a_line_break_is_never_sent() {
+        let origin = HttpOrigin::start(OriginBehavior::text("keys")).await;
+        let address = url::Url::parse(&format!("http://127.0.0.1:{}/sub", origin.port())).unwrap();
+        let broken = DeviceHeaders {
+            hwid: "a\r\nX-Injected: 1".into(),
+            os: "Windows",
+        };
+        let failure = fetch(&address, None, &no_roots(), None, Some(&broken))
+            .await
+            .unwrap_err();
+        assert_eq!(failure.code(), "bad_response", "{failure:?}");
+        assert!(origin.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_panel_that_does_not_take_the_device_gives_its_notice_and_no_keys() {
+        let notice =
+            "⚠️ Это приложение не поддерживает контроль устройств.\n\nВключите отправку HWID";
+        let origin = HttpOrigin::start(OriginBehavior {
+            headers: vec![
+                ("x-hwid-not-supported".into(), "true".into()),
+                (
+                    "announce".into(),
+                    format!(
+                        "base64:{}",
+                        base64::engine::general_purpose::STANDARD.encode(notice)
+                    ),
+                ),
+            ],
+            ..OriginBehavior::text("dmxlc3M6Ly9h")
+        })
+        .await;
+        let address = url::Url::parse(&format!("http://127.0.0.1:{}/sub", origin.port())).unwrap();
+        let failure = fetch(&address, None, &no_roots(), None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(failure.code(), "device_not_accepted", "{failure:?}");
+        // The notice is shown in one line, as the panel wrote it.
+        assert_eq!(
+            failure.to_string(),
+            "⚠️ Это приложение не поддерживает контроль устройств. Включите отправку HWID"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_used_up_device_limit_is_reported_whatever_the_status() {
+        let origin = HttpOrigin::start(OriginBehavior {
+            status: 404,
+            headers: vec![("x-hwid-max-devices-reached".into(), "true".into())],
+            ..OriginBehavior::text("no")
+        })
+        .await;
+        let address = url::Url::parse(&format!("http://127.0.0.1:{}/sub", origin.port())).unwrap();
+        let failure = fetch(&address, None, &no_roots(), None, Some(&device()))
+            .await
+            .unwrap_err();
+        assert_eq!(failure.code(), "device_limit", "{failure:?}");
     }
 
     #[test]

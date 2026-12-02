@@ -482,7 +482,7 @@ test("a subscription address is fetched, and a certificate nobody vouches for is
   expect(await count(page, "proxy.key_fetch")).toBe(0);
 
   await dialog.locator('[data-action="fetch"]').click();
-  expect(await last(page, "proxy.key_fetch")).toEqual({ url: address });
+  expect(await last(page, "proxy.key_fetch")).toEqual({ url: address, device: true });
   // The server's certificate is not trusted: the fingerprint is shown and
   // nothing has been taken from the server.
   await expect(dialog.locator(".notice.warn")).toContainText("could not be verified");
@@ -504,7 +504,7 @@ test("a subscription address is fetched, and a certificate nobody vouches for is
     };
   });
   await dialog.locator('[data-action="trust"]').click();
-  expect(await last(page, "proxy.key_fetch")).toEqual({ url: address, trusted: fingerprint });
+  expect(await last(page, "proxy.key_fetch")).toEqual({ url: address, trusted: fingerprint, device: true });
   await expect(dialog.locator(".notice.ok")).toContainText("The keys were fetched");
   await expect(dialog.locator(".key-row.ok")).toHaveCount(2);
   // What is previewed and added is what was fetched, not the address.
@@ -550,6 +550,37 @@ test("a failed fetch says why and adds nothing", async ({ page }) => {
   await dialog.locator('[data-action="fetch"]').click();
   await expect(dialog.locator(".notice.danger")).toHaveText("The keys could not be fetched: the subscription server returned an error.");
   await expect(dialog.locator('[data-action="add-keys"]')).toBeDisabled();
+});
+
+test("a subscription that does not take this device says so in its own words, and adds nothing", async ({ page }) => {
+  const notice = "⚠️ Это приложение не поддерживает контроль устройств. Включите отправку HWID";
+  await open(page, {
+    "proxy.key_preview": { subscription: true, total: 0, usable: 0, needs_consent: 0, keys: [] },
+    "proxy.key_fetch": { __error: { code: "device_not_accepted", message: notice } },
+  });
+  await page.getByRole("button", { name: "VPN key" }).click();
+  const dialog = page.locator(".dialog");
+  await dialog.locator("textarea").fill("https://sub.example/x");
+  // The device option is offered with a subscription address, and it is on.
+  await expect(dialog.locator("label.check-row", { hasText: "identifier" }).locator("input")).toBeChecked();
+  await dialog.locator('[data-action="fetch"]').click();
+  expect(await last(page, "proxy.key_fetch")).toEqual({ url: "https://sub.example/x", device: true });
+  await expect(dialog.locator(".notice.danger")).toContainText("does not accept this device");
+  await expect(dialog.locator(".notice.danger .mono")).toHaveText(notice);
+  await expect(dialog.locator('[data-action="add-keys"]')).toBeDisabled();
+});
+
+test("the device option can be left off, and then nothing about the device is sent", async ({ page }) => {
+  await open(page, {
+    "proxy.key_preview": { subscription: true, total: 0, usable: 0, needs_consent: 0, keys: [] },
+    "proxy.key_fetch": { text: "FETCHED-KEYS", unprotected: false },
+  });
+  await page.getByRole("button", { name: "VPN key" }).click();
+  const dialog = page.locator(".dialog");
+  await dialog.locator("textarea").fill("https://sub.example/x");
+  await dialog.locator("label.check-row", { hasText: "identifier" }).locator("input").uncheck();
+  await dialog.locator('[data-action="fetch"]').click();
+  expect(await last(page, "proxy.key_fetch")).toEqual({ url: "https://sub.example/x", device: false });
 });
 
 function withKey() {

@@ -528,6 +528,8 @@ pub struct OriginBehavior {
     pub keep_alive: bool,
     /// Wait this long before answering.
     pub delay: std::time::Duration,
+    /// Further headers of the answer, as name and value.
+    pub headers: Vec<(String, String)>,
 }
 
 impl OriginBehavior {
@@ -538,6 +540,7 @@ impl OriginBehavior {
             body: body.as_bytes().to_vec(),
             keep_alive: false,
             delay: std::time::Duration::ZERO,
+            headers: Vec::new(),
         }
     }
 }
@@ -676,6 +679,9 @@ where
         );
         if !behavior.keep_alive {
             reply.push_str("Connection: close\r\n");
+        }
+        for (name, value) in &behavior.headers {
+            reply.push_str(&format!("{name}: {value}\r\n"));
         }
         reply.push_str("\r\n");
         stream.write_all(reply.as_bytes()).await?;

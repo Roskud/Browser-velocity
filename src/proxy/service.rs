@@ -937,6 +937,7 @@ impl ProxyService {
         &mut self,
         address: url::Url,
         trusted: Option<[u8; 32]>,
+        device: Option<super::device::DeviceHeaders>,
         done: impl FnOnce(Result<String, super::vless::subscription::FetchError>) + Send + 'static,
     ) {
         use super::vless::subscription::{self, FetchError};
@@ -962,7 +963,10 @@ impl ProxyService {
         };
         let tls = self.shared.tls.clone();
         handle.spawn(async move {
-            done(subscription::fetch(&address, route.as_deref(), &tls, trusted).await);
+            done(
+                subscription::fetch(&address, route.as_deref(), &tls, trusted, device.as_ref())
+                    .await,
+            );
         });
     }
 
