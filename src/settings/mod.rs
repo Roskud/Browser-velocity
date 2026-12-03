@@ -210,6 +210,11 @@ pub struct Settings {
     pub preload_new_tab: bool,
     pub confirm_close_multiple: bool,
     pub new_tab_next_to_current: bool,
+    /// Closing the last window hides it in the notification area: the
+    /// browser (its tabs, downloads and proxy service) keeps running until
+    /// "Exit" is chosen in the icon's menu.
+    #[serde(default = "yes")]
+    pub minimize_to_tray: bool,
 
     // ---- Downloads -------------------------------------------------------
     /// Empty = the system Downloads folder.
@@ -332,6 +337,7 @@ impl Default for Settings {
             preload_new_tab: true,
             confirm_close_multiple: false,
             new_tab_next_to_current: false,
+            minimize_to_tray: true,
 
             download_dir: String::new(),
             ask_download_location: false,

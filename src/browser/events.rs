@@ -1512,6 +1512,7 @@ impl BrowserWindow {
                 urls: Vec::new(),
             }),
             Command::CloseWindow => core.queue(AppAction::CloseWindow(self.id())),
+            Command::Quit => core.queue(AppAction::Quit),
             Command::ToggleFullscreen => {
                 let on = !self.fullscreen;
                 self.set_fullscreen(on);

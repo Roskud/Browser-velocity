@@ -137,6 +137,7 @@ export default {
   "menu.clear_data": "Clear browsing data…",
   "menu.settings": "Settings",
   "menu.about": "About Velocity",
+  "menu.exit": "Exit",
 
   // ---- Page context menu (the browser's own entries) ----
   "page_menu.new_tab": "Open link in new tab",
@@ -837,6 +838,8 @@ export default {
   "set.bookmarks_bar": "Show the bookmarks bar",
   "set.native_frame": "Use the Windows title bar",
   "set.native_frame.desc": "Instead of Velocity's own top bar.",
+  "set.tray": "Keep running in the tray when closed",
+  "set.tray.desc": "Closing the last window hides Velocity in the notification area: tabs, downloads and the proxy keep working. Click the icon to bring it back; right-click it to exit.",
   "set.customization": "Customization & effects",
   "set.ui_animations": "Smooth UI animations",
   "set.ui_animations.desc": "Transitions on tabs, buttons, notice bars, and popups.",

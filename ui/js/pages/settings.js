@@ -2260,7 +2260,14 @@ const views = {
         row(t("set.bookmarks_bar"), "", bool("show_bookmarks_bar"))
       )
     ),
-    section(t("set.window"), h("div.group", row(t("set.native_frame"), t("set.native_frame.desc"), bool("native_window_frame")))),
+    section(
+      t("set.window"),
+      h(
+        "div.group",
+        row(t("set.native_frame"), t("set.native_frame.desc"), bool("native_window_frame")),
+        row(t("set.tray"), t("set.tray.desc"), bool("minimize_to_tray"))
+      )
+    ),
   ],
   tabs: () => [
     section(

@@ -97,7 +97,7 @@ test("a menu taller than a short window scrolls instead of hiding its last items
   expect(state.scrollable).toBe(true);
   expect(state.clamped).toBe(true);
   await expect(page.locator(".menu-item", { hasText: "Settings" })).toHaveCount(1);
-  await expect(page.locator(".menu-item", { hasText: "About" })).toHaveCount(1);
+  await expect(page.locator(".menu-item", { hasText: "Exit" })).toHaveCount(1);
   // The host is told a height no greater than the window allows.
   const size = await page.evaluate(() => window.__mock.last("overlay.resize"));
   expect(size.height).toBeLessThanOrEqual(300);
@@ -1137,9 +1137,9 @@ test("the whole main menu fits under its button in a maximized window on a 1366x
   await expect.poll(() => page.evaluate(() => window.__mock.count("overlay.resize"))).toBeGreaterThan(0);
   const size = await page.evaluate(() => window.__mock.last("overlay.resize"));
   expect(size.height).toBeLessThanOrEqual(632);
-  // Nothing to scroll to: Settings and About are in view.
+  // Nothing to scroll to: Settings and Exit are in view.
   expect(await page.locator(".menu").evaluate((menu) => menu.scrollHeight <= menu.clientHeight + 1)).toBe(true);
-  await expect(page.locator(".menu-item", { hasText: "О браузере Velocity" })).toBeInViewport();
+  await expect(page.locator(".menu-item", { hasText: "Выход" })).toBeInViewport();
   // The zoom row keeps its buttons, with a glyph of its own for full screen.
   await expect(page.locator(".menu-zoom .icon-btn")).toHaveCount(3);
   expect(errors).toEqual([]);

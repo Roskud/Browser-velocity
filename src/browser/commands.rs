@@ -23,6 +23,8 @@ pub enum Command {
     NewWindow,
     NewPrivateWindow,
     CloseWindow,
+    /// End the browser, whatever "Keep running in the tray" says.
+    Quit,
     ToggleFullscreen,
     // Navigation
     Back,
@@ -81,6 +83,7 @@ const NAMED: &[(Command, &str)] = &[
     (Command::NewWindow, "new_window"),
     (Command::NewPrivateWindow, "new_private_window"),
     (Command::CloseWindow, "close_window"),
+    (Command::Quit, "quit"),
     (Command::ToggleFullscreen, "toggle_fullscreen"),
     (Command::Back, "back"),
     (Command::Forward, "forward"),
