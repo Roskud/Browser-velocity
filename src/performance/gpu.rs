@@ -43,6 +43,14 @@ pub fn vendor_of(vendor_id: u32) -> &'static str {
     }
 }
 
+/// Microsoft Basic Render Driver: drawing on the processor (WARP). A virtual
+/// machine without a driver for its graphics lists it first, without the
+/// software flag, and then again with it.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_basic_render_driver(vendor_id: u32, device_id: u32) -> bool {
+    vendor_id == 0x1414 && device_id == 0x8C
+}
+
 /// Marks the first hardware adapter as the primary one.
 fn mark_primary(adapters: &mut [Adapter]) {
     if let Some(first) = adapters.iter_mut().find(|adapter| !adapter.software) {
@@ -97,7 +105,8 @@ fn read_adapters() -> Vec<Adapter> {
                 device_id: desc.DeviceId,
                 dedicated_memory: desc.DedicatedVideoMemory as u64,
                 shared_memory: desc.SharedSystemMemory as u64,
-                software: desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0,
+                software: desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0
+                    || is_basic_render_driver(desc.VendorId, desc.DeviceId),
                 primary: false,
             });
         }
@@ -156,6 +165,15 @@ mod tests {
         let mut software = vec![adapter("Microsoft Basic Render Driver", 0x1414, true)];
         mark_primary(&mut software);
         assert!(!software[0].primary);
+    }
+
+    #[test]
+    fn the_basic_render_driver_is_software_whatever_its_flags() {
+        // As DXGI lists the adapters of a virtual machine without a graphics
+        // driver (seen on the CI machines): the software renderer twice.
+        assert!(is_basic_render_driver(0x1414, 0x8C));
+        assert!(!is_basic_render_driver(0x1414, 0x8D));
+        assert!(!is_basic_render_driver(0x10DE, 0x8C));
     }
 
     #[test]
