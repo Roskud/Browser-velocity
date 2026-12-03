@@ -5,7 +5,9 @@
 
 Версия 0.1.37. [Скачать последнюю сборку](https://github.com/Roskud/Browser-velocity/releases/latest).
 
-![Вкладки и адресная строка Velocity Browser](docs/screenshot-chrome.png)
+![Вкладки и адресная строка Velocity Browser, тёмная тема](docs/screenshot-chrome.png)
+
+![Вкладки и адресная строка Velocity Browser, светлая тема](docs/screenshot-chrome-light.png)
 
 ## Как это выглядит
 

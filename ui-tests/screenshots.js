@@ -29,12 +29,12 @@ const PAGES = [
   { name: "performance", file: "performance.html", ready: ".tile" },
 ];
 
-async function shootChrome(browser) {
-  const outFile = path.join(outDir, "screenshot-chrome.png");
-  const page = await browser.newPage({ viewport: { width: 1280, height: 800 }, colorScheme: "dark" });
+async function shootChrome(browser, theme = "dark") {
+  const outFile = path.join(outDir, theme === "dark" ? "screenshot-chrome.png" : `screenshot-chrome-${theme}.png`);
+  const page = await browser.newPage({ viewport: { width: 1280, height: 800 }, colorScheme: theme });
   await installMockHost(page, {});
   await page.goto(
-    `http://127.0.0.1:${port}/chrome.html?theme=dark&accent=violet&lang=en&frame=custom&platform=windows`,
+    `http://127.0.0.1:${port}/chrome.html?theme=${theme}&accent=violet&lang=ru&frame=custom&platform=windows`,
   );
   await page.locator(".tab").first().waitFor();
   // Give the findbar/overlay their closed state a moment to settle.
@@ -57,7 +57,7 @@ async function shootPage(browser, target) {
   const page = await browser.newPage({ viewport, colorScheme: "dark" });
   const pageInit = { ...defaults["page.init"], ...(target.init || {}) };
   await installMockHost(page, { "page.init": pageInit });
-  await page.goto(`http://127.0.0.1:${port}/pages/${target.file}?theme=dark&accent=violet&lang=en`);
+  await page.goto(`http://127.0.0.1:${port}/pages/${target.file}?theme=dark&accent=violet&lang=ru`);
   await page.locator(target.ready).first().waitFor();
   await page.waitForTimeout(200);
   // The page's own container stretches to fill the viewport with flex even
@@ -92,6 +92,7 @@ async function main() {
   const browser = await chromium.launch();
   try {
     await shootChrome(browser);
+    await shootChrome(browser, "light");
     for (const target of PAGES) await shootPage(browser, target);
   } finally {
     await browser.close();
