@@ -6,6 +6,7 @@ pub mod platform;
 mod selftest;
 pub mod services;
 pub mod state;
+mod tray;
 mod waker;
 pub mod watchdog;
 
@@ -67,6 +68,8 @@ pub enum UserEvent {
     Task(Box<dyn FnOnce(&mut App) + Send>),
     /// A later launch of the browser handed us its request.
     Instance(InstanceRequest),
+    /// The user clicked the browser's icon in the notification area.
+    Tray(tray::TrayCommand),
     /// A deadline of the application has been reached (see `waker`).
     Wake,
 }
@@ -129,6 +132,12 @@ pub struct App {
     /// Session of the previous run, offered for restore after a crash.
     previous_session: Option<Session>,
     self_test: Option<selftest::SelfTest>,
+    /// The icon in the notification area, while "Keep running in the
+    /// tray" is on (see `sync_tray`).
+    tray: Option<tray::Tray>,
+    /// The window that closing hid in the tray instead of closing; it
+    /// comes back with a click on the icon or a later launch.
+    in_tray: Option<WindowId>,
 }
 
 impl App {
@@ -151,6 +160,8 @@ impl App {
             waker: None,
             previous_session,
             self_test: None,
+            tray: None,
+            in_tray: None,
         }
     }
 
@@ -401,6 +412,8 @@ impl App {
                 }
             }
             UserEvent::Instance(request) => self.on_instance_request(request),
+            UserEvent::Tray(tray::TrayCommand::Show) => self.show_from_tray(),
+            UserEvent::Tray(tray::TrayCommand::Quit) => self.core.queue(AppAction::Quit),
         }
     }
 
@@ -446,6 +459,11 @@ impl App {
     }
 
     fn on_instance_request(&mut self, request: InstanceRequest) {
+        if !(request.new_window || request.private) {
+            // A launch while the browser waits in the tray brings its
+            // window back, with whatever the launch asked to open.
+            self.restore_from_tray();
+        }
         if request.new_window || request.private || self.windows.is_empty() {
             self.core.queue(AppAction::NewWindow {
                 private: request.private,
@@ -716,6 +734,12 @@ impl App {
         if spare_view_follows(keys) {
             self.renew_spare_views();
         }
+        if keys
+            .iter()
+            .any(|k| k == "minimize_to_tray" || k == "language")
+        {
+            self.sync_tray();
+        }
     }
 
     /// Reloads the bookmarks bar and the "bookmarked" state of active tabs.
@@ -974,6 +998,15 @@ impl App {
             self.begin_exit(0);
             return;
         };
+        let id = win.id();
+        // "Exit" in the tray menu while that window waits in the tray: the
+        // warning has to be seen to be answered.
+        if self.in_tray == Some(id) {
+            self.restore_from_tray();
+        }
+        let Some(win) = self.windows.get_mut(&id) else {
+            return;
+        };
         win.add_infobar(
             "warn",
             "quit-with-downloads",
@@ -992,6 +1025,20 @@ impl App {
         let Some(win) = self.windows.get_mut(&id) else {
             return;
         };
+        if last && !win.private && self.tray.is_some() && self.exit_code.is_none() {
+            // "Keep running in the tray": the last window is hidden, not
+            // closed. Nothing ends with it - its tabs, its downloads, the
+            // proxy service - so neither warning (downloads running, several
+            // tabs) has anything to warn of. A private window still closes:
+            // what it holds must not outlive it.
+            win.closing = false;
+            win.remove_infobars_tagged("close-with-downloads");
+            win.remove_infobars_tagged("close-multiple-tabs");
+            win.window.set_visible(false);
+            self.in_tray = Some(id);
+            self.save_session(false);
+            return;
+        }
         if !force && win.has_active_downloads() {
             // Closing a window cancels the transfers running in it: its
             // WebViews go with it. (For the last one, so does the browser.)
@@ -1064,6 +1111,79 @@ impl App {
             self.core.queue(AppAction::DownloadsChanged);
         }
         self.save_session(false);
+    }
+
+    /// Shows or removes the tray icon as "Keep running in the tray" says,
+    /// in the browser's language. Turned off while a window waits in the
+    /// tray, that window comes back: nothing else would reach it.
+    fn sync_tray(&mut self) {
+        let wanted = self.core.settings.minimize_to_tray
+            && self.exit_code.is_none()
+            // The self-test drives windows itself and leaves no icon behind.
+            && self.self_test.is_none();
+        let labels = tray::labels(&self.core.language);
+        match (&self.tray, wanted) {
+            (Some(tray), true) => tray.set_labels(labels),
+            (None, true) => {
+                let events = self.core.events.clone();
+                self.tray = tray::Tray::create("Velocity", labels, move |command| {
+                    let _ = events.send_event(UserEvent::Tray(command));
+                });
+            }
+            (Some(_), false) => {
+                self.tray = None;
+                self.restore_from_tray();
+            }
+            (None, false) => {}
+        }
+    }
+
+    /// Brings back the window waiting in the tray, if one is. A window
+    /// hidden after its last tab closed gets a new tab.
+    fn restore_from_tray(&mut self) -> bool {
+        let Some(id) = self.in_tray.take() else {
+            return false;
+        };
+        let Some(win) = self.windows.get_mut(&id) else {
+            return false;
+        };
+        if win.strip.is_empty() {
+            win.open_tab(
+                &mut self.core,
+                "velocity://newtab",
+                InsertAt::End,
+                true,
+                None,
+                DEFAULT_CONTEXT,
+            );
+        }
+        win.window.set_visible(true);
+        win.window.set_minimized(false);
+        win.window.set_focus();
+        win.mark_dirty();
+        self.touch_focus(id);
+        true
+    }
+
+    /// A click on the tray icon (or "Open" in its menu): the hidden window
+    /// comes back, or else the window in use comes to the front.
+    fn show_from_tray(&mut self) {
+        if self.exit_code.is_some() || self.restore_from_tray() {
+            return;
+        }
+        match self
+            .current_window_id()
+            .and_then(|id| self.windows.get(&id))
+        {
+            Some(win) => {
+                win.window.set_minimized(false);
+                win.window.set_focus();
+            }
+            None => self.core.queue(AppAction::NewWindow {
+                private: false,
+                urls: Vec::new(),
+            }),
+        }
     }
 
     /// The whole history was cleared in the database. What the running
@@ -1191,6 +1311,10 @@ impl App {
             return;
         }
         self.save_session(true);
+        // The icon goes with the windows: one left behind would linger in
+        // the notification area until the mouse passed over it.
+        self.tray = None;
+        self.in_tray = None;
         // What follows can take seconds (clearing data, the last writes):
         // the windows go first, so that none stands frozen on the screen.
         for win in self.windows.values() {
@@ -1765,6 +1889,7 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
             Err(err) => return fatal(&format!("Cannot start the self-test: {err}")),
         }
     }
+    app.sync_tray();
 
     watchdog::stage("event_loop");
     watchdog::watch_stalls(Duration::from_secs(2));

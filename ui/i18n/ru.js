@@ -137,6 +137,7 @@ export default {
   "menu.clear_data": "Очистить данные браузера…",
   "menu.settings": "Настройки",
   "menu.about": "О браузере Velocity",
+  "menu.exit": "Выход",
 
   // ---- Page context menu (the browser's own entries) ----
   "page_menu.new_tab": "Открыть ссылку в новой вкладке",
@@ -839,6 +840,8 @@ export default {
   "set.bookmarks_bar": "Показывать панель закладок",
   "set.native_frame": "Использовать заголовок окна Windows",
   "set.native_frame.desc": "Вместо верхней панели Velocity.",
+  "set.tray": "Сворачивать в трей при закрытии",
+  "set.tray.desc": "Закрытие последнего окна прячет Velocity в область уведомлений: вкладки, загрузки и прокси продолжают работать. Щелчок по значку вернёт окно, правый щелчок — выход.",
   "set.customization": "Кастомизация и эффекты",
   "set.ui_animations": "Плавные анимации интерфейса",
   "set.ui_animations.desc": "Анимации вкладок, кнопок, уведомлений и панелей.",

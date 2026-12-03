@@ -394,6 +394,8 @@ const views = {
       "-",
       { icon: "settings", label: t("menu.settings"), command: "open_settings" },
       { icon: "info", label: t("menu.about"), command: "open_about" },
+      "-",
+      { icon: "power", label: t("menu.exit"), command: "quit" },
     ]);
     // Zoom is a group of its own, ahead of the page tools. (The theme is
     // chosen in Settings, as in other browsers: the menu stays short
