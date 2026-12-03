@@ -2214,6 +2214,8 @@ impl BrowserWindow {
         // The toolbar was drawn by the same GPU process, and so was a popup
         // that is open: they could stay black just the same.
         self.redraw_chrome();
+        // Once more when the new GPU process is surely up.
+        core.redraw_wanted = true;
         if self.overlay_is_shown() {
             if let Some(overlay) = self.overlay_view() {
                 overlay.set_visible(false);

@@ -149,6 +149,8 @@ pub struct Core {
     /// A tab switch left the previous tab's view shown underneath the new
     /// one; it is hidden a moment later.
     pub views_to_hide: bool,
+    /// What is on screen is to be drawn anew shortly (see `REDRAW_DELAY`).
+    pub redraw_wanted: bool,
     /// A view has request filters still to register with the engine.
     pub filter_work: bool,
     /// A window used its spare view (or lost it): prepare another one when
@@ -306,6 +308,7 @@ impl Core {
             system_dark: super::platform::system_prefers_dark(),
             route_paused: false,
             focus_pending: false,
+            redraw_wanted: false,
             views_to_hide: false,
             filter_work: false,
             spare_wanted: false,

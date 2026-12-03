@@ -917,6 +917,12 @@ pub fn geometry(webview: &WebView, parent: HWND) -> Option<Geometry> {
     ))
 }
 
+/// Whether a view's window is visible (shown, and its parent too).
+pub fn is_shown(webview: &WebView) -> bool {
+    // SAFETY: a plain query on a live window of this process.
+    unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(webview.hwnd()).as_bool() }
+}
+
 /// Largest favicon accepted from a page.
 const MAX_FAVICON_BYTES: usize = 96 * 1024;
 
