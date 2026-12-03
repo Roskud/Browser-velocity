@@ -343,6 +343,18 @@ impl App {
                 ) {
                     self.touch_focus(window);
                 }
+                if let ViewEvent::ProcessFailed { kind } = &event {
+                    if kind == "browser" {
+                        let context = self
+                            .windows
+                            .get(&window)
+                            .and_then(|win| win.context_of_view(view));
+                        if let Some(context) = context {
+                            self.on_engine_exit(&context);
+                            return;
+                        }
+                    }
+                }
                 if let Some(win) = self.windows.get_mut(&window) {
                     win.on_view_event(&mut self.core, view, event);
                 }
@@ -378,6 +390,47 @@ impl App {
                 }
             }
             UserEvent::Instance(request) => self.on_instance_request(request),
+        }
+    }
+
+    /// The engine browser process of network context `context` ended, and
+    /// every WebView in it with it - in every window (see
+    /// `browser::window::recovery`). Its environment is dropped, so that the
+    /// next WebView of the context starts a new one, and each window is put
+    /// back on its feet. Reported by each of those views: the first report
+    /// does the work, the others come from views that are gone by then.
+    fn on_engine_exit(&mut self, context: &str) {
+        if self.exit_code.is_some() {
+            // The browser is closing: its engine going is no failure.
+            return;
+        }
+        let calm = crate::browser::window::recovery::restart_is_calm(
+            &mut self.core.engine_exits,
+            Instant::now(),
+        );
+        tracing::error!(
+            context,
+            calm,
+            recent = self.core.engine_exits.len(),
+            "the engine's browser process ended; starting it again"
+        );
+        self.core.contexts.remove(context);
+        if context == DEFAULT_CONTEXT {
+            self.core.spare_wanted = true;
+        }
+        let ids: Vec<WindowId> = self.windows.keys().copied().collect();
+        let mut ok = true;
+        for id in ids {
+            if let Some(win) = self.windows.get_mut(&id) {
+                ok &= win.recover_from_engine_exit(&mut self.core, context, calm);
+            }
+        }
+        if !ok && self.core.args.self_test.is_none() {
+            // Not even the toolbar could be created again: the window would
+            // stay blank. Restarting the browser (the session is saved and
+            // brought back) is what the user would have to do anyway.
+            tracing::error!("the engine did not start again: restarting the browser");
+            self.restart();
         }
     }
 
