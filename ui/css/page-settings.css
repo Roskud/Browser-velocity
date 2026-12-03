@@ -30,7 +30,7 @@
 }
 .import-sources .import-source .muted {
   flex: none;
-  font-size: 12px;
+  font-size: calc(12px + var(--font-delta));
 }
 .import-sources {
   margin-bottom: 12px;
@@ -57,14 +57,14 @@
 .import-kinds .check-row > .muted {
   flex-basis: 100%;
   padding-left: 25px;
-  font-size: 12px;
+  font-size: calc(12px + var(--font-delta));
   line-height: 1.45;
 }
 .check-row.unavailable {
   opacity: 0.6;
 }
 .check-row.unavailable .muted {
-  font-size: 12px;
+  font-size: calc(12px + var(--font-delta));
 }
 
 /* The extensions of the chosen profile: a box each, scrolled when many. */
@@ -115,7 +115,7 @@
 .import-extension-note {
   flex: 1 1 auto;
   min-width: 0;
-  font-size: 12px;
+  font-size: calc(12px + var(--font-delta));
   text-align: right;
 }
 .import-extensions-limit,
@@ -247,7 +247,7 @@ mark.found {
   height: 28px;
   padding: 0 2px 0 10px;
   border: 1px solid var(--line);
-  border-radius: 14px;
+  border-radius: calc(14px * var(--round));
   background: var(--bg-2);
 }
 .chip .icon-btn {
@@ -266,7 +266,7 @@ mark.found {
   width: 56px;
   height: 56px;
   place-items: center;
-  border-radius: 16px;
+  border-radius: calc(16px * var(--round));
   background: var(--accent-gradient);
 }
 .about-logo .icon {
@@ -275,7 +275,7 @@ mark.found {
   color: #fff;
 }
 .about-name {
-  font-size: 17px;
+  font-size: calc(17px + var(--font-delta));
   font-weight: 650;
   letter-spacing: -0.01em;
 }

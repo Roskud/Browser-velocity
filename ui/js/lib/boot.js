@@ -30,4 +30,17 @@
   root.dataset.tabMotion = motion.indexOf("t") >= 0 ? "on" : "off";
   root.dataset.popupMotion = motion.indexOf("p") >= 0 ? "on" : "off";
   root.dataset.pageMotion = motion.indexOf("g") >= 0 ? "on" : "off";
+  // The look the user customized (Settings - Appearance - Customization);
+  // a value this build does not know falls back to the default.
+  function pick(name, allowed, fallback) {
+    var v = params.get(name);
+    return allowed.indexOf(v) >= 0 ? v : fallback;
+  }
+  root.dataset.fontSize = pick("font", ["small", "medium", "large"], "medium");
+  root.dataset.corners = pick("corners", ["square", "rounded", "round"], "rounded");
+  root.dataset.tint = params.get("tint") === "1" ? "on" : "off";
+  root.dataset.tabClose = pick("tabclose", ["hover", "always"], "hover");
+  root.dataset.scrollbars = pick("scroll", ["thin", "wide"], "thin");
+  root.dataset.menuIcons = params.get("menuicons") === "0" ? "off" : "on";
+  root.dataset.ntBackground = pick("ntbg", ["plain", "glow", "aurora"], "glow");
 })();
