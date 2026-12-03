@@ -939,3 +939,14 @@ table.table {
   margin-top: 2px;
   color: var(--accent-hover);
 }
+
+/* Cards lift a little under the pointer (Settings > Appearance > Browser
+   page animations). */
+.tile {
+  transition: transform var(--fast) var(--ease), box-shadow var(--fast) var(--ease), border-color var(--fast);
+}
+html[data-animations="on"][data-page-motion="on"] .tile:hover {
+  transform: translateY(-2px);
+  border-color: var(--line-strong);
+  box-shadow: 0 6px 18px rgb(0 0 0 / 0.16);
+}

@@ -577,6 +577,9 @@ impl App {
                     | "ui_animations"
                     | "floating_tabs"
                     | "translucent_surfaces"
+                    | "tab_animations"
+                    | "popup_animations"
+                    | "page_animations"
             )
         });
         if keys.iter().any(|k| k == "language") {

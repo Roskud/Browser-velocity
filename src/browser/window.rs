@@ -299,6 +299,11 @@ pub struct BrowserWindow {
     /// Download rows and file names by (view, engine key). The name is
     /// kept for the notice of a download that fails.
     pub downloads: HashMap<(ViewId, u64), (i64, String)>,
+    /// Downloads waiting for the "Save as" dialog, one dialog at a time:
+    /// (view, request, suggested path).
+    pub(crate) save_queue: std::collections::VecDeque<(ViewId, u64, std::path::PathBuf)>,
+    /// A "Save as" dialog of the window is open.
+    pub(crate) save_dialog_open: bool,
     pub closing: bool,
 }
 
@@ -498,6 +503,8 @@ impl BrowserWindow {
             dirty: true,
             session_dirty: false,
             downloads: HashMap::new(),
+            save_queue: std::collections::VecDeque::new(),
+            save_dialog_open: false,
             closing: false,
         };
 

@@ -179,7 +179,9 @@ body.page-newtab {
   background: var(--bg-1);
   color: var(--text-1);
   text-decoration: none;
-  transform: translateY(-1px);
+}
+html[data-animations="on"][data-page-motion="on"] .nt-site:hover {
+  transform: translateY(-2px);
 }
 .nt-site-icon {
   display: flex;
