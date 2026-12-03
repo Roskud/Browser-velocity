@@ -98,6 +98,120 @@ function rootName(node) {
   return node.title || t("bm.untitled");
 }
 
+// ---- Reordering -------------------------------------------------------------
+//
+// A bookmark or folder of the folder on screen is dragged onto another row
+// (it goes before or after that row, or into it if the row is a folder and
+// it is dropped on its middle) or onto a folder of the path above the
+// list. Alt+Up and Alt+Down move the focused row by one place. The roots
+// stay where they are, and the results of a search are not in a folder's
+// order, so neither can be dragged.
+
+let dragged = null;
+
+/** Where a drop at `event` on `row` would put the dragged item. */
+function dropSpot(event, row, target) {
+  const box = row.getBoundingClientRect();
+  const y = (event.clientY - box.top) / Math.max(box.height, 1);
+  if (target.is_folder && !ROOTS.has(target.id) && y > 0.25 && y < 0.75) return "into";
+  return y < 0.5 ? "before" : "after";
+}
+
+function clearDropMarks() {
+  for (const node of document.querySelectorAll(".drop-before, .drop-after, .drop-into")) {
+    node.classList.remove("drop-before", "drop-after", "drop-into");
+  }
+}
+
+/** Moves `item` into `parent` at `position` (among the siblings once it has left its place). */
+async function moveTo(item, parent, position) {
+  try {
+    await call("bookmarks.move", position == null ? { id: item.id, parent_id: parent } : { id: item.id, parent_id: parent, position });
+  } catch (error) {
+    showError(error);
+  }
+  await load();
+}
+
+/** Drops `item` next to or into `target`, one of the rows of `siblings` in folder `parent`. */
+function dropOn(item, target, spot, siblings, parent) {
+  if (!item || item.id === target.id) return;
+  if (spot === "into") {
+    if (find([item], target.id, [])) return; // a folder into itself or its own subfolder
+    moveTo(item, target.id, null);
+    return;
+  }
+  let index = siblings.findIndex((node) => node.id === target.id);
+  if (index < 0) return;
+  if (spot === "after") index += 1;
+  const from = siblings.findIndex((node) => node.id === item.id);
+  // It leaves its own place first: the places after it move up by one.
+  if (from >= 0 && from < index) index -= 1;
+  if (from === index) return;
+  moveTo(item, parent, index);
+}
+
+function draggable(row, item, siblings, parent) {
+  row.draggable = true;
+  row.addEventListener("dragstart", (event) => {
+    dragged = item;
+    row.classList.add("dragging");
+    event.dataTransfer.effectAllowed = "move";
+    event.dataTransfer.setData("text/plain", item.url || rootName(item));
+  });
+  row.addEventListener("dragend", () => {
+    dragged = null;
+    row.classList.remove("dragging");
+    clearDropMarks();
+  });
+  row.addEventListener("keydown", (event) => {
+    if (!event.altKey || (event.key !== "ArrowUp" && event.key !== "ArrowDown")) return;
+    event.preventDefault();
+    const from = siblings.findIndex((node) => node.id === item.id);
+    const to = event.key === "ArrowUp" ? from - 1 : from + 1;
+    if (from < 0 || to < 0 || to >= siblings.length) return;
+    focusAfterLoad = item.id;
+    moveTo(item, parent, to);
+  });
+}
+
+function dropTarget(row, target, siblings, parent) {
+  row.addEventListener("dragover", (event) => {
+    if (!dragged || dragged.id === target.id) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "move";
+    clearDropMarks();
+    row.classList.add(`drop-${dropSpot(event, row, target)}`);
+  });
+  row.addEventListener("dragleave", (event) => {
+    if (!row.contains(event.relatedTarget)) row.classList.remove("drop-before", "drop-after", "drop-into");
+  });
+  row.addEventListener("drop", (event) => {
+    event.preventDefault();
+    const spot = dropSpot(event, row, target);
+    clearDropMarks();
+    dropOn(dragged, target, spot, siblings, parent);
+  });
+}
+
+/** A folder of the path above the list takes a dragged item into it. */
+function crumbTarget(node, crumb) {
+  crumb.addEventListener("dragover", (event) => {
+    if (!dragged || dragged.id === node.id || find([dragged], node.id, [])) return;
+    event.preventDefault();
+    crumb.classList.add("drop-into");
+  });
+  crumb.addEventListener("dragleave", () => crumb.classList.remove("drop-into"));
+  crumb.addEventListener("drop", (event) => {
+    event.preventDefault();
+    crumb.classList.remove("drop-into");
+    if (dragged && dragged.id !== node.id && !find([dragged], node.id, [])) moveTo(dragged, node.id, null);
+  });
+  return crumb;
+}
+
+let focusAfterLoad = null;
+
 function itemRow(item) {
   const title = item.is_folder
     ? h("button.linkish.title", {
@@ -113,6 +227,7 @@ function itemRow(item) {
     : link(item.url, item.title || item.url, "title");
   return h(
     "div.list-item",
+    { dataset: { id: item.id } },
     icon(item.is_folder ? "folder" : "bookmark"),
     h(
       "div.grow",
@@ -137,13 +252,16 @@ function render() {
       ? h("span.muted", { text: tn("bm.results", found.length) })
       : path.map((node, index) => [
           index ? h("span.sep", { text: "›" }) : null,
-          h("button.linkish", {
-            text: rootName(node),
-            onclick: () => {
-              folder = node.id;
-              render();
-            },
-          }),
+          crumbTarget(
+            node,
+            h("button.linkish", {
+              text: rootName(node),
+              onclick: () => {
+                folder = node.id;
+                render();
+              },
+            })
+          ),
         ])
   );
   const current = path[path.length - 1];
@@ -154,7 +272,24 @@ function render() {
   if (items.length === 0 && extra.length === 0) {
     mount(list, found ? emptyState("search", t("bm.no_match"), "") : emptyState("bookmark", t("bm.empty.title"), t("bm.empty.text")));
   } else {
-    mount(list, [...items, ...extra].map(itemRow));
+    mount(
+      list,
+      [...items, ...extra].map((item) => {
+        const row = itemRow(item);
+        // Only the rows of the folder on screen are in an order to change.
+        if (!found && current && !ROOTS.has(item.id) && items.includes(item)) {
+          row.tabIndex = 0;
+          draggable(row, item, items, current.id);
+          dropTarget(row, item, items, current.id);
+        }
+        return row;
+      })
+    );
+    if (focusAfterLoad != null) {
+      const again = list.querySelector(`.list-item[data-id="${focusAfterLoad}"]`);
+      focusAfterLoad = null;
+      if (again) again.focus();
+    }
   }
 }
 

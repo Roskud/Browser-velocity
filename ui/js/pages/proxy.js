@@ -174,6 +174,153 @@ function reliabilityCell(proxy) {
   );
 }
 
+// ------------------------------------------------------------- reordering --
+//
+// With no search or filter on, a row is dragged above or below another, or
+// moved with Alt+Up/Down when it has the focus. Favorites stay first, so a
+// row moves among the rows of its own kind (favorite or not).
+
+let draggedProxy = null;
+
+function sameKind(a, b) {
+  return !!a.favorite === !!b.favorite;
+}
+
+/** The place in the whole list `proxy` takes when put before or after `target`. */
+function placeFor(proxy, target, after) {
+  const order = state.proxies.map((entry) => entry.id);
+  const from = order.indexOf(proxy.id);
+  let to = order.indexOf(target.id) + (after ? 1 : 0);
+  if (from < to) to -= 1;
+  return { from, to };
+}
+
+function moveProxy(proxy, target, after) {
+  if (!proxy || !target || proxy.id === target.id || !sameKind(proxy, target)) return;
+  const { from, to } = placeFor(proxy, target, after);
+  if (from < 0 || from === to) return;
+  mutate("proxy.move", { id: proxy.id, index: to });
+}
+
+function reorderable(row, proxy) {
+  row.draggable = true;
+  row.tabIndex = 0;
+  row.dataset.id = proxy.id;
+  row.addEventListener("dragstart", (event) => {
+    if (event.target !== row) return;
+    draggedProxy = proxy;
+    row.classList.add("dragging");
+    event.dataTransfer.effectAllowed = "move";
+    event.dataTransfer.setData("text/plain", proxy.name);
+  });
+  row.addEventListener("dragend", () => {
+    draggedProxy = null;
+    row.classList.remove("dragging");
+    for (const node of document.querySelectorAll(".proxy-table tr.drop-before, .proxy-table tr.drop-after")) node.classList.remove("drop-before", "drop-after");
+  });
+  const after = (event) => {
+    const box = row.getBoundingClientRect();
+    return event.clientY > box.top + box.height / 2;
+  };
+  row.addEventListener("dragover", (event) => {
+    if (!draggedProxy || draggedProxy.id === proxy.id || !sameKind(draggedProxy, proxy)) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "move";
+    const below = after(event);
+    row.classList.toggle("drop-after", below);
+    row.classList.toggle("drop-before", !below);
+  });
+  row.addEventListener("dragleave", (event) => {
+    if (!row.contains(event.relatedTarget)) row.classList.remove("drop-before", "drop-after");
+  });
+  row.addEventListener("drop", (event) => {
+    event.preventDefault();
+    row.classList.remove("drop-before", "drop-after");
+    moveProxy(draggedProxy, proxy, after(event));
+  });
+  row.addEventListener("keydown", (event) => {
+    if (!event.altKey || (event.key !== "ArrowUp" && event.key !== "ArrowDown") || event.target !== row) return;
+    event.preventDefault();
+    const shown = visibleProxies();
+    const index = shown.findIndex((entry) => entry.id === proxy.id);
+    const neighbour = shown[event.key === "ArrowUp" ? index - 1 : index + 1];
+    if (neighbour) moveProxy(proxy, neighbour, event.key === "ArrowDown");
+  });
+}
+
+// ---------------------------------------------------------- check history --
+
+/** The result of a check, or its reliability, opens the history of the proxy's checks. */
+function historyButton(proxy, content) {
+  if (!proxy.last_check || proxy.checking) return content;
+  return h(
+    "button.history-open",
+    { attrs: { "aria-label": t("pm.history.open", { name: proxy.name }), "data-action": "history" }, onclick: () => showHistory(proxy) },
+    content
+  );
+}
+
+async function showHistory(proxy) {
+  let checks;
+  try {
+    checks = await call("proxy.history", { id: proxy.id });
+  } catch (error) {
+    showError(error);
+    return;
+  }
+  const ok = checks.filter((check) => check.ok).length;
+  const latencies = checks.filter((check) => check.ok && typeof check.latency_ms === "number").map((check) => check.latency_ms);
+  const average = latencies.length ? Math.round(latencies.reduce((sum, ms) => sum + ms, 0) / latencies.length) : null;
+  await dialog({
+    title: t("pm.history.title", { name: proxy.name }),
+    iconName: "history",
+    large: true,
+    build: () =>
+      h(
+        "div.check-history",
+        h("p.muted", {
+          text: checks.length
+            ? t("pm.history.summary", { ok, total: checks.length, average: average === null ? "–" : formatMs(average) })
+            : t("pm.history.empty"),
+        }),
+        checks.length
+          ? h(
+              "table.history-table",
+              h(
+                "thead",
+                h(
+                  "tr",
+                  h("th", { text: t("pm.history.when") }),
+                  h("th", { text: t("pm.history.result") }),
+                  h("th", { text: t("pm.history.ip") })
+                )
+              ),
+              h(
+                "tbody",
+                checks.map((check) =>
+                  h(
+                    "tr",
+                    { class: check.ok ? "good" : "bad" },
+                    h("td", { text: new Date(check.checked_at).toLocaleString(), title: relativeTime(check.checked_at) }),
+                    h(
+                      "td",
+                      icon(check.ok ? "check" : "alert"),
+                      h("span", {
+                        text: check.ok ? (check.latency_ms === null ? t("pm.status.ok") : formatMs(check.latency_ms)) : statusText(check.status),
+                        title: check.ok ? "" : check.error || "",
+                      })
+                    ),
+                    h("td", { text: [check.external_ip, check.country].filter(Boolean).join(" · ") || "–" })
+                  )
+                )
+              )
+            )
+          : null
+      ),
+    buttons: [{ label: t("common.close"), kind: "primary", value: true }],
+  });
+}
+
 // --------------------------------------------------------------- notices --
 
 function statusNotices() {
@@ -319,8 +466,8 @@ function proxyRow(proxy) {
       h("div.cell-sub", { title: sub }, h("span.sub-kind", { text: `${kindLabel(proxy.kind)} · ` }), sub)
     ),
     h("td.tight.type", h("span.kind", { class: proxy.kind, text: kindLabel(proxy.kind) })),
-    h("td.probe-cell", checkCell(proxy)),
-    h("td.tight.reliability-cell", reliabilityCell(proxy)),
+    h("td.probe-cell", historyButton(proxy, checkCell(proxy))),
+    h("td.tight.reliability-cell", historyButton(proxy, reliabilityCell(proxy))),
     h(
       "td.tight.actions",
       // The selected proxy is already chosen, working or not: choosing it
@@ -419,7 +566,15 @@ function proxiesView() {
               h("th.tight")
             )
           ),
-          h("tbody", rows.map(proxyRow))
+          h(
+            "tbody",
+            rows.map((proxy) => {
+              const row = proxyRow(proxy);
+              // The whole list in its own order: rows can be moved.
+              if (!filter.text.trim() && !filter.group && !filter.favorites) reorderable(row, proxy);
+              return row;
+            })
+          )
         )
       );
     }

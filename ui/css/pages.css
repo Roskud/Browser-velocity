@@ -368,6 +368,29 @@ body.page {
 .list-item.selected {
   background: var(--accent-softer);
 }
+/* Bookmarks: dragging a row to another place (velocity://bookmarks). */
+.list-item[draggable="true"] {
+  cursor: grab;
+}
+.list-item:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.list-item.dragging {
+  opacity: 0.45;
+}
+.list-item.drop-before {
+  box-shadow: inset 0 2px 0 var(--accent);
+}
+.list-item.drop-after {
+  box-shadow: inset 0 -2px 0 var(--accent);
+}
+.list-item.drop-into,
+.crumbs .drop-into {
+  background: var(--accent-softer);
+  outline: 1px dashed var(--accent);
+  outline-offset: -1px;
+}
 .list-item .time {
   width: 46px;
   flex: none;
