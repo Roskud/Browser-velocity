@@ -93,6 +93,10 @@ const FILTER_TURN_GAP: Duration = Duration::from_millis(12);
 /// the new one, is told to hide. Long enough for the new view to have been
 /// put on screen first.
 const HIDE_COVERED_DELAY: Duration = Duration::from_millis(60);
+/// How long after the engine's GPU process came back, or the window came
+/// back from the taskbar, what is on screen is drawn anew once more: the
+/// first redraw can come before the engine is ready to draw.
+const REDRAW_DELAY: Duration = Duration::from_millis(1500);
 /// How long after a tab was shown it is given the keyboard focus.
 const FOCUS_SHOWN_DELAY: Duration = Duration::from_millis(4);
 const SPARE_VIEW_DELAY: Duration = Duration::from_millis(800);
@@ -117,6 +121,7 @@ pub struct App {
     translate_follow_due: Option<Instant>,
     /// When to hide the views a tab switch left covered.
     hide_due: Option<Instant>,
+    redraw_due: Option<Instant>,
     /// When to give the keyboard focus to a tab that was just shown.
     focus_due: Option<Instant>,
     /// Wakes the event loop at the nearest deadline.
@@ -141,6 +146,7 @@ impl App {
             filters_due: None,
             translate_follow_due: None,
             hide_due: None,
+            redraw_due: None,
             focus_due: None,
             waker: None,
             previous_session,
@@ -316,6 +322,11 @@ impl App {
                 if let Some(win) = self.windows.get_mut(&id) {
                     win.dismiss_overlay(&mut self.core, "the window was resized");
                     win.close_extension_popup("the window was resized", false);
+                    if win.follow_minimized() {
+                        // Back from the taskbar: drawn anew once more in a
+                        // moment, as after a GPU failure.
+                        self.core.redraw_wanted = true;
+                    }
                     win.layout();
                     win.mark_dirty();
                     win.session_dirty = true;
@@ -1353,6 +1364,16 @@ impl App {
             }
         }
 
+        if std::mem::take(&mut self.core.redraw_wanted) {
+            self.redraw_due = Some(now + REDRAW_DELAY);
+        }
+        if self.redraw_due.is_some_and(|due| now >= due) {
+            self.redraw_due = None;
+            for win in self.windows.values() {
+                win.redraw();
+            }
+        }
+
         if std::mem::take(&mut self.core.filter_work) && self.filters_due.is_none() {
             self.filters_due = Some(now + FILTER_TURN_GAP);
         }
@@ -1489,6 +1510,7 @@ impl App {
             self.filters_due,
             self.translate_follow_due,
             self.hide_due,
+            self.redraw_due,
             self.focus_due,
             self.core.next_deadline(),
             test_due,

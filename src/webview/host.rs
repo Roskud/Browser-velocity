@@ -768,6 +768,12 @@ impl UiView {
     ) -> Option<super::win::Geometry> {
         super::win::geometry(&self.webview, parent)
     }
+
+    /// Whether the view is shown (its window is visible).
+    #[cfg(windows)]
+    pub fn is_shown(&self) -> bool {
+        super::win::is_shown(&self.webview)
+    }
 }
 
 fn raise(webview: &WebView) {
@@ -1783,6 +1789,12 @@ impl ContentView {
         parent: windows::Win32::Foundation::HWND,
     ) -> Option<super::win::Geometry> {
         super::win::geometry(&self.webview, parent)
+    }
+
+    /// Whether the view is shown (its window is visible).
+    #[cfg(windows)]
+    pub fn is_shown(&self) -> bool {
+        super::win::is_shown(&self.webview)
     }
 
     /// Searches the page for `text`, selecting the next (or previous) match:

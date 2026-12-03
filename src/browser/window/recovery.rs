@@ -74,9 +74,59 @@ impl BrowserWindow {
     /// Has the toolbar drawn anew (hidden and shown again), as it is laid
     /// out: what a GPU process that ended drew of it may still be on screen.
     pub fn redraw_chrome(&self) {
-        let shown = self.layout_now().chrome().height > 0.0;
+        let shown = self.layout_now().chrome().height > 0.0 && !self.minimized;
         self.chrome.set_visible(false);
         self.chrome.set_visible(shown);
+    }
+
+    /// Whether the window is minimized, as last followed.
+    pub fn is_minimized(&self) -> bool {
+        self.minimized
+    }
+
+    /// Has what the window shows drawn anew: the toolbar, the page on screen
+    /// and an open popup. Nothing while the window is minimized.
+    pub fn redraw(&self) {
+        if self.minimized {
+            return;
+        }
+        self.redraw_chrome();
+        if let Some(view) = self.active_view() {
+            view.set_visible(false);
+            view.set_visible(true);
+        }
+        if self.overlay_is_shown() {
+            if let Some(overlay) = &self.overlay {
+                overlay.set_visible(false);
+                overlay.set_visible(true);
+            }
+        }
+    }
+
+    /// Follows the window into and out of the taskbar. As WebView2 asks of
+    /// its hosts, the views are hidden while the window is minimized (the
+    /// engine then stops drawing them and lets them use less) and shown
+    /// again when it comes back - left visible, they can come back black.
+    /// Returns true when the window just came back.
+    pub fn follow_minimized(&mut self) -> bool {
+        let minimized = self.window.is_minimized();
+        if minimized == self.minimized {
+            return false;
+        }
+        self.minimized = minimized;
+        tracing::debug!(minimized, "window minimized state changed");
+        if minimized {
+            self.chrome.set_visible(false);
+            if let Some(view) = self.active_view() {
+                view.set_visible(false);
+            }
+            return false;
+        }
+        // The toolbar is shown by the layout that follows.
+        if let Some(view) = self.active_view() {
+            view.set_visible(true);
+        }
+        true
     }
 
     /// Builds the toolbar WebView anew: the one there is dead. Returns
