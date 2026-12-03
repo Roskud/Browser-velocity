@@ -43,4 +43,5 @@
   root.dataset.scrollbars = pick("scroll", ["thin", "wide"], "thin");
   root.dataset.menuIcons = params.get("menuicons") === "0" ? "off" : "on";
   root.dataset.ntBackground = pick("ntbg", ["plain", "glow", "aurora"], "glow");
+  root.dataset.ntClock = params.get("clock") === "0" ? "off" : "on";
 })();

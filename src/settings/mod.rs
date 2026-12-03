@@ -198,6 +198,9 @@ pub struct Settings {
     /// The backdrop of the new tab page.
     #[serde(default)]
     pub newtab_background: NewTabBackground,
+    /// The time and a greeting above the new tab page's search box.
+    #[serde(default = "yes")]
+    pub newtab_clock: bool,
 
     // ---- Tabs ------------------------------------------------------------
     /// Minutes of inactivity before a background tab is suspended (0 = never).
@@ -315,6 +318,7 @@ impl Default for Settings {
             thin_scrollbars: true,
             menu_icons: true,
             newtab_background: NewTabBackground::Glow,
+            newtab_clock: true,
 
             // Background tabs suspend after ten minutes idle - WebView2's
             // TrySuspend trims their memory and resumes them instantly - and

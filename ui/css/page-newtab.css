@@ -322,3 +322,32 @@ html[data-animations="on"][data-page-motion="on"] .nt-site:hover {
 :root[data-animations="off"][data-nt-background="aurora"] .page-newtab .nt::before {
   animation: none;
 }
+
+/* ---- Clock and greeting (Settings - Appearance - Look) ------------------- */
+.nt-clock {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  margin-bottom: -8px;
+  user-select: none;
+}
+.nt-time {
+  color: var(--text-1);
+  font-size: calc(56px + var(--font-delta) * 2);
+  font-weight: 300;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.03em;
+  line-height: 1.05;
+}
+.nt-greeting {
+  color: var(--text-2);
+  font-size: var(--font-size-l);
+}
+/* With the clock shown, the logo steps back to a small mark beside it. */
+:root[data-nt-clock="on"] .nt-logo {
+  display: none;
+}
+:root[data-nt-clock="off"] .nt-clock {
+  display: none;
+}

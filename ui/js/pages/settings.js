@@ -168,6 +168,7 @@ const LOOK_DEFAULTS = {
   menu_icons: true,
   thin_scrollbars: true,
   newtab_background: "glow",
+  newtab_clock: true,
 };
 
 /** Puts the look back as it was, saving only what differs. */
@@ -2242,6 +2243,7 @@ const views = {
             (kind) => set("newtab_background", kind)
           )
         ),
+        row(t("set.newtab_clock"), t("set.newtab_clock.desc"), bool("newtab_clock")),
         row(
           t("set.look_reset"),
           t("set.look_reset.desc"),

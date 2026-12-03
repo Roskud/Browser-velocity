@@ -452,6 +452,7 @@ impl Core {
             "thin_scrollbars": self.settings.thin_scrollbars,
             "menu_icons": self.settings.menu_icons,
             "newtab_background": self.settings.newtab_background,
+            "newtab_clock": self.settings.newtab_clock,
         })
     }
 
@@ -818,7 +819,7 @@ fn system_language() -> String {
 fn look_query(s: &crate::settings::Settings) -> String {
     use crate::settings::{CornerStyle, NewTabBackground, TabCloseButtons, UiFontSize};
     format!(
-        "font={}&corners={}&tint={}&tabclose={}&scroll={}&menuicons={}&ntbg={}",
+        "font={}&corners={}&tint={}&tabclose={}&scroll={}&menuicons={}&ntbg={}&clock={}",
         match s.ui_font_size {
             UiFontSize::Small => "small",
             UiFontSize::Medium => "medium",
@@ -841,6 +842,7 @@ fn look_query(s: &crate::settings::Settings) -> String {
             NewTabBackground::Glow => "glow",
             NewTabBackground::Aurora => "aurora",
         },
+        u8::from(s.newtab_clock),
     )
 }
 
@@ -851,7 +853,7 @@ mod tests {
         let mut settings = crate::settings::Settings::default();
         assert_eq!(
             super::look_query(&settings),
-            "font=medium&corners=rounded&tint=0&tabclose=hover&scroll=thin&menuicons=1&ntbg=glow"
+            "font=medium&corners=rounded&tint=0&tabclose=hover&scroll=thin&menuicons=1&ntbg=glow&clock=1"
         );
         settings.ui_font_size = crate::settings::UiFontSize::Large;
         settings.corner_style = crate::settings::CornerStyle::Square;
@@ -860,9 +862,10 @@ mod tests {
         settings.thin_scrollbars = false;
         settings.menu_icons = false;
         settings.newtab_background = crate::settings::NewTabBackground::Aurora;
+        settings.newtab_clock = false;
         assert_eq!(
             super::look_query(&settings),
-            "font=large&corners=square&tint=1&tabclose=always&scroll=wide&menuicons=0&ntbg=aurora"
+            "font=large&corners=square&tint=1&tabclose=always&scroll=wide&menuicons=0&ntbg=aurora&clock=0"
         );
     }
 
