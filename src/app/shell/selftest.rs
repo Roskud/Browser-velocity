@@ -441,6 +441,12 @@ fn serve(
             "",
             IDLE_PAGE.as_bytes().to_vec(),
         ),
+        "/name-hints" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            "",
+            NAME_HINTS_PAGE.as_bytes().to_vec(),
+        ),
         many if many.starts_with("/many-") => (
             "200 OK",
             "text/html; charset=utf-8",
@@ -528,6 +534,11 @@ pub struct SelfTest {
     typed_tabs: Option<(TabId, TabId)>,
     /// The measurement of `step_many_tabs`, while it runs.
     many: Option<ManyTabs>,
+    /// Where the engine writes its record of its network activity for the
+    /// network contexts created during the test (see `webview::net_log`).
+    net_log_dir: PathBuf,
+    /// Progress of `step_names_through_proxy`.
+    names: Option<NameCheck>,
     /// Start of the idle measurement: when, and the processor time used
     /// until then by the browser process and by the engine (ms).
     idle_start: Option<(Instant, u64, u64)>,
@@ -666,6 +677,37 @@ struct ProxyFixture {
 /// really travels gateway -> proxy, because only the stand-in proxy maps it
 /// to the test server.
 const PROXY_ONLY_HOST: &str = "velocity-selftest.invalid";
+
+/// Names a page in a tab bound to a proxy gives the engine, each a way the
+/// engine might look a name up itself, around the proxy: names the page
+/// only hints at, names it requests, and the servers of a WebRTC call. A
+/// domain of their own, so that none of them contains `PROXY_ONLY_HOST`.
+const NAME_HINTS: &[(&str, &str)] = &[
+    ("dns-prefetch", "dns-prefetch.velocity-hints.invalid"),
+    ("preconnect", "preconnect.velocity-hints.invalid"),
+    ("image", "image.velocity-hints.invalid"),
+    ("websocket", "websocket.velocity-hints.invalid"),
+    ("stun", "stun.velocity-hints.invalid"),
+    ("turn", "turn.velocity-hints.invalid"),
+];
+
+const NAME_HINTS_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Velocity Name Hints</title>
+<link rel="dns-prefetch" href="//dns-prefetch.velocity-hints.invalid">
+<link rel="preconnect" href="http://preconnect.velocity-hints.invalid">
+</head><body><p>names</p>
+<img src="http://image.velocity-hints.invalid/pixel" alt="">
+<script>
+try { window.__socket = new WebSocket("ws://websocket.velocity-hints.invalid/socket"); } catch (e) {}
+try {
+  const call = new RTCPeerConnection({ iceServers: [
+    { urls: "stun:stun.velocity-hints.invalid:3478" },
+    { urls: "turn:turn.velocity-hints.invalid:3478?transport=tcp", username: "selftest", credential: "selftest" },
+  ] });
+  call.createDataChannel("names");
+  call.createOffer().then((offer) => call.setLocalDescription(offer)).catch(() => {});
+  window.__call = call;
+} catch (e) {}
+</script></body></html>"#;
 const PROXY_USER: &str = "selftest";
 const PROXY_PASSWORD: &str = "selftest-credential-7c1f";
 
@@ -742,12 +784,20 @@ fn active_tab(win: &BrowserWindow) -> Option<(TabId, String, String, bool)> {
 }
 
 impl SelfTest {
+    /// Where the engine is to write its records of its network activity:
+    /// the caller hands it to `Core::engine_net_log_dir`.
+    pub fn net_log_dir(&self) -> &std::path::Path {
+        &self.net_log_dir
+    }
+
     pub fn new(app: &App, report_path: PathBuf) -> std::io::Result<SelfTest> {
         let internal = app
             .core
             .internal_page_url(crate::navigation::InternalPage::Settings, false);
         let download_dir = app.core.paths.root().join("selftest-downloads");
         std::fs::create_dir_all(&download_dir)?;
+        let net_log_dir = app.core.paths.root().join("selftest-netlog");
+        std::fs::create_dir_all(&net_log_dir)?;
         let second = |n: u64| Duration::from_secs(n);
         Ok(SelfTest {
             report_path,
@@ -902,6 +952,11 @@ impl SelfTest {
                     run: step_tab_proxy,
                 },
                 Step {
+                    name: "proxied_tab_looks_up_no_names_itself",
+                    timeout: second(45),
+                    run: step_names_through_proxy,
+                },
+                Step {
                     name: "data_is_cleared_in_every_open_store",
                     timeout: second(60),
                     run: step_clear_data,
@@ -977,6 +1032,8 @@ impl SelfTest {
             prepared_phase: 0,
             typed_tabs: None,
             many: None,
+            net_log_dir,
+            names: None,
             idle_start: None,
             menu_phase: 0,
             menu_shape: (0, 0),
@@ -4904,6 +4961,190 @@ fn step_tab_proxy(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         "a tab bound to a proxy loaded http://{PROXY_ONLY_HOST}/ through gateway and proxy \
          ({through} connection(s)); credentials came from the vault"
     ))
+}
+
+/// Progress of `step_names_through_proxy`.
+struct NameCheck {
+    phase: u8,
+    since: Instant,
+    last_read: Option<Instant>,
+}
+
+/// How long the engine gets to act on the names before its record is read,
+/// and how long the record may take to show the page at all.
+const NAME_HINTS_SETTLE: Duration = Duration::from_secs(4);
+const NAME_RECORD_WAIT: Duration = Duration::from_secs(15);
+
+/// A tab bound to a proxy sends every request to the gateway, so the
+/// engine has no reason to look up a name itself: a lookup tells the
+/// network which sites the tab visits, around the proxy (a DNS leak). The
+/// tab loads a page that hints at names (`dns-prefetch`, `preconnect`),
+/// requests others (an image, a WebSocket) and starts a WebRTC call with
+/// STUN and TURN servers by name; then the engine's own record of its
+/// network activity is read for lookups of any of them, or of the page's
+/// own host. The record has to show the page's own request: a record that
+/// does not cannot tell anything.
+fn step_names_through_proxy(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    let Some(fixture) = &test.proxy else {
+        return Poll::Fail("no proxy fixture".into());
+    };
+    let record =
+        crate::webview::net_log::file_for(&test.net_log_dir, &format!("proxy:{}", fixture.id));
+    let core = &mut app.core;
+    let Some(win) = app.windows.values_mut().next() else {
+        return Poll::Fail("no window".into());
+    };
+    if first {
+        fixture.mock.clear_requests();
+        win.navigate_display(
+            core,
+            fixture.tab,
+            &format!("http://{PROXY_ONLY_HOST}/name-hints"),
+            true,
+            false,
+        );
+        test.names = Some(NameCheck {
+            phase: 0,
+            since: Instant::now(),
+            last_read: None,
+        });
+        return Poll::Pending;
+    }
+    let Some(check) = &mut test.names else {
+        return Poll::Fail("the check was not started".into());
+    };
+    let Some(tab) = win.strip.get(fixture.tab) else {
+        return Poll::Fail("the proxy tab is gone".into());
+    };
+    if let Some(error) = &tab.error {
+        return Poll::Fail(format!("a page failed to load through the proxy: {error}"));
+    }
+    let loaded = |title: &str| !tab.loading && tab.title == title;
+    match check.phase {
+        0 => {
+            if loaded("Velocity Name Hints") {
+                check.phase = 1;
+                check.since = Instant::now();
+            }
+            return Poll::Pending;
+        }
+        // The engine has had its time with the names. It writes its record
+        // in batches; a page this context has not loaded before makes it
+        // write out what it holds, and once that page is in the record, so
+        // is everything that came before it.
+        1 => {
+            if check.since.elapsed() >= NAME_HINTS_SETTLE {
+                win.navigate_display(
+                    core,
+                    fixture.tab,
+                    &format!("http://{PROXY_ONLY_HOST}/idle-page"),
+                    true,
+                    false,
+                );
+                check.phase = 2;
+                check.since = Instant::now();
+            }
+            return Poll::Pending;
+        }
+        _ => {}
+    }
+    if !loaded("Velocity Idle Page") {
+        return Poll::Pending;
+    }
+    match check.last_read {
+        // A moment for the engine to write.
+        None => {
+            check.last_read = Some(Instant::now());
+            return Poll::Pending;
+        }
+        Some(at) if at.elapsed() < second_of(1) => return Poll::Pending,
+        Some(_) => check.last_read = Some(Instant::now()),
+    }
+    let waited = check.since.elapsed();
+    let page = format!("{PROXY_ONLY_HOST}/name-hints");
+    let marker = format!("{PROXY_ONLY_HOST}/idle-page");
+    let mut names: Vec<&str> = NAME_HINTS.iter().map(|(_, host)| *host).collect();
+    names.push(PROXY_ONLY_HOST);
+    names.push(&page);
+    names.push(&marker);
+    let read = std::fs::read(&record)
+        .map_err(|err| {
+            format!(
+                "the engine wrote no record of its network activity at {}: {err}",
+                record.display()
+            )
+        })
+        .and_then(|bytes| crate::webview::net_log::read(&String::from_utf8_lossy(&bytes), &names));
+    let findings = match read {
+        Ok(findings) if findings.mentioned(&page) && findings.mentioned(&marker) => findings,
+        Ok(findings) if waited >= NAME_RECORD_WAIT => {
+            return Poll::Fail(format!(
+                "the engine's record ({} events) does not show the requests of the pages \
+                 (hints: {}, the page after them: {}), so it cannot tell whether names were \
+                 looked up",
+                findings.events,
+                findings.mentioned(&page),
+                findings.mentioned(&marker)
+            ))
+        }
+        Err(problem) if waited >= NAME_RECORD_WAIT => return Poll::Fail(problem),
+        _ => return Poll::Pending,
+    };
+    let asked: Vec<String> = fixture
+        .mock
+        .requests()
+        .into_iter()
+        .map(|request| request.target)
+        .collect();
+    let described: Vec<String> = NAME_HINTS
+        .iter()
+        .map(|(what, host)| {
+            let types = &findings.mentions[*host];
+            let through = if asked.iter().any(|target| target.starts_with(host)) {
+                ", asked of the proxy"
+            } else {
+                ""
+            };
+            if types.is_empty() {
+                format!("{what}: no event{through}")
+            } else {
+                let mut listed: Vec<&str> = types.iter().map(String::as_str).take(6).collect();
+                if types.len() > listed.len() {
+                    listed.push("...");
+                }
+                format!("{what}: {}{through}", listed.join(" "))
+            }
+        })
+        .collect();
+    let detail = format!(
+        "engine record of {} events, {}; {}",
+        findings.events,
+        record
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("?"),
+        described.join("; ")
+    );
+    // Only host names: the two page addresses carry a path, which no
+    // lookup does.
+    let looked_up: Vec<&str> = findings
+        .looked_up()
+        .into_iter()
+        .filter(|name| *name != page.as_str() && *name != marker.as_str())
+        .collect();
+    if !looked_up.is_empty() {
+        return Poll::Fail(format!(
+            "the engine looked up {} itself, around the proxy - {detail}",
+            looked_up.join(", ")
+        ));
+    }
+    Poll::Pass(format!(
+        "no name was looked up by the engine itself - {detail}"
+    ))
+}
+
+fn second_of(n: u64) -> Duration {
+    Duration::from_secs(n)
 }
 
 /// Clearing browsing data reaches every store that is open.

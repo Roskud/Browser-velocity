@@ -1,14 +1,16 @@
 //! WebView integration.
 //!
 //! [`args`] (always compiled, unit-tested everywhere) builds the Chromium
-//! arguments for WebView2 environments and [`events`] defines what a WebView
-//! reports. The rest of this module is the GUI shell's glue around wry /
+//! arguments for WebView2 environments, [`events`] defines what a WebView
+//! reports and [`net_log`] reads the engine's record of its network activity
+//! for the self-test. The rest of this module is the GUI shell's glue around wry /
 //! WebView2 and only exists with `cfg(shell)`.
 
 pub mod args;
 pub mod events;
 #[cfg(shell)]
 pub mod host;
+pub mod net_log;
 #[cfg(windows)]
 pub mod win;
 

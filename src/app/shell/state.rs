@@ -224,6 +224,10 @@ pub struct Core {
     /// When the engine's browser process ended lately (see
     /// `browser::window::recovery`).
     pub engine_exits: Vec<std::time::Instant>,
+    /// Only the self-test sets it: every network context created from then
+    /// on has its engine write a record of its network activity there (see
+    /// `webview::net_log`).
+    pub engine_net_log_dir: Option<PathBuf>,
 }
 
 /// Maximum number of favicons kept in memory.
@@ -347,6 +351,7 @@ impl Core {
             gpu_failures: 0,
             gpu_notice_shown: false,
             engine_exits: Vec::new(),
+            engine_net_log_dir: None,
         }
     }
 
@@ -659,7 +664,14 @@ impl Core {
                 hardware_acceleration: self.settings.hardware_acceleration,
             }
         };
-        let browser_args = build_browser_args(&config).map_err(|err| err.to_string())?;
+        let mut browser_args = build_browser_args(&config).map_err(|err| err.to_string())?;
+        if let Some(dir) = &self.engine_net_log_dir {
+            // The self-test's instrument, after the arguments have been
+            // checked: a quoted path is not an argument a user setting makes.
+            let file = crate::webview::net_log::file_for(dir, name);
+            browser_args.push(' ');
+            browser_args.push_str(&crate::webview::net_log::switch(&file));
+        }
         let gateway_port = match network {
             NetworkMode::Gateway { port } => Some(port),
             _ => None,

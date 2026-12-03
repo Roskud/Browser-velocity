@@ -1938,7 +1938,10 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
     app.core.metrics.mark("startup_windows_open");
     if let Some(report) = app.core.args.self_test.clone() {
         match selftest::SelfTest::new(&app, report) {
-            Ok(test) => app.self_test = Some(test),
+            Ok(test) => {
+                app.core.engine_net_log_dir = Some(test.net_log_dir().to_path_buf());
+                app.self_test = Some(test)
+            }
             Err(err) => return fatal(&format!("Cannot start the self-test: {err}")),
         }
     }
