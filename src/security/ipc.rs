@@ -214,6 +214,10 @@ const CAPABILITIES: &[(&str, &[Who])] = &[
     // deletes them. No other page, the browser's own UI and no web content
     // reach them.
     ("passwords.", &[Who::Page(P::Settings)]),
+    // --- error reports -------------------------------------------------------
+    // The Settings page alone shows a report and sends it, at the user's
+    // word: what it reads of the log goes nowhere else.
+    ("report.", &[Who::Page(P::Settings)]),
     // --- proxy ---------------------------------------------------------------
     (
         "proxy.state",
@@ -381,6 +385,8 @@ mod tests {
         "passwords.list",
         "passwords.import",
         "passwords.reveal",
+        "report.preview",
+        "report.send",
         "privacy.clear_data",
         "privacy.site_state",
         "perf.snapshot",

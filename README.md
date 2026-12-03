@@ -6,7 +6,7 @@
 встроенные прокси и VPN-подписки, защита приватности, перенос данных из других
 браузеров и гибкая настройка внешнего вида — в одном окне.
 
-Версия 0.1.52. [Скачать последнюю сборку](https://github.com/Roskud/Browser-velocity/releases/latest) ·
+Версия 0.1.53. [Скачать последнюю сборку](https://github.com/Roskud/Browser-velocity/releases/latest) ·
 [Сайт браузера](https://roskud.github.io/Browser-velocity/).
 
 ![Вкладки и адресная строка Velocity Browser, тёмная тема](docs/screenshot-chrome.png)
@@ -190,6 +190,7 @@ clippy`, `cargo test` и тесты интерфейса в `ui-tests` (Playwrig
 - [ARCHITECTURE.md](docs/ARCHITECTURE.md) — устройство и причины решений
 - [INSTALL.md](docs/INSTALL.md) — установка, обновление, удаление
 - [CODE_SIGNING.md](docs/CODE_SIGNING.md) — подпись кода и предупреждения антивирусов
+- [CRASH_REPORTS.md](docs/CRASH_REPORTS.md) — отчёты об ошибках: что в них, куда уходят, как включить отправку без аккаунта GitHub
 - [CHANGELOG.md](CHANGELOG.md) — история версий
 - [ROADMAP.md](ROADMAP.md) — что сделано и что дальше
 - [TECHNICAL_DEBT.md](docs/TECHNICAL_DEBT.md) — технический долг и открытые риски

@@ -75,6 +75,10 @@ jobs:
         run: npm ci && npx playwright install --with-deps chromium
       - name: Tests
         run: npx playwright test --trace off
+      # The relay that files error reports as issues (tools/report-relay).
+      - name: Relay for error reports - tests
+        working-directory: tools/report-relay
+        run: node --test worker.test.mjs
 
   windows-checks:
     name: Windows - clippy, unit tests
@@ -102,6 +106,12 @@ jobs:
 
       - name: Release build
         run: cargo build --release
+        env:
+          # Where the browser sends error reports (docs/CRASH_REPORTS.md): a
+          # repository variable, not a secret - the address is no secret,
+          # the token is the relay's own. Without it, the browser opens
+          # GitHub's form for a new issue instead.
+          VELOCITY_REPORT_URL: ${{ vars.VELOCITY_REPORT_URL }}
 
       # Code signing (docs/CODE_SIGNING.md). The build is signed only when a
       # certificate is set up for the repository - Azure Artifact Signing or

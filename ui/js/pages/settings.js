@@ -25,7 +25,10 @@ import {
 const info = await initPage("page.settings");
 
 const SECTIONS = ["general", "appearance", "tabs", "downloads", "privacy", "extensions", "import", "advanced", "about"];
-let current = SECTIONS.includes(info.section) ? info.section : "general";
+/** The section the browser opens from its question after a crash: About,
+ * with the error report shown (see `openReport`). */
+const REPORT_SECTION = "report";
+let current = info.section === REPORT_SECTION ? "about" : SECTIONS.includes(info.section) ? info.section : "general";
 let data = null;
 let query = "";
 let lastPlace = null;
@@ -119,6 +122,11 @@ function showSection(id, fromAddress) {
 // version): the document stays, so the page follows the address itself.
 window.addEventListener("hashchange", () => {
   const id = location.hash.slice(1);
+  if (id === REPORT_SECTION) {
+    showSection("about", false);
+    openReport("crash");
+    return;
+  }
   const next = SECTIONS.includes(id) ? id : "general";
   if (next !== current || query) showSection(next, true);
 });
@@ -2047,6 +2055,21 @@ function aboutView() {
       )
     ),
     section(
+      t("report.section"),
+      h(
+        "div.group",
+        keywords(row(t("report.ask"), t("report.ask.desc"), bool("crash_reports_ask")), t("report.keywords")),
+        keywords(
+          row(
+            t("report.send_row"),
+            t("report.send_row.desc"),
+            h("button.btn", { attrs: { "data-action": "send-report" }, text: t("report.send_button"), onclick: () => openReport("manual") })
+          ),
+          t("report.keywords")
+        )
+      )
+    ),
+    section(
       "",
       h(
         "div.group",
@@ -2076,6 +2099,58 @@ function aboutView() {
         )
       : null,
   ];
+}
+
+// ---- Error reports ---------------------------------------------------------------
+//
+// The browser makes the report from its log; it is shown here whole and goes
+// only when the user says so - to the project's relay, or, in a build
+// without one, as GitHub's form for a new issue, filled in, in a new tab.
+
+async function openReport(kind) {
+  let preview;
+  try {
+    preview = await call("report.preview", { kind });
+  } catch (error) {
+    showError(error);
+    return;
+  }
+  let comment = null;
+  let answer = null;
+  const done = await dialog({
+    title: t("report.title"),
+    iconName: "alert",
+    large: true,
+    build: () => {
+      comment = h("textarea.textarea.report-comment", {
+        rows: 3,
+        maxLength: 2000,
+        attrs: { "aria-label": t("report.comment") },
+        placeholder: t("report.comment.placeholder"),
+      });
+      return [
+        h("p.report-where", { text: t(preview.relay ? "report.where.relay" : "report.where.github") }),
+        h("label.report-label", { text: t("report.comment") }),
+        comment,
+        h("div.report-label", { text: t("report.preview") }),
+        h("pre.report-preview.selectable", { text: preview.text, attrs: { tabindex: "0", "aria-label": t("report.preview") } }),
+      ];
+    },
+    buttons: [
+      { label: t("common.cancel"), kind: "ghost", value: false },
+      {
+        label: t(preview.relay ? "report.send" : "report.open"),
+        kind: "primary",
+        action: "send-report-now",
+        onclick: async () => {
+          answer = await call("report.send", { kind, comment: comment ? comment.value : "" });
+        },
+      },
+    ],
+  });
+  if (done !== true || !answer) return;
+  if (answer.sent) toast(t("report.sent"), "ok");
+  else if (answer.opened) toast(t("report.opened"));
 }
 
 // ---- Extensions ------------------------------------------------------------------
@@ -2838,5 +2913,11 @@ try {
 await loadUpdate();
 await loadDefaultBrowser();
 await reload();
+// Opened from the browser's question after a crash: the report at once,
+// and the address names the section the page shows.
+if (info.section === REPORT_SECTION) {
+  history.replaceState(null, "", "#about");
+  openReport("crash");
+}
 window.addEventListener("focus", () => refreshDefaultBrowser());
 document.addEventListener("visibilitychange", () => refreshDefaultBrowser());

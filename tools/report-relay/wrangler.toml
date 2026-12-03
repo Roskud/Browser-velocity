@@ -1,0 +1,13 @@
+# The relay for Velocity's error reports, on Cloudflare Workers.
+# How to set it up: docs/CRASH_REPORTS.md.
+name = "velocity-report-relay"
+main = "worker.mjs"
+compatibility_date = "2026-11-01"
+
+[vars]
+# A label for the issues it files (it must exist in the repository, or be
+# removed here). REPO defaults to Roskud/Browser-velocity.
+LABEL = "crash-report"
+
+# The token is a secret, never in this file:
+#   npx wrangler secret put GITHUB_TOKEN

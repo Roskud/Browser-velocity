@@ -242,6 +242,13 @@ impl Infobars {
         added
     }
 
+    /// Gives bar `id` a box to tick, whose state comes with the answer.
+    pub fn set_checkbox(&mut self, id: u64, checkbox: InfobarCheckbox) {
+        if let Some(bar) = self.bars.iter_mut().find(|b| b.id == id) {
+            bar.checkbox = Some(checkbox);
+        }
+    }
+
     /// Asks whether the page in `tab`, of `origin`, may have the permission
     /// `kind` - request `request` of its view - in a bar of that tab. The
     /// bar says the site's name; the answer is remembered for `origin`.

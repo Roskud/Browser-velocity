@@ -1952,6 +1952,21 @@ impl BrowserWindow {
         id
     }
 
+    /// Adds a bar with a box to tick (such as "Don't ask again"), whose
+    /// state comes with the answer.
+    pub fn add_infobar_with_checkbox(
+        &mut self,
+        kind: &str,
+        tag: &str,
+        text_key: &str,
+        actions: Vec<InfobarAction>,
+        checkbox: crate::browser::infobars::InfobarCheckbox,
+    ) -> u64 {
+        let id = self.add_infobar(kind, tag, text_key, json!({}), actions);
+        self.infobars.set_checkbox(id, checkbox);
+        id
+    }
+
     /// Adds an info bar shown only while `tab` is the active tab. What a
     /// page asks the user is such a bar (see [`super::infobars`]).
     pub fn add_tab_infobar(

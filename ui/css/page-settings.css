@@ -439,3 +439,37 @@ mark.found {
     justify-content: flex-start;
   }
 }
+
+/* Error report: where it goes, the user's words, then the whole text as it
+ * will be sent, in a box of its own that scrolls. */
+.report-where {
+  margin: 0;
+}
+.report-label {
+  margin-bottom: -8px;
+  color: var(--text-1);
+  font-weight: 600;
+}
+.report-comment {
+  width: 100%;
+  min-height: 64px;
+  resize: vertical;
+}
+.report-preview {
+  max-height: 260px;
+  margin: 0;
+  padding: 12px 14px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-m);
+  background: var(--field-bg);
+  color: var(--text-1);
+  font: calc(12px + var(--font-delta)) / 1.5 ui-monospace, "Cascadia Mono", Consolas, monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.report-preview:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}

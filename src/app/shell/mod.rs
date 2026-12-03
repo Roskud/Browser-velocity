@@ -134,6 +134,9 @@ pub struct App {
     waker: Option<waker::Waker>,
     /// Session of the previous run, offered for restore after a crash.
     previous_session: Option<Session>,
+    /// The previous run did not end as it should: an error report is
+    /// offered once the browser has started (see `offer_crash_report`).
+    previous_run_unclean: bool,
     self_test: Option<selftest::SelfTest>,
     /// The icon in the notification area, while "Keep running in the
     /// tray" is on (see `sync_tray`).
@@ -162,6 +165,7 @@ impl App {
             redraw_due: None,
             focus_due: None,
             waker: None,
+            previous_run_unclean: previous_session.as_ref().is_some_and(|s| !s.clean_exit),
             previous_session,
             self_test: None,
             tray: None,
@@ -875,6 +879,39 @@ impl App {
         });
     }
 
+    /// The previous run did not end as it should: a bar in the window in use
+    /// (an ordinary one) offers to look at the error report and send it,
+    /// with a box not to be asked again. Closing the bar sends nothing.
+    fn offer_crash_report(&mut self) {
+        let Some(id) = self
+            .focus_order
+            .iter()
+            .rev()
+            .copied()
+            .find(|id| self.windows.get(id).is_some_and(|win| !win.private))
+        else {
+            return;
+        };
+        let Some(win) = self.windows.get_mut(&id) else {
+            return;
+        };
+        win.add_infobar_with_checkbox(
+            "warn",
+            "crash-report",
+            "infobar.crash_report",
+            vec![InfobarAction {
+                id: "review".into(),
+                label_key: "infobar.crash_report_review".into(),
+                primary: true,
+            }],
+            crate::browser::infobars::InfobarCheckbox {
+                id: "never".into(),
+                label_key: "infobar.crash_report_never".into(),
+                checked: false,
+            },
+        );
+    }
+
     /// Velocity is not the default browser: a bar in the window in use (an
     /// ordinary one, never a private window) offers to make it so, or not
     /// to ask again. Once per run at most; closing the bar only puts the
@@ -1475,6 +1512,14 @@ impl App {
             // Once per run, quietly ask whether a newer version was published.
             if self.core.settings.update_notifications_enabled && !self.core.update_checked {
                 self.start_update_check();
+            }
+            // After a run that did not end as it should, an error report is
+            // offered - not during the self-test either.
+            if self.previous_run_unclean
+                && self.core.settings.crash_reports_ask
+                && self.core.args.self_test.is_none()
+            {
+                self.offer_crash_report();
             }
             // And whether Velocity is the default browser - not during the
             // self-test, whose windows a bar of this kind would change.

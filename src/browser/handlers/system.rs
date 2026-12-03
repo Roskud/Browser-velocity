@@ -70,6 +70,7 @@ pub fn handle(
         }
         "update" => return crate::update::commands::handle(win, core, command, raw, responder),
         "passwords" => return crate::passwords::commands::handle(core, command, raw, responder),
+        "report" => return crate::report::commands::handle(win, core, command, raw, responder),
         _ => {}
     }
     match command {

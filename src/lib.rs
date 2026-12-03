@@ -20,6 +20,7 @@ pub mod performance;
 pub mod privacy;
 pub mod profiles;
 pub mod proxy;
+pub mod report;
 pub mod security;
 pub mod settings;
 pub mod storage;

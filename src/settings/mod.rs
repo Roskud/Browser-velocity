@@ -272,6 +272,11 @@ pub struct Settings {
     /// setting written before this existed is read as on.
     #[serde(default = "yes")]
     pub update_notifications_enabled: bool,
+    /// After a run that did not end as it should, offer at the next start
+    /// to send an error report. On by default; a setting written before
+    /// this existed is read as on.
+    #[serde(default = "yes")]
+    pub crash_reports_ask: bool,
 
     // ---- Default browser ------------------------------------------------------
     /// At start, offer to make Velocity the default browser of Windows while
@@ -386,6 +391,7 @@ impl Default for Settings {
             file_urls_enabled: true,
 
             update_notifications_enabled: true,
+            crash_reports_ask: true,
             default_browser_prompt: true,
             translate_offer: true,
             translate_target: String::new(),

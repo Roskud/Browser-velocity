@@ -259,6 +259,7 @@ const defaults = {
       clear_on_exit: { history: false, downloads: false, cookies: false, cache: false },
       hardware_acceleration: true, devtools_enabled: false, file_urls_enabled: false,
       update_notifications_enabled: true,
+      crash_reports_ask: true,
       default_browser_prompt: true,
       notify_on_download_start: true,
       translate_offer: true, translate_target: "", translate_never: ["de"],
@@ -352,6 +353,13 @@ const defaults = {
       ],
     },
   },
+  // The error report as the host would send it (made from its log).
+  "report.preview": {
+    title: "Сбой Velocity 0.1.53: index out of bounds",
+    text: "Отчёт об ошибке из Velocity Browser.\n\n| | |\n| --- | --- |\n| Версия | 0.1.53 |\n\n**Сбой**\n\n```text\nPANIC thread=main at src/browser/window.rs:1234:5: index out of bounds\n```\n",
+    relay: true,
+  },
+  "report.send": { sent: true, issue: "https://github.com/Roskud/Browser-velocity/issues/7" },
   // Saved passwords, as the host lists them: never the password itself.
   "passwords.list": {
     passwords: [

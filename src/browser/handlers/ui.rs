@@ -544,6 +544,26 @@ fn infobar_action(win: &mut BrowserWindow, core: &mut Core, id: u64, action: &st
                 tracing::warn!(?err, "cannot turn the default browser question off");
             }
         }
+        // The report is shown on the Settings page, which sends it only at
+        // the user's word; closing the bar sends nothing. The box ticked
+        // turns the question off either way.
+        ("crash-report", action) => {
+            if checked {
+                if let Err(err) = super::set_setting(win, core, "crash_reports_ask", json!(false)) {
+                    tracing::warn!(?err, "cannot turn the error report question off");
+                }
+            }
+            if action == "review" {
+                win.open_display_or_focus(
+                    core,
+                    &format!(
+                        "{}/{}?report=crash",
+                        crate::navigation::InternalPage::Settings.display_url(),
+                        crate::navigation::internal::ABOUT_SECTION
+                    ),
+                );
+            }
+        }
         _ => {}
     }
 }

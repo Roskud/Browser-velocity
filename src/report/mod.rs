@@ -1,0 +1,689 @@
+//! Error reports: what the browser sends its developers after a crash, or
+//! when the user asks from the settings - always after the user has seen it.
+//!
+//! A report holds the version, the system and the engine, the panic the last
+//! run ended with (if it ended with one) and the warnings and errors of the
+//! log, with what could tell who or where the user is taken out: addresses
+//! of sites and servers, IP addresses, e-mail addresses, the user's name in
+//! paths. The user may add a few words and sees the whole text before it
+//! goes.
+//!
+//! It goes to the relay the build names (`VELOCITY_REPORT_URL`), which files
+//! it as an issue of the project's repository with a token that only the
+//! relay holds - no secret is in the browser. A build without a relay opens
+//! GitHub's form for a new issue, filled in, for the user to send from their
+//! own account.
+
+use serde::Serialize;
+use serde_json::{json, Value};
+
+#[cfg(shell)]
+pub mod commands;
+
+/// The project's repository, where reports become issues.
+pub const REPO: &str = "Roskud/Browser-velocity";
+
+/// How many lines of the log a report carries, at most.
+pub const LOG_LINES: usize = 60;
+/// How long one line of the log may be in a report.
+const LINE_CHARS: usize = 400;
+/// How long the user's own words may be.
+pub const COMMENT_CHARS: usize = 2000;
+/// The longest address of GitHub's form a browser is sure to open.
+const ISSUE_URL_LIMIT: usize = 7500;
+
+/// The relay the build was given, if any: an `https` address.
+pub fn relay() -> Option<url::Url> {
+    relay_from(option_env!("VELOCITY_REPORT_URL"))
+}
+
+fn relay_from(value: Option<&str>) -> Option<url::Url> {
+    let value = value?.trim();
+    url::Url::parse(value)
+        .ok()
+        .filter(|url| url.scheme() == "https" && url.host_str().is_some())
+}
+
+/// Why a report is made.
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    /// The last run did not end as it should: offered at the next start.
+    Crash,
+    /// Asked for from the settings.
+    Manual,
+}
+
+/// A report as it is shown and sent.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct Report {
+    pub kind: Kind,
+    pub version: String,
+    pub os: String,
+    pub engine: String,
+    /// The panic the run ended with, when it ended with one.
+    pub crash: Option<String>,
+    /// Warnings, errors and the starts and ends of runs, oldest first.
+    pub log: Vec<String>,
+    /// What the user wrote, as they wrote it.
+    pub comment: String,
+}
+
+/// What a report is made from.
+pub struct Sources<'a> {
+    pub kind: Kind,
+    pub version: &'a str,
+    pub os: &'a str,
+    pub engine: Option<&'a str>,
+    /// The log as it is on disk: the rotated part first, then the current.
+    pub log: &'a str,
+    /// The user's home folder, to be left out of paths.
+    pub home: Option<&'a str>,
+}
+
+impl Report {
+    pub fn new(sources: &Sources<'_>) -> Report {
+        let (crash, log) = excerpt(sources.log, sources.kind, sources.home);
+        Report {
+            kind: sources.kind,
+            version: sources.version.to_string(),
+            os: sources.os.to_string(),
+            engine: sources.engine.unwrap_or("").to_string(),
+            crash,
+            log,
+            comment: String::new(),
+        }
+    }
+
+    /// With the user's words, cut to a reasonable length.
+    pub fn with_comment(mut self, comment: &str) -> Report {
+        self.comment = comment.trim().chars().take(COMMENT_CHARS).collect();
+        self
+    }
+
+    /// The title of the issue.
+    pub fn title(&self) -> String {
+        match (&self.crash, self.kind) {
+            (Some(crash), _) => {
+                let what: String = panic_message(crash).chars().take(90).collect();
+                format!("Сбой Velocity {}: {}", self.version, defuse(&what))
+            }
+            (None, Kind::Crash) => format!(
+                "Сбой Velocity {}: браузер завершился неожиданно",
+                self.version
+            ),
+            (None, Kind::Manual) => format!("Отчёт Velocity {}", self.version),
+        }
+    }
+
+    /// The text of the issue, in Markdown: what the user is shown, and
+    /// what the relay files (it renders the same from [`Report::json`]).
+    pub fn markdown(&self) -> String {
+        let mut text = String::from("Отчёт об ошибке из Velocity Browser.\n\n");
+        text.push_str("| | |\n| --- | --- |\n");
+        for (label, value) in [
+            ("Версия", self.version.as_str()),
+            ("Система", self.os.as_str()),
+            ("WebView2", self.engine.as_str()),
+            (
+                "Что случилось",
+                match self.kind {
+                    Kind::Crash => "браузер в прошлый раз завершился неожиданно",
+                    Kind::Manual => "отчёт отправлен из настроек",
+                },
+            ),
+        ] {
+            let value = if value.is_empty() { "—" } else { value };
+            text.push_str(&format!("| {label} | {} |\n", table_cell(value)));
+        }
+        if let Some(crash) = &self.crash {
+            text.push_str("\n**Сбой**\n\n");
+            text.push_str(&fenced(crash));
+        }
+        if !self.comment.is_empty() {
+            text.push_str("\n**Что делал пользователь**\n\n");
+            text.push_str(&fenced(&self.comment));
+        }
+        text.push_str("\n**Журнал: предупреждения и ошибки**\n\n");
+        if self.log.is_empty() {
+            text.push_str("Ничего.\n");
+        } else {
+            text.push_str(&fenced(&self.log.join("\n")));
+        }
+        text
+    }
+
+    /// What the relay is sent: the parts, for it to check and render.
+    pub fn json(&self) -> Value {
+        json!({
+            "kind": self.kind,
+            "version": self.version,
+            "os": self.os,
+            "engine": self.engine,
+            "crash": self.crash,
+            "log": self.log,
+            "comment": self.comment,
+        })
+    }
+
+    /// GitHub's form for a new issue, filled in with this report - for a
+    /// build without a relay. The oldest lines of the log are left out
+    /// until the address is short enough to open.
+    pub fn issue_url(&self) -> String {
+        let mut report = self.clone();
+        loop {
+            let url = format!(
+                "https://github.com/{REPO}/issues/new?title={}&body={}",
+                encode(&report.title()),
+                encode(&report.markdown())
+            );
+            if url.len() <= ISSUE_URL_LIMIT {
+                return url;
+            }
+            if !report.log.is_empty() {
+                report.log.remove(0);
+            } else if !report.comment.is_empty() {
+                let keep = report.comment.chars().count() * 2 / 3;
+                report.comment = report.comment.chars().take(keep).collect();
+            } else if let Some(crash) = report.crash.take() {
+                report.crash = Some(crash.chars().take(300).collect());
+                if report
+                    .crash
+                    .as_ref()
+                    .is_some_and(|c| c.len() == crash.len())
+                {
+                    return url;
+                }
+            } else {
+                return url;
+            }
+        }
+    }
+}
+
+fn encode(text: &str) -> String {
+    percent_encoding::utf8_percent_encode(text, percent_encoding::NON_ALPHANUMERIC).to_string()
+}
+
+/// A block of text that Markdown shows as it is: fenced with more
+/// backticks than any run inside it.
+fn fenced(text: &str) -> String {
+    let longest = text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat((longest + 1).max(3));
+    format!("{fence}text\n{text}\n{fence}\n")
+}
+
+/// A value for a cell of a Markdown table: no line breaks, no pipes.
+fn table_cell(value: &str) -> String {
+    defuse(&value.replace(['\n', '\r'], " ").replace('|', "/"))
+}
+
+/// Text that notifies nobody and links nowhere when GitHub shows it: an
+/// `@` before a name and `#` before a number are kept apart from them.
+pub fn defuse(text: &str) -> String {
+    text.replace('@', "@\u{200B}").replace('#', "#\u{200B}")
+}
+
+/// What a panic line says, without its prefix.
+fn panic_message(line: &str) -> &str {
+    let message = line.split_once(": ").map_or(line, |(_, message)| message);
+    message
+        .strip_suffix(" (the browser stops here)")
+        .unwrap_or(message)
+        .trim()
+}
+
+/// Does a line of the log start a run?
+fn starts_run(line: &str) -> bool {
+    line.contains(" INFO ")
+        && line.contains("velocity_browser::app::shell:")
+        && line.contains(" starting")
+}
+
+/// Is a line of the log worth a report: a warning, an error, a panic, or
+/// the start or end of a run?
+fn worth(line: &str) -> bool {
+    line.starts_with("PANIC ")
+        || line.contains(" WARN ")
+        || line.contains(" ERROR ")
+        || starts_run(line)
+        || (line.contains(" INFO ")
+            && line.contains("velocity_browser::app::shell:")
+            && line.ends_with(" exiting"))
+}
+
+/// The panic and the lines of the log a report carries. For a crash, the
+/// run that crashed: the one before the run that is making the report.
+fn excerpt(log: &str, kind: Kind, home: Option<&str>) -> (Option<String>, Vec<String>) {
+    let lines: Vec<&str> = log.lines().collect();
+    let runs: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| starts_run(line))
+        .map(|(at, _)| at)
+        .collect();
+    let range = match kind {
+        // From the start of the run before this one to the start of this.
+        Kind::Crash if runs.len() >= 2 => runs[runs.len() - 2]..runs[runs.len() - 1],
+        Kind::Crash => 0..runs.last().copied().unwrap_or(lines.len()),
+        Kind::Manual => 0..lines.len(),
+    };
+    let chosen = &lines[range];
+    let crash = chosen
+        .iter()
+        .rev()
+        .find(|line| line.starts_with("PANIC "))
+        .map(|line| clip(&sanitize(line, home)));
+    let mut kept: Vec<String> = chosen
+        .iter()
+        .filter(|line| worth(line))
+        .map(|line| clip(&sanitize(line, home)))
+        .collect();
+    if kept.len() > LOG_LINES {
+        kept.drain(..kept.len() - LOG_LINES);
+    }
+    (crash, kept)
+}
+
+fn clip(line: &str) -> String {
+    if line.chars().count() <= LINE_CHARS {
+        return line.to_string();
+    }
+    let mut cut: String = line.chars().take(LINE_CHARS).collect();
+    cut.push('…');
+    cut
+}
+
+/// A line of the log without what could tell who or where the user is.
+pub fn sanitize(line: &str, home: Option<&str>) -> String {
+    let line = without_home(line, home);
+    let line = without_urls(&line);
+    without_names(&line)
+}
+
+/// The user's home folder becomes `%USERPROFILE%`; any other folder of a
+/// user, `<user>`.
+fn without_home(line: &str, home: Option<&str>) -> String {
+    let mut text = line.to_string();
+    if let Some(home) = home.map(str::trim).filter(|home| home.len() > 3) {
+        for form in [home.to_string(), home.replace('\\', "/")] {
+            text = replace_ignoring_case(&text, &form, "%USERPROFILE%");
+        }
+    }
+    for marker in ["\\Users\\", "/Users/", "/home/"] {
+        let mut out = String::new();
+        let mut rest = text.as_str();
+        while let Some(at) = find_ignoring_case(rest, marker) {
+            out.push_str(&rest[..at + marker.len()]);
+            rest = &rest[at + marker.len()..];
+            let name_end = rest
+                .find(|c: char| matches!(c, '\\' | '/' | '"' | '\'' | ' ') || c.is_control())
+                .unwrap_or(rest.len());
+            if name_end > 0 && !rest[..name_end].eq_ignore_ascii_case("public") {
+                out.push_str("<user>");
+            } else {
+                out.push_str(&rest[..name_end]);
+            }
+            rest = &rest[name_end..];
+        }
+        out.push_str(rest);
+        text = out;
+    }
+    text
+}
+
+fn find_ignoring_case(haystack: &str, needle: &str) -> Option<usize> {
+    let lower = haystack.to_lowercase();
+    // Lower-casing keeps byte offsets only for ASCII; fall back otherwise.
+    if lower.len() != haystack.len() {
+        return haystack.find(needle);
+    }
+    lower.find(&needle.to_lowercase())
+}
+
+fn replace_ignoring_case(text: &str, needle: &str, with: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = find_ignoring_case(rest, needle) {
+        out.push_str(&rest[..at]);
+        out.push_str(with);
+        rest = &rest[at + needle.len()..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Addresses keep only their scheme: `https://…`. The browser's own pages
+/// keep their path, which names a page of the browser and nothing else.
+fn without_urls(line: &str) -> String {
+    let mut out = String::new();
+    let mut rest = line;
+    while let Some(at) = rest.find("://") {
+        let scheme_start = rest[..at]
+            .rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
+            .map_or(0, |i| i + 1);
+        let scheme = &rest[scheme_start..at];
+        let end = rest[at + 3..]
+            .find(|c: char| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        '"' | '\'' | '<' | '>' | '(' | ')' | '[' | ']' | '{' | '}' | '`'
+                    )
+            })
+            .map_or(rest.len(), |i| at + 3 + i);
+        out.push_str(&rest[..scheme_start]);
+        if scheme.is_empty() {
+            out.push_str("://");
+            rest = &rest[at + 3..];
+            continue;
+        }
+        if scheme.eq_ignore_ascii_case("velocity") {
+            let address = &rest[scheme_start..end];
+            out.push_str(address.split(['?', '#']).next().unwrap_or(address));
+        } else {
+            out.push_str(scheme);
+            out.push_str("://…");
+        }
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// E-mail addresses, IP addresses (not this computer's own) and names of
+/// hosts on the Internet become `<email>`, `<ip>` and `<host>`. A name
+/// that ends a path, or a source file of the browser (`mod.rs:12`), stays.
+fn without_names(line: &str) -> String {
+    let is_part =
+        |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '@' | ':' | '%' | '+');
+    let mut out = String::new();
+    let mut chars = line.char_indices().peekable();
+    let mut token_start: Option<usize> = None;
+    let flush = |out: &mut String, start: usize, end: usize, line: &str| {
+        let before = line[..start].chars().next_back();
+        out.push_str(&classify(&line[start..end], before));
+    };
+    while let Some((at, c)) = chars.next() {
+        if is_part(c) {
+            if token_start.is_none() {
+                token_start = Some(at);
+            }
+            if chars.peek().is_none() {
+                flush(&mut out, token_start.take().unwrap_or(at), line.len(), line);
+            }
+        } else {
+            if let Some(start) = token_start.take() {
+                flush(&mut out, start, at, line);
+            }
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn classify(token: &str, before: Option<char>) -> String {
+    // Punctuation that ends a sentence is not part of a name.
+    let trimmed = token.trim_end_matches(['.', ':', '-']);
+    let tail = &token[trimmed.len()..];
+    if trimmed.is_empty() {
+        return token.to_string();
+    }
+    if let Some((user, domain)) = trimmed.split_once('@') {
+        if !user.is_empty() && domain.contains('.') && !domain.contains('@') {
+            return format!("<email>{tail}");
+        }
+    }
+    // An IPv4 address, perhaps with a port.
+    let (address, port) = match trimmed.rsplit_once(':') {
+        Some((address, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
+            (address, Some(port))
+        }
+        _ => (trimmed, None),
+    };
+    if let Ok(ip) = address.parse::<std::net::Ipv4Addr>() {
+        if ip.is_loopback() || ip.is_unspecified() {
+            return token.to_string();
+        }
+        return format!(
+            "<ip>{}{tail}",
+            port.map(|p| format!(":{p}")).unwrap_or_default()
+        );
+    }
+    // An IPv6 address: three colons at least, so a time of day is not one.
+    if trimmed.matches(':').count() >= 3 || trimmed.contains("::") {
+        if let Ok(ip) = trimmed
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<std::net::Ipv6Addr>()
+        {
+            if ip.is_loopback() || ip.is_unspecified() {
+                return token.to_string();
+            }
+            return format!("<ip>{tail}");
+        }
+    }
+    // A name of a host on the Internet, perhaps with a port; not the last
+    // part of a path, not a source file with its line.
+    if matches!(before, Some('/') | Some('\\')) {
+        return token.to_string();
+    }
+    let host = address;
+    let labels: Vec<&str> = host.split('.').collect();
+    let looks_like_host = labels.len() >= 2
+        && labels.iter().all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        });
+    let top = labels.last().copied().unwrap_or("");
+    let source_file = top.eq_ignore_ascii_case("rs") && port.is_some();
+    if looks_like_host
+        && !source_file
+        && top.bytes().any(|b| b.is_ascii_alphabetic())
+        && crate::navigation::is_known_tld(top)
+    {
+        return format!(
+            "<host>{}{tail}",
+            port.map(|p| format!(":{p}")).unwrap_or_default()
+        );
+    }
+    token.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LOG: &str = "\
+2026-12-01T10:00:00.000000Z  INFO velocity_browser::app::shell: starting version=\"0.1.51\"
+2026-12-01T10:00:01.000000Z  WARN velocity_browser::proxy::service: an old warning
+2026-12-01T10:30:00.000000Z  INFO velocity_browser::app::shell: exiting
+2026-12-02T09:00:00.000000Z  INFO velocity_browser::app::shell: starting version=\"0.1.52\"
+2026-12-02T09:00:02.000000Z  INFO velocity_browser::browser::window: tab focused focus_ms=21.5
+2026-12-02T09:05:00.000000Z  WARN velocity_browser::proxy::service: proxy check failed host=vpn.example.com:443 via 203.0.113.7:8443
+2026-12-02T09:06:00.000000Z ERROR velocity_browser::downloads: cannot write C:\\Users\\Alice\\Downloads\\file.zip
+PANIC unix_ms=1764666000000 thread=main at src/browser/window.rs:1234:5: index out of bounds (the browser stops here)
+2026-12-03T08:00:00.000000Z  INFO velocity_browser::app::shell: starting version=\"0.1.52\"
+2026-12-03T08:00:01.000000Z  WARN velocity_browser::update: this run's own warning
+";
+
+    fn sources(kind: Kind) -> Sources<'static> {
+        Sources {
+            kind,
+            version: "0.1.52",
+            os: "Windows 11 (build 26100)",
+            engine: Some("157.0.4341.60"),
+            log: LOG,
+            home: Some("C:\\Users\\Alice"),
+        }
+    }
+
+    #[test]
+    fn a_crash_report_carries_the_run_that_crashed() {
+        let report = Report::new(&sources(Kind::Crash));
+        assert_eq!(
+            report.crash.as_deref(),
+            Some("PANIC unix_ms=1764666000000 thread=main at src/browser/window.rs:1234:5: index out of bounds (the browser stops here)")
+        );
+        // The crashed run only: not the run before it, not this one; and
+        // of its lines only warnings, errors, the panic and its start.
+        assert_eq!(report.log.len(), 4, "{:#?}", report.log);
+        assert!(report.log[0].contains("starting version=\"0.1.52\""));
+        assert!(report.log[1].contains("proxy check failed host=<host>:443 via <ip>:8443"));
+        assert!(report.log[2].ends_with("cannot write %USERPROFILE%\\Downloads\\file.zip"));
+        assert!(report.log[3].starts_with("PANIC "));
+        assert!(!report
+            .log
+            .iter()
+            .any(|line| line.contains("an old warning") || line.contains("own warning")));
+        assert_eq!(report.title(), "Сбой Velocity 0.1.52: index out of bounds");
+    }
+
+    #[test]
+    fn a_report_from_the_settings_carries_the_latest_lines() {
+        let report = Report::new(&sources(Kind::Manual));
+        assert!(report
+            .log
+            .last()
+            .unwrap()
+            .contains("this run's own warning"));
+        assert!(report
+            .log
+            .iter()
+            .any(|line| line.contains("an old warning")));
+        assert_eq!(report.title(), "Сбой Velocity 0.1.52: index out of bounds");
+        let quiet = Report::new(&Sources {
+            log: "",
+            ..sources(Kind::Manual)
+        });
+        assert_eq!(quiet.title(), "Отчёт Velocity 0.1.52");
+        assert!(quiet.markdown().contains("Ничего."));
+        let unexplained = Report::new(&Sources {
+            log: "",
+            ..sources(Kind::Crash)
+        });
+        assert_eq!(
+            unexplained.title(),
+            "Сбой Velocity 0.1.52: браузер завершился неожиданно"
+        );
+    }
+
+    #[test]
+    fn nothing_tells_who_or_where_the_user_is() {
+        let cases = [
+            (
+                "opened https://mail.example.com/inbox?token=secret now",
+                "opened https://… now",
+            ),
+            (
+                "page velocity://settings/about?x=1 shown",
+                "page velocity://settings/about shown",
+            ),
+            ("from alice@example.org.", "from <email>."),
+            (
+                "server 198.51.100.4 and [2001:db8::1] down",
+                "server <ip> and [<ip>] down",
+            ),
+            (
+                "loopback 127.0.0.1:61234 and ::1 stay",
+                "loopback 127.0.0.1:61234 and ::1 stay",
+            ),
+            (
+                "host=\"shop.example.co.uk\" refused",
+                "host=\"<host>\" refused",
+            ),
+            (
+                "C:\\Users\\Bob\\AppData\\Local\\Velocity",
+                "C:\\Users\\<user>\\AppData\\Local\\Velocity",
+            ),
+            (
+                "c:\\users\\alice\\velocity.log",
+                "%USERPROFILE%\\velocity.log",
+            ),
+            (
+                "C:/Users/Alice/x and /home/carol/y",
+                "%USERPROFILE%/x and /home/<user>/y",
+            ),
+            ("C:\\Users\\Public\\Desktop", "C:\\Users\\Public\\Desktop"),
+        ];
+        for (line, expected) in cases {
+            assert_eq!(sanitize(line, Some("C:\\Users\\Alice")), expected, "{line}");
+        }
+        // What the browser's own log needs to stay readable stays.
+        for line in [
+            "PANIC thread=main at src/app/shell/mod.rs:1940:9: boom",
+            "2026-12-03T19:58:47.368255Z  WARN velocity_browser::app::shell::watchdog: busy ms=2143",
+            "WebView2 Runtime 157.0.4341.60 found; version 0.1.52",
+            "file netlog-proxy-1.json, velocity.exe, msedgewebview2.exe",
+            "context=\"proxy:1\" stage=\"many_tabs_memory\"",
+            "velocity-ui.localhost and velocity-selftest.invalid",
+        ] {
+            assert_eq!(sanitize(line, None), line, "{line}");
+        }
+    }
+
+    #[test]
+    fn markdown_shows_the_report_as_it_is_and_pings_nobody() {
+        let report =
+            Report::new(&sources(Kind::Crash)).with_comment("Нажал @alice и #12 ```взорвалось```");
+        let text = report.markdown();
+        assert!(text.contains("| Версия | 0.1.52 |"));
+        assert!(text.contains("| WebView2 | 157.0.4341.60 |"));
+        assert!(text.contains("**Сбой**"));
+        // The user's words are fenced with more backticks than they hold.
+        assert!(text.contains("````text\nНажал @alice и #12 ```взорвалось```\n````"));
+        let titled = Report {
+            crash: Some(
+                "PANIC x at a.rs:1:1: ping @owner about #1 (the browser stops here)".into(),
+            ),
+            ..report.clone()
+        };
+        assert_eq!(
+            titled.title(),
+            "Сбой Velocity 0.1.52: ping @\u{200B}owner about #\u{200B}1"
+        );
+        let comment = "x".repeat(COMMENT_CHARS + 50);
+        assert_eq!(
+            report.with_comment(&comment).comment.chars().count(),
+            COMMENT_CHARS
+        );
+    }
+
+    #[test]
+    fn the_form_on_github_opens_however_long_the_log() {
+        let mut report = Report::new(&sources(Kind::Manual));
+        report.log = (0..LOG_LINES)
+            .map(|n| format!("2026-12-03T08:00:00Z  WARN line {n} {}", "ж".repeat(200)))
+            .collect();
+        let url = report.issue_url();
+        assert!(url.len() <= ISSUE_URL_LIMIT, "{}", url.len());
+        assert!(url.starts_with("https://github.com/Roskud/Browser-velocity/issues/new?title="));
+        // The newest lines are the ones kept.
+        assert!(url.contains(&encode(&format!("line {}", LOG_LINES - 1))));
+        assert!(!url.contains(&encode("line 0 ")));
+    }
+
+    #[test]
+    fn only_an_https_relay_is_used() {
+        assert_eq!(relay_from(None), None);
+        assert_eq!(relay_from(Some("")), None);
+        assert_eq!(relay_from(Some("http://reports.example/")), None);
+        assert_eq!(
+            relay_from(Some(" https://reports.example/report ")).map(|url| url.to_string()),
+            Some("https://reports.example/report".to_string())
+        );
+    }
+
+    #[test]
+    fn the_relay_gets_the_parts() {
+        let report = Report::new(&sources(Kind::Crash)).with_comment("ok");
+        let value = report.json();
+        assert_eq!(value["kind"], "crash");
+        assert_eq!(value["version"], "0.1.52");
+        assert_eq!(value["comment"], "ok");
+        assert_eq!(value["log"].as_array().unwrap().len(), report.log.len());
+    }
+}
