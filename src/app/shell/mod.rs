@@ -6,6 +6,7 @@ pub mod platform;
 mod selftest;
 pub mod services;
 pub mod state;
+mod subscriptions;
 mod tray;
 mod waker;
 pub mod watchdog;
@@ -114,6 +115,8 @@ pub struct App {
     exit_code: Option<i32>,
     session_save_due: Option<Instant>,
     next_housekeeping: Instant,
+    /// When to look again for VPN subscriptions that are due an update.
+    next_subscription_check: Instant,
     warmup_due: Option<Instant>,
     /// When to prepare the spare WebView of the window in use.
     spare_due: Option<Instant>,
@@ -150,6 +153,7 @@ impl App {
             exit_code: None,
             session_save_due: None,
             next_housekeeping: Instant::now() + HOUSEKEEPING_INTERVAL,
+            next_subscription_check: Instant::now() + subscriptions::CHECK_EVERY,
             warmup_due: Some(Instant::now() + WARMUP_DELAY),
             spare_due: Some(Instant::now() + SPARE_VIEW_STARTUP_DELAY),
             filters_due: None,
@@ -1451,6 +1455,8 @@ impl App {
             // the bookmarks bar takes its icons from them.
             self.core.load_startup_caches();
             self.refresh_bookmarks();
+            // VPN subscriptions bring their current keys at every start.
+            self.refresh_due_subscriptions(true);
             self.core.metrics.mark("warmup_done");
             // Once per run, quietly ask whether a newer version was published.
             if self.core.settings.update_notifications_enabled && !self.core.update_checked {
@@ -1557,6 +1563,10 @@ impl App {
             self.next_housekeeping = now + HOUSEKEEPING_INTERVAL;
             self.housekeeping();
             self.core.tick();
+        }
+        if now >= self.next_subscription_check {
+            self.next_subscription_check = now + subscriptions::CHECK_EVERY;
+            self.refresh_due_subscriptions(false);
         }
 
         if self.windows.values().any(|win| win.session_dirty) && self.session_save_due.is_none() {

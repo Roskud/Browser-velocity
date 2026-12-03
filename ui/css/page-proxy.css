@@ -852,3 +852,105 @@ pre.pac {
 .proxy-table tr.drop-after td {
   box-shadow: inset 0 -2px 0 var(--accent);
 }
+
+/* VPN subscriptions: one card each, above the list of proxies. */
+.sub-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+.sub-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-m);
+  background: var(--bg-1);
+}
+.sub-card.warn {
+  border-color: color-mix(in srgb, var(--warn) 45%, var(--line));
+}
+.sub-card.danger {
+  border-color: color-mix(in srgb, var(--danger) 45%, var(--line));
+}
+.sub-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+.sub-head > .icon {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  color: var(--accent);
+}
+.sub-name {
+  overflow: hidden;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sub-facts {
+  margin-top: 2px;
+  color: var(--text-2);
+  font-size: var(--font-size-s);
+  font-variant-numeric: tabular-nums;
+}
+.sub-card.warn .sub-facts {
+  color: var(--warn);
+}
+.sub-card.danger .sub-facts {
+  color: var(--danger);
+}
+.sub-head .btn .spinner {
+  width: 12px;
+  height: 12px;
+}
+.sub-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  padding-left: 32px;
+  font-size: var(--font-size-xs);
+}
+.sub-error {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--danger);
+}
+.sub-error .icon {
+  width: 13px;
+  height: 13px;
+}
+.sub-card .notice {
+  margin: 2px 0 0 32px;
+}
+/* Under a key of a subscription: how long it has left, small. */
+.key-sub-line {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 2px;
+  overflow: hidden;
+  color: var(--text-3);
+  font-size: var(--font-size-xs);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.key-sub-line .icon {
+  flex: none;
+  width: 12px;
+  height: 12px;
+}
+.key-sub-line.warn {
+  color: var(--warn);
+}
+.key-sub-line.danger {
+  color: var(--danger);
+}

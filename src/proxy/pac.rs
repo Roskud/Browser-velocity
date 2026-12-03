@@ -187,6 +187,8 @@ mod tests {
             reliability: Reliability::default(),
             detail: String::new(),
             enabled: true,
+            subscription_id: None,
+            subscription_missing: false,
         }
     }
 

@@ -696,6 +696,10 @@ test("a subscription address is fetched, and a certificate nobody vouches for is
   expect((await last(page, "proxy.key_preview")).text).toBe("FETCHED-KEYS");
   await dialog.locator('[data-action="add-keys"]').click();
   expect((await last(page, "proxy.key_add")).text).toBe("FETCHED-KEYS");
+  // The subscription goes with its keys, to keep them up to date: its
+  // address and how it was fetched (the certificate the user accepted, the
+  // device) - so that the next fetch is made the same way.
+  expect((await last(page, "proxy.key_add")).subscription).toEqual({ url: address, device: true, trusted: fingerprint });
   expect(errors).toEqual([]);
 });
 
@@ -1162,4 +1166,83 @@ test("proxies and rules have a context menu of their own, fields and selected te
   // The quick switch of the rule opens in its place.
   await expect(page.locator('.page-menu [data-action="current"]')).toContainText("Amsterdam SOCKS");
   expect(errors).toEqual([]);
+});
+
+function subscriptionState({ expireIn = 2 * 86_400_000 + 5 * 3_600_000 + 600_000, lastError = null, missing = false } = {}) {
+  const state = JSON.parse(JSON.stringify(defaults["proxy.state"]));
+  state.mode = "direct";
+  state.proxies.push(
+    { id: 12, enabled: true, name: "Germany", kind: "vless", host: "de.example", port: 443, username: "", has_password: true, favorite: false, group: "", notes: "", position: 4, created_at: 1, updated_at: 1, last_check: null, reliability: { ok: 0, total: 0 }, reliability_percent: null, down: false, error: null, password_unreadable: false, checking: false, detail: "REALITY + Vision", subscription_id: 1, subscription_missing: false, traffic: { connections: 0, failures: 0, bytes_up: 0, bytes_down: 0 } },
+    { id: 13, enabled: true, name: "Netherlands", kind: "vless", host: "nl.example", port: 443, username: "", has_password: true, favorite: false, group: "", notes: "", position: 5, created_at: 1, updated_at: 1, last_check: null, reliability: { ok: 0, total: 0 }, reliability_percent: null, down: false, error: null, password_unreadable: false, checking: false, detail: "REALITY + Vision", subscription_id: 1, subscription_missing: missing, traffic: { connections: 0, failures: 0, bytes_up: 0, bytes_down: 0 } }
+  );
+  state.subscriptions = [
+    {
+      id: 1, title: "3ALUPA VPN", host: "subs.example", group: "", auto_update: true, interval_hours: 1,
+      upload: 0, download: 271_795_136, total: 0, expire: Math.floor((Date.now() + expireIn) / 1000),
+      updated_at: Date.now() - 300_000, attempted_at: Date.now() - 300_000, last_error: lastError, created_at: 1,
+      keys: 2, missing: missing ? 1 : 0, refreshing: false,
+    },
+  ];
+  return state;
+}
+
+test("a VPN subscription says how long it has left, beside each of its keys too, and updates on request", async ({ page }) => {
+  const errors = await open(page, {
+    "proxy.state": subscriptionState(),
+    "proxy.subscription_refresh": { added: 1, updated: 2, existing: 0, missing: 0, rejected: 0, dropped: 0, ids: [12] },
+    "proxy.subscription_auto": { changed: true },
+  });
+  const card = page.locator(".sub-card");
+  await expect(card).toHaveCount(1);
+  await expect(card.locator(".sub-name")).toHaveText("3ALUPA VPN");
+  // Time left, its date, the traffic (0: unlimited) and the keys.
+  await expect(card.locator(".sub-facts")).toContainText(/^2\sd\s5\sh left \(until .+\) · 259\sMB of ∞ · 2 keys$/);
+  await expect(card.locator(".sub-status")).toContainText("Updated 5 min ago · updates itself every 1 hour");
+  // Small, under each of its keys.
+  const key = page.locator(".proxy-table tbody tr", { hasText: "Germany" });
+  await expect(key.locator(".key-sub-line")).toContainText(/2\sd\s5\sh left/);
+  await expect(key.locator(".key-sub-line")).toContainText(/259\sMB of ∞/);
+  await expect(page.locator(".proxy-table tbody tr", { hasText: "Frankfurt 1" }).locator(".key-sub-line")).toHaveCount(0);
+
+  await card.locator('[data-action="sub-refresh"]').click();
+  expect(await last(page, "proxy.subscription_refresh")).toEqual({ id: 1 });
+  await expect(page.locator(".page-toast")).toContainText("Subscription updated: 1 new, 2 changed, 0 no longer listed");
+
+  await card.locator('[data-action="more"]').click();
+  await page.locator('.page-menu [data-action="sub-auto"]').click();
+  expect(await last(page, "proxy.subscription_auto")).toEqual({ id: 1, enabled: false });
+  expect(errors).toEqual([]);
+});
+
+test("a subscription about to run out, one that failed, and keys it no longer lists are said plainly", async ({ page }) => {
+  await open(page, {
+    "proxy.state": subscriptionState({ expireIn: 3 * 3_600_000 + 120_000, lastError: "timeout", missing: true }),
+    "proxy.delete": { deleted: 1 },
+  });
+  const card = page.locator(".sub-card");
+  await expect(card).toHaveClass(/danger/);
+  await expect(card.locator(".sub-facts")).toContainText(/^3\sh\s\d+\smin left/);
+  await expect(card.locator(".sub-error")).toHaveText("Last update failed: the subscription server does not respond");
+  // A key that is gone from the list is kept and marked, not deleted.
+  await expect(page.locator(".proxy-table tbody tr", { hasText: "Netherlands" }).locator(".badge.warn")).toHaveText("Not in subscription");
+  await expect(card.locator(".notice")).toContainText("1 key is no longer in the subscription");
+  await card.locator('[data-action="sub-remove-missing"]').click();
+  await page.locator(".dialog").getByRole("button", { name: "Delete" }).click();
+  expect(await last(page, "proxy.delete")).toEqual({ ids: [13] });
+
+  // Expired.
+  await open(page, { "proxy.state": subscriptionState({ expireIn: -60_000 }) });
+  await expect(page.locator(".sub-card .sub-facts")).toContainText("Expired");
+  await expect(page.locator(".proxy-table tbody tr", { hasText: "Germany" }).locator(".key-sub-line.danger")).toContainText("Expired");
+});
+
+test("a subscription is forgotten keeping its keys, or deleted with them", async ({ page }) => {
+  await open(page, { "proxy.state": subscriptionState(), "proxy.subscription_delete": { deleted: true }, "proxy.delete": { deleted: 2 } });
+  const card = page.locator(".sub-card");
+  await card.locator('[data-action="more"]').click();
+  await page.locator('.page-menu [data-action="sub-delete"]').click();
+  await expect(page.locator(".dialog")).toContainText("Its keys stay in the list");
+  await page.locator(".dialog").getByRole("button", { name: "Delete subscription" }).click();
+  expect(await last(page, "proxy.subscription_delete")).toEqual({ id: 1 });
+  expect(await count(page, "proxy.delete")).toBe(0);
 });

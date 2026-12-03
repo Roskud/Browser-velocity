@@ -1,0 +1,794 @@
+//! VPN subscriptions that keep their keys up to date.
+//!
+//! A subscription is an address whose answer is a list of keys (see
+//! [`super::vless::subscription`] for how it is fetched). Panels change that
+//! list - new servers, new keys for the same server - and expect clients to
+//! fetch it again: when they start and as often as the panel's
+//! `profile-update-interval` says. So the address is kept, and each fresh
+//! list is applied to the profiles the subscription already has:
+//!
+//! * a key for a server that already has a profile updates that profile in
+//!   place - its id, its rules, its favourite mark and its on/off state
+//!   stay what they were ([`store::save_keys`]);
+//! * a key the list no longer has is only marked ([`ProxyProfile::
+//!   subscription_missing`](super::model::ProxyProfile)); it is the user who
+//!   deletes it, through the dialog that looks after its rules;
+//! * a key the user deleted is remembered per subscription and not brought
+//!   back by the next fetch;
+//! * an answer without a single usable key changes nothing: a panel that
+//!   is down for a moment must not make every key look gone.
+//!
+//! The address carries the access token: it is stored only as the OS vault
+//! returned it, like a proxy password, and never goes to the UI.
+
+use std::collections::HashSet;
+
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::Serialize;
+
+use super::{keys::ServerKey, store, vless::subscription::SubscriptionMeta};
+use crate::{
+    security::{Secret, SecretVault},
+    storage::{Error, Result},
+};
+
+/// How often a subscription is fetched again when its panel does not say.
+pub const DEFAULT_INTERVAL_HOURS: u32 = 1;
+/// After a failed fetch the next automatic one waits at least this long.
+pub const RETRY_AFTER_MS: i64 = 10 * 60 * 1000;
+/// At start, a subscription fetched more recently than this is not fetched
+/// again.
+pub const FRESH_AT_START_MS: i64 = 5 * 60 * 1000;
+/// Subscriptions kept at most (each is a separate fetch).
+pub const MAX_SUBSCRIPTIONS: i64 = 64;
+
+/// A subscription as the UI sees it: everything but its address.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct Subscription {
+    pub id: i64,
+    /// What the panel calls it (`profile-title`); may be empty.
+    pub title: String,
+    /// The host of its address (the address itself is secret).
+    pub host: String,
+    pub group: String,
+    pub auto_update: bool,
+    pub interval_hours: u32,
+    /// Bytes sent and received so far, and the allowance (0: unlimited), as
+    /// the panel last said (`subscription-userinfo`).
+    pub upload: Option<u64>,
+    pub download: Option<u64>,
+    pub total: Option<u64>,
+    /// When it runs out, in seconds since the epoch (0 or none: never).
+    pub expire: Option<u64>,
+    /// The last successful fetch, and the last attempt (milliseconds).
+    pub updated_at: Option<i64>,
+    pub attempted_at: Option<i64>,
+    /// Code of the last failure, cleared by the next success.
+    pub last_error: Option<String>,
+    pub created_at: i64,
+    /// Profiles that came from it, and how many of those its last list
+    /// no longer had.
+    pub keys: u32,
+    pub missing: u32,
+}
+
+/// What it takes to fetch a subscription again.
+pub struct Source {
+    pub id: i64,
+    pub url: Secret,
+    /// The user let the fetch say which device this is.
+    pub device: bool,
+    /// A certificate the user chose to accept for the address's host.
+    pub trusted: Option<String>,
+    /// The user's consent to keys that switch off certificate checks.
+    pub allow_insecure: bool,
+    pub group: String,
+}
+
+/// A subscription as it is added: from the dialog that fetched it.
+pub struct NewSubscription<'a> {
+    pub url: &'a str,
+    pub device: bool,
+    pub trusted: Option<&'a str>,
+    pub allow_insecure: bool,
+    pub group: &'a str,
+}
+
+/// What applying a fetched list did.
+#[derive(Serialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct Applied {
+    pub added: usize,
+    pub updated: usize,
+    pub existing: usize,
+    /// Profiles of the subscription its list no longer has.
+    pub missing: u32,
+    /// Keys left out: unusable, or needing a consent not given.
+    pub rejected: usize,
+    /// Keys the user deleted earlier, which stay deleted.
+    pub dropped: usize,
+    /// Ids of the profiles added or updated.
+    pub ids: Vec<i64>,
+}
+
+fn vault_error(err: crate::security::VaultError) -> Error {
+    Error::Invalid(err.to_string())
+}
+
+fn host_of(url: &str) -> String {
+    url::Url::parse(url)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_string))
+        .unwrap_or_default()
+}
+
+fn clean_title(title: Option<&str>) -> Option<String> {
+    let clean: String = title?
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(120)
+        .collect::<String>()
+        .trim()
+        .to_string();
+    (!clean.is_empty()).then_some(clean)
+}
+
+/// The subscription with this address, if it is kept (each stored address
+/// is decrypted to be compared: there are few).
+pub fn find(conn: &Connection, vault: &dyn SecretVault, url: &str) -> Result<Option<i64>> {
+    let mut stmt = conn.prepare_cached("SELECT id, secret FROM proxy_subscriptions")?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (id, blob) in rows {
+        if vault
+            .unprotect(&blob)
+            .is_ok_and(|stored| stored.expose() == url)
+        {
+            return Ok(Some(id));
+        }
+    }
+    Ok(None)
+}
+
+/// Keeps a subscription the user added: a new one, or the same address
+/// again, whose settings then become those given now. Returns its id.
+pub fn remember(
+    conn: &Connection,
+    vault: &dyn SecretVault,
+    new: &NewSubscription<'_>,
+    now: i64,
+) -> Result<i64> {
+    let group: String = new
+        .group
+        .trim()
+        .chars()
+        .take(super::model::MAX_GROUP)
+        .collect();
+    if let Some(id) = find(conn, vault, new.url)? {
+        conn.execute(
+            "UPDATE proxy_subscriptions
+             SET device = ?2, trusted = ?3, allow_insecure = ?4,
+                 group_name = CASE WHEN ?5 <> '' THEN ?5 ELSE group_name END
+             WHERE id = ?1",
+            params![id, new.device, new.trusted, new.allow_insecure, group],
+        )?;
+        // Added again by hand: whatever was in it is wanted again.
+        conn.execute(
+            "DELETE FROM proxy_subscription_dropped WHERE subscription_id = ?1",
+            [id],
+        )?;
+        return Ok(id);
+    }
+    let count: i64 = conn.query_row("SELECT COUNT(*) FROM proxy_subscriptions", [], |row| {
+        row.get(0)
+    })?;
+    if count >= MAX_SUBSCRIPTIONS {
+        return Err(Error::Invalid("too many subscriptions".into()));
+    }
+    let blob = vault
+        .protect(&Secret::new(new.url.to_string()))
+        .map_err(vault_error)?;
+    conn.execute(
+        "INSERT INTO proxy_subscriptions
+             (secret, host, group_name, device, trusted, allow_insecure, interval_hours, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            blob,
+            host_of(new.url),
+            group,
+            new.device,
+            new.trusted,
+            new.allow_insecure,
+            DEFAULT_INTERVAL_HOURS,
+            now
+        ],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+/// What is needed to fetch subscription `id` again.
+pub fn source(conn: &Connection, vault: &dyn SecretVault, id: i64) -> Result<Option<Source>> {
+    let row = conn
+        .query_row(
+            "SELECT secret, device, trusted, allow_insecure, group_name
+             FROM proxy_subscriptions WHERE id = ?1",
+            [id],
+            |row| {
+                Ok((
+                    row.get::<_, Vec<u8>>(0)?,
+                    row.get::<_, bool>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, bool>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((blob, device, trusted, allow_insecure, group)) = row else {
+        return Ok(None);
+    };
+    let url = vault.unprotect(&blob).map_err(vault_error)?;
+    Ok(Some(Source {
+        id,
+        url,
+        device,
+        trusted,
+        allow_insecure,
+        group,
+    }))
+}
+
+/// Every subscription, the oldest first.
+pub fn list(conn: &Connection) -> Result<Vec<Subscription>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT s.id, s.title, s.host, s.group_name, s.auto_update, s.interval_hours,
+                s.upload, s.download, s.total, s.expire, s.updated_at, s.attempted_at,
+                s.last_error, s.created_at,
+                (SELECT COUNT(*) FROM proxies p WHERE p.subscription_id = s.id),
+                (SELECT COUNT(*) FROM proxies p WHERE p.subscription_id = s.id
+                                                  AND p.subscription_missing = 1)
+         FROM proxy_subscriptions s ORDER BY s.created_at, s.id",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        let number = |index: usize| -> rusqlite::Result<Option<u64>> {
+            Ok(row.get::<_, Option<i64>>(index)?.map(|n| n.max(0) as u64))
+        };
+        Ok(Subscription {
+            id: row.get(0)?,
+            title: row.get(1)?,
+            host: row.get(2)?,
+            group: row.get(3)?,
+            auto_update: row.get(4)?,
+            interval_hours: row.get::<_, i64>(5)?.clamp(1, 24 * 31) as u32,
+            upload: number(6)?,
+            download: number(7)?,
+            total: number(8)?,
+            expire: number(9)?,
+            updated_at: row.get(10)?,
+            attempted_at: row.get(11)?,
+            last_error: row.get(12)?,
+            created_at: row.get(13)?,
+            keys: row.get::<_, i64>(14)?.max(0) as u32,
+            missing: row.get::<_, i64>(15)?.max(0) as u32,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Subscriptions to fetch now: those that update themselves, whose
+/// interval has passed since the last success, and that did not fail a
+/// moment ago. `at_start`: the browser just started - every subscription
+/// not fetched in the last few minutes is due.
+pub fn due(conn: &Connection, now: i64, at_start: bool) -> Result<Vec<i64>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT id FROM proxy_subscriptions
+         WHERE auto_update = 1
+           AND (updated_at IS NULL
+                OR updated_at + (CASE WHEN ?2 THEN ?3 ELSE interval_hours * 3600000 END) <= ?1)
+           AND (attempted_at IS NULL OR attempted_at + ?4 <= ?1 OR ?2)
+         ORDER BY id",
+    )?;
+    let rows = stmt.query_map(
+        params![now, at_start, FRESH_AT_START_MS, RETRY_AFTER_MS],
+        |row| row.get(0),
+    )?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Notes an attempt, before the fetch, so that a fetch that never comes
+/// back is not started again at once.
+pub fn record_attempt(conn: &Connection, id: i64, now: i64) -> Result<()> {
+    conn.execute(
+        "UPDATE proxy_subscriptions SET attempted_at = ?2 WHERE id = ?1",
+        params![id, now],
+    )?;
+    Ok(())
+}
+
+/// Notes a failed fetch (by its code); what was known stays.
+pub fn record_failure(conn: &Connection, id: i64, code: &str, now: i64) -> Result<()> {
+    conn.execute(
+        "UPDATE proxy_subscriptions SET attempted_at = ?2, last_error = ?3 WHERE id = ?1",
+        params![id, now, code],
+    )?;
+    Ok(())
+}
+
+/// Notes what a successful fetch said about the subscription.
+pub fn record_success(conn: &Connection, id: i64, meta: &SubscriptionMeta, now: i64) -> Result<()> {
+    let as_i64 = |n: Option<u64>| n.map(|n| n.min(i64::MAX as u64) as i64);
+    conn.execute(
+        "UPDATE proxy_subscriptions
+         SET title = COALESCE(?2, title),
+             upload = ?3, download = ?4, total = ?5, expire = ?6,
+             interval_hours = COALESCE(?7, interval_hours),
+             updated_at = ?8, attempted_at = ?8, last_error = NULL
+         WHERE id = ?1",
+        params![
+            id,
+            clean_title(meta.title.as_deref()),
+            as_i64(meta.upload),
+            as_i64(meta.download),
+            as_i64(meta.total),
+            as_i64(meta.expire),
+            meta.update_hours,
+            now
+        ],
+    )?;
+    Ok(())
+}
+
+/// Switches the automatic updates of a subscription on or off.
+pub fn set_auto_update(conn: &Connection, id: i64, on: bool) -> Result<bool> {
+    Ok(conn.execute(
+        "UPDATE proxy_subscriptions SET auto_update = ?2 WHERE id = ?1",
+        params![id, on],
+    )? > 0)
+}
+
+/// Forgets a subscription. Its keys stay, as keys of no subscription
+/// (deleting them is the user's separate choice).
+pub fn delete(conn: &Connection, vault: &dyn SecretVault, id: i64) -> Result<bool> {
+    let blob: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT secret FROM proxy_subscriptions WHERE id = ?1",
+            [id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(blob) = blob else {
+        return Ok(false);
+    };
+    conn.execute(
+        "UPDATE proxies SET subscription_missing = 0 WHERE subscription_id = ?1",
+        [id],
+    )?;
+    let deleted = conn.execute("DELETE FROM proxy_subscriptions WHERE id = ?1", [id])? > 0;
+    vault.forget(&blob);
+    Ok(deleted)
+}
+
+/// Remembers, for the subscriptions they came from, the keys of profiles
+/// about to be deleted: the next fetch does not bring them back.
+pub fn remember_dropped(conn: &Connection, proxy_ids: &[i64]) -> Result<()> {
+    if proxy_ids.is_empty() {
+        return Ok(());
+    }
+    let list = proxy_ids
+        .iter()
+        .map(i64::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    conn.execute(
+        &format!(
+            "INSERT OR IGNORE INTO proxy_subscription_dropped (subscription_id, kind, host, port)
+             SELECT subscription_id, scheme, host, port FROM proxies
+             WHERE id IN ({list}) AND subscription_id IS NOT NULL"
+        ),
+        [],
+    )?;
+    Ok(())
+}
+
+fn dropped(conn: &Connection, id: i64) -> Result<HashSet<(String, String, u16)>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT kind, host, port FROM proxy_subscription_dropped WHERE subscription_id = ?1",
+    )?;
+    let rows = stmt.query_map([id], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, i64>(2)?.clamp(0, 65535) as u16,
+        ))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Applies the keys of a fetched list to subscription `id` (see the module
+/// documentation). `keys` are the usable keys of the list, `rejected` how
+/// many of its keys were not. A list without a usable key changes nothing
+/// and is reported as `Err("no_keys")`.
+#[allow(clippy::too_many_arguments)]
+pub fn apply(
+    conn: &mut Connection,
+    vault: &dyn SecretVault,
+    id: i64,
+    keys: &[ServerKey],
+    rejected: usize,
+    meta: &SubscriptionMeta,
+    group: &str,
+    now: i64,
+) -> Result<std::result::Result<Applied, &'static str>> {
+    if keys.is_empty() {
+        record_failure(conn, id, "no_keys", now)?;
+        return Ok(Err("no_keys"));
+    }
+    let dropped = dropped(conn, id)?;
+    let wanted: Vec<ServerKey> = keys
+        .iter()
+        .filter(|key| {
+            !dropped.contains(&(
+                key.kind().as_str().to_string(),
+                key.host().to_string(),
+                key.port(),
+            ))
+        })
+        .cloned()
+        .collect();
+    let outcome = store::save_keys(conn, vault, &wanted, group)?;
+    let tx = conn.transaction()?;
+    let list = outcome
+        .all_ids
+        .iter()
+        .map(i64::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    if !list.is_empty() {
+        tx.execute(
+            &format!(
+                "UPDATE proxies SET subscription_id = ?1, subscription_missing = 0 WHERE id IN ({list})"
+            ),
+            [id],
+        )?;
+    }
+    let missing = tx.execute(
+        &format!(
+            "UPDATE proxies SET subscription_missing = 1
+             WHERE subscription_id = ?1 AND id NOT IN ({})",
+            if list.is_empty() { "-1" } else { &list }
+        ),
+        [id],
+    )? as u32;
+    record_success(&tx, id, meta, now)?;
+    tx.commit()?;
+    Ok(Ok(Applied {
+        added: outcome.added,
+        updated: outcome.updated,
+        existing: outcome.existing,
+        missing,
+        rejected,
+        dropped: keys.len() - wanted.len(),
+        ids: outcome.ids,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        proxy::{keys, store},
+        security::vault::MemoryVault,
+        storage::{open_memory_connection, PROFILE_SCHEMA},
+    };
+
+    const URL: &str = "https://panel.example/sub/secret-token";
+
+    fn vless(host: &str, port: u16, id: &str, name: &str) -> String {
+        format!(
+            "vless://{id}@{host}:{port}?encryption=none&security=tls&sni={host}&type=tcp#{name}"
+        )
+    }
+
+    fn read(text: &str) -> Vec<ServerKey> {
+        keys::read(text, false)
+            .into_iter()
+            .filter_map(|key| key.outcome.ok())
+            .collect()
+    }
+
+    fn meta(expire: u64) -> SubscriptionMeta {
+        SubscriptionMeta {
+            title: Some("3ALUPA VPN".into()),
+            upload: Some(10),
+            download: Some(271_795_136),
+            total: Some(0),
+            expire: Some(expire),
+            update_hours: Some(2),
+        }
+    }
+
+    const UUID_A: &str = "b831381d-6324-4d53-ad4f-8cda48b30811";
+    const UUID_B: &str = "c831381d-6324-4d53-ad4f-8cda48b30812";
+
+    fn new<'a>() -> NewSubscription<'a> {
+        NewSubscription {
+            url: URL,
+            device: true,
+            trusted: None,
+            allow_insecure: false,
+            group: "VPN",
+        }
+    }
+
+    #[test]
+    fn the_address_is_kept_secret_and_found_again() {
+        let conn = open_memory_connection(&PROFILE_SCHEMA).unwrap();
+        let vault = MemoryVault::new();
+        let id = remember(&conn, &vault, &new(), 1).unwrap();
+        // Not stored in the clear anywhere.
+        let stored: Vec<u8> = conn
+            .query_row(
+                "SELECT secret FROM proxy_subscriptions WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&stored).contains("secret-token"));
+        // The UI sees its host, never the address.
+        let listed = list(&conn).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].host, "panel.example");
+        assert!(!serde_json::to_string(&listed)
+            .unwrap()
+            .contains("secret-token"));
+        // The same address again is the same subscription.
+        assert_eq!(remember(&conn, &vault, &new(), 2).unwrap(), id);
+        assert_eq!(list(&conn).unwrap().len(), 1);
+        let source = source(&conn, &vault, id).unwrap().unwrap();
+        assert_eq!(source.url.expose(), URL);
+        assert!(source.device);
+        assert_eq!(source.group, "VPN");
+    }
+
+    #[test]
+    fn a_fresh_list_updates_keys_in_place_and_marks_the_ones_gone() {
+        let mut conn = open_memory_connection(&PROFILE_SCHEMA).unwrap();
+        let vault = MemoryVault::new();
+        let id = remember(&conn, &vault, &new(), 1).unwrap();
+        let first = read(&format!(
+            "{}\n{}",
+            vless("a.example", 443, UUID_A, "Germany"),
+            vless("b.example", 443, UUID_A, "Netherlands")
+        ));
+        let applied = apply(&mut conn, &vault, id, &first, 0, &meta(100), "VPN", 10)
+            .unwrap()
+            .unwrap();
+        assert_eq!((applied.added, applied.missing), (2, 0));
+        let profiles = store::list(&conn).unwrap();
+        assert!(profiles.iter().all(|p| p.subscription_id == Some(id)));
+        let germany = profiles.iter().find(|p| p.name == "Germany").unwrap().id;
+        // A rule and a favourite on a key: kept through the updates.
+        store::set_favorite(&conn, &[germany], true).unwrap();
+        store::insert_rule(
+            &conn,
+            &store::RuleInput {
+                pattern: "video.example".into(),
+                action: crate::proxy::rules::RuleAction::Proxy,
+                proxy_id: Some(germany),
+                enabled: true,
+                note: String::new(),
+            },
+        )
+        .unwrap()
+        .unwrap();
+
+        // The panel gives Germany a new key and drops the Netherlands.
+        let second = read(&vless("a.example", 443, UUID_B, "Germany"));
+        let applied = apply(&mut conn, &vault, id, &second, 0, &meta(200), "VPN", 20)
+            .unwrap()
+            .unwrap();
+        assert_eq!((applied.added, applied.updated, applied.missing), (0, 1, 1));
+        let profiles = store::list(&conn).unwrap();
+        assert_eq!(profiles.len(), 2, "nothing is deleted quietly");
+        let germany_now = profiles.iter().find(|p| p.name == "Germany").unwrap();
+        assert_eq!(germany_now.id, germany);
+        assert!(germany_now.favorite);
+        assert!(!germany_now.subscription_missing);
+        assert!(
+            profiles
+                .iter()
+                .find(|p| p.name == "Netherlands")
+                .unwrap()
+                .subscription_missing
+        );
+        // The rule still names the same profile, whose key is the new one.
+        let rules = store::list_rules(&conn).unwrap();
+        assert_eq!(rules[0].proxy_id, Some(germany));
+        let link = store::upstreams(&conn, &vault)
+            .unwrap()
+            .into_iter()
+            .find(|(p, _)| p.id == germany)
+            .unwrap()
+            .1
+            .unwrap();
+        // (UUID_B begins with c8.)
+        assert_eq!(link.vless.unwrap().id[0], 0xc8);
+
+        // What the panel said is kept for the UI.
+        let listed = &list(&conn).unwrap()[0];
+        assert_eq!(listed.title, "3ALUPA VPN");
+        assert_eq!(listed.expire, Some(200));
+        assert_eq!(listed.total, Some(0));
+        assert_eq!(listed.interval_hours, 2);
+        assert_eq!((listed.keys, listed.missing), (2, 1));
+        assert_eq!(listed.updated_at, Some(20));
+        assert_eq!(listed.last_error, None);
+    }
+
+    #[test]
+    fn an_empty_answer_changes_nothing() {
+        let mut conn = open_memory_connection(&PROFILE_SCHEMA).unwrap();
+        let vault = MemoryVault::new();
+        let id = remember(&conn, &vault, &new(), 1).unwrap();
+        let keys = read(&vless("a.example", 443, UUID_A, "Germany"));
+        apply(&mut conn, &vault, id, &keys, 0, &meta(100), "VPN", 10)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            apply(&mut conn, &vault, id, &[], 3, &meta(100), "VPN", 20).unwrap(),
+            Err("no_keys")
+        );
+        let listed = &list(&conn).unwrap()[0];
+        assert_eq!((listed.keys, listed.missing), (1, 0));
+        assert_eq!(listed.updated_at, Some(10));
+        assert_eq!(listed.last_error.as_deref(), Some("no_keys"));
+    }
+
+    #[test]
+    fn a_key_the_user_deleted_stays_deleted() {
+        let mut conn = open_memory_connection(&PROFILE_SCHEMA).unwrap();
+        let vault = MemoryVault::new();
+        let id = remember(&conn, &vault, &new(), 1).unwrap();
+        let both = read(&format!(
+            "{}\n{}",
+            vless("a.example", 443, UUID_A, "Germany"),
+            vless("b.example", 443, UUID_A, "Netherlands")
+        ));
+        apply(&mut conn, &vault, id, &both, 0, &meta(100), "VPN", 10)
+            .unwrap()
+            .unwrap();
+        let netherlands = store::list(&conn)
+            .unwrap()
+            .into_iter()
+            .find(|p| p.name == "Netherlands")
+            .unwrap()
+            .id;
+        store::delete(&conn, &[netherlands]).unwrap();
+        let applied = apply(&mut conn, &vault, id, &both, 0, &meta(100), "VPN", 20)
+            .unwrap()
+            .unwrap();
+        assert_eq!((applied.added, applied.dropped), (0, 1));
+        assert_eq!(store::list(&conn).unwrap().len(), 1);
+        // Added again by hand, it is wanted again.
+        remember(&conn, &vault, &new(), 30).unwrap();
+        let applied = apply(&mut conn, &vault, id, &both, 0, &meta(100), "VPN", 40)
+            .unwrap()
+            .unwrap();
+        assert_eq!((applied.added, applied.dropped), (1, 0));
+    }
+
+    #[test]
+    fn what_is_due_follows_the_interval_the_start_and_failures() {
+        let conn = open_memory_connection(&PROFILE_SCHEMA).unwrap();
+        let vault = MemoryVault::new();
+        let id = remember(&conn, &vault, &new(), 0).unwrap();
+        // Never fetched: due.
+        assert_eq!(due(&conn, 1_000, false).unwrap(), vec![id]);
+        let hour = 3_600_000;
+        record_success(&conn, id, &SubscriptionMeta::default(), 10 * hour).unwrap();
+        assert!(due(&conn, 10 * hour + hour / 2, false).unwrap().is_empty());
+        assert_eq!(due(&conn, 11 * hour, false).unwrap(), vec![id]);
+        // At start: anything not fetched in the last few minutes.
+        assert_eq!(due(&conn, 10 * hour + 6 * 60_000, true).unwrap(), vec![id]);
+        assert!(due(&conn, 10 * hour + 60_000, true).unwrap().is_empty());
+        // A failure a moment ago is not retried at once...
+        record_failure(&conn, id, "timeout", 11 * hour).unwrap();
+        assert!(due(&conn, 11 * hour + 60_000, false).unwrap().is_empty());
+        assert_eq!(
+            due(&conn, 11 * hour + RETRY_AFTER_MS, false).unwrap(),
+            vec![id]
+        );
+        // ...and one switched off is not fetched by itself at all.
+        set_auto_update(&conn, id, false).unwrap();
+        assert!(due(&conn, 20 * hour, false).unwrap().is_empty());
+        assert!(due(&conn, 20 * hour, true).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_panel_is_fetched_again_and_what_it_says_is_kept() {
+        // A panel as Remnawave or Marzban answers: the list, and in its
+        // headers the allowance, the expiry and how often to come back.
+        use crate::proxy::{
+            testkit::{HttpOrigin, OriginBehavior},
+            upstream::TlsSettings,
+            vless::subscription::fetch_with_meta,
+        };
+        let body = format!(
+            "{}\n{}",
+            vless("a.example", 443, UUID_A, "Germany"),
+            vless("b.example", 443, UUID_A, "Netherlands")
+        );
+        let mut behavior = OriginBehavior::text(&body);
+        behavior.headers = vec![
+            (
+                "subscription-userinfo".into(),
+                "upload=1024; download=271795136; total=0; expire=1796473286".into(),
+            ),
+            ("profile-update-interval".into(), "3".into()),
+            ("profile-title".into(), "base64:M0FMVVBBIFZQTg==".into()),
+        ];
+        let (origin, roots) = HttpOrigin::start_tls(behavior, "localhost").await;
+        let address =
+            url::Url::parse(&format!("https://localhost:{}/sub/token", origin.port())).unwrap();
+        let tls = TlsSettings::with_roots(roots).unwrap();
+        let fetched = fetch_with_meta(&address, None, &tls, None, None)
+            .await
+            .unwrap();
+        assert_eq!(fetched.meta.update_hours, Some(3));
+
+        let mut conn = open_memory_connection(&PROFILE_SCHEMA).unwrap();
+        let vault = MemoryVault::new();
+        let url = address.to_string();
+        let id = remember(
+            &conn,
+            &vault,
+            &NewSubscription {
+                url: &url,
+                device: false,
+                trusted: None,
+                allow_insecure: false,
+                group: "",
+            },
+            1,
+        )
+        .unwrap();
+        let keys = read(&fetched.text);
+        let applied = apply(&mut conn, &vault, id, &keys, 0, &fetched.meta, "", 5)
+            .unwrap()
+            .unwrap();
+        assert_eq!(applied.added, 2);
+        let listed = &list(&conn).unwrap()[0];
+        assert_eq!(listed.title, "3ALUPA VPN");
+        assert_eq!(
+            (listed.upload, listed.download),
+            (Some(1024), Some(271_795_136))
+        );
+        // 0: unlimited.
+        assert_eq!(listed.total, Some(0));
+        assert_eq!(listed.expire, Some(1_796_473_286));
+        assert_eq!(listed.interval_hours, 3);
+        assert_eq!(listed.host, "localhost");
+        // Due again only once its own interval has passed.
+        assert!(due(&conn, 5 + 2 * 3_600_000, false).unwrap().is_empty());
+        assert_eq!(due(&conn, 5 + 3 * 3_600_000, false).unwrap(), vec![id]);
+    }
+
+    #[test]
+    fn forgetting_a_subscription_keeps_its_keys() {
+        let mut conn = open_memory_connection(&PROFILE_SCHEMA).unwrap();
+        let vault = MemoryVault::new();
+        let id = remember(&conn, &vault, &new(), 1).unwrap();
+        let keys = read(&vless("a.example", 443, UUID_A, "Germany"));
+        apply(&mut conn, &vault, id, &keys, 0, &meta(100), "VPN", 10)
+            .unwrap()
+            .unwrap();
+        assert!(delete(&conn, &vault, id).unwrap());
+        assert!(list(&conn).unwrap().is_empty());
+        let profiles = store::list(&conn).unwrap();
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].subscription_id, None);
+        assert!(!delete(&conn, &vault, id).unwrap());
+    }
+}

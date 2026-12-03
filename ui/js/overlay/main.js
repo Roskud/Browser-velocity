@@ -777,9 +777,19 @@ const views = {
     }
     const favorites = proxies.filter((proxy) => proxy.favorite);
     const others = proxies.filter((proxy) => !proxy.favorite);
+    // A key of a VPN subscription says how long it has left.
+    const subscriptionLeft = (proxy) => {
+      const subscription = proxy.subscription_id == null ? null : (state.subscriptions || []).find((s) => s.id === proxy.subscription_id);
+      if (!subscription || !subscription.expire) return "";
+      const ms = subscription.expire * 1000 - Date.now();
+      if (ms <= 0) return t("pm.sub.expired");
+      const days = Math.floor(ms / 86_400_000);
+      const hours = Math.floor((ms % 86_400_000) / 3_600_000);
+      return days >= 1 ? t("pm.sub.span_d", { d: days }) : t("pm.sub.span_hm", { h: hours, m: Math.max(1, Math.floor((ms % 3_600_000) / 60_000)) });
+    };
     const addProxyOption = (proxy) => {
       const check = proxy.last_check;
-      const metaParts = [proxy.favorite ? "★" : "", check && check.country, check && check.ok ? formatMs(check.latency_ms) : ""].filter(Boolean);
+      const metaParts = [proxy.favorite ? "★" : "", check && check.country, check && check.ok ? formatMs(check.latency_ms) : "", subscriptionLeft(proxy)].filter(Boolean);
       const meta = metaParts.join(" · ");
       const dot = !check ? "" : check.ok ? "ok" : "danger";
       rows.push(

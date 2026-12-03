@@ -54,6 +54,9 @@ pub fn links(text: &str) -> Option<String> {
 pub struct BodyMeta {
     pub title: Option<String>,
     pub userinfo: Option<String>,
+    /// `#profile-update-interval: <hours>` - how often the panel asks
+    /// clients to fetch the list again.
+    pub update_interval: Option<String>,
 }
 
 pub fn body_meta(text: &str) -> BodyMeta {
@@ -86,6 +89,9 @@ pub fn body_meta(text: &str) -> BodyMeta {
             "profile-title" if meta.title.is_none() => meta.title = Some(value.to_string()),
             "subscription-userinfo" if meta.userinfo.is_none() => {
                 meta.userinfo = Some(value.to_string())
+            }
+            "profile-update-interval" if meta.update_interval.is_none() => {
+                meta.update_interval = Some(value.to_string())
             }
             _ => {}
         }

@@ -235,6 +235,34 @@ struct KeysArgs {
     allow_insecure: bool,
     #[serde(default)]
     group: String,
+    /// Where the keys came from, when it was a subscription: it is kept, to
+    /// bring the keys up to date by itself.
+    #[serde(default)]
+    subscription: Option<SubscriptionArgs>,
+}
+
+/// A subscription as the key dialog fetched it.
+#[derive(Deserialize)]
+struct SubscriptionArgs {
+    url: String,
+    #[serde(default)]
+    device: bool,
+    #[serde(default)]
+    trusted: Option<String>,
+    /// What the panel said about it with the list.
+    #[serde(default)]
+    meta: Option<SubscriptionMetaArgs>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct SubscriptionMetaArgs {
+    title: Option<String>,
+    upload: Option<u64>,
+    download: Option<u64>,
+    total: Option<u64>,
+    expire: Option<u64>,
+    update_hours: Option<u32>,
 }
 
 /// What a text of VPN keys holds, for the page to show before anything is
@@ -581,6 +609,46 @@ pub fn handle(
                 Ok(json!({ "changed": store::set_enabled(conn, &body.ids, body.enabled)? }))
             })
         }
+        "proxy.subscription_refresh" => {
+            #[derive(Deserialize)]
+            struct Refresh {
+                id: i64,
+            }
+            let refresh = parse!(Refresh);
+            // Fetched and applied by the application (database, network,
+            // database again); answered when it is done.
+            let _ = core
+                .events
+                .send_event(crate::app::shell::UserEvent::Task(Box::new(
+                    move |app: &mut crate::app::shell::App| {
+                        app.refresh_subscription(refresh.id, Some(responder))
+                    },
+                )));
+            None
+        }
+        "proxy.subscription_auto" => {
+            #[derive(Deserialize)]
+            struct Auto {
+                id: i64,
+                enabled: bool,
+            }
+            let auto = parse!(Auto);
+            mutate(core, responder, move |conn, _| {
+                Ok(
+                    json!({ "changed": super::subscriptions::set_auto_update(conn, auto.id, auto.enabled)? }),
+                )
+            })
+        }
+        "proxy.subscription_delete" => {
+            #[derive(Deserialize)]
+            struct Delete {
+                id: i64,
+            }
+            let delete = parse!(Delete);
+            mutate(core, responder, move |conn, vault| {
+                Ok(json!({ "deleted": super::subscriptions::delete(conn, vault, delete.id)? }))
+            })
+        }
         "proxy.set_group" => {
             #[derive(Deserialize)]
             struct Group {
@@ -665,6 +733,66 @@ pub fn handle(
             }
             let rejected = read.keys.len() - accepted.len();
             let truncated = read.truncated;
+            if let Some(source) = request.subscription {
+                // Keys of a subscription: the subscription is kept, and its
+                // keys are linked to it, to be updated in place from now on.
+                let Some(address) = keys::subscription_address(&source.url) else {
+                    return Some(Err(invalid(
+                        "bad_address",
+                        "this is not an http(s) address",
+                    )));
+                };
+                if source
+                    .trusted
+                    .as_deref()
+                    .is_some_and(|text| subscription::parse_fingerprint(text).is_none())
+                {
+                    return Some(Err(CmdError::invalid("bad fingerprint")));
+                }
+                let meta = source.meta.unwrap_or_default();
+                let meta = subscription::SubscriptionMeta {
+                    title: meta.title,
+                    upload: meta.upload,
+                    download: meta.download,
+                    total: meta.total,
+                    expire: meta.expire,
+                    update_hours: meta
+                        .update_hours
+                        .filter(|hours| (1..=24 * 31).contains(hours)),
+                };
+                let allow_insecure = request.allow_insecure;
+                let group = request.group;
+                return mutate(core, responder, move |conn, vault| {
+                    let now = crate::storage::now_ms();
+                    let url = address.to_string();
+                    let id = super::subscriptions::remember(
+                        conn,
+                        vault,
+                        &super::subscriptions::NewSubscription {
+                            url: &url,
+                            device: source.device,
+                            trusted: source.trusted.as_deref(),
+                            allow_insecure,
+                            group: &group,
+                        },
+                        now,
+                    )?;
+                    let applied = super::subscriptions::apply(
+                        conn, vault, id, &accepted, rejected, &meta, &group, now,
+                    )?
+                    .map_err(|code| invalid(code, "the text holds no key that can be used"))?;
+                    Ok(json!({
+                        "added": applied.added,
+                        "updated": applied.updated,
+                        "existing": applied.existing,
+                        "rejected": rejected,
+                        "truncated": truncated,
+                        "limit": keys::MAX_KEYS,
+                        "ids": applied.ids,
+                        "subscription_id": id,
+                    }))
+                });
+            }
             mutate(core, responder, move |conn, vault| {
                 let outcome = store::save_keys(conn, vault, &accepted, &request.group)?;
                 Ok(json!({
@@ -734,6 +862,7 @@ pub fn handle(
                                     "download": fetched.meta.download,
                                     "total": fetched.meta.total,
                                     "expire": fetched.meta.expire,
+                                    "update_hours": fetched.meta.update_hours,
                                 });
                             }
                             Ok(payload)

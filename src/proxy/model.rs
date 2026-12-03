@@ -224,6 +224,11 @@ pub struct ProxyProfile {
     /// and rotation and failover pass it by. Not the same as deleted,
     /// temporarily down (the router's health) or failing its check.
     pub enabled: bool,
+    /// The subscription the key came from, which keeps it up to date.
+    pub subscription_id: Option<i64>,
+    /// The subscription's last list no longer had this key. It is kept
+    /// (with its rules) until the user deletes it.
+    pub subscription_missing: bool,
 }
 
 impl ProxyProfile {

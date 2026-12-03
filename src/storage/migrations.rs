@@ -390,6 +390,51 @@ CREATE INDEX newtab_sites_position ON newtab_sites(position, id);
 ALTER TABLE proxies ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1;
 "#,
     },
+    Migration {
+        version: 12,
+        name: "VPN subscriptions that update themselves",
+        // A subscription address is kept so that its keys can be fetched
+        // again - when the browser starts and as often as the panel asks -
+        // and updated in place: the same profiles, rules and favourites.
+        // The address carries the access token, so it is stored only as
+        // the OS vault returned it, like a proxy password. What the panel
+        // last said about traffic and expiry is kept to be shown. Keys the
+        // user deleted are remembered per subscription and not brought
+        // back; keys the panel no longer lists are marked, never deleted
+        // quietly.
+        sql: r#"
+CREATE TABLE proxy_subscriptions (
+    id             INTEGER PRIMARY KEY,
+    secret         BLOB NOT NULL,
+    title          TEXT NOT NULL DEFAULT '',
+    host           TEXT NOT NULL DEFAULT '',
+    group_name     TEXT NOT NULL DEFAULT '',
+    device         INTEGER NOT NULL DEFAULT 0,
+    trusted        TEXT,
+    allow_insecure INTEGER NOT NULL DEFAULT 0,
+    auto_update    INTEGER NOT NULL DEFAULT 1,
+    interval_hours INTEGER NOT NULL DEFAULT 1,
+    upload         INTEGER,
+    download       INTEGER,
+    total          INTEGER,
+    expire         INTEGER,
+    updated_at     INTEGER,
+    attempted_at   INTEGER,
+    last_error     TEXT,
+    created_at     INTEGER NOT NULL
+);
+ALTER TABLE proxies ADD COLUMN subscription_id INTEGER REFERENCES proxy_subscriptions(id) ON DELETE SET NULL;
+ALTER TABLE proxies ADD COLUMN subscription_missing INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX proxies_subscription ON proxies(subscription_id);
+CREATE TABLE proxy_subscription_dropped (
+    subscription_id INTEGER NOT NULL REFERENCES proxy_subscriptions(id) ON DELETE CASCADE,
+    kind            TEXT NOT NULL,
+    host            TEXT NOT NULL,
+    port            INTEGER NOT NULL,
+    PRIMARY KEY (subscription_id, kind, host, port)
+) WITHOUT ROWID;
+"#,
+    },
 ];
 
 /// Schema of the installation-wide database (`global.db`).

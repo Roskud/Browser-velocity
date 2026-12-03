@@ -126,6 +126,7 @@ pub struct ProxyData {
     upstreams: HashMap<i64, Arc<Upstream>>,
     unusable: HashSet<i64>,
     rules: Vec<SiteRule>,
+    subscriptions: Vec<super::subscriptions::Subscription>,
 }
 
 /// Reads proxies and rules. Runs on the database thread.
@@ -138,6 +139,7 @@ pub fn load(
         upstreams: HashMap::new(),
         unusable: HashSet::new(),
         rules: store::list_rules(conn)?,
+        subscriptions: super::subscriptions::list(conn)?,
     };
     for (profile, usable) in store::upstreams(conn, vault)? {
         match usable {
@@ -323,6 +325,9 @@ pub struct ProxyService {
     profiles: Vec<ProxyProfile>,
     unusable: HashSet<i64>,
     rules: Vec<SiteRule>,
+    subscriptions: Vec<super::subscriptions::Subscription>,
+    /// Subscriptions being fetched right now.
+    refreshing: HashSet<i64>,
     /// Makes gateway ports stable per profile.
     seed: String,
     peer_check: Option<PeerCheck>,
@@ -433,6 +438,8 @@ impl ProxyService {
             profiles: Vec::new(),
             unusable: HashSet::new(),
             rules: Vec::new(),
+            subscriptions: Vec::new(),
+            refreshing: HashSet::new(),
             seed: String::new(),
             // Where the owner of a connection can be determined, the
             // gateways serve this browser only.
@@ -502,6 +509,9 @@ impl ProxyService {
         self.profiles = data.profiles;
         self.unusable = data.unusable;
         self.rules = data.rules;
+        self.subscriptions = data.subscriptions;
+        let known: HashSet<i64> = self.subscriptions.iter().map(|s| s.id).collect();
+        self.refreshing.retain(|id| known.contains(id));
         if let Ok(mut names) = self.shared.names.write() {
             *names = self
                 .profiles
@@ -860,6 +870,24 @@ impl ProxyService {
 
     pub fn rules(&self) -> &[SiteRule] {
         &self.rules
+    }
+
+    pub fn subscriptions(&self) -> &[super::subscriptions::Subscription] {
+        &self.subscriptions
+    }
+
+    /// Marks a subscription as being fetched; false if it already is (one
+    /// fetch at a time per subscription).
+    pub fn begin_refresh(&mut self, id: i64) -> bool {
+        self.refreshing.insert(id)
+    }
+
+    pub fn end_refresh(&mut self, id: i64) {
+        self.refreshing.remove(&id);
+    }
+
+    pub fn is_refreshing(&self, id: i64) -> bool {
+        self.refreshing.contains(&id)
     }
 
     pub fn router(&self) -> &Arc<Router> {
@@ -1519,6 +1547,20 @@ impl ProxyService {
             "proxies": proxies,
             "groups": groups,
             "rules": self.rules,
+            "subscriptions": self
+                .subscriptions
+                .iter()
+                .map(|subscription| {
+                    let mut value = serde_json::to_value(subscription).unwrap_or(Value::Null);
+                    if let Some(object) = value.as_object_mut() {
+                        object.insert(
+                            "refreshing".into(),
+                            self.refreshing.contains(&subscription.id).into(),
+                        );
+                    }
+                    value
+                })
+                .collect::<Vec<_>>(),
         })
     }
 }

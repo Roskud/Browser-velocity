@@ -435,6 +435,7 @@ function proxyRow(proxy) {
   if (proxy.down && !selectedDown) badges.push(h("span.badge.danger", { text: t("pm.badge.down"), title: failure }));
   const off = proxy.enabled === false;
   if (off) badges.push(h("span.badge.off", { text: t("pm.badge.disabled"), title: t("pm.badge.disabled_hint") }));
+  if (proxy.subscription_missing) badges.push(h("span.badge.warn", { text: t("pm.badge.not_in_subscription"), title: t("pm.badge.not_in_subscription_hint") }));
   const sub =
     endpoint(proxy) +
     (proxy.username ? ` · ${proxy.username}` : "") +
@@ -467,7 +468,8 @@ function proxyRow(proxy) {
       h("div.cell-main", h("span.cell-name", { text: proxy.name, title: proxy.name }), badges),
       // In a narrow window the type column gives way: the type is then
       // the first thing below the name.
-      h("div.cell-sub", { title: sub }, h("span.sub-kind", { text: `${kindLabel(proxy.kind)} · ` }), sub)
+      h("div.cell-sub", { title: sub }, h("span.sub-kind", { text: `${kindLabel(proxy.kind)} · ` }), sub),
+      keySubscriptionLine(proxy)
     ),
     h("td.tight.type", h("span.kind", { class: proxy.kind, text: kindLabel(proxy.kind) })),
     h("td.probe-cell", historyButton(proxy, checkCell(proxy))),
@@ -556,6 +558,165 @@ function renderBulkBar() {
       },
     })
   );
+}
+
+// ---------------------------------------------------------- subscriptions --
+// A VPN subscription keeps its keys up to date by itself: when the browser
+// starts and as often as its panel asks. What the panel says about the
+// allowance and the expiry is shown with it and beside each of its keys.
+
+function subscriptionById(id) {
+  return (state.subscriptions || []).find((subscription) => subscription.id === id) || null;
+}
+
+/** How long a subscription has left: `{ text, short, level }`, or null when it never runs out. */
+function timeLeft(subscription) {
+  const expire = subscription && subscription.expire;
+  if (!expire) return null;
+  const ms = expire * 1000 - Date.now();
+  if (ms <= 0) return { text: t("pm.sub.expired"), short: t("pm.sub.expired"), level: "danger" };
+  const day = 86_400_000;
+  const days = Math.floor(ms / day);
+  const hours = Math.floor((ms % day) / 3_600_000);
+  const minutes = Math.max(1, Math.floor((ms % 3_600_000) / 60_000));
+  const span =
+    days >= 1
+      ? hours
+        ? t("pm.sub.span_dh", { d: days, h: hours })
+        : t("pm.sub.span_d", { d: days })
+      : hours >= 1
+        ? t("pm.sub.span_hm", { h: hours, m: minutes })
+        : t("pm.sub.span_m", { m: minutes });
+  return {
+    text: t("pm.sub.left", { span, date: new Date(expire * 1000).toLocaleDateString() }),
+    short: span,
+    level: ms < day ? "danger" : ms < 3 * day ? "warn" : "",
+  };
+}
+
+/** "259 MB of ∞" / "1.2 GB of 50 GB", or "" when the panel did not say. */
+function trafficText(subscription) {
+  if (!subscription || (subscription.total == null && subscription.download == null && subscription.upload == null)) return "";
+  const used = (subscription.upload || 0) + (subscription.download || 0);
+  return t("pm.sub.traffic", { used: formatBytes(used), total: subscription.total ? formatBytes(subscription.total) : "∞" });
+}
+
+function subscriptionError(code) {
+  const key = `pm.key.fetch_error.${code}`;
+  return has(key) ? t(key) : t("pm.key.fetch_error.unknown");
+}
+
+/** The small line under a key: how long its subscription has left, and its traffic. */
+function keySubscriptionLine(proxy) {
+  const subscription = proxy.subscription_id == null ? null : subscriptionById(proxy.subscription_id);
+  if (!subscription) return null;
+  const left = timeLeft(subscription);
+  const parts = [left ? left.text : t("pm.sub.no_expiry"), trafficText(subscription)].filter(Boolean);
+  return h(
+    "div.key-sub-line",
+    { class: left ? left.level : "", title: `${t("pm.sub.from", { name: subscription.title || subscription.host })}` },
+    icon("timer"),
+    h("span", { text: parts.join(" · ") })
+  );
+}
+
+async function refreshSubscription(subscription) {
+  try {
+    const result = await call("proxy.subscription_refresh", { id: subscription.id });
+    const changes = result.added + result.updated;
+    toast(
+      changes || result.missing
+        ? t("pm.sub.refreshed_changes", { added: result.added, updated: result.updated, missing: result.missing })
+        : t("pm.sub.refreshed_same"),
+      "ok"
+    );
+  } catch (error) {
+    toast(t("pm.sub.refresh_failed", { reason: subscriptionError(error && error.code) }), "danger");
+  }
+  await reload();
+}
+
+async function deleteSubscription(subscription, withKeys) {
+  const name = subscription.title || subscription.host;
+  const keys = state.proxies.filter((proxy) => proxy.subscription_id === subscription.id).map((proxy) => proxy.id);
+  if (withKeys && keys.length) {
+    // Through the dialog that looks after the rules of the keys.
+    const before = state.proxies.length;
+    await removeProxies(keys);
+    if (state.proxies.length === before) return;
+  } else {
+    const ok = await confirmDialog({
+      title: t("pm.sub.delete_title"),
+      text: t("pm.sub.delete_text", { name }),
+      confirmLabel: t("pm.sub.delete_confirm"),
+      danger: true,
+    });
+    if (!ok) return;
+  }
+  await mutate("proxy.subscription_delete", { id: subscription.id });
+}
+
+function subscriptionCard(subscription) {
+  const name = subscription.title || subscription.host;
+  const left = timeLeft(subscription);
+  const traffic = trafficText(subscription);
+  const facts = [left ? left.text : t("pm.sub.no_expiry"), traffic, tn("pm.sub.keys", subscription.keys)].filter(Boolean);
+  const updated = subscription.updated_at
+    ? t("pm.sub.updated", { when: relativeTime(subscription.updated_at) })
+    : t("pm.sub.never_updated");
+  const schedule = subscription.auto_update ? tn("pm.sub.every_hours", subscription.interval_hours) : t("pm.sub.manual_only");
+  const refresh = h(
+    "button.btn.small",
+    {
+      disabled: !!subscription.refreshing,
+      attrs: { "data-action": "sub-refresh" },
+      onclick: () => refreshSubscription(subscription),
+    },
+    subscription.refreshing ? h("span.spinner") : icon("reload"),
+    t(subscription.refreshing ? "pm.sub.refreshing" : "pm.sub.refresh")
+  );
+  const more = menuButton(t("common.more"), () => [
+    {
+      label: t(subscription.auto_update ? "pm.sub.auto_off" : "pm.sub.auto_on"),
+      icon: "timer",
+      action: "sub-auto",
+      onclick: () => mutate("proxy.subscription_auto", { id: subscription.id, enabled: !subscription.auto_update }),
+    },
+    { label: t("pm.sub.delete"), icon: "close", action: "sub-delete", onclick: () => deleteSubscription(subscription, false) },
+    { label: t("pm.sub.delete_with_keys"), icon: "trash", action: "sub-delete-keys", onclick: () => deleteSubscription(subscription, true) },
+  ]);
+  const missing = state.proxies.filter((proxy) => proxy.subscription_id === subscription.id && proxy.subscription_missing);
+  return h(
+    "div.sub-card",
+    { class: left ? left.level : "", dataset: { subscriptionId: subscription.id } },
+    h(
+      "div.sub-head",
+      icon("shield-check"),
+      h("div.grow", h("div.sub-name", { text: name, title: subscription.host }), h("div.sub-facts", { text: facts.join(" · ") })),
+      refresh,
+      more
+    ),
+    h(
+      "div.sub-status",
+      subscription.last_error
+        ? h("span.sub-error", icon("alert"), h("span", { text: t("pm.sub.failed", { reason: subscriptionError(subscription.last_error) }) }))
+        : null,
+      h("span.muted", { text: `${updated} · ${schedule}` })
+    ),
+    missing.length
+      ? notice(
+          "warn",
+          tn("pm.sub.missing", missing.length),
+          h("button.btn.small", { attrs: { "data-action": "sub-remove-missing" }, onclick: () => removeProxies(missing.map((proxy) => proxy.id)) }, t("pm.sub.remove_missing"))
+        )
+      : null
+  );
+}
+
+function subscriptionsSection() {
+  const list = state.subscriptions || [];
+  if (list.length === 0) return null;
+  return h("div.sub-list", list.map(subscriptionCard));
 }
 
 function proxiesView() {
@@ -648,6 +809,7 @@ function proxiesView() {
       )
     ),
     modeControl(),
+    subscriptionsSection(),
     h(
       "div.tools",
       h("div.search-box", icon("search"), search),
@@ -1311,7 +1473,17 @@ async function keyDialog(initial) {
       }
       fetchOwner = null;
       previewSeq++;
-      fetched = { address, text: answer.text };
+      // What it takes to fetch it again by itself: kept with the keys.
+      fetched = {
+        address,
+        text: answer.text,
+        subscription: {
+          url: address,
+          device: /^https:\/\//i.test(address) && device.checked,
+          ...(trusted ? { trusted } : {}),
+          ...(answer.meta ? { meta: answer.meta } : {}),
+        },
+      };
       const title = answer.meta && answer.meta.title ? answer.meta.title : "";
       const okMsg = title ? t("pm.key.fetched_named", { title }) : t("pm.key.fetched");
       mount(status, answer.unprotected ? notice("warn", t("pm.key.unprotected")) : notice("ok", okMsg));
@@ -1374,7 +1546,13 @@ async function keyDialog(initial) {
         kind: "primary",
         action: "add-keys",
         onclick: async () => {
-          const report = await call("proxy.key_add", { text: source(), allow_insecure: consent.checked, group: group.value });
+          const fromSubscription = fetched && fetched.address === text.value.trim() ? fetched.subscription : null;
+          const report = await call("proxy.key_add", {
+            text: source(),
+            allow_insecure: consent.checked,
+            group: group.value,
+            ...(fromSubscription ? { subscription: fromSubscription } : {}),
+          });
           const summary = t("pm.key.done", { added: report.added, updated: report.updated, existing: report.existing, rejected: report.rejected });
           toast(
             report.truncated ? `${summary} ${t("pm.key.truncated", { limit: report.limit || report.added })}` : summary,

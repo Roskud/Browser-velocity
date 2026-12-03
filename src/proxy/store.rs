@@ -31,7 +31,8 @@ pub const MAX_PROXIES: i64 = 20_000;
 pub const MAX_RULES: i64 = 2_000;
 
 const COLUMNS: &str = "id, name, scheme, host, port, username, secret IS NOT NULL, group_name, \
-                       favorite, notes, position, created_at, updated_at, last_check, enabled";
+                       favorite, notes, position, created_at, updated_at, last_check, enabled, \
+                       subscription_id, subscription_missing";
 
 fn profile_from(row: &Row<'_>) -> rusqlite::Result<ProxyProfile> {
     let scheme: String = row.get(2)?;
@@ -56,6 +57,8 @@ fn profile_from(row: &Row<'_>) -> rusqlite::Result<ProxyProfile> {
         reliability: Reliability::default(),
         detail: String::new(),
         enabled: row.get(14)?,
+        subscription_id: row.get(15)?,
+        subscription_missing: row.get(16)?,
     })
 }
 
@@ -347,6 +350,8 @@ pub fn delete_with_resolution(
         }
     }
 
+    // A key of a subscription is not brought back by its next update.
+    super::subscriptions::remember_dropped(&tx, ids)?;
     let deleted = tx.execute(&format!("DELETE FROM proxies WHERE id IN ({id_csv})"), [])?;
     tx.commit()?;
     Ok(deleted)
@@ -482,6 +487,9 @@ pub struct KeysOutcome {
     pub existing: usize,
     /// Ids of the added and updated profiles.
     pub ids: Vec<i64>,
+    /// Ids of every profile the keys went to: added, updated and those
+    /// that already had the same key.
+    pub all_ids: Vec<i64>,
 }
 
 /// Stores VPN keys as profiles, in one transaction.
@@ -516,6 +524,7 @@ pub fn save_keys(
                 let same = stored
                     .and_then(|blob| vault.unprotect(&blob).ok())
                     .is_some_and(|stored| stored.expose() == text);
+                outcome.all_ids.push(id);
                 if same {
                     outcome.existing += 1;
                     continue;
@@ -546,7 +555,9 @@ pub fn save_keys(
                     favorite: false,
                     notes: String::new(),
                 };
-                outcome.ids.push(insert(&tx, vault, &draft)?);
+                let id = insert(&tx, vault, &draft)?;
+                outcome.ids.push(id);
+                outcome.all_ids.push(id);
                 outcome.added += 1;
             }
         }

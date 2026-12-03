@@ -31,6 +31,7 @@ pub mod rules;
 pub mod service;
 pub mod store;
 pub mod subformat;
+pub mod subscriptions;
 pub mod tester;
 #[doc(hidden)]
 pub mod testkit;

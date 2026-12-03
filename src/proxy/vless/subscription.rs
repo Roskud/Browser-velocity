@@ -129,6 +129,9 @@ pub struct SubscriptionMeta {
     pub download: Option<u64>,
     pub total: Option<u64>,
     pub expire: Option<u64>,
+    /// How often the panel asks clients to fetch the list again, in hours
+    /// (`profile-update-interval`).
+    pub update_hours: Option<u32>,
 }
 
 impl SubscriptionMeta {
@@ -138,7 +141,22 @@ impl SubscriptionMeta {
             && self.download.is_none()
             && self.total.is_none()
             && self.expire.is_none()
+            && self.update_hours.is_none()
     }
+}
+
+/// Reads `profile-update-interval`: whole hours, from 1 to a month. Anything
+/// else is not taken (a panel's 0 would mean "every moment").
+fn parse_update_hours(raw: &str) -> Option<u32> {
+    let value = raw.trim();
+    let hours = value.parse::<u32>().ok().or_else(|| {
+        value
+            .parse::<f64>()
+            .ok()
+            .filter(|h| h.is_finite())
+            .map(|h| h.round() as u32)
+    })?;
+    (1..=24 * 31).contains(&hours).then_some(hours)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -183,6 +201,8 @@ fn parse_meta(head: &str) -> SubscriptionMeta {
     if let Some(title) = tester::header(head, "profile-title") {
         meta.title = decode_profile_title(title);
     }
+    meta.update_hours =
+        tester::header(head, "profile-update-interval").and_then(parse_update_hours);
     meta
 }
 
@@ -300,6 +320,9 @@ fn with_body_meta(mut res: FetchedSubscription) -> FetchedSubscription {
     let meta = &mut res.meta;
     if meta.title.is_none() {
         meta.title = body.title.as_deref().and_then(decode_profile_title);
+    }
+    if meta.update_hours.is_none() {
+        meta.update_hours = body.update_interval.as_deref().and_then(parse_update_hours);
     }
     if meta.total.is_none() && meta.expire.is_none() && meta.upload.is_none() {
         if let Some(info) = body.userinfo.as_deref() {
@@ -859,6 +882,7 @@ mod tests {
             "HTTP/1.1 200 OK\r\n",
             "profile-title: base64:M0FMVVBBIFZQTg==\r\n",
             "subscription-userinfo: upload=10; download=271795136; total=0; expire=1796473286\r\n",
+            "profile-update-interval: 1\r\n",
         );
         let meta = parse_meta(head);
         assert_eq!(meta.title.as_deref(), Some("3ALUPA VPN"));
@@ -866,6 +890,12 @@ mod tests {
         assert_eq!(meta.download, Some(271795136));
         assert_eq!(meta.total, Some(0));
         assert_eq!(meta.expire, Some(1796473286));
+        assert_eq!(meta.update_hours, Some(1));
+        assert_eq!(parse_update_hours("12"), Some(12));
+        assert_eq!(parse_update_hours(" 2.0 "), Some(2));
+        assert_eq!(parse_update_hours("0"), None);
+        assert_eq!(parse_update_hours("never"), None);
+        assert_eq!(parse_update_hours("100000"), None);
     }
 
     #[tokio::test]
