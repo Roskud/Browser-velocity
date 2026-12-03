@@ -4396,11 +4396,14 @@ fn step_blocking(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                 );
             }
             if blocked < 2 {
-                return fail(
-                    win,
-                    core,
-                    format!("two requests did not arrive, but {blocked} were counted as blocked"),
-                );
+                // Neither request reached the server, but the engine can
+                // report the second refusal a moment after the page says
+                // it has loaded (seen in CI): waited for, and the step's
+                // own time limit says if it never comes.
+                test.progress = Some(format!(
+                    "nothing of the listed host was requested, {blocked} of 2 requests counted as blocked"
+                ));
+                return Poll::Pending;
             }
             test.blocking_under_catch_all = !view_settled;
             test.blocking_phase = 2;
@@ -4421,7 +4424,14 @@ fn step_blocking(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                 return Poll::Pending;
             }
             let (image, frame) = leaked(test);
-            if image > 0 || frame > 0 || blocked < 2 {
+            if image == 0 && frame == 0 && blocked < 2 {
+                // As in the first phase: a refusal counted late.
+                test.progress = Some(format!(
+                    "with the per-host filters nothing of the listed host was requested, {blocked} of 2 requests counted as blocked"
+                ));
+                return Poll::Pending;
+            }
+            if image > 0 || frame > 0 {
                 return fail(
                     win,
                     core,

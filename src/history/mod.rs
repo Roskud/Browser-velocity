@@ -350,6 +350,74 @@ fn recency_weight(age_ms: i64) -> f64 {
     }
 }
 
+/// How many of the address bar's candidates are weighed at most: the most
+/// visited pages whose text holds the first word typed.
+const SUGGEST_CANDIDATES: usize = 400;
+
+/// How far down the most visited pages the quick look for candidates goes
+/// before the whole history is searched.
+const SUGGEST_QUICK_SCAN: i64 = 4000;
+
+type Candidate = (String, String, String, i64, i64, i64);
+
+/// The most visited pages whose text holds `pattern`, most visited first,
+/// at most [`SUGGEST_CANDIDATES`] of them.
+///
+/// Asked for on every key typed in the address bar. The plain query matches
+/// the whole history and sorts what matched: a short word such as "a"
+/// matches nearly every page, and on a history of 100 000 pages that took
+/// 60-80 ms each time. So the most visited pages are looked through first,
+/// in the order the rank index keeps them: when enough of them match, those
+/// are exactly the candidates the plain query would give (it would have
+/// taken the same pages from the top of the same order). Only a word too
+/// rare for that falls back to the plain query - and the plain query is
+/// cheap for a rare word, as it has little to sort.
+fn suggestion_candidates(conn: &Connection, pattern: &str) -> Result<Vec<Candidate>> {
+    fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Candidate> {
+        Ok((
+            row.get(0)?,
+            row.get(1)?,
+            row.get(2)?,
+            row.get(3)?,
+            row.get(4)?,
+            row.get(5)?,
+        ))
+    }
+    let quick: Vec<Candidate> = conn
+        .prepare_cached(
+            "SELECT url, title, search_text, visit_count, typed_count, last_visit
+             FROM (SELECT url, title, search_text, visit_count, typed_count, last_visit
+                   FROM history_urls INDEXED BY history_urls_rank
+                   ORDER BY (visit_count + typed_count * 2) DESC, last_visit DESC
+                   LIMIT ?2)
+             WHERE search_text LIKE ?1 ESCAPE '\\'
+             ORDER BY (visit_count + typed_count * 2) DESC, last_visit DESC
+             LIMIT ?3",
+        )?
+        .query_map(
+            params![pattern, SUGGEST_QUICK_SCAN, SUGGEST_CANDIDATES as i64],
+            read,
+        )?
+        .collect::<rusqlite::Result<_>>()?;
+    if quick.len() >= SUGGEST_CANDIDATES {
+        return Ok(quick);
+    }
+    // A rare word: few pages match, and a plain scan with little to sort
+    // is the quickest way to them (walking the rank index would look every
+    // page up one at a time).
+    let all = conn
+        .prepare_cached(
+            "SELECT url, title, search_text, visit_count, typed_count, last_visit
+             FROM history_urls NOT INDEXED
+             WHERE search_text LIKE ?1 ESCAPE '\\'
+             ORDER BY (visit_count + typed_count * 2) DESC, last_visit DESC
+             LIMIT ?2",
+        )?
+        .query_map(params![pattern, SUGGEST_CANDIDATES as i64], read)?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(all)
+}
+
 /// Address-bar suggestions for `text`, best first.
 pub fn suggest(
     conn: &Connection,
@@ -363,27 +431,10 @@ pub fn suggest(
     }
     let words: Vec<&str> = needle.split_whitespace().collect();
     let pattern = format!("%{}%", escape_like(words[0]));
-    let mut stmt = conn.prepare_cached(
-        "SELECT url, title, search_text, visit_count, typed_count, last_visit
-         FROM history_urls
-         WHERE search_text LIKE ?1 ESCAPE '\\'
-         ORDER BY (visit_count + typed_count * 2) DESC, last_visit DESC
-         LIMIT 400",
-    )?;
-    let rows = stmt.query_map([&pattern], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, i64>(3)?,
-            row.get::<_, i64>(4)?,
-            row.get::<_, i64>(5)?,
-        ))
-    })?;
+    let rows = suggestion_candidates(conn, &pattern)?;
     let typed_prefix = strip_url_prefix(&needle).to_string();
     let mut suggestions = Vec::new();
-    for row in rows {
-        let (url, title, haystack, visits, typed, last_visit) = row?;
+    for (url, title, haystack, visits, typed, last_visit) in rows {
         if !words[1..].iter().all(|w| haystack.contains(w)) {
             continue;
         }
@@ -1374,5 +1425,127 @@ mod tests {
             row(&conn, "https://often.example/"),
             ("Often".into(), 1, 0, 1_000)
         );
+    }
+
+    #[test]
+    fn quick_suggestion_candidates_are_those_of_the_whole_history() {
+        let conn = conn();
+        let tx = conn.unchecked_transaction().unwrap();
+        for i in 0..6_000i64 {
+            let url = format!("https://site{}.example/{i}", i % 97);
+            let title = if i % 2 == 0 {
+                "Alpha page"
+            } else {
+                "Beta page"
+            };
+            // Visit counts that tie often, so the order of ties is tested too.
+            for _ in 0..(i % 5) {
+                record_visit(&tx, &url, title, 1_000 + i % 13, Transition::Link).unwrap();
+            }
+            record_visit(&tx, &url, title, 1_000 + i % 13, Transition::Typed).unwrap();
+        }
+        tx.commit().unwrap();
+        for word in ["a", "alpha", "beta", "site1", "site96", "/599", "nothing"] {
+            let pattern = format!("%{}%", escape_like(word));
+            let plain: Vec<Candidate> = conn
+                .prepare(
+                    "SELECT url, title, search_text, visit_count, typed_count, last_visit
+                     FROM history_urls NOT INDEXED
+                     WHERE search_text LIKE ?1 ESCAPE '\\'
+                     ORDER BY (visit_count + typed_count * 2) DESC, last_visit DESC",
+                )
+                .unwrap()
+                .query_map([&pattern], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            let found = suggestion_candidates(&conn, &pattern).unwrap();
+            assert_eq!(found.len(), plain.len().min(SUGGEST_CANDIDATES), "{word}");
+            // The same ranks in the same order; pages of equal rank may come
+            // in either order, so the ranks are compared, and then the pages
+            // of the ranks both lists hold in full.
+            let rank = |c: &Candidate| (c.3 + 2 * c.4, c.5);
+            assert_eq!(
+                found.iter().map(rank).collect::<Vec<_>>(),
+                plain.iter().take(found.len()).map(rank).collect::<Vec<_>>(),
+                "{word}"
+            );
+            if let Some(last) = found.last().map(rank) {
+                let mut a: Vec<&str> = found
+                    .iter()
+                    .filter(|c| rank(c) != last)
+                    .map(|c| c.0.as_str())
+                    .collect();
+                let mut b: Vec<&str> = plain
+                    .iter()
+                    .filter(|c| rank(c) > last)
+                    .map(|c| c.0.as_str())
+                    .collect();
+                a.sort_unstable();
+                b.sort_unstable();
+                assert_eq!(a, b, "{word}");
+            }
+        }
+    }
+
+    /// Timing of the address-bar and history-page queries on a large
+    /// history. `cargo test --release --lib history_query_timing -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn history_query_timing() {
+        let conn = conn();
+        let tx = conn.unchecked_transaction().unwrap();
+        for i in 0..100_000i64 {
+            let host = format!("site{}.example", i % 3000);
+            let url = format!("https://{host}/path/{i}?q=article");
+            let title = format!("Article number {i} on {host} about things");
+            record_visit(&tx, &url, &title, 1_000_000 + i * 1000, Transition::Link).unwrap();
+            if i % 3 == 0 {
+                record_visit(&tx, &url, &title, 2_000_000 + i * 1000, Transition::Link).unwrap();
+            }
+        }
+        tx.commit().unwrap();
+        let now = 1_000_000 + 100_000 * 1000;
+        for round in 0..2 {
+            if round == 1 {
+                conn.execute_batch(std::env::var("BENCH_SQL").unwrap_or_default().as_str())
+                    .unwrap();
+                eprintln!("-- after BENCH_SQL");
+            }
+            for text in ["a", "si", "site12", "article 4", "zzzz", "github"] {
+                let started = std::time::Instant::now();
+                let runs = 10;
+                for _ in 0..runs {
+                    suggest(&conn, text, now, 6).unwrap();
+                }
+                eprintln!(
+                    "suggest {text:>10}: {:7.2} ms",
+                    started.elapsed().as_secs_f64() * 1000.0 / runs as f64
+                );
+            }
+            let started = std::time::Instant::now();
+            top_sites(&conn, 8).unwrap();
+            eprintln!(
+                "top_sites:          {:7.2} ms",
+                started.elapsed().as_secs_f64() * 1000.0
+            );
+            for text in ["", "site12", "zzzz"] {
+                let started = std::time::Instant::now();
+                query_visits(&conn, text, None, 100).unwrap();
+                eprintln!(
+                    "visits  {text:>10}: {:7.2} ms",
+                    started.elapsed().as_secs_f64() * 1000.0
+                );
+            }
+        }
     }
 }

@@ -155,8 +155,9 @@ pub fn init(logs_dir: Option<&Path>, level: Level, stderr: bool) -> Option<PathB
         },
         None => (None, None),
     };
+    let file = SharedFile(Arc::new(Mutex::new(log)));
     let maker = TeeMaker {
-        file: SharedFile(Arc::new(Mutex::new(log))),
+        file: file.clone(),
         stderr,
     };
     let subscriber = tracing_subscriber::fmt()
@@ -168,12 +169,79 @@ pub fn init(logs_dir: Option<&Path>, level: Level, stderr: bool) -> Option<PathB
     if tracing::subscriber::set_global_default(subscriber).is_err() {
         return None;
     }
+    install_panic_hook(file);
     path
+}
+
+/// Release builds abort on a panic (`panic = "abort"`), and a GUI program
+/// has no console for the default message: without this, the browser would
+/// vanish and leave no word of why. The panic is written to the log first -
+/// straight into the file, not through `tracing`, so that a panic raised
+/// while the log itself was being written cannot wait on its own lock.
+fn install_panic_hook(file: SharedFile) {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let line = panic_line(info);
+        if let Ok(mut guard) = file.0.try_lock() {
+            if let Some(log) = guard.as_mut() {
+                log.write_all(line.as_bytes());
+                log.flush();
+            }
+        }
+        previous(info);
+    }));
+}
+
+fn panic_line(info: &std::panic::PanicHookInfo<'_>) -> String {
+    let payload = info.payload();
+    let message = payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("(no message)");
+    let location = info
+        .location()
+        .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+        .unwrap_or_else(|| "unknown location".into());
+    let thread = std::thread::current();
+    let thread = thread.name().unwrap_or("unnamed");
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    format!(
+        "PANIC unix_ms={millis} thread={thread} at {location}: {message} (the browser stops here)\n"
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn panic_is_written_to_the_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let (file, path) = open_log_file(dir.path()).unwrap();
+        let shared = SharedFile(Arc::new(Mutex::new(Some(LogFile {
+            file,
+            dir: dir.path().to_path_buf(),
+            written: 0,
+        }))));
+        let previous = std::panic::take_hook();
+        install_panic_hook(shared);
+        let result = std::thread::Builder::new()
+            .name("crasher".into())
+            .spawn(|| panic!("boom {}", 7))
+            .unwrap()
+            .join();
+        std::panic::set_hook(previous);
+        assert!(result.is_err());
+        let text = fs::read_to_string(path).unwrap();
+        assert!(text.starts_with("PANIC "), "{text}");
+        assert!(text.contains("thread=crasher"), "{text}");
+        assert!(text.contains("boom 7"), "{text}");
+        assert!(text.contains("logging.rs"), "{text}");
+    }
 
     #[test]
     fn levels() {

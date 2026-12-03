@@ -329,6 +329,19 @@ CREATE TABLE newtab_hidden_sites (
 ) WITHOUT ROWID;
 "#,
     },
+    Migration {
+        version: 9,
+        name: "history ranked for the address bar and the new tab page",
+        // The address bar looks through the most visited pages first
+        // (`history::suggest`), in this order; the new tab page adds up
+        // the visits of each site, which this index holds without the
+        // table itself being read.
+        sql: r#"
+CREATE INDEX history_urls_rank ON history_urls((visit_count + typed_count * 2) DESC, last_visit DESC);
+CREATE INDEX history_urls_site_rank ON history_urls(host, visit_count, typed_count, last_visit);
+DROP INDEX history_urls_host;
+"#,
+    },
 ];
 
 /// Schema of the installation-wide database (`global.db`).
