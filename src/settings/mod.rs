@@ -230,6 +230,9 @@ pub struct Settings {
     /// Offer to save the password the user signs in with.
     #[serde(default = "yes")]
     pub password_offer_save: bool,
+    /// Offer a strong password in fields for a new one (sign-up forms).
+    #[serde(default = "yes")]
+    pub password_suggest: bool,
     /// Sites (`scheme://host[:port]`) the user asked never to be offered to
     /// save a password for.
     pub password_never_save: Vec<String>,
@@ -337,6 +340,7 @@ impl Default for Settings {
             general_autofill: true,
             password_autofill: true,
             password_offer_save: true,
+            password_suggest: true,
             password_never_save: Vec::new(),
             block_notification_requests: false,
             clear_on_exit: ClearOnExit::default(),

@@ -1050,3 +1050,25 @@ test("pages repaint at once when the theme is changed", async ({ page }) => {
   await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
   expect(errors).toEqual([]);
 });
+
+test("bookmarks: a row is dragged to another place or into a folder, and moved with Alt+arrows", async ({ page }) => {
+  const errors = await open(page, "bookmarks", { "bookmarks.move": null });
+  const docs = page.locator('.list-item[data-id="10"]');
+  const work = page.locator('.list-item[data-id="11"]');
+  await expect(docs).toHaveAttribute("draggable", "true");
+  // Onto the middle of a folder: into it.
+  await docs.dragTo(work, { targetPosition: { x: 40, y: 22 } });
+  await expect.poll(() => last(page, "bookmarks.move")).toEqual({ id: 10, parent_id: 11 });
+  // Onto the lower edge of the last row: after it, which is the end.
+  await docs.dragTo(work, { targetPosition: { x: 40, y: 40 } });
+  await expect.poll(() => last(page, "bookmarks.move")).toEqual({ id: 10, parent_id: 1, position: 1 });
+  // From the keyboard.
+  await work.focus();
+  await page.keyboard.press("Alt+ArrowUp");
+  await expect.poll(() => last(page, "bookmarks.move")).toEqual({ id: 11, parent_id: 1, position: 0 });
+  // A search result is not in a folder's order: it cannot be dragged.
+  await page.locator('input[type="search"]').fill("track");
+  await expect(page.locator('.list-item[data-id="20"]')).toBeVisible();
+  await expect(page.locator('.list-item[data-id="20"]')).not.toHaveAttribute("draggable", "true");
+  expect(errors).toEqual([]);
+});
