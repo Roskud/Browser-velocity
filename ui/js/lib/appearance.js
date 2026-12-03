@@ -31,7 +31,7 @@ systemLight.addEventListener("change", resolve);
  * Applies `{ theme, accent, density, ui_animations, floating_tabs,
  * translucent_surfaces, tab_animations, popup_animations, page_animations,
  * ui_font_size, corner_style, tinted_chrome, tab_close_buttons,
- * thin_scrollbars, menu_icons, newtab_background }` as sent by the host.
+ * thin_scrollbars, menu_icons, newtab_background, newtab_clock }` as sent by the host.
  */
 export function applyUi(ui) {
   if (!ui) return;
@@ -56,6 +56,7 @@ export function applyUi(ui) {
   if (typeof ui.menu_icons === "boolean") root.dataset.menuIcons = ui.menu_icons ? "on" : "off";
   const backdrop = pick(ui.newtab_background, ["plain", "glow", "aurora"]);
   if (backdrop) root.dataset.ntBackground = backdrop;
+  if (typeof ui.newtab_clock === "boolean") root.dataset.ntClock = ui.newtab_clock ? "on" : "off";
   resolve();
 }
 
