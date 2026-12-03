@@ -36,7 +36,21 @@ pub struct SitePermission {
 }
 
 pub fn is_known_kind(kind: &str) -> bool {
-    KINDS.contains(&kind)
+    if KINDS.contains(&kind) {
+        return true;
+    }
+    if let Some(scheme) = kind.strip_prefix("external:") {
+        let valid_scheme = !scheme.is_empty()
+            && scheme.len() <= 32
+            && scheme.as_bytes()[0].is_ascii_lowercase()
+            && scheme.bytes().all(|b| {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'.')
+            });
+        return valid_scheme
+            && crate::security::url_policy::decide_external(&format!("{scheme}://x"), true)
+                == crate::security::url_policy::ExternalDecision::Prompt;
+    }
+    false
 }
 
 /// Stores a decision. Returns false for unknown kinds or malformed origins.
@@ -110,9 +124,20 @@ mod tests {
     }
 
     #[test]
+    fn external_scheme_permissions_are_accepted() {
+        let conn = open_memory_connection(&PROFILE_SCHEMA).unwrap();
+        assert!(set(&conn, "https://example.com", "external:antigravity", true).unwrap());
+        assert!(set(&conn, "https://example.com", "external:opengate", false).unwrap());
+        assert_eq!(list(&conn).unwrap().len(), 2);
+        assert!(!set(&conn, "https://example.com", "external:", true).unwrap());
+        assert!(!set(&conn, "https://example.com", "external:ms-msdt", true).unwrap());
+    }
+
+    #[test]
     fn rejects_unknown_kinds_and_bad_origins() {
         let conn = open_memory_connection(&PROFILE_SCHEMA).unwrap();
         assert!(!set(&conn, "https://example.com", "root_access", true).unwrap());
+        assert!(!set(&conn, "https://example.com", "external:ms-msdt", true).unwrap());
         for origin in [
             "example.com",
             "https://example.com/path",

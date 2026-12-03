@@ -66,6 +66,8 @@ struct OverlayResizeArgs {
 struct InfobarArgs {
     id: u64,
     action: String,
+    #[serde(default)]
+    checked: bool,
 }
 
 pub fn handle(
@@ -308,7 +310,7 @@ pub fn handle(
                 Ok(v) => v,
                 Err(err) => return Some(Err(err)),
             };
-            infobar_action(win, core, action.id, &action.action);
+            infobar_action(win, core, action.id, &action.action, action.checked);
             done()
         }
 
@@ -390,7 +392,7 @@ fn popup_data(win: &BrowserWindow, core: &Core, kind: &str, data: Value) -> Valu
     }
 }
 
-fn infobar_action(win: &mut BrowserWindow, core: &mut Core, id: u64, action: &str) {
+fn infobar_action(win: &mut BrowserWindow, core: &mut Core, id: u64, action: &str, checked: bool) {
     let Some(bar) = win.remove_infobar(id) else {
         return;
     };
@@ -404,6 +406,15 @@ fn infobar_action(win: &mut BrowserWindow, core: &mut Core, id: u64, action: &st
             // A private window remembers nothing.
             if let Some((origin, kind)) = answer.remember.filter(|_| !win.private) {
                 core.remember_permission(&origin, &kind, answer.allow);
+            }
+        }
+        return;
+    }
+    if tag.starts_with("external:") {
+        if let Some(answer) = crate::browser::infobars::external_answer(&bar, action, checked) {
+            win.resolve_external_protocol(answer.tab, answer.request, answer.allow);
+            if let Some((origin, kind)) = answer.remember.filter(|_| !win.private) {
+                core.remember_permission(&origin, &kind, true);
             }
         }
         return;

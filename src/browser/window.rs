@@ -146,6 +146,10 @@ pub struct NavMeta {
     /// A navigation was reported as aborted and it is not yet known whether
     /// a download is the reason: `(platform URL, error status)`.
     pub aborted: Option<(String, i32)>,
+    /// When an external protocol launch was last handled on this tab, so
+    /// WebView2's subsequent `CONNECTION_ABORTED` on the hand-off is not
+    /// turned into a "Connection lost" error page.
+    pub external_uri_at: Option<Instant>,
     /// The error page was asked to take the place of the document in this
     /// tab and has not begun to load yet. It gets there through the
     /// document itself (so that it replaces the failed entry of the
@@ -998,11 +1002,14 @@ impl BrowserWindow {
     /// that asked is gone (replaced, or its view destroyed), and an answer
     /// given now would be an answer to nobody - or to somebody else.
     pub(super) fn forget_tab_requests(&mut self, id: TabId) {
-        let (pending, changed) = self.infobars.forget_tab(id);
+        let (pending, external, changed) = self.infobars.forget_tab_all(id);
         if let Some(view) = self.views.get(&id) {
             for request in pending {
                 // Neither granted nor remembered.
                 view.resolve_permission(request, Some(false));
+            }
+            for request in external {
+                view.resolve_external_protocol(request, false);
             }
         }
         if changed {

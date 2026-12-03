@@ -1804,6 +1804,14 @@ impl ContentView {
         let _ = (request, allow);
     }
 
+    /// Answers a pending external-protocol launch request.
+    pub fn resolve_external_protocol(&self, request: u64, allow: bool) {
+        #[cfg(windows)]
+        self.win.resolve_external_protocol(request, allow);
+        #[cfg(not(windows))]
+        let _ = (request, allow);
+    }
+
     /// Completes a page context menu: `item` is the chosen engine command, or
     /// `None` when the menu was dismissed.
     pub fn select_context_menu_item(&self, request: u64, item: Option<i32>) {

@@ -311,6 +311,22 @@ impl BrowserWindow {
                     }
                     return;
                 }
+                let is_external_handoff = matches!(
+                    error_status,
+                    web_error_status::CONNECTION_ABORTED
+                        | web_error_status::OPERATION_CANCELED
+                        | web_error_status::REDIRECT_FAILED
+                ) && ((!crate::navigation::is_web_url(&url)
+                    && !internal::is_internal_platform_url(core.flavor, &url))
+                    || self
+                        .nav
+                        .get(&id)
+                        .and_then(|meta| meta.external_uri_at)
+                        .is_some_and(|at| at.elapsed() < Duration::from_secs(5)));
+                if is_external_handoff {
+                    self.settle_aborted_external_navigation(core, id);
+                    return;
+                }
                 if error_status == web_error_status::CONNECTION_ABORTED
                     && !internal::is_internal_platform_url(core.flavor, &url)
                 {
@@ -532,6 +548,14 @@ impl BrowserWindow {
                 kind,
                 user_initiated,
             } => self.on_permission_request(core, id, request, origin, kind, user_initiated),
+            ViewEvent::ExternalProtocol {
+                request,
+                url,
+                origin,
+                scheme,
+                app_name,
+                ..
+            } => self.on_external_protocol(core, id, request, &url, &origin, &scheme, &app_name),
             ViewEvent::ContextMenu {
                 request,
                 x,
@@ -578,6 +602,7 @@ impl BrowserWindow {
                 }
             }
             ViewEvent::ExternalBlocked { .. } => {
+                self.nav.entry(id).or_default().external_uri_at = Some(Instant::now());
                 if is_active {
                     self.toast("warn", "toast.blocked_scheme", json!({}));
                 }
@@ -618,6 +643,13 @@ impl BrowserWindow {
         self.session_dirty = true;
     }
 
+    /// A navigation was handed off to an external URI scheme handler (or
+    /// blocked by policy): keep the tab on its existing page without showing a
+    /// "Connection lost" error page.
+    fn settle_aborted_external_navigation(&mut self, core: &mut Core, id: TabId) {
+        self.settle_download_navigation(core, id);
+    }
+
     /// The grace period for an aborted navigation is over and no download
     /// claimed it: it was a failed page load after all.
     pub fn resolve_aborted_navigation(&mut self, core: &mut Core, id: TabId) {
@@ -630,6 +662,14 @@ impl BrowserWindow {
         let Some(meta) = self.nav.get_mut(&id) else {
             return;
         };
+        if meta
+            .external_uri_at
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(5))
+        {
+            meta.aborted = None;
+            self.settle_aborted_external_navigation(core, id);
+            return;
+        }
         if let Some((url, status)) = meta.aborted.take() {
             self.fail_navigation(core, id, &url, status);
         }
@@ -1181,6 +1221,49 @@ impl BrowserWindow {
     pub fn resolve_permission(&mut self, id: TabId, request: u64, allow: Option<bool>) {
         if let Some(view) = self.view(id) {
             view.resolve_permission(request, allow);
+        }
+    }
+
+    /// Handles a request from a tab to launch an external application via a
+    /// custom URI scheme.
+    #[allow(clippy::too_many_arguments)]
+    fn on_external_protocol(
+        &mut self,
+        core: &mut Core,
+        id: TabId,
+        request: u64,
+        _url: &str,
+        origin: &str,
+        scheme: &str,
+        app_name: &str,
+    ) {
+        self.nav.entry(id).or_default().external_uri_at = Some(Instant::now());
+        if scheme.is_empty() {
+            self.resolve_external_protocol(id, request, false);
+            return;
+        }
+        let site = navigation::origin_of(origin).unwrap_or_default();
+        if !site.is_empty() {
+            let kind = format!("external:{scheme}");
+            if effective_stored_permission(core.permission_for(&site, &kind), self.private)
+                == Some(true)
+            {
+                self.resolve_external_protocol(id, request, true);
+                return;
+            }
+        }
+        if self
+            .infobars
+            .ask_external(id, request, &site, scheme, app_name)
+        {
+            self.mark_dirty();
+        }
+    }
+
+    /// Answers a pending external-protocol launch request of a tab.
+    pub fn resolve_external_protocol(&mut self, id: TabId, request: u64, allow: bool) {
+        if let Some(view) = self.view(id) {
+            view.resolve_external_protocol(request, allow);
         }
     }
 

@@ -846,29 +846,50 @@ function renderInfobars() {
   els.infobars.dataset.sig = signature;
   mount(
     els.infobars,
-    bars.map((bar) =>
-      h(
+    bars.map((bar) => {
+      let checkInput = null;
+      const checkNode = bar.checkbox
+        ? h(
+            "label.infobar-check",
+            (checkInput = h("input", {
+              type: "checkbox",
+              checked: !!bar.checkbox.checked,
+            })),
+            h("span", {
+              text: bar.checkbox.label_key
+                ? t(bar.checkbox.label_key, barParams(bar.params))
+                : bar.checkbox.label || "",
+            })
+          )
+        : null;
+      const sendAction = (actionId) => {
+        const payload = { id: bar.id, action: actionId };
+        if (checkInput) payload.checked = !!checkInput.checked;
+        send("infobar.action", payload);
+      };
+      return h(
         "div.infobar",
         { class: bar.kind || "info" },
         icon(BAR_ICONS[bar.text_key] || (bar.kind === "danger" || bar.kind === "warn" ? "alert" : "info")),
         h("span.text", { text: bar.text_key ? t(bar.text_key, barParams(bar.params)) : bar.text || "" }),
+        checkNode,
         h(
           "div.actions",
           (bar.actions || []).map((action) =>
             h("button.btn.small", {
               class: action.primary ? "primary" : "",
               text: action.label_key ? t(action.label_key, barParams(bar.params)) : action.label || "",
-              onclick: () => send("infobar.action", { id: bar.id, action: action.id }),
+              onclick: () => sendAction(action.id),
             })
           )
         ),
         h(
           "button.icon-btn",
-          { title: t("common.dismiss"), onclick: () => send("infobar.action", { id: bar.id, action: "dismiss" }) },
+          { title: t("common.dismiss"), onclick: () => sendAction("dismiss") },
           icon("close")
         )
-      )
-    )
+      );
+    })
   );
 }
 

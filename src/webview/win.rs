@@ -947,6 +947,7 @@ fn read_stream(stream: &IStream, limit: usize) -> Option<Vec<u8>> {
 pub struct ContentExtras {
     downloads: Rc<RefCell<HashMap<u64, ICoreWebView2DownloadOperation>>>,
     permissions: Rc<RefCell<HashMap<u64, PendingPermission>>>,
+    external_requests: Rc<RefCell<HashMap<u64, PendingExternal>>>,
     menus: Rc<RefCell<HashMap<u64, PendingMenu>>>,
     pub(super) filters: Rc<RequestFilters>,
     /// The text of the engine's find session in progress, if one is.
@@ -955,6 +956,11 @@ pub struct ContentExtras {
 
 struct PendingPermission {
     args: ICoreWebView2PermissionRequestedEventArgs,
+    deferral: ICoreWebView2Deferral,
+}
+
+struct PendingExternal {
+    args: ICoreWebView2LaunchingExternalUriSchemeEventArgs,
     deferral: ICoreWebView2Deferral,
 }
 
@@ -1077,6 +1083,18 @@ impl ContentExtras {
             log_failure("permission deferral", pending.deferral.Complete());
         }
     }
+
+    /// Answers a pending external-protocol launch request.
+    pub fn resolve_external_protocol(&self, request: u64, allow: bool) {
+        let Some(pending) = self.external_requests.borrow_mut().remove(&request) else {
+            return;
+        };
+        // SAFETY: the args and deferral are kept alive by `pending`.
+        unsafe {
+            log_failure("external cancel", pending.args.SetCancel(!allow));
+            log_failure("external deferral", pending.deferral.Complete());
+        }
+    }
 }
 
 impl ContentExtras {
@@ -1103,6 +1121,10 @@ impl Drop for ContentExtras {
         let pending: Vec<u64> = self.permissions.borrow().keys().copied().collect();
         for request in pending {
             self.resolve_permission(request, Some(false));
+        }
+        let external: Vec<u64> = self.external_requests.borrow().keys().copied().collect();
+        for request in external {
+            self.resolve_external_protocol(request, false);
         }
         let menus: Vec<u64> = self.menus.borrow().keys().copied().collect();
         for request in menus {
@@ -1151,6 +1173,7 @@ pub fn attach_content(
     let extras = ContentExtras {
         downloads: Rc::new(RefCell::new(HashMap::new())),
         permissions: Rc::new(RefCell::new(HashMap::new())),
+        external_requests: Rc::new(RefCell::new(HashMap::new())),
         menus: Rc::new(RefCell::new(HashMap::new())),
         filters: Rc::new(RequestFilters::new(webview)),
         find_term: RefCell::new(None),
@@ -1197,7 +1220,7 @@ pub fn attach_content(
             settings.block_notification_requests,
         ),
     );
-    let external = attach_external(webview, sink.clone());
+    let external = attach_external(webview, sink.clone(), extras.external_requests.clone());
     external_shared.external_policy.set(external.is_ok());
     log_failure("external protocols", external);
     log_failure("new windows", attach_new_window(webview, sink.clone()));
@@ -1974,10 +1997,102 @@ fn attach_new_window(webview: &WebView, sink: ViewSink) -> WinResult<()> {
     }
 }
 
-/// Applies the external-application policy. Launches that pass the policy
-/// still go through WebView2's own confirmation dialog; nothing is ever
-/// launched silently.
-fn attach_external(webview: &WebView, sink: ViewSink) -> WinResult<()> {
+fn read_hkcr_default_string(subkey: &str) -> Option<String> {
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CLASSES_ROOT, RRF_RT_REG_SZ};
+    let subkey_w = HSTRING::from(subkey);
+    let mut bytes = 0u32;
+    // SAFETY: querying the required buffer size for a registry string.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CLASSES_ROOT,
+            &subkey_w,
+            PCWSTR::null(),
+            RRF_RT_REG_SZ,
+            None,
+            None,
+            Some(&mut bytes),
+        )
+    };
+    if status.is_err() || !(2..=1024).contains(&bytes) {
+        return None;
+    }
+    let mut buf = vec![0u16; (bytes as usize).div_ceil(2)];
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CLASSES_ROOT,
+            &subkey_w,
+            PCWSTR::null(),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr() as *mut _),
+            Some(&mut bytes),
+        )
+    };
+    if status.is_err() {
+        return None;
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let text = String::from_utf16_lossy(&buf[..len]).trim().to_string();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+fn clean_app_label(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control())
+        .take(80)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn resolve_protocol_app_name(scheme: &str) -> String {
+    if let Some(cmd) = read_hkcr_default_string(&format!("{scheme}\\shell\\open\\command")) {
+        // Extract executable stem from `"C:\Path\App.exe" "%1"` or `App.exe %1`.
+        let trimmed = cmd.trim();
+        let exe_part = if let Some(rest) = trimmed.strip_prefix('"') {
+            rest.split('"').next().unwrap_or("")
+        } else {
+            trimmed.split_whitespace().next().unwrap_or("")
+        };
+        if let Some(stem) = Path::new(exe_part).file_stem().and_then(|s| s.to_str()) {
+            let cleaned = clean_app_label(stem);
+            if !cleaned.is_empty()
+                && !cleaned.eq_ignore_ascii_case("rundll32")
+                && !cleaned.eq_ignore_ascii_case("cmd")
+            {
+                return cleaned;
+            }
+        }
+    }
+    if let Some(desc) = read_hkcr_default_string(scheme) {
+        let stripped = desc
+            .strip_prefix("URL:")
+            .or_else(|| desc.strip_prefix("url:"))
+            .unwrap_or(&desc);
+        let cleaned = clean_app_label(stripped);
+        if !cleaned.is_empty() && !cleaned.eq_ignore_ascii_case("URL Protocol") {
+            return cleaned;
+        }
+    }
+    let mut chars = scheme.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+        None => String::new(),
+    }
+}
+
+/// Applies the external-application policy. Launches that pass the policy are
+/// deferred until the browser's own confirmation infobar (or saved per-site
+/// decision) answers them; nothing is ever launched silently without consent.
+fn attach_external(
+    webview: &WebView,
+    sink: ViewSink,
+    pending: Rc<RefCell<HashMap<u64, PendingExternal>>>,
+) -> WinResult<()> {
     let core18 = webview.webview().cast::<ICoreWebView2_18>()?;
     let mut token = 0i64;
     // SAFETY: registering an event handler on a live WebView.
@@ -1986,11 +2101,40 @@ fn attach_external(webview: &WebView, sink: ViewSink) -> WinResult<()> {
             &LaunchingExternalUriSchemeEventHandler::create(Box::new(move |_, args| {
                 let Some(args) = args else { return Ok(()) };
                 let url = com_string(|v| args.Uri(v));
+                let origin = com_string(|v| args.InitiatingOrigin(v));
                 let user_initiated = com_bool(|v| args.IsUserInitiated(v));
                 if decide_external(&url, user_initiated) == ExternalDecision::Block {
                     args.SetCancel(true)?;
                     sink.send(ViewEvent::ExternalBlocked { url });
+                    return Ok(());
                 }
+                let scheme = url
+                    .split(':')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                let app_name = resolve_protocol_app_name(&scheme);
+                let deferral = args.GetDeferral()?;
+                static NEXT_EXTERNAL_REQUEST: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(1);
+                let request =
+                    NEXT_EXTERNAL_REQUEST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                pending.borrow_mut().insert(
+                    request,
+                    PendingExternal {
+                        args: args.clone(),
+                        deferral,
+                    },
+                );
+                sink.send(ViewEvent::ExternalProtocol {
+                    request,
+                    url,
+                    origin,
+                    scheme,
+                    app_name,
+                    user_initiated,
+                });
                 Ok(())
             })),
             &mut token,

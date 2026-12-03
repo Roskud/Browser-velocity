@@ -326,6 +326,16 @@ pub fn is_local_destination(host: &str) -> bool {
     host == "localhost" || host.ends_with(".localhost") || !host.contains('.')
 }
 
+/// A loopback destination (`127.0.0.0/8`, `::1`, `localhost`, `*.localhost`).
+/// A remote proxy can never reach this machine's loopback interface (such as
+/// local OAuth callback servers).
+pub fn is_loopback_destination(host: &str) -> bool {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return ip.is_loopback();
+    }
+    host == "localhost" || host.ends_with(".localhost")
+}
+
 /// Normalizes a destination host from a request for matching: lower case,
 /// no brackets, no trailing dot.
 pub fn normalize_destination(host: &str) -> String {

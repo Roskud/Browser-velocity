@@ -499,6 +499,40 @@ test("state pushed by the host updates the view", async ({ page }) => {
   await expect.poll(() => page.evaluate(() => window.__mock.last("find.start"))).toEqual({ text: "webview" });
 });
 
+test("external protocol infobar shows app name, always-allow checkbox, and sends checked state", async ({ page }) => {
+  await open(page);
+  const next = JSON.parse(JSON.stringify(snapshot));
+  next.infobars = [
+    {
+      id: 42,
+      kind: "info",
+      text_key: "infobar.external_open",
+      params: { site: "github.com", app: "Antigravity" },
+      checkbox: { id: "always", label_key: "infobar.external_always", checked: false },
+      actions: [
+        { id: "open", label_key: "infobar.external_btn_open", primary: true },
+        { id: "cancel", label_key: "infobar.external_btn_cancel", primary: false },
+      ],
+    },
+  ];
+  await page.evaluate((state) => window.__mock.emit("state", state), next);
+
+  const bar = page.locator(".infobar");
+  await expect(bar).toContainText("github.com");
+  await expect(bar).toContainText("Antigravity");
+  const check = bar.locator(".infobar-check input[type='checkbox']");
+  await expect(check).toBeVisible();
+  await expect(check).not.toBeChecked();
+
+  await check.check();
+  await bar.locator(".btn.primary").click();
+  expect(await page.evaluate(() => window.__mock.last("infobar.action"))).toEqual({
+    id: 42,
+    action: "open",
+    checked: true,
+  });
+});
+
 test("the find bar's prev/next/close buttons, and their keyboard equivalents, act on the current search text", async ({ page }) => {
   await open(page);
   const next = JSON.parse(JSON.stringify(snapshot));

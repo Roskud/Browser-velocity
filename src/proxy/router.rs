@@ -642,6 +642,9 @@ impl Router {
 
     fn decide_with(compiled: &Compiled, dynamic: &Dynamic, scope: Scope, host: &str) -> Decision {
         let config = &compiled.config;
+        if config.bypass_local && rules::is_loopback_destination(host) {
+            return Decision::Direct { why: Why::Local };
+        }
         if let Scope::Pinned(id) = scope {
             return match config.proxies.get(&id) {
                 Some(upstream) => Decision::Proxy {
@@ -1509,6 +1512,15 @@ mod tests {
             assert_eq!(
                 router.decide(Scope::Pinned(2), host).via(),
                 Some(Via::Proxy(2)),
+                "{host}"
+            );
+        }
+        // Loopback (OAuth callbacks, local dev servers) still goes direct when
+        // bypass_local is enabled, because a remote proxy cannot reach 127.0.0.1.
+        for host in ["localhost", "127.0.0.1", "::1"] {
+            assert_eq!(
+                router.decide(Scope::Pinned(2), host).via(),
+                Some(Via::Direct),
                 "{host}"
             );
         }

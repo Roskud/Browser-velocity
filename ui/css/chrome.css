@@ -820,6 +820,21 @@ body.chrome {
   min-width: 0;
   color: var(--text-1);
 }
+.infobar-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  color: var(--text-2);
+  font-size: var(--font-size-xs);
+  cursor: pointer;
+  user-select: none;
+}
+.infobar-check input {
+  accent-color: var(--accent);
+  margin: 0;
+  cursor: pointer;
+}
 .infobar .actions {
   display: flex;
   gap: 6px;

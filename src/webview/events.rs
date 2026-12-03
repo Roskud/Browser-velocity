@@ -157,6 +157,16 @@ pub enum ViewEvent {
         kind: String,
         user_initiated: bool,
     },
+    /// A site asked to launch an external application via a custom URI scheme;
+    /// answered with `resolve_external_protocol`.
+    ExternalProtocol {
+        request: u64,
+        url: String,
+        origin: String,
+        scheme: String,
+        app_name: String,
+        user_initiated: bool,
+    },
     /// The user opened the context menu on the page.
     ContextMenu {
         request: u64,

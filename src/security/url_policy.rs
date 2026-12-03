@@ -195,15 +195,16 @@ const BLOCKED_EXTERNAL_SCHEMES: &[&str] = &[
 
 /// Decides whether an external protocol launch may proceed to the user
 /// confirmation.
-pub fn decide_external(url: &str, user_initiated: bool) -> ExternalDecision {
+///
+/// Non-user-initiated launches (such as OAuth redirects or VPN deep-link
+/// callbacks) are still sent to the browser's confirmation prompt rather than
+/// silently blocked, because nothing is ever launched without user consent or
+/// an explicit per-site "always allow" choice.
+pub fn decide_external(url: &str, _user_initiated: bool) -> ExternalDecision {
     let Some(scheme) = scheme_of(url) else {
         return ExternalDecision::Block;
     };
-    if !user_initiated {
-        // A page must not pop application launchers without a user gesture.
-        return ExternalDecision::Block;
-    }
-    if BLOCKED_EXTERNAL_SCHEMES.contains(&scheme.as_str()) || url.len() > 4096 {
+    if BLOCKED_EXTERNAL_SCHEMES.contains(&scheme.as_str()) || url.len() > 16384 {
         return ExternalDecision::Block;
     }
     ExternalDecision::Prompt
@@ -500,9 +501,14 @@ mod tests {
             decide_external("zoommtg://zoom.us/join", true),
             ExternalDecision::Prompt
         );
-        // No user gesture: never.
+        // Redirects / non-gesture launches (e.g. OAuth callbacks) still prompt
+        // instead of failing the page; dangerous schemes stay blocked.
         assert_eq!(
             decide_external("mailto:someone@example.com", false),
+            ExternalDecision::Prompt
+        );
+        assert_eq!(
+            decide_external("ms-msdt:/id x", false),
             ExternalDecision::Block
         );
         // Known-dangerous handlers: never, in any case.
@@ -527,7 +533,7 @@ mod tests {
             ExternalDecision::Block
         );
         assert_eq!(
-            decide_external(&format!("tel:{}", "1".repeat(5000)), true),
+            decide_external(&format!("tel:{}", "1".repeat(20000)), true),
             ExternalDecision::Block
         );
     }
