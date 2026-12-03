@@ -309,6 +309,15 @@ pub fn parse(link: &str, allow_insecure: bool) -> Result<VlessConfig, LinkError>
         other => return Err(LinkError::UnsupportedFlow(shorten(other))),
     };
 
+    let fronted_name = matches!(
+        params.get("type").unwrap_or("tcp"),
+        "ws" | "websocket" | "httpupgrade" | "xhttp" | "splithttp"
+    )
+    .then(|| params.get("host"))
+    .flatten()
+    .and_then(|host| host.split(',').map(str::trim).find(|h| !h.is_empty()))
+    .filter(|host| host.parse::<std::net::IpAddr>().is_err())
+    .and_then(|host| valid_server_name(host).ok());
     let server_name = |required: bool| -> Result<String, LinkError> {
         let named = params
             .get("sni")
@@ -317,11 +326,18 @@ pub fn parse(link: &str, allow_insecure: bool) -> Result<VlessConfig, LinkError>
         match named {
             Some(name) => valid_server_name(name),
             None if required => Err(LinkError::MissingServerName),
-            // Without a name in the link the server is addressed by what it
-            // is reached at: its name, or its address - a certificate can
-            // be issued for an address too.
-            None if host.parse::<std::net::IpAddr>().is_ok() => Ok(host.clone()),
-            None => valid_server_name(&host),
+            None => match &fronted_name {
+                // A transport that names the site it asks for (WebSocket,
+                // HTTPUpgrade, XHTTP behind a CDN, typically reached at one
+                // of the CDN's addresses) is reached by that name, as
+                // v2rayN and v2rayNG read such links.
+                Some(site) => Ok(site.clone()),
+                // Without a name in the link the server is addressed by
+                // what it is reached at: its name, or its address - a
+                // certificate can be issued for an address too.
+                None if host.parse::<std::net::IpAddr>().is_ok() => Ok(host.clone()),
+                None => valid_server_name(&host),
+            },
         }
     };
 
@@ -919,6 +935,35 @@ mod tests {
         )
         .unwrap();
         assert_eq!(config.server_name(), Some("vpn.example.org"));
+    }
+
+    #[test]
+    fn a_tls_link_behind_a_cdn_is_verified_against_the_site_it_asks_for() {
+        // No sni, an address of the CDN, the site in `host`: the site is
+        // the name, as v2rayN and v2rayNG read the link.
+        for kind in ["ws", "httpupgrade"] {
+            let config = parse(
+                &format!(
+                    "vless://{ID}@104.16.1.1:443?type={kind}&security=tls&host=site.example%2Cother.example&path=%2Fws"
+                ),
+                false,
+            )
+            .unwrap();
+            assert_eq!(config.server_name(), Some("site.example"), "{kind}");
+        }
+        // A name given is kept; a plain TCP link has no such site.
+        let config = parse(
+            &format!("vless://{ID}@104.16.1.1:443?type=ws&security=tls&sni=named.example&host=site.example"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(config.server_name(), Some("named.example"));
+        let config = parse(
+            &format!("vless://{ID}@104.16.1.1:443?type=tcp&security=tls&host=site.example"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(config.server_name(), Some("104.16.1.1"));
     }
 
     #[test]

@@ -1920,5 +1920,30 @@ test.describe("tab animations", () => {
     expect(await page.locator('.tab[data-id="100"]').getAttribute("data-opening")).toBeNull();
     expect(errors).toEqual([]);
   });
+
+  test("a tab that opens out into a full strip makes the tabs scroll, and is brought into view", async ({ page }) => {
+    const errors = await open(page);
+    // Just as many tabs as fit at their narrowest: nothing scrolls yet.
+    // (Counted without the animation, so that each tab has its width.)
+    await page.evaluate(() => window.__mock.emit("ui.config", { tab_animations: false }));
+    let count = 2;
+    for (;;) {
+      await page.evaluate((state) => window.__mock.emit("state", state), manyTabs(count + 1, 0));
+      if ((await stripView(page)).overflows) break;
+      count += 1;
+    }
+    await page.evaluate((state) => window.__mock.emit("state", state), manyTabs(count, 0));
+    expect((await stripView(page)).overflows).toBe(false);
+    // One more, opened in front: it opens out from nothing.
+    await page.evaluate(() => window.__mock.emit("ui.config", { tab_animations: true }));
+    await page.evaluate((state) => window.__mock.emit("state", state), manyTabs(count + 1, count));
+    await expect(page.locator(".tab[data-opening]")).toHaveCount(1);
+    await expect(page.locator(".tab[data-opening]")).toHaveCount(0);
+    const view = await stripView(page);
+    expect(view.overflows).toBe(true);
+    expect(view.left).not.toBe("none");
+    expect(view.activeInView).toBe(true);
+    expect(errors).toEqual([]);
+  });
 });
 

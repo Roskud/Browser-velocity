@@ -177,8 +177,15 @@ function renderTabs() {
           if (event.animationName !== "tab-open") return;
           delete node.dataset.opening;
           node.removeEventListener("animationend", opened);
+          node.removeEventListener("animationcancel", opened);
+          // The strip was fitted while the tab had no width yet: now that
+          // it has, the tabs may need to scroll, and the active one to be
+          // brought into view.
+          fitTabScroll();
+          if (state && state.active === tab.id) revealActiveTab();
         };
         node.addEventListener("animationend", opened);
+        node.addEventListener("animationcancel", opened);
       }
     }
     const active = tab.id === state.active;
