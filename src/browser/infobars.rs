@@ -80,6 +80,12 @@ fn external_tag(tab: TabId, scheme: &str) -> String {
     format!("external:{tab}:{scheme}")
 }
 
+/// The tag of the bar that offers to save the password just used to sign
+/// in in `tab`.
+pub fn password_save_tag(tab: TabId) -> String {
+    format!("password-save:{tab}")
+}
+
 /// The tag of the bar that says the page in `tab` was refused a pop-up.
 pub fn popup_tag(tab: TabId) -> String {
     format!("popup-blocked:{tab}")
@@ -309,6 +315,7 @@ impl Infobars {
     pub fn forget_tab_keeping(&mut self, tab: TabId, keep_external: bool) -> (Vec<u64>, bool) {
         let asking = format!("permission:{tab}:");
         let ext_asking = format!("external:{tab}:");
+        let save_offer = password_save_tag(tab);
         let popup = popup_tag(tab);
         let permissions = self
             .bars
@@ -318,7 +325,9 @@ impl Infobars {
             .collect();
         let before = self.bars.len();
         self.bars.retain(|bar| {
-            let external = bar.tag.starts_with(&ext_asking);
+            // An offer to save a password stays too: the page that took it
+            // has usually moved on to the signed-in one.
+            let external = bar.tag.starts_with(&ext_asking) || bar.tag == save_offer;
             if external {
                 return keep_external;
             }
