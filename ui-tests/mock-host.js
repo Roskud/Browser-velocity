@@ -235,12 +235,16 @@ const defaults = {
     proxy_failover_enabled: true,
     proxy_engine: "auto",
     notify_proxy_issues: true,
-    proxies: [{ id: 7, name: "Frankfurt 1", kind: "http" }],
+    proxy_connect_on_start: true,
+    proxies: [
+      { id: 7, name: "Frankfurt 1", kind: "http" },
+      { id: 12, name: "Germany", kind: "vless" },
+    ],
   },
   "onboarding.apply": { restart_required: false },
   "settings.get": {
     values: {
-      onboarding_completed: true, notify_proxy_issues: true,
+      onboarding_completed: true, notify_proxy_issues: true, proxy_connect_on_start: true,
       startup_mode: "new_tab", homepage: "velocity://newtab", show_home_button: false, search_engine: "duckduckgo",
       custom_search_url: "", language: "auto", theme: "dark", accent: "violet", show_bookmarks_bar: true,
       native_window_frame: false, density: "comfortable",

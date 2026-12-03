@@ -391,7 +391,19 @@ function settingsFromFailureChoice(choice) {
   return { proxy_failover_enabled: true, proxy_kill_switch: true };
 }
 
+const KEY_KINDS = ["vless", "hysteria2"];
+let onboardingOverlay = null;
+
+// Finished or skipped in another tab: not asked here again.
+on("onboarding.completed", () => {
+  if (onboardingOverlay) {
+    onboardingOverlay.remove();
+    onboardingOverlay = null;
+  }
+});
+
 async function launchOnboarding() {
+  if (onboardingOverlay) return;
   let state;
   try {
     state = await call("onboarding.state");
@@ -400,47 +412,91 @@ async function launchOnboarding() {
     return;
   }
   const proxies = Array.isArray(state.proxies) ? state.proxies : [];
+  const keys = proxies.filter((p) => KEY_KINDS.includes(p.kind));
+  const plain = proxies.filter((p) => !KEY_KINDS.includes(p.kind));
+  // "Through a proxy" and "through a VPN" are two choices for a newcomer,
+  // even though both are a saved server to the browser.
+  const activeIsKey = keys.some((p) => p.id === state.proxy_active_id);
   let step = 0;
   const draft = {
     theme: state.theme || initialTheme || "system",
-    proxy_mode: state.proxy_mode === "fixed" && proxies.length === 0 ? "direct" : state.proxy_mode || "direct",
-    proxy_active_id: state.proxy_active_id || (proxies.length ? proxies[0].id : null),
-    failurePolicy: failureChoiceFromSettings(
-      state.proxy_kill_switch !== false,
-      state.proxy_failover_enabled !== false
-    ),
-    proxy_engine: state.proxy_engine === "always" ? "always" : "auto",
+    connection:
+      state.proxy_mode === "fixed" && proxies.some((p) => p.id === state.proxy_active_id)
+        ? activeIsKey
+          ? "vpn"
+          : "proxy"
+        : state.proxy_mode === "system"
+          ? "system"
+          : "direct",
+    proxy_active_id: state.proxy_active_id,
+    failurePolicy: failureChoiceFromSettings(state.proxy_kill_switch !== false, state.proxy_failover_enabled !== false),
+    connect_on_start: state.proxy_connect_on_start !== false,
     notify_proxy_issues: state.notify_proxy_issues !== false,
+    // With no server saved yet: the Proxy Manager opens afterwards, to add one.
+    open_manager: proxies.length === 0,
   };
+  const serversFor = (connection) => (connection === "vpn" ? keys : connection === "proxy" ? plain : []);
+  const pickServer = () => {
+    const list = serversFor(draft.connection);
+    if (list.length && !list.some((p) => p.id === draft.proxy_active_id)) draft.proxy_active_id = list[0].id;
+  };
+  pickServer();
 
-  const overlay = h("div.ob-overlay", { attrs: { role: "dialog", "aria-modal": "true" } });
+  const overlay = h("div.ob-overlay", { attrs: { role: "dialog", "aria-modal": "true", "aria-labelledby": "ob-title" } });
   const card = h("div.ob-card");
   overlay.appendChild(card);
+  onboardingOverlay = overlay;
+
+  // The keyboard stays in the wizard: Tab goes round its controls.
+  overlay.addEventListener("keydown", (event) => {
+    if (event.key !== "Tab") return;
+    const items = [...card.querySelectorAll('button:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex="0"]')].filter(
+      (node) => node.getClientRects().length > 0
+    );
+    if (items.length === 0) return;
+    const first = items[0];
+    const last = items[items.length - 1];
+    if (event.shiftKey && (document.activeElement === first || !card.contains(document.activeElement))) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && (document.activeElement === last || !card.contains(document.activeElement))) {
+      event.preventDefault();
+      first.focus();
+    }
+  });
 
   const finishWizard = async (applyChanges) => {
+    const fixed = draft.connection === "proxy" || draft.connection === "vpn";
     const body = applyChanges
       ? {
           completed: true,
           theme: draft.theme,
-          proxy_mode: draft.proxy_mode,
-          proxy_active_id: draft.proxy_mode === "fixed" ? draft.proxy_active_id : null,
+          proxy_mode: fixed ? "fixed" : draft.connection,
+          proxy_active_id: fixed ? draft.proxy_active_id : null,
           ...settingsFromFailureChoice(draft.failurePolicy),
-          proxy_engine: draft.proxy_engine,
+          proxy_connect_on_start: draft.connect_on_start,
           notify_proxy_issues: draft.notify_proxy_issues,
         }
       : { completed: true };
+    let result = null;
     try {
-      await call("onboarding.apply", body);
+      result = await call("onboarding.apply", body);
     } catch (error) {
       showError(error);
       return;
     }
     if (!applyChanges) applyUi({ theme: initialTheme });
-    if (queryParam("onboarding") === "1") {
-      history.replaceState(null, "", location.pathname + location.search.replace(/([?&])onboarding=1(&?)/, (_, p1, p2) => (p1 === "?" && p2 ? "?" : "")));
-    }
+    if (queryParam("onboarding") === "1") history.replaceState(null, "", location.pathname + location.search.replace(/[?&]onboarding=1/, "").replace(/^&/, "?"));
     overlay.remove();
-    input.focus();
+    onboardingOverlay = null;
+    if (applyChanges && result && result.restart) toast(t("onboarding.restart_needed"), "warn");
+    if (applyChanges && draft.open_manager) send("tabs.open", { url: "velocity://proxy", disposition: "foreground" });
+    else input.focus();
+  };
+
+  const go = (next) => {
+    step = next;
+    renderWizard();
   };
 
   const renderWizard = () => {
@@ -449,6 +505,7 @@ async function launchOnboarding() {
       h("span.ob-step-label", { text: t("onboarding.step_of", { step: step + 1, total: 4 }) }),
       h(
         "div.ob-dots",
+        { attrs: { "aria-hidden": "true" } },
         [0, 1, 2, 3].map((i) => h("span.ob-dot-step", { class: i <= step ? "active" : "" }))
       )
     );
@@ -460,18 +517,19 @@ async function launchOnboarding() {
       bodyNode = h(
         "div.ob-step",
         h("div.ob-brand", h("span.nt-mark", icon("zap")), h("span.ob-word", { text: "Velocity" })),
-        h("h1.ob-title", { text: t("onboarding.welcome.title") }),
+        h("h1.ob-title", { text: t("onboarding.welcome.title"), attrs: { id: "ob-title" } }),
         h("p.ob-sub", { text: t("onboarding.welcome.subtitle") }),
         h(
           "div.ob-features",
           h("div.ob-feature", icon("proxy"), h("strong", { text: t("onboarding.welcome.proxy_title") }), h("p", { text: t("onboarding.welcome.proxy_desc") })),
           h("div.ob-feature", icon("shield-check"), h("strong", { text: t("onboarding.welcome.vpn_title") }), h("p", { text: t("onboarding.welcome.vpn_desc") })),
           h("div.ob-feature", icon("filter"), h("strong", { text: t("onboarding.welcome.rules_title") }), h("p", { text: t("onboarding.welcome.rules_desc") }))
-        )
+        ),
+        h("p.ob-later", { text: t("onboarding.welcome.later") })
       );
       footerButtons = [
         h("button.btn.ghost", { type: "button", attrs: { "data-action": "ob-skip" }, text: t("onboarding.welcome.skip"), onclick: () => finishWizard(false) }),
-        h("button.btn.primary", { type: "button", attrs: { "data-action": "ob-start" }, text: t("onboarding.welcome.start"), onclick: () => { step = 1; renderWizard(); } }),
+        h("button.btn.primary", { type: "button", attrs: { "data-action": "ob-start" }, text: t("onboarding.welcome.start"), onclick: () => go(1) }),
       ];
     } else if (step === 1) {
       const themes = [
@@ -481,10 +539,11 @@ async function launchOnboarding() {
       ];
       bodyNode = h(
         "div.ob-step",
-        h("h1.ob-title", { text: t("onboarding.theme.title") }),
+        h("h1.ob-title", { text: t("onboarding.theme.title"), attrs: { id: "ob-title" } }),
         h("p.ob-sub", { text: t("onboarding.theme.subtitle") }),
         h(
           "div.ob-theme-grid",
+          { attrs: { role: "radiogroup", "aria-labelledby": "ob-title" } },
           themes.map(([mode, titleKey, descKey]) =>
             h(
               "button.ob-theme-card",
@@ -492,10 +551,14 @@ async function launchOnboarding() {
                 type: "button",
                 class: draft.theme === mode ? "selected" : "",
                 dataset: { themeOption: mode },
+                attrs: { role: "radio", "aria-checked": String(draft.theme === mode) },
                 onclick: () => {
                   draft.theme = mode;
+                  // Shown at once, on this page: what it will look like.
                   applyUi({ theme: mode });
                   renderWizard();
+                  const chosen = card.querySelector(`[data-theme-option="${mode}"]`);
+                  if (chosen) chosen.focus();
                 },
               },
               themePreviewBox(mode),
@@ -506,48 +569,67 @@ async function launchOnboarding() {
         )
       );
       footerButtons = [
-        h("button.btn.ghost", { type: "button", text: t("onboarding.back"), onclick: () => { step = 0; renderWizard(); } }),
-        h("button.btn.primary", { type: "button", attrs: { "data-action": "ob-next" }, text: t("onboarding.next"), onclick: () => { step = 2; renderWizard(); } }),
+        h("button.btn.ghost", { type: "button", text: t("onboarding.back"), onclick: () => go(0) }),
+        h("button.btn.primary", { type: "button", attrs: { "data-action": "ob-next" }, text: t("onboarding.next"), onclick: () => go(2) }),
       ];
     } else if (step === 2) {
-      const modeOptions = [
+      // Only what this version can do: a proxy or a VPN is offered once
+      // one is saved; until then, the Proxy Manager is a click away.
+      const connections = [
         ["direct", t("onboarding.conn.mode.direct")],
         ["system", t("onboarding.conn.mode.system")],
       ];
-      if (proxies.length > 0) modeOptions.push(["fixed", t("onboarding.conn.mode.fixed")]);
-      const proxyPicker =
-        draft.proxy_mode === "fixed" && proxies.length > 0
-          ? h(
-              "label.field",
-              h("span.field-label", { text: t("onboarding.conn.active_proxy") }),
-              select(
-                proxies.map((p) => [p.id, `${p.name} (${String(p.kind || "").toUpperCase()})`]),
-                draft.proxy_active_id || proxies[0].id,
-                (val) => {
-                  draft.proxy_active_id = Number(val);
-                }
-              )
-            )
-          : null;
+      if (plain.length) connections.push(["proxy", t("onboarding.conn.mode.proxy")]);
+      if (keys.length) connections.push(["vpn", t("onboarding.conn.mode.vpn")]);
+      const servers = serversFor(draft.connection);
+      const fixed = draft.connection === "proxy" || draft.connection === "vpn";
       bodyNode = h(
         "div.ob-step",
-        h("h1.ob-title", { text: t("onboarding.conn.title") }),
+        h("h1.ob-title", { text: t("onboarding.conn.title"), attrs: { id: "ob-title" } }),
         h("p.ob-sub", { text: t("onboarding.conn.subtitle") }),
         h(
           "div.form.ob-form",
           h(
             "label.field",
             h("span.field-label", { text: t("onboarding.conn.default_mode") }),
-            select(modeOptions, draft.proxy_mode, (val) => {
-              draft.proxy_mode = val;
-              if (val === "fixed" && !draft.proxy_active_id && proxies.length > 0) {
-                draft.proxy_active_id = proxies[0].id;
-              }
+            select(connections, draft.connection, (value) => {
+              draft.connection = value;
+              pickServer();
               renderWizard();
-            })
+            }),
+            h("div.hint", { text: t(`onboarding.conn.mode_hint.${draft.connection}`) })
           ),
-          proxyPicker,
-          proxies.length === 0 ? notice("info", t("onboarding.conn.no_proxies_hint")) : null,
+          fixed && servers.length
+            ? h(
+                "label.field",
+                h("span.field-label", { text: t(draft.connection === "vpn" ? "onboarding.conn.active_vpn" : "onboarding.conn.active_proxy") }),
+                select(
+                  servers.map((p) => [p.id, `${p.name} (${KEY_KINDS.includes(p.kind) ? "VPN" : String(p.kind || "").toUpperCase()})`]),
+                  draft.proxy_active_id,
+                  (value) => {
+                    draft.proxy_active_id = Number(value);
+                  }
+                )
+              )
+            : null,
+          proxies.length === 0
+            ? h(
+                "div.ob-empty",
+                notice("info", t("onboarding.conn.no_proxies_hint")),
+                h(
+                  "label.check-row",
+                  h("input.check", {
+                    type: "checkbox",
+                    checked: draft.open_manager,
+                    attrs: { "data-field": "open-manager" },
+                    onchange: (event) => {
+                      draft.open_manager = event.target.checked;
+                    },
+                  }),
+                  h("span", { text: t("onboarding.conn.open_manager") })
+                )
+              )
+            : null,
           h(
             "label.field",
             h("span.field-label", { text: t("onboarding.conn.failure") }),
@@ -558,21 +640,23 @@ async function launchOnboarding() {
                 ["direct", t("onboarding.conn.failure.direct")],
               ],
               draft.failurePolicy,
-              (val) => {
-                draft.failurePolicy = val;
+              (value) => {
+                draft.failurePolicy = value;
+                renderWizard();
               }
-            )
+            ),
+            h("div.hint", { text: t(`onboarding.conn.failure_hint.${draft.failurePolicy}`) })
           ),
           h(
             "div.ob-toggle-row",
-            h("span", { text: t("onboarding.conn.startup_ready") }),
-            toggle(draft.proxy_engine === "always", (checked) => {
-              draft.proxy_engine = checked ? "always" : "auto";
+            h("span", h("span", { text: t("onboarding.conn.connect_on_start") }), h("span.ob-toggle-hint", { text: t("onboarding.conn.connect_on_start_hint") })),
+            toggle(draft.connect_on_start, (checked) => {
+              draft.connect_on_start = checked;
             })
           ),
           h(
             "div.ob-toggle-row",
-            h("span", { text: t("onboarding.conn.notify") }),
+            h("span", h("span", { text: t("onboarding.conn.notify") }), h("span.ob-toggle-hint", { text: t("onboarding.conn.notify_hint") })),
             toggle(draft.notify_proxy_issues, (checked) => {
               draft.notify_proxy_issues = checked;
             })
@@ -580,42 +664,43 @@ async function launchOnboarding() {
         )
       );
       footerButtons = [
-        h("button.btn.ghost", { type: "button", text: t("onboarding.back"), onclick: () => { step = 1; renderWizard(); } }),
-        h("button.btn.primary", { type: "button", attrs: { "data-action": "ob-next" }, text: t("onboarding.next"), onclick: () => { step = 3; renderWizard(); } }),
+        h("button.btn.ghost", { type: "button", text: t("onboarding.back"), onclick: () => go(1) }),
+        h("button.btn.primary", { type: "button", attrs: { "data-action": "ob-next" }, text: t("onboarding.next"), onclick: () => go(3) }),
       ];
     } else {
-      const selectedProxy = proxies.find((p) => p.id === draft.proxy_active_id);
-      const modeSummary =
-        draft.proxy_mode === "fixed" && selectedProxy
-          ? `${t("onboarding.conn.mode.fixed")}: ${selectedProxy.name}`
-          : t(`onboarding.conn.mode.${draft.proxy_mode}`);
+      const fixed = draft.connection === "proxy" || draft.connection === "vpn";
+      const server = proxies.find((p) => p.id === draft.proxy_active_id);
+      const connection = t(`onboarding.conn.mode.${draft.connection}`) + (fixed && server ? `: ${server.name}` : "");
       const summaryRows = [
         [t("onboarding.done.theme"), t(`onboarding.theme.${draft.theme}`)],
-        [t("onboarding.done.connection"), modeSummary],
+        [t("onboarding.done.connection"), connection],
         [t("onboarding.done.failure"), t(`onboarding.conn.failure.${draft.failurePolicy}`)],
-        [t("onboarding.done.startup"), t(draft.proxy_engine === "always" ? "onboarding.done.startup_always" : "onboarding.done.startup_auto")],
+        [t("onboarding.done.connect_on_start"), t(draft.connect_on_start ? "onboarding.done.yes" : "onboarding.done.no")],
         [t("onboarding.done.notify"), t(draft.notify_proxy_issues ? "onboarding.done.yes" : "onboarding.done.no")],
       ];
       bodyNode = h(
         "div.ob-step",
-        h("h1.ob-title", { text: t("onboarding.done.title") }),
+        h("h1.ob-title", { text: t("onboarding.done.title"), attrs: { id: "ob-title" } }),
         h("p.ob-sub", { text: t("onboarding.done.subtitle") }),
         h(
           "div.ob-summary",
           summaryRows.map(([k, v]) => h("div.ob-summary-row", h("span.ob-sum-k", { text: k }), h("strong.ob-sum-v", { text: v })))
-        )
+        ),
+        draft.open_manager ? h("p.ob-later", { text: t("onboarding.done.manager_next") }) : null
       );
       footerButtons = [
-        h("button.btn.ghost", { type: "button", text: t("onboarding.back"), onclick: () => { step = 2; renderWizard(); } }),
+        h("button.btn.ghost", { type: "button", text: t("onboarding.back"), onclick: () => go(2) }),
         h("button.btn.primary", { type: "button", attrs: { "data-action": "ob-finish" }, text: t("onboarding.done.finish"), onclick: () => finishWizard(true) }),
       ];
     }
 
     mount(card, progress, bodyNode, h("div.ob-footer", footerButtons));
+    const primary = card.querySelector(".ob-footer .btn.primary");
+    if (primary && !card.contains(document.activeElement)) primary.focus();
   };
 
-  renderWizard();
   document.body.appendChild(overlay);
+  renderWizard();
 }
 
 mount(

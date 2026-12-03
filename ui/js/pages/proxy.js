@@ -2490,7 +2490,12 @@ function safetyView() {
           t("pm.safe.kill.desc"),
           toggle(state.kill_switch, (value) => setSetting("proxy_kill_switch", value))
         ),
-        row(t("pm.safe.lan"), t("pm.safe.lan.desc"), toggle(state.bypass_lan, (value) => setSetting("proxy_bypass_lan", value)))
+        row(t("pm.safe.lan"), t("pm.safe.lan.desc"), toggle(state.bypass_lan, (value) => setSetting("proxy_bypass_lan", value))),
+        row(
+          t("pm.safe.connect_on_start"),
+          t("pm.safe.connect_on_start.desc"),
+          toggle(state.connect_on_start !== false, (value) => setSetting("proxy_connect_on_start", value))
+        )
       ),
       state.kill_switch ? null : notice("warn", t("pm.safe.kill.off_warning"))
     ),

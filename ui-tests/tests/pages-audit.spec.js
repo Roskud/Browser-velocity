@@ -155,25 +155,107 @@ test("new tab: shortcuts are reordered by dragging or Alt+arrows, and follow cha
 
 test("new tab: onboarding wizard runs on first launch and saves basic settings", async ({ page }) => {
   const errors = await open(page, "newtab", {
-    overrides: {
-      "page.init": { ...defaults["page.init"], onboarding_completed: false },
-    },
+    overrides: { "page.init": { ...defaults["page.init"], onboarding_completed: false } },
   });
   const overlay = page.locator(".ob-overlay");
   await expect(overlay).toBeVisible();
+  await expect(overlay).toHaveAttribute("aria-labelledby", "ob-title");
+  await expect(overlay.locator("#ob-title")).toHaveText("Welcome to Velocity");
+  await expect(overlay).toContainText("come back later");
   await overlay.locator('[data-action="ob-start"]').click();
+  // Every theme with a preview; choosing one shows it at once.
+  await expect(overlay.locator(".ob-theme-card .ob-preview")).toHaveCount(3);
   await overlay.locator('[data-theme-option="light"]').click();
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+  await expect(overlay.locator('[data-theme-option="light"]')).toHaveAttribute("aria-checked", "true");
   await overlay.locator('[data-action="ob-next"]').click();
+  // A proxy and a VPN are separate choices; only those that exist.
+  const connection = overlay.locator("label.field").filter({ has: page.locator(".field-label", { hasText: /^Default connection$/ }) }).locator("select");
+  await expect(connection.locator("option")).toHaveText(["Direct (no proxy)", "Windows system proxy", "Through a proxy", "Through a VPN"]);
+  await connection.selectOption("vpn");
+  const server = overlay.locator("label.field").filter({ has: page.locator(".field-label", { hasText: /^VPN key$/ }) });
+  await expect(server.locator("select")).toHaveValue("12");
+  await overlay.locator(".ob-toggle-row", { hasText: "Connect automatically" }).locator(".switch").click();
   await overlay.locator('[data-action="ob-next"]').click();
+  await expect(overlay.locator(".ob-summary")).toContainText("Through a VPN: Germany");
+  await expect(overlay.locator(".ob-summary")).toContainText("Connect at start");
   await overlay.locator('[data-action="ob-finish"]').click();
   await expect(overlay).toHaveCount(0);
-  expect(await last(page, "onboarding.apply")).toMatchObject({
+  expect(await last(page, "onboarding.apply")).toEqual({
     completed: true,
     theme: "light",
-    proxy_mode: "direct",
+    proxy_mode: "fixed",
+    proxy_active_id: 12,
+    proxy_failover_enabled: true,
+    proxy_kill_switch: true,
+    proxy_connect_on_start: false,
     notify_proxy_issues: true,
   });
+  // A server was there: the Proxy Manager is not opened.
+  expect(await count(page, "tabs.open")).toBe(0);
+
+  // Done: the next start does not ask again.
+  await open(page, "newtab");
+  await expect(page.locator(".nt-search-box")).toBeVisible();
+  await expect(page.locator(".ob-overlay")).toHaveCount(0);
+  expect(await count(page, "onboarding.state")).toBe(0);
   expect(errors).toEqual([]);
+});
+
+test("new tab: with no server saved, the wizard offers what works now and opens the Proxy Manager after", async ({ page }) => {
+  await open(page, "newtab", {
+    overrides: {
+      "page.init": { ...defaults["page.init"], onboarding_completed: false },
+      "onboarding.state": { ...defaults["onboarding.state"], proxies: [] },
+    },
+  });
+  const overlay = page.locator(".ob-overlay");
+  await overlay.locator('[data-action="ob-start"]').click();
+  await overlay.locator('[data-action="ob-next"]').click();
+  const connection = overlay.locator("label.field").filter({ has: page.locator(".field-label", { hasText: /^Default connection$/ }) }).locator("select");
+  await expect(connection.locator("option")).toHaveText(["Direct (no proxy)", "Windows system proxy"]);
+  await expect(overlay.locator('[data-field="open-manager"]')).toBeChecked();
+  await overlay.locator('[data-action="ob-next"]').click();
+  await expect(overlay).toContainText("The Proxy Manager opens next");
+  await overlay.locator('[data-action="ob-finish"]').click();
+  await expect.poll(() => count(page, "tabs.open")).toBe(1);
+  expect(await last(page, "tabs.open")).toEqual({ url: "velocity://proxy", disposition: "foreground" });
+  expect(await last(page, "onboarding.apply")).toMatchObject({ completed: true, proxy_mode: "direct", proxy_active_id: null });
+});
+
+test("new tab: skipping the wizard keeps the theme, and finishing in another tab closes it here", async ({ page }) => {
+  await open(page, "newtab", {
+    overrides: { "page.init": { ...defaults["page.init"], onboarding_completed: false } },
+  });
+  const overlay = page.locator(".ob-overlay");
+  await overlay.locator('[data-action="ob-start"]').click();
+  await overlay.locator('[data-theme-option="light"]').click();
+  await overlay.getByRole("button", { name: "Back" }).click();
+  await overlay.locator('[data-action="ob-skip"]').click();
+  await expect(overlay).toHaveCount(0);
+  // Only "done" is saved; the theme tried on is put back.
+  expect(await last(page, "onboarding.apply")).toEqual({ completed: true });
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+
+  await open(page, "newtab", {
+    overrides: { "page.init": { ...defaults["page.init"], onboarding_completed: false } },
+  });
+  await expect(page.locator(".ob-overlay")).toBeVisible();
+  // The focus stays in the wizard.
+  await page.keyboard.press("Tab");
+  await page.keyboard.press("Tab");
+  await page.keyboard.press("Tab");
+  expect(await page.evaluate(() => !!document.activeElement.closest(".ob-card"))).toBe(true);
+  await page.evaluate(() => window.__mock.emit("onboarding.completed", {}));
+  await expect(page.locator(".ob-overlay")).toHaveCount(0);
+});
+
+test("new tab: the wizard can be opened again from Settings", async ({ page }) => {
+  await open(page, "newtab", { query: { onboarding: "1" } });
+  await expect(page.locator(".ob-overlay")).toBeVisible();
+  await page.locator('[data-action="ob-skip"]').click();
+  await expect(page.locator(".ob-overlay")).toHaveCount(0);
+  expect(page.url()).not.toContain("onboarding=1");
 });
 
 test("new tab: a suggestion that switches tabs says so, and a search names its engine", async ({ page }) => {

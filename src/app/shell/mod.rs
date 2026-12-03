@@ -654,6 +654,15 @@ impl App {
     }
 
     fn on_settings_changed(&mut self, keys: &[String]) {
+        // The first-run setup was finished (or skipped) in one tab: the
+        // others that show it close it too.
+        if keys.iter().any(|k| k == "onboarding_completed")
+            && self.core.settings.onboarding_completed
+        {
+            for win in self.windows.values() {
+                win.broadcast_page_event("onboarding.completed", &json!({}));
+            }
+        }
         let appearance = keys.iter().any(|k| {
             matches!(
                 k.as_str(),
@@ -964,7 +973,9 @@ impl App {
                     }
                 }
                 ProxyEvent::Down { name, direct } => {
-                    if !self.core.settings.notify_proxy_issues {
+                    // Notices about a proxy that stopped can be turned off;
+                    // that traffic now goes out directly is said always.
+                    if !self.core.settings.notify_proxy_issues && !*direct {
                         continue;
                     }
                     // The two outcomes must never be confused: either
@@ -1841,7 +1852,13 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
     crate::migration::remove_leftover_copies(profile_paths.dir());
     let extensions_root = crate::extensions::store::root_of(profile_paths.dir());
     let startup = db.call(move |conn| {
-        let settings = Settings::load(conn)?;
+        let mut settings = Settings::load(conn)?;
+        // "Connect at start" off: this run starts without the proxy or VPN.
+        if settings.start_disconnected_if_asked() {
+            settings
+                .save_key(conn, "proxy_mode")
+                .map_err(|err| crate::storage::Error::Invalid(err.to_string()))?;
+        }
         let last_session = session::rotate_at_startup(conn)?;
         downloads::mark_stale_interrupted(conn)?;
         // Private windows do not outlive a run; neither does the record of

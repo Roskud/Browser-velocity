@@ -465,6 +465,7 @@ pub fn handle(
                 "proxy_failover_enabled": core.settings.proxy_failover.enabled,
                 "proxy_engine": core.settings.proxy_engine,
                 "notify_proxy_issues": core.settings.notify_proxy_issues,
+                "proxy_connect_on_start": core.settings.proxy_connect_on_start,
                 "proxies": proxies,
             })))
         }
@@ -480,6 +481,7 @@ pub fn handle(
                 proxy_failover_enabled: Option<bool>,
                 proxy_engine: Option<Value>,
                 notify_proxy_issues: Option<bool>,
+                proxy_connect_on_start: Option<bool>,
             }
             let body: OnboardingApply = parse!(raw);
             let mut pairs: Vec<(&'static str, Value)> = Vec::new();
@@ -505,6 +507,9 @@ pub fn handle(
             }
             if let Some(notify) = body.notify_proxy_issues {
                 pairs.push(("notify_proxy_issues", json!(notify)));
+            }
+            if let Some(connect) = body.proxy_connect_on_start {
+                pairs.push(("proxy_connect_on_start", json!(connect)));
             }
             if let Some(done_flag) = body.completed {
                 pairs.push(("onboarding_completed", json!(done_flag)));

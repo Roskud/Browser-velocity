@@ -458,6 +458,32 @@ html[data-theme="light"] .nt-site-icon.lettered .favicon.letter {
   background: var(--bg-2);
   color: var(--text-1);
 }
+.ob-toggle-row > span {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.ob-toggle-hint {
+  color: var(--text-3);
+  font-size: var(--font-size-xs);
+  line-height: 1.4;
+}
+.ob-later {
+  margin: 14px 0 0;
+  color: var(--text-3);
+  font-size: var(--font-size-s);
+}
+.ob-empty {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.ob-form .hint {
+  margin-top: 4px;
+  color: var(--text-3);
+  font-size: var(--font-size-xs);
+  line-height: 1.4;
+}
 .ob-summary {
   display: flex;
   flex-direction: column;

@@ -295,8 +295,14 @@ pub struct Settings {
     #[serde(default)]
     pub onboarding_completed: bool,
     /// Show notifications when a selected proxy or VPN stops responding.
+    /// (That traffic went out directly instead is said whatever this is.)
     #[serde(default = "yes")]
     pub notify_proxy_issues: bool,
+    /// Connect through the chosen proxy or VPN as soon as the browser
+    /// starts. Off: every start is without it (the mode is "direct"); the
+    /// one chosen stays chosen, to be switched on with one click.
+    #[serde(default = "yes")]
+    pub proxy_connect_on_start: bool,
 }
 
 fn yes() -> bool {
@@ -387,6 +393,7 @@ impl Default for Settings {
 
             onboarding_completed: false,
             notify_proxy_issues: true,
+            proxy_connect_on_start: true,
         }
     }
 }
@@ -412,6 +419,18 @@ impl Settings {
     }
 
     /// Every setting key, in declaration order.
+    /// At start, with "connect at start" off: the browser starts without its
+    /// proxy or VPN. Returns whether the mode changed (to be saved).
+    pub fn start_disconnected_if_asked(&mut self) -> bool {
+        if self.proxy_connect_on_start
+            || !matches!(self.proxy_mode, ProxyMode::Fixed | ProxyMode::Rotation)
+        {
+            return false;
+        }
+        self.proxy_mode = ProxyMode::Direct;
+        true
+    }
+
     pub fn keys() -> Vec<String> {
         Settings::default().to_map().keys().cloned().collect()
     }
@@ -666,6 +685,31 @@ fn is_allowed_page_url(value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_browser_that_does_not_connect_at_start_starts_direct() {
+        let mut settings = Settings {
+            proxy_mode: ProxyMode::Fixed,
+            proxy_active_id: Some(7),
+            ..Settings::default()
+        };
+        // On by default: what was chosen is used at once.
+        assert!(settings.proxy_connect_on_start);
+        assert!(!settings.start_disconnected_if_asked());
+        assert_eq!(settings.proxy_mode, ProxyMode::Fixed);
+        settings.proxy_connect_on_start = false;
+        assert!(settings.start_disconnected_if_asked());
+        assert_eq!(settings.proxy_mode, ProxyMode::Direct);
+        // The proxy stays chosen, a click away.
+        assert_eq!(settings.proxy_active_id, Some(7));
+        // Nothing to change for the modes the engine handles itself.
+        settings.proxy_mode = ProxyMode::System;
+        assert!(!settings.start_disconnected_if_asked());
+        assert_eq!(settings.proxy_mode, ProxyMode::System);
+        // A setting written before this existed reads as on.
+        let old: Settings = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(old.proxy_connect_on_start);
+    }
     use super::*;
     use crate::storage::{open_memory_connection, PROFILE_SCHEMA};
     use serde_json::json;

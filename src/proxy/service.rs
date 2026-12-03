@@ -1521,6 +1521,7 @@ impl ProxyService {
             "active_id": settings.proxy_active_id,
             "current_id": status.current,
             "kill_switch": settings.proxy_kill_switch,
+            "connect_on_start": settings.proxy_connect_on_start,
             "engine": settings.proxy_engine,
             "bypass_lan": settings.proxy_bypass_lan,
             "pac_url": settings.proxy_pac_url,

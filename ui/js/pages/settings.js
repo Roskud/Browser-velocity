@@ -2478,7 +2478,11 @@ const views = {
       // The proxy manager, the browser's own way to choose the route.
       section(
         t("set.network"),
-        h("div.group", linkRow(t("page.proxy"), t("set.find.proxy"), "velocity://proxy", t("set.find.proxy.keywords")))
+        h(
+          "div.group",
+          linkRow(t("page.proxy"), t("set.find.proxy"), "velocity://proxy", t("set.find.proxy.keywords")),
+          row(t("set.notify_proxy_issues"), t("set.notify_proxy_issues.desc"), bool("notify_proxy_issues"))
+        )
       ),
       section(
         t("set.forms"),
