@@ -187,16 +187,28 @@ html[data-animations="on"][data-page-motion="on"] .nt-site:hover {
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 46px;
-  height: 46px;
-  border-radius: calc(14px * var(--round));
+  width: 52px;
+  height: 52px;
+  border-radius: 50%;
   background: var(--bg-2);
   border: 1px solid var(--line);
+  transition: border-color var(--fast), background var(--fast);
+}
+.nt-site-icon.add {
+  border-style: dashed;
+  border-color: var(--line-strong);
+  background: transparent;
+  color: var(--text-2);
+}
+.nt-site-add:hover .nt-site-icon.add {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-soft);
 }
 .nt-site-icon .favicon {
   width: 24px;
   height: 24px;
-  border-radius: calc(6px * var(--round));
+  border-radius: 50%;
 }
 .nt-site-icon .favicon.letter {
   background: transparent;
@@ -210,36 +222,245 @@ html[data-animations="on"][data-page-motion="on"] .nt-site:hover {
   white-space: nowrap;
   font-size: var(--font-size-s);
 }
-.nt-site-remove {
-  position: absolute;
-  top: 6px;
-  right: 6px;
+.nt-tile-menu {
+  position: fixed;
+  z-index: 40;
+  min-width: 200px;
+}
+
+/* ---- Onboarding wizard -------------------------------------------------- */
+.ob-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
   display: flex;
   align-items: center;
   justify-content: center;
+  padding: 24px;
+  background: color-mix(in srgb, var(--bg-0) 86%, transparent);
+  backdrop-filter: blur(18px);
+}
+.ob-card {
+  width: min(640px, 100%);
+  max-height: calc(100vh - 48px);
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
+  padding: 28px 30px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-l);
+  background: var(--bg-1);
+  box-shadow: var(--shadow-2);
+}
+.ob-progress {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.ob-step-label {
+  font-size: var(--font-size-xs);
+  color: var(--text-3);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+.ob-dots {
+  display: flex;
+  gap: 6px;
+}
+.ob-dot-step {
+  width: 22px;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--bg-3);
+}
+.ob-dot-step.active {
+  background: var(--accent);
+}
+.ob-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+.ob-word {
+  font-size: calc(22px + var(--font-delta));
+  font-weight: 650;
+  color: var(--text-1);
+}
+.ob-title {
+  margin: 0 0 6px;
+  font-size: calc(22px + var(--font-delta));
+  color: var(--text-1);
+}
+.ob-sub {
+  margin: 0 0 18px;
+  color: var(--text-2);
+  line-height: 1.5;
+}
+.ob-features {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 12px;
+}
+.ob-feature {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-m);
+  background: var(--bg-2);
+}
+.ob-feature .icon {
   width: 20px;
   height: 20px;
-  padding: 0;
-  border: 0;
-  border-radius: 50%;
-  background: var(--bg-3);
-  color: var(--text-2);
-  opacity: 0;
-  transition: opacity var(--fast);
+  color: var(--accent);
 }
-.nt-site-remove .icon {
-  width: 11px;
-  height: 11px;
-}
-/* Shown on hover, and to the keyboard: Tab from a tile lands on it, and a
- * button nobody can see must not be the one Enter presses. */
-.nt-site:hover .nt-site-remove,
-.nt-site:focus-within .nt-site-remove {
-  opacity: 1;
-}
-.nt-site-remove:hover {
-  background: var(--bg-4);
+.ob-feature strong {
   color: var(--text-1);
+  font-size: var(--font-size-s);
+}
+.ob-feature p {
+  margin: 0;
+  color: var(--text-2);
+  font-size: var(--font-size-xs);
+  line-height: 1.45;
+}
+.ob-theme-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 12px;
+}
+.ob-theme-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 12px;
+  border: 2px solid var(--line);
+  border-radius: var(--radius-m);
+  background: var(--bg-2);
+  color: var(--text-1);
+  text-align: left;
+  cursor: pointer;
+}
+.ob-theme-card.selected {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+.ob-theme-desc {
+  color: var(--text-2);
+  font-size: var(--font-size-xs);
+  line-height: 1.35;
+}
+.ob-preview {
+  width: 100%;
+  height: 68px;
+  border-radius: var(--radius-s);
+  overflow: hidden;
+  border: 1px solid rgba(128, 128, 128, 0.25);
+  display: flex;
+  flex-direction: column;
+}
+.ob-preview.theme-dark {
+  background: #14161c;
+}
+.ob-preview.theme-light {
+  background: #f5f7fb;
+}
+.ob-preview.theme-system {
+  background: linear-gradient(135deg, #14161c 50%, #f5f7fb 50%);
+}
+.ob-preview-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  background: rgba(128, 128, 128, 0.14);
+}
+.ob-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+.ob-pill {
+  flex: 1;
+  height: 7px;
+  border-radius: 999px;
+  background: rgba(128, 128, 128, 0.3);
+}
+.ob-preview-body {
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.ob-preview-card {
+  width: 55%;
+  height: 14px;
+  border-radius: 4px;
+  background: rgba(128, 128, 128, 0.24);
+}
+.ob-preview-line {
+  width: 80%;
+  height: 7px;
+  border-radius: 4px;
+  background: rgba(128, 128, 128, 0.16);
+}
+.ob-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.ob-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-m);
+  background: var(--bg-2);
+  color: var(--text-1);
+}
+.ob-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-m);
+  background: var(--bg-2);
+}
+.ob-summary-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 4px 0;
+}
+.ob-sum-k {
+  color: var(--text-2);
+  font-size: var(--font-size-s);
+}
+.ob-sum-v {
+  color: var(--text-1);
+  text-align: right;
+}
+.ob-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+}
+@media (max-width: 620px) {
+  .ob-features,
+  .ob-theme-grid {
+    grid-template-columns: 1fr;
+  }
 }
 
 

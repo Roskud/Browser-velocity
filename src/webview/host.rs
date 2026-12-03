@@ -585,7 +585,7 @@ pub fn create_ui_view(
             use wry::WebViewBuilderExtWindows;
             builder
                 .with_browser_accelerator_keys(false)
-                .with_default_context_menus(false)
+                .with_default_context_menus(true)
                 .with_theme(engine_theme(spec.appearance.theme))
         };
         builder
@@ -1168,8 +1168,12 @@ pub struct StoredCookie {
     pub value: String,
     /// With a leading dot for a cookie of the domain and its subdomains.
     pub domain: String,
+    pub path: String,
+    pub expires_unix_s: Option<i64>,
+    pub is_session: bool,
     pub secure: bool,
     pub http_only: bool,
+    pub same_site: crate::migration::SameSite,
 }
 
 /// A WebView showing a tab.

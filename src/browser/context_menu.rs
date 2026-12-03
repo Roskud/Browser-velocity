@@ -15,10 +15,16 @@
 pub enum ContextAction {
     /// Open the address in a new tab next to the current one.
     OpenInNewTab(String),
+    /// Open the address in the current tab.
+    OpenLink(String),
+    /// Open the address in a new normal window.
+    OpenInNewWindow(String),
     /// Open the address in a new private window.
     OpenInPrivateWindow(String),
     /// Open the address in a new tab bound to this proxy.
     OpenThroughProxy { url: String, proxy: i64 },
+    /// Copy plain text (such as a link's visible label) via the popup UI.
+    CopyText(String),
     /// Search the web for this text with the configured engine.
     Search(String),
 }
@@ -27,6 +33,8 @@ pub enum ContextAction {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ContextTarget {
     pub link_url: Option<String>,
+    /// Visible label of the clicked link, when present.
+    pub link_text: Option<String>,
     /// Address of the image (or other media) under the pointer.
     pub source_url: Option<String>,
     pub is_image: bool,
@@ -103,8 +111,11 @@ fn single_line(text: &str) -> String {
 /// engine's, which arrive already translated - see `MenuEntry::label`).
 mod label_key {
     pub const NEW_TAB: &str = "page_menu.new_tab";
+    pub const OPEN_LINK: &str = "page_menu.open_link";
+    pub const NEW_WINDOW: &str = "page_menu.new_window";
     pub const PRIVATE_WINDOW: &str = "page_menu.private_window";
     pub const THROUGH_PROXY: &str = "page_menu.through_proxy";
+    pub const COPY_LINK_TEXT: &str = "page_menu.copy_link_text";
     pub const IMAGE_NEW_TAB: &str = "page_menu.image_new_tab";
     pub const SEARCH: &str = "page_menu.search";
 }
@@ -126,6 +137,14 @@ pub fn entries(target: &ContextTarget, config: &MenuConfig) -> Vec<MenuEntry> {
         out.push(entry(
             label_key::NEW_TAB,
             ContextAction::OpenInNewTab(url.into()),
+        ));
+        out.push(entry(
+            label_key::OPEN_LINK,
+            ContextAction::OpenLink(url.into()),
+        ));
+        out.push(entry(
+            label_key::NEW_WINDOW,
+            ContextAction::OpenInNewWindow(url.into()),
         ));
         if config.private_window {
             out.push(entry(
@@ -154,6 +173,15 @@ pub fn entries(target: &ContextTarget, config: &MenuConfig) -> Vec<MenuEntry> {
                 action: None,
                 children: proxies,
             });
+        }
+        if let Some(link_text) = target.link_text.as_deref() {
+            let clean = single_line(link_text);
+            if !clean.is_empty() {
+                out.push(entry(
+                    label_key::COPY_LINK_TEXT,
+                    ContextAction::CopyText(clean.chars().take(MAX_QUERY_CHARS).collect()),
+                ));
+            }
         }
     }
     if target.is_image {
@@ -208,6 +236,9 @@ pub struct MenuRow {
     pub id: Option<i32>,
     /// ...the index of one of the browser's own actions.
     pub custom: Option<usize>,
+    /// Text to place onto the clipboard when chosen.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub copy_text: Option<String>,
 }
 
 impl MenuRow {
@@ -222,6 +253,7 @@ impl MenuRow {
             checked: None,
             id: None,
             custom: None,
+            copy_text: None,
         }
     }
 
@@ -297,8 +329,11 @@ pub fn strip_mnemonic(label: &str) -> String {
 fn action_icon(action: &ContextAction) -> &'static str {
     match action {
         ContextAction::OpenInNewTab(_) => "tab",
+        ContextAction::OpenLink(_) => "external",
+        ContextAction::OpenInNewWindow(_) => "window",
         ContextAction::OpenInPrivateWindow(_) => "private",
         ContextAction::OpenThroughProxy { .. } => "proxy",
+        ContextAction::CopyText(_) => "copy",
         ContextAction::Search(_) => "search",
     }
 }
@@ -311,6 +346,10 @@ pub fn build(target: &ContextTarget, config: &MenuConfig, engine: &[ContextMenuI
                       label: String,
                       label_params: Option<LabelParams>,
                       action: ContextAction| {
+        let copy_text = match &action {
+            ContextAction::CopyText(text) => Some(text.clone()),
+            _ => None,
+        };
         menu.rows.push(MenuRow {
             kind: "item",
             label,
@@ -321,6 +360,7 @@ pub fn build(target: &ContextTarget, config: &MenuConfig, engine: &[ContextMenuI
             checked: None,
             id: None,
             custom: Some(menu.actions.len()),
+            copy_text,
         });
         menu.actions.push(action);
     };
@@ -358,6 +398,7 @@ pub fn build(target: &ContextTarget, config: &MenuConfig, engine: &[ContextMenuI
                     checked: (item.kind != "command").then_some(item.checked),
                     id: Some(item.id),
                     custom: None,
+                    copy_text: None,
                 });
             }
             // Submenus and hidden entries are left out.
@@ -418,6 +459,8 @@ mod tests {
             shape,
             [
                 label_key::NEW_TAB.to_string(),
+                label_key::OPEN_LINK.to_string(),
+                label_key::NEW_WINDOW.to_string(),
                 label_key::PRIVATE_WINDOW.to_string(),
                 format!("[{}]", label_key::THROUGH_PROXY),
                 "Frankfurt 1".to_string(),
@@ -430,11 +473,11 @@ mod tests {
             ]
         );
         // The browser's rows refer to actions, the engine's to command ids.
-        assert_eq!(menu.actions.len(), 4);
+        assert_eq!(menu.actions.len(), 6);
         assert_eq!(menu.rows[0].custom, Some(0));
-        assert_eq!(menu.rows[4].custom, Some(3));
+        assert_eq!(menu.rows[6].custom, Some(5));
         assert_eq!(
-            menu.actions[3],
+            menu.actions[5],
             ContextAction::OpenThroughProxy {
                 url: "https://example.com/".into(),
                 proxy: 8
@@ -539,6 +582,7 @@ mod tests {
     fn a_link_can_be_opened_in_a_tab_a_private_window_or_through_a_proxy() {
         let target = ContextTarget {
             link_url: Some("https://example.com/a?b=1".into()),
+            link_text: Some("  Click   here  ".into()),
             ..ContextTarget::default()
         };
         let menu = entries(&target, &config());
@@ -546,8 +590,11 @@ mod tests {
             labels_of(&menu),
             [
                 label_key::NEW_TAB,
+                label_key::OPEN_LINK,
+                label_key::NEW_WINDOW,
                 label_key::PRIVATE_WINDOW,
-                label_key::THROUGH_PROXY
+                label_key::THROUGH_PROXY,
+                label_key::COPY_LINK_TEXT,
             ]
         );
         assert_eq!(
@@ -558,19 +605,33 @@ mod tests {
         );
         assert_eq!(
             menu[1].action,
+            Some(ContextAction::OpenLink("https://example.com/a?b=1".into()))
+        );
+        assert_eq!(
+            menu[2].action,
+            Some(ContextAction::OpenInNewWindow(
+                "https://example.com/a?b=1".into()
+            ))
+        );
+        assert_eq!(
+            menu[3].action,
             Some(ContextAction::OpenInPrivateWindow(
                 "https://example.com/a?b=1".into()
             ))
         );
         // The submenu itself does nothing; its entries name the proxies.
-        assert_eq!(menu[2].action, None);
-        assert_eq!(labels_of(&menu[2].children), ["Frankfurt 1", "Amsterdam"]);
+        assert_eq!(menu[4].action, None);
+        assert_eq!(labels_of(&menu[4].children), ["Frankfurt 1", "Amsterdam"]);
         assert_eq!(
-            menu[2].children[1].action,
+            menu[4].children[1].action,
             Some(ContextAction::OpenThroughProxy {
                 url: "https://example.com/a?b=1".into(),
                 proxy: 8
             })
+        );
+        assert_eq!(
+            menu[5].action,
+            Some(ContextAction::CopyText("Click here".into()))
         );
     }
 
@@ -582,7 +643,7 @@ mod tests {
         };
         let mut config = config();
         config.proxies.clear();
-        assert_eq!(entries(&target, &config).len(), 2);
+        assert_eq!(entries(&target, &config).len(), 4);
     }
 
     #[test]
@@ -640,7 +701,7 @@ mod tests {
             link_url: Some("https://example.com/".into()),
             ..image.clone()
         };
-        assert_eq!(entries(&linked, &config()).len(), 4);
+        assert_eq!(entries(&linked, &config()).len(), 6);
         // A media address that is not an image is left to the engine's menu.
         let video = ContextTarget {
             is_image: false,
@@ -703,7 +764,11 @@ mod tests {
             ..ContextTarget::default()
         };
         let menu = entries(&target, &config);
-        let proxies = &menu[2].children;
+        let proxies = &menu
+            .iter()
+            .find(|e| e.label == label_key::THROUGH_PROXY)
+            .unwrap()
+            .children;
         assert_eq!(proxies.len(), MAX_PROXIES);
         assert!(proxies
             .iter()
@@ -717,8 +782,11 @@ mod tests {
         // translate into (see MenuEntry::label); the document that shows
         // the menu resolves these the same way it does any other text.
         assert_eq!(label_key::NEW_TAB, "page_menu.new_tab");
+        assert_eq!(label_key::OPEN_LINK, "page_menu.open_link");
+        assert_eq!(label_key::NEW_WINDOW, "page_menu.new_window");
         assert_eq!(label_key::PRIVATE_WINDOW, "page_menu.private_window");
         assert_eq!(label_key::THROUGH_PROXY, "page_menu.through_proxy");
+        assert_eq!(label_key::COPY_LINK_TEXT, "page_menu.copy_link_text");
         assert_eq!(label_key::IMAGE_NEW_TAB, "page_menu.image_new_tab");
         assert_eq!(label_key::SEARCH, "page_menu.search");
 

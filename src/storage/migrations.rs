@@ -342,6 +342,41 @@ CREATE INDEX history_urls_site_rank ON history_urls(host, visit_count, typed_cou
 DROP INDEX history_urls_host;
 "#,
     },
+    Migration {
+        version: 10,
+        name: "manual new-tab sites and independent rule-proxy storage",
+        // 1. Rules keep their own rows even if a referenced proxy is removed
+        //    (ON DELETE SET NULL instead of ON DELETE CASCADE); disabled rules
+        //    stay visible so the user can reassign or inspect them.
+        // 2. Manual New Tab shortcuts live in `newtab_sites`, separate from
+        //    browsing history so clearing history never touches them.
+        sql: r#"
+CREATE TABLE proxy_rules_v10 (
+    id       INTEGER PRIMARY KEY,
+    position INTEGER NOT NULL DEFAULT 0,
+    pattern  TEXT NOT NULL,
+    action   TEXT NOT NULL,
+    proxy_id INTEGER REFERENCES proxies(id) ON DELETE SET NULL,
+    enabled  INTEGER NOT NULL DEFAULT 1,
+    note     TEXT NOT NULL DEFAULT ''
+);
+INSERT INTO proxy_rules_v10 (id, position, pattern, action, proxy_id, enabled, note)
+SELECT id, position, pattern, action, proxy_id, enabled, note FROM proxy_rules;
+DROP TABLE proxy_rules;
+ALTER TABLE proxy_rules_v10 RENAME TO proxy_rules;
+CREATE INDEX proxy_rules_position ON proxy_rules(position);
+
+CREATE TABLE newtab_sites (
+    id         INTEGER PRIMARY KEY,
+    title      TEXT NOT NULL,
+    url        TEXT NOT NULL,
+    host       TEXT NOT NULL DEFAULT '',
+    position   INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX newtab_sites_position ON newtab_sites(position, id);
+"#,
+    },
 ];
 
 /// Schema of the installation-wide database (`global.db`).

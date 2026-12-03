@@ -37,12 +37,20 @@ const calls = (page, cmd) => page.evaluate((cmd) => window.__mock.calls.filter((
 
 // ------------------------------------------------------------- new tab --
 
-for (const sites of [1, 3, 8]) {
-  test(`new tab: ${sites} frequently visited site(s) sit centred under the search box`, async ({ page }) => {
+for (const sites of [1, 3, 7]) {
+  test(`new tab: ${sites} manual shortcut(s) plus add button sit centred under the search box`, async ({ page }) => {
     await page.setViewportSize({ width: 1366, height: 768 });
-    const list = Array.from({ length: sites }, (_, index) => ({ url: `https://s${index}.example/`, title: `Site ${index}`, host: `s${index}.example`, visits: 10, favicon: null }));
-    const errors = await open(page, "newtab", { overrides: { "history.top_sites": list } });
-    await expect(page.locator(".nt-site")).toHaveCount(sites);
+    const list = Array.from({ length: sites }, (_, index) => ({
+      id: index + 1,
+      url: `https://s${index}.example/`,
+      title: `Site ${index}`,
+      host: `s${index}.example`,
+      position: index + 1,
+      favicon: null,
+    }));
+    const errors = await open(page, "newtab", { overrides: { "newtab.sites": list } });
+    await expect(page.locator(".nt-site:not(.nt-site-add)")).toHaveCount(sites);
+    await expect(page.locator(".nt-site-add")).toHaveCount(1);
     const geometry = await page.evaluate(() => {
       const box = document.querySelector(".nt-search-box").getBoundingClientRect();
       const tiles = [...document.querySelectorAll(".nt-site")].map((tile) => tile.getBoundingClientRect());
@@ -50,27 +58,64 @@ for (const sites of [1, 3, 8]) {
       for (const tile of tiles) rows.set(Math.round(tile.top), [...(rows.get(Math.round(tile.top)) || []), tile]);
       return {
         search: box.left + box.width / 2,
-        // The middle of every row of tiles.
         rows: [...rows.values()].map((row) => (Math.min(...row.map((tile) => tile.left)) + Math.max(...row.map((tile) => tile.right))) / 2),
         perRow: [...rows.values()].map((row) => row.length),
       };
     });
     for (const middle of geometry.rows) expect(Math.abs(middle - geometry.search)).toBeLessThanOrEqual(1);
-    // Four to a row at most, as before.
-    expect(geometry.perRow).toEqual(sites === 8 ? [4, 4] : [sites]);
+    expect(geometry.perRow).toEqual(sites === 7 ? [4, 4] : [sites + 1]);
+    expect(await count(page, "history.top_sites")).toBe(0);
     expect(errors).toEqual([]);
   });
 }
 
-test("new tab: the remove button shows when the keyboard reaches it", async ({ page }) => {
-  const errors = await open(page, "newtab");
-  await page.locator(".nt-site").first().focus();
-  await page.keyboard.press("Tab");
-  const remove = page.locator(".nt-site-remove").first();
-  await expect(remove).toBeFocused();
-  await expect.poll(() => remove.evaluate((node) => getComputedStyle(node).opacity)).toBe("1");
-  // The other tiles' buttons stay out of the way.
-  expect(await page.locator(".nt-site-remove").nth(1).evaluate((node) => getComputedStyle(node).opacity)).toBe("0");
+test("new tab: manual add, context menu edit and delete work without history", async ({ page }) => {
+  const errors = await open(page, "newtab", { overrides: { "newtab.sites": [] } });
+  await expect(page.locator(".nt-site:not(.nt-site-add)")).toHaveCount(0);
+  await page.locator('[data-action="add-site"]').click();
+  const addDialog = page.locator(".dialog");
+  await addDialog.locator('input[type="text"]').fill("My Site");
+  await addDialog.locator('input[type="url"]').fill("https://mysite.example");
+  await addDialog.getByRole("button", { name: "Save" }).click();
+  expect(await last(page, "newtab.add_site")).toEqual({ title: "My Site", url: "https://mysite.example" });
+
+  // Render an added shortcut and open its right-click menu.
+  await open(page, "newtab");
+  const firstTile = page.locator(".nt-site:not(.nt-site-add)").first();
+  await firstTile.click({ button: "right" });
+  await expect(page.locator(".nt-tile-menu")).toBeVisible();
+  await page.locator('[data-action="tile-edit"]').click();
+  const editDialog = page.locator(".dialog");
+  await editDialog.locator('input[type="text"]').fill("GitHub Updated");
+  await editDialog.getByRole("button", { name: "Save" }).click();
+  expect(await last(page, "newtab.update_site")).toEqual({ id: 1, title: "GitHub Updated", url: "https://github.com/" });
+
+  await firstTile.click({ button: "right" });
+  await page.locator('[data-action="tile-delete"]').click();
+  expect(await last(page, "newtab.delete_site")).toEqual({ id: 1 });
+  expect(errors).toEqual([]);
+});
+
+test("new tab: onboarding wizard runs on first launch and saves basic settings", async ({ page }) => {
+  const errors = await open(page, "newtab", {
+    overrides: {
+      "page.init": { ...defaults["page.init"], onboarding_completed: false },
+    },
+  });
+  const overlay = page.locator(".ob-overlay");
+  await expect(overlay).toBeVisible();
+  await overlay.locator('[data-action="ob-start"]').click();
+  await overlay.locator('[data-theme-option="light"]').click();
+  await overlay.locator('[data-action="ob-next"]').click();
+  await overlay.locator('[data-action="ob-next"]').click();
+  await overlay.locator('[data-action="ob-finish"]').click();
+  await expect(overlay).toHaveCount(0);
+  expect(await last(page, "onboarding.apply")).toMatchObject({
+    completed: true,
+    theme: "light",
+    proxy_mode: "direct",
+    notify_proxy_issues: true,
+  });
   expect(errors).toEqual([]);
 });
 

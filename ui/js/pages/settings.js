@@ -627,16 +627,9 @@ function importReport(report) {
       failed.push("cookies");
       lines.push(has(key) ? t(key, { browser }) : t("set.import.done.cookies_failed"));
     } else {
-      // "None found" only when there were none; otherwise the reasons say
-      // why what was found did not come.
-      const found = cookies.imported + cookies.app_bound + cookies.unreadable + cookies.skipped;
-      if (cookies.imported > 0) lines.push(t("set.import.done.cookies", { n: cookies.imported }));
-      else lines.push(t(found > 0 ? "set.import.done.cookies_not_moved" : "set.import.done.cookies_none"));
-      if (cookies.imported === 0 && found > 0) failed.push("cookies");
-      if (cookies.app_bound > 0) lines.push(t("set.import.done.cookies_app_bound", { n: cookies.app_bound, browser }));
-      if (cookies.unreadable > 0) lines.push(t("set.import.done.cookies_unreadable", { n: cookies.unreadable }));
-      if (cookies.skipped > 0) lines.push(t("set.import.done.cookies_skipped", { n: cookies.skipped }));
-      if (cookies.truncated) lines.push(t("set.import.done.cookies_truncated"));
+      const nonDup = cookies.imported + cookies.app_bound + cookies.unreadable + cookies.skipped;
+      if (cookies.imported === 0 && nonDup > 0) failed.push("cookies");
+      appendCookieReportLines(lines, cookies, browser);
     }
   }
   const tabs = report ? report.tabs : null;
@@ -928,8 +921,45 @@ function importView() {
   ];
 }
 
+function cookieSkipReasonLines(cookies) {
+  const expired = cookies.expired || 0;
+  const partitioned = cookies.partitioned || 0;
+  const malformed = cookies.malformed || 0;
+  const accounted = expired + partitioned + malformed;
+  const other = Math.max(0, (cookies.skipped || 0) - accounted);
+  if (accounted === 0) return null;
+  const parts = [];
+  if (expired > 0) parts.push(t("set.import.done.cookies_reason_expired", { n: expired }));
+  if (partitioned > 0) parts.push(t("set.import.done.cookies_reason_partitioned", { n: partitioned }));
+  if (malformed > 0) parts.push(t("set.import.done.cookies_reason_malformed", { n: malformed }));
+  if (other > 0) parts.push(t("set.import.done.cookies_reason_other", { n: other }));
+  return parts.length ? t("set.import.done.cookies_reasons", { list: parts.join(", ") }) : null;
+}
+
+function appendCookieReportLines(lines, cookies, browser) {
+  const duplicates = cookies.duplicates || 0;
+  const nonDup = cookies.imported + cookies.app_bound + cookies.unreadable + cookies.skipped;
+  const total = typeof cookies.total === "number" && cookies.total > 0 ? cookies.total : nonDup + duplicates;
+  if (total > 0) lines.push(t("set.import.done.cookies_total", { n: total }));
+  if (cookies.imported > 0) lines.push(t("set.import.done.cookies", { n: cookies.imported }));
+  else if (duplicates > 0 && nonDup === 0) lines.push(t("set.import.done.cookies_duplicates", { n: duplicates }));
+  else lines.push(t(nonDup > 0 ? "set.import.done.cookies_not_moved" : "set.import.done.cookies_none"));
+  if (duplicates > 0 && !(cookies.imported === 0 && nonDup === 0)) {
+    lines.push(t("set.import.done.cookies_duplicates", { n: duplicates }));
+  }
+  if (cookies.app_bound > 0) lines.push(t("set.import.done.cookies_app_bound", { n: cookies.app_bound, browser: browser || "" }));
+  if (cookies.unreadable > 0) lines.push(t("set.import.done.cookies_unreadable", { n: cookies.unreadable }));
+  if (cookies.skipped > 0) {
+    lines.push(t("set.import.done.cookies_skipped", { n: cookies.skipped }));
+    const detail = cookieSkipReasonLines(cookies);
+    if (detail) lines.push(detail);
+  }
+  if (cookies.truncated) lines.push(t("set.import.done.cookies_truncated"));
+}
+
 const cookieFile = {
   file: null,
+  text: "",
   running: false,
   report: null,
   failure: null,
@@ -947,10 +977,26 @@ const cookieFileInput = h("input", {
   },
 });
 
+const cookieTextInput = h("textarea.input.cookie-paste-box", {
+  attrs: {
+    "aria-label": t("set.cookies.import.paste_label"),
+    "data-action": "cookies-text",
+    placeholder: t("set.cookies.import.paste_placeholder"),
+    spellcheck: "false",
+  },
+  oninput: () => {
+    cookieFile.text = cookieTextInput.value;
+    cookieFile.report = null;
+    cookieFile.failure = null;
+    render();
+  },
+});
+
 function cookieImportFailureText(error) {
   if (error && error.code === "too_large") return t("set.cookies.import.too_large");
   if (error && error.code === "migration_cookies_file_malformed") return t("set.cookies.import.malformed");
   if (error && error.code === "migration_cookies_private") return t("error.migration_cookies_private");
+  if (error && error.code === "clipboard_failed") return t("set.cookies.import.clipboard_failed");
   if (error && error.code === "read_failed") return t("error.read_failed");
   return errorText(error);
 }
@@ -965,14 +1011,10 @@ function cookieFileReport(report) {
   }
   const appeared = report !== shownCookieReport;
   shownCookieReport = report;
-  const lines = [
-    h("b", {
-      text: report.imported > 0 ? t("set.import.done.cookies", { n: report.imported }) : t("set.import.done.cookies_none"),
-    }),
-  ];
-  if (report.skipped > 0) lines.push(h("div", { text: t("set.import.done.cookies_skipped", { n: report.skipped }) }));
-  if (report.truncated) lines.push(h("div", { text: t("set.import.done.cookies_truncated") }));
-  return h(appeared ? "div.import-report.report-enter" : "div.import-report", lines);
+  const textLines = [];
+  appendCookieReportLines(textLines, report, "");
+  const nodes = textLines.map((line, index) => (index === 0 ? h("b", { text: line }) : h("div", { text: line })));
+  return h(appeared ? "div.import-report.report-enter" : "div.import-report", nodes);
 }
 
 const MAX_COOKIE_FILE_BYTES = 16 * 1024 * 1024;
@@ -1033,6 +1075,55 @@ function splitCookieChunks(text) {
   return chunks;
 }
 
+async function importCookiesPayload(rawText) {
+  let text = rawText;
+  let chunks = [];
+  try {
+    if (utf8Bytes(text) > MAX_COOKIE_FILE_BYTES) throw { code: "too_large" };
+    chunks = splitCookieChunks(text);
+    text = null;
+    const total = {
+      total: 0,
+      imported: 0,
+      duplicates: 0,
+      app_bound: 0,
+      unreadable: 0,
+      skipped: 0,
+      expired: 0,
+      partitioned: 0,
+      malformed: 0,
+      truncated: false,
+      error: null,
+      unsupported: false,
+    };
+    for (let i = 0; i < chunks.length; i += 1) {
+      const part = await call("migration.import_cookies_file", { text: chunks[i] });
+      chunks[i] = "";
+      total.total += part.total || 0;
+      total.imported += part.imported || 0;
+      total.duplicates += part.duplicates || 0;
+      total.skipped += part.skipped || 0;
+      total.expired += part.expired || 0;
+      total.partitioned += part.partitioned || 0;
+      total.malformed += part.malformed || 0;
+      total.truncated = total.truncated || !!part.truncated;
+      if (part.unsupported) {
+        total.unsupported = true;
+        break;
+      }
+      if (part.error) {
+        total.error = part.error;
+        break;
+      }
+    }
+    cookieFile.report = total;
+  } catch (error) {
+    cookieFile.failure = error;
+  } finally {
+    chunks.length = 0;
+  }
+}
+
 async function importCookiesFromFile() {
   const file = cookieFile.file;
   if (!file || cookieFile.running || info.private) return;
@@ -1047,32 +1138,47 @@ async function importCookiesFromFile() {
     cookieFile.failure = { code: "read_failed" };
   }
   if (text !== null) {
-    let chunks = [];
-    try {
-      chunks = splitCookieChunks(text);
-      text = null;
-      const total = { imported: 0, app_bound: 0, unreadable: 0, skipped: 0, truncated: false, error: null, unsupported: false };
-      for (let i = 0; i < chunks.length; i += 1) {
-        const part = await call("migration.import_cookies_file", { text: chunks[i] });
-        chunks[i] = "";
-        total.imported += part.imported || 0;
-        total.skipped += part.skipped || 0;
-        total.truncated = total.truncated || !!part.truncated;
-        if (part.unsupported) {
-          total.unsupported = true;
-          break;
-        }
-        if (part.error) {
-          total.error = part.error;
-          break;
-        }
-      }
-      cookieFile.report = total;
-    } catch (error) {
-      cookieFile.failure = error;
-    } finally {
-      chunks.length = 0;
+    await importCookiesPayload(text);
+    text = null;
+  }
+  cookieFile.running = false;
+  render();
+}
+
+async function importCookiesFromText() {
+  const raw = cookieFile.text;
+  if (!raw.trim() || cookieFile.running || info.private) return;
+  cookieFile.running = true;
+  cookieFile.report = null;
+  cookieFile.failure = null;
+  render();
+  await importCookiesPayload(raw);
+  cookieFile.text = "";
+  cookieTextInput.value = "";
+  cookieFile.running = false;
+  render();
+}
+
+async function pasteAndImportCookies() {
+  if (cookieFile.running || info.private) return;
+  cookieFile.running = true;
+  cookieFile.report = null;
+  cookieFile.failure = null;
+  render();
+  let text = "";
+  try {
+    if (!navigator.clipboard || typeof navigator.clipboard.readText !== "function") {
+      throw new Error("clipboard unavailable");
     }
+    text = await navigator.clipboard.readText();
+  } catch {
+    text = "";
+  }
+  if (!text || !text.trim()) {
+    cookieFile.failure = { code: "clipboard_failed" };
+  } else {
+    await importCookiesPayload(text);
+    text = "";
   }
   cookieFile.running = false;
   render();
@@ -1080,20 +1186,37 @@ async function importCookiesFromFile() {
 
 function cookieImportSection() {
   const file = cookieFile.file;
-  const tooLarge = !!file && file.size > MAX_COOKIE_FILE_BYTES;
+  const tooLargeFile = !!file && file.size > MAX_COOKIE_FILE_BYTES;
+  const tooLargeText = !!cookieFile.text && utf8Bytes(cookieFile.text) > MAX_COOKIE_FILE_BYTES;
+  const tooLarge = tooLargeFile || tooLargeText;
   cookieFileInput.disabled = info.private || cookieFile.running;
-  const run = h("button.btn.primary", {
+  cookieTextInput.disabled = info.private || cookieFile.running;
+  if (cookieTextInput.value !== cookieFile.text) cookieTextInput.value = cookieFile.text;
+  const runFile = h("button.btn.primary", {
     attrs: { "data-action": "cookies-import" },
-    disabled: info.private || !file || tooLarge || cookieFile.running,
+    disabled: info.private || !file || tooLargeFile || cookieFile.running,
     text: cookieFile.running ? t("set.cookies.import.running") : t("set.cookies.import.run"),
     onclick: importCookiesFromFile,
+  });
+  const pasteBtn = h("button.btn.ghost", {
+    attrs: { "data-action": "cookies-paste" },
+    disabled: info.private || cookieFile.running,
+    text: t("set.cookies.import.paste_clipboard"),
+    onclick: pasteAndImportCookies,
+  });
+  const runText = h("button.btn.primary", {
+    attrs: { "data-action": "cookies-import-text" },
+    disabled: info.private || !cookieFile.text.trim() || tooLargeText || cookieFile.running,
+    text: cookieFile.running ? t("set.cookies.import.running") : t("set.cookies.import.run_text"),
+    onclick: importCookiesFromText,
   });
   return section(
     t("set.cookies.import.title"),
     h("p.section-note", { text: t("set.cookies.import.note") }),
     info.private ? notice("warn", t("error.migration_cookies_private")) : null,
     tooLarge ? notice("warn", t("set.cookies.import.too_large")) : null,
-    h("div.import-actions", cookieFileInput, run, cookieFile.running ? h("span.spinner") : null),
+    h("div.import-actions", cookieFileInput, runFile, cookieFile.running ? h("span.spinner") : null),
+    h("div.cookie-paste-wrap", cookieTextInput, h("div.import-actions", pasteBtn, runText)),
     cookieFile.failure ? notice("danger", cookieImportFailureText(cookieFile.failure)) : null,
     cookieFile.report ? cookieFileReport(cookieFile.report) : null
   );
@@ -2097,7 +2220,15 @@ const views = {
       "",
       h(
         "div.group",
-        linkRow(t("page.profiles"), t("set.open_profiles.desc", { name: profileName(info.profile) }), "velocity://profiles", t("set.find.profiles.keywords"))
+        linkRow(t("page.profiles"), t("set.open_profiles.desc", { name: profileName(info.profile) }), "velocity://profiles", t("set.find.profiles.keywords")),
+        keywords(
+          row(
+            t("set.onboarding.title"),
+            t("set.onboarding.desc"),
+            h("button.btn", { text: t("set.onboarding.open"), onclick: () => openUrl("velocity://newtab?onboarding=1") })
+          ),
+          t("set.onboarding.keywords")
+        )
       )
     ),
     defaultBrowserSection(),

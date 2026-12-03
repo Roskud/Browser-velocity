@@ -166,6 +166,7 @@ const ROW_KEY_KINDS = new Set([
   "main_menu",
   "tab_menu",
   "page_menu",
+  "omnibox_menu",
   "bookmark_menu",
   "bookmark_folder",
   "extensions_menu",
@@ -534,6 +535,9 @@ const views = {
   // the host's entries (`custom`, an index) or with an engine command (`id`).
   async page_menu(data) {
     const choose = (item) => () => {
+      if (item.copy_text) {
+        navigator.clipboard?.writeText(item.copy_text).catch(() => {});
+      }
       const own = item.custom !== null && item.custom !== undefined;
       send("contextmenu.select", own ? { request_id: data.request_id, custom: item.custom } : { request_id: data.request_id, id: item.id });
       close();
@@ -1601,6 +1605,18 @@ const views = {
           send("nav.go", { input, disposition: event.altKey ? "foreground" : "current", typed: true });
           close();
         }
+      } else if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.code === "KeyL") {
+        event.preventDefault();
+        event.stopPropagation();
+        navigator.clipboard
+          ?.readText()
+          .then((clip) => {
+            const pasted = (clip || "").trim();
+            if (!pasted) return;
+            send("nav.go", { input: pasted, disposition: "current", typed: true });
+            close();
+          })
+          .catch(() => {});
       } else if (event.key === "Escape") {
         event.preventDefault();
         close();
@@ -1613,6 +1629,43 @@ const views = {
     }, 0);
     query(false);
     return h("div.palette", h("div.palette-input-row", icon("search"), input), list);
+  },
+
+  async omnibox_menu(data) {
+    const text = data.text || "";
+    return menu([
+      {
+        icon: "copy",
+        label: t("page_menu.copy_address"),
+        hint: mod + "C",
+        disabled: !text,
+        action: () => {
+          navigator.clipboard?.writeText(text).catch(() => {});
+          close();
+        },
+      },
+      {
+        icon: "external",
+        label: t("omnibox.paste_and_go"),
+        hint: mod + "Shift+L",
+        action: () => {
+          navigator.clipboard
+            ?.readText()
+            .then((clip) => {
+              const target = (clip || "").trim();
+              if (target) send("nav.go", { input: target, disposition: "current", typed: true });
+            })
+            .catch(() => {})
+            .finally(() => close());
+        },
+      },
+      "-",
+      {
+        icon: "edit",
+        label: t("omnibox.edit_address"),
+        action: () => send("command.run", { name: "focus_address_bar" }),
+      },
+    ]);
   },
 };
 
@@ -1682,7 +1735,10 @@ window.addEventListener("keydown", (event) => {
     return;
   }
   if (event.ctrlKey || event.altKey || event.metaKey || /^F\d+$/.test(event.key)) {
-    const editing = event.target instanceof HTMLInputElement && /^[acvxzy]$/i.test(event.key) && event.ctrlKey;
+    const editing =
+      (event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement) &&
+      /^[acvxzy]$/i.test(event.key) &&
+      event.ctrlKey;
     if (!editing) {
       send("overlay.key", { vk: event.keyCode, ctrl: event.ctrlKey || event.metaKey, shift: event.shiftKey, alt: event.altKey });
     }
@@ -1690,7 +1746,7 @@ window.addEventListener("keydown", (event) => {
   }
 });
 window.addEventListener("contextmenu", (event) => {
-  if (!(event.target instanceof HTMLInputElement)) event.preventDefault();
+  if (!event.target.closest("input, textarea, [contenteditable='true']")) event.preventDefault();
 });
 
 localize();

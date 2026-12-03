@@ -975,6 +975,7 @@ const EXT_LONG = {
 const SIZED_POPUPS = [
   ["main_menu", { zoom: 1.1, show_bookmarks_bar: true, devtools: true }],
   ["tab_menu", { id: 2 }],
+  ["omnibox_menu", { text: "https://example.com/" }],
   [
     "page_menu",
     {

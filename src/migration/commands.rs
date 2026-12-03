@@ -162,7 +162,7 @@ pub fn handle(
                 Err(super::cookies::CookieFileError::TooLarge) => {
                     return Some(Err(CmdError::new(
                         "too_large",
-                        "the file is larger than 2 MB",
+                        "the cookie data exceeds the message limit",
                     )));
                 }
                 Err(super::cookies::CookieFileError::Malformed) => {
@@ -587,6 +587,56 @@ fn announce_progress(app: &mut App, stage: &'static str) {
     }
 }
 
+#[cfg(any(windows, test))]
+fn normalized_same_site(same_site: super::SameSite, secure: bool) -> super::SameSite {
+    match same_site {
+        super::SameSite::Strict => super::SameSite::Strict,
+        super::SameSite::None if secure => super::SameSite::None,
+        _ => super::SameSite::Lax,
+    }
+}
+
+#[cfg(any(windows, test))]
+fn same_stored_cookie(cookie: &super::Cookie, stored: &crate::webview::host::StoredCookie) -> bool {
+    let path = if cookie.path.starts_with('/') {
+        cookie.path.as_str()
+    } else {
+        "/"
+    };
+    let same_expiry = match (
+        cookie.expires_unix_s,
+        stored.is_session,
+        stored.expires_unix_s,
+    ) {
+        (None, true, _) => true,
+        (Some(a), false, Some(b)) => (a - b).abs() <= 2,
+        _ => false,
+    };
+    stored.domain.eq_ignore_ascii_case(&cookie.host)
+        && stored.name == cookie.name
+        && stored.path == path
+        && stored.value == cookie.value
+        && stored.secure == cookie.secure
+        && stored.http_only == cookie.http_only
+        && stored.same_site == normalized_same_site(cookie.same_site, cookie.secure)
+        && same_expiry
+}
+
+fn finish_cookies(app: &mut App, outcome: CookieReport, mut report: Report, done: ReportDone) {
+    app.core.migration_running = false;
+    tracing::info!(
+        total = outcome.total,
+        added = outcome.imported,
+        duplicates = outcome.duplicates,
+        skipped = outcome.skipped,
+        unreadable = outcome.unreadable,
+        app_bound = outcome.app_bound,
+        "imported cookies"
+    );
+    report.cookies = Some(outcome);
+    done(app, report);
+}
+
 pub fn put_cookies(
     app: &mut App,
     window: tao::window::WindowId,
@@ -609,14 +659,72 @@ pub fn put_cookies(
             done(app, report)
         }
         Ok(set) => {
+            outcome.total = set.total;
+            outcome.duplicates = set.duplicates;
             outcome.app_bound = set.app_bound;
             outcome.unreadable = set.unreadable;
             outcome.skipped = set.skipped;
+            outcome.expired = set.expired;
+            outcome.partitioned = set.partitioned;
+            outcome.malformed = set.malformed;
             outcome.truncated = set.truncated;
             // The import is not over until its cookies are in: no other
             // starts meanwhile.
             app.core.migration_running = true;
             announce_progress(app, "signing_in");
+            #[cfg(windows)]
+            if !set.cookies.is_empty() {
+                if let Some(view) = app
+                    .windows
+                    .get(&window)
+                    .filter(|win| !win.private)
+                    .and_then(|win| ordinary_view(win, tab))
+                {
+                    let events = app.core.events.clone();
+                    let mut cookies_to_write = set.cookies;
+                    let mut done_slot = Some(done);
+                    view.read_cookies("", move |existing| {
+                        let Some(done) = done_slot.take() else {
+                            return;
+                        };
+                        let _ = events.send_event(UserEvent::Task(Box::new(move |app| {
+                            if let Ok(mut existing) = existing {
+                                let mut fresh = Vec::with_capacity(cookies_to_write.len());
+                                for mut cookie in cookies_to_write.drain(..) {
+                                    if existing
+                                        .iter()
+                                        .any(|stored| same_stored_cookie(&cookie, stored))
+                                    {
+                                        zeroize::Zeroize::zeroize(&mut cookie.value);
+                                        outcome.duplicates += 1;
+                                    } else {
+                                        fresh.push(cookie);
+                                    }
+                                }
+                                for item in &mut existing {
+                                    zeroize::Zeroize::zeroize(&mut item.value);
+                                }
+                                cookies_to_write = fresh;
+                            }
+                            if cookies_to_write.is_empty() {
+                                finish_cookies(app, outcome, report, done);
+                            } else {
+                                put_portion(
+                                    app,
+                                    window,
+                                    tab,
+                                    cookies_to_write,
+                                    0,
+                                    outcome,
+                                    report,
+                                    done,
+                                );
+                            }
+                        })));
+                    });
+                    return;
+                }
+            }
             put_portion(app, window, tab, set.cookies, 0, outcome, report, done);
         }
     }
@@ -639,17 +747,6 @@ fn put_portion(
         .get(&window)
         .filter(|win| !win.private)
         .and_then(|win| ordinary_view(win, tab));
-    let finish = |app: &mut App, outcome: CookieReport, mut report: Report, done: ReportDone| {
-        app.core.migration_running = false;
-        tracing::info!(
-            added = outcome.imported,
-            skipped = outcome.skipped,
-            unreadable = outcome.unreadable,
-            "imported cookies"
-        );
-        report.cookies = Some(outcome);
-        done(app, report)
-    };
     let result = view.map(|view| view.add_cookies(&cookies[from..end]));
     for cookie in &mut cookies[from..end] {
         zeroize::Zeroize::zeroize(&mut cookie.value);
@@ -658,13 +755,14 @@ fn put_portion(
         Some(Some((added, refused))) => {
             outcome.imported += added;
             outcome.skipped += refused;
+            outcome.malformed += refused;
         }
         Some(None) => {
             for cookie in &mut cookies[end..] {
                 zeroize::Zeroize::zeroize(&mut cookie.value);
             }
             outcome.unsupported = true;
-            return finish(app, outcome, report, done);
+            return finish_cookies(app, outcome, report, done);
         }
         None => {
             for cookie in &mut cookies[end..] {
@@ -674,13 +772,51 @@ fn put_portion(
             if outcome.imported == 0 {
                 outcome.error = Some("migration_cookies_no_view".into());
             } else {
-                outcome.skipped += cookies.len() - from;
+                let left = cookies.len() - from;
+                outcome.skipped += left;
+                outcome.malformed += left;
             }
-            return finish(app, outcome, report, done);
+            return finish_cookies(app, outcome, report, done);
         }
     }
     if end >= cookies.len() {
-        return finish(app, outcome, report, done);
+        #[cfg(windows)]
+        if outcome.imported > 0 {
+            if let Some(view) = app
+                .windows
+                .get(&window)
+                .filter(|win| !win.private)
+                .and_then(|win| ordinary_view(win, tab))
+            {
+                let events = app.core.events.clone();
+                let mut done_slot = Some(done);
+                view.read_cookies("", move |verified| {
+                    let Some(done) = done_slot.take() else {
+                        return;
+                    };
+                    let _ = events.send_event(UserEvent::Task(Box::new(move |app| {
+                        match verified {
+                            Ok(mut stored) => {
+                                tracing::debug!(
+                                    stored_count = stored.len(),
+                                    imported = outcome.imported,
+                                    "verified WebView2 cookie store flush"
+                                );
+                                for item in &mut stored {
+                                    zeroize::Zeroize::zeroize(&mut item.value);
+                                }
+                            }
+                            Err(err) => {
+                                tracing::warn!(%err, "could not verify WebView2 cookie store flush");
+                            }
+                        }
+                        finish_cookies(app, outcome, report, done);
+                    })));
+                });
+                return;
+            }
+        }
+        return finish_cookies(app, outcome, report, done);
     }
     // The rest waits for a later turn of the event loop (should the loop
     // end first, so does the page that waits).
@@ -801,5 +937,44 @@ mod tests {
         );
         assert!(out.bookmarks.is_some());
         assert!(out.history.is_none());
+    }
+
+    #[test]
+    fn same_stored_cookie_matches_identical_and_detects_changed_value_or_attrs() {
+        let cookie = super::super::Cookie {
+            host: ".example.com".into(),
+            name: "SID".into(),
+            value: "secret".into(),
+            path: "/".into(),
+            expires_unix_s: Some(2_000_000_000),
+            secure: true,
+            http_only: true,
+            same_site: super::super::SameSite::Unspecified,
+        };
+        let stored = crate::webview::host::StoredCookie {
+            name: "SID".into(),
+            value: "secret".into(),
+            domain: ".EXAMPLE.COM".into(),
+            path: "/".into(),
+            expires_unix_s: Some(2_000_000_001),
+            is_session: false,
+            secure: true,
+            http_only: true,
+            same_site: super::super::SameSite::Lax,
+        };
+        assert!(same_stored_cookie(&cookie, &stored));
+
+        let changed_value = crate::webview::host::StoredCookie {
+            value: "rotated".into(),
+            ..stored.clone()
+        };
+        assert!(!same_stored_cookie(&cookie, &changed_value));
+
+        let changed_session = crate::webview::host::StoredCookie {
+            is_session: true,
+            expires_unix_s: None,
+            ..stored
+        };
+        assert!(!same_stored_cookie(&cookie, &changed_session));
     }
 }

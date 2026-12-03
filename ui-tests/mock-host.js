@@ -111,6 +111,7 @@ const defaults = {
     private: false,
     section: "",
     tab: 1,
+    onboarding_completed: true,
   },
   "omnibox.query": {
     items: [
@@ -216,8 +217,29 @@ const defaults = {
     { url: "https://docs.rs/", title: "Docs.rs", host: "docs.rs", visits: 17, favicon: null },
     { url: "https://пример.рф/", title: "Пример", host: "пример.рф", visits: 5, favicon: null },
   ],
+  "newtab.sites": [
+    { id: 1, title: "GitHub", url: "https://github.com/", host: "github.com", position: 1, favicon: null },
+    { id: 2, title: "Docs.rs", url: "https://docs.rs/", host: "docs.rs", position: 2, favicon: null },
+    { id: 3, title: "Пример", url: "https://пример.рф/", host: "пример.рф", position: 3, favicon: null },
+  ],
+  "newtab.add_site": { id: 4, title: "Example", url: "https://example.com/", host: "example.com", position: 4, favicon: null },
+  "newtab.update_site": { updated: true },
+  "newtab.delete_site": { deleted: true },
+  "onboarding.state": {
+    completed: false,
+    theme: "system",
+    proxy_mode: "direct",
+    proxy_active_id: null,
+    proxy_kill_switch: true,
+    proxy_failover_enabled: true,
+    proxy_engine: "auto",
+    notify_proxy_issues: true,
+    proxies: [{ id: 7, name: "Frankfurt 1", kind: "http" }],
+  },
+  "onboarding.apply": { restart_required: false },
   "settings.get": {
     values: {
+      onboarding_completed: true, notify_proxy_issues: true,
       startup_mode: "new_tab", homepage: "velocity://newtab", show_home_button: false, search_engine: "duckduckgo",
       custom_search_url: "", language: "auto", theme: "dark", accent: "violet", show_bookmarks_bar: true,
       native_window_frame: false, density: "comfortable",

@@ -88,6 +88,7 @@ pub fn handle(
                 "private": win.private,
                 "section": section,
                 "tab": caller.tab,
+                "onboarding_completed": core.settings.onboarding_completed || core.args.self_test.is_some(),
             })))
         }
         "app.info" => Some(Ok(core.app_info())),

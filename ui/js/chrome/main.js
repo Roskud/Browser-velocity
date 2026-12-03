@@ -1145,6 +1145,16 @@ function wire() {
   els.omnibox.addEventListener("keydown", (event) => {
     if (event.key === "Enter" || event.key === " ") openOmnibox();
   });
+  els.omnibox.addEventListener("contextmenu", (event) => {
+    if (event.target.closest("button")) return;
+    event.preventDefault();
+    send("overlay.open", {
+      kind: "omnibox_menu",
+      anchor: { x: event.clientX, y: event.clientY, width: 0, height: 0 },
+      align: "start",
+      data: { text: state ? state.nav.display.full : "" },
+    });
+  });
 
   els.siteInfo.addEventListener("click", () => openPopup("site_info", els.siteInfo, "start"));
   els.zoom.addEventListener("click", () => openPopup("zoom", els.zoom, "end"));
@@ -1239,7 +1249,7 @@ function wire() {
   });
 
   window.addEventListener("contextmenu", (event) => {
-    if (!event.target.closest("input")) event.preventDefault();
+    if (!event.target.closest("input, textarea, [contenteditable='true']")) event.preventDefault();
   });
   // A notice is never in the way of what the user does next: it goes at
   // the first button pressed or key typed in the toolbar, and when the

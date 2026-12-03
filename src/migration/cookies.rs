@@ -24,6 +24,10 @@
 //!
 //! Nothing here reads a password file.
 
+#[cfg(any(shell, test))]
+use std::collections::HashMap;
+use std::collections::HashSet;
+
 use rusqlite::Connection;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -65,29 +69,78 @@ pub struct Cookie {
     pub same_site: SameSite,
 }
 
+/// Why a candidate cookie row could not be imported.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SkipReason {
+    Expired,
+    #[cfg(any(shell, test))]
+    Partitioned,
+    Malformed,
+}
+
 /// The cookies of one profile, with what could not be used.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CookieSet {
     pub cookies: Vec<Cookie>,
-    /// Rows that were not usable: no host or name, a value that is not text,
-    /// too large, expired, of a container or partitioned, or for the
-    /// browser's own addresses.
+    /// Total rows that were not usable across all skip reasons below.
     pub skipped: usize,
+    /// Rows skipped because they were already expired.
+    pub expired: usize,
+    /// Rows skipped because they belong to a Firefox container or Chromium
+    /// top-level site partition (CHIPS).
+    pub partitioned: usize,
+    /// Rows skipped because they had damaged/unsupported structure, non-UTF-8
+    /// payload, oversized value, `localhost` host, or invalid `__Host-` attrs.
+    pub malformed: usize,
+    /// Duplicate `(host, name, path)` cookies deduplicated within this source.
+    pub duplicates: usize,
     /// Cookies under app-bound encryption: only their own browser can read
     /// them.
     pub app_bound: usize,
     /// Cookies whose value did not decrypt (no key, another user's key, a
     /// damaged value).
     pub unreadable: usize,
+    /// Total entries examined in this source.
+    pub total: usize,
     /// The profile had more than [`MAX_COOKIES`]; the rest was left.
     pub truncated: bool,
 }
 
 impl CookieSet {
-    /// Takes `cookie` if it can be used; says whether to go on reading.
-    fn offer(&mut self, cookie: Cookie, now_unix_s: i64) -> bool {
-        if !usable(&cookie, now_unix_s) {
-            self.skipped += 1;
+    fn skip(&mut self, reason: SkipReason) {
+        self.skipped += 1;
+        match reason {
+            SkipReason::Expired => self.expired += 1,
+            #[cfg(any(shell, test))]
+            SkipReason::Partitioned => self.partitioned += 1,
+            SkipReason::Malformed => self.malformed += 1,
+        }
+    }
+
+    fn dedup_key(cookie: &Cookie) -> (String, String, String) {
+        let path = if cookie.path.starts_with('/') {
+            cookie.path.clone()
+        } else {
+            "/".to_string()
+        };
+        (cookie.host.to_ascii_lowercase(), cookie.name.clone(), path)
+    }
+
+    /// Takes `cookie` if it is valid and not already present in `seen`
+    /// (keeping the first seen entry, e.g. most recently used in SQLite).
+    fn offer_first(
+        &mut self,
+        cookie: Cookie,
+        now_unix_s: i64,
+        seen: &mut HashSet<(String, String, String)>,
+    ) -> bool {
+        if let Err(reason) = usable_reason(&cookie, now_unix_s) {
+            self.skip(reason);
+            return true;
+        }
+        let key = Self::dedup_key(&cookie);
+        if !seen.insert(key) {
+            self.duplicates += 1;
             return true;
         }
         if self.cookies.len() >= MAX_COOKIES {
@@ -96,6 +149,41 @@ impl CookieSet {
         }
         self.cookies.push(cookie);
         true
+    }
+
+    /// Takes `cookie` from an exported file, replacing an earlier entry with
+    /// the same `(host, name, path)` so duplicates are never queued twice.
+    #[cfg(any(shell, test))]
+    fn offer_replacing(
+        &mut self,
+        cookie: Cookie,
+        now_unix_s: i64,
+        seen: &mut HashMap<(String, String, String), usize>,
+    ) -> bool {
+        if let Err(reason) = usable_reason(&cookie, now_unix_s) {
+            self.skip(reason);
+            return true;
+        }
+        let key = Self::dedup_key(&cookie);
+        if let Some(&idx) = seen.get(&key) {
+            self.cookies[idx].value.zeroize();
+            self.cookies[idx] = cookie;
+            self.duplicates += 1;
+            return true;
+        }
+        if self.cookies.len() >= MAX_COOKIES {
+            self.truncated = true;
+            return false;
+        }
+        let idx = self.cookies.len();
+        seen.insert(key, idx);
+        self.cookies.push(cookie);
+        true
+    }
+
+    fn finalize(&mut self) {
+        self.total =
+            self.cookies.len() + self.duplicates + self.app_bound + self.unreadable + self.skipped;
     }
 }
 
@@ -145,18 +233,19 @@ fn parse_cookie_json(text: &str, now_unix_s: i64) -> Result<CookieSet, CookieFil
     };
 
     let mut set = CookieSet::default();
+    let mut seen: HashMap<(String, String, String), usize> = HashMap::new();
     let mut cookie_shaped = 0usize;
     for entry in items {
         let Some(obj) = entry.as_object() else {
-            set.skipped += 1;
+            set.skip(SkipReason::Malformed);
             continue;
         };
         let Some(domain) = obj.get("domain").and_then(Value::as_str) else {
-            set.skipped += 1;
+            set.skip(SkipReason::Malformed);
             continue;
         };
         let Some(name) = obj.get("name").and_then(Value::as_str) else {
-            set.skipped += 1;
+            set.skip(SkipReason::Malformed);
             continue;
         };
         cookie_shaped += 1;
@@ -165,7 +254,7 @@ fn parse_cookie_json(text: &str, now_unix_s: i64) -> Result<CookieSet, CookieFil
             Some(Value::String(s)) => s.as_str(),
             None | Some(Value::Null) => "",
             Some(_) => {
-                set.skipped += 1;
+                set.skip(SkipReason::Malformed);
                 continue;
             }
         };
@@ -184,7 +273,7 @@ fn parse_cookie_json(text: &str, now_unix_s: i64) -> Result<CookieSet, CookieFil
                 _ => true,
             };
             if partitioned {
-                set.skipped += 1;
+                set.skip(SkipReason::Partitioned);
                 continue;
             }
         }
@@ -194,27 +283,13 @@ fn parse_cookie_json(text: &str, now_unix_s: i64) -> Result<CookieSet, CookieFil
         } else {
             match obj.get("expirationDate").or_else(|| obj.get("expires")) {
                 None | Some(Value::Null) => None,
-                Some(v) => {
-                    let parsed = v
-                        .as_f64()
-                        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()));
-                    let Some(mut num) = parsed else {
-                        set.skipped += 1;
-                        continue;
-                    };
-                    if !num.is_finite() {
-                        set.skipped += 1;
+                Some(v) => match parse_expiration_value(v) {
+                    Ok(exp) => exp,
+                    Err(()) => {
+                        set.skip(SkipReason::Malformed);
                         continue;
                     }
-                    if num <= 0.0 {
-                        None
-                    } else {
-                        if num > 1_000_000_000_000.0 {
-                            num /= 1000.0;
-                        }
-                        Some((num.min(i64::MAX as f64)).floor() as i64)
-                    }
-                }
+                },
             }
         };
 
@@ -266,14 +341,92 @@ fn parse_cookie_json(text: &str, now_unix_s: i64) -> Result<CookieSet, CookieFil
                 .unwrap_or(false),
             same_site,
         };
-        if !set.offer(cookie, now_unix_s) {
+        if !set.offer_replacing(cookie, now_unix_s, &mut seen) {
             break;
         }
     }
     if !items.is_empty() && cookie_shaped == 0 {
         return Err(CookieFileError::Malformed);
     }
+    set.finalize();
     Ok(set)
+}
+
+/// Parses an exported JSON expiration timestamp: float/int Unix seconds or ms,
+/// numeric string, or ISO-8601 UTC/offset string (`2028-01-01T00:00:00Z`).
+#[cfg(any(shell, test))]
+fn parse_expiration_value(v: &serde_json::Value) -> Result<Option<i64>, ()> {
+    if let Some(mut num) = v
+        .as_f64()
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+    {
+        if !num.is_finite() {
+            return Err(());
+        }
+        if num <= 0.0 {
+            return Ok(None);
+        }
+        if num > 1_000_000_000_000.0 {
+            num /= 1000.0;
+        }
+        return Ok(Some((num.min(i64::MAX as f64)).floor() as i64));
+    }
+    if let Some(s) = v.as_str() {
+        if let Some(ts) = parse_iso_unix_s(s.trim()) {
+            return Ok((ts > 0).then_some(ts));
+        }
+    }
+    Err(())
+}
+
+/// Minimal RFC3339 date-time parser (`YYYY-MM-DDTHH:MM:SS(.frac)?(Z|±HH:MM)`).
+#[cfg(any(shell, test))]
+fn parse_iso_unix_s(s: &str) -> Option<i64> {
+    let (date, rest) = s.split_once(['T', 't'])?;
+    let mut d = date.split('-');
+    let (year, month, day): (i64, i64, i64) = (
+        d.next()?.parse().ok()?,
+        d.next()?.parse().ok()?,
+        d.next()?.parse().ok()?,
+    );
+    if d.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let (time_part, offset_s) = if let Some(t) = rest.strip_suffix(['Z', 'z']) {
+        (t, 0i64)
+    } else {
+        let pos = rest.rfind(['+', '-'])?;
+        let (t, off) = rest.split_at(pos);
+        let sign = if off.starts_with('+') { 1i64 } else { -1i64 };
+        let (hh, mm) = off[1..].split_once(':')?;
+        let (h, m): (i64, i64) = (hh.parse().ok()?, mm.parse().ok()?);
+        if !(0..=23).contains(&h) || !(0..=59).contains(&m) {
+            return None;
+        }
+        (t, sign * (h * 3600 + m * 60))
+    };
+    let time_hms = time_part.split('.').next()?;
+    let mut t = time_hms.split(':');
+    let (hour, min, sec): (i64, i64, i64) = (
+        t.next()?.parse().ok()?,
+        t.next()?.parse().ok()?,
+        t.next()?.parse().ok()?,
+    );
+    if t.next().is_some()
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&min)
+        || !(0..=60).contains(&sec)
+    {
+        return None;
+    }
+    // Howard Hinnant's civil-to-days conversion (days since 1970-01-01).
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    Some(days * 86_400 + hour * 3600 + min * 60 + sec - offset_s)
 }
 
 #[cfg(any(shell, test))]
@@ -290,6 +443,7 @@ fn parse_cookie_netscape(text: &str, now_unix_s: i64) -> Result<CookieSet, Cooki
     }
 
     let mut set = CookieSet::default();
+    let mut seen: HashMap<(String, String, String), usize> = HashMap::new();
     let mut saw_header = false;
     let mut parsed_rows = 0usize;
     let mut bad_rows = 0usize;
@@ -364,28 +518,45 @@ fn parse_cookie_netscape(text: &str, now_unix_s: i64) -> Result<CookieSet, Cooki
             http_only,
             same_site: SameSite::Unspecified,
         };
-        if !set.offer(cookie, now_unix_s) {
+        if !set.offer_replacing(cookie, now_unix_s, &mut seen) {
             break;
         }
     }
     if parsed_rows == 0 && !saw_header {
         return Err(CookieFileError::Malformed);
     }
-    set.skipped += bad_rows;
+    for _ in 0..bad_rows {
+        set.skip(SkipReason::Malformed);
+    }
+    set.finalize();
     Ok(set)
 }
 
-/// Is a cookie one to hand to the engine?
-fn usable(cookie: &Cookie, now_unix_s: i64) -> bool {
+/// Checks whether a cookie can be handed to the engine and classifies why not.
+fn usable_reason(cookie: &Cookie, now_unix_s: i64) -> Result<(), SkipReason> {
     let host = cookie.host.trim_start_matches('.').to_ascii_lowercase();
-    !host.is_empty()
-        && !cookie.name.is_empty()
-        && cookie.name.len() + cookie.value.len() <= MAX_COOKIE_BYTES
-        // An expired cookie would only delete the current one.
-        && cookie.expires_unix_s.is_none_or(|expires| expires > now_unix_s)
+    if host.is_empty()
+        || cookie.name.is_empty()
+        || cookie.name.len() + cookie.value.len() > MAX_COOKIE_BYTES
         // The browser's own documents live under "*.localhost".
-        && host != "localhost"
-        && !host.ends_with(".localhost")
+        || host == "localhost"
+        || host.ends_with(".localhost")
+    {
+        return Err(SkipReason::Malformed);
+    }
+    if cookie.name.starts_with("__Host-")
+        && (!cookie.secure || cookie.path != "/" || cookie.host.starts_with('.'))
+    {
+        return Err(SkipReason::Malformed);
+    }
+    // An expired cookie would only delete the current one.
+    if cookie
+        .expires_unix_s
+        .is_some_and(|expires| expires <= now_unix_s)
+    {
+        return Err(SkipReason::Expired);
+    }
+    Ok(())
 }
 
 /// Does `table` of the database behind `conn` have `column`? Columns came
@@ -428,25 +599,28 @@ pub(crate) fn read_firefox(conn: &Connection, now_unix_s: i64) -> Result<CookieS
         [],
         |row| row.get(0),
     )?;
+    let partitioned_count = partitioned.max(0) as usize;
     let mut set = CookieSet {
-        skipped: partitioned.max(0) as usize,
+        skipped: partitioned_count,
+        partitioned: partitioned_count,
         ..CookieSet::default()
     };
+    let mut seen: HashSet<(String, String, String)> = HashSet::new();
     let mut statement = conn.prepare(&format!(
         "SELECT host, name, value, path, expiry, isSecure, isHttpOnly, sameSite
          FROM moz_cookies WHERE {ordinary} {order} LIMIT ?1"
     ))?;
     let mut rows = statement.query([MAX_ROWS as i64 + 1])?;
-    let mut seen = 0;
+    let mut seen_rows = 0;
     while let Some(row) = rows.next()? {
-        seen += 1;
-        if seen > MAX_ROWS {
+        seen_rows += 1;
+        if seen_rows > MAX_ROWS {
             set.truncated = true;
             break;
         }
         let (Some(host), Some(name), Some(value)) = (text(row, 0), text(row, 1), text(row, 2))
         else {
-            set.skipped += 1;
+            set.skip(SkipReason::Malformed);
             continue;
         };
         // Seconds, or milliseconds in newer versions: no cookie expires in
@@ -457,7 +631,7 @@ pub(crate) fn read_firefox(conn: &Connection, now_unix_s: i64) -> Result<CookieS
             seconds => seconds,
         };
         if expiry <= 0 {
-            set.skipped += 1;
+            set.skip(SkipReason::Expired);
             continue;
         }
         let cookie = Cookie {
@@ -480,10 +654,11 @@ pub(crate) fn read_firefox(conn: &Connection, now_unix_s: i64) -> Result<CookieS
                 _ => SameSite::Unspecified,
             },
         };
-        if !set.offer(cookie, now_unix_s) {
+        if !set.offer_first(cookie, now_unix_s, &mut seen) {
             break;
         }
     }
+    set.finalize();
     Ok(set)
 }
 
@@ -509,6 +684,53 @@ enum Decrypted {
     Unreadable,
 }
 
+/// Strips Chromium 130+ SHA-256(`host`) domain binding when present and
+/// converts the remaining cookie value to UTF-8.
+fn strip_domain_binding(host: &str, mut bytes: Vec<u8>) -> Option<String> {
+    // Since version 130 the encrypted text starts with the SHA-256 of the
+    // cookie's domain, which binds the value to it; the value follows.
+    let digest = ring::digest::digest(&ring::digest::SHA256, host.as_bytes());
+    let value = match bytes.strip_prefix(digest.as_ref()) {
+        Some(rest) => rest.to_vec(),
+        None => bytes.clone(),
+    };
+    bytes.zeroize();
+    String::from_utf8(value).ok()
+}
+
+/// Shared AES-256-GCM decryption for versioned Chromium blobs (`v10`/`v11`/`v20`):
+/// 3-byte version prefix + 12-byte nonce + ciphertext + 16-byte GCM tag.
+fn decrypt_versioned_aes_gcm(
+    host: &str,
+    encrypted: &[u8],
+    key: &ring::aead::LessSafeKey,
+) -> Option<String> {
+    if encrypted.len() < 3 + 12 + 16 {
+        return None;
+    }
+    aes_gcm_open(key, &encrypted[3..15], &encrypted[15..])
+        .and_then(|bytes| strip_domain_binding(host, bytes))
+}
+
+/// Decrypts a Chromium `v20` (App-Bound Encryption) cookie blob when an
+/// unwrapped 32-byte key is supplied (used for structural/cryptographic unit
+/// verification; Chrome/Edge 127+ elevation services block external callers
+/// from obtaining this key outside the signed browser executable).
+#[cfg(test)]
+fn decrypt_v20_with_key(host: &str, encrypted: &[u8], key: &[u8; 32]) -> Decrypted {
+    if !encrypted.starts_with(b"v20") {
+        return Decrypted::Unreadable;
+    }
+    let Ok(unbound) = ring::aead::UnboundKey::new(&ring::aead::AES_256_GCM, key) else {
+        return Decrypted::Unreadable;
+    };
+    let opening = ring::aead::LessSafeKey::new(unbound);
+    match decrypt_versioned_aes_gcm(host, encrypted, &opening) {
+        Some(value) => Decrypted::Value(value),
+        None => Decrypted::Unreadable,
+    }
+}
+
 /// Decrypts a Chromium cookie value. `plain` is the unencrypted `value`
 /// column (used when nothing is encrypted); `encrypted` is the
 /// `encrypted_value` column; `key` is the AES key from `Local State`, if it
@@ -522,35 +744,24 @@ fn decrypt_value(
     if encrypted.is_empty() {
         return Decrypted::Value(plain.to_string());
     }
-    // Since version 130 the encrypted text starts with the SHA-256 of the
-    // cookie's domain, which binds the value to it; the value follows.
-    let bound_to_host = |mut bytes: Vec<u8>| -> Option<String> {
-        let digest = ring::digest::digest(&ring::digest::SHA256, host.as_bytes());
-        let value = match bytes.strip_prefix(digest.as_ref()) {
-            Some(rest) => rest.to_vec(),
-            None => bytes.clone(),
-        };
-        bytes.zeroize();
-        String::from_utf8(value).ok()
-    };
     match &encrypted[..encrypted.len().min(3)] {
         b"v10" | b"v11" => {
             let Some(key) = key else {
                 return Decrypted::Unreadable;
             };
-            // "v10" + 12-byte nonce + ciphertext + 16-byte tag.
-            if encrypted.len() < 3 + 12 + 16 {
-                return Decrypted::Unreadable;
-            }
-            match aes_gcm_open(key, &encrypted[3..15], &encrypted[15..]).and_then(bound_to_host) {
+            match decrypt_versioned_aes_gcm(host, encrypted, key) {
                 Some(value) => Decrypted::Value(value),
                 None => Decrypted::Unreadable,
             }
         }
-        // The key is held by the browser's own elevated service.
+        // The key is held by the browser's own elevated service (IElevator)
+        // with caller-path validation; external processes cannot unwrap it
+        // legally.
         b"v20" => Decrypted::AppBound,
         // A DPAPI blob of its own, as versions before 80 kept every value.
-        _ => match dpapi_unwrap(encrypted).and_then(|bytes| bound_to_host(bytes.to_vec())) {
+        _ => match dpapi_unwrap(encrypted)
+            .and_then(|bytes| strip_domain_binding(host, bytes.to_vec()))
+        {
             Some(value) => Decrypted::Value(value),
             None => Decrypted::Unreadable,
         },
@@ -598,10 +809,13 @@ pub(crate) fn read_chromium(
         [],
         |row| row.get(0),
     )?;
+    let partitioned_count = partitioned.max(0) as usize;
     let mut set = CookieSet {
-        skipped: partitioned.max(0) as usize,
+        skipped: partitioned_count,
+        partitioned: partitioned_count,
         ..CookieSet::default()
     };
+    let mut seen: HashSet<(String, String, String)> = HashSet::new();
     // `expires_utc` is microseconds since 1601; `samesite` is -1
     // unspecified, 0 none, 1 lax, 2 strict; `is_persistent` 0 means a
     // session cookie.
@@ -617,18 +831,22 @@ pub(crate) fn read_chromium(
             .map(ring::aead::LessSafeKey::new)
     });
     let mut rows = statement.query([MAX_ROWS as i64 + 1])?;
-    let mut seen = 0;
+    let mut seen_rows = 0;
     while let Some(row) = rows.next()? {
-        seen += 1;
-        if seen > MAX_ROWS {
+        seen_rows += 1;
+        if seen_rows > MAX_ROWS {
             set.truncated = true;
             break;
         }
         let (Some(host), Some(name), Some(plain)) = (text(row, 0), text(row, 1), text(row, 2))
         else {
-            set.skipped += 1;
+            set.skip(SkipReason::Malformed);
             continue;
         };
+        let path = text(row, 4)
+            .filter(|path| path.starts_with('/'))
+            .unwrap_or_else(|| "/".into());
+        let secure = row.get::<_, i64>(6).unwrap_or(0) != 0;
         let persistent = row.get::<_, i64>(9).unwrap_or(1) != 0;
         let expires = chromium_time_to_unix_s(row.get::<_, i64>(5).unwrap_or(0));
         let expires_unix_s = if persistent { expires } else { None };
@@ -638,17 +856,19 @@ pub(crate) fn read_chromium(
             host,
             name,
             value: String::new(),
-            path: String::new(),
+            path,
             expires_unix_s,
-            secure: false,
+            secure,
             http_only: false,
             same_site: SameSite::Unspecified,
         };
-        if !usable(&probe, now_unix_s) {
-            set.skipped += 1;
+        if let Err(reason) = usable_reason(&probe, now_unix_s) {
+            set.skip(reason);
             continue;
         }
-        let Cookie { host, name, .. } = probe;
+        let Cookie {
+            host, name, path, ..
+        } = probe;
         let encrypted = row.get::<_, Vec<u8>>(3).unwrap_or_default();
         let value = match decrypt_value(&host, &plain, &encrypted, opening.as_ref()) {
             Decrypted::Value(value) => value,
@@ -665,11 +885,9 @@ pub(crate) fn read_chromium(
             host,
             name,
             value,
-            path: text(row, 4)
-                .filter(|path| path.starts_with('/'))
-                .unwrap_or_else(|| "/".into()),
+            path,
             expires_unix_s,
-            secure: row.get::<_, i64>(6).unwrap_or(0) != 0,
+            secure,
             http_only: row.get::<_, i64>(7).unwrap_or(0) != 0,
             same_site: match row.get::<_, i64>(8).unwrap_or(-1) {
                 0 => SameSite::None,
@@ -678,11 +896,45 @@ pub(crate) fn read_chromium(
                 _ => SameSite::Unspecified,
             },
         };
-        if !set.offer(cookie, now_unix_s) {
+        if !set.offer_first(cookie, now_unix_s, &mut seen) {
             break;
         }
     }
+    set.finalize();
     Ok(set)
+}
+
+/// Summary of the encryption metadata stored in Chromium `Local State`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LocalStateKeys {
+    pub has_dpapi_v10_key: bool,
+    pub has_app_bound_key: bool,
+    /// Raw decoded `APPB`-prefixed payload from `os_crypt.app_bound_encrypted_key`,
+    /// when valid Base64 with an `"APPB"` header.
+    pub app_bound_payload_len: usize,
+}
+
+/// Inspects `Local State` JSON for legacy DPAPI (`os_crypt.encrypted_key`) and
+/// App-Bound Encryption (`os_crypt.app_bound_encrypted_key` starting with `APPB`).
+pub fn inspect_local_state(local_state: &[u8]) -> Option<LocalStateKeys> {
+    use base64::Engine as _;
+    let value: serde_json::Value = serde_json::from_slice(local_state).ok()?;
+    let os_crypt = value.get("os_crypt")?;
+    let has_dpapi_v10_key = os_crypt
+        .get("encrypted_key")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok())
+        .is_some_and(|raw| raw.starts_with(b"DPAPI"));
+    let app_bound_blob = os_crypt
+        .get("app_bound_encrypted_key")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok())
+        .filter(|raw| raw.starts_with(b"APPB"));
+    Some(LocalStateKeys {
+        has_dpapi_v10_key,
+        has_app_bound_key: app_bound_blob.is_some(),
+        app_bound_payload_len: app_bound_blob.map_or(0, |b| b.len()),
+    })
 }
 
 /// The AES key a Chromium `Local State` holds for cookie encryption, read
@@ -1055,5 +1307,130 @@ mod tests {
         );
         let big = vec![b'a'; crate::security::ipc::MAX_MESSAGE_BYTES + 1];
         assert_eq!(parse_import_file(&big, NOW), Err(CookieFileError::TooLarge));
+    }
+
+    #[test]
+    fn v20_structure_aes_gcm_domain_binding_and_local_state_are_verified() {
+        use base64::Engine as _;
+        use ring::aead::{self, LessSafeKey, UnboundKey};
+
+        let key = [11u8; 32];
+        let nonce = [22u8; 12];
+        let host = ".accounts.google.com";
+        let digest = ring::digest::digest(&ring::digest::SHA256, host.as_bytes());
+        let mut payload = digest.as_ref().to_vec();
+        payload.extend_from_slice(b"v20-session-token");
+
+        let unbound = UnboundKey::new(&aead::AES_256_GCM, &key).unwrap();
+        let sealing = LessSafeKey::new(unbound);
+        let mut in_out = payload;
+        sealing
+            .seal_in_place_append_tag(
+                aead::Nonce::assume_unique_for_key(nonce),
+                aead::Aad::empty(),
+                &mut in_out,
+            )
+            .unwrap();
+
+        let mut v20_blob = b"v20".to_vec();
+        v20_blob.extend_from_slice(&nonce);
+        v20_blob.extend_from_slice(&in_out);
+
+        // Authorized decryption with matching key and domain hash succeeds.
+        assert_eq!(
+            decrypt_v20_with_key(host, &v20_blob, &key),
+            Decrypted::Value("v20-session-token".into())
+        );
+        // Without bypassing App-Bound Elevation Service, read_chromium treats v20
+        // as AppBound (never guessing or fabricating values).
+        assert_eq!(
+            decrypt_value(
+                host,
+                "",
+                &v20_blob,
+                Some(&LessSafeKey::new(
+                    UnboundKey::new(&aead::AES_256_GCM, &key).unwrap()
+                ))
+            ),
+            Decrypted::AppBound
+        );
+        // Wrong key or truncated blob fails authentication cleanly.
+        assert_eq!(
+            decrypt_v20_with_key(host, &v20_blob, &[99u8; 32]),
+            Decrypted::Unreadable
+        );
+        assert_eq!(
+            decrypt_v20_with_key(host, b"v20short", &key),
+            Decrypted::Unreadable
+        );
+        // Wrong domain leaves foreign SHA-256 prefix intact (non-UTF-8) -> Unreadable.
+        assert_eq!(
+            decrypt_v20_with_key(".other.example", &v20_blob, &key),
+            Decrypted::Unreadable
+        );
+
+        // Local State inspection detects both DPAPI v10 and APPB v20 keys.
+        let appb = b"APPB\x01\x00\x00\x00dummy-app-bound-key";
+        let dpapi = b"DPAPI\x01\x00\x00\x00dummy-dpapi-key";
+        let local_state = serde_json::json!({
+            "os_crypt": {
+                "encrypted_key": base64::engine::general_purpose::STANDARD.encode(dpapi),
+                "app_bound_encrypted_key": base64::engine::general_purpose::STANDARD.encode(appb)
+            }
+        });
+        let info = inspect_local_state(local_state.to_string().as_bytes()).unwrap();
+        assert!(info.has_dpapi_v10_key);
+        assert!(info.has_app_bound_key);
+        assert_eq!(info.app_bound_payload_len, appb.len());
+    }
+
+    #[test]
+    fn deduplication_iso_expiry_and_granular_counters_work_in_db_and_files() {
+        let conn = chromium_db();
+        let future_us = chromium_time(NOW + 86_400);
+        let past_us = chromium_time(NOW - 86_400);
+        // Same (host_key, name, path) twice: newest by last_access_utc comes first and wins.
+        conn.execute(
+            "INSERT INTO cookies
+                (host_key,top_frame_site_key,name,value,encrypted_value,path,expires_utc,is_secure,is_httponly,last_access_utc,samesite,is_persistent)
+             VALUES
+                ('.yandex.ru','','Session_id','old-val',X'','/',?1,1,1,100,1,1),
+                ('.YANDEX.RU','','Session_id','new-val',X'','/',?1,1,1,200,1,1),
+                ('.yandex.ru','','expired','x',X'','/',?2,1,1,50,1,1),
+                ('.yandex.ru','https://site.example','chip','x',X'','/',?1,1,1,50,1,1),
+                ('bad.example','','__Host-bad','x',X'','/sub',?1,0,1,50,1,1),
+                ('.app.example','','abe','',X'763230AA','/',?1,1,1,50,1,1)",
+            params![future_us, past_us],
+        )
+        .unwrap();
+        let set = read_chromium(&conn, None, NOW).unwrap();
+        assert_eq!(set.cookies.len(), 1);
+        assert_eq!(set.cookies[0].value, "new-val");
+        assert_eq!(set.duplicates, 1);
+        assert_eq!(set.expired, 1);
+        assert_eq!(set.partitioned, 1);
+        assert_eq!(set.malformed, 1);
+        assert_eq!(set.skipped, 3);
+        assert_eq!(set.app_bound, 1);
+        assert_eq!(set.total, 6);
+
+        // JSON with duplicate entry (later replaces earlier), ISO timestamp, expired, and CHIPS.
+        let json = r#"[
+            {"domain":".google.com","name":"SID","value":"first","expirationDate":"2030-01-01T00:00:00Z"},
+            {"domain":".google.com","name":"SID","value":"second","expirationDate":"2030-01-01T00:00:00Z"},
+            {"domain":".old.example","name":"old","value":"v","expirationDate":"2020-01-01T00:00:00Z"},
+            {"domain":".chip.example","name":"c","value":"v","partitionKey":{"topLevelSite":"https://a.example"}},
+            {"domain":"localhost","name":"loc","value":"v"}
+        ]"#;
+        let parsed = parse_import_file(json.as_bytes(), NOW).unwrap();
+        assert_eq!(parsed.cookies.len(), 1);
+        assert_eq!(parsed.cookies[0].value, "second");
+        assert_eq!(parsed.cookies[0].expires_unix_s, Some(1_893_456_000));
+        assert_eq!(parsed.duplicates, 1);
+        assert_eq!(parsed.expired, 1);
+        assert_eq!(parsed.partitioned, 1);
+        assert_eq!(parsed.malformed, 1);
+        assert_eq!(parsed.skipped, 3);
+        assert_eq!(parsed.total, 5);
     }
 }

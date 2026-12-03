@@ -632,3 +632,64 @@ test("an app-bound browser report points directly to the file cookie importer", 
   await expect(page.locator('[data-action="cookies-file"]')).toBeFocused();
   expect(errors).toEqual([]);
 });
+
+test("cookies can be pasted from textarea or clipboard and detailed skip/duplicate breakdown is shown", async ({ page }) => {
+  const card = page.locator(".section", { has: page.locator("h2", { hasText: "Cookie (входы на сайты) из файла" }) });
+  const json = '[{"domain":".google.com","name":"SID","value":"tok"}]';
+  const errors = await open(page, {
+    "migration.import_cookies_file": {
+      total: 15,
+      imported: 6,
+      duplicates: 3,
+      app_bound: 0,
+      unreadable: 0,
+      skipped: 6,
+      expired: 2,
+      partitioned: 3,
+      malformed: 1,
+      truncated: false,
+      error: null,
+      unsupported: false,
+    },
+  });
+
+  const textBox = page.locator('[data-action="cookies-text"]');
+  const runText = page.locator('[data-action="cookies-import-text"]');
+  await expect(runText).toBeDisabled();
+  await textBox.fill(json);
+  await expect(runText).toBeEnabled();
+  await runText.click();
+  await expect.poll(() => count(page, "migration.import_cookies_file")).toBe(1);
+  expect(await last(page, "migration.import_cookies_file")).toEqual({ text: json });
+  // Pasted cookie text is cleared right after import.
+  await expect(textBox).toHaveValue("");
+
+  const report = card.locator(".import-report");
+  await expect(report).toContainText("Всего обнаружено записей cookie: 15.");
+  await expect(report).toContainText("Перенесено cookie: 6.");
+  await expect(report).toContainText("Уже есть в Velocity или дубликаты (повторно не записывались): 3.");
+  await expect(report).toContainText("Пропущено cookie: 6");
+  await expect(report).toContainText("истёкшие: 2");
+  await expect(report).toContainText("изолированные / контейнеры (CHIPS): 3");
+  await expect(report).toContainText("некорректный / неподдерживаемый формат: 1");
+
+  // Clipboard paste button imports clipboard text and clears/handles unavailable clipboard cleanly.
+  await page.evaluate((payload) => {
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { readText: async () => payload },
+    });
+  }, json);
+  await page.locator('[data-action="cookies-paste"]').click();
+  await expect.poll(() => count(page, "migration.import_cookies_file")).toBe(2);
+
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { readText: async () => { throw new Error("denied"); } },
+    });
+  });
+  await page.locator('[data-action="cookies-paste"]').click();
+  await expect(card.locator(".notice.danger")).toContainText("Не удалось прочитать буфер обмена");
+  expect(errors).toEqual([]);
+});

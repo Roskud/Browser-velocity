@@ -783,8 +783,30 @@ fn attach_extension_popup_events(webview: &WebView, sink: ViewSink) -> WinResult
     Ok(())
 }
 
+fn attach_ui_context_menu(webview: &WebView) -> WinResult<()> {
+    let core = webview.webview().cast::<ICoreWebView2_11>()?;
+    let mut token = 0i64;
+    // SAFETY: registering an event handler on a live WebView; the COM calls
+    // inside it are made on objects the engine passes to the handler.
+    unsafe {
+        core.add_ContextMenuRequested(
+            &ContextMenuRequestedEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else { return Ok(()) };
+                let target = args.ContextMenuTarget()?;
+                if !com_bool(|v| target.IsEditable(v)) {
+                    args.SetHandled(true)?;
+                }
+                Ok(())
+            })),
+            &mut token,
+        )?;
+    }
+    Ok(())
+}
+
 pub fn attach_ui(webview: &WebView, sink: ViewSink) {
     log_failure("ui accelerators", attach_accelerators(webview, sink, true));
+    log_failure("ui context menu", attach_ui_context_menu(webview));
 }
 
 /// Clips the window to the same rounded corners its own page draws around
@@ -1733,12 +1755,41 @@ pub fn read_cookies(
                 list.Count(&mut count).map_err(|err| err.message())?;
                 for index in 0..count {
                     let cookie = list.GetValueAtIndex(index).map_err(|err| err.message())?;
+                    let path = com_string(|v| cookie.Path(v));
+                    let is_session = com_bool(|v| cookie.IsSession(v));
+                    let mut exp = -1.0f64;
+                    let expires_unix_s = if !is_session
+                        && cookie.Expires(&mut exp).is_ok()
+                        && exp.is_finite()
+                        && exp >= 0.0
+                    {
+                        Some(exp.round() as i64)
+                    } else {
+                        None
+                    };
+                    let mut ss = COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX;
+                    let same_site = match cookie.SameSite(&mut ss) {
+                        Ok(()) if ss == COREWEBVIEW2_COOKIE_SAME_SITE_KIND_STRICT => {
+                            crate::migration::SameSite::Strict
+                        }
+                        Ok(()) if ss == COREWEBVIEW2_COOKIE_SAME_SITE_KIND_NONE => {
+                            crate::migration::SameSite::None
+                        }
+                        Ok(()) if ss == COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX => {
+                            crate::migration::SameSite::Lax
+                        }
+                        _ => crate::migration::SameSite::Unspecified,
+                    };
                     cookies.push(super::host::StoredCookie {
                         name: com_string(|v| cookie.Name(v)),
                         value: com_string(|v| cookie.Value(v)),
                         domain: com_string(|v| cookie.Domain(v)),
+                        path: if path.is_empty() { "/".into() } else { path },
+                        expires_unix_s,
+                        is_session,
                         secure: com_bool(|v| cookie.IsSecure(v)),
                         http_only: com_bool(|v| cookie.IsHttpOnly(v)),
+                        same_site,
                     });
                 }
             }
@@ -2323,6 +2374,10 @@ fn attach_context_menu(
                     link_url: text(
                         com_bool(|v| about.HasLinkUri(v)),
                         com_string(|v| about.LinkUri(v)),
+                    ),
+                    link_text: text(
+                        com_bool(|v| about.HasLinkText(v)),
+                        com_string(|v| about.LinkText(v)),
                     ),
                     source_url: text(
                         com_bool(|v| about.HasSourceUri(v)),

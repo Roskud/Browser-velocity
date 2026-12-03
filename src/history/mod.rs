@@ -31,6 +31,16 @@ pub struct HistoryUrl {
     pub last_visit: i64,
 }
 
+/// A manually added shortcut shown on `velocity://newtab`.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct NewTabSite {
+    pub id: i64,
+    pub title: String,
+    pub url: String,
+    pub host: String,
+    pub position: i64,
+}
+
 #[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct Visit {
     pub visit_id: i64,
@@ -598,7 +608,14 @@ pub fn clear(conn: &mut Connection) -> Result<()> {
     tx.execute("DELETE FROM newtab_hidden_sites", [])?;
     tx.execute("DELETE FROM closed_tabs", [])?;
     tx.execute("DELETE FROM sessions WHERE kind = 'previous'", [])?;
-    let kept = bookmarked_hosts(&tx)?;
+    let mut kept = bookmarked_hosts(&tx)?;
+    {
+        let mut stmt = tx.prepare("SELECT host FROM newtab_sites WHERE host != ''")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        for host in rows {
+            kept.insert(host?);
+        }
+    }
     let hosts: Vec<String> = {
         let mut stmt = tx.prepare("SELECT host FROM favicons")?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
@@ -609,6 +626,117 @@ pub fn clear(conn: &mut Connection) -> Result<()> {
     }
     tx.commit()?;
     Ok(())
+}
+
+/// Normalizes a user-typed shortcut URL (`example.com` -> `https://example.com/`)
+/// and checks that it is safe to open from the New Tab page.
+pub fn normalize_newtab_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 2048 || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    let candidate = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("https://{trimmed}")
+    };
+    if !crate::bookmarks::is_allowed_url(&candidate) {
+        return None;
+    }
+    let parsed = url::Url::parse(&candidate).ok()?;
+    if matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_none_or(str::is_empty) {
+        return None;
+    }
+    Some(parsed.to_string())
+}
+
+fn clean_newtab_title(raw: &str, url: &str, host: &str) -> String {
+    let clean: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(120)
+        .collect();
+    if !clean.is_empty() {
+        clean
+    } else if !host.is_empty() {
+        host.strip_prefix("www.").unwrap_or(host).to_string()
+    } else {
+        url.to_string()
+    }
+}
+
+/// Lists all manually pinned shortcuts on the New Tab page in display order.
+pub fn list_newtab_sites(conn: &Connection) -> Result<Vec<NewTabSite>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, title, url, host, position FROM newtab_sites ORDER BY position, id",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok(NewTabSite {
+            id: row.get(0)?,
+            title: row.get(1)?,
+            url: row.get(2)?,
+            host: row.get(3)?,
+            position: row.get(4)?,
+        })
+    })?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(Into::into)
+}
+
+/// Adds a manually created shortcut to `newtab_sites`. Returns `None` if URL is invalid.
+pub fn add_newtab_site(
+    conn: &Connection,
+    title: &str,
+    raw_url: &str,
+    now_ms: i64,
+) -> Result<Option<NewTabSite>> {
+    let Some(url) = normalize_newtab_url(raw_url) else {
+        return Ok(None);
+    };
+    let host = crate::navigation::host_of(&url);
+    let title = clean_newtab_title(title, &url, &host);
+    let position: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(position), 0) + 1 FROM newtab_sites",
+        [],
+        |row| row.get(0),
+    )?;
+    conn.execute(
+        "INSERT INTO newtab_sites (title, url, host, position, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![title, url, host, position, now_ms],
+    )?;
+    Ok(Some(NewTabSite {
+        id: conn.last_insert_rowid(),
+        title,
+        url,
+        host,
+        position,
+    }))
+}
+
+/// Updates an existing shortcut in `newtab_sites`.
+pub fn update_newtab_site(
+    conn: &Connection,
+    id: i64,
+    title: &str,
+    raw_url: &str,
+) -> Result<std::result::Result<bool, &'static str>> {
+    let Some(url) = normalize_newtab_url(raw_url) else {
+        return Ok(Err("url_not_allowed"));
+    };
+    let host = crate::navigation::host_of(&url);
+    let title = clean_newtab_title(title, &url, &host);
+    let changed = conn.execute(
+        "UPDATE newtab_sites SET title = ?2, url = ?3, host = ?4 WHERE id = ?1",
+        params![id, title, url, host],
+    )?;
+    Ok(Ok(changed > 0))
+}
+
+/// Removes a manually pinned shortcut from `newtab_sites`.
+pub fn delete_newtab_site(conn: &Connection, id: i64) -> Result<bool> {
+    Ok(conn.execute("DELETE FROM newtab_sites WHERE id = ?1", [id])? > 0)
 }
 
 /// Hosts of all bookmarked addresses.
@@ -1547,5 +1675,55 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn newtab_sites_are_manual_unlimited_and_survive_history_clear() {
+        let mut conn = conn();
+        // Recording history does not add anything to newtab_sites.
+        record_visit(
+            &conn,
+            "https://visited.example/",
+            "Visited",
+            1_000,
+            Transition::Typed,
+        )
+        .unwrap();
+        assert!(list_newtab_sites(&conn).unwrap().is_empty());
+
+        // Disallowed URL schemes are rejected.
+        assert!(add_newtab_site(&conn, "Bad", "javascript:alert(1)", 10)
+            .unwrap()
+            .is_none());
+
+        // Unlimited count: more than 8 shortcuts can be added cleanly.
+        let mut ids = Vec::new();
+        for idx in 0..12 {
+            let site = add_newtab_site(
+                &conn,
+                &format!("Site {idx}"),
+                &format!("s{idx}.example"),
+                10 + idx,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(site.url, format!("https://s{idx}.example/"));
+            ids.push(site.id);
+        }
+        assert_eq!(list_newtab_sites(&conn).unwrap().len(), 12);
+
+        // Edit and delete work, and clearing browsing history preserves shortcuts.
+        assert_eq!(
+            update_newtab_site(&conn, ids[0], "Updated", "https://updated.example/home").unwrap(),
+            Ok(true)
+        );
+        assert!(delete_newtab_site(&conn, ids[1]).unwrap());
+        clear(&mut conn).unwrap();
+
+        let remaining = list_newtab_sites(&conn).unwrap();
+        assert_eq!(remaining.len(), 11);
+        assert_eq!(remaining[0].title, "Updated");
+        assert_eq!(remaining[0].url, "https://updated.example/home");
+        assert!(remaining.iter().all(|s| s.id != ids[1]));
     }
 }

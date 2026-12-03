@@ -18,6 +18,7 @@ use crate::{
 /// Popup kinds the toolbar may request.
 const POPUP_KINDS: &[&str] = &[
     "omnibox",
+    "omnibox_menu",
     "main_menu",
     "tab_menu",
     "bookmark_folder",
@@ -357,7 +358,7 @@ fn popup_data(win: &BrowserWindow, core: &Core, kind: &str, data: Value) -> Valu
                     && !win.nav.get(&tab.id).is_some_and(|meta| meta.translated)
             }),
         }),
-        "omnibox" => {
+        "omnibox" | "omnibox_menu" => {
             // Never trust text supplied for the address bar beyond its size.
             let text: String = data
                 .get("text")

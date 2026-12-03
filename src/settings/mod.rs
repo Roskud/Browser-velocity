@@ -289,6 +289,14 @@ pub struct Settings {
     pub translate_target: String,
     /// Languages the user asked never to be offered a translation from.
     pub translate_never: Vec<String>,
+
+    // ---- Onboarding & notifications -----------------------------------------
+    /// Whether the first-run setup wizard has been completed or dismissed.
+    #[serde(default)]
+    pub onboarding_completed: bool,
+    /// Show notifications when a selected proxy or VPN stops responding.
+    #[serde(default = "yes")]
+    pub notify_proxy_issues: bool,
 }
 
 fn yes() -> bool {
@@ -376,6 +384,9 @@ impl Default for Settings {
             translate_offer: true,
             translate_target: String::new(),
             translate_never: Vec::new(),
+
+            onboarding_completed: false,
+            notify_proxy_issues: true,
         }
     }
 }

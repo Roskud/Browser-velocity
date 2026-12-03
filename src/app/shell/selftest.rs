@@ -533,6 +533,7 @@ pub struct SelfTest {
     #[cfg(windows)]
     import_cookie_lock: Option<std::fs::File>,
     import_cookie_value: String,
+    import_cookie_expires: i64,
     import_other: Option<rusqlite::Connection>,
     /// The extension step: its progress, the identifier of its extension,
     /// what the engine last reported, when the current wait began, what
@@ -937,6 +938,7 @@ impl SelfTest {
             #[cfg(windows)]
             import_cookie_lock: None,
             import_cookie_value: String::new(),
+            import_cookie_expires: 0,
             import_other: None,
             extension_phase: 0,
             extension_id: String::new(),
@@ -2260,11 +2262,21 @@ fn step_import(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             let mut random = [0u8; 8];
             let _ = getrandom::fill(&mut random);
             test.import_cookie_value = random.iter().map(|b| format!("{b:02x}")).collect();
+            let expiry = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as i64
+                + 30 * 86_400;
+            test.import_cookie_expires = expiry;
             let value = test.import_cookie_value.as_str();
+            let make_cookie = |host: &str, name: &str| FixtureCookie {
+                expires_unix_s: expiry,
+                ..FixtureCookie::new(host, name, value)
+            };
             let cookies = [
-                FixtureCookie::new(COOKIE_HOST, "velocity_host", value),
-                FixtureCookie::new(COOKIE_DOMAIN, "velocity_domain", value),
-                FixtureCookie::new(COOKIE_HOST, "__Host-velocity", value),
+                make_cookie(COOKIE_HOST, "velocity_host"),
+                make_cookie(COOKIE_DOMAIN, "velocity_domain"),
+                make_cookie(COOKIE_HOST, "__Host-velocity"),
             ];
             // On Windows the values are encrypted as Chrome encrypts them,
             // with a key wrapped by DPAPI for this user in Local State.
@@ -2522,6 +2534,21 @@ fn step_import(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                     "the imported cookies lost Secure or HttpOnly: {host:?} {domain:?}"
                 ));
             }
+            if host.path != "/" || domain.path != "/" {
+                return Poll::Fail(format!(
+                    "the imported cookies lost Path: {host:?} {domain:?}"
+                ));
+            }
+            if host.is_session
+                || host
+                    .expires_unix_s
+                    .is_none_or(|e| (e - test.import_cookie_expires).abs() > 2)
+                || host.same_site != crate::migration::SameSite::Lax
+            {
+                return Poll::Fail(format!(
+                    "the imported cookie lost Expiry or SameSite: {host:?}"
+                ));
+            }
             if domain.domain.trim_start_matches('.') != COOKIE_DOMAIN.trim_start_matches('.') {
                 return Poll::Fail(format!("the domain cookie is kept for {}", domain.domain));
             }
@@ -2538,9 +2565,70 @@ fn step_import(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                 return Poll::Fail("the engine did not keep the \"__Host-\" cookie".into());
             }
             test.import_cookie_checked = Some(format!(
-                "a cookie of the host alone stayed one, for \"{}\"; the __Host- cookie was kept",
+                "a cookie of the host alone stayed one, for \"{}\"; the __Host- cookie, Path, Expires and SameSite were kept",
                 host.domain
             ));
+            // Verify idempotency: re-importing the same cookies skips identical entries.
+            let slot = test.import_outcome.clone();
+            let (window, tab) = (win.id(), win.strip.active_id());
+            let started = crate::migration::commands::start_import(
+                core,
+                &test.import_source,
+                crate::migration::Options {
+                    bookmarks: false,
+                    history: false,
+                    cookies: true,
+                    tabs: false,
+                },
+                move |app, outcome| match outcome {
+                    Ok(imported) => crate::migration::commands::put_cookies(
+                        app,
+                        window,
+                        tab,
+                        imported,
+                        Box::new(move |_, report| {
+                            if let Ok(mut slot) = slot.lock() {
+                                *slot = Some(Ok(report));
+                            }
+                        }),
+                    ),
+                    Err(err) => {
+                        if let Ok(mut slot) = slot.lock() {
+                            *slot = Some(Err(format!("{} ({err})", err.code())));
+                        }
+                    }
+                },
+            );
+            if let Err(err) = started {
+                return Poll::Fail(format!(
+                    "the idempotent cookie re-import could not start: {}",
+                    err.message
+                ));
+            }
+            test.import_phase = 6;
+            Poll::Pending
+        }
+        // Re-importing the same cookies must not write duplicates into WebView2.
+        6 => {
+            let Some(outcome) = test
+                .import_outcome
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take())
+            else {
+                return Poll::Pending;
+            };
+            let report = match outcome {
+                Ok(report) => report,
+                Err(err) => return Poll::Fail(format!("the re-import failed: {err}")),
+            };
+            let cookies = report.cookies.clone().unwrap_or_default();
+            if cookies.imported != 0 || cookies.duplicates != 3 || cookies.error.is_some() {
+                return Poll::Fail(format!(
+                    "re-importing identical cookies wrote duplicates: {cookies:?}"
+                ));
+            }
+            test.import_phase = 2;
             Poll::Pending
         }
         // The bar of the other browser is this one's now, and is shown.

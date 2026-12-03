@@ -2188,6 +2188,15 @@ impl BrowserWindow {
             ContextAction::OpenInNewTab(url) if is_web_url(&url) => {
                 self.open_url(core, &url, Disposition::Background, opener);
             }
+            ContextAction::OpenLink(url) if is_web_url(&url) => {
+                self.open_url(core, &url, Disposition::Current, opener);
+            }
+            ContextAction::OpenInNewWindow(url) if is_web_url(&url) => {
+                core.queue(AppAction::NewWindow {
+                    private: false,
+                    urls: vec![url],
+                });
+            }
             ContextAction::OpenInPrivateWindow(url) if is_web_url(&url) => {
                 core.queue(AppAction::NewWindow {
                     private: true,

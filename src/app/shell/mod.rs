@@ -960,6 +960,9 @@ impl App {
                     }
                 }
                 ProxyEvent::Down { name, direct } => {
+                    if !self.core.settings.notify_proxy_issues {
+                        continue;
+                    }
                     // The two outcomes must never be confused: either
                     // traffic is blocked, or it is going out directly.
                     let key = if *direct {

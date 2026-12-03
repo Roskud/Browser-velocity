@@ -172,6 +172,12 @@ const CAPABILITIES: &[(&str, &[Who])] = &[
         "search.engines",
         &[Who::Overlay, Who::Page(P::Settings), Who::Page(P::NewTab)],
     ),
+    // --- newtab & onboarding -------------------------------------------------
+    ("newtab.", &[Who::Page(P::NewTab)]),
+    (
+        "onboarding.",
+        &[Who::Page(P::NewTab), Who::Page(P::Settings)],
+    ),
     // --- history -------------------------------------------------------------
     ("history.top_sites", &[Who::Page(P::NewTab)]),
     ("history.remove_site", &[Who::Page(P::NewTab)]),

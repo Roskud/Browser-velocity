@@ -388,10 +388,19 @@
   flex: none;
   align-items: center;
   gap: 6px;
-  padding: 3px 9px;
+  padding: 4px 10px;
+  border: 1px solid transparent;
   border-radius: calc(999px * var(--round));
   background: var(--bg-3);
+  color: var(--text-1);
+  font-family: var(--font-ui);
   font-size: var(--font-size-s);
+}
+button.rule-target.interactive {
+  cursor: pointer;
+}
+button.rule-target.interactive:hover {
+  border-color: var(--line-strong);
 }
 .rule-target .icon {
   width: 13px;
@@ -401,9 +410,80 @@
   background: var(--accent-soft);
   color: var(--accent-hover);
 }
+.rule-target.warn {
+  background: var(--warn-soft, rgba(240, 173, 78, 0.14));
+  color: var(--warn);
+}
 .rule-target.block {
   background: var(--danger-soft);
   color: var(--danger);
+}
+.rule-target .status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--text-3);
+}
+.rule-target .status-dot.ok {
+  background: var(--ok);
+}
+.rule-target .status-dot.down {
+  background: var(--danger);
+}
+.rule-target .status-dot.checking {
+  background: var(--accent);
+}
+.rule-target .rule-kind {
+  font-size: var(--font-size-xs);
+  font-weight: 600;
+  opacity: 0.8;
+}
+.rule-target .rule-latency {
+  font-size: var(--font-size-xs);
+  font-variant-numeric: tabular-nums;
+  opacity: 0.85;
+}
+.rule-target .rule-latency.down {
+  color: var(--danger);
+  opacity: 1;
+}
+.rule-target .rule-reassign {
+  text-decoration: underline;
+}
+.delete-per-rule {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+.delete-rule-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.delete-rule-pattern {
+  flex: 1 1 40%;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--font-size-s);
+}
+.delete-rule-row .select {
+  flex: 1 1 60%;
+  min-width: 0;
+}
+.delete-rule-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.delete-rule-chip {
+  padding: 2px 8px;
+  border-radius: var(--radius-s);
+  background: var(--bg-2);
+  font-size: var(--font-size-xs);
 }
 .list-item .row-actions.always {
   opacity: 1;

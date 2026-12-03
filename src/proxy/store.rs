@@ -262,16 +262,99 @@ fn id_list(ids: &[i64]) -> String {
         .join(",")
 }
 
-/// Deletes proxies (their check history and rules that use them go with
-/// them). Returns how many existed.
-pub fn delete(conn: &Connection, ids: &[i64]) -> Result<usize> {
+/// What should happen to a rule whose assigned proxy is being deleted.
+#[derive(serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleResolutionAction {
+    Proxy,
+    Direct,
+    Disable,
+}
+
+#[derive(serde::Deserialize, Clone, Debug)]
+pub struct RuleResolution {
+    pub rule_id: i64,
+    pub action: RuleResolutionAction,
+    #[serde(default)]
+    pub proxy_id: Option<i64>,
+}
+
+/// Deletes proxies while preserving rules that used them: applies any explicit
+/// `resolutions` (reassigning to a surviving proxy, switching explicitly to
+/// direct, or disabling), and disables any remaining referencing rules with
+/// `proxy_id = NULL` instead of cascading or silently changing to direct.
+pub fn delete_with_resolution(
+    conn: &Connection,
+    ids: &[i64],
+    resolutions: &[RuleResolution],
+) -> Result<usize> {
     if ids.is_empty() {
         return Ok(0);
     }
-    Ok(conn.execute(
-        &format!("DELETE FROM proxies WHERE id IN ({})", id_list(ids)),
-        [],
-    )?)
+    let id_csv = id_list(ids);
+    let tx = conn.unchecked_transaction()?;
+    let affected: Vec<i64> = {
+        let mut stmt = tx.prepare(&format!(
+            "SELECT id FROM proxy_rules WHERE proxy_id IN ({id_csv})"
+        ))?;
+        let rows = stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<i64>>>()?;
+        rows
+    };
+
+    for rule_id in affected {
+        let res = resolutions.iter().find(|r| r.rule_id == rule_id);
+        match res {
+            Some(r) if r.action == RuleResolutionAction::Proxy => {
+                let Some(next_id) = r.proxy_id.filter(|id| !ids.contains(id)) else {
+                    tx.execute(
+                        "UPDATE proxy_rules SET enabled = 0, proxy_id = NULL WHERE id = ?1",
+                        [rule_id],
+                    )?;
+                    continue;
+                };
+                let exists: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM proxies WHERE id = ?1)",
+                    [next_id],
+                    |row| row.get(0),
+                )?;
+                if exists {
+                    tx.execute(
+                        "UPDATE proxy_rules SET proxy_id = ?2 WHERE id = ?1",
+                        params![rule_id, next_id],
+                    )?;
+                } else {
+                    tx.execute(
+                        "UPDATE proxy_rules SET enabled = 0, proxy_id = NULL WHERE id = ?1",
+                        [rule_id],
+                    )?;
+                }
+            }
+            Some(r) if r.action == RuleResolutionAction::Direct => {
+                tx.execute(
+                    "UPDATE proxy_rules SET action = 'direct', proxy_id = NULL WHERE id = ?1",
+                    [rule_id],
+                )?;
+            }
+            _ => {
+                tx.execute(
+                    "UPDATE proxy_rules SET enabled = 0, proxy_id = NULL WHERE id = ?1",
+                    [rule_id],
+                )?;
+            }
+        }
+    }
+
+    let deleted = tx.execute(&format!("DELETE FROM proxies WHERE id IN ({id_csv})"), [])?;
+    tx.commit()?;
+    Ok(deleted)
+}
+
+/// Deletes proxies (their check history goes with them, and rules that used them
+/// are disabled rather than deleted). Returns how many existed.
+pub fn delete(conn: &Connection, ids: &[i64]) -> Result<usize> {
+    delete_with_resolution(conn, ids, &[])
 }
 
 pub fn set_favorite(conn: &Connection, ids: &[i64], favorite: bool) -> Result<usize> {
@@ -1462,22 +1545,71 @@ mod tests {
     }
 
     #[test]
-    fn deleting_a_proxy_removes_the_rules_that_use_it() {
+    fn deleting_a_proxy_disables_rules_by_default_and_supports_resolution() {
         let conn = db();
         let vault = MemoryVault::new();
-        let proxy = insert(&conn, &vault, &draft("a.example", 1080, "", None)).unwrap();
-        insert_rule(&conn, &rule("example.com", RuleAction::Proxy, Some(proxy)))
+        let p1 = insert(&conn, &vault, &draft("a.example", 1080, "", None)).unwrap();
+        let p2 = insert(&conn, &vault, &draft("b.example", 1080, "", None)).unwrap();
+        let r_disable = insert_rule(&conn, &rule("one.example", RuleAction::Proxy, Some(p1)))
             .unwrap()
             .unwrap();
-        insert_rule(&conn, &rule("example.org", RuleAction::Direct, None))
+        let r_reassign = insert_rule(&conn, &rule("two.example", RuleAction::Proxy, Some(p1)))
             .unwrap()
             .unwrap();
-        delete(&conn, &[proxy]).unwrap();
+        let r_direct = insert_rule(&conn, &rule("three.example", RuleAction::Proxy, Some(p1)))
+            .unwrap()
+            .unwrap();
+        let r_other = insert_rule(&conn, &rule("four.example", RuleAction::Direct, None))
+            .unwrap()
+            .unwrap();
+
+        // Deleting one rule must never delete its proxy or sibling rules.
+        assert!(delete_rule(&conn, r_other).unwrap());
+        assert_eq!(list(&conn).unwrap().len(), 2);
+
+        delete_with_resolution(
+            &conn,
+            &[p1],
+            &[
+                RuleResolution {
+                    rule_id: r_reassign,
+                    action: RuleResolutionAction::Proxy,
+                    proxy_id: Some(p2),
+                },
+                RuleResolution {
+                    rule_id: r_direct,
+                    action: RuleResolutionAction::Direct,
+                    proxy_id: None,
+                },
+            ],
+        )
+        .unwrap();
+
         let rules = list_rules(&conn).unwrap();
-        // A rule must never silently change meaning (e.g. fall back to a
-        // direct connection) because its proxy is gone.
-        assert_eq!(rules.len(), 1);
-        assert_eq!(rules[0].pattern, "example.org");
+        assert_eq!(rules.len(), 3);
+        let one = rules.iter().find(|r| r.id == r_disable).unwrap();
+        assert_eq!(
+            (one.action, one.proxy_id, one.enabled),
+            (RuleAction::Proxy, None, false)
+        );
+        let two = rules.iter().find(|r| r.id == r_reassign).unwrap();
+        assert_eq!(
+            (two.action, two.proxy_id, two.enabled),
+            (RuleAction::Proxy, Some(p2), true)
+        );
+        let three = rules.iter().find(|r| r.id == r_direct).unwrap();
+        assert_eq!(
+            (three.action, three.proxy_id, three.enabled),
+            (RuleAction::Direct, None, true)
+        );
+
+        // Deleting p2 via default `delete` preserves `two.example` as disabled rather than deleting it.
+        delete(&conn, &[p2]).unwrap();
+        let rules = list_rules(&conn).unwrap();
+        assert_eq!(rules.len(), 3);
+        let two = rules.iter().find(|r| r.id == r_reassign).unwrap();
+        assert!(!two.enabled);
+        assert_eq!(two.proxy_id, None);
     }
     const KEY_ID: &str = "b831381d-6324-4d53-ad4f-8cda48b30811";
     const KEY_PBK: &str = "Z84J2IelR9ch3k8VtlVhhs5ycBUlXA7wHBWcBrjqnAw";

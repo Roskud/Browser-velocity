@@ -2781,3 +2781,137 @@ fn update_addresses_name_the_store() {
         assert_eq!(store_of(other), None, "{other:?}");
     }
 }
+
+#[test]
+fn multiple_edge_and_chrome_profiles_separate_v10_v20_and_locked_errors() {
+    use base64::Engine as _;
+
+    let computer = Computer::new();
+    let edge_root = computer.local("Microsoft/Edge/User Data");
+    let edge_default = edge_root.join("Default");
+    let edge_work = edge_root.join("Profile 1");
+    let chrome_default = computer.local("Google/Chrome/User Data/Default");
+
+    let key = [19u8; 32];
+    let dpapi_b64: Option<String> = {
+        #[cfg(windows)]
+        {
+            crate::security::vault::protect_foreign(&key).map(|blob| {
+                let mut raw = b"DPAPI".to_vec();
+                raw.extend_from_slice(&blob);
+                base64::engine::general_purpose::STANDARD.encode(raw)
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    };
+    let appb_b64 = base64::engine::general_purpose::STANDARD.encode(b"APPB\x01\x02\x03");
+
+    fs::create_dir_all(&edge_default).unwrap();
+    fs::create_dir_all(&edge_work).unwrap();
+    write_chromium_history(&edge_default, &[]).unwrap();
+    write_chromium_history(&edge_work, &[]).unwrap();
+    write_chromium_history(&chrome_default, &[]).unwrap();
+    write_chromium_cookies(
+        &edge_default,
+        &[FixtureCookie::new(".yandex.ru", "plain_edge", "ok-default")],
+    )
+    .unwrap();
+    super::testkit::write_chromium_cookies_sealed(
+        &edge_work,
+        &[FixtureCookie::new(".google.com", "SID", "work-v10")],
+        &key,
+    )
+    .unwrap();
+    // Add one v20 cookie row alongside the v10 row in Edge Profile 1.
+    {
+        let conn = rusqlite::Connection::open(edge_work.join("Network").join("Cookies")).unwrap();
+        conn.execute(
+            "INSERT INTO cookies VALUES
+                 (0, '.ya.ru', '', 'Session_id', '', ?1, '/', 13500000000000000, 1, 1, 50, 1, 1, 1, 1, 2, 443, 0, 0, 0)",
+            rusqlite::params![b"v20\x01\x02\x03encrypted-app-bound".to_vec()],
+        )
+        .unwrap();
+    }
+    fs::write(
+        edge_root.join("Local State"),
+        serde_json::json!({
+            "os_crypt": {
+                "encrypted_key": dpapi_b64.unwrap_or_default(),
+                "app_bound_encrypted_key": appb_b64
+            },
+            "profile": {
+                "info_cache": {
+                    "Default": { "name": "Личный", "active_time": 1700000000.0 },
+                    "Profile 1": { "name": "Работа", "active_time": 1750000000.0 }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Corrupt Chrome Cookies database is reported cleanly as Malformed(Part::Cookies).
+    fs::create_dir_all(chrome_default.join("Network")).unwrap();
+    fs::write(
+        chrome_default.join("Network").join("Cookies"),
+        b"corrupt sqlite bytes",
+    )
+    .unwrap();
+
+    let sources = computer.sources();
+    let edge_personal = sources
+        .iter()
+        .find(|s| s.short == "Edge" && s.profile == "Личный")
+        .unwrap();
+    let edge_work_src = sources
+        .iter()
+        .find(|s| s.short == "Edge" && s.profile == "Работа")
+        .unwrap();
+    let chrome_src = sources.iter().find(|s| s.short == "Chrome").unwrap();
+
+    assert!(edge_personal.cookies_app_bound);
+    assert!(edge_work_src.cookies_app_bound);
+    assert!(!chrome_src.cookies_app_bound);
+
+    // Edge Personal -> plaintext cookie works.
+    let mut g1 = gather(edge_personal, COOKIES, &computer.own, Language::Russian).unwrap();
+    let s1 = g1.take_cookies().unwrap().unwrap();
+    assert_eq!(s1.cookies.len(), 1);
+    assert_eq!(s1.cookies[0].value, "ok-default");
+
+    // Edge Work -> v20 is counted in app_bound; on Windows v10 also decrypts via DPAPI.
+    let mut g2 = gather(edge_work_src, COOKIES, &computer.own, Language::Russian).unwrap();
+    let s2 = g2.take_cookies().unwrap().unwrap();
+    assert_eq!(s2.app_bound, 1);
+    if cfg!(windows) {
+        assert_eq!(s2.cookies.len(), 1);
+        assert_eq!(s2.cookies[0].value, "work-v10");
+        assert_eq!(s2.unreadable, 0);
+    } else {
+        assert_eq!(s2.unreadable, 1);
+    }
+
+    // Corrupt Chrome DB -> Malformed(Part::Cookies).
+    assert!(matches!(
+        gather(chrome_src, COOKIES, &computer.own, Language::English),
+        Err(ImportError::Malformed(Part::Cookies))
+    ));
+
+    // Windows exclusive lock on Cookies -> Locked(Part::Cookies).
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let _lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(edge_default.join("Network").join("Cookies"))
+            .unwrap();
+        assert!(matches!(
+            gather(edge_personal, COOKIES, &computer.own, Language::English),
+            Err(ImportError::Locked(Part::Cookies))
+        ));
+    }
+}

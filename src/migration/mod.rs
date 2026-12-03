@@ -371,8 +371,13 @@ pub struct TabReport {
 /// into Velocity's database, and are counted here.
 #[derive(Serialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct CookieReport {
+    /// Total cookie entries examined in the source.
+    pub total: usize,
     /// Cookies the engine took.
     pub imported: usize,
+    /// Cookies skipped because an identical cookie was already present (either
+    /// earlier in the import source or already in Velocity's cookie store).
+    pub duplicates: usize,
     /// Cookies the other browser encrypts so that only it can read them
     /// (app-bound encryption of Chrome 127 and later).
     pub app_bound: usize,
@@ -381,6 +386,15 @@ pub struct CookieReport {
     /// Cookies left out (expired, of a container or partitioned, too large,
     /// damaged) or refused by the engine.
     pub skipped: usize,
+    /// Subset of `skipped` left out because the cookie was already expired.
+    pub expired: usize,
+    /// Subset of `skipped` left out because the cookie was container- or
+    /// site-partitioned (Firefox containers / Chromium CHIPS).
+    pub partitioned: usize,
+    /// Subset of `skipped` left out because the row or attributes were
+    /// malformed or unsupported (e.g. non-UTF-8, oversized, `localhost`, bad
+    /// `__Host-` prefix, or refused by the engine).
+    pub malformed: usize,
     /// The profile had more than the import takes; the rest was left.
     pub truncated: bool,
     /// Why no cookies were read at all, as a code the page has words for

@@ -666,30 +666,179 @@ async function test(ids) {
   await reload();
 }
 
+function proxyStatusMeta(proxy) {
+  if (!proxy) return { state: "unknown", text: t("pm.rule.proxy_missing"), latency: null };
+  if (proxy.checking) return { state: "checking", text: t("pm.checking"), latency: null };
+  if (proxy.down || (proxy.last_check && !proxy.last_check.ok)) {
+    const text = proxy.last_check && !proxy.last_check.ok ? statusText(proxy.last_check.status) : t("pm.badge.down");
+    return { state: "down", text, latency: null };
+  }
+  if (proxy.last_check && proxy.last_check.ok) {
+    const latency = proxy.last_check.latency_ms === null || proxy.last_check.latency_ms === undefined ? null : formatMs(proxy.last_check.latency_ms);
+    return { state: "ok", text: t("pm.status.ok"), latency };
+  }
+  return { state: "unknown", text: t("pm.never_checked"), latency: null };
+}
+
+function proxyOptionLabel(proxy) {
+  const meta = proxyStatusMeta(proxy);
+  const status = meta.latency ? `${meta.text}, ${meta.latency}` : meta.text;
+  return `${proxy.name} (${kindLabel(proxy.kind)} · ${status})`;
+}
+
 async function removeProxies(ids) {
   const names = ids.map((id) => proxyById(id)).filter(Boolean);
   if (names.length === 0) return;
   const one = names.length === 1;
-  const usedByRules = state.rules.filter((rule) => ids.includes(rule.proxy_id)).length;
+  const affectedRules = state.rules.filter((rule) => rule.action === "proxy" && ids.includes(rule.proxy_id));
   const whom = t(one ? "pm.delete.whom_one" : "pm.delete.whom_many");
-  const parts = [
+  const baseParts = [
     one ? t("pm.delete.one", { name: names[0].name }) : tn("pm.delete.many", names.length),
-    usedByRules === 1 ? t("pm.delete.rule", { whom }) : usedByRules ? tn("pm.delete.rules", usedByRules, { whom }) : "",
     ids.includes(state.active_id) ? t(one ? "pm.delete.active_one" : "pm.delete.active") : "",
-    // Tabs given one of these proxies lose it, and their separate storage
-    // goes with it.
     t(one ? "pm.delete.stores_one" : "pm.delete.stores"),
-  ];
-  const text = parts.filter(Boolean).join(" ");
-  const ok = await confirmDialog({
+  ].filter(Boolean);
+
+  if (affectedRules.length === 0) {
+    const ok = await confirmDialog({
+      title: t("pm.delete.title"),
+      text: baseParts.join(" "),
+      confirmLabel: t("common.delete"),
+      danger: true,
+    });
+    if (!ok) return;
+    for (const id of ids) selected.delete(id);
+    await mutate("proxy.delete", { ids });
+    return;
+  }
+
+  const alternatives = state.proxies.filter((proxy) => !ids.includes(proxy.id));
+  const ruleLabel = (rule) => {
+    const domains = rule.pattern.split("\n").filter(Boolean);
+    if (domains.length <= 1) return domains[0] || `#${rule.id}`;
+    return `${domains[0]} (+${domains.length - 1})`;
+  };
+
+  if (alternatives.length === 0) {
+    const choice = await dialog({
+      title: t("pm.delete.title"),
+      iconName: "alert",
+      build: () =>
+        h(
+          "div.form",
+          h("p.dialog-text", { text: baseParts.join(" ") }),
+          notice("warn", [
+            tn("pm.delete.rules_kept", affectedRules.length, { whom }),
+            t("pm.delete.no_alternatives"),
+          ].join(" ")),
+          h(
+            "div.delete-rule-list",
+            affectedRules.map((rule) => h("div.delete-rule-chip", h("span.mono", { text: ruleLabel(rule) })))
+          )
+        ),
+      buttons: [
+        { label: t("common.cancel"), kind: "ghost", value: null },
+        { label: t("pm.delete.action_direct"), kind: "danger", action: "direct", value: "direct" },
+        { label: t("pm.delete.action_disable"), kind: "primary", action: "disable", value: "disable" },
+      ],
+    });
+    if (!choice) return;
+    const resolutions = affectedRules.map((rule) => ({
+      rule_id: rule.id,
+      action: choice === "direct" ? "direct" : "disable",
+      proxy_id: null,
+    }));
+    for (const id of ids) selected.delete(id);
+    await mutate("proxy.delete", { ids, resolutions });
+    return;
+  }
+
+  let mode = "one";
+  const defaultChoice = `proxy:${alternatives[0].id}`;
+  let sharedChoice = defaultChoice;
+  const perRule = new Map(affectedRules.map((rule) => [rule.id, defaultChoice]));
+
+  const buildChoices = (value, onChange) =>
+    select(
+      [
+        ...alternatives.map((proxy) => [`proxy:${proxy.id}`, proxyOptionLabel(proxy)]),
+        ["disable", t("pm.delete.choice.disable")],
+        ["direct", t("pm.delete.choice.direct")],
+      ],
+      value,
+      onChange
+    );
+
+  const sharedBox = h(
+    "label.field",
+    h("span.field-label", { text: t("pm.delete.replacement_all") }),
+    buildChoices(sharedChoice, (val) => {
+      sharedChoice = val;
+    })
+  );
+  const perRuleBox = h(
+    "div.delete-per-rule",
+    affectedRules.map((rule) =>
+      h(
+        "div.delete-rule-row",
+        h("span.mono.delete-rule-pattern", { text: ruleLabel(rule), title: rule.pattern }),
+        buildChoices(perRule.get(rule.id), (val) => {
+          perRule.set(rule.id, val);
+        })
+      )
+    )
+  );
+  const syncMode = () => {
+    sharedBox.hidden = mode !== "one";
+    perRuleBox.hidden = mode !== "per_rule";
+  };
+  syncMode();
+
+  const choice = await dialog({
     title: t("pm.delete.title"),
-    text,
-    confirmLabel: t("common.delete"),
-    danger: true,
+    iconName: "alert",
+    build: () =>
+      h(
+        "div.form",
+        h("p.dialog-text", { text: baseParts.join(" ") }),
+        notice("warn", tn("pm.delete.rules_kept", affectedRules.length, { whom })),
+        affectedRules.length > 1
+          ? h(
+              "div.field",
+              h("span.field-label", { text: t("pm.delete.apply_mode") }),
+              segmented(
+                [
+                  ["one", t("pm.delete.mode.one")],
+                  ["per_rule", t("pm.delete.mode.per_rule")],
+                ],
+                mode,
+                (next) => {
+                  mode = next;
+                  syncMode();
+                }
+              )
+            )
+          : null,
+        sharedBox,
+        perRuleBox
+      ),
+    buttons: [
+      { label: t("common.cancel"), kind: "ghost", value: null },
+      { label: t("pm.delete.action_disable"), kind: "ghost", action: "disable", value: "disable" },
+      { label: t("pm.delete.action_apply"), kind: "danger", action: "apply", value: "apply" },
+    ],
   });
-  if (!ok) return;
+  if (!choice) return;
+  const encodeResolution = (ruleId, raw) => {
+    if (choice === "disable" || raw === "disable") return { rule_id: ruleId, action: "disable", proxy_id: null };
+    if (raw === "direct") return { rule_id: ruleId, action: "direct", proxy_id: null };
+    const proxyId = Number(String(raw).replace(/^proxy:/, ""));
+    return { rule_id: ruleId, action: "proxy", proxy_id: Number.isFinite(proxyId) ? proxyId : null };
+  };
+  const resolutions = affectedRules.map((rule) =>
+    encodeResolution(rule.id, mode === "one" ? sharedChoice : perRule.get(rule.id))
+  );
   for (const id of ids) selected.delete(id);
-  await mutate("proxy.delete", { ids });
+  await mutate("proxy.delete", { ids, resolutions });
 }
 
 async function setGroup(ids) {
@@ -1437,13 +1586,49 @@ const ACTIONS = () => [
   ["block", t("pm.rule.action.block")],
 ];
 
+async function removeRule(rule) {
+  const patterns = rule.pattern.split("\n").filter(Boolean);
+  const first = patterns[0] || `#${rule.id}`;
+  const ok = await confirmDialog({
+    title: t("pm.rule.delete.title"),
+    text: t("pm.rule.delete.text", { pattern: first }),
+    confirmLabel: t("common.delete"),
+    danger: true,
+  });
+  if (ok) await mutate("proxy.rule_delete", { id: rule.id });
+}
+
 function ruleRow(rule, index, count) {
   const proxy = rule.proxy_id === null ? null : proxyById(rule.proxy_id);
+  const meta = proxy ? proxyStatusMeta(proxy) : null;
   const target =
     rule.action === "proxy"
       ? proxy
-        ? h("span.rule-target.proxy", icon("proxy"), h("span", { text: proxy.name }))
-        : h("span.rule-target.block", icon("alert"), h("span", { text: t("pm.rule.proxy_missing") }))
+        ? h(
+            "button.rule-target.proxy.interactive",
+            {
+              title: `${proxyOptionLabel(proxy)} · ${t("pm.rule.click_to_change")}`,
+              onclick: () => editRule(rule),
+            },
+            h("span.status-dot", { class: meta.state }),
+            h("span.rule-kind", { text: kindLabel(proxy.kind) }),
+            h("span.rule-proxy-name", { text: proxy.name }),
+            meta.latency
+              ? h("span.rule-latency", { text: meta.latency })
+              : meta.state === "down"
+                ? h("span.rule-latency.down", { text: meta.text })
+                : null
+          )
+        : h(
+            "button.rule-target.warn.interactive",
+            {
+              title: t("pm.rule.reassign_hint"),
+              onclick: () => editRule(rule, { enableOnSave: true }),
+            },
+            icon("alert"),
+            h("span", { text: t("pm.rule.proxy_missing") }),
+            h("span.rule-reassign", { text: t("pm.rule.reassign") })
+          )
       : rule.action === "direct"
         ? h("span.rule-target.direct", icon("globe"), h("span", { text: t("pm.rule.action.direct") }))
         : h("span.rule-target.block", icon("close"), h("span", { text: t("pm.rule.action.block") }));
@@ -1475,12 +1660,16 @@ function ruleRow(rule, index, count) {
     h("span.rule-index", { text: String(index + 1) }),
     h("div.grow", patternsBox, rule.note ? h("div.sub", { text: rule.note }) : null),
     target,
-    toggle(rule.enabled, (enabled) =>
+    toggle(rule.enabled, (enabled) => {
+      if (enabled && rule.action === "proxy" && rule.proxy_id === null) {
+        editRule(rule, { enableOnSave: true });
+        return;
+      }
       mutate("proxy.rule_update", {
         id: rule.id,
         rule: { pattern: rule.pattern, action: rule.action, proxy_id: rule.proxy_id, enabled, note: rule.note },
-      })
-    ),
+      });
+    }),
     h(
       "div.row-actions.always",
       h(
@@ -1498,12 +1687,12 @@ function ruleRow(rule, index, count) {
         icon("forward", "rot90")
       ),
       h("button.icon-btn", { title: t("common.edit"), onclick: () => editRule(rule) }, icon("edit")),
-      h("button.icon-btn", { title: t("common.delete"), onclick: () => mutate("proxy.rule_delete", { id: rule.id }) }, icon("trash"))
+      h("button.icon-btn", { title: t("common.delete"), onclick: () => removeRule(rule) }, icon("trash"))
     )
   );
 }
 
-async function editRule(rule) {
+async function editRule(rule, opts = {}) {
   const pattern = h("textarea.textarea.mono", {
     rows: 3,
     value: rule ? rule.pattern : "",
@@ -1513,7 +1702,7 @@ async function editRule(rule) {
   const note = h("input.input", { type: "text", maxLength: 200, value: rule ? rule.note : "" });
   let action = rule ? rule.action : state.proxies.length ? "proxy" : "direct";
   const proxySelect = select(
-    state.proxies.map((proxy) => [proxy.id, `${proxy.name} (${kindLabel(proxy.kind)})`]),
+    state.proxies.map((proxy) => [proxy.id, proxyOptionLabel(proxy)]),
     rule && rule.proxy_id !== null ? rule.proxy_id : state.proxies.length ? state.proxies[0].id : "",
     () => {}
   );
@@ -1553,7 +1742,7 @@ async function editRule(rule) {
             pattern: pattern.value,
             action,
             proxy_id: action === "proxy" && proxySelect.value ? Number(proxySelect.value) : null,
-            enabled: rule ? rule.enabled : true,
+            enabled: opts.enableOnSave ? true : rule ? rule.enabled : true,
             note: note.value,
           };
           await call(rule ? "proxy.rule_update" : "proxy.rule_add", { id: rule ? rule.id : null, rule: body });

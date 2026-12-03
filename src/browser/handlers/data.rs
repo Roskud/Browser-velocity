@@ -327,6 +327,183 @@ pub fn handle(
                 Ok(Value::Null)
             })
         }
+        "newtab.sites" => {
+            core.db_then(
+                |conn| history::list_newtab_sites(conn),
+                move |app, result| {
+                    responder.send(result.map_err(CmdError::from).map(|sites| {
+                        Value::Array(
+                            sites
+                                .into_iter()
+                                .map(|site| {
+                                    json!({
+                                        "id": site.id,
+                                        "title": site.title,
+                                        "url": site.url,
+                                        "host": site.host,
+                                        "position": site.position,
+                                        "favicon": app.core.favicons.get(&site.host),
+                                    })
+                                })
+                                .collect(),
+                        )
+                    }))
+                },
+            );
+            None
+        }
+        "newtab.add_site" => {
+            #[derive(Deserialize)]
+            struct AddSite {
+                #[serde(default)]
+                title: String,
+                url: String,
+            }
+            let add: AddSite = parse!(raw);
+            let Some(normalized) = history::normalize_newtab_url(&add.url) else {
+                return Some(Err(CmdError::new(
+                    "url_not_allowed",
+                    "please enter a valid web address",
+                )));
+            };
+            let title = add.title;
+            let now = now_ms();
+            core.db_then(
+                move |conn| history::add_newtab_site(conn, &title, &normalized, now),
+                move |app, result| match result {
+                    Ok(Some(site)) => {
+                        let host = site.host.clone();
+                        responder.send(Ok(json!({
+                            "id": site.id,
+                            "title": site.title,
+                            "url": site.url,
+                            "host": site.host,
+                            "position": site.position,
+                            "favicon": app.core.favicons.get(&host),
+                        })));
+                    }
+                    Ok(None) => responder.send(Err(CmdError::new(
+                        "url_not_allowed",
+                        "please enter a valid web address",
+                    ))),
+                    Err(err) => responder.send(Err(err.into())),
+                },
+            );
+            None
+        }
+        "newtab.update_site" => {
+            #[derive(Deserialize)]
+            struct UpdateSite {
+                id: i64,
+                #[serde(default)]
+                title: String,
+                url: String,
+            }
+            let upd: UpdateSite = parse!(raw);
+            let Some(normalized) = history::normalize_newtab_url(&upd.url) else {
+                return Some(Err(CmdError::new(
+                    "url_not_allowed",
+                    "please enter a valid web address",
+                )));
+            };
+            let title = upd.title;
+            db(
+                core,
+                responder,
+                move |conn| match history::update_newtab_site(conn, upd.id, &title, &normalized)? {
+                    Ok(true) => Ok(json!({ "updated": true })),
+                    Ok(false) => Ok(json!({ "updated": false })),
+                    Err(code) => Err(CmdError::new(code, "please enter a valid web address")),
+                },
+            )
+        }
+        "newtab.delete_site" => {
+            #[derive(Deserialize)]
+            struct DeleteSite {
+                id: i64,
+            }
+            let del: DeleteSite = parse!(raw);
+            db(core, responder, move |conn| {
+                Ok(json!({ "deleted": history::delete_newtab_site(conn, del.id)? }))
+            })
+        }
+        "onboarding.state" => {
+            let proxies: Vec<Value> = core
+                .proxy
+                .profiles()
+                .iter()
+                .map(|p| {
+                    json!({
+                        "id": p.id,
+                        "name": p.name,
+                        "kind": p.kind,
+                        "host": p.host,
+                        "port": p.port,
+                    })
+                })
+                .collect();
+            Some(Ok(json!({
+                "completed": core.settings.onboarding_completed,
+                "theme": core.settings.theme,
+                "proxy_mode": core.settings.proxy_mode,
+                "proxy_active_id": core.settings.proxy_active_id,
+                "proxy_kill_switch": core.settings.proxy_kill_switch,
+                "proxy_failover_enabled": core.settings.proxy_failover.enabled,
+                "proxy_engine": core.settings.proxy_engine,
+                "notify_proxy_issues": core.settings.notify_proxy_issues,
+                "proxies": proxies,
+            })))
+        }
+        "onboarding.apply" => {
+            #[derive(Deserialize, Default)]
+            #[serde(default)]
+            struct OnboardingApply {
+                completed: Option<bool>,
+                theme: Option<Value>,
+                proxy_mode: Option<Value>,
+                proxy_active_id: Option<Value>,
+                proxy_kill_switch: Option<bool>,
+                proxy_failover_enabled: Option<bool>,
+                proxy_engine: Option<Value>,
+                notify_proxy_issues: Option<bool>,
+            }
+            let body: OnboardingApply = parse!(raw);
+            let mut pairs: Vec<(&'static str, Value)> = Vec::new();
+            if let Some(theme) = body.theme {
+                pairs.push(("theme", theme));
+            }
+            if let Some(active) = body.proxy_active_id {
+                pairs.push(("proxy_active_id", active));
+            }
+            if let Some(mode) = body.proxy_mode {
+                pairs.push(("proxy_mode", mode));
+            }
+            if let Some(ks) = body.proxy_kill_switch {
+                pairs.push(("proxy_kill_switch", json!(ks)));
+            }
+            if let Some(fo) = body.proxy_failover_enabled {
+                let mut failover = core.settings.proxy_failover.clone();
+                failover.enabled = fo;
+                pairs.push(("proxy_failover", json!(failover)));
+            }
+            if let Some(engine) = body.proxy_engine {
+                pairs.push(("proxy_engine", engine));
+            }
+            if let Some(notify) = body.notify_proxy_issues {
+                pairs.push(("notify_proxy_issues", json!(notify)));
+            }
+            if let Some(done_flag) = body.completed {
+                pairs.push(("onboarding_completed", json!(done_flag)));
+            }
+            let mut restart = false;
+            for (k, v) in pairs {
+                match set_setting(win, core, k, v) {
+                    Ok(needs) => restart |= needs,
+                    Err(err) => return Some(Err(err)),
+                }
+            }
+            Some(Ok(json!({ "restart": restart })))
+        }
         "history.query" => {
             #[derive(Deserialize, Default)]
             #[serde(default)]

@@ -461,11 +461,8 @@ impl LocalState {
         let Ok(state) = serde_json::from_slice::<Value>(&bytes) else {
             return found;
         };
-        found.app_bound = state
-            .get("os_crypt")
-            .and_then(|os_crypt| os_crypt.get("app_bound_encrypted_key"))
-            .and_then(Value::as_str)
-            .is_some_and(|key| !key.is_empty());
+        found.app_bound =
+            super::cookies::inspect_local_state(&bytes).is_some_and(|keys| keys.has_app_bound_key);
         let Some(cache) = state
             .get("profile")
             .and_then(|profile| profile.get("info_cache"))

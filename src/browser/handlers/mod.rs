@@ -98,7 +98,7 @@ pub fn handle_ipc(
         "tabs" | "nav" | "omnibox" => {
             tabs::handle(win, core, &caller, &request.cmd, &request.args, responder)
         }
-        "settings" | "search" | "history" | "bookmarks" | "downloads" => {
+        "settings" | "search" | "history" | "bookmarks" | "downloads" | "newtab" | "onboarding" => {
             data::handle(win, core, &caller, &request.cmd, &request.args, responder)
         }
         _ => system::handle(win, core, &caller, &request.cmd, &request.args, responder),

@@ -469,7 +469,14 @@ pub fn handle(
             })
         }
         "proxy.delete" => {
-            let ids = parse!(Ids).ids;
+            #[derive(Deserialize)]
+            struct DeleteProxies {
+                ids: Vec<i64>,
+                #[serde(default)]
+                resolutions: Vec<store::RuleResolution>,
+            }
+            let body = parse!(DeleteProxies);
+            let ids = body.ids;
             if ids.is_empty() {
                 return Some(Ok(json!({ "deleted": 0 })));
             }
@@ -485,14 +492,42 @@ pub fn handle(
                     return Some(Err(err));
                 }
             }
+            if let super::config::RotationPool::List { ids: pool_ids } =
+                &core.settings.proxy_rotation.pool
+            {
+                if pool_ids.iter().any(|id| ids.contains(id)) {
+                    let mut rotation = core.settings.proxy_rotation.clone();
+                    if let super::config::RotationPool::List { ids: next_ids } = &mut rotation.pool
+                    {
+                        next_ids.retain(|id| !ids.contains(id));
+                    }
+                    if let Ok(value) = serde_json::to_value(rotation) {
+                        let _ = set_setting(win, core, "proxy_rotation", value);
+                    }
+                }
+            }
+            if core
+                .settings
+                .proxy_failover
+                .backups
+                .iter()
+                .any(|id| ids.contains(id))
+            {
+                let mut failover = core.settings.proxy_failover.clone();
+                failover.backups.retain(|id| !ids.contains(id));
+                if let Ok(value) = serde_json::to_value(failover) {
+                    let _ = set_setting(win, core, "proxy_failover", value);
+                }
+            }
             // The separate storage of tabs bound to these proxies goes with
             // them (once the rows are gone, and not while a tab still uses
             // it: then it is removed at the next start).
             let gone = ids.clone();
+            let resolutions = body.resolutions;
             let vault = core.vault.clone();
             core.db_then(
                 move |conn| {
-                    let deleted = store::delete(conn, &ids)?;
+                    let deleted = store::delete_with_resolution(conn, &ids, &resolutions)?;
                     Ok((deleted, service::load(conn, vault.as_ref())?))
                 },
                 move |app, result| match result {
