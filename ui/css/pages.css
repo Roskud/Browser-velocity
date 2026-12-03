@@ -35,6 +35,12 @@ body.page {
 .sidebar-title > .icon {
   margin-top: calc((1.45em - 16px) / 2);
 }
+.sidebar-title > .brand-logo {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  margin-top: calc((1.45em - 22px) / 2);
+}
 .sidebar-title .logo {
   width: 22px;
   height: 22px;

@@ -2,8 +2,8 @@ name: Site
 
 # Publishes the site in site/ to GitHub Pages (Settings -> Pages -> Source:
 # GitHub Actions): https://roskud.github.io/Browser-velocity/
-# The screenshots and the logo are taken from docs/ and assets/, so the
-# site always shows the same pictures as the README.
+# The screenshots are taken from docs/, so the site always shows the same
+# pictures as the README.
 
 on:
   push:
@@ -11,7 +11,6 @@ on:
     paths:
       - "site/**"
       - "docs/screenshot-*.png"
-      - "assets/icons/velocity.svg"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
 
@@ -37,7 +36,6 @@ jobs:
           mkdir -p _site/img
           cp -r site/. _site/
           cp docs/screenshot-*.png _site/img/
-          cp assets/icons/velocity.svg _site/favicon.svg
           ls -R _site
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3

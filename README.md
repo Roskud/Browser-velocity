@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/icons/velocity.png" width="112" alt="Velocity Browser"></p>
+
 # Velocity Browser
 
 Быстрый браузер для Windows на движке Microsoft Edge (WebView2). Вкладки,

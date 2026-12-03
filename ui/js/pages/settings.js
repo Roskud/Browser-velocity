@@ -1,6 +1,6 @@
 // velocity://settings
 import { call, on, send, MAX_MESSAGE_BYTES } from "../lib/bridge.js";
-import { debounce, h, icon, mount } from "../lib/dom.js";
+import { debounce, h, icon, mount, brandLogo } from "../lib/dom.js";
 import { t, has, lang } from "../lib/i18n.js";
 import { VOT } from "../lib/recommended.js";
 import { profileName } from "../lib/profile.js";
@@ -2020,7 +2020,7 @@ function aboutView() {
   const hero = keywords(
     h(
       "div.row.about-hero",
-      h("div.about-logo", icon("zap")),
+      h("div.about-logo", brandLogo()),
       h(
         "div.text",
         h("div.about-name", { text: (appInfo && appInfo.name) || "Velocity Browser" }),

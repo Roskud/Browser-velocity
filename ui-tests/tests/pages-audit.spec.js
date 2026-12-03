@@ -161,6 +161,8 @@ test("new tab: onboarding wizard runs on first launch and saves basic settings",
   await expect(overlay).toBeVisible();
   await expect(overlay).toHaveAttribute("aria-labelledby", "ob-title");
   await expect(overlay.locator("#ob-title")).toHaveText("Welcome to Velocity");
+  // The new logo, loaded from the browser's own files.
+  expect(await overlay.locator(".ob-brand .brand-logo").evaluate((img) => img.complete && img.naturalWidth > 0)).toBe(true);
   await expect(overlay).toContainText("come back later");
   await overlay.locator('[data-action="ob-start"]').click();
   // Every theme with a preview; choosing one shows it at once.

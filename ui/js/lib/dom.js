@@ -141,6 +141,17 @@ export function favicon(dataUrl, label) {
   return h("span.favicon.letter", { text: letter });
 }
 
+/** The browser's logo (`ui/img/logo.png`), as decoration beside its name. */
+export function brandLogo(className) {
+  return h("img.brand-logo", {
+    class: className || "",
+    src: "/img/logo.png",
+    alt: "",
+    draggable: false,
+    attrs: { "aria-hidden": "true" },
+  });
+}
+
 /** Debounces `fn` by `ms`. */
 export function debounce(fn, ms) {
   let timer = 0;

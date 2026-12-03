@@ -1,7 +1,7 @@
 // Shared building blocks for the velocity:// pages.
 
 import { call, send, on } from "./bridge.js";
-import { h, icon, mount } from "./dom.js";
+import { h, icon, mount, brandLogo } from "./dom.js";
 import { t, has } from "./i18n.js";
 import { applyUi } from "./appearance.js";
 
@@ -581,7 +581,7 @@ export function sidebar(title, items, initial, onSelect, top) {
   const node = h(
     "nav.sidebar",
     { attrs: { "aria-label": title } },
-    h("div.sidebar-title", icon("zap"), h("span", { text: title })),
+    h("div.sidebar-title", brandLogo(), h("span", { text: title })),
     top || null,
     items.map((item) => {
       if (item === "-") return h("div.nav-sep");

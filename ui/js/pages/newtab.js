@@ -1,7 +1,7 @@
 // velocity://newtab - search box, manual shortcuts, and first-run onboarding.
 
 import { call, send, on } from "../lib/bridge.js";
-import { h, icon, mount, favicon, debounce, queryParam } from "../lib/dom.js";
+import { h, icon, mount, favicon, debounce, queryParam, brandLogo } from "../lib/dom.js";
 import { t, has, lang } from "../lib/i18n.js";
 import { applyUi } from "../lib/appearance.js";
 import { initPage, openUrl, dialog, toggle, select, notice, showError, errorText, toast, withContextMenu } from "../lib/page.js";
@@ -516,7 +516,7 @@ async function launchOnboarding() {
     if (step === 0) {
       bodyNode = h(
         "div.ob-step",
-        h("div.ob-brand", h("span.nt-mark", icon("zap")), h("span.ob-word", { text: "Velocity" })),
+        h("div.ob-brand", h("span.nt-mark", brandLogo()), h("span.ob-word", { text: "Velocity" })),
         h("h1.ob-title", { text: t("onboarding.welcome.title"), attrs: { id: "ob-title" } }),
         h("p.ob-sub", { text: t("onboarding.welcome.subtitle") }),
         h(
@@ -710,7 +710,7 @@ mount(
     h(
       "div.nt-hero",
       clock,
-      h("div.nt-logo", h("span.nt-mark", icon("zap")), h("span.nt-word", { text: "Velocity" })),
+      h("div.nt-logo", h("span.nt-mark", brandLogo()), h("span.nt-word", { text: "Velocity" })),
       h("div.nt-search", h("div.nt-search-box", icon("search"), input), suggestions),
       // Under the search box, which stays where it is in every window.
       info.private

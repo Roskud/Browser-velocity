@@ -504,8 +504,11 @@ test.describe("narrow window", () => {
     const about = nav(page, "about");
     await expect(about).toHaveAttribute("title", "О браузере Velocity");
     await expect(page.getByRole("button", { name: "Перенос данных" })).toBeVisible();
-    const pathOf = (locator) => locator.locator("svg path").first().getAttribute("d");
-    expect(await pathOf(about)).not.toBe(await pathOf(page.locator(".sidebar-title")));
+    // The title is the browser's logo; About has an icon of its own.
+    const logo = page.locator(".sidebar-title .brand-logo");
+    await expect(logo).toHaveAttribute("src", "/img/logo.png");
+    expect(await logo.evaluate((img) => img.complete && img.naturalWidth > 0)).toBe(true);
+    await expect(about.locator("svg path").first()).toHaveAttribute("d", /.+/);
     // The search box is under the title of the page, the title where the other pages have it.
     const search = await page.locator('[data-action="search"]').boundingBox();
     const title = await page.locator(".page-header h1").boundingBox();

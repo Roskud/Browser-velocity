@@ -30,17 +30,13 @@ body.page-newtab {
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 44px;
-  height: 44px;
-  border-radius: calc(14px * var(--round));
-  background: var(--accent-gradient);
-  color: #fff;
+  width: 52px;
+  height: 52px;
 }
-.nt-mark .icon {
-  width: 24px;
-  height: 24px;
-  stroke-width: 2;
-  fill: currentColor;
+.nt-mark .brand-logo {
+  width: 100%;
+  height: 100%;
+  filter: drop-shadow(0 6px 18px rgba(90, 80, 255, 0.35));
 }
 .nt-word {
   color: var(--text-1);
@@ -205,6 +201,11 @@ html[data-animations="on"][data-page-motion="on"] .nt-site:hover {
   border-color: var(--line-strong);
   background: transparent;
   color: var(--text-2);
+}
+/* A button, drawn like the shortcuts beside it (not as a grey button). */
+.nt-site-add {
+  background: transparent;
+  cursor: pointer;
 }
 .nt-site-add:hover .nt-site-icon.add {
   border-color: var(--accent);
