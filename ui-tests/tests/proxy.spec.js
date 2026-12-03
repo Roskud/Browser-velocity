@@ -187,30 +187,67 @@ test("an export with passwords is left to the browser: the page gets no text", a
   expect(errors).toEqual([]);
 });
 
-test("deleting a proxy used by rules offers replacement options and keeps rules", async ({ page }) => {
-  await open(page, { "proxy.delete": { deleted: 1 } });
-  // Proxy 8 is used by a site rule and alternatives exist.
+test("deleting a proxy used by rules offers ranked replacements and keeps the rules", async ({ page }) => {
+  await open(page, { "proxy.delete": { deleted: 1 }, "proxy.activate": { restart: false } });
+  // Proxy 8 is used by a site rule; the alternatives are a working proxy
+  // and one that is temporarily down.
   await page.locator(".proxy-table tbody tr", { hasText: "Amsterdam SOCKS" }).getByTitle("Delete").click();
   const dialog = page.locator(".dialog");
   await expect(dialog).toContainText("Amsterdam SOCKS");
   await expect(dialog).toContainText("1 site rule uses");
-  await expect(dialog.locator("select").first()).toContainText(/Frankfurt 1 \(HTTP · Working, 84\s*ms\)/);
+  await expect(dialog.locator(".delete-rule-chip")).toHaveText(["work.example"]);
+  // What is known about each alternative: type, state, latency - the
+  // working one first and recommended, the one that is down after it.
+  const rows = dialog.locator(".replacement-row");
+  await expect(rows).toHaveCount(2);
+  await expect(rows.nth(0)).toContainText("Frankfurt 1");
+  await expect(rows.nth(0)).toContainText("HTTP");
+  await expect(rows.nth(0)).toContainText(/Working · 84\s*ms/);
+  await expect(rows.nth(0).locator(".badge.ok")).toHaveText("recommended");
+  await expect(rows.nth(1)).toContainText("Backup");
+  await expect(rows.nth(1)).toContainText("Temporarily unavailable");
+  await expect(dialog.locator("select").first()).toHaveValue("proxy:7");
+  await expect(dialog.locator("select").first().locator("optgroup")).toHaveCount(2);
   await dialog.getByRole("button", { name: "Cancel" }).click();
   expect(await count(page, "proxy.delete")).toBe(0);
 
-  // Reassigning affected rules sends explicit resolutions.
+  // Reassigning the affected rule sends an explicit resolution.
   await page.locator(".proxy-table tbody tr", { hasText: "Amsterdam SOCKS" }).getByTitle("Delete").click();
   await page.locator(".dialog").getByRole("button", { name: "Apply and delete" }).click();
   expect(await last(page, "proxy.delete")).toEqual({
     ids: [8],
     resolutions: [{ rule_id: 1, action: "proxy", proxy_id: 7 }],
   });
+  await expect(page.locator(".page-toast")).toContainText("1 rule moved to the new proxy");
 
-  // Deleting a proxy with no referencing rules keeps plain confirmation.
-  await page.locator(".proxy-table tbody tr", { hasText: "Frankfurt 1" }).getByTitle("Delete").click();
-  await expect(page.locator(".dialog")).toContainText("no proxy will be selected");
+  // A proxy nothing uses: a plain confirmation.
+  await page.locator(".proxy-table tbody tr", { hasText: "Backup" }).getByTitle("Delete").click();
+  await expect(page.locator(".dialog .replacement-row")).toHaveCount(0);
   await page.locator(".dialog").getByRole("button", { name: "Delete" }).click();
-  expect(await last(page, "proxy.delete")).toEqual({ ids: [7] });
+  expect(await last(page, "proxy.delete")).toEqual({ ids: [9] });
+});
+
+test("deleting the proxy every site goes through picks the next connection first", async ({ page }) => {
+  await open(page, { "proxy.delete": { deleted: 1 }, "proxy.activate": { restart: false }, "proxy.set_mode": { restart: false } });
+  await page.locator(".proxy-table tbody tr", { hasText: "Frankfurt 1" }).getByTitle("Delete").click();
+  const dialog = page.locator(".dialog");
+  const next = dialog.locator("label.field", { hasText: "Connection for all sites instead" }).locator("select");
+  // The working alternative is suggested; never "no connection".
+  await expect(next).toHaveValue("proxy:8");
+  await dialog.getByRole("button", { name: "Apply and delete" }).click();
+  await expect.poll(() => count(page, "proxy.delete")).toBe(1);
+  // The new proxy is chosen before the old one goes.
+  const calls = await page.evaluate(() => window.__mock.calls.map((c) => c.cmd).filter((cmd) => cmd === "proxy.activate" || cmd === "proxy.delete"));
+  expect(calls).toEqual(["proxy.activate", "proxy.delete"]);
+  expect(await last(page, "proxy.activate")).toEqual({ id: 8 });
+  expect(await last(page, "proxy.delete")).toEqual({ ids: [7], resolutions: [] });
+
+  // Or a direct connection, when that is what the user picks.
+  await page.locator(".proxy-table tbody tr", { hasText: "Frankfurt 1" }).getByTitle("Delete").click();
+  await page.locator(".dialog label.field", { hasText: "Connection for all sites instead" }).locator("select").selectOption("direct");
+  await page.locator(".dialog").getByRole("button", { name: "Apply and delete" }).click();
+  await expect.poll(() => count(page, "proxy.set_mode")).toBe(1);
+  expect(await last(page, "proxy.set_mode")).toEqual({ mode: "direct" });
 });
 
 test("deleting multiple rules' proxy allows per-rule replacements or safe behavior when none left", async ({ page }) => {
@@ -236,21 +273,103 @@ test("deleting multiple rules' proxy allows per-rule replacements or safe behavi
     ],
   });
 
-  // Scenario C: no alternatives left -> never silently delete or switch to Direct.
+  // No alternatives left: the rules are switched off unless "direct" is
+  // chosen explicitly - nothing goes direct on its own.
   const soleState = JSON.parse(JSON.stringify(defaults["proxy.state"]));
+  soleState.mode = "direct";
   soleState.proxies = [soleState.proxies[1]];
   soleState.rules = [{ id: 1, position: 1, pattern: "only.example", action: "proxy", proxy_id: 8, enabled: true, note: "" }];
   await open(page, { "proxy.state": soleState, "proxy.delete": { deleted: 1 } });
   await page.locator(".proxy-table tbody tr", { hasText: "Amsterdam SOCKS" }).getByTitle("Delete").click();
   const soleDialog = page.locator(".dialog");
-  await expect(soleDialog).toContainText("No other proxies remain");
-  await expect(soleDialog.getByRole("button", { name: "Disable rules and delete" })).toBeVisible();
-  await expect(soleDialog.getByRole("button", { name: "Switch rules to Direct and delete" })).toBeVisible();
-  await soleDialog.getByRole("button", { name: "Disable rules and delete" }).click();
+  await expect(soleDialog).toContainText("There is no other proxy or VPN key");
+  await expect(soleDialog.locator(".segmented button.active")).toHaveText("Switch the rule off (keep it)");
+  await soleDialog.getByRole("button", { name: "Apply and delete" }).click();
   expect(await last(page, "proxy.delete")).toEqual({
     ids: [8],
     resolutions: [{ rule_id: 1, action: "disable", proxy_id: null }],
   });
+  await page.locator(".proxy-table tbody tr", { hasText: "Amsterdam SOCKS" }).getByTitle("Delete").click();
+  await page.locator(".dialog .segmented button", { hasText: "Direct connection for these sites" }).click();
+  await page.locator(".dialog").getByRole("button", { name: "Apply and delete" }).click();
+  expect(await last(page, "proxy.delete")).toEqual({
+    ids: [8],
+    resolutions: [{ rule_id: 1, action: "direct", proxy_id: null }],
+  });
+  // Cancelling deletes nothing.
+  await page.locator(".proxy-table tbody tr", { hasText: "Amsterdam SOCKS" }).getByTitle("Delete").click();
+  await page.locator(".dialog").getByRole("button", { name: "Cancel" }).click();
+  expect(await count(page, "proxy.delete")).toBe(2);
+});
+
+test("a proxy can be switched off and on without being deleted", async ({ page }) => {
+  const errors = await open(page);
+  const amsterdam = page.locator(".proxy-table tbody tr", { hasText: "Amsterdam SOCKS" });
+  // Its rule's sites would be refused meanwhile: said before it happens.
+  await amsterdam.locator('[data-action="proxy-disable"]').click();
+  const confirm = page.locator(".dialog");
+  await expect(confirm).toContainText("1 site rule uses it (work.example)");
+  await expect(confirm).toContainText("not opened directly");
+  await confirm.getByRole("button", { name: "Switch off" }).click();
+  expect(await last(page, "proxy.set_enabled")).toEqual({ ids: [8], enabled: false });
+
+  // The proxy every site goes through is not switched off from under the user.
+  await page.locator(".proxy-table tbody tr", { hasText: "Frankfurt 1" }).locator('[data-action="proxy-disable"]').click();
+  await expect(page.locator(".page-toast")).toContainText("Choose another proxy or connection first");
+  expect(await count(page, "proxy.set_enabled")).toBe(1);
+
+  // A proxy that is off says so, and is switched on in one click.
+  const offState = JSON.parse(JSON.stringify(defaults["proxy.state"]));
+  offState.proxies[1].enabled = false;
+  await open(page, { "proxy.state": offState });
+  const off = page.locator(".proxy-table tbody tr", { hasText: "Amsterdam SOCKS" });
+  await expect(off).toHaveClass(/\boff\b/);
+  await expect(off.locator(".badge.off")).toHaveText("Off");
+  await off.locator('[data-action="proxy-enable"]').click();
+  expect(await last(page, "proxy.set_enabled")).toEqual({ ids: [8], enabled: true });
+  // In bulk as well.
+  await page.locator(".proxy-table tbody tr").nth(2).locator("input.check").check();
+  await page.locator('.bulk-bar [data-action="bulk-enable"]').click();
+  expect(await last(page, "proxy.set_enabled")).toEqual({ ids: [9], enabled: true });
+  expect(errors).toEqual([]);
+});
+
+test("rules show deleted, switched off and unavailable proxies as different states", async ({ page }) => {
+  const stateWithKinds = JSON.parse(JSON.stringify(defaults["proxy.state"]));
+  stateWithKinds.proxies[1].enabled = false;
+  stateWithKinds.rules = [
+    { id: 1, position: 1, pattern: "off.example", action: "proxy", proxy_id: 8, enabled: true, note: "" },
+    { id: 2, position: 2, pattern: "down.example", action: "proxy", proxy_id: 9, enabled: true, note: "" },
+    { id: 3, position: 3, pattern: "gone.example", action: "proxy", proxy_id: null, enabled: false, note: "" },
+    { id: 4, position: 4, pattern: "ok.example", action: "proxy", proxy_id: 7, enabled: false, note: "" },
+  ];
+  await open(page, { "proxy.state": stateWithKinds, "proxy.rule_update": { id: 3 } });
+  await page.locator(".nav-item", { hasText: "Site rules" }).click();
+  const rules = page.locator(".list-item.rule");
+  await expect(rules.nth(0).locator(".rule-target")).toHaveAttribute("data-state", "disabled");
+  await expect(rules.nth(0).locator(".rule-target")).toContainText("Switched off");
+  await expect(rules.nth(1).locator(".rule-target")).toHaveAttribute("data-state", "down");
+  await expect(rules.nth(1).locator(".rule-target")).toContainText("Temporarily unavailable");
+  await expect(rules.nth(2).locator(".rule-target")).toHaveAttribute("data-state", "deleted");
+  await expect(rules.nth(2).locator(".rule-target")).toContainText("Proxy deleted");
+  // Switched off by the user (the rule) is not a problem of its proxy.
+  await expect(rules.nth(3)).toHaveClass(/disabled/);
+  await expect(rules.nth(3).locator(".rule-target")).toHaveAttribute("data-state", "ok");
+
+  // The quick switch: proxies with their state, the working ones first.
+  await rules.nth(2).locator(".rule-target").click();
+  const menu = page.locator(".page-menu");
+  await expect(menu.locator(".page-menu-item").first()).toContainText("Frankfurt 1 · HTTP · Working, 84");
+  // A rule whose proxy was deleted is switched on again by choosing one.
+  await menu.locator(".page-menu-item", { hasText: "Frankfurt 1" }).click();
+  expect(await last(page, "proxy.rule_update")).toEqual({
+    id: 3,
+    rule: { pattern: "gone.example", action: "proxy", proxy_id: 7, enabled: true, note: "" },
+  });
+  // A switched-off proxy is switched on from its rule.
+  await rules.nth(0).locator(".rule-target").click();
+  await page.locator('.page-menu [data-action="proxy-on"]').click();
+  expect(await last(page, "proxy.set_enabled")).toEqual({ ids: [8], enabled: true });
 });
 
 test("deleting a rule asks confirmation and leaves proxy intact, and rule rows display type and latency", async ({ page }) => {

@@ -554,6 +554,33 @@ pub fn handle(
                 Ok(Value::Null)
             })
         }
+        "proxy.set_enabled" => {
+            #[derive(Deserialize)]
+            struct Enabled {
+                ids: Vec<i64>,
+                enabled: bool,
+            }
+            let body = parse!(Enabled);
+            // The proxy chosen for every site is not switched off from under
+            // the user: everything would stop loading at once (or, without a
+            // mandatory proxy, quietly go direct). Another proxy or route is
+            // chosen first.
+            if !body.enabled
+                && core.settings.proxy_mode == super::config::ProxyMode::Fixed
+                && core
+                    .settings
+                    .proxy_active_id
+                    .is_some_and(|id| body.ids.contains(&id))
+            {
+                return Some(Err(CmdError::new(
+                    "proxy_selected",
+                    "the selected proxy cannot be switched off; choose another first",
+                )));
+            }
+            mutate(core, responder, move |conn, _| {
+                Ok(json!({ "changed": store::set_enabled(conn, &body.ids, body.enabled)? }))
+            })
+        }
         "proxy.set_group" => {
             #[derive(Deserialize)]
             struct Group {
@@ -790,6 +817,20 @@ pub fn handle(
             if !core.proxy.exists(activate.id) {
                 return Some(Err(CmdError::not_found("the proxy no longer exists")));
             }
+            // Choosing a proxy that was switched off is asking for it: it is
+            // switched on again - before it is selected, so that the router
+            // never sees it selected while still off (which would refuse
+            // every connection, or without a mandatory proxy send them
+            // directly, until the database answered).
+            let enabled_now = !core.proxy.is_enabled(activate.id);
+            if enabled_now {
+                let id = activate.id;
+                core.proxy.mark_enabled(id, true);
+                core.db.execute("switch a proxy on", move |conn| {
+                    store::set_enabled(conn, &[id], true).map(|_| ())
+                });
+                core.proxy.apply_settings(&core.settings);
+            }
             let mut restart = false;
             for (key, value) in [
                 ("proxy_active_id", json!(activate.id)),
@@ -800,7 +841,7 @@ pub fn handle(
                     Err(err) => return Some(Err(err)),
                 }
             }
-            Some(Ok(json!({ "restart": restart })))
+            Some(Ok(json!({ "restart": restart, "enabled": enabled_now })))
         }
         "proxy.set_mode" => {
             #[derive(Deserialize)]

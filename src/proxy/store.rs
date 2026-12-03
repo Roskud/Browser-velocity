@@ -31,7 +31,7 @@ pub const MAX_PROXIES: i64 = 20_000;
 pub const MAX_RULES: i64 = 2_000;
 
 const COLUMNS: &str = "id, name, scheme, host, port, username, secret IS NOT NULL, group_name, \
-                       favorite, notes, position, created_at, updated_at, last_check";
+                       favorite, notes, position, created_at, updated_at, last_check, enabled";
 
 fn profile_from(row: &Row<'_>) -> rusqlite::Result<ProxyProfile> {
     let scheme: String = row.get(2)?;
@@ -55,6 +55,7 @@ fn profile_from(row: &Row<'_>) -> rusqlite::Result<ProxyProfile> {
         last_check: last_check.and_then(|text| serde_json::from_str(&text).ok()),
         reliability: Reliability::default(),
         detail: String::new(),
+        enabled: row.get(14)?,
     })
 }
 
@@ -355,6 +356,22 @@ pub fn delete_with_resolution(
 /// are disabled rather than deleted). Returns how many existed.
 pub fn delete(conn: &Connection, ids: &[i64]) -> Result<usize> {
     delete_with_resolution(conn, ids, &[])
+}
+
+/// Switches proxies on or off (see `ProxyProfile::enabled`). Returns how
+/// many exist. Nothing else about them changes: the rules that name them,
+/// their place, group and history stay as they are.
+pub fn set_enabled(conn: &Connection, ids: &[i64], enabled: bool) -> Result<usize> {
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    Ok(conn.execute(
+        &format!(
+            "UPDATE proxies SET enabled = ?1 WHERE id IN ({})",
+            id_list(ids)
+        ),
+        [enabled],
+    )?)
 }
 
 pub fn set_favorite(conn: &Connection, ids: &[i64], favorite: bool) -> Result<usize> {
@@ -1542,6 +1559,88 @@ mod tests {
 
         assert!(delete_rule(&conn, second).unwrap());
         assert!(!delete_rule(&conn, second).unwrap());
+    }
+
+    #[test]
+    fn deleting_a_rule_never_touches_its_proxy_or_the_other_rules() {
+        // Scenario C: a proxy, two rules that use it, one deleted.
+        let conn = db();
+        let vault = MemoryVault::new();
+        let proxy = insert(&conn, &vault, &draft("a.example", 1080, "", None)).unwrap();
+        let gone = insert_rule(&conn, &rule("one.example", RuleAction::Proxy, Some(proxy)))
+            .unwrap()
+            .unwrap();
+        let kept = insert_rule(&conn, &rule("two.example", RuleAction::Proxy, Some(proxy)))
+            .unwrap()
+            .unwrap();
+        assert!(delete_rule(&conn, gone).unwrap());
+        // The proxy is still in the list, as it was.
+        let proxies = list(&conn).unwrap();
+        assert_eq!(proxies.len(), 1);
+        assert_eq!(proxies[0].id, proxy);
+        assert!(proxies[0].enabled);
+        // The other rule still sends its site through it.
+        let rules = list_rules(&conn).unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(
+            (rules[0].id, rules[0].proxy_id, rules[0].enabled),
+            (kept, Some(proxy), true)
+        );
+        // Deleting a rule that is not there deletes nothing else either.
+        assert!(!delete_rule(&conn, gone).unwrap());
+        assert_eq!(list(&conn).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn switching_a_proxy_off_keeps_it_and_its_rules() {
+        let conn = db();
+        let vault = MemoryVault::new();
+        let a = insert(&conn, &vault, &draft("a.example", 1080, "", None)).unwrap();
+        let b = insert(&conn, &vault, &draft("b.example", 1080, "", None)).unwrap();
+        let ruled = insert_rule(&conn, &rule("one.example", RuleAction::Proxy, Some(a)))
+            .unwrap()
+            .unwrap();
+        // A new proxy starts switched on.
+        assert!(list(&conn).unwrap().iter().all(|p| p.enabled));
+        assert_eq!(set_enabled(&conn, &[a, 9_999], false).unwrap(), 1);
+        let proxies = list(&conn).unwrap();
+        assert!(!proxies.iter().find(|p| p.id == a).unwrap().enabled);
+        assert!(proxies.iter().find(|p| p.id == b).unwrap().enabled);
+        // Nothing about the rule changes: it still names the proxy, and is
+        // as on as it was - it simply routes nothing until the proxy is on.
+        let rules = list_rules(&conn).unwrap();
+        let rule = rules.iter().find(|r| r.id == ruled).unwrap();
+        assert_eq!((rule.proxy_id, rule.enabled), (Some(a), true));
+        assert_eq!(set_enabled(&conn, &[a], true).unwrap(), 1);
+        assert!(list(&conn).unwrap().iter().all(|p| p.enabled));
+        assert_eq!(set_enabled(&conn, &[], false).unwrap(), 0);
+    }
+
+    #[test]
+    fn deleting_every_proxy_without_choices_disables_the_rules_and_keeps_them() {
+        // Scenario D without alternatives: nothing is chosen, so the rules
+        // are kept, switched off, and name no proxy - never quietly direct.
+        let conn = db();
+        let vault = MemoryVault::new();
+        let only = insert(&conn, &vault, &draft("a.example", 1080, "", None)).unwrap();
+        let one = insert_rule(&conn, &rule("one.example", RuleAction::Proxy, Some(only)))
+            .unwrap()
+            .unwrap();
+        let blocked = insert_rule(&conn, &rule("ads.example", RuleAction::Block, None))
+            .unwrap()
+            .unwrap();
+        assert_eq!(delete(&conn, &[only]).unwrap(), 1);
+        assert!(list(&conn).unwrap().is_empty());
+        let rules = list_rules(&conn).unwrap();
+        assert_eq!(rules.len(), 2);
+        let one = rules.iter().find(|r| r.id == one).unwrap();
+        assert_eq!(
+            (one.action, one.proxy_id, one.enabled),
+            (RuleAction::Proxy, None, false)
+        );
+        // A rule that used no proxy is untouched.
+        let blocked = rules.iter().find(|r| r.id == blocked).unwrap();
+        assert_eq!((blocked.action, blocked.enabled), (RuleAction::Block, true));
     }
 
     #[test]

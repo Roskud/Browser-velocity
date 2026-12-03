@@ -526,11 +526,22 @@ impl ProxyService {
         if let Ok(mut url) = self.shared.check_url.write() {
             *url = settings.proxy_check_url.clone();
         }
+        // A proxy the user switched off can still be checked (the checks
+        // read the full map), but routes nothing: to the router it is as
+        // unusable as one whose password cannot be read, so a rule or a
+        // tab that names it is refused rather than sent directly, and
+        // rotation and failover pass it by.
         let upstreams = self
             .shared
             .upstreams
             .read()
-            .map(|upstreams| upstreams.clone())
+            .map(|upstreams| {
+                upstreams
+                    .iter()
+                    .filter(|(id, _)| self.is_enabled(**id))
+                    .map(|(id, upstream)| (*id, upstream.clone()))
+                    .collect()
+            })
             .unwrap_or_default();
         let config = router::Config {
             mode: settings.proxy_mode,
@@ -827,6 +838,20 @@ impl ProxyService {
 
     pub fn profile(&self, id: i64) -> Option<&ProxyProfile> {
         self.profiles.iter().find(|p| p.id == id)
+    }
+
+    /// Is this proxy switched on? (A proxy that does not exist is not.)
+    pub fn is_enabled(&self, id: i64) -> bool {
+        self.profile(id).is_some_and(|p| p.enabled)
+    }
+
+    /// Records at once that a proxy was switched on or off, ahead of the
+    /// database write and the reload that follows it; the caller applies
+    /// the settings again for the router to see it.
+    pub fn mark_enabled(&mut self, id: i64, enabled: bool) {
+        if let Some(profile) = self.profiles.iter_mut().find(|p| p.id == id) {
+            profile.enabled = enabled;
+        }
     }
 
     pub fn profiles(&self) -> &[ProxyProfile] {
@@ -1170,14 +1195,29 @@ impl ProxyService {
                 via: "rule",
             }),
             Decision::Block {
-                why: router::BlockWhy::RuleProxyUnavailable(_),
-            } => Some(PageRoute {
-                label: String::new(),
-                status: "blocked",
-                proxied: false,
-                country: None,
-                via: "rule_proxy_missing",
-            }),
+                why: router::BlockWhy::RuleProxyUnavailable(rule),
+            } => {
+                // Switched off by the user is a state of its own: the proxy
+                // is still there, and switching it on lets the site out.
+                let proxy = self
+                    .rules
+                    .iter()
+                    .find(|candidate| candidate.id == rule)
+                    .and_then(|rule| rule.proxy_id)
+                    .and_then(|id| self.profile(id));
+                let disabled = proxy.filter(|p| !p.enabled);
+                Some(PageRoute {
+                    label: disabled.map(|p| p.name.clone()).unwrap_or_default(),
+                    status: "blocked",
+                    proxied: false,
+                    country: None,
+                    via: if disabled.is_some() {
+                        "rule_proxy_disabled"
+                    } else {
+                        "rule_proxy_missing"
+                    },
+                })
+            }
             _ => None,
         }
     }
@@ -1197,7 +1237,7 @@ impl ProxyService {
                         name: profile.map(|p| p.name.clone()).unwrap_or_default(),
                         ..DefaultLabel::of("proxy")
                     },
-                    if profile.is_none() || self.unusable.contains(&id) {
+                    if profile.is_none_or(|p| !p.enabled) || self.unusable.contains(&id) {
                         "blocked"
                     } else if down {
                         "down"
@@ -2261,6 +2301,101 @@ mod tests {
         assert_eq!(chip["status"], "blocked");
         assert_eq!(chip["via"], "rule_proxy_missing");
         assert_eq!(chip["proxied"], false);
+    }
+
+    #[test]
+    fn a_proxy_switched_off_routes_nothing_and_comes_back_when_switched_on() {
+        // Two proxies: a site rule names the first, the rotation takes all.
+        let mut fx = fixture();
+        let off = fx.add_proxy(ProxyKind::Http, 1, None);
+        let on = fx.add_proxy(ProxyKind::Http, 2, None);
+        add_rule(&fx, "video.example", RuleAction::Proxy, Some(off));
+        fx.settings.proxy_mode = ProxyMode::Rotation;
+        fx.start();
+        assert!(fx.service.is_enabled(off));
+
+        fx.db
+            .call(move |conn| store::set_enabled(conn, &[off], false))
+            .unwrap();
+        fx.reload();
+        assert!(!fx.service.is_enabled(off));
+        // Still listed, still known: switched off is not deleted.
+        assert!(fx.service.exists(off));
+
+        // The rule's site is refused - never sent directly - and the page
+        // says the proxy is switched off, by name.
+        let router = fx.service.router().clone();
+        assert!(matches!(
+            router.peek(Scope::Default, "video.example"),
+            Decision::Block {
+                why: router::BlockWhy::RuleProxyUnavailable(_)
+            }
+        ));
+        let ruled = Tab::new(1, "https://video.example/");
+        let chip = fx.service.chip(&fx.settings, Some(&ruled));
+        assert_eq!(chip["status"], "blocked");
+        assert_eq!(chip["via"], "rule_proxy_disabled");
+        assert_eq!(chip["proxied"], false);
+        // A tab bound to it loads nothing.
+        assert!(matches!(
+            router.peek(Scope::Pinned(off), "any.example"),
+            Decision::Block {
+                why: router::BlockWhy::PinnedProxyUnavailable
+            }
+        ));
+        let mut bound = Tab::new(2, "https://any.example/");
+        bound.context = format!("proxy:{off}");
+        assert_eq!(
+            fx.service.chip(&fx.settings, Some(&bound))["status"],
+            "blocked"
+        );
+        // The rotation passes it by: every other site goes through the
+        // proxy that is on.
+        for host in ["a.example", "b.example", "c.example"] {
+            assert_eq!(
+                router.peek(Scope::Default, host).via(),
+                Some(Via::Proxy(on)),
+                "{host}"
+            );
+        }
+
+        // Switched on again, the rule's site goes through it once more.
+        fx.db
+            .call(move |conn| store::set_enabled(conn, &[off], true))
+            .unwrap();
+        fx.reload();
+        assert_eq!(
+            router.peek(Scope::Default, "video.example").via(),
+            Some(Via::Proxy(off))
+        );
+        let chip = fx.service.chip(&fx.settings, Some(&ruled));
+        assert_eq!(chip["via"], "rule");
+        assert_eq!(chip["proxied"], true);
+    }
+
+    #[test]
+    fn a_proxy_switched_on_in_memory_is_routed_at_once() {
+        // `mark_enabled` is what lets "use this proxy" select one that was
+        // off without a moment in which the selection names a proxy the
+        // router may not use.
+        let mut fx = fixture();
+        let id = fx.add_proxy(ProxyKind::Http, 1, None);
+        fx.db
+            .call(move |conn| store::set_enabled(conn, &[id], false))
+            .unwrap();
+        fx.settings.proxy_mode = ProxyMode::Fixed;
+        fx.settings.proxy_active_id = Some(id);
+        fx.start();
+        assert!(matches!(
+            fx.service.router().peek(Scope::Default, "a.example"),
+            Decision::Block { .. }
+        ));
+        fx.service.mark_enabled(id, true);
+        fx.service.apply_settings(&fx.settings);
+        assert_eq!(
+            fx.service.router().peek(Scope::Default, "a.example").via(),
+            Some(Via::Proxy(id))
+        );
     }
 
     #[test]

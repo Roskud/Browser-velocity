@@ -24,6 +24,7 @@ import {
   showError,
   errorText,
   menuButton,
+  popupMenu,
   saveTextFile,
   pickTextFile,
 } from "../lib/page.js";
@@ -431,6 +432,8 @@ function proxyRow(proxy) {
   else if (selectedDown) badges.push(h("span.badge.warn", { text: t("pm.badge.selected_down"), title: failure }));
   else if (isSelected) badges.push(h("span.badge", { text: t("pm.badge.selected"), title: t("pm.badge.selected") }));
   if (proxy.down && !selectedDown) badges.push(h("span.badge.danger", { text: t("pm.badge.down"), title: failure }));
+  const off = proxy.enabled === false;
+  if (off) badges.push(h("span.badge.off", { text: t("pm.badge.disabled"), title: t("pm.badge.disabled_hint") }));
   const sub =
     endpoint(proxy) +
     (proxy.username ? ` · ${proxy.username}` : "") +
@@ -444,7 +447,7 @@ function proxyRow(proxy) {
   });
   return h(
     "tr",
-    { class: isCurrent ? "current" : "" },
+    { class: [isCurrent ? "current" : "", off ? "off" : ""].join(" ").trim() },
     h("td.tight", check),
     h(
       "td.tight",
@@ -476,6 +479,16 @@ function proxyRow(proxy) {
         ? h("span.icon-btn-space")
         : h("button.icon-btn.use", { title: t("pm.use_hint"), attrs: { "aria-label": t("pm.use") }, onclick: () => activate(proxy) }, icon("plug")),
       h("button.icon-btn", { title: t("pm.test"), onclick: () => test([proxy.id]) }, icon("activity")),
+      h(
+        "button.icon-btn.power",
+        {
+          class: off ? "" : "on",
+          title: t(off ? "pm.enable" : "pm.disable"),
+          attrs: { "aria-pressed": String(!off), "data-action": off ? "proxy-enable" : "proxy-disable" },
+          onclick: () => setEnabled([proxy.id], off),
+        },
+        icon("power")
+      ),
       h("button.icon-btn", { title: t("common.edit"), onclick: () => editProxy(proxy) }, icon("edit")),
       h("button.icon-btn", { title: t("common.delete"), onclick: () => removeProxies([proxy.id]) }, icon("trash"))
     )
@@ -500,6 +513,8 @@ function renderBulkBar() {
       onclick: () => mutate("proxy.set_favorite", { ids, favorite: true }),
     }),
     h("button.btn.small", { text: t("pm.set_group"), onclick: () => setGroup(ids) }),
+    h("button.btn.small", { text: t("pm.enable"), attrs: { "data-action": "bulk-enable" }, onclick: () => setEnabled(ids, true) }),
+    h("button.btn.small", { text: t("pm.disable"), attrs: { "data-action": "bulk-disable" }, onclick: () => setEnabled(ids, false) }),
     h("button.btn.small", { text: t("common.export"), onclick: () => exportDialog(ids) }),
     h("button.btn.small.danger", { text: t("common.delete"), onclick: () => removeProxies(ids) }),
     h("button.linkish", {
@@ -666,114 +681,157 @@ async function test(ids) {
   await reload();
 }
 
+// ------------------------------------------------- states and replacements --
+
+/**
+ * The state of a proxy as the rules, the quick switch and the delete dialog
+ * show it. These are different situations and are never folded into one:
+ * deleted (no proxy at all), switched off by the user, temporarily down
+ * (the router saw it fail and keeps re-checking it), failed its last check,
+ * working, or never checked.
+ */
 function proxyStatusMeta(proxy) {
-  if (!proxy) return { state: "unknown", text: t("pm.rule.proxy_missing"), latency: null };
+  if (!proxy) return { state: "deleted", text: t("pm.state.deleted"), latency: null };
+  if (proxy.enabled === false) return { state: "disabled", text: t("pm.state.disabled"), latency: null };
+  if (proxy.password_unreadable) return { state: "failed", text: t("pm.password_unreadable"), latency: null };
   if (proxy.checking) return { state: "checking", text: t("pm.checking"), latency: null };
-  if (proxy.down || (proxy.last_check && !proxy.last_check.ok)) {
-    const text = proxy.last_check && !proxy.last_check.ok ? statusText(proxy.last_check.status) : t("pm.badge.down");
-    return { state: "down", text, latency: null };
-  }
-  if (proxy.last_check && proxy.last_check.ok) {
-    const latency = proxy.last_check.latency_ms === null || proxy.last_check.latency_ms === undefined ? null : formatMs(proxy.last_check.latency_ms);
+  if (proxy.down) return { state: "down", text: t("pm.state.down"), latency: null };
+  const check = proxy.last_check;
+  if (check && !check.ok) return { state: "failed", text: t("pm.state.failed", { reason: statusText(check.status) }), latency: null };
+  if (check && check.ok) {
+    const latency = check.latency_ms === null || check.latency_ms === undefined ? null : formatMs(check.latency_ms);
     return { state: "ok", text: t("pm.status.ok"), latency };
   }
   return { state: "unknown", text: t("pm.never_checked"), latency: null };
 }
 
+/** States a proxy can take traffic in right now (as far as is known). */
+const USABLE_STATES = new Set(["ok", "unknown", "checking"]);
+const STATE_RANK = { ok: 0, checking: 1, unknown: 1, failed: 2, down: 3, disabled: 4 };
+
+/**
+ * Candidates to stand in for proxies that are going away: the ones that
+ * work first (fastest first), then unchecked ones, then those failing or
+ * switched off - still offered, but never the suggestion.
+ */
+function rankReplacements(except) {
+  const latencyOf = (proxy) =>
+    proxy.last_check && proxy.last_check.ok && typeof proxy.last_check.latency_ms === "number" ? proxy.last_check.latency_ms : Infinity;
+  return state.proxies
+    .filter((proxy) => !except.includes(proxy.id))
+    .map((proxy) => ({ proxy, meta: proxyStatusMeta(proxy) }))
+    .sort(
+      (a, b) =>
+        (STATE_RANK[a.meta.state] ?? 5) - (STATE_RANK[b.meta.state] ?? 5) ||
+        latencyOf(a.proxy) - latencyOf(b.proxy) ||
+        Number(!!b.proxy.favorite) - Number(!!a.proxy.favorite)
+    );
+}
+
+/** "Frankfurt 1 · SOCKS5 · Works, 120 ms" */
 function proxyOptionLabel(proxy) {
   const meta = proxyStatusMeta(proxy);
   const status = meta.latency ? `${meta.text}, ${meta.latency}` : meta.text;
-  return `${proxy.name} (${kindLabel(proxy.kind)} · ${status})`;
+  return `${proxy.name} · ${kindLabel(proxy.kind)} · ${status}`;
+}
+
+/** "example.com" or "example.com (+3)" for a rule listing several sites. */
+function ruleLabel(rule) {
+  const domains = rule.pattern.split("\n").filter(Boolean);
+  if (domains.length <= 1) return domains[0] || `#${rule.id}`;
+  return `${domains[0]} (+${domains.length - 1})`;
+}
+
+/**
+ * A list to pick what takes the place of a proxy: the other proxies and the
+ * VPN keys in groups, then the choices that use no proxy. Values:
+ * `proxy:<id>`, `direct`, `disable` (or `none`, where `extra` offers it).
+ */
+function replacementSelect(ranked, value, onChange, { recommended = null, extra = null } = {}) {
+  const option = (optionValue, text) => h("option", { value: optionValue, text, selected: optionValue === value });
+  const proxyOption = ({ proxy }) =>
+    option(`proxy:${proxy.id}`, proxyOptionLabel(proxy) + (proxy.id === recommended ? ` — ${t("pm.delete.recommended")}` : ""));
+  const proxies = ranked.filter(({ proxy }) => !isKeyKind(proxy.kind));
+  const keys = ranked.filter(({ proxy }) => isKeyKind(proxy.kind));
+  const node = h(
+    "select.select",
+    proxies.length ? h("optgroup", { attrs: { label: t("pm.delete.group.proxies") } }, proxies.map(proxyOption)) : null,
+    keys.length ? h("optgroup", { attrs: { label: t("pm.delete.group.vpn") } }, keys.map(proxyOption)) : null,
+    h(
+      "optgroup",
+      { attrs: { label: t("pm.delete.group.other") } },
+      (extra || [
+        ["direct", t("pm.delete.choice.direct")],
+        ["disable", t("pm.delete.choice.disable")],
+      ]).map(([optionValue, text]) => option(optionValue, text))
+    )
+  );
+  node.addEventListener("change", () => onChange(node.value));
+  return node;
+}
+
+/** The alternatives with what is known about each, for the delete dialog. */
+function replacementTable(ranked, recommended) {
+  const shown = ranked.slice(0, 6);
+  return h(
+    "div.replacement-list",
+    shown.map(({ proxy, meta }) => {
+      const check = proxy.last_check;
+      const when = check ? relativeTime(check.checked_at) : "";
+      return h(
+        "div.replacement-row",
+        { class: meta.state },
+        h("span.status-dot", { class: meta.state }),
+        h("span.replacement-name", { text: proxy.name, title: proxy.name }),
+        h("span.kind", { class: proxy.kind, text: kindLabel(proxy.kind) }),
+        h("span.replacement-state", { text: meta.latency ? `${meta.text} · ${meta.latency}` : meta.text, title: when }),
+        proxy.id === recommended ? h("span.badge.ok", { text: t("pm.delete.recommended") }) : null
+      );
+    }),
+    ranked.length > shown.length ? h("div.muted.replacement-more", { text: t("pm.delete.more_alternatives", { n: ranked.length - shown.length }) }) : null
+  );
 }
 
 async function removeProxies(ids) {
   const names = ids.map((id) => proxyById(id)).filter(Boolean);
   if (names.length === 0) return;
   const one = names.length === 1;
-  const affectedRules = state.rules.filter((rule) => rule.action === "proxy" && ids.includes(rule.proxy_id));
   const whom = t(one ? "pm.delete.whom_one" : "pm.delete.whom_many");
-  const baseParts = [
+  // Rules keep their place whatever happens here: each one either gets a
+  // replacement, or the user's explicit "direct", or is switched off.
+  const affectedRules = state.rules.filter((rule) => rule.action === "proxy" && ids.includes(rule.proxy_id));
+  // The proxy every site goes through, when it is one of these.
+  const losesSelected = state.mode === "fixed" && ids.includes(state.active_id);
+  const baseText = [
     one ? t("pm.delete.one", { name: names[0].name }) : tn("pm.delete.many", names.length),
-    ids.includes(state.active_id) ? t(one ? "pm.delete.active_one" : "pm.delete.active") : "",
     t(one ? "pm.delete.stores_one" : "pm.delete.stores"),
-  ].filter(Boolean);
+  ].join(" ");
 
-  if (affectedRules.length === 0) {
-    const ok = await confirmDialog({
-      title: t("pm.delete.title"),
-      text: baseParts.join(" "),
-      confirmLabel: t("common.delete"),
-      danger: true,
-    });
+  if (affectedRules.length === 0 && !losesSelected) {
+    const ok = await confirmDialog({ title: t("pm.delete.title"), text: baseText, confirmLabel: t("common.delete"), danger: true });
     if (!ok) return;
     for (const id of ids) selected.delete(id);
     await mutate("proxy.delete", { ids });
     return;
   }
 
-  const alternatives = state.proxies.filter((proxy) => !ids.includes(proxy.id));
-  const ruleLabel = (rule) => {
-    const domains = rule.pattern.split("\n").filter(Boolean);
-    if (domains.length <= 1) return domains[0] || `#${rule.id}`;
-    return `${domains[0]} (+${domains.length - 1})`;
-  };
-
-  if (alternatives.length === 0) {
-    const choice = await dialog({
-      title: t("pm.delete.title"),
-      iconName: "alert",
-      build: () =>
-        h(
-          "div.form",
-          h("p.dialog-text", { text: baseParts.join(" ") }),
-          notice("warn", [
-            tn("pm.delete.rules_kept", affectedRules.length, { whom }),
-            t("pm.delete.no_alternatives"),
-          ].join(" ")),
-          h(
-            "div.delete-rule-list",
-            affectedRules.map((rule) => h("div.delete-rule-chip", h("span.mono", { text: ruleLabel(rule) })))
-          )
-        ),
-      buttons: [
-        { label: t("common.cancel"), kind: "ghost", value: null },
-        { label: t("pm.delete.action_direct"), kind: "danger", action: "direct", value: "direct" },
-        { label: t("pm.delete.action_disable"), kind: "primary", action: "disable", value: "disable" },
-      ],
-    });
-    if (!choice) return;
-    const resolutions = affectedRules.map((rule) => ({
-      rule_id: rule.id,
-      action: choice === "direct" ? "direct" : "disable",
-      proxy_id: null,
-    }));
-    for (const id of ids) selected.delete(id);
-    await mutate("proxy.delete", { ids, resolutions });
-    return;
-  }
+  const ranked = rankReplacements(ids);
+  const best = ranked.find(({ meta }) => USABLE_STATES.has(meta.state));
+  const recommended = best ? best.proxy.id : null;
+  // Nothing is chosen for the user that would not work: without a working
+  // alternative the suggestion is to switch the rules off (never "direct").
+  const fallback = recommended !== null ? `proxy:${recommended}` : "disable";
 
   let mode = "one";
-  const defaultChoice = `proxy:${alternatives[0].id}`;
-  let sharedChoice = defaultChoice;
-  const perRule = new Map(affectedRules.map((rule) => [rule.id, defaultChoice]));
-
-  const buildChoices = (value, onChange) =>
-    select(
-      [
-        ...alternatives.map((proxy) => [`proxy:${proxy.id}`, proxyOptionLabel(proxy)]),
-        ["disable", t("pm.delete.choice.disable")],
-        ["direct", t("pm.delete.choice.direct")],
-      ],
-      value,
-      onChange
-    );
+  let shared = fallback;
+  const perRule = new Map(affectedRules.map((rule) => [rule.id, fallback]));
+  // What becomes of the connection for every site, when it was one of these.
+  let nextSelected = recommended !== null ? `proxy:${recommended}` : "direct";
 
   const sharedBox = h(
     "label.field",
     h("span.field-label", { text: t("pm.delete.replacement_all") }),
-    buildChoices(sharedChoice, (val) => {
-      sharedChoice = val;
-    })
+    replacementSelect(ranked, shared, (value) => (shared = value), { recommended })
   );
   const perRuleBox = h(
     "div.delete-per-rule",
@@ -781,9 +839,7 @@ async function removeProxies(ids) {
       h(
         "div.delete-rule-row",
         h("span.mono.delete-rule-pattern", { text: ruleLabel(rule), title: rule.pattern }),
-        buildChoices(perRule.get(rule.id), (val) => {
-          perRule.set(rule.id, val);
-        })
+        replacementSelect(ranked, perRule.get(rule.id), (value) => perRule.set(rule.id, value), { recommended })
       )
     )
   );
@@ -793,52 +849,159 @@ async function removeProxies(ids) {
   };
   syncMode();
 
-  const choice = await dialog({
-    title: t("pm.delete.title"),
-    iconName: "alert",
-    build: () =>
-      h(
-        "div.form",
-        h("p.dialog-text", { text: baseParts.join(" ") }),
-        notice("warn", tn("pm.delete.rules_kept", affectedRules.length, { whom })),
-        affectedRules.length > 1
-          ? h(
+  const rulesPart = affectedRules.length
+    ? [
+        notice(
+          "warn",
+          h(
+            "div",
+            h("div", { text: tn("pm.delete.rules_kept", affectedRules.length, { whom }) }),
+            h("div.delete-rule-list", affectedRules.slice(0, 8).map((rule) => h("span.delete-rule-chip.mono", { text: ruleLabel(rule) }))),
+            ranked.length === 0 ? h("div", { text: t("pm.delete.no_alternatives") }) : null
+          )
+        ),
+        ranked.length === 0
+          ? // No other proxy or VPN: switched off (the default) or, only
+            // when asked, direct. Nothing is decided for the user.
+            h(
               "div.field",
-              h("span.field-label", { text: t("pm.delete.apply_mode") }),
+              h("span.field-label", { text: t("pm.delete.no_alternatives_choice") }),
               segmented(
                 [
-                  ["one", t("pm.delete.mode.one")],
-                  ["per_rule", t("pm.delete.mode.per_rule")],
+                  ["disable", t("pm.delete.choice.disable")],
+                  ["direct", t("pm.delete.choice.direct")],
                 ],
-                mode,
-                (next) => {
-                  mode = next;
-                  syncMode();
-                }
+                shared,
+                (value) => (shared = value)
               )
             )
-          : null,
-        sharedBox,
-        perRuleBox
+          : [
+              affectedRules.length > 1
+                ? h(
+                    "div.field",
+                    h("span.field-label", { text: t("pm.delete.apply_mode") }),
+                    segmented(
+                      [
+                        ["one", t("pm.delete.mode.one")],
+                        ["per_rule", t("pm.delete.mode.per_rule")],
+                      ],
+                      mode,
+                      (next) => {
+                        mode = next;
+                        syncMode();
+                      }
+                    )
+                  )
+                : null,
+              sharedBox,
+              perRuleBox,
+            ],
+      ]
+    : [];
+  const selectedPart = losesSelected
+    ? h(
+        "label.field",
+        h("span.field-label", { text: t("pm.delete.next_selected") }),
+        replacementSelect(ranked, nextSelected, (value) => (nextSelected = value), {
+          recommended,
+          extra: [["direct", t("pm.delete.choice.direct_all")]],
+        }),
+        h("div.hint", { text: t("pm.delete.next_selected_hint") })
+      )
+    : null;
+
+  const choice = await dialog({
+    title: t(affectedRules.length ? "pm.delete.title_used" : "pm.delete.title"),
+    iconName: "alert",
+    large: affectedRules.length > 1,
+    build: () =>
+      h(
+        "div.form.delete-dialog",
+        h("p.dialog-text", { text: baseText }),
+        ranked.length ? h("div.field", h("span.field-label", { text: t("pm.delete.alternatives") }), replacementTable(ranked, recommended)) : null,
+        rulesPart,
+        selectedPart
       ),
     buttons: [
       { label: t("common.cancel"), kind: "ghost", value: null },
-      { label: t("pm.delete.action_disable"), kind: "ghost", action: "disable", value: "disable" },
       { label: t("pm.delete.action_apply"), kind: "danger", action: "apply", value: "apply" },
     ],
   });
-  if (!choice) return;
-  const encodeResolution = (ruleId, raw) => {
-    if (choice === "disable" || raw === "disable") return { rule_id: ruleId, action: "disable", proxy_id: null };
+  if (choice !== "apply") return;
+
+  const resolve = (ruleId, raw) => {
     if (raw === "direct") return { rule_id: ruleId, action: "direct", proxy_id: null };
-    const proxyId = Number(String(raw).replace(/^proxy:/, ""));
-    return { rule_id: ruleId, action: "proxy", proxy_id: Number.isFinite(proxyId) ? proxyId : null };
+    if (typeof raw === "string" && raw.startsWith("proxy:")) {
+      const proxyId = Number(raw.slice("proxy:".length));
+      if (Number.isFinite(proxyId)) return { rule_id: ruleId, action: "proxy", proxy_id: proxyId };
+    }
+    return { rule_id: ruleId, action: "disable", proxy_id: null };
   };
-  const resolutions = affectedRules.map((rule) =>
-    encodeResolution(rule.id, mode === "one" ? sharedChoice : perRule.get(rule.id))
-  );
+  const resolutions = affectedRules.map((rule) => resolve(rule.id, mode === "one" || ranked.length === 0 ? shared : perRule.get(rule.id)));
+
+  // The new connection for every site is chosen before the old one goes,
+  // so there is no moment without one.
+  if (losesSelected) {
+    try {
+      if (nextSelected.startsWith("proxy:")) await call("proxy.activate", { id: Number(nextSelected.slice("proxy:".length)) });
+      else await call("proxy.set_mode", { mode: "direct" });
+    } catch (error) {
+      showError(error);
+      await reload();
+      return;
+    }
+  }
   for (const id of ids) selected.delete(id);
-  await mutate("proxy.delete", { ids, resolutions });
+  const result = await mutate("proxy.delete", { ids, resolutions });
+  if (result) {
+    const moved = resolutions.filter((r) => r.action === "proxy").length;
+    const off = resolutions.filter((r) => r.action === "disable").length;
+    const direct = resolutions.filter((r) => r.action === "direct").length;
+    const parts = [
+      moved ? tn("pm.delete.done_moved", moved) : "",
+      direct ? tn("pm.delete.done_direct", direct) : "",
+      off ? tn("pm.delete.done_disabled", off) : "",
+    ].filter(Boolean);
+    if (parts.length) toast(parts.join(" "), off ? "warn" : "ok");
+  }
+}
+
+/**
+ * Switches proxies on or off. A proxy switched off stays in the list with
+ * its rules; the sites of those rules are refused while it is off (never
+ * sent directly), which is said before it happens.
+ */
+async function setEnabled(ids, enabled) {
+  const proxies = ids.map((id) => proxyById(id)).filter(Boolean);
+  if (proxies.length === 0) return;
+  if (!enabled) {
+    if (state.mode === "fixed" && ids.includes(state.active_id)) {
+      toast(t("error.proxy_selected"), "warn");
+      return;
+    }
+    const used = state.rules.filter((rule) => rule.enabled && rule.action === "proxy" && ids.includes(rule.proxy_id));
+    if (used.length) {
+      const ok = await confirmDialog({
+        title: t(proxies.length === 1 ? "pm.disable.title_one" : "pm.disable.title"),
+        text: [
+          proxies.length === 1 ? t("pm.disable.one", { name: proxies[0].name }) : tn("pm.disable.many", proxies.length),
+          tn("pm.disable.rules", used.length, { list: used.slice(0, 3).map(ruleLabel).join(", ") }),
+        ].join(" "),
+        confirmLabel: t("pm.disable.confirm"),
+        iconName: "power",
+      });
+      if (!ok) return;
+    }
+  }
+  const result = await mutate("proxy.set_enabled", { ids, enabled });
+  if (result) {
+    toast(
+      proxies.length === 1
+        ? t(enabled ? "pm.enabled_one" : "pm.disabled_one", { name: proxies[0].name })
+        : tn(enabled ? "pm.enabled_many" : "pm.disabled_many", proxies.length),
+      "ok"
+    );
+  }
 }
 
 async function setGroup(ids) {
@@ -1598,40 +1761,88 @@ async function removeRule(rule) {
   if (ok) await mutate("proxy.rule_delete", { id: rule.id });
 }
 
-function ruleRow(rule, index, count) {
+/** Saves a rule with some of its fields changed. */
+function updateRule(rule, changes) {
+  return mutate("proxy.rule_update", {
+    id: rule.id,
+    rule: { pattern: rule.pattern, action: rule.action, proxy_id: rule.proxy_id, enabled: rule.enabled, note: rule.note, ...changes },
+  });
+}
+
+/**
+ * The quick switch of a rule's route: every proxy and VPN key with its
+ * state (the working ones first), "direct", and the full editor. A rule
+ * whose proxy was deleted is switched on again by the choice of a new one.
+ */
+function openRuleSwitch(anchor, rule) {
+  const current = rule.action === "proxy" ? rule.proxy_id : null;
+  const proxy = current === null ? null : proxyById(current);
+  const items = [];
+  if (proxy && proxy.enabled === false) {
+    items.push({ label: t("pm.rule.switch_on", { name: proxy.name }), icon: "power", action: "proxy-on", onclick: () => setEnabled([proxy.id], true) });
+  }
+  for (const { proxy: candidate } of rankReplacements([]).slice(0, 12)) {
+    items.push({
+      label: proxyOptionLabel(candidate),
+      icon: candidate.id === current ? "check" : isKeyKind(candidate.kind) ? "shield-check" : "proxy",
+      action: candidate.id === current ? "current" : "use-proxy",
+      onclick: () => {
+        if (candidate.id === current) return;
+        updateRule(rule, { action: "proxy", proxy_id: candidate.id, enabled: rule.proxy_id === null ? true : rule.enabled });
+      },
+    });
+  }
+  if (rule.action !== "direct") {
+    items.push({ label: t("pm.rule.switch_direct"), icon: "globe", action: "use-direct", onclick: () => updateRule(rule, { action: "direct", proxy_id: null }) });
+  }
+  items.push({ label: t("pm.rule.edit_full"), icon: "edit", action: "edit-rule", onclick: () => editRule(rule) });
+  popupMenu(anchor, items);
+}
+
+/** Where a rule sends its sites, with the state of its proxy. */
+function ruleTarget(rule) {
+  if (rule.action === "direct") return h("span.rule-target.direct", icon("globe"), h("span", { text: t("pm.rule.action.direct") }));
+  if (rule.action === "block") return h("span.rule-target.block", icon("close"), h("span", { text: t("pm.rule.action.block") }));
   const proxy = rule.proxy_id === null ? null : proxyById(rule.proxy_id);
-  const meta = proxy ? proxyStatusMeta(proxy) : null;
-  const target =
-    rule.action === "proxy"
-      ? proxy
-        ? h(
-            "button.rule-target.proxy.interactive",
-            {
-              title: `${proxyOptionLabel(proxy)} · ${t("pm.rule.click_to_change")}`,
-              onclick: () => editRule(rule),
-            },
-            h("span.status-dot", { class: meta.state }),
-            h("span.rule-kind", { text: kindLabel(proxy.kind) }),
-            h("span.rule-proxy-name", { text: proxy.name }),
-            meta.latency
-              ? h("span.rule-latency", { text: meta.latency })
-              : meta.state === "down"
-                ? h("span.rule-latency.down", { text: meta.text })
-                : null
-          )
-        : h(
-            "button.rule-target.warn.interactive",
-            {
-              title: t("pm.rule.reassign_hint"),
-              onclick: () => editRule(rule, { enableOnSave: true }),
-            },
-            icon("alert"),
-            h("span", { text: t("pm.rule.proxy_missing") }),
-            h("span.rule-reassign", { text: t("pm.rule.reassign") })
-          )
-      : rule.action === "direct"
-        ? h("span.rule-target.direct", icon("globe"), h("span", { text: t("pm.rule.action.direct") }))
-        : h("span.rule-target.block", icon("close"), h("span", { text: t("pm.rule.action.block") }));
+  if (!proxy) {
+    // Its proxy was deleted: the rule was kept (switched off), and asks
+    // for a new one.
+    const button = h(
+      "button.rule-target.warn.interactive",
+      { title: t("pm.rule.reassign_hint"), attrs: { "aria-haspopup": "menu", "data-state": "deleted" } },
+      icon("alert"),
+      h("span", { text: t(rule.enabled ? "pm.rule.proxy_missing" : "pm.rule.proxy_deleted") }),
+      h("span.rule-reassign", { text: t("pm.rule.reassign") })
+    );
+    button.addEventListener("click", () => (state.proxies.length ? openRuleSwitch(button, rule) : editRule(rule, { enableOnSave: true })));
+    return button;
+  }
+  const meta = proxyStatusMeta(proxy);
+  const warn = meta.state === "disabled" || meta.state === "down" || meta.state === "failed";
+  const button = h(
+    warn ? "button.rule-target.warn.interactive" : "button.rule-target.proxy.interactive",
+    {
+      title: `${proxyOptionLabel(proxy)}\n${t("pm.rule.click_to_change")}`,
+      attrs: { "aria-haspopup": "menu", "data-state": meta.state },
+    },
+    h("span.status-dot", { class: meta.state }),
+    h("span.rule-kind", { text: kindLabel(proxy.kind) }),
+    h("span.rule-proxy-name", { text: proxy.name }),
+    meta.state === "ok"
+      ? meta.latency
+        ? h("span.rule-latency", { text: meta.latency })
+        : null
+      : meta.state === "unknown"
+        ? null
+        : h("span.rule-latency", { class: meta.state, text: meta.text }),
+    icon("chevron-down", "rule-caret")
+  );
+  button.addEventListener("click", () => openRuleSwitch(button, rule));
+  return button;
+}
+
+function ruleRow(rule, index, count) {
+  const target = ruleTarget(rule);
   // A rule may list many domains. Only the first few are shown; the rest
   // open on demand, so a long rule does not take over the list.
   const patterns = rule.pattern.split("\n").filter((p) => p);
@@ -1660,15 +1871,14 @@ function ruleRow(rule, index, count) {
     h("span.rule-index", { text: String(index + 1) }),
     h("div.grow", patternsBox, rule.note ? h("div.sub", { text: rule.note }) : null),
     target,
-    toggle(rule.enabled, (enabled) => {
+    toggle(rule.enabled, (enabled, input) => {
       if (enabled && rule.action === "proxy" && rule.proxy_id === null) {
+        // Nothing to switch on without a proxy: one is chosen first.
+        input.checked = false;
         editRule(rule, { enableOnSave: true });
         return;
       }
-      mutate("proxy.rule_update", {
-        id: rule.id,
-        rule: { pattern: rule.pattern, action: rule.action, proxy_id: rule.proxy_id, enabled, note: rule.note },
-      });
+      updateRule(rule, { enabled });
     }),
     h(
       "div.row-actions.always",
@@ -1701,9 +1911,13 @@ async function editRule(rule, opts = {}) {
   });
   const note = h("input.input", { type: "text", maxLength: 200, value: rule ? rule.note : "" });
   let action = rule ? rule.action : state.proxies.length ? "proxy" : "direct";
+  // The proxies and VPN keys with their state, the working ones first: the
+  // first of them is offered for a new rule (or one whose proxy is gone).
+  const ranked = rankReplacements([]);
+  const firstUsable = ranked.find(({ meta }) => USABLE_STATES.has(meta.state)) || ranked[0];
   const proxySelect = select(
-    state.proxies.map((proxy) => [proxy.id, proxyOptionLabel(proxy)]),
-    rule && rule.proxy_id !== null ? rule.proxy_id : state.proxies.length ? state.proxies[0].id : "",
+    ranked.map(({ proxy }) => [proxy.id, proxyOptionLabel(proxy)]),
+    rule && rule.proxy_id !== null ? rule.proxy_id : firstUsable ? firstUsable.proxy.id : "",
     () => {}
   );
   const proxyField = h("label.field", h("span.field-label", { text: t("pm.rule.proxy") }), proxySelect);

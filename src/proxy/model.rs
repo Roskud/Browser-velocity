@@ -218,6 +218,12 @@ pub struct ProxyProfile {
     /// data ("REALITY + Vision"), read from its link when the profiles are
     /// loaded. Empty for other kinds, and nothing secret.
     pub detail: String,
+    /// Switched on. A proxy the user switched off stays saved - with its
+    /// check history and the rules that name it - but carries no traffic:
+    /// a rule or a tab that names it is refused (never sent directly),
+    /// and rotation and failover pass it by. Not the same as deleted,
+    /// temporarily down (the router's health) or failing its check.
+    pub enabled: bool,
 }
 
 impl ProxyProfile {

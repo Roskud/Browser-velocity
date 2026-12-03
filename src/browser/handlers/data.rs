@@ -432,6 +432,9 @@ pub fn handle(
                 .proxy
                 .profiles()
                 .iter()
+                // One switched off in the Proxy Manager is not offered as
+                // the connection for every site.
+                .filter(|p| p.enabled)
                 .map(|p| {
                     json!({
                         "id": p.id,

@@ -456,6 +456,7 @@ function renderSiteInfo(display) {
 // local address, or its own proxy in a rotation with a proxy per site.
 function pageRouteNote(proxy) {
   if (proxy.via === "rule_proxy_missing") return t("proxy.page.rule_proxy_missing");
+  if (proxy.via === "rule_proxy_disabled") return t("proxy.page.rule_proxy_disabled", { name: proxy.label });
   if (proxy.via === "rule") {
     if (proxy.status === "blocked") return t("proxy.page.rule_block");
     if (proxy.status === "down") return t("proxy.page.rule_down", { name: proxy.label });

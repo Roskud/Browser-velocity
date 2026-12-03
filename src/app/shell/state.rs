@@ -576,7 +576,14 @@ impl Core {
     /// What the page context menu depends on: language, search engine and
     /// the proxies a link can be opened through (favorites first).
     pub fn menu_config(&self) -> crate::browser::context_menu::MenuConfig {
-        let mut proxies: Vec<_> = self.proxy.profiles().iter().collect();
+        // A proxy switched off carries nothing: a tab opened through it
+        // would only be refused, so it is not offered.
+        let mut proxies: Vec<_> = self
+            .proxy
+            .profiles()
+            .iter()
+            .filter(|proxy| proxy.enabled)
+            .collect();
         proxies.sort_by_key(|proxy| !proxy.favorite);
         crate::browser::context_menu::MenuConfig {
             search_engine: self.search_engine().name_in(&self.language),

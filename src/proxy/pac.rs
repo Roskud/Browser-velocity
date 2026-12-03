@@ -118,10 +118,11 @@ pub fn generate(
             RuleAction::Block => REFUSE.to_string(),
             RuleAction::Proxy => match rule
                 .proxy_id
-                .and_then(|id| proxies.iter().find(|p| p.id == id))
+                .and_then(|id| proxies.iter().find(|p| p.id == id && p.enabled))
             {
                 Some(profile) => directive(profile),
-                // Never DIRECT for a rule that asked for a proxy.
+                // Never DIRECT for a rule that asked for a proxy - also not
+                // for one whose proxy is switched off, as in the browser.
                 None => REFUSE.to_string(),
             },
         };
@@ -150,7 +151,13 @@ pub fn generate(
         }
     }
     let default = default_proxy
-        .map(directive)
+        .map(|profile| {
+            if profile.enabled {
+                directive(profile)
+            } else {
+                REFUSE.to_string()
+            }
+        })
         .unwrap_or_else(|| "DIRECT".to_string());
     out.push_str(&format!("  return {};\n}}\n", js_string(&default)));
     out
@@ -179,6 +186,7 @@ mod tests {
             last_check: None,
             reliability: Reliability::default(),
             detail: String::new(),
+            enabled: true,
         }
     }
 
@@ -192,6 +200,22 @@ mod tests {
             enabled: true,
             note: String::new(),
         }
+    }
+
+    #[test]
+    fn a_proxy_switched_off_is_refused_never_direct() {
+        let mut off = profile(1, ProxyKind::Http, "p1.example", 8080);
+        off.enabled = false;
+        let proxies = vec![off];
+        let rules = vec![rule(1, "work.example", RuleAction::Proxy, Some(1))];
+        let pac = generate(&rules, &proxies, Some(&proxies[0]), false);
+        let line = pac
+            .lines()
+            .find(|l| l.trim_start().starts_with("if"))
+            .unwrap();
+        assert!(line.contains("work.example") && line.contains("\"PROXY 127.0.0.1:9\""));
+        assert!(!pac.contains("p1.example:8080"));
+        assert!(pac.trim_end().ends_with("return \"PROXY 127.0.0.1:9\";\n}"));
     }
 
     #[test]

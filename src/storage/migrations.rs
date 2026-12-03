@@ -377,6 +377,19 @@ CREATE TABLE newtab_sites (
 CREATE INDEX newtab_sites_position ON newtab_sites(position, id);
 "#,
     },
+    Migration {
+        version: 11,
+        name: "proxies the user can switch off without deleting them",
+        // A proxy switched off by the user stays in the list, with its
+        // check history and the rules that name it; it only takes no
+        // traffic until it is switched on again. That is a state of its
+        // own, apart from "deleted" (no row), "temporarily down" (the
+        // router's health, never stored) and "failed its check" (the
+        // stored `last_check`).
+        sql: r#"
+ALTER TABLE proxies ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1;
+"#,
+    },
 ];
 
 /// Schema of the installation-wide database (`global.db`).

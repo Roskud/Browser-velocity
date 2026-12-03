@@ -715,8 +715,11 @@ const views = {
     const all = (state.proxies || []).slice().sort((a, b) => Number(b.favorite) - Number(a.favorite));
     // Every favorite is offered (that is what marking one is for), then
     // others up to a dozen rows; the proxy in use is always among them.
-    const proxies = all.filter((proxy) => proxy.favorite);
-    for (const proxy of all) {
+    // A proxy switched off in the Proxy Manager carries nothing; it is
+    // switched on there, not chosen here.
+    const offered = all.filter((proxy) => proxy.enabled !== false);
+    const proxies = offered.filter((proxy) => proxy.favorite);
+    for (const proxy of offered) {
       if (proxies.length >= 12) break;
       if (!proxy.favorite) proxies.push(proxy);
     }
@@ -746,22 +749,18 @@ const views = {
     // The list below chooses the route of every site without a rule of its
     // own; the page in the active tab may have one, and then it is said.
     const page = state.page || {};
-    const pageNote =
-      page.via === "rule_proxy_missing"
-        ? t("proxy.page.rule_proxy_missing")
-        : page.via === "rule"
-          ? page.status === "blocked"
-            ? t("proxy.page.rule_block")
-            : page.status === "down"
-              ? t("proxy.page.rule_down", { name: page.label })
-              : page.proxied
-                ? t("proxy.page.rule_proxy", { name: page.label })
-                : t("proxy.page.rule_direct")
-          : page.via === "local"
-            ? t("proxy.page.local")
-            : page.via === "site"
-              ? t("proxy.page.site", { name: page.label })
-              : "";
+    const pageNote = (() => {
+      if (page.via === "rule_proxy_missing") return t("proxy.page.rule_proxy_missing");
+      if (page.via === "rule_proxy_disabled") return t("proxy.page.rule_proxy_disabled", { name: page.label });
+      if (page.via === "rule") {
+        if (page.status === "blocked") return t("proxy.page.rule_block");
+        if (page.status === "down") return t("proxy.page.rule_down", { name: page.label });
+        return page.proxied ? t("proxy.page.rule_proxy", { name: page.label }) : t("proxy.page.rule_direct");
+      }
+      if (page.via === "local") return t("proxy.page.local");
+      if (page.via === "site") return t("proxy.page.site", { name: page.label });
+      return "";
+    })();
     const rows = [
       option(t("proxy.direct"), state.mode === "direct", "", () => apply("proxy.set_mode", { mode: "direct" })),
       option(t("proxy.system"), state.mode === "system", "", () => apply("proxy.set_mode", { mode: "system" })),

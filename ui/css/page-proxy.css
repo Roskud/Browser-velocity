@@ -63,6 +63,18 @@
 .proxy-table tr.current {
   background: var(--accent-softer);
 }
+/* Switched off by the user: kept, readable, but visibly out of the way. */
+.proxy-table tr.off td.name,
+.proxy-table tr.off td.type,
+.proxy-table tr.off td.probe-cell,
+.proxy-table tr.off td.reliability-cell {
+  opacity: 0.55;
+}
+.badge.off {
+  background: var(--bg-3);
+  color: var(--text-2);
+  box-shadow: inset 0 0 0 1px var(--line-strong);
+}
 /* The checkbox and the star need little room. */
 .proxy-table td.tight:first-child,
 .proxy-table th.tight:first-child {
@@ -200,6 +212,13 @@
 }
 .icon-btn.star.on .icon {
   fill: currentColor;
+}
+/* On/off of a proxy: green while it carries traffic. */
+.icon-btn.power {
+  color: var(--text-3);
+}
+.icon-btn.power.on {
+  color: var(--ok);
 }
 
 .kind {
@@ -427,11 +446,50 @@ button.rule-target.interactive:hover {
 .rule-target .status-dot.ok {
   background: var(--ok);
 }
+.status-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--text-3);
+}
+.status-dot.ok {
+  background: var(--ok);
+}
+.status-dot.down,
+.status-dot.failed {
+  background: var(--danger);
+}
+.status-dot.disabled,
+.status-dot.deleted {
+  background: transparent;
+  box-shadow: inset 0 0 0 1.5px var(--text-3);
+}
+.status-dot.checking {
+  background: var(--accent);
+  animation: status-pulse 1.2s ease-in-out infinite;
+}
+@keyframes status-pulse {
+  50% {
+    opacity: 0.35;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .status-dot.checking {
+    animation: none;
+  }
+}
 .rule-target .status-dot.down {
   background: var(--danger);
 }
 .rule-target .status-dot.checking {
   background: var(--accent);
+}
+.rule-target .rule-caret {
+  width: 12px;
+  height: 12px;
+  margin-left: -2px;
+  opacity: 0.6;
 }
 .rule-target .rule-kind {
   font-size: var(--font-size-xs);
@@ -443,9 +501,66 @@ button.rule-target.interactive:hover {
   font-variant-numeric: tabular-nums;
   opacity: 0.85;
 }
-.rule-target .rule-latency.down {
+.rule-target .rule-latency.down,
+.rule-target .rule-latency.failed {
   color: var(--danger);
   opacity: 1;
+}
+.rule-target .rule-latency.disabled {
+  opacity: 1;
+}
+/* The delete dialog: what could stand in, with what is known about it. */
+.delete-dialog {
+  gap: 14px;
+}
+.replacement-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 210px;
+  overflow-y: auto;
+  padding: 4px;
+  border-radius: var(--radius-m, 10px);
+  background: var(--bg-2);
+}
+.replacement-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 30px;
+  padding: 4px 8px;
+  border-radius: var(--radius-s);
+  font-size: var(--font-size-s);
+}
+.replacement-row.disabled,
+.replacement-row.down,
+.replacement-row.failed {
+  color: var(--text-2);
+}
+.replacement-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+.replacement-state {
+  flex: none;
+  color: var(--text-2);
+  font-size: var(--font-size-xs);
+  font-variant-numeric: tabular-nums;
+}
+.replacement-row.ok .replacement-state {
+  color: var(--ok);
+}
+.replacement-row.down .replacement-state,
+.replacement-row.failed .replacement-state {
+  color: var(--danger);
+}
+.replacement-more {
+  padding: 4px 8px;
+  font-size: var(--font-size-xs);
 }
 .rule-target .rule-reassign {
   text-decoration: underline;
