@@ -1127,6 +1127,31 @@ impl ProxyService {
         handle.spawn(async move { done(work.await) });
     }
 
+    /// Sends `body` with a `POST` by the route of ordinary tabs: through the
+    /// proxy where the settings send them, and never around a mandatory one
+    /// (see [`super::download::post`]). `done` hears the answer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn post(
+        &mut self,
+        address: url::Url,
+        agent: &'static str,
+        limit: usize,
+        timeout: Duration,
+        content_type: &'static str,
+        body: Vec<u8>,
+        done: impl FnOnce(Result<Vec<u8>, super::download::DownloadError>) + Send + 'static,
+    ) {
+        self.download_scoped(
+            Scope::Default,
+            move |fetcher| async move {
+                fetcher
+                    .post(&address, agent, limit, timeout, content_type, &body)
+                    .await
+            },
+            done,
+        );
+    }
+
     /// Fetches and verifies the installer of the latest release (see
     /// [`crate::update`]), by the same route as ordinary tabs. `done` hears
     /// the installer's name and bytes, or why it could not be had.

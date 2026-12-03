@@ -175,6 +175,29 @@ impl Fetcher {
         .await
     }
 
+    /// [`post`] by this fetcher's routes.
+    pub async fn post(
+        &self,
+        address: &url::Url,
+        agent: &str,
+        limit: usize,
+        timeout: Duration,
+        content_type: &str,
+        body: &[u8],
+    ) -> Result<Vec<u8>, DownloadError> {
+        post(
+            address,
+            self.route_for.as_ref(),
+            &self.tls,
+            agent,
+            limit,
+            timeout,
+            content_type,
+            body,
+        )
+        .await
+    }
+
     /// [`download_pinned`] by this fetcher's routes.
     pub async fn get_pinned(
         &self,
@@ -213,6 +236,7 @@ async fn follow(
         agent,
         limit,
         extra: &[],
+        body: None,
     };
     let mut url = address.clone();
     let mut plain = false;
@@ -233,12 +257,7 @@ async fn follow(
         let route = route_for(&host).map_err(DownloadError::Blocked)?;
         let fetched = tester::fetch(route.as_deref(), &url, tls, &options, &client)
             .await
-            .map_err(|err| match err {
-                tester::FetchError::Connect(err) => DownloadError::Connect(err),
-                tester::FetchError::Tls(detail) => DownloadError::Tls(detail),
-                tester::FetchError::Exchange(detail) => DownloadError::Exchange(detail),
-                tester::FetchError::BadUrl(_) => DownloadError::NotSecure,
-            })?;
+            .map_err(from_fetch)?;
         match fetched.status {
             200 => {
                 if let Some(pin) = pin {
@@ -263,6 +282,61 @@ async fn follow(
         }
     }
     Err(DownloadError::TooManyRedirects)
+}
+
+fn from_fetch(err: tester::FetchError) -> DownloadError {
+    match err {
+        tester::FetchError::Connect(err) => DownloadError::Connect(err),
+        tester::FetchError::Tls(detail) => DownloadError::Tls(detail),
+        tester::FetchError::Exchange(detail) => DownloadError::Exchange(detail),
+        tester::FetchError::BadUrl(_) => DownloadError::NotSecure,
+    }
+}
+
+/// Sends `body` to `address` with a `POST` and returns the answer, at most
+/// `limit` bytes, within `timeout`. Over `https` only, and in one step: a
+/// `POST` is not repeated at another address a redirect names.
+#[allow(clippy::too_many_arguments)]
+pub async fn post(
+    address: &url::Url,
+    route_for: RouteFor<'_>,
+    tls: &TlsSettings,
+    agent: &str,
+    limit: usize,
+    timeout: Duration,
+    content_type: &str,
+    body: &[u8],
+) -> Result<Vec<u8>, DownloadError> {
+    let send = async {
+        let host = match (address.scheme(), address.host()) {
+            ("https", Some(host)) => host.to_string(),
+            _ => return Err(DownloadError::NotSecure),
+        };
+        let route = route_for(host.trim_matches(['[', ']'])).map_err(DownloadError::Blocked)?;
+        let options = ConnectOptions {
+            connect_timeout: Duration::from_secs(15),
+            handshake_timeout: Duration::from_secs(20),
+        };
+        let client = Client {
+            agent,
+            limit,
+            extra: &[],
+            body: Some(tester::Body {
+                content_type,
+                bytes: body,
+            }),
+        };
+        let fetched = tester::fetch(route.as_deref(), address, tls, &options, &client)
+            .await
+            .map_err(from_fetch)?;
+        match fetched.status {
+            200..=299 => Ok(fetched.body),
+            status => Err(DownloadError::Status(status)),
+        }
+    };
+    tokio::time::timeout(timeout, send)
+        .await
+        .unwrap_or(Err(DownloadError::Timeout))
 }
 
 #[cfg(test)]
@@ -293,6 +367,79 @@ mod tests {
             .header("user-agent")
             .unwrap()
             .starts_with("Velocity-Test/"));
+    }
+
+    #[tokio::test]
+    async fn a_post_carries_its_body_and_is_not_redirected() {
+        let (origin, roots) =
+            HttpOrigin::start_tls(OriginBehavior::text("{\"ok\":true}"), "localhost").await;
+        let tls = TlsSettings::with_roots(roots).unwrap();
+        let address =
+            url::Url::parse(&format!("https://localhost:{}/report", origin.port())).unwrap();
+        let body = "{\"version\":\"1.2.3\",\"text\":\"ошибка\"}".as_bytes();
+        let answer = post(
+            &address,
+            &direct,
+            &tls,
+            "Velocity-Test",
+            1024,
+            SECOND,
+            "application/json",
+            body,
+        )
+        .await
+        .unwrap();
+        assert_eq!(answer, b"{\"ok\":true}");
+        let request = &origin.requests()[0];
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.path, "/report");
+        assert_eq!(request.header("content-type"), Some("application/json"));
+        assert_eq!(
+            request.header("content-length"),
+            Some(body.len().to_string().as_str())
+        );
+        assert_eq!(request.body, body);
+
+        // A redirect is an answer, not a second POST somewhere else.
+        origin.set_behavior(OriginBehavior {
+            status: 307,
+            headers: vec![("Location".into(), "https://elsewhere.invalid/".into())],
+            ..OriginBehavior::text("")
+        });
+        let redirected = post(
+            &address,
+            &direct,
+            &tls,
+            "Velocity-Test",
+            1024,
+            SECOND,
+            "application/json",
+            body,
+        )
+        .await;
+        assert!(matches!(redirected, Err(DownloadError::Status(307))));
+        assert_eq!(origin.requests().len(), 2);
+
+        // Never in the clear, and never where the settings forbid.
+        let plain = url::Url::parse("http://localhost/report").unwrap();
+        let refused = post(&plain, &direct, &tls, "T", 1024, SECOND, "text/plain", b"x").await;
+        assert!(matches!(refused, Err(DownloadError::NotSecure)));
+        let blocked = |_: &str| -> Result<Option<Arc<Upstream>>, String> {
+            Err("the mandatory proxy is down".into())
+        };
+        let refused = post(
+            &address,
+            &blocked,
+            &tls,
+            "T",
+            1024,
+            SECOND,
+            "text/plain",
+            b"x",
+        )
+        .await;
+        assert!(matches!(refused, Err(DownloadError::Blocked(_))));
+        assert_eq!(origin.requests().len(), 2);
     }
 
     #[tokio::test]

@@ -202,6 +202,14 @@ pub(super) struct Client<'a> {
     /// Further request headers, as name and value. A name may not hold a
     /// colon; neither a name nor a value may hold a control character.
     pub(super) extra: &'a [(&'a str, &'a str)],
+    /// What the request carries, which makes it a `POST`.
+    pub(super) body: Option<Body<'a>>,
+}
+
+/// The body of a `POST`: its type and its bytes.
+pub(super) struct Body<'a> {
+    pub(super) content_type: &'a str,
+    pub(super) bytes: &'a [u8],
 }
 
 /// The `User-Agent` value for `agent` (see [`Client::agent`]).
@@ -217,9 +225,11 @@ const CHECK: Client<'static> = Client {
     agent: "Velocity-ProxyCheck",
     limit: MAX_ANSWER,
     extra: &[],
+    body: None,
 };
 
-/// One `GET` over a route: through `upstream`, or directly.
+/// One `GET` - or a `POST`, when the client carries a body - over a route:
+/// through `upstream`, or directly.
 pub(super) async fn fetch(
     upstream: Option<&Upstream>,
     url: &url::Url,
@@ -271,12 +281,28 @@ pub(super) async fn fetch(
     let ready = timings.ready;
 
     let mut request = format!(
-        "GET {} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: {}\r\n\
+        "{} {} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: {}\r\n\
          Accept: */*\r\nConnection: close\r\n",
+        if client.body.is_some() { "POST" } else { "GET" },
         if forward { url.as_str() } else { origin_form },
         user_agent(client.agent),
     )
     .into_bytes();
+    if let Some(body) = &client.body {
+        if body.content_type.chars().any(char::is_control) {
+            return Err(FetchError::Exchange(
+                "the type of the request body has a control character".into(),
+            ));
+        }
+        request.extend_from_slice(
+            format!(
+                "Content-Type: {}\r\nContent-Length: {}\r\n",
+                body.content_type,
+                body.bytes.len()
+            )
+            .as_bytes(),
+        );
+    }
     for (name, value) in client.extra {
         // A control character would end the head early (CR, LF) or be read
         // as something else (TAB, NUL, DEL); a colon would end the name.
@@ -298,6 +324,9 @@ pub(super) async fn fetch(
         }
     }
     request.extend_from_slice(b"\r\n");
+    if let Some(body) = &client.body {
+        request.extend_from_slice(body.bytes);
+    }
     let exchange =
         |err: std::io::Error| FetchError::Exchange(format!("the connection broke: {err}"));
     let sent_at = Instant::now();
@@ -874,6 +903,7 @@ mod tests {
                 agent: "Velocity-Test",
                 limit: MAX_ANSWER,
                 extra: &extra,
+                body: None,
             };
             let refused = fetch(None, &url, &tls(), &options, &client).await;
             assert!(matches!(refused, Err(FetchError::Exchange(_))), "{name:?}");

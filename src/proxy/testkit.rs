@@ -506,6 +506,8 @@ pub struct OriginRequest {
     pub path: String,
     /// Header names in lower case.
     pub headers: Vec<(String, String)>,
+    /// What came after the head, as its `Content-Length` said.
+    pub body: Vec<u8>,
 }
 
 impl OriginRequest {
@@ -660,7 +662,6 @@ where
 {
     let mut pending = Vec::new();
     loop {
-        // Requests without bodies only; enough for the tests.
         let (head, leftover) = if super::upstream::find_head_end(&pending).is_some() {
             let end = super::upstream::find_head_end(&pending).unwrap_or(0);
             let rest = pending.split_off(end);
@@ -675,7 +676,7 @@ where
         let mut lines = text.lines();
         let request_line = lines.next().unwrap_or("");
         let mut parts = request_line.split(' ');
-        let request = OriginRequest {
+        let mut request = OriginRequest {
             method: parts.next().unwrap_or("").to_string(),
             path: parts.next().unwrap_or("").to_string(),
             headers: lines
@@ -684,7 +685,24 @@ where
                     Some((key.trim().to_ascii_lowercase(), value.trim().to_string()))
                 })
                 .collect(),
+            body: Vec::new(),
         };
+        // A body as long as the head says (the tests send small ones).
+        let length: usize = request
+            .header("content-length")
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0)
+            .min(1 << 20);
+        while pending.len() < length {
+            let mut chunk = [0u8; 4096];
+            let n = stream.read(&mut chunk).await?;
+            if n == 0 {
+                break;
+            }
+            pending.extend_from_slice(&chunk[..n]);
+        }
+        let rest = pending.split_off(length.min(pending.len()));
+        request.body = std::mem::replace(&mut pending, rest);
         let agent = request.header("user-agent").unwrap_or("").to_string();
         seen.lock().unwrap().push(request);
         let mut behavior = behavior.lock().unwrap().clone();

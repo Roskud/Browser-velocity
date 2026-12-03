@@ -370,6 +370,7 @@ async fn fetch_with_agent(
             agent,
             limit: MAX_TEXT_BYTES,
             extra: if send_device { extra } else { &[] },
+            body: None,
         };
         let fetched = match tester::fetch(route, &url, settings, &options, &client).await {
             Ok(fetched) => fetched,
@@ -432,6 +433,7 @@ async fn presented(
         agent: "Velocity-Browser",
         limit: MAX_TEXT_BYTES,
         extra: &[],
+        body: None,
     };
     let _ = tester::fetch(route, url, &settings, options, &client).await;
     let fingerprint = *seen.lock().ok()?;
