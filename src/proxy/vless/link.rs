@@ -281,9 +281,10 @@ pub fn parse(link: &str, allow_insecure: bool) -> Result<VlessConfig, LinkError>
         "" | "none" => {}
         _ => return Err(LinkError::UnsupportedOption("headerType")),
     }
-    // Checks the link asks for that are not implemented: carrying on without
-    // them would give the user less than the link promises.
-    for (option, name) in [("pqv", "pqv"), ("pcs", "pcs"), ("ech", "ech"), ("fm", "fm")] {
+    // Security checks the link asks for that are not implemented: carrying on
+    // without them would give the user less protection than the link promises.
+    // (`fm` is a client-side fragmentation/noise hint, ignored safely like in Hysteria 2.)
+    for (option, name) in [("pqv", "pqv"), ("pcs", "pcs"), ("ech", "ech")] {
         if params.get(option).is_some_and(|value| !value.is_empty()) {
             return Err(LinkError::UnsupportedOption(name));
         }
@@ -951,6 +952,8 @@ mod tests {
             false
         )
         .is_ok());
+        // Client-side fragmentation hint `fm` (Happ/panels) is accepted.
+        assert!(parse(&format!("{base}&fm=%7B%22tcp%22%3A%5B%5D%7D"), false).is_ok());
     }
 
     #[test]
