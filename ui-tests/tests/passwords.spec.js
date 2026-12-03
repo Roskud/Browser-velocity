@@ -201,9 +201,11 @@ test.describe("list", () => {
     const errors = await open(page, { "passwords.list": { passwords: [], persistent: true } }, { section: "privacy" });
     await expect(privacyCard(page).locator(".row .label")).toHaveText("Паролей: 0");
     await expect(page.locator(".saved-password-note")).toHaveText(
-      "Сохранённых паролей пока нет. Их можно импортировать из файла ниже."
+      "Сохранённых паролей пока нет. Добавьте пароль кнопкой «Добавить» или импортируйте файл ниже."
     );
     await expect(page.locator('[data-action="passwords-clear"]')).toBeDisabled();
+    await expect(page.locator('[data-action="passwords-export"]')).toBeDisabled();
+    await expect(page.locator('[data-action="passwords-add"]')).toBeEnabled();
     expect(errors).toEqual([]);
   });
 
@@ -262,6 +264,63 @@ test.describe("list", () => {
     expect(actions.y).toBeGreaterThanOrEqual(text.y + text.height);
     const sideways = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
     expect(sideways).toBeLessThanOrEqual(0);
+    expect(errors).toEqual([]);
+  });
+});
+
+test.describe("manage", () => {
+  test("a password is added by hand, and a refusal of the host keeps the dialog open", async ({ page }) => {
+    const errors = await open(
+      page,
+      { "passwords.add": { __error: { code: "password_exists", message: "exists" } } },
+      { section: "privacy" }
+    );
+    await page.locator('[data-action="passwords-add"]').click();
+    const box = page.locator(".dialog");
+    await expect(box).toContainText("Новый пароль");
+    await box.locator('[data-field="password-site"]').fill("example.com");
+    await box.locator('[data-field="password-user"]').fill("bob");
+    await box.locator('[data-field="password-value"]').fill("s3cret");
+    await box.getByRole("button", { name: "Сохранить" }).click();
+    await expect(page.locator(".page-toast")).toContainText("Для этого сайта и логина пароль уже сохранён.");
+    await expect(box).toBeVisible();
+    expect(await last(page, "passwords.add")).toEqual({ site: "example.com", username: "bob", password: "s3cret" });
+    expect(errors.filter((e) => !/exists/.test(e))).toEqual([]);
+  });
+
+  test("an entry is edited; an empty password keeps the saved one", async ({ page }) => {
+    const errors = await open(page, { "passwords.update": { id: 1, site: "https://a.example" } }, { section: "privacy" });
+    await expect(entries(page)).not.toHaveCount(0);
+    const first = entries(page).first();
+    await first.locator('[data-action="edit"]').click();
+    const box = page.locator(".dialog");
+    await expect(box).toContainText("Изменить пароль");
+    await expect(box.locator('[data-field="password-value"]')).toHaveAttribute("placeholder", "Оставьте пустым, чтобы не менять");
+    await box.locator('[data-field="password-user"]').fill("renamed");
+    await box.getByRole("button", { name: "Сохранить" }).click();
+    await expect(box).toHaveCount(0);
+    const sent = await last(page, "passwords.update");
+    expect(sent.username).toBe("renamed");
+    expect(sent.password).toBe("");
+    expect(typeof sent.id).toBe("number");
+    await expect(page.locator(".page-toast")).toContainText("Пароль сохранён.");
+    expect(errors).toEqual([]);
+  });
+
+  test("an export is asked about first and says where the file went", async ({ page }) => {
+    const errors = await open(
+      page,
+      { "passwords.export": { count: 3, unreadable: 0, file: "velocity-passwords-1.csv", path: "C:\\x\\velocity-passwords-1.csv" } },
+      { section: "privacy" }
+    );
+    await page.locator('[data-action="passwords-export"]').click();
+    const box = page.locator(".dialog");
+    await expect(box).toContainText("открытым текстом");
+    await box.getByRole("button", { name: "Отмена" }).click();
+    expect(await count(page, "passwords.export")).toBe(0);
+    await page.locator('[data-action="passwords-export"]').click();
+    await page.locator(".dialog").getByRole("button", { name: "Сохранить в файл" }).click();
+    await expect(page.locator(".page-toast")).toContainText("Сохранено паролей: 3 — velocity-passwords-1.csv");
     expect(errors).toEqual([]);
   });
 });

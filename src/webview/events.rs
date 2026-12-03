@@ -71,6 +71,13 @@ pub enum ViewEvent {
         source_url: String,
         body: String,
     },
+    /// A message of the password page script (`passwords::assist`) from a
+    /// web page. `source_url` is the address of the document that sent it,
+    /// as the engine reports it - never anything the page wrote.
+    Login {
+        source_url: String,
+        message: crate::passwords::assist::LoginMessage,
+    },
     TitleChanged(String),
     /// A top-level navigation was allowed to start.
     NavStarting {

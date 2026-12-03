@@ -14,6 +14,7 @@ use crate::{
     app::shell::{state::Responder, Core},
     browser::handlers::Handled,
     passwords::{self, Error},
+    security::Secret,
     ui::ipc::{args, CmdError},
 };
 
@@ -34,6 +35,29 @@ impl fmt::Debug for ImportPayload {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ImportPayload")
             .field("text", &"(redacted)")
+            .finish()
+    }
+}
+
+/// The payload of `passwords.add` and `passwords.update`: an entry as the
+/// user typed it. The password is optional for an update (unchanged).
+#[derive(Deserialize)]
+struct EntryPayload {
+    #[serde(default)]
+    id: Option<i64>,
+    site: String,
+    #[serde(default)]
+    username: String,
+    #[serde(default)]
+    password: Option<String>,
+}
+
+impl fmt::Debug for EntryPayload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EntryPayload")
+            .field("id", &self.id)
+            .field("site", &self.site)
+            .field("password", &"(redacted)")
             .finish()
     }
 }
@@ -103,6 +127,71 @@ pub fn handle(core: &Core, command: &str, raw: &Value, responder: Responder) -> 
             });
             None
         }
+        "passwords.add" => {
+            let mut entry: EntryPayload = parse!(raw);
+            let typed = entry.password.take().map(Secret::new);
+            let vault = core.vault.clone();
+            core.db_reply(responder, move |conn| {
+                let site = passwords::typed_site(&entry.site)?;
+                let username = passwords::typed_username(&entry.username)?;
+                let password = typed
+                    .filter(|password| !password.is_empty())
+                    .ok_or(Error::EmptyPassword)?;
+                if passwords::compare(conn, vault.as_ref(), &site, &username, &password)?
+                    != passwords::SaveOutcome::New
+                {
+                    return Err(Error::Duplicate.into());
+                }
+                let id = passwords::save(conn, vault.as_ref(), &site, &username, &password)?;
+                Ok(json!({ "id": id, "site": site }))
+            });
+            None
+        }
+        "passwords.update" => {
+            let mut entry: EntryPayload = parse!(raw);
+            let typed = entry.password.take().map(Secret::new);
+            let Some(id) = entry.id else {
+                return Some(Err(CmdError::invalid("an entry to change is required")));
+            };
+            let vault = core.vault.clone();
+            core.db_reply(responder, move |conn| {
+                let site = passwords::typed_site(&entry.site)?;
+                let username = passwords::typed_username(&entry.username)?;
+                // An empty password field leaves the password as it is.
+                let password = typed.filter(|password| !password.is_empty());
+                passwords::update(
+                    conn,
+                    vault.as_ref(),
+                    id,
+                    &site,
+                    &username,
+                    password.as_ref(),
+                )?;
+                Ok(json!({ "id": id, "site": site }))
+            });
+            None
+        }
+        "passwords.export" => {
+            let vault = core.vault.clone();
+            let folder = core.download_dir();
+            core.db_reply(responder, move |conn| {
+                let exported = passwords::export::export_csv(conn, vault.as_ref())?;
+                let path = passwords::export::write_new_file(
+                    &folder,
+                    "velocity-passwords",
+                    &exported.text,
+                )
+                .map_err(|err| CmdError::new("write_failed", err.to_string()))?;
+                tracing::info!(count = exported.count, "saved passwords exported");
+                Ok(json!({
+                    "count": exported.count,
+                    "unreadable": exported.unreadable,
+                    "path": path.to_string_lossy(),
+                    "file": path.file_name().map(|name| name.to_string_lossy()),
+                }))
+            });
+            None
+        }
         "passwords.clear" => {
             let vault = core.vault.clone();
             core.db_reply(responder, move |conn| {
@@ -136,6 +225,11 @@ mod tests {
             assert_eq!(refused.code, "invalid_argument", "{raw}");
         }
         assert_eq!(args::<IdPayload>(&json!({ "id": 4 })).unwrap().id, 4);
+        let entry =
+            args::<EntryPayload>(&json!({ "site": "a.example", "password": "pw" })).unwrap();
+        assert_eq!(entry.username, "");
+        assert!(!format!("{entry:?}").contains("\"pw\""));
+        assert!(args::<EntryPayload>(&json!({ "username": "x" })).is_err());
         assert_eq!(
             args::<ImportPayload>(&json!({ "text": "a,b" }))
                 .unwrap()

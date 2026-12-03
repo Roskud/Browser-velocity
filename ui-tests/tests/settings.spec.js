@@ -65,7 +65,7 @@ test.describe("search", () => {
       ["основные", "При запуске Velocity"],
       ["дополнительно", "Инструменты разработчика"],
       ["о velocity", "Сообщать о новых версиях"],
-      ["пароль", "Предлагать сохранять пароли"],
+      ["пароль", "Предлагать сохранить пароль после входа"],
       ["реклама", "Блокировать рекламу"],
       ["загрузка", "Папка для загрузок"],
       ["новая вкладка", "Открывать новые вкладки рядом с текущей"],
@@ -763,4 +763,17 @@ test("appearance customization toggles update settings and document dataset", as
   expect(await page.evaluate(() => document.documentElement.dataset.animations)).toBe("off");
   expect(await page.evaluate(() => document.documentElement.dataset.floatingTabs)).toBe("off");
   expect(await page.evaluate(() => document.documentElement.dataset.surfaces)).toBe("off");
+});
+
+test("saved passwords: offering and saving have switches, and a site never offered can be offered again", async ({ page }) => {
+  const errors = await open(page, {}, { lang: "en", section: "privacy" });
+  const autofill = page.locator(".row", { hasText: "Offer saved passwords on sign-in pages" }).locator("input[type=checkbox]");
+  await expect(autofill).toBeChecked();
+  await autofill.uncheck({ force: true });
+  await expect.poll(() => page.evaluate(() => window.__mock.last("settings.set"))).toEqual({ key: "password_autofill", value: false });
+  const chip = page.locator(".chip", { hasText: "http://old.example" });
+  await expect(chip).toBeVisible();
+  await chip.getByRole("button", { name: "Offer again for http://old.example" }).click();
+  await expect.poll(() => page.evaluate(() => window.__mock.last("settings.set"))).toEqual({ key: "password_never_save", value: [] });
+  expect(errors).toEqual([]);
 });

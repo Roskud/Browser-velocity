@@ -13,6 +13,7 @@ import {
   select,
   segmented,
   confirmDialog,
+  dialog,
   emptyState,
   notice,
   errorText,
@@ -1241,6 +1242,11 @@ function passwordItem(entry) {
         onclick: () => copyPassword(entry),
       }),
       h("button.btn.small", {
+        text: t("common.edit"),
+        dataset: { id: entry.id, action: "edit" },
+        onclick: () => editPassword(entry),
+      }),
+      h("button.btn.small", {
         text: t("common.delete"),
         dataset: { id: entry.id, action: "delete" },
         onclick: () => deletePassword(entry),
@@ -1303,6 +1309,81 @@ async function deletePassword(entry) {
   }
 }
 
+/**
+ * Adds a password by hand, or changes a saved one (`entry`). For a change,
+ * an empty password field keeps the saved password.
+ */
+async function editPassword(entry) {
+  const site = h("input.input", {
+    type: "text",
+    value: entry ? entry.site : "",
+    placeholder: "https://example.com",
+    spellcheck: false,
+    attrs: { "data-field": "password-site", autocomplete: "off" },
+  });
+  const username = h("input.input", {
+    type: "text",
+    value: entry ? entry.username : "",
+    spellcheck: false,
+    attrs: { "data-field": "password-user", autocomplete: "off" },
+  });
+  const password = h("input.input", {
+    type: "password",
+    spellcheck: false,
+    placeholder: entry ? t("set.passwords.edit.keep") : "",
+    attrs: { "data-field": "password-value", autocomplete: "new-password" },
+  });
+  const saved = await dialog({
+    title: t(entry ? "set.passwords.edit.title" : "set.passwords.add.title"),
+    iconName: "key",
+    build: () =>
+      h(
+        "div.form",
+        h("label.field", h("span.field-label", { text: t("set.passwords.edit.site") }), site),
+        h("label.field", h("span.field-label", { text: t("set.passwords.edit.user") }), username),
+        h("label.field", h("span.field-label", { text: t("set.passwords.edit.password") }), password)
+      ),
+    buttons: [
+      { label: t("common.cancel"), kind: "ghost", value: false },
+      {
+        label: t("common.save"),
+        kind: "primary",
+        onclick: async () => {
+          const args = { site: site.value, username: username.value, password: password.value };
+          if (entry) await call("passwords.update", { id: entry.id, ...args });
+          else await call("passwords.add", args);
+          password.value = "";
+          return true;
+        },
+      },
+    ],
+  });
+  password.value = "";
+  if (saved === true) {
+    if (entry) forgetPassword(entry.id);
+    toast(t("set.passwords.edit.saved"), "ok");
+    await loadSavedPasswords();
+  }
+}
+
+/** Writes every saved password to a CSV file in the downloads folder, after a warning. */
+async function exportSavedPasswords() {
+  const ok = await confirmDialog({
+    title: t("set.passwords.export.title"),
+    text: t("set.passwords.export.confirm"),
+    confirmLabel: t("set.passwords.export.do"),
+    danger: true,
+  });
+  if (!ok) return;
+  try {
+    const answer = await call("passwords.export");
+    toast(t("set.passwords.export.done", { n: answer.count, file: answer.file || "" }), "ok");
+    if (answer.unreadable) toast(t("set.passwords.export.unreadable", { n: answer.unreadable }), "warn");
+  } catch (error) {
+    showError(error);
+  }
+}
+
 async function clearSavedPasswords() {
   const ok = await confirmDialog({
     title: t("set.passwords.clear.title"),
@@ -1342,12 +1423,27 @@ function savedPasswordsSection() {
       row(
         loaded ? t("set.passwords.count", { n: count }) : failure ? "—" : t("common.loading"),
         persistent === true ? t("set.passwords.note") : "",
-        h("button.btn.danger", {
-          text: t("set.passwords.clear"),
-          attrs: { "data-action": "passwords-clear" },
-          disabled: !count,
-          onclick: clearSavedPasswords,
-        })
+        h(
+          "div.saved-passwords-buttons",
+          h("button.btn", {
+            text: t("set.passwords.add"),
+            attrs: { "data-action": "passwords-add" },
+            disabled: !loaded,
+            onclick: () => editPassword(null),
+          }),
+          h("button.btn", {
+            text: t("set.passwords.export"),
+            attrs: { "data-action": "passwords-export" },
+            disabled: !count,
+            onclick: exportSavedPasswords,
+          }),
+          h("button.btn.danger", {
+            text: t("set.passwords.clear"),
+            attrs: { "data-action": "passwords-clear" },
+            disabled: !count,
+            onclick: clearSavedPasswords,
+          })
+        )
       ),
       loaded && count > 0 ? h("div.saved-passwords-tools", passwordSearch) : null,
       loaded && count > 0 ? savedPasswordList : null,
@@ -1580,6 +1676,37 @@ function translationRows() {
     );
   }
   return rows;
+}
+
+/** The sites the user asked never to be offered to save a password for. */
+function neverSaveRows() {
+  const never = value("password_never_save") || [];
+  if (!never.length) return [];
+  const siteName = (site) => site.replace(/^https:\/\//, "");
+  return [
+    h(
+      "div.row.stack",
+      h("div.text", h("div.label", { text: t("set.passwords.never") })),
+      h(
+        "div.chips",
+        never.map((site) =>
+          h(
+            "span.chip",
+            h("span", { text: siteName(site) }),
+            h(
+              "button.icon-btn",
+              {
+                title: t("set.passwords.never.remove", { site: siteName(site) }),
+                attrs: { "data-site": site },
+                onclick: () => set("password_never_save", never.filter((other) => other !== site)),
+              },
+              icon("close")
+            )
+          )
+        )
+      )
+    ),
+  ];
 }
 
 // ---- The default browser -------------------------------------------------------
@@ -2215,7 +2342,14 @@ const views = {
       ),
       section(
         t("set.forms"),
-        h("div.group", row(t("set.passwords"), t("set.passwords.desc"), bool("password_autosave")), row(t("set.autofill"), "", bool("general_autofill")))
+        h(
+          "div.group",
+          row(t("set.passwords.autofill"), t("set.passwords.autofill.desc"), bool("password_autofill")),
+          row(t("set.passwords.offer_save"), t("set.passwords.offer_save.desc"), bool("password_offer_save")),
+          ...neverSaveRows(),
+          row(t("set.autofill"), "", bool("general_autofill")),
+          row(t("set.passwords.engine"), t("set.passwords.engine.desc"), bool("password_autosave"))
+        )
       ),
       savedPasswordsSection(),
       section(

@@ -220,8 +220,19 @@ pub struct Settings {
     pub tracking_prevention: TrackingLevel,
     pub adblock_enabled: bool,
     pub webrtc_policy: WebRtcPolicy,
+    /// The engine's own password saving (WebView2's built-in, which keeps
+    /// what it saves to itself).
     pub password_autosave: bool,
     pub general_autofill: bool,
+    /// Offer the saved passwords of a site on its sign-in pages.
+    #[serde(default = "yes")]
+    pub password_autofill: bool,
+    /// Offer to save the password the user signs in with.
+    #[serde(default = "yes")]
+    pub password_offer_save: bool,
+    /// Sites (`scheme://host[:port]`) the user asked never to be offered to
+    /// save a password for.
+    pub password_never_save: Vec<String>,
     pub block_notification_requests: bool,
     pub clear_on_exit: ClearOnExit,
 
@@ -324,6 +335,9 @@ impl Default for Settings {
             webrtc_policy: WebRtcPolicy::Auto,
             password_autosave: false,
             general_autofill: true,
+            password_autofill: true,
+            password_offer_save: true,
+            password_never_save: Vec::new(),
             block_notification_requests: false,
             clear_on_exit: ClearOnExit::default(),
 
@@ -526,6 +540,13 @@ impl Settings {
             })
         {
             return Err("translate_never must list language codes".into());
+        }
+        if self.password_never_save.len() > 1000
+            || self.password_never_save.iter().any(|site| {
+                crate::passwords::normalize_site(site).ok().as_deref() != Some(site.as_str())
+            })
+        {
+            return Err("password_never_save must list web sites".into());
         }
         if !self.proxy_pac_url.is_empty() && !is_http_url(&self.proxy_pac_url) {
             return Err("PAC URL must be an http(s) URL".into());
