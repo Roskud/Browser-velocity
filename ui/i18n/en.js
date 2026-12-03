@@ -1399,6 +1399,7 @@ export default {
   "dl.clear": "Clear all",
   "dl.pause": "Pause",
   "dl.resume": "Resume",
+  "dl.retry": "Retry",
   "dl.show": "Show in folder",
   "dl.remove": "Remove from list",
   "dl.removed": "Removed from the list. The file was not deleted.",
