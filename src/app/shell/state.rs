@@ -418,7 +418,7 @@ impl Core {
             crate::settings::Density::Compact => "compact",
         };
         format!(
-            "theme={theme}&accent={}&lang={}&density={density}&frame={}&platform={}&animations={}&floating_tabs={}&surfaces={}&motion={}{}",
+            "theme={theme}&accent={}&lang={}&density={density}&frame={}&platform={}&animations={}&floating_tabs={}&surfaces={}&motion={}&{}{}",
             self.settings.accent,
             self.language,
             if self.native_frame() {
@@ -431,6 +431,7 @@ impl Core {
             if self.settings.floating_tabs { "1" } else { "0" },
             if self.settings.translucent_surfaces { "1" } else { "0" },
             self.motion(),
+            self.look(),
             if private { "&private=1" } else { "" },
         )
     }
@@ -448,7 +449,22 @@ impl Core {
             "tab_animations": self.settings.tab_animations,
             "popup_animations": self.settings.popup_animations,
             "page_animations": self.settings.page_animations,
+            "ui_font_size": self.settings.ui_font_size,
+            "corner_style": self.settings.corner_style,
+            "tinted_chrome": self.settings.tinted_chrome,
+            "tab_close_buttons": self.settings.tab_close_buttons,
+            "thin_scrollbars": self.settings.thin_scrollbars,
+            "menu_icons": self.settings.menu_icons,
+            "newtab_background": self.settings.newtab_background,
         })
+    }
+
+    /// The look the user customized, as query parameters the documents
+    /// apply before their first paint (js/lib/boot.js): font size, corners,
+    /// tinted chrome, tab close buttons, scrollbars, menu icons and the new
+    /// tab backdrop.
+    fn look(&self) -> String {
+        look_query(&self.settings)
     }
 
     /// The animations of their own the documents may play, as letters
@@ -801,8 +817,58 @@ fn system_language() -> String {
         .unwrap_or_default()
 }
 
+/// The customized look as query parameters (see `CoreState::look`).
+fn look_query(s: &crate::settings::Settings) -> String {
+    use crate::settings::{CornerStyle, NewTabBackground, TabCloseButtons, UiFontSize};
+    format!(
+        "font={}&corners={}&tint={}&tabclose={}&scroll={}&menuicons={}&ntbg={}",
+        match s.ui_font_size {
+            UiFontSize::Small => "small",
+            UiFontSize::Medium => "medium",
+            UiFontSize::Large => "large",
+        },
+        match s.corner_style {
+            CornerStyle::Square => "square",
+            CornerStyle::Rounded => "rounded",
+            CornerStyle::Round => "round",
+        },
+        u8::from(s.tinted_chrome),
+        match s.tab_close_buttons {
+            TabCloseButtons::Hover => "hover",
+            TabCloseButtons::Always => "always",
+        },
+        if s.thin_scrollbars { "thin" } else { "wide" },
+        u8::from(s.menu_icons),
+        match s.newtab_background {
+            NewTabBackground::Plain => "plain",
+            NewTabBackground::Glow => "glow",
+            NewTabBackground::Aurora => "aurora",
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn look_query_carries_every_customization() {
+        let mut settings = crate::settings::Settings::default();
+        assert_eq!(
+            super::look_query(&settings),
+            "font=medium&corners=rounded&tint=0&tabclose=hover&scroll=thin&menuicons=1&ntbg=glow"
+        );
+        settings.ui_font_size = crate::settings::UiFontSize::Large;
+        settings.corner_style = crate::settings::CornerStyle::Square;
+        settings.tinted_chrome = true;
+        settings.tab_close_buttons = crate::settings::TabCloseButtons::Always;
+        settings.thin_scrollbars = false;
+        settings.menu_icons = false;
+        settings.newtab_background = crate::settings::NewTabBackground::Aurora;
+        assert_eq!(
+            super::look_query(&settings),
+            "font=large&corners=square&tint=1&tabclose=always&scroll=wide&menuicons=0&ntbg=aurora"
+        );
+    }
+
     use super::*;
 
     #[test]
