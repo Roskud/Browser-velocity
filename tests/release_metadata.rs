@@ -32,7 +32,10 @@ fn the_changelog_names_the_key_change_of_this_version() {
             .lines()
             .find(|line| line.starts_with(&marker))
             .unwrap_or_else(|| panic!("the {heading} section has no \"{marker}... -->\" line"));
-        let text = line[marker.len()..].trim_end().trim_end_matches("-->").trim();
+        let text = line[marker.len()..]
+            .trim_end()
+            .trim_end_matches("-->")
+            .trim();
         assert!(
             (10..=60).contains(&text.chars().count()) && !text.contains("--"),
             "the key change of {VERSION} in {language} should be a short line: {text:?}"

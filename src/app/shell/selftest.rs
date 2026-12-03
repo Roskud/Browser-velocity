@@ -700,32 +700,42 @@ const NAME_HINTS: &[(&str, &str)] = &[
 ];
 
 /// A WebRTC call that gathers its candidates with a STUN server named in
-/// the address (`?stun=ip:port`) and puts them in `window.__webrtc`.
+/// the address (`?stun=ip:port`), made twice: with the page's own
+/// RTCPeerConnection and with one taken from a fresh about:blank frame (the
+/// usual way around a script that wraps it). The candidates of both are put
+/// in `window.__webrtc`.
 const WEBRTC_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Velocity WebRTC</title></head>
 <body><p>call</p>
 <script>
-(async () => {
-  const stun = new URLSearchParams(location.search).get("stun");
+const stun = new URLSearchParams(location.search).get("stun");
+async function call(Connection) {
   const candidates = [];
   let state = "started";
   try {
-    const call = new RTCPeerConnection({ iceServers: [{ urls: "stun:" + stun }] });
-    window.__call = call;
-    call.createDataChannel("probe");
-    call.onicecandidate = (event) => {
+    const peer = new Connection({ iceServers: [{ urls: "stun:" + stun }] });
+    (window.__peers = window.__peers || []).push(peer);
+    peer.createDataChannel("probe");
+    peer.onicecandidate = (event) => {
       if (event.candidate && event.candidate.candidate) candidates.push(event.candidate.candidate);
     };
     const gathered = new Promise((resolve) => {
-      call.onicegatheringstatechange = () => { if (call.iceGatheringState === "complete") resolve(); };
+      peer.onicegatheringstatechange = () => { if (peer.iceGatheringState === "complete") resolve(); };
       setTimeout(resolve, 8000);
     });
-    await call.setLocalDescription(await call.createOffer());
+    await peer.setLocalDescription(await peer.createOffer());
     await gathered;
-    state = call.iceGatheringState;
+    state = peer.iceGatheringState;
   } catch (error) {
     state = "error: " + error;
   }
-  window.__webrtc = { state, candidates };
+  return { state, candidates };
+}
+(async () => {
+  const page = await call(window.RTCPeerConnection);
+  const frame = document.createElement("iframe");
+  document.body.appendChild(frame);
+  const fromFrame = await call(frame.contentWindow.RTCPeerConnection);
+  window.__webrtc = { state: page.state, candidates: page.candidates, frame: fromFrame };
   document.title = "Velocity WebRTC done";
 })();
 </script></body></html>"#;
@@ -5364,15 +5374,27 @@ fn step_webrtc_through_proxy(test: &mut SelfTest, app: &mut App, first: bool) ->
     let Some(result) = result else {
         return Poll::Fail(format!("the call's result could not be read: {answer:?}"));
     };
-    let candidates: Vec<String> = result["candidates"]
-        .as_array()
-        .map(|list| {
-            list.iter()
-                .filter_map(|candidate| candidate.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
-    let state = result["state"].as_str().unwrap_or("?").to_string();
+    let listed = |value: &Value| -> Vec<String> {
+        value
+            .as_array()
+            .map(|list| {
+                list.iter()
+                    .filter_map(|candidate| candidate.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    // The page's own call and the one made with a fresh frame's
+    // RTCPeerConnection count together.
+    let frame_candidates = listed(&result["frame"]["candidates"]);
+    let frame_state = result["frame"]["state"].as_str().unwrap_or("?").to_string();
+    let mut candidates = listed(&result["candidates"]);
+    candidates.extend(frame_candidates.iter().cloned());
+    let state = format!(
+        "{} / from a fresh frame {frame_state} with {} candidate(s)",
+        result["state"].as_str().unwrap_or("?"),
+        frame_candidates.len()
+    );
     let packets = check.packets();
     if check.phase == 0 {
         if packets == 0 {

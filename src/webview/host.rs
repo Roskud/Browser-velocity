@@ -153,6 +153,10 @@ pub struct NetContext {
     live: Rc<Cell<usize>>,
     /// The engine of this context is started with extensions allowed.
     pub extensions: bool,
+    /// WebRTC must not send UDP around the proxy here: every document of
+    /// the context gets [`WEBRTC_GUARD`], since WebView2 does not honour the
+    /// engine's switch for that policy.
+    pub webrtc_guarded: bool,
     /// What the engine should run for extensions, waiting for a view of
     /// this context through which it can be told.
     extension_plan: Option<ExtensionPlan>,
@@ -177,6 +181,7 @@ impl NetContext {
     ) -> NetContext {
         NetContext {
             extensions,
+            webrtc_guarded: false,
             extension_plan: None,
             extension_plan_told: Rc::new(Cell::new(None)),
             name: name.to_string(),
@@ -396,6 +401,20 @@ fn with_protocol(builder: WebViewBuilder<'_>, bundle: Bundle) -> WebViewBuilder<
 const ENVIRONMENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
 
 /// Creates a WebView in `context`, applying `configure` to the builder.
+/// Keeps WebRTC to the proxy in the documents of a guarded context (see
+/// `webrtc_guard.js`).
+pub const WEBRTC_GUARD: &str = include_str!("webrtc_guard.js");
+
+/// The guard first, before anything the caller adds, in every view of a
+/// guarded context: tabs, popups and extension windows alike.
+fn guarded(builder: WebViewBuilder<'_>, guard: bool) -> WebViewBuilder<'_> {
+    if guard {
+        builder.with_initialization_script(WEBRTC_GUARD)
+    } else {
+        builder
+    }
+}
+
 fn create_view(
     parent: &Parent<'_>,
     context: &mut NetContext,
@@ -403,6 +422,7 @@ fn create_view(
     private: bool,
     configure: impl for<'a> Fn(WebViewBuilder<'a>) -> WebViewBuilder<'a>,
 ) -> Result<WebView> {
+    let guard = context.webrtc_guarded;
     #[cfg(windows)]
     {
         use wry::WebViewBuilderExtWindows;
@@ -413,7 +433,7 @@ fn create_view(
         // asked for by the caller, once the handler is in place.
         let build = |environment| -> Result<WebView> {
             let builder = WebViewBuilder::new().with_environment(environment);
-            let webview = configure(builder)
+            let webview = configure(guarded(builder, guard))
                 .with_incognito(private)
                 .build_as_child(parent.window)?;
             match class {
@@ -484,7 +504,7 @@ fn create_view(
             // protocols have to be registered on the view itself.
             let builder = WebViewBuilder::new().with_incognito(true);
             let builder = with_protocol(with_protocol(builder, Bundle::Ui), Bundle::Internal);
-            return Ok(configure(builder).build_gtk(parent.fixed)?);
+            return Ok(configure(guarded(builder, guard)).build_gtk(parent.fixed)?);
         }
         // WebKit registers custom protocols per context, once.
         let need_ui = !context
@@ -507,7 +527,7 @@ fn create_view(
                 port: port.to_string(),
             }));
         }
-        Ok(configure(builder).build_gtk(parent.fixed)?)
+        Ok(configure(guarded(builder, guard)).build_gtk(parent.fixed)?)
     }
 }
 

@@ -682,16 +682,15 @@ impl Core {
             args = %crate::webview::args::args_for_log(&browser_args),
             "creating network context"
         );
-        self.contexts.insert(
-            name.to_string(),
-            NetContext::new(
-                name,
-                data_dir,
-                browser_args,
-                gateway_port,
-                self.extensions_allowed,
-            ),
+        let mut context = NetContext::new(
+            name,
+            data_dir,
+            browser_args,
+            gateway_port,
+            self.extensions_allowed,
         );
+        context.webrtc_guarded = crate::webview::args::webrtc_is_guarded(&config);
+        self.contexts.insert(name.to_string(), context);
         if self.extensions_allowed {
             // Carried out when the first view of the context is created.
             self.plan_extensions(name, None);
