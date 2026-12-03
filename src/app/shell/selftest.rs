@@ -25,7 +25,10 @@ use serde_json::{json, Value};
 use super::App;
 use crate::{
     browser::{window::BrowserWindow, Command},
-    tabs::{TabId, TabState},
+    tabs::{
+        lifecycle::{self, LifecycleAction, LifecyclePolicy, TabActivity},
+        InputCheck, InsertAt, TabId, TabState, DEFAULT_CONTEXT,
+    },
 };
 
 /// Outcome of polling a step.
@@ -98,6 +101,12 @@ const SURROGATE_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"
 <script>window.dataLayer = window.dataLayer || []; function gtag(){dataLayer.push(arguments);}
 gtag('event', 'checkout', { event_callback: function () { document.title = 'Velocity Surrogate: called'; } });</script>
 <script async src="https://www.googletagmanager.com/gtag/js?id=G-SELFTEST"></script></head><body><p>surrogate</p></body></html>"#;
+
+/// A page that is being written in (the whole document is editable, as an
+/// editor's is, and holds text): what the browser has to keep when the tab
+/// is in the background - unlike PAGE2, which holds nothing typed.
+const DRAFT_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Velocity Draft Page</title></head>
+<body><p>A reply that is not sent yet</p><script>document.designMode = "on";</script></body></html>"#;
 
 /// A page with three matches of one word, for the find bar.
 const FIND_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Velocity Find Page</title></head>
@@ -395,6 +404,12 @@ fn serve(
             "",
             FIND_PAGE.as_bytes().to_vec(),
         ),
+        "/draft-page" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            "",
+            DRAFT_PAGE.as_bytes().to_vec(),
+        ),
         "/translate-page" => (
             "200 OK",
             "text/html; charset=utf-8",
@@ -471,6 +486,9 @@ pub struct SelfTest {
     switch_count: usize,
     switch_last: Option<Instant>,
     prepared_phase: u8,
+    /// The two background tabs of `step_typed_input`: the page being written
+    /// in, and a page that holds nothing typed.
+    typed_tabs: Option<(TabId, TabId)>,
     /// Start of the idle measurement: when, and the processor time used
     /// until then by the browser process and by the engine (ms).
     idle_start: Option<(Instant, u64, u64)>,
@@ -755,6 +773,11 @@ impl SelfTest {
                     run: step_tabs,
                 },
                 Step {
+                    name: "background_tab_with_typed_input_is_kept",
+                    timeout: second(30),
+                    run: step_typed_input,
+                },
+                Step {
                     name: "new_tab_takes_the_prepared_view",
                     timeout: second(40),
                     run: step_prepared_view,
@@ -903,6 +926,7 @@ impl SelfTest {
             switch_count: 0,
             switch_last: None,
             prepared_phase: 0,
+            typed_tabs: None,
             idle_start: None,
             menu_phase: 0,
             menu_shape: (0, 0),
@@ -1523,6 +1547,114 @@ fn step_tabs(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         ));
     }
     Poll::Pending
+}
+
+/// Before a background tab is put to sleep or unloaded, its page is asked
+/// whether it holds text the user typed and has not sent: through the real
+/// engine, which runs the question in a hidden view and hands the answer
+/// back. A page being written in is then kept loaded however long it waits;
+/// one that holds nothing is unloaded as before. Activating a tab forgets
+/// the answer (the user may type into it).
+fn step_typed_input(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    fn check(win: &BrowserWindow, id: TabId) -> Option<InputCheck> {
+        win.strip.get(id).map(|tab| tab.input_check)
+    }
+    fn loaded(win: &BrowserWindow, id: TabId, title: &str) -> bool {
+        win.strip
+            .get(id)
+            .is_some_and(|tab| !tab.loading && tab.title == title && tab.state == TabState::Live)
+    }
+    let core = &mut app.core;
+    let Some(win) = app.windows.values_mut().next() else {
+        return Poll::Fail("no window".into());
+    };
+    let (draft_url, plain_url) = (test.server.url("/draft-page"), test.server.url("/page2"));
+    if first {
+        let draft = win.open_tab(
+            core,
+            &draft_url,
+            InsertAt::End,
+            false,
+            None,
+            DEFAULT_CONTEXT,
+        );
+        let plain = win.open_tab(
+            core,
+            &plain_url,
+            InsertAt::End,
+            false,
+            None,
+            DEFAULT_CONTEXT,
+        );
+        test.typed_tabs = Some((draft, plain));
+        return Poll::Pending;
+    }
+    let Some((draft, plain)) = test.typed_tabs else {
+        return Poll::Fail("no tabs were opened".into());
+    };
+    if !loaded(win, draft, "Velocity Draft Page") || !loaded(win, plain, "Velocity Test Page 2") {
+        return Poll::Pending;
+    }
+    let (draft_check, plain_check) = (check(win, draft), check(win, plain));
+    test.progress = Some(format!("draft: {draft_check:?}, plain: {plain_check:?}"));
+    match (draft_check, plain_check) {
+        (Some(InputCheck::Unchecked), Some(InputCheck::Unchecked)) => {
+            win.check_input(core, draft);
+            win.check_input(core, plain);
+            for id in [draft, plain] {
+                if !matches!(check(win, id), Some(InputCheck::Pending { .. })) {
+                    return Poll::Fail(format!("tab {id} was not asked: {:?}", check(win, id)));
+                }
+            }
+            Poll::Pending
+        }
+        (Some(InputCheck::Pending { .. }), _) | (_, Some(InputCheck::Pending { .. })) => {
+            Poll::Pending
+        }
+        (Some(InputCheck::Unsaved), Some(InputCheck::Clean)) => {
+            // As the timers will see the two tabs once they sleep: a day
+            // after they were last used, with the default timers.
+            let policy = LifecyclePolicy {
+                sleep_minutes: 15,
+                discard_minutes: 120,
+            };
+            let later = crate::storage::now_ms() + 24 * 3_600_000;
+            let decision = |id: TabId| {
+                let mut tab = win.strip.get(id)?.clone();
+                tab.state = TabState::Sleeping;
+                Some(lifecycle::decide(
+                    policy,
+                    &tab,
+                    TabActivity::default(),
+                    later,
+                ))
+            };
+            let (kept, unloaded) = (decision(draft), decision(plain));
+            if kept != Some(LifecycleAction::Keep) || unloaded != Some(LifecycleAction::Discard) {
+                return Poll::Fail(format!(
+                    "a day later the draft would be {kept:?}, the plain page {unloaded:?}"
+                ));
+            }
+            win.activate_tab(core, draft);
+            let forgotten = check(win, draft) == Some(InputCheck::Unchecked);
+            if let Some(id) = test.first_tab {
+                win.activate_tab(core, id);
+            }
+            win.close_tab(core, draft);
+            win.close_tab(core, plain);
+            if !forgotten {
+                return Poll::Fail(format!("activating the tab kept {:?}", check(win, draft)));
+            }
+            Poll::Pass(
+                "the page being written in answered that it holds input and is kept; \
+                 the plain page answered that it holds none and would be unloaded"
+                    .into(),
+            )
+        }
+        other => Poll::Fail(format!(
+            "expected the draft to hold input and the plain page not to, got {other:?}"
+        )),
+    }
 }
 
 /// A new tab takes the view that was prepared ahead of need; the one after

@@ -1429,6 +1429,9 @@ impl App {
             for (tab, decision) in decisions {
                 match decision {
                     LifecycleAction::Keep => {}
+                    LifecycleAction::CheckInput => {
+                        win.check_input(&self.core, tab);
+                    }
                     LifecycleAction::Sleep => {
                         win.sleep_tab(&mut self.core, tab);
                     }

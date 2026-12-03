@@ -35,6 +35,23 @@ pub enum TabState {
     Crashed,
 }
 
+/// What the page of a background tab was found to hold when it was last
+/// about to be put to sleep or unloaded (see [`lifecycle`]): text the user
+/// typed and has not sent is lost when the page is loaded again, so a tab
+/// that holds some is never unloaded on a timer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InputCheck {
+    /// Not asked since the tab was last the active one.
+    #[default]
+    Unchecked,
+    /// Asked at `since_ms` (Unix ms); no answer yet.
+    Pending { since_ms: i64 },
+    /// Nothing typed that a reload would lose.
+    Clean,
+    /// Typed input not yet sent - or the page could not be asked.
+    Unsaved,
+}
+
 #[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct Tab {
     pub id: TabId,
@@ -66,6 +83,10 @@ pub struct Tab {
     /// tab between two tracks, or in the quiet of a call, is not idle.
     #[serde(skip)]
     pub last_audible_ms: i64,
+    /// Whether its page holds typed input, as found the last time the tab
+    /// was about to sleep or be unloaded; reset whenever it is activated.
+    #[serde(skip)]
+    pub input_check: InputCheck,
     pub security: Security,
     /// Error code when the tab shows the error page.
     pub error: Option<String>,
@@ -95,6 +116,7 @@ impl Tab {
             last_active_ms: 0,
             blocked: 0,
             last_audible_ms: 0,
+            input_check: InputCheck::Unchecked,
             error: None,
             opener: None,
         }

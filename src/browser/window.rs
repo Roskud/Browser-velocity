@@ -23,8 +23,9 @@ use crate::{
     navigation::{self, internal, resolve_input, BlockReason, NavTarget, ResolveOptions},
     storage::now_ms,
     tabs::{
+        lifecycle,
         session::{SessionWindow, WindowPlacement},
-        InsertAt, Tab, TabId, TabState, TabStrip, DEFAULT_CONTEXT,
+        InputCheck, InsertAt, Tab, TabId, TabState, TabStrip, DEFAULT_CONTEXT,
     },
     ui::ipc::event_script,
     webview::{
@@ -1228,6 +1229,9 @@ impl BrowserWindow {
         self.strip.activate(id);
         if let Some(tab) = self.strip.get_mut(id) {
             tab.last_active_ms = now_ms();
+            // The user can type into it now: what its page held when it
+            // was last asked no longer says anything.
+            tab.input_check = InputCheck::Unchecked;
         }
         let mut shown = false;
         let mut timing = [0.0f64; 2];
@@ -1462,6 +1466,54 @@ impl BrowserWindow {
         core.metrics.count_tab_discarded();
         self.dirty = true;
         true
+    }
+
+    /// Asks the page of a background tab whether it holds text the user
+    /// typed and has not sent (`lifecycle::UNSAVED_INPUT_PROBE`), before it
+    /// is put to sleep or unloaded. The answer reaches the tab through
+    /// [`input_checked`](Self::input_checked); until then the tab is left
+    /// as it is (`lifecycle::decide`).
+    pub fn check_input(&mut self, core: &Core, id: TabId) {
+        let window = self.id();
+        let Some(view) = self.views.get(&id) else {
+            return;
+        };
+        let Some(tab) = self.strip.get_mut(id) else {
+            return;
+        };
+        let since_ms = now_ms();
+        tab.input_check = InputCheck::Pending { since_ms };
+        let events = core.events.clone();
+        view.eval_with_result(lifecycle::UNSAVED_INPUT_PROBE, move |answer| {
+            let holds_input = lifecycle::answer_holds_input(&answer);
+            let _ = events.send_event(UserEvent::Task(Box::new(move |app| {
+                if let Some(win) = app.windows.get_mut(&window) {
+                    win.input_checked(id, since_ms, holds_input);
+                }
+            })));
+        });
+    }
+
+    /// The answer of a page to [`check_input`](Self::check_input). Kept only
+    /// if the tab still waits for that very answer - not if it was
+    /// activated (and so maybe typed into) since it was asked.
+    pub fn input_checked(&mut self, id: TabId, since_ms: i64, holds_input: bool) {
+        let Some(tab) = self.strip.get_mut(id) else {
+            return;
+        };
+        if tab.input_check != (InputCheck::Pending { since_ms }) {
+            return;
+        }
+        tab.input_check = if holds_input {
+            InputCheck::Unsaved
+        } else {
+            InputCheck::Clean
+        };
+        tracing::debug!(
+            tab = id,
+            holds_input,
+            "background tab asked about typed input"
+        );
     }
 
     /// Suspends a background tab's page.

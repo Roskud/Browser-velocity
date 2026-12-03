@@ -4,18 +4,41 @@
 //! The policy is deliberately conservative: saving memory must never break
 //! what the user is doing. A tab is left alone when it is active, loading,
 //! playing audio, pinned, downloading, or showing a page whose state cannot
-//! be recreated by a reload.
+//! be recreated by a reload. And a page is asked before it is put to sleep
+//! or unloaded whether it holds text the user typed and has not sent
+//! ([`UNSAVED_INPUT_PROBE`]): one that does - or cannot answer - may sleep,
+//! which keeps it as it is, but is never unloaded on a timer.
 
-use super::{Tab, TabState};
+use super::{InputCheck, Tab, TabState};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LifecycleAction {
     Keep,
+    /// Ask the page whether it holds typed input ([`UNSAVED_INPUT_PROBE`])
+    /// before it is put to sleep or unloaded. The answer goes to
+    /// `Tab::input_check`, and a later round decides with it.
+    CheckInput,
     /// Suspend the WebView (WebView2 `TrySuspend`): scripts stop, memory is
     /// trimmed, the page stays as it is and resumes instantly.
     Sleep,
     /// Destroy the WebView; the tab reloads its URL when activated.
     Discard,
+}
+
+/// The script that asks a page whether it holds text the user typed and
+/// has not sent. It answers `true` or `false`; what counts is described in
+/// the file, and `ui-tests/tests/unsaved-input.spec.js` runs it in Chromium.
+pub const UNSAVED_INPUT_PROBE: &str = include_str!("unsaved_input.js");
+
+/// How long an answer of [`UNSAVED_INPUT_PROBE`] is waited for. A page
+/// without one by then (it could not run the script, or the engine dropped
+/// it) is taken to hold input: it may still sleep, but is not unloaded.
+pub const INPUT_CHECK_TIMEOUT_MS: i64 = 20_000;
+
+/// Reads an answer of [`UNSAVED_INPUT_PROBE`]. Only a plain `false` says the
+/// page holds nothing; an error, an empty or an unexpected answer does not.
+pub fn answer_holds_input(answer: &str) -> bool {
+    answer.trim() != "false"
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -97,8 +120,9 @@ pub fn decide(
         // POST results and similar web pages cannot be recreated by a
         // reload, but the model cannot tell; discarding is still what every
         // mainstream browser does after long inactivity, and it is
-        // user-configurable.
-        return LifecycleAction::Discard;
+        // user-configurable. Typed input is another matter: see
+        // `mind_typed_input`.
+        return mind_typed_input(LifecycleAction::Discard, tab, now_ms);
     }
     if !internal && tab.state == TabState::Live {
         // Falls back to the discard timer itself when sleeping is turned
@@ -110,10 +134,42 @@ pub fn decide(
             discard_at
         };
         if sleep_at > 0 && idle_ms >= minutes(sleep_at) {
-            return LifecycleAction::Sleep;
+            return mind_typed_input(LifecycleAction::Sleep, tab, now_ms);
         }
     }
     LifecycleAction::Keep
+}
+
+/// What becomes of `wanted` (a Sleep or a Discard the timers call for) given
+/// what is known of the typed input on the tab's page.
+///
+/// A running page is asked first ([`LifecycleAction::CheckInput`]), and
+/// nothing happens to it while the answer is awaited. A page that holds
+/// input - or did not answer in time - may sleep, since a suspended page
+/// keeps everything typed into it, but it is not unloaded. A suspended page
+/// runs no script, so the answer it gave before it slept still holds (no
+/// input reaches a tab in the background); one put to sleep without being
+/// asked is treated as holding input.
+fn mind_typed_input(wanted: LifecycleAction, tab: &Tab, now_ms: i64) -> LifecycleAction {
+    let holds_input = match tab.input_check {
+        InputCheck::Clean => false,
+        InputCheck::Unsaved => true,
+        InputCheck::Unchecked if tab.state == TabState::Sleeping => true,
+        InputCheck::Unchecked => return LifecycleAction::CheckInput,
+        InputCheck::Pending { since_ms } => {
+            // A clock that went backwards ends the wait rather than
+            // stretching it.
+            let waited = now_ms - since_ms;
+            if (0..INPUT_CHECK_TIMEOUT_MS).contains(&waited) {
+                return LifecycleAction::Keep;
+            }
+            true
+        }
+    };
+    match wanted {
+        LifecycleAction::Discard if holds_input => LifecycleAction::Keep,
+        other => other,
+    }
 }
 
 #[cfg(test)]
@@ -126,10 +182,13 @@ mod tests {
     };
     const MIN: i64 = 60_000;
 
+    /// A running tab whose page has been asked and holds nothing typed:
+    /// the timers alone decide.
     fn live_tab() -> Tab {
         let mut tab = Tab::new(1, "https://example.com/");
         tab.state = TabState::Live;
         tab.last_active_ms = 0;
+        tab.input_check = InputCheck::Clean;
         tab
     }
 
@@ -380,5 +439,156 @@ mod tests {
         let mut tab = live_tab();
         tab.last_active_ms = 1_000_000;
         assert_eq!(decide(POLICY, &tab, idle(), 0), LifecycleAction::Keep);
+    }
+
+    #[test]
+    fn a_running_page_is_asked_before_it_sleeps_or_is_unloaded() {
+        let mut web = live_tab();
+        web.input_check = InputCheck::Unchecked;
+        // Not before the timers call for anything.
+        assert_eq!(
+            decide(POLICY, &web, idle(), 14 * MIN),
+            LifecycleAction::Keep
+        );
+        assert_eq!(
+            decide(POLICY, &web, idle(), 15 * MIN),
+            LifecycleAction::CheckInput
+        );
+        let mut internal = web.clone();
+        internal.url = "velocity://proxy".into();
+        assert_eq!(
+            decide(POLICY, &internal, idle(), 15 * MIN),
+            LifecycleAction::CheckInput
+        );
+        // What protects a tab still comes first.
+        let active = TabActivity {
+            is_active: true,
+            ..TabActivity::default()
+        };
+        assert_eq!(
+            decide(POLICY, &web, active, 600 * MIN),
+            LifecycleAction::Keep
+        );
+    }
+
+    #[test]
+    fn nothing_happens_to_a_tab_while_its_answer_is_awaited() {
+        let now = 600 * MIN;
+        let mut web = live_tab();
+        web.input_check = InputCheck::Pending {
+            since_ms: now - 5_000,
+        };
+        assert_eq!(decide(POLICY, &web, idle(), now), LifecycleAction::Keep);
+        let mut internal = web.clone();
+        internal.url = "velocity://settings".into();
+        assert_eq!(
+            decide(POLICY, &internal, idle(), now),
+            LifecycleAction::Keep
+        );
+
+        // No answer in time: taken as holding input. The page may sleep
+        // (it keeps what was typed), but is not unloaded.
+        let late = InputCheck::Pending {
+            since_ms: now - INPUT_CHECK_TIMEOUT_MS,
+        };
+        web.input_check = late;
+        internal.input_check = late;
+        assert_eq!(decide(POLICY, &web, idle(), now), LifecycleAction::Sleep);
+        assert_eq!(
+            decide(POLICY, &internal, idle(), now),
+            LifecycleAction::Keep
+        );
+        web.state = TabState::Sleeping;
+        assert_eq!(decide(POLICY, &web, idle(), now), LifecycleAction::Keep);
+
+        // A clock that went backwards ends the wait the same way.
+        let mut future = live_tab();
+        future.input_check = InputCheck::Pending {
+            since_ms: now + 60 * MIN,
+        };
+        assert_eq!(decide(POLICY, &future, idle(), now), LifecycleAction::Sleep);
+        future.state = TabState::Sleeping;
+        assert_eq!(decide(POLICY, &future, idle(), now), LifecycleAction::Keep);
+    }
+
+    #[test]
+    fn a_page_holding_typed_input_may_sleep_but_is_never_unloaded() {
+        let far_future = 10_000 * MIN;
+        let mut web = live_tab();
+        web.input_check = InputCheck::Unsaved;
+        assert_eq!(
+            decide(POLICY, &web, idle(), 15 * MIN),
+            LifecycleAction::Sleep
+        );
+        web.state = TabState::Sleeping;
+        assert_eq!(
+            decide(POLICY, &web, idle(), far_future),
+            LifecycleAction::Keep
+        );
+        let mut internal = live_tab();
+        internal.url = "velocity://proxy".into();
+        internal.input_check = InputCheck::Unsaved;
+        assert_eq!(
+            decide(POLICY, &internal, idle(), far_future),
+            LifecycleAction::Keep
+        );
+        // Sleeping with discarding turned off altogether is still fine.
+        let sleep_only = LifecyclePolicy {
+            sleep_minutes: 5,
+            discard_minutes: 0,
+        };
+        let mut live = live_tab();
+        live.input_check = InputCheck::Unsaved;
+        assert_eq!(
+            decide(sleep_only, &live, idle(), far_future),
+            LifecycleAction::Sleep
+        );
+    }
+
+    #[test]
+    fn a_page_that_holds_nothing_is_unloaded_as_before() {
+        let mut sleeping = live_tab();
+        sleeping.state = TabState::Sleeping;
+        assert_eq!(sleeping.input_check, InputCheck::Clean);
+        assert_eq!(
+            decide(POLICY, &sleeping, idle(), 121 * MIN),
+            LifecycleAction::Discard
+        );
+    }
+
+    #[test]
+    fn a_sleeping_page_that_was_never_asked_is_taken_to_hold_input() {
+        let mut tab = live_tab();
+        tab.state = TabState::Sleeping;
+        tab.input_check = InputCheck::Unchecked;
+        assert_eq!(
+            decide(POLICY, &tab, idle(), 10_000 * MIN),
+            LifecycleAction::Keep
+        );
+    }
+
+    #[test]
+    fn only_a_plain_false_says_a_page_holds_nothing() {
+        assert!(!answer_holds_input("false"));
+        assert!(!answer_holds_input(" false\n"));
+        for answer in ["true", "", "null", "\"false\"", "undefined", "{}", "False"] {
+            assert!(answer_holds_input(answer), "{answer:?}");
+        }
+    }
+
+    #[test]
+    fn the_probe_is_one_expression_that_answers_true_or_false() {
+        let script = UNSAVED_INPUT_PROBE.trim();
+        assert!(script.contains("(() => {"), "{script}");
+        assert!(script.ends_with("})()"), "{script}");
+        // It reads what the engine knows of user edits, and changes nothing:
+        // no assignment to a field's value anywhere in it (comparisons are
+        // fine).
+        assert!(script.contains(":user-valid, :user-invalid"));
+        for (at, _) in script.match_indices(".value") {
+            let rest = script[at + ".value".len()..].trim_start();
+            let assigns = rest.starts_with('=') && !rest.starts_with("==");
+            assert!(!assigns, "assignment at {at}: {}", &script[at..]);
+        }
     }
 }

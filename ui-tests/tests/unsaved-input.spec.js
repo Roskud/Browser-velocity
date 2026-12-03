@@ -1,0 +1,140 @@
+// The check the browser runs in a background tab before it puts the tab to
+// sleep or unloads it (src/tabs/unsaved_input.js): does the page hold text
+// the user typed and has not sent? Run here, in Chromium, as the engine of
+// WebView2 runs it. Text is typed with real key presses, as a user would.
+const { test, expect } = require("@playwright/test");
+const fs = require("fs");
+const path = require("path");
+
+const probe = fs.readFileSync(path.join(__dirname, "..", "..", "src", "tabs", "unsaved_input.js"), "utf8");
+
+/** What the check answers for the page as it is now. */
+function check(page) {
+  return page.evaluate(probe);
+}
+
+test("an empty page and an untouched form hold nothing", async ({ page }) => {
+  await page.setContent("<p>Nothing to type into.</p>");
+  expect(await check(page)).toBe(false);
+  await page.setContent(
+    `<form><input name="a"><input name="b" value="filled in by the site"><textarea>The site's own text</textarea>
+     <input type="checkbox" checked><select><option>one</option><option selected>two</option></select></form>`
+  );
+  expect(await check(page)).toBe(false);
+});
+
+test("text typed into a field and left there is held", async ({ page }) => {
+  await page.setContent(`<form><input id="name"><button type="button" id="other">Other</button></form>`);
+  await page.locator("#name").pressSequentially("Ada Lovelace");
+  // Still typing: the field has the focus.
+  expect(await check(page)).toBe(true);
+  // The user moved on to another part of the page.
+  await page.locator("#other").click();
+  expect(await check(page)).toBe(true);
+});
+
+test("a comment typed into a text area is held, also after the page took the text as its own", async ({ page }) => {
+  // A page framework that keeps the field's original value in step with
+  // what is typed (as React does): the value no longer differs from it.
+  await page.setContent(`<textarea id="comment"></textarea><button id="other">Other</button>
+    <script>
+      const field = document.getElementById("comment");
+      field.addEventListener("input", () => { field.defaultValue = field.value; });
+    </script>`);
+  await page.locator("#comment").pressSequentially("A long reply that took a while to write.");
+  await page.locator("#other").click();
+  expect(await page.evaluate(() => document.getElementById("comment").defaultValue)).toBe(
+    "A long reply that took a while to write."
+  );
+  expect(await check(page)).toBe(true);
+});
+
+test("what a script put into a field is not the user's input", async ({ page }) => {
+  await page.setContent(`<form><input id="city"><textarea id="bio"></textarea></form>
+    <script>
+      document.getElementById("city").value = "Lisbon";
+      document.getElementById("bio").value = "Loaded from the server";
+    </script>`);
+  expect(await check(page)).toBe(false);
+});
+
+test("a field that was emptied again, or sent and cleared, holds nothing", async ({ page }) => {
+  await page.setContent(`<input id="q"><button id="send">Send</button>
+    <script>
+      document.getElementById("send").addEventListener("click", () => {
+        document.getElementById("q").value = "";
+      });
+    </script>`);
+  await page.locator("#q").pressSequentially("hello");
+  await page.locator("#send").click();
+  expect(await check(page)).toBe(false);
+
+  await page.setContent(`<input id="q"><button id="other">Other</button>`);
+  await page.locator("#q").pressSequentially("abc");
+  for (let i = 0; i < 3; i += 1) await page.keyboard.press("Backspace");
+  await page.locator("#other").click();
+  expect(await check(page)).toBe(false);
+});
+
+test("a password or a search typed is not worth keeping a page for", async ({ page }) => {
+  await page.setContent(`<input type="password" id="pw"><input type="search" id="s"><button id="other">x</button>`);
+  await page.locator("#pw").pressSequentially("hunter2");
+  await page.locator("#s").pressSequentially("weather");
+  await page.locator("#other").click();
+  expect(await check(page)).toBe(false);
+});
+
+test("a focused field without text, or one that cannot be edited, holds nothing", async ({ page }) => {
+  await page.setContent(`<input id="empty" autofocus><input id="ro" readonly value="x"><input id="off" disabled value="y">`);
+  await page.locator("#empty").focus();
+  expect(await check(page)).toBe(false);
+  await page.locator("#ro").focus();
+  expect(await check(page)).toBe(false);
+});
+
+test("an editor being typed into is held; an editable area nobody is in is not", async ({ page }) => {
+  await page.setContent(`<div id="editor" contenteditable="true"></div><button id="other">x</button>
+    <div id="article" contenteditable="true">The site's own text</div>`);
+  await page.locator("#editor").click();
+  await page.keyboard.type("Dear team,");
+  expect(await check(page)).toBe(true);
+  await page.locator("#other").click();
+  expect(await check(page)).toBe(false);
+});
+
+test("a page that would ask before it is left is held", async ({ page }) => {
+  await page.setContent(`<p>Draft</p><script>window.onbeforeunload = () => "unsaved";</script>`);
+  expect(await check(page)).toBe(true);
+});
+
+test("fields of a frame of the same site count, inside shadow trees too", async ({ page }) => {
+  await page.setContent(`<iframe id="frame" srcdoc="<textarea id='t'></textarea><button id='b'>x</button>"></iframe>`);
+  const frame = page.frameLocator("#frame");
+  await frame.locator("#t").pressSequentially("typed in a frame");
+  await frame.locator("#b").click();
+  expect(await check(page)).toBe(true);
+
+  await page.setContent(`<comment-box id="box"></comment-box>
+    <script>
+      customElements.define("comment-box", class extends HTMLElement {
+        constructor() {
+          super();
+          this.attachShadow({ mode: "open" }).innerHTML = "<textarea></textarea>";
+        }
+      });
+    </script>`);
+  await page.locator("#box textarea").pressSequentially("typed in a component");
+  expect(await check(page)).toBe(true);
+});
+
+test("a frame of another site cannot be read, and is not an error", async ({ page }) => {
+  await page.setContent(`<iframe src="data:text/html,<textarea>other site</textarea>"></iframe><p>page</p>`);
+  expect(await check(page)).toBe(false);
+});
+
+test("the answer is a plain true or false, whatever the page did to itself", async ({ page }) => {
+  // A page that broke the methods the check relies on gets the cautious
+  // answer, never an exception.
+  await page.setContent(`<input id="a"><script>Document.prototype.querySelectorAll = () => { throw new Error("no"); };</script>`);
+  expect(await check(page)).toBe(true);
+});
