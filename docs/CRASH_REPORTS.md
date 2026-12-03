@@ -65,8 +65,9 @@ Velocity не отправляет ничего сам: телеметрии в 
    Repository access: *Only select repositories* → `Roskud/Browser-velocity`.
    Permissions → Repository permissions → **Issues: Read and write**, больше
    ничего. Срок действия — на ваше усмотрение (например, год).
-2. **Метка.** В репозитории: Issues → Labels → New label →
-   `crash-report`. (Или уберите `LABEL` из `tools/report-relay/wrangler.toml`.)
+2. **Метка.** Метка `crash-report` в репозитории уже есть: ею посредник
+   помечает задачи-отчёты. (Если её удалить, уберите и `LABEL` из
+   `tools/report-relay/wrangler.toml`.)
 3. **Cloudflare.** Зарегистрируйтесь на cloudflare.com, установите Node.js и
    в папке `tools/report-relay` выполните:
 
