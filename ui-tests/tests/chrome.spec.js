@@ -469,6 +469,50 @@ test("notices the host raises by itself: a blocked pop-up, an export with passwo
   expect(errors).toEqual([]);
 });
 
+test("saved passwords: the accounts of the site are buttons named by user, and a sign-in can be saved", async ({ page }) => {
+  const errors = await open(page);
+  const hostile = '<img src=x onerror="window.__pwned = 1">';
+  const next = JSON.parse(JSON.stringify(snapshot));
+  next.infobars = [
+    {
+      id: 31,
+      kind: "info",
+      text_key: "infobar.password_fill",
+      params: { site: "example.com", count: 2, user_0: "alice@example.com", user_1: hostile },
+      actions: [
+        { id: "fill:4", label_key: "@user_0", primary: true },
+        { id: "fill:9", label_key: "@user_1", primary: false },
+        { id: "fill:12", label_key: "infobar.password_no_user", primary: false },
+        { id: "not_here", label_key: "infobar.password_not_here", primary: false },
+      ],
+    },
+    {
+      id: 32,
+      kind: "info",
+      text_key: "infobar.password_update",
+      params: { site: "example.com", user: "alice@example.com" },
+      actions: [
+        { id: "save", label_key: "infobar.password_update_do", primary: true },
+        { id: "never", label_key: "infobar.password_never", primary: false },
+      ],
+    },
+  ];
+  await page.evaluate((state) => window.__mock.emit("state", state), next);
+  const bars = page.locator(".infobar");
+  await expect(bars).toHaveCount(2);
+  await expect(bars.nth(0)).toContainText("Saved password for example.com. Sign in as:");
+  // A user name is the user's own text: shown as text, never as markup.
+  await expect(bars.nth(0).locator(".actions button")).toHaveText(["alice@example.com", hostile, "No username", "Not on this site"]);
+  expect(await page.evaluate(() => window.__pwned)).toBeUndefined();
+  await bars.nth(0).getByRole("button", { name: "alice@example.com" }).click();
+  expect(await page.evaluate(() => window.__mock.last("infobar.action"))).toEqual({ id: 31, action: "fill:4" });
+
+  await expect(bars.nth(1)).toContainText("Update the saved password for example.com (alice@example.com)?");
+  await bars.nth(1).getByRole("button", { name: "Update" }).click();
+  expect(await page.evaluate(() => window.__mock.last("infobar.action"))).toEqual({ id: 32, action: "save" });
+  expect(errors).toEqual([]);
+});
+
 test("state pushed by the host updates the view", async ({ page }) => {
   await open(page);
   const next = JSON.parse(JSON.stringify(snapshot));

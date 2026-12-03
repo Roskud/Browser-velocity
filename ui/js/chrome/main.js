@@ -859,7 +859,23 @@ function barParams(params) {
   return named;
 }
 
-const BAR_ICONS = { "infobar.translate": "globe", "infobar.translate_unknown": "globe", "infobar.translated": "globe" };
+const BAR_ICONS = {
+  "infobar.translate": "globe",
+  "infobar.translate_unknown": "globe",
+  "infobar.translated": "globe",
+  "infobar.password_fill": "key",
+  "infobar.password_save": "key",
+  "infobar.password_update": "key",
+};
+
+function actionLabel(bar, action) {
+  const key = action.label_key || "";
+  if (key.startsWith("@")) {
+    const value = bar.params && bar.params[key.slice(1)];
+    return typeof value === "string" ? value : "";
+  }
+  return key ? t(key, barParams(bar.params)) : action.label || "";
+}
 
 function renderInfobars() {
   const bars = state.infobars || [];
@@ -900,7 +916,9 @@ function renderInfobars() {
           (bar.actions || []).map((action) =>
             h("button.btn.small", {
               class: action.primary ? "primary" : "",
-              text: action.label_key ? t(action.label_key, barParams(bar.params)) : action.label || "",
+              // "@name": the button says a value of the bar itself (a user
+              // name), not a string of the dictionary.
+              text: actionLabel(bar, action),
               onclick: () => sendAction(action.id),
             })
           )

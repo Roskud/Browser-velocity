@@ -1123,6 +1123,9 @@ pub struct ContentSettings {
     pub filter: std::sync::Arc<crate::privacy::FilterShared>,
     /// The engine's own tracking prevention level.
     pub tracking: crate::settings::TrackingLevel,
+    /// Web pages get the password page script (`passwords::assist`): saved
+    /// passwords may be offered to them, or what they sign in with saved.
+    pub password_assist: bool,
 }
 
 pub struct ContentSpec {
@@ -1218,6 +1221,13 @@ pub fn create_content_view(
                 .with_hotkeys_zoom(true)
                 .with_back_forward_navigation_gestures(true)
                 .with_general_autofill_enabled(spec.settings.general_autofill);
+            if spec.settings.password_assist {
+                // Into the top frame of web pages only: the script checks
+                // both itself (on Windows the engine runs it in every frame).
+                builder = builder.with_initialization_script(
+                    crate::passwords::assist::page_script(!spec.private),
+                );
+            }
             // On Windows the first address is loaded below, once every
             // handler of the view is in place.
             #[cfg(not(windows))]
@@ -1241,6 +1251,22 @@ pub fn create_content_view(
                     OriginKind::Internal(Some(_))
                 ) && ipc_shared.attribution.opened_by_browser(&source_url);
                 let body = request.into_body();
+                // The password page script of a web page: its two messages
+                // and nothing else, and only from a web page.
+                if !trusted
+                    && crate::passwords::assist::is_login_message(&body)
+                    && crate::navigation::is_web_url(&source_url)
+                {
+                    if let Some(message) = crate::passwords::assist::parse(&body) {
+                        ipc_sink.send(ViewEvent::Login {
+                            source_url,
+                            message,
+                        });
+                    }
+                    let mut body = body;
+                    zeroize::Zeroize::zeroize(&mut body);
+                    return;
+                }
                 if !trusted || body.len() > MAX_MESSAGE_BYTES {
                     ipc_shared
                         .rejected_messages

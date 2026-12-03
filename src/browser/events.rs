@@ -224,6 +224,7 @@ impl BrowserWindow {
                 self.remove_infobars_tagged(&format!("unresponsive:{id}"));
                 let meta = self.nav.entry(id).or_default();
                 meta.translate_generation += 1;
+                meta.document += 1;
                 if let Some(view) = self.views.get(&id) {
                     view.find_forget();
                 }
@@ -665,6 +666,10 @@ impl BrowserWindow {
                     self.toast("warn", "toast.blocked_scheme", json!({}));
                 }
             }
+            ViewEvent::Login {
+                source_url,
+                message,
+            } => self.on_login_message(core, id, &source_url, message),
             ViewEvent::CertificateError { url } => {
                 self.nav.entry(id).or_default().cert_error_host = Some(navigation::host_of(&url));
                 self.mark_dirty();
