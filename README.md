@@ -191,4 +191,6 @@ clippy`, `cargo test` и тесты интерфейса в `ui-tests` (Playwrig
 - [INSTALL.md](docs/INSTALL.md) — установка, обновление, удаление
 - [CODE_SIGNING.md](docs/CODE_SIGNING.md) — подпись кода и предупреждения антивирусов
 - [CHANGELOG.md](CHANGELOG.md) — история версий
+- [ROADMAP.md](ROADMAP.md) — что сделано и что дальше
+- [TECHNICAL_DEBT.md](docs/TECHNICAL_DEBT.md) — технический долг и открытые риски
 - [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) — сторонние компоненты и лицензии
