@@ -131,9 +131,9 @@
     "faq.q7": "Does Velocity collect data about me?",
     "faq.a7":
       "No: the browser has no telemetry and no usage statistics. On its own it only goes online to look for a new version on GitHub and to refresh your subscriptions; page translation, leak checks and extension stores — only when you ask. The WebView2 engine by Microsoft checks dangerous sites and files with SmartScreen.",
-    "faq.q8": "Do DNS lookups leak around the VPN?",
+    "faq.q8": "Do DNS lookups or WebRTC leak around the VPN?",
     "faq.a8":
-      "Not with the mandatory proxy: the proxy resolves site names, and the engine may not ask DNS itself. This is checked on the real engine in every build, from the engine's own network record. You can check your own connection on the browser's Privacy page.",
+      "Not with the mandatory proxy: the proxy resolves site names, the engine may not ask DNS itself, and WebRTC calls go only through the proxy without revealing your real address. This is checked on the real engine in every build. You can check your own connection on the browser's Privacy page.",
     "faq.q9": "Where are my passwords kept?",
     "faq.a9":
       "Only on your computer, in the browser's profile, encrypted by Windows: only your Windows account can read them. They are sent nowhere, and a site gets a password only after you picked the sign-in yourself.",

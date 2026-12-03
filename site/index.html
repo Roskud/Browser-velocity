@@ -56,7 +56,7 @@
       <div class="hero-copy">
         <a class="chip glass rise release-chip" href="https://github.com/Roskud/Browser-velocity/releases/latest">
           <span class="chip-dot"></span>
-          <span class="release-tag">0.1.51</span>
+          <span class="release-tag">0.1.52</span>
           <span class="release-highlight" data-i18n="hero.badge">Что нового в этой версии</span>
           <svg class="chip-arrow" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5"/></svg>
         </a>
@@ -292,7 +292,7 @@
         <details class="glass rise"><summary data-i18n="faq.q5">Как обновляется браузер?</summary><p data-i18n="faq.a5">Velocity сам сообщает о новой версии и обновляется по кнопке «Обновить сейчас». Можно поставить новую версию поверх старой — данные профиля сохраняются.</p></details>
         <details class="glass rise"><summary data-i18n="faq.q6">Есть ли версия для macOS или Linux?</summary><p data-i18n="faq.a6">Пока нет: Velocity построен на движке WebView2 и работает на Windows 10 и 11 (x64).</p></details>
         <details class="glass rise"><summary data-i18n="faq.q7">Собирает ли Velocity данные обо мне?</summary><p data-i18n="faq.a7">Нет: в браузере нет телеметрии и статистики использования. Сам он выходит в сеть, только чтобы узнать о новой версии на GitHub и обновить ваши подписки; перевод страниц, проверки утечек и магазины расширений — только по вашему действию. Движок WebView2 от Microsoft проверяет опасные сайты и файлы через SmartScreen.</p></details>
-        <details class="glass rise"><summary data-i18n="faq.q8">Не утекают ли DNS-запросы мимо VPN?</summary><p data-i18n="faq.a8">При обязательном прокси — нет: имена сайтов разрешает прокси, а движку запрещено самому обращаться к DNS. Это проверяется на настоящем движке при каждой сборке по его собственному журналу сети. Проверить своё подключение можно на странице «Приватность» в браузере.</p></details>
+        <details class="glass rise"><summary data-i18n="faq.q8">Не утекают ли DNS-запросы и WebRTC мимо VPN?</summary><p data-i18n="faq.a8">При обязательном прокси — нет: имена сайтов разрешает прокси, движку запрещено самому обращаться к DNS, а звонки WebRTC идут только через прокси и не раскрывают настоящий адрес. Это проверяется на настоящем движке при каждой сборке. Проверить своё подключение можно на странице «Приватность» в браузере.</p></details>
         <details class="glass rise"><summary data-i18n="faq.q9">Где хранятся мои пароли?</summary><p data-i18n="faq.a9">Только на вашем компьютере, в профиле браузера, зашифрованные средствами Windows: прочитать их может лишь ваша учётная запись. Никуда они не отправляются, а сайту пароль подставляется, только когда вы сами выбрали логин.</p></details>
       </div>
     </section>
