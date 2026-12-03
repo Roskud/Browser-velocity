@@ -576,12 +576,42 @@ pub fn clear_range(conn: &Connection, from_ms: i64, to_ms: i64) -> Result<usize>
 
 /// Start-up repair: transfers that were running when the browser last exited
 /// cannot be resumed (WebView2 owns them), so they are marked interrupted.
-pub fn mark_stale_interrupted(conn: &Connection) -> Result<usize> {
-    Ok(conn.execute(
+/// Returns the paths they were being saved to, for [`remove_leftovers`].
+pub fn mark_stale_interrupted(conn: &Connection) -> Result<Vec<PathBuf>> {
+    let paths = conn
+        .prepare("SELECT path FROM downloads WHERE state IN ('in_progress', 'paused')")?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
+    conn.execute(
         "UPDATE downloads SET state = 'interrupted', error = 'browser_closed', ended_at = ?1
          WHERE state IN ('in_progress', 'paused')",
         [now_ms()],
-    )?)
+    )?;
+    Ok(paths.into_iter().map(PathBuf::from).collect())
+}
+
+/// Removes what a download cut short by the browser's end (a crash, the
+/// power) leaves behind of the browser's own doing, and returns how many
+/// files went: the empty file the browser created to reserve the download's
+/// name, and the engine's file of the data received so far
+/// (`<name>.crdownload`) - no later run can go on with it, and "Retry"
+/// starts afresh. A file at the download's name that holds data is never
+/// touched.
+pub fn remove_leftovers(path: &Path) -> usize {
+    let mut removed = 0;
+    let empty = std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() == 0);
+    if empty && std::fs::remove_file(path).is_ok() {
+        removed += 1;
+    }
+    let mut partial = path.as_os_str().to_owned();
+    partial.push(".crdownload");
+    let partial = PathBuf::from(partial);
+    if std::fs::symlink_metadata(&partial).is_ok_and(|meta| meta.is_file())
+        && std::fs::remove_file(&partial).is_ok()
+    {
+        removed += 1;
+    }
+    removed
 }
 
 /// Number of running downloads.
@@ -1275,7 +1305,10 @@ mod tests {
         )
         .unwrap();
         finish(&conn, done, DownloadState::Completed, None, None).unwrap();
-        assert_eq!(mark_stale_interrupted(&conn).unwrap(), 1);
+        assert_eq!(
+            mark_stale_interrupted(&conn).unwrap(),
+            [PathBuf::from("/d/a.bin")]
+        );
         let all = list(&conn, "", 10, 0, false).unwrap();
         assert_eq!(
             all.iter()
@@ -1289,6 +1322,31 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn what_a_download_cut_short_leaves_of_the_browser_s_own_doing_goes() {
+        let dir = tempfile::tempdir().unwrap();
+        // The name the browser claimed (empty) and the engine's partial file.
+        let claimed = claim_unique_path(dir.path(), "big.iso");
+        let partial = dir.path().join("big.iso.crdownload");
+        std::fs::write(&partial, b"half of it").unwrap();
+        assert_eq!(remove_leftovers(&claimed), 2);
+        assert!(!claimed.exists() && !partial.exists());
+        // Nothing there (already cleaned, or never created): nothing to do.
+        assert_eq!(remove_leftovers(&claimed), 0);
+
+        // A file at the download's name that holds data stays: it may be the
+        // finished file whose end the browser did not get to record.
+        let finished = dir.path().join("done.zip");
+        std::fs::write(&finished, b"PK finished").unwrap();
+        assert_eq!(remove_leftovers(&finished), 0);
+        assert_eq!(std::fs::read(&finished).unwrap(), b"PK finished");
+        // ... and other files of the folder are not looked at.
+        let other = dir.path().join("big.iso.part");
+        std::fs::write(&other, b"someone else's").unwrap();
+        assert_eq!(remove_leftovers(&dir.path().join("big.iso")), 0);
+        assert!(other.exists());
     }
 
     #[test]
