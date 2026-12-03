@@ -1,0 +1,56 @@
+name: Site
+
+# Publishes the site in site/ to GitHub Pages (Settings -> Pages -> Source:
+# GitHub Actions): https://roskud.github.io/Browser-velocity/
+# The screenshots and the logo are taken from docs/ and assets/, so the
+# site always shows the same pictures as the README.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "site/**"
+      - "docs/screenshot-*.png"
+      - "assets/icons/velocity.svg"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+# One deployment at a time; a newer one waits rather than cancelling one
+# that is half-published.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Assemble the site
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Assemble
+        run: |
+          mkdir -p _site/img
+          cp -r site/. _site/
+          cp docs/screenshot-*.png _site/img/
+          cp assets/icons/velocity.svg _site/favicon.svg
+          ls -R _site
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    name: Publish to GitHub Pages
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

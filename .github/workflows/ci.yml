@@ -18,6 +18,9 @@ on:
     paths-ignore:
       - "docs/**"
       - "**.md"
+      # The site has its own workflow (pages.yml).
+      - "site/**"
+      - ".github/workflows/pages.yml"
   pull_request:
   workflow_dispatch:
     inputs:
