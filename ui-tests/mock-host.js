@@ -371,7 +371,11 @@ async function installMockHost(page, overrides = {}) {
         const message = JSON.parse(text);
         mock.token = message.t;
         mock.calls.push({ cmd: message.cmd, args: message.args });
-        const fixture = mock.fixtures[message.cmd];
+        const stored = mock.fixtures[message.cmd];
+        // `{ __delay: ms, __data: answer }` answers later, like a long
+        // operation of the host.
+        const delay = stored && typeof stored.__delay === "number" ? stored.__delay : 0;
+        const fixture = stored && stored.__delay !== undefined ? stored.__data : stored;
         // Reply asynchronously, like the real host.
         setTimeout(() => {
           const receive = window["__vb_" + message.t];
@@ -381,7 +385,7 @@ async function installMockHost(page, overrides = {}) {
           } else {
             receive({ id: message.id, ok: true, data: fixture === undefined ? null : fixture });
           }
-        }, 0);
+        }, delay);
       },
     };
   }, table);

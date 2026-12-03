@@ -65,6 +65,173 @@ pub fn launch_protocol(url: &str, done: impl FnOnce(io::Result<()>) + Send + 'st
     on_shell_thread(move || open_url_now(&url), done);
 }
 
+/// Closes the applications that hold any of `files` open, through the
+/// Windows Restart Manager - the way installers ask running programs to let
+/// go of their files. Each is asked to close as at the end of a Windows
+/// session (a browser saves its tabs then); one that does not answer in
+/// time is ended. Returns the names of the applications that were closed.
+/// Called only when the user pressed the button that says so.
+#[cfg(windows)]
+pub fn close_file_holders(files: &[std::path::PathBuf]) -> io::Result<Vec<String>> {
+    use windows::{
+        core::{PCWSTR, PWSTR},
+        Win32::{
+            Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS},
+            System::RestartManager::{
+                RmEndSession, RmForceShutdown, RmGetList, RmRegisterResources, RmShutdown,
+                RmStartSession, CCH_RM_SESSION_KEY, RM_PROCESS_INFO, RM_UNIQUE_PROCESS,
+            },
+        },
+    };
+    let fail = |what: &str, code: u32| io::Error::other(format!("{what} failed ({code})"));
+    let wide: Vec<Vec<u16>> = files
+        .iter()
+        .filter(|path| path.exists())
+        .map(|path| {
+            use std::os::windows::ffi::OsStrExt;
+            path.as_os_str().encode_wide().chain(Some(0)).collect()
+        })
+        .collect();
+    if wide.is_empty() {
+        return Ok(Vec::new());
+    }
+    let names: Vec<PCWSTR> = wide.iter().map(|w| PCWSTR(w.as_ptr())).collect();
+    let mut session = 0u32;
+    let mut key = [0u16; CCH_RM_SESSION_KEY as usize + 1];
+    // SAFETY: the key buffer has the documented size; the session is ended
+    // below on every path.
+    let started = unsafe { RmStartSession(&mut session, None, PWSTR(key.as_mut_ptr())) };
+    if started != ERROR_SUCCESS {
+        return Err(fail("RmStartSession", started.0));
+    }
+    let result = (|| {
+        // SAFETY: the names point into `wide`, which outlives the call.
+        let registered = unsafe { RmRegisterResources(session, Some(&names), None, None) };
+        if registered != ERROR_SUCCESS {
+            return Err(fail("RmRegisterResources", registered.0));
+        }
+        let mut needed = 0u32;
+        let mut count = 0u32;
+        let mut reasons = 0u32;
+        let mut list: Vec<RM_PROCESS_INFO> = Vec::new();
+        for _ in 0..3 {
+            list.resize(count.max(needed) as usize, RM_PROCESS_INFO::default());
+            count = list.len() as u32;
+            // SAFETY: `list` holds `count` entries for the call to fill.
+            let listed = unsafe {
+                RmGetList(
+                    session,
+                    &mut needed,
+                    &mut count,
+                    (!list.is_empty()).then_some(list.as_mut_ptr()),
+                    &mut reasons,
+                )
+            };
+            if listed == ERROR_SUCCESS {
+                list.truncate(count as usize);
+                break;
+            }
+            if listed != ERROR_MORE_DATA {
+                return Err(fail("RmGetList", listed.0));
+            }
+        }
+        let mut apps: Vec<String> = list
+            .iter()
+            .map(|info| {
+                let end = info
+                    .strAppName
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(info.strAppName.len());
+                String::from_utf16_lossy(&info.strAppName[..end])
+            })
+            .filter(|name| !name.is_empty())
+            .collect();
+        apps.sort();
+        apps.dedup();
+        if list.is_empty() {
+            return Ok(apps);
+        }
+        // The file is often held by a helper process of the browser (its
+        // network service). Ending only that one would not help - the
+        // browser starts it again - so the browser itself, the topmost
+        // process of the same program above it, is closed as well.
+        let table = crate::performance::engine::process_table();
+        let exe_of = |pid: u32| table.iter().find(|(p, _, _)| *p == pid);
+        let mut roots: Vec<u32> = Vec::new();
+        for info in &list {
+            let mut pid = info.Process.dwProcessId;
+            for _ in 0..16 {
+                let Some((_, parent, exe)) = exe_of(pid) else {
+                    break;
+                };
+                match exe_of(*parent) {
+                    Some((_, _, parent_exe)) if parent_exe.eq_ignore_ascii_case(exe) => {
+                        pid = *parent
+                    }
+                    _ => break,
+                }
+            }
+            if !roots.contains(&pid) && !list.iter().any(|i| i.Process.dwProcessId == pid) {
+                roots.push(pid);
+            }
+        }
+        let extra: Vec<RM_UNIQUE_PROCESS> =
+            roots.into_iter().filter_map(process_identity).collect();
+        if !extra.is_empty() {
+            // SAFETY: `extra` outlives the call.
+            let _ = unsafe { RmRegisterResources(session, None, Some(&extra), None) };
+        }
+        // SAFETY: a session of this thread, no progress callback.
+        let shut = unsafe { RmShutdown(session, RmForceShutdown.0 as u32, None) };
+        if shut != ERROR_SUCCESS {
+            return Err(fail("RmShutdown", shut.0));
+        }
+        Ok(apps)
+    })();
+    // SAFETY: the session started above.
+    unsafe {
+        let _ = RmEndSession(session);
+    }
+    result
+}
+
+/// What the Restart Manager knows a running process by: its id and when it
+/// started (an id alone may have been reused).
+#[cfg(windows)]
+fn process_identity(pid: u32) -> Option<windows::Win32::System::RestartManager::RM_UNIQUE_PROCESS> {
+    use windows::Win32::{
+        Foundation::{CloseHandle, FILETIME},
+        System::{
+            RestartManager::RM_UNIQUE_PROCESS,
+            Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+        },
+    };
+    // SAFETY: the handle is closed before returning; the times are written
+    // into locals.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let (mut created, mut exited, mut kernel, mut user) = (
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+        );
+        let times = GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user);
+        let _ = CloseHandle(handle);
+        times.ok()?;
+        Some(RM_UNIQUE_PROCESS {
+            dwProcessId: pid,
+            ProcessStartTime: created,
+        })
+    }
+}
+
+#[cfg(not(windows))]
+pub fn close_file_holders(_files: &[std::path::PathBuf]) -> io::Result<Vec<String>> {
+    Ok(Vec::new())
+}
+
 /// Registers this copy of the browser as one Windows can make the default
 /// (see `app::default_browser`), then opens the page of Windows Settings
 /// where the user does that - an application cannot do it itself. Tells

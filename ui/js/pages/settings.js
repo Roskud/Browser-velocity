@@ -330,6 +330,9 @@ const migration = {
   /** null until the first search has answered (or while it failed). */
   sources: null,
   searching: false,
+  /** The other browser is being closed so that the import can repeat. */
+  closing: false,
+  closeFailure: null,
   /** Why the search for browsers failed, if it did. */
   searchFailure: null,
   selected: null,
@@ -457,6 +460,8 @@ async function runImport() {
   const tabs = !!source.tabs && migration.tabs;
   const ids = extensionsToTake(source).slice(0, MAX_EXTENSIONS_AT_ONCE);
   migration.running = true;
+  migration.stage = null;
+  migration.closeFailure = null;
   migration.report = null;
   migration.failure = null;
   migration.handed = null;
@@ -498,6 +503,46 @@ function failureText(error, browser) {
 }
 
 const sourceName = (source) => (source.sole ? source.browser : `${source.browser} — ${source.profile}`);
+
+/** The words of the import button: the part the import is at while it runs. */
+function runLabel() {
+  if (!migration.running) return t("set.import.run");
+  const key = migration.stage ? `set.import.stage.${migration.stage}` : "";
+  return key && has(key) ? t(key) : t("set.import.running");
+}
+
+/** Did the last import find a file the other browser keeps locked? */
+function lockedByBrowser() {
+  const locked = (code) => typeof code === "string" && code.endsWith("_locked");
+  if (migration.failure && locked(migration.failure.code)) return true;
+  const report = migration.report;
+  if (!report) return false;
+  return ["bookmarks", "history", "cookies", "tabs"].some((part) => report[part] && locked(report[part].error));
+}
+
+/**
+ * Closes the other browser (it holds its files while it runs, in the
+ * background too) and repeats the import. Only on the user's click on the
+ * button that says so.
+ */
+async function closeBrowserAndRetry() {
+  const source = (migration.sources || []).find((candidate) => candidate.id === migration.selected);
+  if (!source || migration.running || migration.closing) return;
+  migration.closing = true;
+  migration.closeFailure = null;
+  render();
+  try {
+    await call("migration.close_browser", { id: source.id });
+  } catch (error) {
+    migration.closeFailure = error;
+  }
+  migration.closing = false;
+  if (migration.closeFailure) {
+    render();
+    return;
+  }
+  await runImport();
+}
 
 /**
  * What an import did, part by part. `report` is the host's answer about
@@ -809,7 +854,7 @@ function importView() {
   const run = h("button.btn.primary", {
     attrs: { "data-action": "import-run" },
     disabled: !importWanted(chosen) || migration.running || migration.searching,
-    text: migration.running ? t("set.import.running") : t("set.import.run"),
+    text: runLabel(),
     onclick: runImport,
   });
   importNodes.run = run;
@@ -832,6 +877,19 @@ function importView() {
       ),
       migration.failure ? notice("danger", failureText(migration.failure, migration.outcomeBrowser)) : null,
       outcome ? importReport(migration.report) : null,
+      !migration.running && (migration.closing || lockedByBrowser())
+        ? h(
+            "div.import-actions.import-close",
+            h("button.btn.primary", {
+              attrs: { "data-action": "import-close-browser" },
+              disabled: migration.closing,
+              text: t(migration.closing ? "set.import.closing" : "set.import.close_and_retry", { browser: migration.outcomeBrowser || "" }),
+              onclick: closeBrowserAndRetry,
+            }),
+            migration.closing ? h("span.spinner") : h("span.muted", { text: t("set.import.close_note") })
+          )
+        : null,
+      migration.closeFailure ? notice("danger", t("set.import.close_failed", { browser: migration.outcomeBrowser || "" })) : null,
       h("p.section-note", { text: t("set.import.where") }),
       h("p.section-note", { text: t("set.import.file_hint") })
     ),
@@ -2391,6 +2449,13 @@ async function reload() {
     showError(error);
   }
 }
+
+// Which part the import is at: shown on its button while it runs.
+on("migration.progress", (data) => {
+  if (!migration.running || !data || typeof data.stage !== "string") return;
+  migration.stage = data.stage;
+  if (importNodes.run) importNodes.run.textContent = runLabel();
+});
 
 on("settings.changed", () => reload());
 on("update.changed", async () => {

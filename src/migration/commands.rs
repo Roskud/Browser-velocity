@@ -24,8 +24,8 @@ use serde_json::{json, Value};
 use super::{
     browser_name, discover,
     extensions::{read_extensions, HandoverError},
-    gather, write, BookmarkReport, CookieReport, CookieSet, Family, HistoryReport, ImportError,
-    Language, Options, Part, Report, Source, TabReport, HISTORY_LIMIT,
+    gather_with_progress, write, BookmarkReport, CookieReport, CookieSet, Family, HistoryReport,
+    ImportError, Language, Options, Part, Report, Source, TabReport, HISTORY_LIMIT,
 };
 use crate::{
     app::shell::{
@@ -218,6 +218,59 @@ pub fn handle(
             match list_extensions(core, &by_id.id, move |_, listed| responder.send(listed)) {
                 Ok(()) => None,
                 Err(err) => Some(Err(err)),
+            }
+        }
+        // The browser of the profile `id` keeps its files locked (it runs,
+        // in the background too): it is closed, at the user's word, so that
+        // the import can be repeated. See `platform::close_file_holders`.
+        "migration.close_browser" => {
+            #[derive(Deserialize)]
+            struct Close {
+                id: String,
+            }
+            let close: Close = match args(raw) {
+                Ok(close) => close,
+                Err(err) => return Some(Err(err)),
+            };
+            let Some(source) = core.migration.get(&close.id) else {
+                return Some(Err(unknown_source()));
+            };
+            if core.migration_running {
+                return Some(Err(CmdError::new(
+                    "migration_busy",
+                    "an import is under way already",
+                )));
+            }
+            let files: Vec<std::path::PathBuf> = [
+                source.cookies.clone(),
+                source.history.clone(),
+                source.bookmarks.clone(),
+                source.session.clone(),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            let spawned = thread::Builder::new()
+                .name("velocity-import-close".into())
+                .spawn(move || {
+                    let closed = crate::app::shell::platform::close_file_holders(&files);
+                    // A browser that has just ended may take a moment to let
+                    // go of its files.
+                    std::thread::sleep(std::time::Duration::from_millis(800));
+                    responder.send(match closed {
+                        Ok(apps) => Ok(json!({ "closed": apps })),
+                        Err(err) => {
+                            tracing::warn!(%err, "the other browser could not be closed");
+                            Err(CmdError::new(
+                                "migration_close_failed",
+                                "the other browser could not be closed",
+                            ))
+                        }
+                    });
+                });
+            match spawned {
+                Ok(_) => None,
+                Err(err) => Some(Err(CmdError::internal(err))),
             }
         }
         // The extensions `ids` of that profile, as the user chose them, go to
@@ -436,12 +489,19 @@ pub fn start_import(
             done(app, outcome);
         })));
     };
-    let spawned =
-        thread::Builder::new()
-            .name("velocity-import".into())
-            .spawn(move || match gather(&source, options, &own_dir, language) {
+    let progress_events = core.events.clone();
+    let progress = move |stage: &'static str| {
+        let _ = progress_events.send_event(UserEvent::Task(Box::new(move |app| {
+            announce_progress(app, stage);
+        })));
+    };
+    let spawned = thread::Builder::new()
+        .name("velocity-import".into())
+        .spawn(move || {
+            match gather_with_progress(&source, options, &own_dir, language, &progress) {
                 Err(err) => finish(Err(err)),
                 Ok(mut gathered) => {
+                    progress("writing");
                     let cookies = gathered.take_cookies();
                     db.spawn(
                         move |conn| Ok(write(conn, gathered, language)),
@@ -455,7 +515,8 @@ pub fn start_import(
                         },
                     )
                 }
-            });
+            }
+        });
     match spawned {
         Ok(_) => {
             core.migration_running = true;
@@ -518,6 +579,14 @@ pub type ReportDone = Box<dyn FnOnce(&mut App, Report) + Send>;
 /// `tab` in `window` (the page that asked: its engine profile is the one of
 /// ordinary tabs), a portion per turn of the event loop so that the window
 /// keeps responding, and gives `done` the report with what came of them.
+/// Tells the pages of every window which stage the import has reached
+/// (`migration.progress`), for the settings page's progress line.
+fn announce_progress(app: &mut App, stage: &'static str) {
+    for win in app.windows.values() {
+        win.broadcast_page_event("migration.progress", &json!({ "stage": stage }));
+    }
+}
+
 pub fn put_cookies(
     app: &mut App,
     window: tao::window::WindowId,
@@ -547,6 +616,7 @@ pub fn put_cookies(
             // The import is not over until its cookies are in: no other
             // starts meanwhile.
             app.core.migration_running = true;
+            announce_progress(app, "signing_in");
             put_portion(app, window, tab, set.cookies, 0, outcome, report, done);
         }
     }

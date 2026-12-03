@@ -22,7 +22,7 @@ pub struct EngineProcess {
 
 /// (pid, parent pid, executable name) of every process visible to us.
 #[cfg(windows)]
-fn process_table() -> Vec<(u32, u32, String)> {
+pub(crate) fn process_table() -> Vec<(u32, u32, String)> {
     use windows::Win32::{
         Foundation::CloseHandle,
         System::Diagnostics::ToolHelp::{
@@ -64,7 +64,7 @@ fn process_table() -> Vec<(u32, u32, String)> {
 }
 
 #[cfg(not(windows))]
-fn process_table() -> Vec<(u32, u32, String)> {
+pub(crate) fn process_table() -> Vec<(u32, u32, String)> {
     let mut table = Vec::new();
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return table;
