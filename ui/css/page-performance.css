@@ -53,3 +53,19 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+/* Graphics: the three facts in one row above the adapters. */
+.tiles.gpu-facts {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  margin-bottom: 12px;
+}
+@media (max-width: 760px) {
+  .tiles.gpu-facts {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+.perf-gpu {
+  table-layout: fixed;
+}
+.perf-gpu .gpu-badges {
+  color: var(--text-2);
+}

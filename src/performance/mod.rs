@@ -11,6 +11,7 @@
 #[cfg(shell)]
 pub mod commands;
 pub mod engine;
+pub mod gpu;
 
 use std::{
     collections::VecDeque,

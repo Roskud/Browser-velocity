@@ -340,6 +340,17 @@ const defaults = {
     database: { jobs: 124, busy_micros: 18430, max_micros: 2927, slow_jobs: 0 },
     tabs: 4,
     views: 3,
+    // As a laptop's DXGI lists them: the integrated adapter first.
+    gpu: {
+      acceleration: true,
+      engine_accelerated: true,
+      failures: 0,
+      adapters: [
+        { name: "Intel(R) UHD Graphics 770", vendor: "intel", vendor_id: 32902, device_id: 18048, dedicated_memory: 134217728, shared_memory: 17045651456, software: false, primary: true },
+        { name: "NVIDIA GeForce RTX 4060 Laptop GPU", vendor: "nvidia", vendor_id: 4318, device_id: 10400, dedicated_memory: 8321499136, shared_memory: 17045651456, software: false, primary: false },
+        { name: "Microsoft Basic Render Driver", vendor: "microsoft", vendor_id: 5140, device_id: 140, dedicated_memory: 0, shared_memory: 17045651456, software: true, primary: false },
+      ],
+    },
   },
   // Saved passwords, as the host lists them: never the password itself.
   "passwords.list": {

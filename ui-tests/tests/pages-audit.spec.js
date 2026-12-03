@@ -619,6 +619,61 @@ test("performance: the rows follow the measurements", async ({ page }) => {
   expect(errors).toEqual([]);
 });
 
+test("performance: the graphics section shows the adapters and what the engine runs with", async ({ page }) => {
+  const snapshot = clone(defaults["perf.snapshot"]);
+  const errors = await open(page, "performance", { overrides: { "perf.snapshot": snapshot } });
+  const graphics = page.locator("section", { has: page.getByRole("heading", { name: "Graphics" }) });
+  const tiles = graphics.locator(".tile");
+  await expect(tiles.nth(0).locator(".tile-value")).toHaveText("On");
+  await expect(tiles.nth(0).locator(".tile-note")).toBeHidden();
+  // The engine's graphics process, as the processes table lists it.
+  await expect(tiles.nth(1).locator(".tile-value")).toHaveText("49\u00a0MB");
+  await expect(tiles.nth(2).locator(".tile-value")).toHaveText("0");
+  const rows = graphics.locator("tbody tr");
+  await expect(rows).toHaveCount(3);
+  await expect(rows.nth(0)).toHaveText(["Intel(R) UHD Graphics 770 · primary", "Intel", "128\u00a0MB"].join(""));
+  await expect(rows.nth(1).locator("td")).toHaveText(["NVIDIA GeForce RTX 4060 Laptop GPU", "NVIDIA", "7.75\u00a0GB"]);
+  // An adapter with no memory of its own shows what it borrows.
+  await expect(rows.nth(2).locator("td")).toHaveText([
+    "Microsoft Basic Render Driver · software, on the processor",
+    "Microsoft",
+    "shared 15.9\u00a0GB",
+  ]);
+  await expect(graphics.locator(".section-note").last()).toBeHidden();
+
+  // Acceleration switched off in the settings: the engine runs as it was
+  // started until the restart, and the tile says so. The graphics process
+  // failed twice; a machine with no adapters says that instead of a table.
+  snapshot.gpu = { acceleration: false, engine_accelerated: true, failures: 2, adapters: [] };
+  snapshot.engine_processes = snapshot.engine_processes.filter((process) => process.kind !== "gpu");
+  await page.evaluate((snapshot) => (window.__mock.fixtures["perf.snapshot"] = snapshot), snapshot);
+  await expect(tiles.nth(0).locator(".tile-note")).toHaveText("off after a restart", { timeout: 6000 });
+  await expect(tiles.nth(0).locator(".tile-value")).toHaveText("On");
+  await expect(tiles.nth(1).locator(".tile-value")).toHaveText("–");
+  await expect(tiles.nth(1).locator(".tile-note")).toHaveText("not running");
+  await expect(tiles.nth(2).locator(".tile-value")).toHaveText("2");
+  await expect(graphics.locator("table")).toBeHidden();
+  await expect(graphics.getByText("Windows listed no graphics adapters.")).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
+test("performance: without graphics facts the section stays out of the way", async ({ page }) => {
+  const snapshot = clone(defaults["perf.snapshot"]);
+  delete snapshot.gpu;
+  const errors = await open(page, "performance", { lang: "ru", overrides: { "perf.snapshot": snapshot } });
+  await expect(page.locator(".table").first().locator("tbody tr")).toHaveCount(4);
+  await expect(page.getByRole("heading", { name: "Графика" })).toBeHidden();
+  // Once the host says what there is, the section shows it, in Russian.
+  snapshot.gpu = clone(defaults["perf.snapshot"].gpu);
+  await page.evaluate((snapshot) => (window.__mock.fixtures["perf.snapshot"] = snapshot), snapshot);
+  await expect(page.getByRole("heading", { name: "Графика" })).toBeVisible({ timeout: 6000 });
+  const graphics = page.locator("section", { has: page.getByRole("heading", { name: "Графика" }) });
+  await expect(graphics.locator("th")).toHaveText(["Адаптер", "Производитель", "Видеопамять"]);
+  await expect(graphics.locator(".tile-value").first()).toHaveText("Включено");
+  await expect(graphics.locator("tbody tr").first()).toContainText("основной");
+  expect(errors).toEqual([]);
+});
+
 // ------------------------------------------------------------ bookmarks --
 
 const nestedTree = [

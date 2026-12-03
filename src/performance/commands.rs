@@ -26,10 +26,34 @@ pub fn handle(
             "database": core.db.stats(),
             "tabs": win.strip.len(),
             "views": win.views().count(),
+            "gpu": gpu_state(core),
         }))),
         _ => Some(Err(CmdError::new(
             "unknown_command",
             format!("no handler for '{command}'"),
         ))),
     }
+}
+
+/// What the page says about the graphics: the adapters Windows lists, the
+/// acceleration setting and whether the engine of the default context runs
+/// with it (it is a start argument of the engine: a change of the setting
+/// holds from the next start), and how often the engine's GPU process
+/// failed in this run.
+fn gpu_state(core: &Core) -> Value {
+    let engine_accelerated = core
+        .contexts
+        .get(crate::tabs::DEFAULT_CONTEXT)
+        .map(|context| {
+            !context
+                .browser_args
+                .split_whitespace()
+                .any(|arg| arg == "--disable-gpu")
+        });
+    json!({
+        "acceleration": core.settings.hardware_acceleration,
+        "engine_accelerated": engine_accelerated,
+        "failures": core.gpu_failures,
+        "adapters": super::gpu::adapters(),
+    })
 }

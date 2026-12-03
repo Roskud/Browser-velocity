@@ -100,6 +100,36 @@ const counters = {
   blocked: tile(t("perf.blocked")),
   db: tile(t("perf.db")),
 };
+const graphics = {
+  acceleration: tile(t("perf.gpu.acceleration")),
+  process: tile(t("perf.gpu.process")),
+  failures: tile(t("perf.gpu.failures")),
+};
+const gpuBody = h("tbody");
+const gpuRows = new Map();
+const gpuTable = h(
+  "table.table.perf-gpu",
+  h(
+    "thead",
+    h(
+      "tr",
+      h("th", { text: t("perf.gpu.col.adapter") }),
+      h("th", { text: t("perf.gpu.col.vendor") }),
+      h("th.num", { text: t("perf.gpu.col.memory") })
+    )
+  ),
+  gpuBody
+);
+const gpuNone = h("p.section-note", { text: t("perf.gpu.none"), hidden: true });
+// Shown once the host has said what there is.
+const graphicsSection = section(
+  t("perf.gpu.title"),
+  h("p.section-note", { text: t("perf.gpu.note") }),
+  h("div.tiles.gpu-facts", Object.values(graphics).map((fact) => fact.node)),
+  gpuTable,
+  gpuNone
+);
+graphicsSection.hidden = true;
 const marks = h("div.marks");
 const markRows = new Map();
 const processBody = h("tbody");
@@ -153,7 +183,8 @@ function build() {
     section(
       t("perf.counters"),
       h("div.tiles.counters", Object.values(counters).map((counter) => counter.node))
-    )
+    ),
+    graphicsSection
   );
 }
 
@@ -168,8 +199,57 @@ async function unload(id) {
   refresh();
 }
 
+/** The graphics: the acceleration as set and as the engine runs, its
+ * graphics process, and the adapters Windows lists. */
+function updateGraphics(gpu, engine) {
+  graphicsSection.hidden = !gpu;
+  if (!gpu) return;
+  const on = (value) => t(value ? "perf.gpu.on" : "perf.gpu.off");
+  // The setting holds from the engine's next start: until then the engine
+  // runs as it was started, and the tile says what changes after a restart.
+  const running = gpu.engine_accelerated === null || gpu.engine_accelerated === undefined ? gpu.acceleration : gpu.engine_accelerated;
+  graphics.acceleration.set(
+    on(running),
+    running !== gpu.acceleration ? t(gpu.acceleration ? "perf.gpu.after_restart_on" : "perf.gpu.after_restart_off") : ""
+  );
+  const processes = engine.filter((process) => process.kind === "gpu");
+  const memory = processes.reduce((sum, process) => sum + (process.working_set || 0), 0);
+  graphics.process.set(
+    processes.length ? formatBytes(memory) : "–",
+    processes.length ? tn("perf.processes", processes.length) : t("perf.gpu.process_none")
+  );
+  graphics.failures.set(formatNumber(gpu.failures || 0), t("perf.gpu.failures_note"));
+  const adapters = gpu.adapters || [];
+  gpuTable.hidden = adapters.length === 0;
+  gpuNone.hidden = adapters.length > 0;
+  syncRows(
+    gpuBody,
+    gpuRows,
+    adapters,
+    (adapter) => `${adapter.vendor_id}:${adapter.device_id}:${adapter.name}`,
+    () => {
+      const name = h("span.gpu-name");
+      const badges = h("span.gpu-badges");
+      const vendor = h("td");
+      const memory = h("td.num");
+      return { node: h("tr", h("td", name, badges), vendor, memory), name, badges, vendor, memory };
+    },
+    (row, adapter) => {
+      setText(row.name, adapter.name);
+      setTitle(row.name, adapter.name);
+      const notes = [adapter.primary ? t("perf.gpu.primary") : "", adapter.software ? t("perf.gpu.software") : ""].filter(Boolean);
+      setText(row.badges, notes.length ? ` · ${notes.join(" · ")}` : "");
+      setText(row.vendor, named("perf.vendor", adapter.vendor));
+      const shared = adapter.shared_memory > 0 ? t("perf.gpu.shared", { size: formatBytes(adapter.shared_memory) }) : "";
+      setText(row.memory, adapter.dedicated_memory > 0 ? formatBytes(adapter.dedicated_memory) : shared || "–");
+      setTitle(row.memory, shared);
+    }
+  );
+}
+
 function update(snapshot, tabs) {
   const engine = snapshot.engine_processes || [];
+  updateGraphics(snapshot.gpu, engine);
   const engineMemory = engine.reduce((sum, process) => sum + (process.working_set || 0), 0);
   const live = tabs.tabs.filter((tab) => tab.state === "live").length;
   const asleep = tabs.tabs.filter((tab) => tab.state === "sleeping").length;
