@@ -186,3 +186,18 @@ test.describe("settings", () => {
     ]);
   });
 });
+
+test("the new tab shows the time and a greeting, and hides them when asked", async ({ page }) => {
+  await page.clock.install({ time: new Date(2026, 11, 3, 9, 41, 30) });
+  await installMockHost(page, {});
+  await page.goto("/pages/newtab.html?theme=dark&lang=ru");
+  await expect(page.locator(".nt-time")).toHaveText("09:41");
+  await expect(page.locator(".nt-greeting")).toHaveText("Доброе утро");
+  await expect(page.locator(".nt-logo")).toBeHidden();
+  // The minute turns on time.
+  await page.clock.runFor(31_000);
+  await expect(page.locator(".nt-time")).toHaveText("09:42");
+  await page.evaluate(() => window.__mock.emit("ui.config", { newtab_clock: false }));
+  await expect(page.locator(".nt-clock")).toBeHidden();
+  await expect(page.locator(".nt-logo")).toBeVisible();
+});

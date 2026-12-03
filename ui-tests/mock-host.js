@@ -224,7 +224,7 @@ const defaults = {
       ui_animations: true, tab_animations: true, popup_animations: true, page_animations: true,
       floating_tabs: true, translucent_surfaces: true,
       ui_font_size: "medium", corner_style: "rounded", tinted_chrome: false, tab_close_buttons: "hover",
-      thin_scrollbars: true, menu_icons: true, newtab_background: "glow",
+      thin_scrollbars: true, menu_icons: true, newtab_background: "glow", newtab_clock: true,
       tab_sleep_minutes: 15, tab_discard_minutes: 120,
       preload_new_tab: true, confirm_close_multiple: true, new_tab_next_to_current: true, download_dir: "",
       ask_download_location: false, tracking_prevention: "balanced", adblock_enabled: true, webrtc_policy: "auto",

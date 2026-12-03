@@ -2,7 +2,7 @@
 
 import { call, send } from "../lib/bridge.js";
 import { h, icon, mount, favicon, debounce } from "../lib/dom.js";
-import { t, has } from "../lib/i18n.js";
+import { t, has, lang } from "../lib/i18n.js";
 import { initPage, openUrl } from "../lib/page.js";
 
 const info = await initPage("page.newtab");
@@ -105,6 +105,28 @@ input.addEventListener("blur", () => {
   }, 120);
 });
 
+// The time and a greeting above the search box (Settings - Appearance -
+// Look; hidden by CSS when off). It turns with the minute, not on a timer
+// that drifts.
+const clockTime = h("div.nt-time");
+const clockGreeting = h("div.nt-greeting");
+const clock = h("div.nt-clock", { attrs: { "aria-hidden": "true" } }, clockTime, clockGreeting);
+const timeFormat = new Intl.DateTimeFormat(lang, { hour: "2-digit", minute: "2-digit" });
+
+function greeting(hour) {
+  if (hour >= 5 && hour < 12) return t("newtab.greeting.morning");
+  if (hour >= 12 && hour < 18) return t("newtab.greeting.day");
+  if (hour >= 18 && hour < 23) return t("newtab.greeting.evening");
+  return t("newtab.greeting.night");
+}
+
+function tick() {
+  const now = new Date();
+  clockTime.textContent = timeFormat.format(now);
+  clockGreeting.textContent = greeting(now.getHours());
+  setTimeout(tick, 60_000 - (now.getSeconds() * 1000 + now.getMilliseconds()) + 50);
+}
+
 function siteTile(site) {
   // Named by its title, like in other browsers; the address is on hover.
   const label = site.title || site.host.replace(/^www\./, "");
@@ -152,6 +174,7 @@ mount(
     "main.nt",
     h(
       "div.nt-hero",
+      clock,
       h("div.nt-logo", h("span.nt-mark", icon("zap")), h("span.nt-word", { text: "Velocity" })),
       h("div.nt-search", h("div.nt-search-box", icon("search"), input), suggestions),
       // Under the search box, which stays where it is in every window.
@@ -167,5 +190,6 @@ mount(
   )
 );
 
+tick();
 loadSites().catch(() => {});
 requestAnimationFrame(() => input.focus());
