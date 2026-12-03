@@ -19,7 +19,7 @@
   width: 56px;
   height: 56px;
   margin-bottom: 8px;
-  border-radius: 18px;
+  border-radius: calc(18px * var(--round));
   background: var(--bg-2);
   border: 1px solid var(--line);
   color: var(--text-2);
@@ -30,7 +30,7 @@
   stroke-width: 1.5;
 }
 .err h1 {
-  font-size: 24px;
+  font-size: calc(24px + var(--font-delta));
   font-weight: 650;
   letter-spacing: -0.02em;
 }

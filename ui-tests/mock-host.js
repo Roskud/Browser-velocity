@@ -220,7 +220,10 @@ const defaults = {
     values: {
       startup_mode: "new_tab", homepage: "velocity://newtab", show_home_button: false, search_engine: "duckduckgo",
       custom_search_url: "", language: "auto", theme: "dark", accent: "violet", show_bookmarks_bar: true,
-      native_window_frame: false, density: "comfortable", tab_sleep_minutes: 15, tab_discard_minutes: 120,
+      native_window_frame: false, density: "comfortable",
+      ui_font_size: "medium", corner_style: "rounded", tinted_chrome: false, tab_close_buttons: "hover",
+      thin_scrollbars: true, menu_icons: true, newtab_background: "glow",
+      tab_sleep_minutes: 15, tab_discard_minutes: 120,
       preload_new_tab: true, confirm_close_multiple: true, new_tab_next_to_current: true, download_dir: "",
       ask_download_location: false, tracking_prevention: "balanced", adblock_enabled: true, webrtc_policy: "auto",
       password_autosave: false, general_autofill: false, password_autofill: true, password_offer_save: true, password_never_save: ["http://old.example"], block_notification_requests: false,

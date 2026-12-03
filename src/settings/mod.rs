@@ -49,6 +49,49 @@ pub enum Density {
     Compact,
 }
 
+/// Size of the interface's own text: tabs, menus, the browser's pages.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum UiFontSize {
+    Small,
+    #[default]
+    Medium,
+    Large,
+}
+
+/// How round the corners of tabs, fields, menus and cards are.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CornerStyle {
+    Square,
+    #[default]
+    Rounded,
+    Round,
+}
+
+/// Which tabs show their close button.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TabCloseButtons {
+    /// The selected tab and the one under the pointer.
+    #[default]
+    Hover,
+    /// Every tab wide enough to have one.
+    Always,
+}
+
+/// The backdrop of the new tab page.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum NewTabBackground {
+    Plain,
+    /// A soft glow of the accent colour behind the search box.
+    #[default]
+    Glow,
+    /// Slowly drifting accent-coloured light (still when animations are off).
+    Aurora,
+}
+
 /// WebView2 tracking prevention level (Edge's built-in tracker blocking).
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
@@ -133,6 +176,28 @@ pub struct Settings {
     /// pointer.
     #[serde(default = "yes")]
     pub page_animations: bool,
+    /// Text size of the interface.
+    #[serde(default)]
+    pub ui_font_size: UiFontSize,
+    /// Corner roundness of the interface.
+    #[serde(default)]
+    pub corner_style: CornerStyle,
+    /// The tab strip and toolbar take a tint of the accent colour.
+    #[serde(default)]
+    pub tinted_chrome: bool,
+    /// Which tabs show their close button.
+    #[serde(default)]
+    pub tab_close_buttons: TabCloseButtons,
+    /// Slim scrollbars that widen under the pointer, on the browser's pages
+    /// and in menus.
+    #[serde(default = "yes")]
+    pub thin_scrollbars: bool,
+    /// Icons beside the items of menus.
+    #[serde(default = "yes")]
+    pub menu_icons: bool,
+    /// The backdrop of the new tab page.
+    #[serde(default)]
+    pub newtab_background: NewTabBackground,
 
     // ---- Tabs ------------------------------------------------------------
     /// Minutes of inactivity before a background tab is suspended (0 = never).
@@ -243,6 +308,13 @@ impl Default for Settings {
             tab_animations: true,
             popup_animations: true,
             page_animations: true,
+            ui_font_size: UiFontSize::Medium,
+            corner_style: CornerStyle::Rounded,
+            tinted_chrome: false,
+            tab_close_buttons: TabCloseButtons::Hover,
+            thin_scrollbars: true,
+            menu_icons: true,
+            newtab_background: NewTabBackground::Glow,
 
             // Background tabs suspend after ten minutes idle - WebView2's
             // TrySuspend trims their memory and resumes them instantly - and

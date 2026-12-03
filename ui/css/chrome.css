@@ -259,7 +259,7 @@ body.chrome {
   margin: 0 2px 0 auto;
   padding: 0;
   border: 0;
-  border-radius: 6px;
+  border-radius: calc(6px * var(--round));
   background: transparent;
   color: var(--text-3);
   flex: none;
@@ -399,7 +399,7 @@ body.chrome {
   height: 24px;
   padding: 0 7px;
   border: 0;
-  border-radius: 7px;
+  border-radius: calc(7px * var(--round));
   background: transparent;
   color: var(--text-2);
   font-size: var(--font-size-xs);
@@ -455,7 +455,7 @@ body.chrome {
 .omni-btn {
   width: 26px;
   height: 26px;
-  border-radius: 7px;
+  border-radius: calc(7px * var(--round));
 }
 /* A bookmarked page: the filled star in the accent colour, as in the
    bubble it opens (and as Edge does with its own accent). */
@@ -466,7 +466,7 @@ body.chrome {
   height: 22px;
   padding: 0 7px;
   border: 0;
-  border-radius: 6px;
+  border-radius: calc(6px * var(--round));
   background: var(--bg-3);
   color: var(--text-2);
   font-size: var(--font-size-xs);
@@ -486,7 +486,7 @@ body.chrome {
   height: 28px;
   padding: 0 10px 0 8px;
   border: 1px solid var(--line-strong);
-  border-radius: 14px;
+  border-radius: calc(14px * var(--round));
   background: transparent;
   color: var(--text-2);
   font-size: var(--font-size-s);
@@ -581,7 +581,7 @@ body.chrome {
   min-width: 12px;
   height: 12px;
   padding: 0 3px;
-  border-radius: 6px;
+  border-radius: calc(6px * var(--round));
   background: var(--accent);
   box-shadow: 0 0 0 1.5px var(--bg-1);
   color: var(--text-on-accent);
@@ -608,7 +608,7 @@ body.chrome {
   border-radius: 50%;
   background: var(--accent-gradient);
   color: #fff;
-  font-size: 11px;
+  font-size: calc(11px + var(--font-delta));
   font-weight: 700;
   text-transform: uppercase;
   transition: box-shadow var(--fast);
@@ -700,7 +700,7 @@ body.chrome {
   height: 24px;
   padding: 0 8px;
   border: 0;
-  border-radius: 6px;
+  border-radius: calc(6px * var(--round));
   background: transparent;
   color: var(--text-2);
   font-size: var(--font-size-s);
@@ -990,3 +990,27 @@ html[data-animations="on"][data-tab-motion="on"] .tab.active::after {
   animation: tab-accent-in var(--medium) var(--ease);
 }
 
+
+/* ---- Customization: tinted chrome, tab close buttons --------------------
+ * Settings - Appearance - Customization. The tab strip and the toolbar take
+ * a tint of the accent colour, as Firefox's colorways do; menus and pages
+ * keep their own surfaces. */
+:root[data-tint="on"] {
+  --bg-0: color-mix(in srgb, var(--accent) 13%, #0c0d11);
+  --bg-1: color-mix(in srgb, var(--accent) 10%, #13151b);
+  --bg-2: color-mix(in srgb, var(--accent) 9%, #1a1d25);
+  --bg-3: color-mix(in srgb, var(--accent) 9%, #232732);
+  --bg-4: color-mix(in srgb, var(--accent) 9%, #2d3240);
+}
+:root[data-theme="light"][data-tint="on"] {
+  --bg-0: color-mix(in srgb, var(--accent) 12%, #e8eaf0);
+  --bg-1: color-mix(in srgb, var(--accent) 5%, #f6f7fa);
+  --bg-2: color-mix(in srgb, var(--accent) 4%, #ffffff);
+  --bg-3: color-mix(in srgb, var(--accent) 11%, #eceef4);
+  --bg-4: color-mix(in srgb, var(--accent) 14%, #dfe3ec);
+}
+/* Every tab wide enough for one shows its close button, not only the
+   selected tab and the one under the pointer. */
+:root[data-tab-close="always"] .tab .tab-close {
+  opacity: 1;
+}

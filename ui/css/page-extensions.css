@@ -28,10 +28,10 @@
   width: 40px;
   height: 40px;
   place-items: center;
-  border-radius: 10px;
+  border-radius: calc(10px * var(--round));
   background: var(--bg-2);
   color: var(--text-2);
-  font-size: 17px;
+  font-size: calc(17px + var(--font-delta));
   font-weight: 650;
 }
 /* On a dialog the icon's square still shows. */
@@ -76,10 +76,10 @@
 }
 .ext-badge {
   padding: 1px 7px;
-  border-radius: 999px;
+  border-radius: calc(999px * var(--round));
   background: var(--bg-2);
   color: var(--text-2);
-  font-size: 11px;
+  font-size: calc(11px + var(--font-delta));
   white-space: nowrap;
 }
 .ext-badge.ok {
