@@ -618,10 +618,14 @@ impl BrowserWindow {
                 target,
             } => {
                 let mut config = core.menu_config();
-                config.private_window = self
+                // Another window starts on the default route: not offered
+                // from a tab bound to a proxy, whose links stay on it.
+                let unbound = self
                     .strip
                     .get(id)
                     .is_some_and(|tab| tab.proxy_id().is_none());
+                config.private_window = unbound;
+                config.new_window = unbound;
                 let menu = super::context_menu::build(&target, &config, &items);
                 tracing::debug!(
                     request,

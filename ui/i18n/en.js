@@ -1913,4 +1913,8 @@ export default {
   "pm.delete.done_disabled#many": "{n} rules are kept switched off — pick proxies for them in Site rules.",
   "pm.delete.done_disabled#other": "{n} rules are kept switched off — pick proxies for them in Site rules.",
   "proxy.page.rule_proxy_disabled": "The proxy of the site rule, \"{name}\", is switched off — the site is blocked",
+  "pm.copy_address": "Copy address",
+  "pm.rule.change_route": "Change proxy or route…",
+  "pm.rule.turn_off": "Switch the rule off",
+  "pm.rule.turn_on": "Switch the rule on",
 };

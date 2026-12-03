@@ -443,6 +443,28 @@ test("history: grouped by day, searchable, and cleared only on request", async (
   expect(errors).toEqual([]);
 });
 
+test("links of the browser's pages carry their real address, so their context menu can act on it", async ({ page }) => {
+  const history = [
+    ...defaults["history.query"],
+    { visit_id: 28, url_id: 3, url: "javascript:alert(1)", title: "Bookmarklet", host: "", visit_time: Date.now() - 120000, favicon: null },
+  ];
+  await open(page, "history", { "history.query": history });
+  const learn = page.locator(".list-item a.title", { hasText: "Learn Rust" }).first();
+  // The engine's link menu ("Open in new tab", "Copy link address") sees
+  // the page's own address, not "#".
+  await expect(learn).toHaveAttribute("href", "https://www.rust-lang.org/learn");
+  // An address that is not a web address never becomes an href.
+  await expect(page.locator(".list-item a.title", { hasText: "Bookmarklet" })).toHaveAttribute("href", "#");
+  // A click still goes through the host, and the page itself stays.
+  await learn.click();
+  expect(await last(page, "tabs.open")).toEqual({ url: "https://www.rust-lang.org/learn", disposition: "current" });
+  expect(page.url()).toContain("/pages/history.html");
+  // So does a middle click.
+  await learn.click({ button: "middle" });
+  expect(await last(page, "tabs.open")).toEqual({ url: "https://www.rust-lang.org/learn", disposition: "background" });
+  expect(page.url()).toContain("/pages/history.html");
+});
+
 test("history: several specific visits are ticked and deleted together, across different days", async ({ page }) => {
   const errors = await open(page, "history");
   const rows = page.locator(".list-item");

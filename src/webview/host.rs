@@ -1429,6 +1429,9 @@ fn attach_basic_downloads<'a>(
                 success,
                 cancelled: false,
                 error: (!success).then(|| "failed".to_string()),
+                // WebKitGTK does not report sizes to this handler.
+                received_bytes: -1,
+                total_bytes: -1,
             }));
         })
 }

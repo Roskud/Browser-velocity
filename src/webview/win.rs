@@ -804,9 +804,36 @@ fn attach_ui_context_menu(webview: &WebView) -> WinResult<()> {
     Ok(())
 }
 
+/// Lets the browser's own interface read the clipboard ("Paste and go" in
+/// the address bar's menu). A UI view only ever shows the browser's own
+/// documents (its navigation handler allows nothing else), so this is not a
+/// grant to any site; everything else is left to the engine's defaults.
+fn attach_ui_permissions(webview: &WebView) -> WinResult<()> {
+    let mut token = 0i64;
+    // SAFETY: registering an event handler on a live WebView.
+    unsafe {
+        webview.webview().add_PermissionRequested(
+            &PermissionRequestedEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else { return Ok(()) };
+                let mut kind = COREWEBVIEW2_PERMISSION_KIND::default();
+                args.PermissionKind(&mut kind)?;
+                if kind == COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ {
+                    if let Ok(args3) = args.cast::<ICoreWebView2PermissionRequestedEventArgs3>() {
+                        let _ = args3.SetSavesInProfile(false);
+                    }
+                    args.SetState(COREWEBVIEW2_PERMISSION_STATE_ALLOW)?;
+                }
+                Ok(())
+            })),
+            &mut token,
+        )
+    }
+}
+
 pub fn attach_ui(webview: &WebView, sink: ViewSink) {
     log_failure("ui accelerators", attach_accelerators(webview, sink, true));
     log_failure("ui context menu", attach_ui_context_menu(webview));
+    log_failure("ui permissions", attach_ui_permissions(webview));
 }
 
 /// Clips the window to the same rounded corners its own page draws around

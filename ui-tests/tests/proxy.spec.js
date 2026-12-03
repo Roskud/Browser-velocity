@@ -1117,3 +1117,49 @@ test("proxies are moved by dragging or Alt+arrows, favorites stay first, and not
   await expect(page.locator(".proxy-table tbody tr").first()).not.toHaveAttribute("draggable", "true");
   expect(errors).toEqual([]);
 });
+
+test("proxies and rules have a context menu of their own, fields and selected text keep the engine's", async ({ page }) => {
+  const errors = await open(page, { "proxy.activate": { restart: false } });
+  const amsterdam = page.locator(".proxy-table tbody tr", { hasText: "Amsterdam SOCKS" });
+  await amsterdam.locator(".cell-sub").click({ button: "right" });
+  const menu = page.locator(".page-menu");
+  await expect(menu).toBeVisible();
+  await expect(menu.locator(".page-menu-item")).toHaveText(["Use", "Check", "Switch off", "Add to favorites", "Edit", "Copy address", "Delete"]);
+  await expect(menu.locator(".page-menu-sep")).toHaveCount(2);
+  await menu.locator('[data-action="row-use"]').click();
+  expect(await last(page, "proxy.activate")).toEqual({ id: 8 });
+  await expect(menu).toBeHidden();
+
+  // Escape closes it; nothing is chosen.
+  await amsterdam.locator(".cell-sub").click({ button: "right" });
+  await page.keyboard.press("Escape");
+  await expect(page.locator(".page-menu")).toBeHidden();
+
+  // Over the search field the page's own menu does not take over.
+  const search = page.getByPlaceholder("Search proxies");
+  const prevented = await search.evaluate((node) => {
+    const event = new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 5, clientY: 5 });
+    node.dispatchEvent(event);
+    return event.defaultPrevented;
+  });
+  expect(prevented).toBe(false);
+  await expect(page.locator(".page-menu")).toBeHidden();
+
+  // Rules: the route, on/off, order, edit and delete.
+  await page.locator(".nav-item", { hasText: "Site rules" }).click();
+  const rule = page.locator(".list-item.rule").first();
+  await rule.locator(".rule-index").click({ button: "right" });
+  await expect(page.locator(".page-menu .page-menu-item")).toHaveText([
+    "Change proxy or route…",
+    "Switch the rule off",
+    "Move up",
+    "Move down",
+    "Edit",
+    "Delete",
+  ]);
+  await expect(page.locator('.page-menu [data-action="rule-up"]')).toBeDisabled();
+  await page.locator('.page-menu [data-action="rule-switch"]').click();
+  // The quick switch of the rule opens in its place.
+  await expect(page.locator('.page-menu [data-action="current"]')).toContainText("Amsterdam SOCKS");
+  expect(errors).toEqual([]);
+});

@@ -25,6 +25,7 @@ import {
   errorText,
   menuButton,
   popupMenu,
+  withContextMenu,
   saveTextFile,
   pickTextFile,
 } from "../lib/page.js";
@@ -445,7 +446,7 @@ function proxyRow(proxy) {
     else selected.delete(proxy.id);
     renderBulkBar();
   });
-  return h(
+  const tr = h(
     "tr",
     { class: [isCurrent ? "current" : "", off ? "off" : ""].join(" ").trim() },
     h("td.tight", check),
@@ -493,6 +494,36 @@ function proxyRow(proxy) {
       h("button.icon-btn", { title: t("common.delete"), onclick: () => removeProxies([proxy.id]) }, icon("trash"))
     )
   );
+  // The same actions on a right-click on the row (fields, links and
+  // selected text keep the engine's own menu).
+  return withContextMenu(tr, () => [
+    isSelected ? null : { label: t("pm.use"), icon: "plug", action: "row-use", onclick: () => activate(proxy) },
+    { label: t("pm.test"), icon: "activity", action: "row-test", onclick: () => test([proxy.id]) },
+    { label: t(off ? "pm.enable" : "pm.disable"), icon: "power", action: off ? "row-enable" : "row-disable", onclick: () => setEnabled([proxy.id], off) },
+    {
+      label: t(proxy.favorite ? "pm.unfavorite" : "pm.favorite"),
+      icon: "star",
+      action: "row-favorite",
+      onclick: () => mutate("proxy.set_favorite", { ids: [proxy.id], favorite: !proxy.favorite }),
+    },
+    "-",
+    { label: t("common.edit"), icon: "edit", action: "row-edit", onclick: () => editProxy(proxy) },
+    {
+      label: t("pm.copy_address"),
+      icon: "copy",
+      action: "row-copy",
+      onclick: async () => {
+        try {
+          await navigator.clipboard.writeText(endpoint(proxy));
+          toast(t("common.copied"), "ok");
+        } catch {
+          showError({ code: "clipboard_failed" });
+        }
+      },
+    },
+    "-",
+    { label: t("common.delete"), icon: "trash", action: "row-delete", danger: true, onclick: () => removeProxies([proxy.id]) },
+  ]);
 }
 
 const bulkBar = h("div.bulk-bar");
@@ -1865,9 +1896,9 @@ function ruleRow(rule, index, count) {
     mount(patternsBox, ...nodes);
   };
   drawPatterns();
-  return h(
+  const item = h(
     "div.list-item.rule",
-    { class: rule.enabled ? "" : "disabled" },
+    { class: rule.enabled ? "" : "disabled", tabIndex: -1 },
     h("span.rule-index", { text: String(index + 1) }),
     h("div.grow", patternsBox, rule.note ? h("div.sub", { text: rule.note }) : null),
     target,
@@ -1900,6 +1931,30 @@ function ruleRow(rule, index, count) {
       h("button.icon-btn", { title: t("common.delete"), onclick: () => removeRule(rule) }, icon("trash"))
     )
   );
+  return withContextMenu(item, () => [
+    target instanceof HTMLButtonElement
+      ? { label: t("pm.rule.change_route"), icon: "proxy", action: "rule-switch", onclick: () => openRuleSwitch(target, rule) }
+      : { label: t("pm.rule.change_route"), icon: "proxy", action: "rule-switch", onclick: () => editRule(rule) },
+    rule.enabled
+      ? { label: t("pm.rule.turn_off"), icon: "power", action: "rule-off", onclick: () => updateRule(rule, { enabled: false }) }
+      : {
+          label: t("pm.rule.turn_on"),
+          icon: "power",
+          action: "rule-on",
+          onclick: () => (rule.action === "proxy" && rule.proxy_id === null ? editRule(rule, { enableOnSave: true }) : updateRule(rule, { enabled: true })),
+        },
+    { label: t("pm.rule.up"), icon: "chevron-up", action: "rule-up", disabled: index === 0, onclick: () => mutate("proxy.rule_move", { id: rule.id, index: index - 1 }) },
+    {
+      label: t("pm.rule.down"),
+      icon: "chevron-down",
+      action: "rule-down",
+      disabled: index === count - 1,
+      onclick: () => mutate("proxy.rule_move", { id: rule.id, index: index + 1 }),
+    },
+    "-",
+    { label: t("common.edit"), icon: "edit", action: "rule-edit", onclick: () => editRule(rule) },
+    { label: t("common.delete"), icon: "trash", action: "rule-delete", danger: true, onclick: () => removeRule(rule) },
+  ]);
 }
 
 async function editRule(rule, opts = {}) {

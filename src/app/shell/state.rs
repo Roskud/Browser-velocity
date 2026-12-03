@@ -592,6 +592,7 @@ impl Core {
                 .map(|proxy| (proxy.id, proxy.name.clone()))
                 .collect(),
             private_window: true,
+            new_window: true,
         }
     }
 

@@ -1911,4 +1911,8 @@ export default {
   "pm.delete.done_disabled#many": "{n} правил збережено вимкненими — виберіть для них проксі в «Правилах для сайтів».",
   "pm.delete.done_disabled#other": "{n} правила збережено вимкненими — виберіть для них проксі в «Правилах для сайтів».",
   "proxy.page.rule_proxy_disabled": "Проксі з правила, «{name}», вимкнено — сайт заблоковано",
+  "pm.copy_address": "Копіювати адресу",
+  "pm.rule.change_route": "Змінити проксі або маршрут…",
+  "pm.rule.turn_off": "Вимкнути правило",
+  "pm.rule.turn_on": "Увімкнути правило",
 };

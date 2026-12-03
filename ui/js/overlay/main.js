@@ -1646,7 +1646,6 @@ const views = {
       {
         icon: "external",
         label: t("omnibox.paste_and_go"),
-        hint: mod + "Shift+L",
         action: () => {
           navigator.clipboard
             ?.readText()

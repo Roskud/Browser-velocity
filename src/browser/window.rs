@@ -125,6 +125,10 @@ pub enum Disposition {
     Foreground,
     /// New tab, stay on the current one.
     Background,
+    /// A new window of the same kind (private from a private window). From
+    /// a tab bound to a proxy, a new tab in that tab's context instead: a
+    /// new window would start on the default route.
+    NewWindow,
 }
 
 /// Per-tab navigation bookkeeping that is not part of the tab model.
@@ -1581,6 +1585,12 @@ impl BrowserWindow {
                 let context = self.context_of(opener);
                 self.open_tab(core, display_url, at, false, opener, &context);
             }
+            (Disposition::NewWindow, _) if self.context_of(opener) == DEFAULT_CONTEXT => {
+                core.queue(AppAction::NewWindow {
+                    private: self.private,
+                    urls: vec![display_url.to_string()],
+                });
+            }
             _ => {
                 let at = opener.map(InsertAt::AfterOpener).unwrap_or(InsertAt::End);
                 let context = self.context_of(opener);
@@ -2192,8 +2202,10 @@ impl BrowserWindow {
                 self.open_url(core, &url, Disposition::Current, opener);
             }
             ContextAction::OpenInNewWindow(url) if is_web_url(&url) => {
+                // From a private window, a private one: a link must not
+                // leave private browsing by a click on "new window".
                 core.queue(AppAction::NewWindow {
-                    private: false,
+                    private: self.private,
                     urls: vec![url],
                 });
             }

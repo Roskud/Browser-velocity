@@ -26,9 +26,21 @@ export function openUrl(url, event) {
   send("tabs.open", { url, disposition });
 }
 
-/** An anchor-like element that navigates through the host. */
+/** Addresses a link of a page may carry as its own (see `link`). */
+const WEB_URL = /^(https?|ftp):\/\//i;
+
+/**
+ * A link that navigates through the host. A web address is also the link's
+ * own `href`: that is what the engine reports when the link is
+ * right-clicked, so its context menu offers what it does for any link -
+ * open in a new tab or window, copy the link address - and the address can
+ * be dragged out. A click still goes through the host. Other addresses
+ * (the browser's own pages, `javascript:` bookmarklets) never become an
+ * `href`.
+ */
 export function link(url, content, className) {
-  const node = h("a", { class: className || "", href: "#", title: url }, content);
+  const href = typeof url === "string" && WEB_URL.test(url) ? url : "#";
+  const node = h("a", { class: className || "", href, title: url }, content);
   node.addEventListener("click", (event) => {
     event.preventDefault();
     openUrl(url, event);
@@ -54,12 +66,22 @@ function ensureToastRegion() {
 }
 
 /** Shows a transient message at the bottom of the page. */
-export function toast(text, kind) {
+/**
+ * A short notice at the bottom of the page. `action` (`{label, onclick}`),
+ * if given, is a button in it - "Undo" - and keeps the notice a little
+ * longer.
+ */
+export function toast(text, kind, action) {
   clearTimeout(toastTimer);
   if (toastNode) toastNode.remove();
   const urgent = kind === "danger" || kind === "warn";
   const region = ensureToastRegion();
   region.setAttribute("aria-live", urgent ? "assertive" : "polite");
+  const dismiss = () => {
+    clearTimeout(toastTimer);
+    if (toastNode) toastNode.remove();
+    toastNode = null;
+  };
   toastNode = h(
     "div.page-toast",
     {
@@ -67,13 +89,20 @@ export function toast(text, kind) {
       attrs: { role: urgent ? "alert" : "status", "aria-live": urgent ? "assertive" : "polite", "aria-atomic": "true" },
     },
     icon(kind === "danger" ? "alert" : kind === "ok" ? "check" : "info"),
-    h("span", { text })
+    h("span", { text }),
+    action
+      ? h("button.linkish.toast-action", {
+          text: action.label,
+          attrs: { "data-action": "toast-action" },
+          onclick: () => {
+            dismiss();
+            action.onclick();
+          },
+        })
+      : null
   );
   region.appendChild(toastNode);
-  toastTimer = setTimeout(() => {
-    if (toastNode) toastNode.remove();
-    toastNode = null;
-  }, 4200);
+  toastTimer = setTimeout(dismiss, action ? 7000 : 4200);
 }
 
 /**
@@ -95,76 +124,174 @@ export function showError(error) {
 
 let openMenu = null;
 
-/** Closes the menu opened by `popupMenu`, if any. */
+/** Closes the menu opened by `popupMenu` or `contextMenu`, if any. */
 export function closeMenu() {
   if (!openMenu) return;
-  const { node, anchor, onDown, onKey } = openMenu;
+  const { node, anchor, onDown, onKey, opener } = openMenu;
   openMenu = null;
   node.remove();
-  anchor.classList.remove("active");
-  anchor.setAttribute("aria-expanded", "false");
+  if (anchor) {
+    anchor.classList.remove("active");
+    anchor.setAttribute("aria-expanded", "false");
+  }
   window.removeEventListener("mousedown", onDown, true);
   window.removeEventListener("keydown", onKey, true);
   window.removeEventListener("scroll", closeMenu, true);
   window.removeEventListener("resize", closeMenu);
+  window.removeEventListener("blur", closeMenu);
+  if (opener && opener.isConnected && document.activeElement === document.body) opener.focus();
+}
+
+/**
+ * Builds and shows a menu. `place(node)` positions it; `anchor` is the
+ * button it belongs to, if any.
+ */
+function showMenu(items, place, anchor, focusFirst) {
+  closeMenu();
+  const visible = items.filter(Boolean);
+  const nodes = visible.map((item) =>
+    item === "-"
+      ? h("div.page-menu-sep", { attrs: { role: "separator" } })
+      : h(
+          "button.page-menu-item",
+          {
+            class: item.danger ? "danger" : "",
+            disabled: !!item.disabled,
+            attrs: { role: "menuitem", "data-action": item.action || null },
+            onclick: () => {
+              closeMenu();
+              item.onclick();
+            },
+          },
+          item.icon ? icon(item.icon) : null,
+          h("span", { text: item.label })
+        )
+  );
+  const buttons = nodes.filter((node) => node.tagName === "BUTTON");
+  const node = h("div.page-menu", { attrs: { role: "menu" } }, nodes);
+  document.body.appendChild(node);
+  place(node);
+  const opener = document.activeElement && document.activeElement !== document.body ? document.activeElement : null;
+  const onDown = (event) => {
+    if (!node.contains(event.target) && !(anchor && anchor.contains(event.target))) closeMenu();
+  };
+  const onKey = (event) => {
+    if (event.key === "Escape") {
+      event.stopPropagation();
+      closeMenu();
+      if (anchor) anchor.focus();
+    } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      const enabled = buttons.filter((button) => !button.disabled);
+      if (enabled.length === 0) return;
+      const at = enabled.indexOf(document.activeElement);
+      const step = event.key === "ArrowDown" ? 1 : -1;
+      enabled[(at + step + enabled.length) % enabled.length].focus();
+    } else if (event.key === "Tab") {
+      closeMenu();
+    }
+  };
+  openMenu = { node, anchor, onDown, onKey, opener };
+  if (anchor) {
+    anchor.classList.add("active");
+    anchor.setAttribute("aria-expanded", "true");
+  }
+  window.addEventListener("mousedown", onDown, true);
+  window.addEventListener("keydown", onKey, true);
+  window.addEventListener("scroll", closeMenu, true);
+  window.addEventListener("resize", closeMenu);
+  window.addEventListener("blur", closeMenu);
+  if (focusFirst) {
+    const first = buttons.find((button) => !button.disabled);
+    if (first) first.focus();
+  }
+  return node;
 }
 
 /**
  * A small menu under `anchor` (a button). `items`: `[{label, icon, action,
- * onclick}]`. A second click on the anchor, a click elsewhere, Escape or
- * scrolling closes it.
+ * onclick, disabled, danger}]` or "-" for a separator. A second click on
+ * the anchor, a click elsewhere, Escape or scrolling closes it.
  */
 export function popupMenu(anchor, items) {
   if (openMenu && openMenu.anchor === anchor) {
     closeMenu();
     return;
   }
-  closeMenu();
-  const buttons = items.map((item) =>
-    h(
-      "button.page-menu-item",
-      {
-        attrs: { role: "menuitem", "data-action": item.action || null },
-        onclick: () => {
-          closeMenu();
-          item.onclick();
-        },
-      },
-      item.icon ? icon(item.icon) : null,
-      h("span", { text: item.label })
-    )
+  showMenu(
+    items,
+    (node) => {
+      const box = anchor.getBoundingClientRect();
+      const left = Math.max(8, Math.min(box.right - node.offsetWidth, window.innerWidth - node.offsetWidth - 8));
+      let top = box.bottom + 4;
+      if (top + node.offsetHeight > window.innerHeight - 8) top = Math.max(8, box.top - node.offsetHeight - 4);
+      node.style.left = `${left}px`;
+      node.style.top = `${top}px`;
+    },
+    anchor,
+    false
   );
-  const node = h("div.page-menu", { attrs: { role: "menu" } }, buttons);
-  document.body.appendChild(node);
-  const box = anchor.getBoundingClientRect();
-  const left = Math.max(8, Math.min(box.right - node.offsetWidth, window.innerWidth - node.offsetWidth - 8));
-  let top = box.bottom + 4;
-  if (top + node.offsetHeight > window.innerHeight - 8) top = Math.max(8, box.top - node.offsetHeight - 4);
-  node.style.left = `${left}px`;
-  node.style.top = `${top}px`;
+}
 
-  const onDown = (event) => {
-    if (!node.contains(event.target) && !anchor.contains(event.target)) closeMenu();
-  };
-  const onKey = (event) => {
-    if (event.key === "Escape") {
-      event.stopPropagation();
-      closeMenu();
-      anchor.focus();
-    } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-      event.preventDefault();
-      const at = buttons.indexOf(document.activeElement);
-      const step = event.key === "ArrowDown" ? 1 : -1;
-      buttons[(at + step + buttons.length) % buttons.length].focus();
-    }
-  };
-  openMenu = { node, anchor, onDown, onKey };
-  anchor.classList.add("active");
-  anchor.setAttribute("aria-expanded", "true");
-  window.addEventListener("mousedown", onDown, true);
-  window.addEventListener("keydown", onKey, true);
-  window.addEventListener("scroll", closeMenu, true);
-  window.addEventListener("resize", closeMenu);
+/**
+ * Should a right-click be left to the engine's own menu? Over a field, a
+ * link to a web address, or text the user selected, the engine's menu
+ * (cut, copy, paste, copy link address...) is what is expected; a page's
+ * own menu never takes those away.
+ */
+export function wantsNativeMenu(event) {
+  const target = event.target instanceof Element ? event.target : null;
+  if (target && target.closest('input, textarea, select, [contenteditable=""], [contenteditable="true"], a[href^="http"], a[href^="ftp"]')) {
+    return true;
+  }
+  const selection = window.getSelection();
+  return !!selection && !selection.isCollapsed && selection.toString().trim() !== "";
+}
+
+/**
+ * A page's own context menu for one of its objects (a proxy, a rule, a
+ * shortcut), opened by the right-click `event` where it happened - or, from
+ * the keyboard (the menu key, Shift+F10), under `element`.
+ */
+export function contextMenu(event, items, element) {
+  event.preventDefault();
+  event.stopPropagation();
+  const fromKeyboard = event.type === "keydown" || (event.clientX === 0 && event.clientY === 0);
+  const box = (element || event.currentTarget || document.body).getBoundingClientRect();
+  const x = fromKeyboard ? box.left + 8 : event.clientX;
+  const y = fromKeyboard ? box.bottom : event.clientY;
+  return showMenu(
+    items,
+    (node) => {
+      const left = Math.max(8, Math.min(x, window.innerWidth - node.offsetWidth - 8));
+      let top = y;
+      if (top + node.offsetHeight > window.innerHeight - 8) top = Math.max(8, y - node.offsetHeight);
+      node.style.left = `${left}px`;
+      node.style.top = `${top}px`;
+    },
+    null,
+    fromKeyboard
+  );
+}
+
+/**
+ * Opens `items()` as the context menu of `node`: on a right-click (unless
+ * the engine's own menu is wanted there, see `wantsNativeMenu`) and from
+ * the keyboard. `always` takes the right-click even over a link (a
+ * shortcut tile that is one).
+ */
+export function withContextMenu(node, items, always) {
+  node.addEventListener("contextmenu", (event) => {
+    if (!always && wantsNativeMenu(event)) return;
+    contextMenu(event, items(), node);
+  });
+  node.addEventListener("keydown", (event) => {
+    if (event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) return;
+    // A text field keeps its own menu (cut, copy, paste).
+    if (event.target instanceof Element && event.target.closest('input:not([type="checkbox"]), textarea, select, [contenteditable]')) return;
+    contextMenu(event, items(), node);
+  });
+  return node;
 }
 
 /** An icon button that opens `popupMenu` with what `items()` returns. */

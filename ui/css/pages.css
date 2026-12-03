@@ -793,9 +793,45 @@ table.table {
   background: var(--bg-3);
 }
 .page-menu-item .icon {
+  flex: none;
   color: var(--text-2);
 }
+.page-menu-item span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.page-menu-item:disabled {
+  opacity: 0.45;
+}
+.page-menu-item:disabled:hover {
+  background: transparent;
+}
+.page-menu-item.danger,
+.page-menu-item.danger .icon {
+  color: var(--danger);
+}
+.page-menu-sep {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--line);
+}
 
+.page-toast .toast-action {
+  margin-left: 6px;
+  padding: 2px 6px;
+  border: 0;
+  border-radius: var(--radius-s);
+  background: transparent;
+  color: var(--accent);
+  font-weight: 600;
+  cursor: pointer;
+}
+.page-toast .toast-action:hover,
+.page-toast .toast-action:focus-visible {
+  outline: none;
+  background: var(--accent-soft);
+}
 .page-toast.danger .icon {
   color: var(--danger);
 }

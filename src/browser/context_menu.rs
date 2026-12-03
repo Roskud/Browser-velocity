@@ -53,6 +53,10 @@ pub struct MenuConfig {
     /// default route, so the link would leave the proxy the tab is tied to
     /// - quietly, by a click on something that sounds *more* private.
     pub private_window: bool,
+    /// Whether "open link in new window" is offered. Not from a tab bound
+    /// to a proxy either, for the same reason: a new window starts on the
+    /// default route. (From a private window it opens a private one.)
+    pub new_window: bool,
 }
 
 /// One entry to add to the menu. An entry with children is a submenu.
@@ -134,18 +138,22 @@ fn entry(label: impl Into<String>, action: ContextAction) -> MenuEntry {
 pub fn entries(target: &ContextTarget, config: &MenuConfig) -> Vec<MenuEntry> {
     let mut out = Vec::new();
     if let Some(url) = target.link_url.as_deref().filter(|url| is_web_url(url)) {
-        out.push(entry(
-            label_key::NEW_TAB,
-            ContextAction::OpenInNewTab(url.into()),
-        ));
+        // In the order people know from other browsers' menus (and asked
+        // for): here, in a new tab, in a new window, in a private one.
         out.push(entry(
             label_key::OPEN_LINK,
             ContextAction::OpenLink(url.into()),
         ));
         out.push(entry(
-            label_key::NEW_WINDOW,
-            ContextAction::OpenInNewWindow(url.into()),
+            label_key::NEW_TAB,
+            ContextAction::OpenInNewTab(url.into()),
         ));
+        if config.new_window {
+            out.push(entry(
+                label_key::NEW_WINDOW,
+                ContextAction::OpenInNewWindow(url.into()),
+            ));
+        }
         if config.private_window {
             out.push(entry(
                 label_key::PRIVATE_WINDOW,
@@ -285,6 +293,9 @@ const HIDDEN_ENGINE_ITEMS: &[&str] = &[
     "other",
 ];
 
+/// The engine's "Copy link address" (by its stable name).
+const COPY_LINK_ENGINE_ITEM: &str = "copyLinkLocation";
+
 /// Should an entry of the engine's menu (by its stable name) be shown?
 pub fn keep_engine_item(name: &str) -> bool {
     !HIDDEN_ENGINE_ITEMS.contains(&name)
@@ -364,7 +375,17 @@ pub fn build(target: &ContextTarget, config: &MenuConfig, engine: &[ContextMenuI
         });
         menu.actions.push(action);
     };
-    for entry in entries(target, config) {
+    // "Copy link text" goes right under the engine's own "Copy link
+    // address", where it is looked for; without that entry, with the
+    // browser's other entries.
+    let (copy_texts, own_entries): (Vec<MenuEntry>, Vec<MenuEntry>) = entries(target, config)
+        .into_iter()
+        .partition(|entry| matches!(entry.action, Some(ContextAction::CopyText(_))));
+    let mut copy_texts = Some(copy_texts);
+    let engine_copies_links = engine.iter().any(|item| {
+        item.name == COPY_LINK_ENGINE_ITEM && item.kind == "command" && keep_engine_item(&item.name)
+    });
+    for entry in own_entries {
         match entry.action {
             Some(action) => add_action(&mut menu, entry.label, entry.label_params, action),
             None => {
@@ -375,6 +396,13 @@ pub fn build(target: &ContextTarget, config: &MenuConfig, engine: &[ContextMenuI
                         add_action(&mut menu, child.label, child.label_params, action);
                     }
                 }
+            }
+        }
+    }
+    if !engine_copies_links {
+        for entry in copy_texts.take().unwrap_or_default() {
+            if let Some(action) = entry.action {
+                add_action(&mut menu, entry.label, entry.label_params, action);
             }
         }
     }
@@ -400,6 +428,13 @@ pub fn build(target: &ContextTarget, config: &MenuConfig, engine: &[ContextMenuI
                     custom: None,
                     copy_text: None,
                 });
+                if item.name == COPY_LINK_ENGINE_ITEM {
+                    for entry in copy_texts.take().unwrap_or_default() {
+                        if let Some(action) = entry.action {
+                            add_action(&mut menu, entry.label, entry.label_params, action);
+                        }
+                    }
+                }
             }
             // Submenus and hidden entries are left out.
             _ => {}
@@ -458,8 +493,8 @@ mod tests {
         assert_eq!(
             shape,
             [
-                label_key::NEW_TAB.to_string(),
                 label_key::OPEN_LINK.to_string(),
+                label_key::NEW_TAB.to_string(),
                 label_key::NEW_WINDOW.to_string(),
                 label_key::PRIVATE_WINDOW.to_string(),
                 format!("[{}]", label_key::THROUGH_PROXY),
@@ -536,6 +571,7 @@ mod tests {
             search_engine: "DuckDuckGo".into(),
             proxies: vec![(7, "Frankfurt 1".into()), (8, "Amsterdam".into())],
             private_window: true,
+            new_window: true,
         }
     }
 
@@ -551,22 +587,77 @@ mod tests {
             .any(|entry| matches!(entry.action, Some(ContextAction::OpenInPrivateWindow(_)))));
         // A private window uses the default route; the link would leave the
         // proxy this tab is tied to.
+        // A new window too: it starts on the default route as well.
         let bound = entries(
             &target,
             &MenuConfig {
                 private_window: false,
+                new_window: false,
                 ..config()
             },
         );
-        assert!(!bound
-            .iter()
-            .any(|entry| matches!(entry.action, Some(ContextAction::OpenInPrivateWindow(_)))));
-        // Everything else stays.
-        assert_eq!(bound.len(), ordinary.len() - 1);
+        assert!(!bound.iter().any(|entry| matches!(
+            entry.action,
+            Some(ContextAction::OpenInPrivateWindow(_) | ContextAction::OpenInNewWindow(_))
+        )));
+        // Everything else stays: here, in a new tab (of the same context),
+        // through a proxy.
+        assert_eq!(bound.len(), ordinary.len() - 2);
+        assert!(matches!(bound[0].action, Some(ContextAction::OpenLink(_))));
         assert!(matches!(
-            bound[0].action,
+            bound[1].action,
             Some(ContextAction::OpenInNewTab(_))
         ));
+    }
+
+    #[test]
+    fn the_link_text_is_copied_from_beside_the_link_address() {
+        let target = ContextTarget {
+            link_url: Some("https://example.com/".into()),
+            link_text: Some("Example".into()),
+            ..ContextTarget::default()
+        };
+        let engine = [
+            engine_item("saveLinkAs", "Save link as", 2, "command"),
+            engine_item("copyLinkLocation", "Copy link address", 3, "command"),
+            engine_item("", "", 0, "separator"),
+            engine_item("inspectElement", "Inspect", 5, "command"),
+        ];
+        let mut config = config();
+        config.proxies.clear();
+        let labels: Vec<String> = build(&target, &config, &engine)
+            .rows
+            .iter()
+            .map(|row| row.label.clone())
+            .collect();
+        let address = labels
+            .iter()
+            .position(|l| l == "Copy link address")
+            .unwrap();
+        assert_eq!(labels[address + 1], label_key::COPY_LINK_TEXT);
+        let menu = build(&target, &config, &engine);
+        let row = &menu.rows[address + 1];
+        assert_eq!(row.copy_text.as_deref(), Some("Example"));
+        assert_eq!(
+            menu.actions[row.custom.unwrap()],
+            ContextAction::CopyText("Example".into())
+        );
+        // An engine without "copy link address": with the browser's own.
+        let alone = build(&target, &config, &engine[3..]);
+        let labels: Vec<&str> = alone.rows.iter().map(|r| r.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            [
+                label_key::OPEN_LINK,
+                label_key::NEW_TAB,
+                label_key::NEW_WINDOW,
+                label_key::PRIVATE_WINDOW,
+                label_key::COPY_LINK_TEXT,
+                // (a separator has no label)
+                "",
+                "Inspect",
+            ]
+        );
     }
 
     fn labels_of(entries: &[MenuEntry]) -> Vec<&str> {
@@ -589,8 +680,8 @@ mod tests {
         assert_eq!(
             labels_of(&menu),
             [
-                label_key::NEW_TAB,
                 label_key::OPEN_LINK,
+                label_key::NEW_TAB,
                 label_key::NEW_WINDOW,
                 label_key::PRIVATE_WINDOW,
                 label_key::THROUGH_PROXY,
@@ -599,13 +690,13 @@ mod tests {
         );
         assert_eq!(
             menu[0].action,
-            Some(ContextAction::OpenInNewTab(
-                "https://example.com/a?b=1".into()
-            ))
+            Some(ContextAction::OpenLink("https://example.com/a?b=1".into()))
         );
         assert_eq!(
             menu[1].action,
-            Some(ContextAction::OpenLink("https://example.com/a?b=1".into()))
+            Some(ContextAction::OpenInNewTab(
+                "https://example.com/a?b=1".into()
+            ))
         );
         assert_eq!(
             menu[2].action,
