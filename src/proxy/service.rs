@@ -1047,7 +1047,25 @@ impl ProxyService {
         timeout: Duration,
         done: impl FnOnce(Result<Vec<u8>, super::download::DownloadError>) + Send + 'static,
     ) {
-        self.download_with(
+        self.download_in(DEFAULT_CONTEXT, address, agent, limit, timeout, done);
+    }
+
+    /// [`download`](Self::download) on behalf of a tab of the network
+    /// context `context`, with what the tab itself holds (the text of its
+    /// page, for the translator): every host on the way is reached the way
+    /// that tab reaches it. For a tab bound to a proxy that is through that
+    /// proxy or not at all - never the default route, and never directly.
+    pub fn download_in(
+        &mut self,
+        context: &str,
+        address: url::Url,
+        agent: &'static str,
+        limit: usize,
+        timeout: Duration,
+        done: impl FnOnce(Result<Vec<u8>, super::download::DownloadError>) + Send + 'static,
+    ) {
+        self.download_scoped(
+            Self::scope_of(context),
             move |fetcher| async move { fetcher.get(&address, agent, limit, timeout).await },
             done,
         );
@@ -1071,6 +1089,21 @@ impl ProxyService {
         T: Send + 'static,
         E: From<super::download::DownloadError> + Send + 'static,
     {
+        self.download_scoped(Scope::Default, job, done);
+    }
+
+    /// [`download_with`](Self::download_with), every host on the way reached
+    /// as connections of `scope` reach it.
+    fn download_scoped<T, E, F>(
+        &mut self,
+        scope: Scope,
+        job: impl FnOnce(super::download::Fetcher) -> F,
+        done: impl FnOnce(Result<T, E>) + Send + 'static,
+    ) where
+        F: std::future::Future<Output = Result<T, E>> + Send + 'static,
+        T: Send + 'static,
+        E: From<super::download::DownloadError> + Send + 'static,
+    {
         use super::download::{DownloadError, Fetcher};
         let Some(handle) = self.runtime_handle() else {
             return done(Err(DownloadError::Blocked(
@@ -1082,7 +1115,7 @@ impl ProxyService {
         let fetcher = Fetcher::new(
             move |host: &str| {
                 let host = rules::normalize_destination(host);
-                match shared.router.peek(Scope::Default, &host) {
+                match shared.router.peek(scope, &host) {
                     Decision::Direct { .. } => Ok(None),
                     Decision::Proxy { upstream, .. } => Ok(Some(upstream)),
                     Decision::Block { why } => Err(why.message().to_string()),
@@ -1801,6 +1834,70 @@ mod tests {
         assert_eq!(rx.recv_timeout(wait).unwrap().unwrap(), b"the file");
         assert_eq!(first.requests()[0].path, "/where");
         assert_eq!(second.requests()[0].path, "/second");
+    }
+
+    /// What a tab bound to a proxy holds - the text of its page, sent to the
+    /// translator - goes out through that proxy, also when every other tab
+    /// connects directly; and not at all when that proxy cannot be used.
+    #[test]
+    fn a_download_for_a_tab_bound_to_a_proxy_takes_that_proxy_or_nothing() {
+        let servers = tokio::runtime::Runtime::new().unwrap();
+        let (origin, roots) = servers.block_on(HttpOrigin::start_tls(
+            OriginBehavior::text("translated"),
+            "localhost",
+        ));
+        let proxy = servers.block_on(MockProxy::http(ProxyBehavior {
+            map_all_to: Some(origin.port()),
+            ..ProxyBehavior::default()
+        }));
+        let mut fx = fixture();
+        fx.service = ProxyService::with_tls(TlsSettings::with_roots(roots).unwrap());
+        let id = fx.add_proxy(ProxyKind::Http, proxy.port(), None);
+        // The default route is direct: the proxy exists only for its tab.
+        assert_eq!(fx.settings.proxy_mode, ProxyMode::Direct);
+        fx.start();
+        let wait = Duration::from_secs(10);
+        let fetch = |service: &mut ProxyService, context: &str| {
+            let (tx, rx) = std_mpsc::channel();
+            let address =
+                url::Url::parse(&format!("https://localhost:{}/t", origin.port())).unwrap();
+            service.download_in(context, address, "T", 64, wait, move |result| {
+                let _ = tx.send(result);
+            });
+            rx.recv_timeout(wait).unwrap()
+        };
+
+        assert_eq!(
+            fetch(&mut fx.service, &format!("proxy:{id}")).unwrap(),
+            b"translated"
+        );
+        let through_proxy = proxy.requests();
+        assert_eq!(through_proxy.len(), 1, "{through_proxy:?}");
+        assert_eq!(
+            through_proxy[0].target,
+            format!("localhost:{}", origin.port())
+        );
+
+        // An ordinary tab's fetch takes the default route: direct.
+        assert_eq!(
+            fetch(&mut fx.service, DEFAULT_CONTEXT).unwrap(),
+            b"translated"
+        );
+        assert_eq!(
+            proxy.requests().len(),
+            1,
+            "the default route went through the proxy"
+        );
+        assert_eq!(origin.requests().len(), 2);
+
+        // A proxy that is gone takes its tab's fetches with it.
+        let gone = fetch(&mut fx.service, "proxy:999");
+        assert!(
+            matches!(gone, Err(super::super::download::DownloadError::Blocked(_))),
+            "{gone:?}"
+        );
+        assert_eq!(origin.requests().len(), 2, "nothing reached the site");
+        assert_eq!(proxy.requests().len(), 1);
     }
 
     #[test]

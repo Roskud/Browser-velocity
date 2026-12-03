@@ -1997,7 +1997,14 @@ impl BrowserWindow {
         let window = self.id();
         let events = core.events.clone();
         let job = job.clone();
-        core.proxy.download(
+        // The page's own text goes out by the tab's own route: a tab bound
+        // to a proxy sends it through that proxy, never by the default one.
+        let context = self
+            .strip
+            .get(id)
+            .map_or_else(|| DEFAULT_CONTEXT.to_string(), |tab| tab.context.clone());
+        core.proxy.download_in(
+            &context,
             address,
             "Velocity-Browser",
             TRANSLATE_MAX_ANSWER_BYTES,
