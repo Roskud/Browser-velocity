@@ -149,6 +149,34 @@ async function set(key, value) {
   await reload();
 }
 
+/**
+ * Every customization of Settings - Appearance - Customization and Look,
+ * as a new profile has it. Theme, accent and density are not part of it.
+ */
+const LOOK_DEFAULTS = {
+  ui_animations: true,
+  tab_animations: true,
+  popup_animations: true,
+  page_animations: true,
+  floating_tabs: true,
+  translucent_surfaces: true,
+  ui_font_size: "medium",
+  corner_style: "rounded",
+  tinted_chrome: false,
+  tab_close_buttons: "hover",
+  menu_icons: true,
+  thin_scrollbars: true,
+  newtab_background: "glow",
+};
+
+/** Puts the look back as it was, saving only what differs. */
+async function resetLook() {
+  for (const [key, initial] of Object.entries(LOOK_DEFAULTS)) {
+    if (key in data.values && data.values[key] !== initial) await save(key, initial);
+  }
+  await reload();
+}
+
 const value = (key) => data.values[key];
 const bool = (key) => toggle(value(key), (checked) => set(key, checked));
 const choice = (key, options) => select(options, value(key), (chosen) => set(key, chosen));
@@ -2041,6 +2069,57 @@ const views = {
         ),
         row(t("set.floating_tabs"), t("set.floating_tabs.desc"), bool("floating_tabs")),
         row(t("set.translucent_surfaces"), t("set.translucent_surfaces.desc"), bool("translucent_surfaces"))
+      )
+    ),
+    // The look itself, piece by piece; each choice shows at once everywhere.
+    section(
+      t("set.look"),
+      h(
+        "div.group",
+        row(
+          t("set.ui_font_size"),
+          t("set.ui_font_size.desc"),
+          segmented(
+            ["small", "medium", "large"].map((size) => [size, t(`set.ui_font_size.${size}`)]),
+            value("ui_font_size"),
+            (size) => set("ui_font_size", size)
+          )
+        ),
+        row(
+          t("set.corner_style"),
+          t("set.corner_style.desc"),
+          segmented(
+            ["square", "rounded", "round"].map((style) => [style, t(`set.corner_style.${style}`)]),
+            value("corner_style"),
+            (style) => set("corner_style", style)
+          )
+        ),
+        row(t("set.tinted_chrome"), t("set.tinted_chrome.desc"), bool("tinted_chrome")),
+        row(
+          t("set.tab_close_buttons"),
+          t("set.tab_close_buttons.desc"),
+          segmented(
+            ["hover", "always"].map((mode) => [mode, t(`set.tab_close_buttons.${mode}`)]),
+            value("tab_close_buttons"),
+            (mode) => set("tab_close_buttons", mode)
+          )
+        ),
+        row(t("set.menu_icons"), t("set.menu_icons.desc"), bool("menu_icons")),
+        row(t("set.thin_scrollbars"), t("set.thin_scrollbars.desc"), bool("thin_scrollbars")),
+        row(
+          t("set.newtab_background"),
+          t("set.newtab_background.desc"),
+          segmented(
+            ["plain", "glow", "aurora"].map((kind) => [kind, t(`set.newtab_background.${kind}`)]),
+            value("newtab_background"),
+            (kind) => set("newtab_background", kind)
+          )
+        ),
+        row(
+          t("set.look_reset"),
+          t("set.look_reset.desc"),
+          h("button.btn", { attrs: { "data-action": "look-reset" }, text: t("set.look_reset.button"), onclick: resetLook })
+        )
       )
     ),
     // What the toolbar shows, together, as in Edge.

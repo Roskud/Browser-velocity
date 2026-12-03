@@ -77,7 +77,7 @@ function menuItem(spec) {
   const button = h(
     "button.menu-item",
     // `name`: what the row does, for a menu drawn anew to find it again.
-    { class: spec.danger ? "danger" : "", disabled: !!spec.disabled, attrs: { "data-action": spec.name || null } },
+    { class: [spec.danger ? "danger" : "", spec.checked !== undefined ? "checkable" : ""].filter(Boolean).join(" "), disabled: !!spec.disabled, attrs: { "data-action": spec.name || null } },
     // Rows without an icon of their own keep the column empty.
     spec.checked !== undefined
       ? spec.checked

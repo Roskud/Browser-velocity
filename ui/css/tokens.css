@@ -59,11 +59,14 @@
   --danger-soft: rgba(255, 93, 122, 0.14);
   --danger-solid: #e5334f;
 
-  --radius-xs: 5px;
-  --radius-s: 8px;
-  --radius-m: 10px;
-  --radius-l: 14px;
-  --radius-xl: 20px;
+  /* Corner roundness (Settings - Appearance - Customization): every radius
+   * of the interface is a multiple of this. */
+  --round: 1;
+  --radius-xs: calc(5px * var(--round));
+  --radius-s: calc(8px * var(--round));
+  --radius-m: calc(10px * var(--round));
+  --radius-l: calc(14px * var(--round));
+  --radius-xl: calc(20px * var(--round));
 
   --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.35);
   --shadow-2: 0 8px 28px rgba(0, 0, 0, 0.45);
@@ -72,6 +75,8 @@
     "Helvetica Neue", "Noto Sans", sans-serif;
   --font-mono: "Cascadia Mono", Consolas, "DejaVu Sans Mono", monospace;
   --font-size: 13px;
+  /* Added to the sizes set in pixels elsewhere (headings, badges). */
+  --font-delta: 0px;
   --font-size-s: 12px;
   --font-size-xs: 11px;
   --font-size-l: 15px;
@@ -192,6 +197,30 @@
 :root[data-theme="light"][data-accent="rose"] {
   --accent-soft: rgba(236, 63, 115, 0.14);
   --accent-softer: rgba(236, 63, 115, 0.07);
+}
+
+:root[data-corners="square"] {
+  --round: 0.4;
+}
+:root[data-corners="round"] {
+  --round: 1.6;
+}
+
+/* Text size of the interface (Settings - Appearance - Customization). The
+ * bars keep their heights (src/browser/layout.rs); only the text changes. */
+:root[data-font-size="small"] {
+  --font-size: 12px;
+  --font-size-s: 11px;
+  --font-size-xs: 10px;
+  --font-size-l: 14px;
+  --font-delta: -1px;
+}
+:root[data-font-size="large"] {
+  --font-size: 14px;
+  --font-size-s: 13px;
+  --font-size-xs: 12px;
+  --font-size-l: 16px;
+  --font-delta: 1px;
 }
 
 :root[data-density="compact"] {

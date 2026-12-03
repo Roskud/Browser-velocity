@@ -32,7 +32,7 @@ body.page-newtab {
   justify-content: center;
   width: 44px;
   height: 44px;
-  border-radius: 14px;
+  border-radius: calc(14px * var(--round));
   background: var(--accent-gradient);
   color: #fff;
 }
@@ -44,7 +44,7 @@ body.page-newtab {
 }
 .nt-word {
   color: var(--text-1);
-  font-size: 34px;
+  font-size: calc(34px + var(--font-delta));
   font-weight: 650;
   letter-spacing: -0.02em;
 }
@@ -59,7 +59,7 @@ body.page-newtab {
   height: 50px;
   padding: 0 18px;
   border: 1px solid var(--line-strong);
-  border-radius: 25px;
+  border-radius: calc(25px * var(--round));
   background: var(--bg-1);
   box-shadow: var(--shadow-1);
   transition: border-color var(--fast) var(--ease), box-shadow var(--fast) var(--ease);
@@ -80,7 +80,7 @@ body.page-newtab {
   border: 0;
   background: transparent;
   color: var(--text-1);
-  font-size: 15px;
+  font-size: calc(15px + var(--font-delta));
   user-select: text;
 }
 .nt-input:focus-visible {
@@ -110,7 +110,7 @@ body.page-newtab {
   height: 38px;
   padding: 0 12px;
   border: 0;
-  border-radius: 9px;
+  border-radius: calc(9px * var(--round));
   background: transparent;
   color: var(--text-1);
   text-align: left;
@@ -189,19 +189,19 @@ html[data-animations="on"][data-page-motion="on"] .nt-site:hover {
   justify-content: center;
   width: 46px;
   height: 46px;
-  border-radius: 14px;
+  border-radius: calc(14px * var(--round));
   background: var(--bg-2);
   border: 1px solid var(--line);
 }
 .nt-site-icon .favicon {
   width: 24px;
   height: 24px;
-  border-radius: 6px;
+  border-radius: calc(6px * var(--round));
 }
 .nt-site-icon .favicon.letter {
   background: transparent;
   color: var(--accent);
-  font-size: 18px;
+  font-size: calc(18px + var(--font-delta));
 }
 .nt-site-label {
   max-width: 100%;
@@ -270,4 +270,55 @@ html[data-animations="on"][data-page-motion="on"] .nt-site:hover {
   .nt-sites {
     max-width: calc(2 * 132px + 12px);
   }
+}
+
+/* ---- Backdrop (Settings - Appearance - Customization) --------------------
+ * "glow": a soft light of the accent colour behind the logo and search box.
+ * "aurora": the same light, larger, slowly drifting; still when animations
+ * are off or the system asks for reduced motion. "plain": none. */
+.page-newtab .nt {
+  position: relative;
+  isolation: isolate;
+}
+:root[data-nt-background="glow"] .page-newtab .nt::before,
+:root[data-nt-background="aurora"] .page-newtab .nt::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background:
+    radial-gradient(ellipse 520px 300px at 50% 18%, color-mix(in srgb, var(--accent-a) 20%, transparent), transparent 70%),
+    radial-gradient(ellipse 420px 260px at 62% 30%, color-mix(in srgb, var(--accent-b) 14%, transparent), transparent 70%);
+}
+:root[data-theme="light"][data-nt-background="glow"] .page-newtab .nt::before {
+  opacity: 0.7;
+}
+:root[data-nt-background="aurora"] .page-newtab .nt::before {
+  inset: -20%;
+  background:
+    radial-gradient(ellipse 34% 30% at 30% 30%, color-mix(in srgb, var(--accent-a) 26%, transparent), transparent 70%),
+    radial-gradient(ellipse 30% 34% at 70% 25%, color-mix(in srgb, var(--accent-b) 24%, transparent), transparent 70%),
+    radial-gradient(ellipse 40% 30% at 50% 75%, color-mix(in srgb, var(--accent) 14%, transparent), transparent 70%);
+  filter: blur(24px);
+  animation: nt-aurora 28s ease-in-out infinite alternate;
+}
+@keyframes nt-aurora {
+  0% {
+    transform: translate3d(0, 0, 0) rotate(0deg) scale(1);
+  }
+  50% {
+    transform: translate3d(4%, 3%, 0) rotate(8deg) scale(1.08);
+  }
+  100% {
+    transform: translate3d(-4%, 1%, 0) rotate(-6deg) scale(1.02);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  :root[data-nt-background="aurora"] .page-newtab .nt::before {
+    animation: none;
+  }
+}
+:root[data-animations="off"][data-nt-background="aurora"] .page-newtab .nt::before {
+  animation: none;
 }

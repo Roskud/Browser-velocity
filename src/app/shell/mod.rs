@@ -580,6 +580,13 @@ impl App {
                     | "tab_animations"
                     | "popup_animations"
                     | "page_animations"
+                    | "ui_font_size"
+                    | "corner_style"
+                    | "tinted_chrome"
+                    | "tab_close_buttons"
+                    | "thin_scrollbars"
+                    | "menu_icons"
+                    | "newtab_background"
             )
         });
         if keys.iter().any(|k| k == "language") {

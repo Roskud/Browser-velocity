@@ -1,0 +1,188 @@
+// The look the user customizes (Settings - Appearance - Look): text size,
+// corners, tinted chrome, tab close buttons, menu icons, scrollbars and the
+// new tab backdrop. Each is read from the document's address before the
+// first paint and follows `ui.config` afterwards.
+const { test, expect } = require("@playwright/test");
+const { installMockHost, collectErrors, defaults } = require("../mock-host");
+
+const dataset = (page) => page.evaluate(() => ({ ...document.documentElement.dataset }));
+const LOOK = "&font=large&corners=round&tint=1&tabclose=always&scroll=wide&menuicons=0&ntbg=aurora";
+
+test("defaults apply when the address says nothing, and unknown values fall back", async ({ page }) => {
+  await installMockHost(page, {});
+  await page.goto("/chrome.html?theme=dark&lang=en&font=huge&corners=blob&ntbg=video");
+  const data = await dataset(page);
+  expect([data.fontSize, data.corners, data.tint, data.tabClose, data.scrollbars, data.menuIcons, data.ntBackground]).toEqual([
+    "medium",
+    "rounded",
+    "off",
+    "hover",
+    "thin",
+    "on",
+    "glow",
+  ]);
+});
+
+test("the address applies the look before first paint, and ui.config changes it live", async ({ page }) => {
+  const errors = collectErrors(page);
+  await installMockHost(page, {});
+  await page.goto(`/chrome.html?theme=dark&lang=en&frame=custom&platform=windows${LOOK}`);
+  await page.locator(".tab").first().waitFor();
+  let data = await dataset(page);
+  expect([data.fontSize, data.corners, data.tint, data.tabClose, data.scrollbars, data.menuIcons, data.ntBackground]).toEqual([
+    "large",
+    "round",
+    "on",
+    "always",
+    "wide",
+    "off",
+    "aurora",
+  ]);
+  // The tokens follow: larger text, rounder corners.
+  const tokens = await page.evaluate(() => {
+    const style = getComputedStyle(document.documentElement);
+    return { font: style.getPropertyValue("--font-size").trim(), round: style.getPropertyValue("--round").trim() };
+  });
+  expect(tokens).toEqual({ font: "14px", round: "1.6" });
+
+  await page.evaluate(() =>
+    window.__mock.emit("ui.config", {
+      ui_font_size: "small",
+      corner_style: "square",
+      tinted_chrome: false,
+      tab_close_buttons: "hover",
+      thin_scrollbars: true,
+      menu_icons: true,
+      newtab_background: "plain",
+    })
+  );
+  data = await dataset(page);
+  expect([data.fontSize, data.corners, data.tint, data.tabClose, data.scrollbars, data.menuIcons, data.ntBackground]).toEqual([
+    "small",
+    "square",
+    "off",
+    "hover",
+    "thin",
+    "on",
+    "plain",
+  ]);
+  expect(errors).toEqual([]);
+});
+
+test("the tinted tab strip takes the accent colour", async ({ page }) => {
+  await installMockHost(page, {});
+  await page.goto("/chrome.html?theme=dark&accent=emerald&lang=en&frame=custom&platform=windows");
+  await page.locator(".tab").first().waitFor();
+  const strip = () => page.locator("#tabstrip").evaluate((el) => getComputedStyle(el).backgroundColor);
+  const plain = await strip();
+  await page.evaluate(() => window.__mock.emit("ui.config", { tinted_chrome: true }));
+  const tinted = await strip();
+  expect(tinted).not.toBe(plain);
+  // Green dominates the tint of an emerald accent.
+  const [r, g, b] = tinted.match(/[\d.]+/g).map(Number);
+  expect(g).toBeGreaterThan(r);
+  expect(g).toBeGreaterThan(b - 1);
+});
+
+test("every tab shows its close button when asked to", async ({ page }) => {
+  await installMockHost(page, {});
+  await page.goto("/chrome.html?theme=dark&lang=en&frame=custom&platform=windows");
+  await page.locator(".tab").first().waitFor();
+  const inactive = page.locator(".tab:not(.active) .tab-close").first();
+  await page.mouse.move(5, 300);
+  await expect.poll(() => inactive.evaluate((el) => getComputedStyle(el).opacity)).toBe("0");
+  await page.evaluate(() => window.__mock.emit("ui.config", { tab_close_buttons: "always" }));
+  await expect.poll(() => inactive.evaluate((el) => getComputedStyle(el).opacity)).toBe("1");
+});
+
+test("menus without icons keep the tick, at the row's end", async ({ page }) => {
+  await installMockHost(page, {});
+  await page.goto("/overlay.html?theme=dark&lang=en&menuicons=0");
+  await expect.poll(() => page.evaluate(() => window.__mock.count("overlay.ready"))).toBe(1);
+  await page.evaluate(() =>
+    window.__mock.emit("overlay.show", { kind: "main_menu", data: {}, generation: 7, max_width: 900, max_height: 600, anchor_width: 640 })
+  );
+  const newTab = page.locator(".menu-item", { hasText: "New tab" });
+  await expect(newTab).toBeVisible();
+  await expect(newTab.locator(".icon").first()).toBeHidden();
+  const label = await newTab.locator(".label").boundingBox();
+  const row = await newTab.boundingBox();
+  expect(label.x - row.x).toBeLessThan(16);
+  // A ticked row keeps its tick, after the label.
+  const ticked = page.locator(".menu-item.checkable", { has: page.locator(".check-mark") }).first();
+  if (await ticked.count()) {
+    const tick = await ticked.locator(".check-mark").boundingBox();
+    const text = await ticked.locator(".label").boundingBox();
+    expect(tick.x).toBeGreaterThan(text.x);
+  }
+});
+
+test("the new tab backdrop follows the setting", async ({ page }) => {
+  await installMockHost(page, {});
+  await page.goto("/pages/newtab.html?theme=dark&lang=en&ntbg=plain");
+  await page.locator(".nt").waitFor();
+  const backdrop = () => page.locator(".nt").evaluate((el) => getComputedStyle(el, "::before").backgroundImage);
+  expect(await backdrop()).toBe("none");
+  await page.evaluate(() => window.__mock.emit("ui.config", { newtab_background: "glow" }));
+  expect(await backdrop()).toContain("radial-gradient");
+});
+
+test.describe("aurora", () => {
+  test.use({ reducedMotion: "no-preference" });
+  test("drifts while animations are on, and stands still when they are off", async ({ page }) => {
+    await installMockHost(page, {});
+    await page.goto("/pages/newtab.html?theme=dark&lang=en&ntbg=aurora");
+    await page.locator(".nt").waitFor();
+    const animation = () => page.locator(".nt").evaluate((el) => getComputedStyle(el, "::before").animationName);
+    expect(await animation()).toBe("nt-aurora");
+    await page.evaluate(() => window.__mock.emit("ui.config", { ui_animations: false }));
+    expect(await animation()).toBe("none");
+  });
+});
+
+test.describe("settings", () => {
+  async function openSettings(page, values = {}) {
+    const base = defaults["settings.get"];
+    await installMockHost(page, {
+      "page.init": { ...defaults["page.init"], section: "appearance" },
+      "settings.set": { restart_required: false },
+      "settings.get": { ...base, values: { ...base.values, ...values } },
+    });
+    await page.goto("/pages/settings.html?theme=dark&lang=ru");
+    await page.locator("h2", { hasText: "Оформление" }).waitFor();
+  }
+  const sets = (page) =>
+    page.evaluate(() => window.__mock.calls.filter((c) => c.cmd === "settings.set").map((c) => [c.args.key, c.args.value]));
+
+  test("each choice of the look saves its setting", async ({ page }) => {
+    await openSettings(page);
+    const choose = (rowText, option) =>
+      page.locator(".row", { hasText: rowText }).locator('[role="radio"]', { hasText: option }).click();
+    await choose("Размер текста интерфейса", "Крупный");
+    await choose("Скругление углов", "Строгие");
+    await choose("Кнопка закрытия на вкладках", "На всех");
+    await choose("Фон новой вкладки", "Северное сияние");
+    await page.locator(".row", { hasText: "Цветная панель вкладок" }).locator(".switch").click();
+    await page.locator(".row", { hasText: "Значки в меню" }).locator(".switch").click();
+    await page.locator(".row", { hasText: "Тонкие полосы прокрутки" }).locator(".switch").click();
+    await expect.poll(() => sets(page)).toEqual([
+      ["ui_font_size", "large"],
+      ["corner_style", "square"],
+      ["tab_close_buttons", "always"],
+      ["newtab_background", "aurora"],
+      ["tinted_chrome", true],
+      ["menu_icons", false],
+      ["thin_scrollbars", false],
+    ]);
+  });
+
+  test("reset puts back only what differs", async ({ page }) => {
+    await openSettings(page, { ui_font_size: "large", tinted_chrome: true, floating_tabs: false, newtab_background: "glow" });
+    await page.locator('[data-action="look-reset"]').click();
+    await expect.poll(() => sets(page)).toEqual([
+      ["floating_tabs", true],
+      ["ui_font_size", "medium"],
+      ["tinted_chrome", false],
+    ]);
+  });
+});

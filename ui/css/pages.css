@@ -27,7 +27,7 @@ body.page {
   align-items: flex-start;
   gap: 10px;
   padding: 0 10px 16px;
-  font-size: 17px;
+  font-size: calc(17px + var(--font-delta));
   font-weight: 650;
   letter-spacing: -0.01em;
 }
@@ -100,7 +100,7 @@ body.page {
 .page-header h1 {
   flex: 1 1 auto;
   min-width: 0;
-  font-size: 22px;
+  font-size: calc(22px + var(--font-delta));
   font-weight: 650;
   letter-spacing: -0.015em;
   white-space: nowrap;
@@ -319,7 +319,7 @@ body.page {
   padding: 0 12px;
   white-space: nowrap;
   border: 0;
-  border-radius: 6px;
+  border-radius: calc(6px * var(--round));
   background: transparent;
   color: var(--text-2);
   font-size: var(--font-size-s);
@@ -555,7 +555,7 @@ table.table {
 }
 .tile .tile-value {
   margin-top: 6px;
-  font-size: 24px;
+  font-size: calc(24px + var(--font-delta));
   font-weight: 650;
   letter-spacing: -0.02em;
   font-variant-numeric: tabular-nums;
@@ -576,14 +576,14 @@ table.table {
 /* Horizontal bar (timeline / share charts) */
 .bar {
   height: 8px;
-  border-radius: 8px;
+  border-radius: calc(8px * var(--round));
   background: var(--bg-4);
   overflow: hidden;
 }
 .bar > span {
   display: block;
   height: 100%;
-  border-radius: 8px;
+  border-radius: calc(8px * var(--round));
   background: var(--accent-gradient);
 }
 /* Progress of unknown size: a moving stripe, not an empty track. */
@@ -631,7 +631,7 @@ table.table {
   align-items: center;
   gap: 10px;
   padding: 18px 20px 6px;
-  font-size: 16px;
+  font-size: calc(16px + var(--font-delta));
   font-weight: 650;
 }
 .dialog-body {

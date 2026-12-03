@@ -61,7 +61,8 @@ textarea {
   outline-offset: 1px;
 }
 
-/* Scrollbars */
+/* Scrollbars. Thin by default (Settings - Appearance - Customization): a
+   slim thumb that widens under the pointer; "wide" keeps the classic one. */
 ::-webkit-scrollbar {
   width: 10px;
   height: 10px;
@@ -80,6 +81,24 @@ textarea {
   border: 2px solid transparent;
   background-clip: content-box;
 }
+:root[data-scrollbars="thin"] ::-webkit-scrollbar {
+  width: 9px;
+  height: 9px;
+}
+:root[data-scrollbars="thin"] ::-webkit-scrollbar-thumb {
+  border: 3px solid transparent;
+  background: color-mix(in srgb, var(--text-3) 55%, transparent);
+  background-clip: content-box;
+}
+:root[data-scrollbars="thin"] ::-webkit-scrollbar-thumb:hover,
+:root[data-scrollbars="thin"] ::-webkit-scrollbar-thumb:active {
+  border-width: 2px;
+  background: var(--text-3);
+  background-clip: content-box;
+}
+:root[data-scrollbars="thin"] ::-webkit-scrollbar-corner {
+  background: transparent;
+}
 
 .hidden,
 [hidden] {
@@ -96,7 +115,7 @@ textarea {
 .mono {
   font-family: var(--font-mono);
   font-variant-ligatures: none;
-  font-size: 12px;
+  font-size: calc(12px + var(--font-delta));
 }
 
 .muted {
@@ -215,7 +234,7 @@ textarea {
   height: 26px;
   padding: 0 10px;
   font-size: var(--font-size-s);
-  border-radius: 7px;
+  border-radius: calc(7px * var(--round));
 }
 
 /* Inputs */
@@ -291,7 +310,7 @@ textarea {
 .switch .track {
   position: absolute;
   inset: 0;
-  border-radius: 20px;
+  border-radius: calc(20px * var(--round));
   background: var(--bg-4);
   transition: background var(--medium) var(--ease);
   pointer-events: none;
@@ -353,7 +372,7 @@ textarea {
   gap: 5px;
   height: 20px;
   padding: 0 7px;
-  border-radius: 6px;
+  border-radius: calc(6px * var(--round));
   background: var(--bg-3);
   color: var(--text-2);
   font-size: var(--font-size-xs);
@@ -423,7 +442,7 @@ kbd {
   min-width: 18px;
   padding: 1px 5px;
   border: 1px solid var(--line-strong);
-  border-radius: 5px;
+  border-radius: calc(5px * var(--round));
   background: var(--bg-2);
   color: var(--text-2);
   font-family: var(--font-ui);
