@@ -550,8 +550,13 @@ pub struct HttpOrigin {
     port: u16,
     requests: Arc<Mutex<Vec<OriginRequest>>>,
     behavior: Arc<Mutex<OriginBehavior>>,
+    /// Bodies served instead of the behavior's to requests whose
+    /// `User-Agent` starts with the given text.
+    agents: AgentBodies,
     task: JoinHandle<()>,
 }
+
+type AgentBodies = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
 
 impl Drop for HttpOrigin {
     fn drop(&mut self) {
@@ -572,16 +577,26 @@ impl HttpOrigin {
         *self.behavior.lock().unwrap() = behavior;
     }
 
+    /// Answers requests whose `User-Agent` starts with `agent` with `body`
+    /// (as subscription panels answer the clients they recognise).
+    pub fn answer_agent(&self, agent: &str, body: &str) {
+        self.agents
+            .lock()
+            .unwrap()
+            .push((agent.to_string(), body.as_bytes().to_vec()));
+    }
+
     pub async fn start(behavior: OriginBehavior) -> HttpOrigin {
         let (listener, port) = listen().await;
         let requests = Arc::new(Mutex::new(Vec::new()));
         let behavior = Arc::new(Mutex::new(behavior));
-        let (seen, shared) = (requests.clone(), behavior.clone());
+        let agents: AgentBodies = Arc::new(Mutex::new(Vec::new()));
+        let (seen, shared, by_agent) = (requests.clone(), behavior.clone(), agents.clone());
         let task = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
-                let (seen, shared) = (seen.clone(), shared.clone());
+                let (seen, shared, by_agent) = (seen.clone(), shared.clone(), by_agent.clone());
                 tokio::spawn(async move {
-                    let _ = serve_origin(stream, seen, shared).await;
+                    let _ = serve_origin(stream, seen, shared, by_agent).await;
                 });
             }
         });
@@ -589,6 +604,7 @@ impl HttpOrigin {
             port,
             requests,
             behavior,
+            agents,
             task,
         }
     }
@@ -603,13 +619,19 @@ impl HttpOrigin {
         let (listener, port) = listen().await;
         let requests = Arc::new(Mutex::new(Vec::new()));
         let behavior = Arc::new(Mutex::new(behavior));
-        let (seen, shared) = (requests.clone(), behavior.clone());
+        let agents: AgentBodies = Arc::new(Mutex::new(Vec::new()));
+        let (seen, shared, by_agent) = (requests.clone(), behavior.clone(), agents.clone());
         let task = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
-                let (seen, shared, acceptor) = (seen.clone(), shared.clone(), acceptor.clone());
+                let (seen, shared, by_agent, acceptor) = (
+                    seen.clone(),
+                    shared.clone(),
+                    by_agent.clone(),
+                    acceptor.clone(),
+                );
                 tokio::spawn(async move {
                     if let Ok(stream) = acceptor.accept(stream).await {
-                        let _ = serve_origin(stream, seen, shared).await;
+                        let _ = serve_origin(stream, seen, shared, by_agent).await;
                     }
                 });
             }
@@ -619,6 +641,7 @@ impl HttpOrigin {
                 port,
                 requests,
                 behavior,
+                agents,
                 task,
             },
             roots,
@@ -630,6 +653,7 @@ async fn serve_origin<S>(
     mut stream: S,
     seen: Arc<Mutex<Vec<OriginRequest>>>,
     behavior: Arc<Mutex<OriginBehavior>>,
+    agents: AgentBodies,
 ) -> std::io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -661,8 +685,17 @@ where
                 })
                 .collect(),
         };
+        let agent = request.header("user-agent").unwrap_or("").to_string();
         seen.lock().unwrap().push(request);
-        let behavior = behavior.lock().unwrap().clone();
+        let mut behavior = behavior.lock().unwrap().clone();
+        if let Some((_, body)) = agents
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(prefix, _)| agent.starts_with(prefix.as_str()))
+        {
+            behavior.body = body.clone();
+        }
         if !behavior.delay.is_zero() {
             tokio::time::sleep(behavior.delay).await;
         }

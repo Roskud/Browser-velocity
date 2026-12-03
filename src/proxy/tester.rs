@@ -192,13 +192,25 @@ pub(super) enum FetchError {
 
 /// What a request says about itself and how much of an answer it takes.
 pub(super) struct Client<'a> {
-    /// The product name of the `User-Agent` header (the version is added).
+    /// The `User-Agent` header: a product name, to which the browser's
+    /// version is added, or - when it already holds a `/` - a complete
+    /// value sent as it is (the agents of VPN clients that subscription
+    /// panels recognise, such as `Happ/3.10.2`).
     pub(super) agent: &'a str,
     /// Largest answer read.
     pub(super) limit: usize,
     /// Further request headers, as name and value. A name may not hold a
     /// colon; neither a name nor a value may hold a control character.
     pub(super) extra: &'a [(&'a str, &'a str)],
+}
+
+/// The `User-Agent` value for `agent` (see [`Client::agent`]).
+fn user_agent(agent: &str) -> String {
+    if agent.contains('/') {
+        agent.to_string()
+    } else {
+        format!("{agent}/{}", crate::VERSION)
+    }
 }
 
 const CHECK: Client<'static> = Client {
@@ -259,11 +271,10 @@ pub(super) async fn fetch(
     let ready = timings.ready;
 
     let mut request = format!(
-        "GET {} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: {}/{}\r\n\
+        "GET {} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: {}\r\n\
          Accept: */*\r\nConnection: close\r\n",
         if forward { url.as_str() } else { origin_form },
-        client.agent,
-        crate::VERSION
+        user_agent(client.agent),
     )
     .into_bytes();
     for (name, value) in client.extra {

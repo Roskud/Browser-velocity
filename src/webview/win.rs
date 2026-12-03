@@ -947,7 +947,6 @@ fn read_stream(stream: &IStream, limit: usize) -> Option<Vec<u8>> {
 pub struct ContentExtras {
     downloads: Rc<RefCell<HashMap<u64, ICoreWebView2DownloadOperation>>>,
     permissions: Rc<RefCell<HashMap<u64, PendingPermission>>>,
-    external_requests: Rc<RefCell<HashMap<u64, PendingExternal>>>,
     menus: Rc<RefCell<HashMap<u64, PendingMenu>>>,
     pub(super) filters: Rc<RequestFilters>,
     /// The text of the engine's find session in progress, if one is.
@@ -956,11 +955,6 @@ pub struct ContentExtras {
 
 struct PendingPermission {
     args: ICoreWebView2PermissionRequestedEventArgs,
-    deferral: ICoreWebView2Deferral,
-}
-
-struct PendingExternal {
-    args: ICoreWebView2LaunchingExternalUriSchemeEventArgs,
     deferral: ICoreWebView2Deferral,
 }
 
@@ -1083,18 +1077,6 @@ impl ContentExtras {
             log_failure("permission deferral", pending.deferral.Complete());
         }
     }
-
-    /// Answers a pending external-protocol launch request.
-    pub fn resolve_external_protocol(&self, request: u64, allow: bool) {
-        let Some(pending) = self.external_requests.borrow_mut().remove(&request) else {
-            return;
-        };
-        // SAFETY: the args and deferral are kept alive by `pending`.
-        unsafe {
-            log_failure("external cancel", pending.args.SetCancel(!allow));
-            log_failure("external deferral", pending.deferral.Complete());
-        }
-    }
 }
 
 impl ContentExtras {
@@ -1121,10 +1103,6 @@ impl Drop for ContentExtras {
         let pending: Vec<u64> = self.permissions.borrow().keys().copied().collect();
         for request in pending {
             self.resolve_permission(request, Some(false));
-        }
-        let external: Vec<u64> = self.external_requests.borrow().keys().copied().collect();
-        for request in external {
-            self.resolve_external_protocol(request, false);
         }
         let menus: Vec<u64> = self.menus.borrow().keys().copied().collect();
         for request in menus {
@@ -1173,7 +1151,6 @@ pub fn attach_content(
     let extras = ContentExtras {
         downloads: Rc::new(RefCell::new(HashMap::new())),
         permissions: Rc::new(RefCell::new(HashMap::new())),
-        external_requests: Rc::new(RefCell::new(HashMap::new())),
         menus: Rc::new(RefCell::new(HashMap::new())),
         filters: Rc::new(RequestFilters::new(webview)),
         find_term: RefCell::new(None),
@@ -1220,7 +1197,7 @@ pub fn attach_content(
             settings.block_notification_requests,
         ),
     );
-    let external = attach_external(webview, sink.clone(), extras.external_requests.clone());
+    let external = attach_external(webview, sink.clone());
     external_shared.external_policy.set(external.is_ok());
     log_failure("external protocols", external);
     log_failure("new windows", attach_new_window(webview, sink.clone()));
@@ -2049,7 +2026,45 @@ fn clean_app_label(raw: &str) -> String {
         .to_string()
 }
 
+/// The name Windows itself gives the application registered for `scheme`
+/// ("Telegram Desktop"), as Edge shows it.
+fn friendly_protocol_app_name(scheme: &str) -> Option<String> {
+    use windows::Win32::UI::Shell::{
+        AssocQueryStringW, ASSOCF_IS_PROTOCOL, ASSOCF_NOTRUNCATE, ASSOCSTR_FRIENDLYAPPNAME,
+    };
+    let scheme_w = HSTRING::from(scheme);
+    let mut buf = [0u16; 260];
+    let mut len = buf.len() as u32;
+    // SAFETY: the buffer and its length describe valid memory for the call.
+    let result = unsafe {
+        AssocQueryStringW(
+            ASSOCF_IS_PROTOCOL | ASSOCF_NOTRUNCATE,
+            ASSOCSTR_FRIENDLYAPPNAME,
+            &scheme_w,
+            PCWSTR::null(),
+            Some(windows::core::PWSTR(buf.as_mut_ptr())),
+            &mut len,
+        )
+    };
+    if result.is_err() {
+        return None;
+    }
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let name = clean_app_label(&String::from_utf16_lossy(&buf[..end]));
+    // Generic hosts say nothing about the application behind them.
+    let generic = [
+        "rundll32",
+        "cmd",
+        "windows command processor",
+        "windows host process",
+    ];
+    (!name.is_empty() && !generic.iter().any(|g| name.eq_ignore_ascii_case(g))).then_some(name)
+}
+
 fn resolve_protocol_app_name(scheme: &str) -> String {
+    if let Some(name) = friendly_protocol_app_name(scheme) {
+        return name;
+    }
     if let Some(cmd) = read_hkcr_default_string(&format!("{scheme}\\shell\\open\\command")) {
         // Extract executable stem from `"C:\Path\App.exe" "%1"` or `App.exe %1`.
         let trimmed = cmd.trim();
@@ -2085,14 +2100,11 @@ fn resolve_protocol_app_name(scheme: &str) -> String {
     }
 }
 
-/// Applies the external-application policy. Launches that pass the policy are
-/// deferred until the browser's own confirmation infobar (or saved per-site
-/// decision) answers them; nothing is ever launched silently without consent.
-fn attach_external(
-    webview: &WebView,
-    sink: ViewSink,
-    pending: Rc<RefCell<HashMap<u64, PendingExternal>>>,
-) -> WinResult<()> {
+/// Applies the external-application policy. Every launch is cancelled in the
+/// engine; those that pass the policy are reported to the browser, which asks
+/// the user in its own bar (or follows a saved per-site decision) and starts
+/// the application itself. Nothing is ever launched without consent.
+fn attach_external(webview: &WebView, sink: ViewSink) -> WinResult<()> {
     let core18 = webview.webview().cast::<ICoreWebView2_18>()?;
     let mut token = 0i64;
     // SAFETY: registering an event handler on a live WebView.
@@ -2115,20 +2127,14 @@ fn attach_external(
                     .trim()
                     .to_ascii_lowercase();
                 let app_name = resolve_protocol_app_name(&scheme);
-                let deferral = args.GetDeferral()?;
-                static NEXT_EXTERNAL_REQUEST: std::sync::atomic::AtomicU64 =
-                    std::sync::atomic::AtomicU64::new(1);
-                let request =
-                    NEXT_EXTERNAL_REQUEST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                pending.borrow_mut().insert(
-                    request,
-                    PendingExternal {
-                        args: args.clone(),
-                        deferral,
-                    },
-                );
+                // The engine's own dialog is never shown: it would ask a
+                // second time after the browser's bar (WebView2 shows it for
+                // every launch that is not cancelled). The launch is cancelled
+                // here at once - so the navigation ends right away and the
+                // tab keeps its page - and the browser starts the application
+                // itself through the shell once the user agrees.
+                args.SetCancel(true)?;
                 sink.send(ViewEvent::ExternalProtocol {
-                    request,
                     url,
                     origin,
                     scheme,

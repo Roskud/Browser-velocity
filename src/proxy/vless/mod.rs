@@ -10,7 +10,8 @@
 //! * [`vision`] - the `xtls-rprx-vision` flow: padding of the first packets
 //!   and the switch to passing inner TLS records as they are.
 //!
-//! What is implemented is the TCP transport and the gRPC transport, with no
+//! What is implemented is the TCP, gRPC, XHTTP (stream-one), WebSocket and
+//! HTTPUpgrade transports, with no
 //! outer security, with TLS 1.3, or with REALITY, and the plain flow; Vision
 //! on TCP. Links that ask for anything else are refused when they are added,
 //! by name.
@@ -26,6 +27,7 @@ pub mod subscription;
 #[cfg(test)]
 pub(crate) mod testkit;
 pub mod vision;
+pub mod ws;
 pub mod xhttp;
 
 pub use conn::connect;

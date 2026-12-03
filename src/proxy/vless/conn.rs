@@ -50,7 +50,7 @@ use super::{
     outer::OuterIo,
     reality,
     vision::{Padder, Traffic, Unpadder, Via},
-    xhttp,
+    ws, xhttp,
 };
 use crate::proxy::upstream::{
     connect_tcp, BoxIo, ConnectError, ConnectOptions, FailureKind, Stage, Target, Timings,
@@ -184,6 +184,32 @@ pub async fn connect(
         ));
     }
 
+    if let Transport::Ws { path, host } | Transport::HttpUpgrade { path, host } = &config.transport
+    {
+        let mode = if matches!(config.transport, Transport::Ws { .. }) {
+            ws::Mode::Framed
+        } else {
+            ws::Mode::Raw
+        };
+        let host = host
+            .clone()
+            .unwrap_or_else(|| config.server_name().unwrap_or(&config.host).to_string());
+        let stream = match outer {
+            Some(layer) => {
+                let secured = OuterIo::new(socket, layer, inbound);
+                ws::connect(secured, &host, path, mode, request).await?
+            }
+            None => ws::connect(socket, &host, path, mode, request).await?,
+        };
+        return Ok((
+            stream,
+            Timings {
+                connect,
+                ready: started.elapsed(),
+            },
+        ));
+    }
+
     let (ours, theirs) = tokio::io::duplex(PIPE);
     let (read, write) = socket.into_split();
     let link = Arc::new(Link::new(outer, write, config.id));
@@ -220,7 +246,15 @@ fn prepare_outer(
             } else {
                 (*tls.config()).clone()
             };
-            settings.alpn_protocols = if alpn.is_empty() && config.transport != Transport::Tcp {
+            let upgrade = matches!(
+                config.transport,
+                Transport::Ws { .. } | Transport::HttpUpgrade { .. }
+            );
+            settings.alpn_protocols = if upgrade {
+                // The upgrade request is HTTP/1.1, whatever else the link
+                // lists (as Xray does).
+                vec![b"http/1.1".to_vec()]
+            } else if alpn.is_empty() && config.transport != Transport::Tcp {
                 // gRPC is HTTP/2: the server is asked for it.
                 vec![b"h2".to_vec()]
             } else {

@@ -30,6 +30,7 @@ pub mod router;
 pub mod rules;
 pub mod service;
 pub mod store;
+pub mod subformat;
 pub mod tester;
 #[doc(hidden)]
 pub mod testkit;

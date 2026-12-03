@@ -157,10 +157,17 @@ pub enum ViewEvent {
         kind: String,
         user_initiated: bool,
     },
-    /// A site asked to launch an external application via a custom URI scheme;
-    /// answered with `resolve_external_protocol`.
+    /// A top-level navigation to an external application protocol is about
+    /// to start. It never shows a document, and ends as an aborted
+    /// navigation; [`ViewEvent::ExternalProtocol`] follows if the system has
+    /// an application for the scheme.
+    ExternalStarting {
+        url: String,
+    },
+    /// A site asked to launch an external application via a custom URI
+    /// scheme. The engine's launch is already cancelled: the browser asks the
+    /// user and starts the application itself.
     ExternalProtocol {
-        request: u64,
         url: String,
         origin: String,
         scheme: String,

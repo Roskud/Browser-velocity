@@ -63,6 +63,16 @@ pub enum Transport {
         /// The requests carry no gRPC content type (`noGRPCHeader`).
         no_grpc_header: bool,
     },
+    /// WebSocket (Xray's `ws`): the stream in binary messages, after an
+    /// HTTP/1.1 upgrade request to `path`.
+    Ws {
+        path: String,
+        /// The `Host` of the upgrade request, if the link names one.
+        host: Option<String>,
+    },
+    /// Xray's `httpupgrade`: the same upgrade request, then the stream as
+    /// it is.
+    HttpUpgrade { path: String, host: Option<String> },
 }
 
 /// What protects the connection to the server.
@@ -147,6 +157,8 @@ impl VlessConfig {
             Transport::Tcp => security.to_string(),
             Transport::Grpc { .. } => format!("{security} + gRPC"),
             Transport::Xhttp { .. } => format!("{security} + XHTTP"),
+            Transport::Ws { .. } => format!("{security} + WebSocket"),
+            Transport::HttpUpgrade { .. } => format!("{security} + HTTPUpgrade"),
         };
         match self.flow {
             Flow::Plain => carried,
@@ -283,11 +295,13 @@ pub fn parse(link: &str, allow_insecure: bool) -> Result<VlessConfig, LinkError>
     }
     // Security checks the link asks for that are not implemented: carrying on
     // without them would give the user less protection than the link promises.
-    // (`fm` is a client-side fragmentation/noise hint, ignored safely like in Hysteria 2.)
     for (option, name) in [("pqv", "pqv"), ("pcs", "pcs"), ("ech", "ech")] {
         if params.get(option).is_some_and(|value| !value.is_empty()) {
             return Err(LinkError::UnsupportedOption(name));
         }
+    }
+    if let Some(mask) = params.get("fm") {
+        check_final_mask(mask)?;
     }
     let flow = match params.get("flow").unwrap_or("") {
         "" | "none" => Flow::Plain,
@@ -340,8 +354,15 @@ pub fn parse(link: &str, allow_insecure: bool) -> Result<VlessConfig, LinkError>
                 .and_then(decode_public_key)
                 .ok_or(LinkError::BadPublicKey)?;
             let short_id = decode_short_id(params.get("sid").unwrap_or(""))?;
+            // A REALITY link names the site it borrows; one that does not
+            // is read, as Xray reads it, as borrowing the server's own name.
+            let named = params
+                .get("sni")
+                .or_else(|| params.get("peer"))
+                .is_some_and(|name| !name.is_empty());
+            let by_host = !named && host.parse::<std::net::IpAddr>().is_err();
             Security::Reality {
-                server_name: server_name(true)?,
+                server_name: server_name(!by_host)?,
                 public_key,
                 short_id,
             }
@@ -352,6 +373,14 @@ pub fn parse(link: &str, allow_insecure: bool) -> Result<VlessConfig, LinkError>
         "" | "tcp" | "raw" => Transport::Tcp,
         "grpc" => grpc_transport(&params)?,
         "xhttp" | "splithttp" => xhttp_transport(&params, &security)?,
+        "ws" | "websocket" => {
+            let (path, host) = upgrade_target(&params)?;
+            Transport::Ws { path, host }
+        }
+        "httpupgrade" => {
+            let (path, host) = upgrade_target(&params)?;
+            Transport::HttpUpgrade { path, host }
+        }
         other => return Err(LinkError::UnsupportedTransport(shorten(other))),
     };
     if flow == Flow::Vision && security == Security::None {
@@ -477,6 +506,58 @@ fn grpc_transport(params: &Params) -> Result<Transport, LinkError> {
     })
 }
 
+/// The path and host of a WebSocket or HTTPUpgrade link.
+fn upgrade_target(params: &Params) -> Result<(String, Option<String>), LinkError> {
+    let path = params.get("path").unwrap_or("/").trim();
+    if path.len() > 512 || path.contains(['#', ' ', '\\', '\r', '\n']) {
+        return Err(LinkError::UnsupportedOption("path"));
+    }
+    let path = if path.starts_with('/') {
+        path.to_string()
+    } else {
+        format!("/{path}")
+    };
+    // Several hosts may be listed; the first is the one asked for.
+    let host = params
+        .get("host")
+        .and_then(|host| host.split(',').map(str::trim).find(|h| !h.is_empty()))
+        .map(str::to_string);
+    if let Some(host) = &host {
+        if host.len() > 255 || host.contains(['/', '?', '#', ' ', '\r', '\n']) {
+            return Err(LinkError::UnsupportedOption("host"));
+        }
+    }
+    Ok((path, host))
+}
+
+/// Xray's final masks (`fm`, a JSON object) that a client may leave out:
+/// they change only how this side's packets look on the way (splitting the
+/// TLS hello, noise before UDP data), and the server takes the connection
+/// without them. Leaving them out only loses that disguise.
+const CLIENT_SIDE_MASKS: &[&str] = &["fragment", "noise", "udphop", "filter", "realm"];
+
+/// Accepts the final mask of a link if the server can be reached without
+/// it. A mask the server expects as well (`header-custom`, `sudoku`,
+/// `salamander` ...) would leave a key that is added but never connects.
+/// Text that is not JSON is left to the client that wrote it, as before.
+fn check_final_mask(mask: &str) -> Result<(), LinkError> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(mask) else {
+        return Ok(());
+    };
+    for layer in ["tcp", "udp"] {
+        let Some(list) = value.get(layer).and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for item in list {
+            let kind = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            if !kind.is_empty() && !CLIENT_SIDE_MASKS.contains(&kind) {
+                return Err(LinkError::UnsupportedOption("fm"));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A link with the same meaning as `config` (for export). The name is not
 /// part of it.
 pub fn format(config: &VlessConfig) -> String {
@@ -512,6 +593,18 @@ pub fn format(config: &VlessConfig) -> String {
             }
             if *no_grpc_header {
                 query.push(format!("extra={}", encode(r#"{"noGRPCHeader":true}"#)));
+            }
+        }
+        Transport::Ws { path, host } | Transport::HttpUpgrade { path, host } => {
+            let kind = if matches!(config.transport, Transport::Ws { .. }) {
+                "ws"
+            } else {
+                "httpupgrade"
+            };
+            query.push(format!("type={kind}"));
+            query.push(format!("path={}", encode(path)));
+            if let Some(host) = host {
+                query.push(format!("host={}", encode(host)));
             }
         }
     }
@@ -1000,8 +1093,12 @@ mod tests {
         let base = format!("vless://{ID}@198.51.100.1:443");
         for (query, expected) in [
             (
-                "type=ws&path=%2Fws&security=tls",
-                LinkError::UnsupportedTransport("ws".into()),
+                "type=kcp&security=tls",
+                LinkError::UnsupportedTransport("kcp".into()),
+            ),
+            (
+                "security=tls&fm=%7B%22tcp%22%3A%5B%7B%22type%22%3A%22sudoku%22%7D%5D%7D",
+                LinkError::UnsupportedOption("fm"),
             ),
             (
                 "security=xtls",
@@ -1167,5 +1264,73 @@ mod tests {
         assert!(!looks_like_link("198.51.100.1:8080"));
         assert!(!looks_like_link("vless:/x"));
         assert!(!looks_like_link(""));
+    }
+
+    #[test]
+    fn websocket_and_httpupgrade_links() {
+        let id = "b831381d-6324-4d53-ad4f-8cda48b30811";
+        let config = parse(
+            &format!("vless://{id}@cdn.example:443?type=ws&security=tls&path=%2Fvless%3Fed%3D2048&host=a.example%2Cb.example#W"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            config.transport,
+            Transport::Ws {
+                path: "/vless?ed=2048".into(),
+                host: Some("a.example".into())
+            }
+        );
+        assert_eq!(config.summary(), "TLS + WebSocket");
+        // Written out and read again: the same server.
+        let again = parse(&format(&config), false).unwrap();
+        assert_eq!(again.transport, config.transport);
+
+        let upgrade = parse(
+            &format!("vless://{id}@cdn.example:80?type=httpupgrade&path=up"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            upgrade.transport,
+            Transport::HttpUpgrade {
+                path: "/up".into(),
+                host: None
+            }
+        );
+    }
+
+    #[test]
+    fn final_masks_the_server_does_not_need_are_accepted() {
+        let id = "b831381d-6324-4d53-ad4f-8cda48b30811";
+        let base = format!("vless://{id}@a.example:443?security=tls");
+        for mask in [
+            r#"{"tcp":[{"type":"fragment","settings":{"packets":"tlshello"}}]}"#,
+            r#"{"udp":[{"type":"noise"}],"quicParams":{}}"#,
+            "not json at all",
+        ] {
+            let link = format!("{base}&fm={}", encode(mask));
+            assert!(parse(&link, false).is_ok(), "{mask}");
+        }
+    }
+
+    #[test]
+    fn a_reality_link_without_a_name_borrows_its_host() {
+        let id = "b831381d-6324-4d53-ad4f-8cda48b30811";
+        let pbk = "Z84J2IelR9ch3k8VtlVhhs5ycBUlXA7wHBWcBrjqnAw";
+        let named = parse(
+            &format!("vless://{id}@www.example.com:443?security=reality&pbk={pbk}&sid=6ba85179"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(named.server_name(), Some("www.example.com"));
+        // An address names no site: still refused.
+        assert_eq!(
+            parse(
+                &format!("vless://{id}@198.51.100.1:443?security=reality&pbk={pbk}"),
+                false
+            ),
+            Err(LinkError::MissingServerName)
+        );
     }
 }
