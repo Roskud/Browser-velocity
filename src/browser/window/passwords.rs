@@ -46,6 +46,10 @@ pub struct FillOffer {
     accounts: Vec<(i64, String)>,
 }
 
+fn new_tag(tab: TabId) -> String {
+    format!("password-new:{tab}")
+}
+
 fn fill_tag(tab: TabId) -> String {
     format!("password-fill:{tab}")
 }
@@ -76,6 +80,7 @@ impl BrowserWindow {
         };
         match message {
             LoginMessage::Form => self.offer_accounts(core, tab, site),
+            LoginMessage::Signup => self.offer_new_password(core, tab, site),
             LoginMessage::Submitted { username, password } => {
                 self.offer_save(core, tab, site, username, password)
             }
@@ -259,9 +264,84 @@ impl BrowserWindow {
         );
     }
 
+    /// The user went into a field for a new password: a strong one is
+    /// offered. In a private window too - only saving it is not offered
+    /// there.
+    fn offer_new_password(&mut self, core: &mut Core, tab: TabId, site: String) {
+        if !core.settings.password_suggest {
+            return;
+        }
+        let document = self.document_of(tab);
+        let tag = new_tag(tab);
+        self.remove_infobars_tagged(&tag);
+        self.new_password_offers
+            .insert(tab, (site.clone(), document));
+        self.add_tab_infobar(
+            tab,
+            "info",
+            &tag,
+            "infobar.password_suggest",
+            json!({ "site": display_site(&site) }),
+            vec![InfobarAction {
+                id: "use".into(),
+                label_key: "infobar.password_suggest_do".into(),
+                primary: true,
+            }],
+        );
+    }
+
+    fn use_new_password(&mut self, core: &mut Core, tab: TabId, site: &str, document: u64) {
+        if self.document_of(tab) != document {
+            return;
+        }
+        let Some(view) = self.views.get(&tab) else {
+            return;
+        };
+        let Some(password) = assist::suggest_password() else {
+            self.toast("error", "toast.password_save_failed", json!({}));
+            return;
+        };
+        let mut script = assist::fill_new_password_script(site, &password);
+        drop(password);
+        let window = self.id();
+        let events = core.events.clone();
+        view.eval_with_result(&script, move |answer| {
+            let key = if answer.contains("filled") {
+                "toast.password_suggested"
+            } else {
+                "toast.password_no_field"
+            };
+            let _ = events.send_event(crate::app::shell::UserEvent::Task(Box::new(move |app| {
+                if let Some(win) = app.windows.get(&window) {
+                    win.toast(
+                        if key == "toast.password_suggested" {
+                            "ok"
+                        } else {
+                            "warn"
+                        },
+                        key,
+                        json!({}),
+                    );
+                }
+            })));
+        });
+        zeroize::Zeroize::zeroize(&mut script);
+    }
+
     /// The answer to a bar of saved passwords, if `tag` is one. Returns
     /// whether it was.
     pub(crate) fn password_bar_action(&mut self, core: &mut Core, tag: &str, action: &str) -> bool {
+        if let Some(tab) = tag
+            .strip_prefix("password-new:")
+            .and_then(|tab| tab.parse::<TabId>().ok())
+        {
+            if let Some((site, document)) = self.new_password_offers.remove(&tab) {
+                if action == "use" {
+                    self.use_new_password(core, tab, &site, document);
+                }
+            }
+            return true;
+        }
         if let Some(tab) = tag
             .strip_prefix("password-fill:")
             .and_then(|tab| tab.parse::<TabId>().ok())
@@ -411,11 +491,13 @@ impl BrowserWindow {
     pub(crate) fn forget_tab_logins(&mut self, tab: TabId) {
         self.pending_logins.remove(&tab);
         self.fill_offers.remove(&tab);
+        self.new_password_offers.remove(&tab);
     }
 
     /// The tab shows another document: its accounts are offered again if
     /// that one asks for them.
     pub(crate) fn forget_fill_offer(&mut self, tab: TabId) {
         self.fill_offers.remove(&tab);
+        self.new_password_offers.remove(&tab);
     }
 }

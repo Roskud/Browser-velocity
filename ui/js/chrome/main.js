@@ -866,6 +866,7 @@ const BAR_ICONS = {
   "infobar.password_fill": "key",
   "infobar.password_save": "key",
   "infobar.password_update": "key",
+  "infobar.password_suggest": "key",
 };
 
 function actionLabel(bar, action) {
