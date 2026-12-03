@@ -414,6 +414,7 @@ impl App {
             UserEvent::Instance(request) => self.on_instance_request(request),
             UserEvent::Tray(tray::TrayCommand::Show) => self.show_from_tray(),
             UserEvent::Tray(tray::TrayCommand::Quit) => self.core.queue(AppAction::Quit),
+            UserEvent::Tray(tray::TrayCommand::Shutdown) => self.begin_exit(0),
         }
     }
 
@@ -1162,6 +1163,7 @@ impl App {
         win.window.set_minimized(false);
         win.window.set_focus();
         win.mark_dirty();
+        self.core.redraw_wanted = true;
         self.touch_focus(id);
         true
     }

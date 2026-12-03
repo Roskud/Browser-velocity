@@ -16,6 +16,8 @@ pub enum TrayCommand {
     Show,
     /// End the browser (through the same path as every other exit).
     Quit,
+    /// The OS session is ending (`WM_ENDSESSION`): exit without interactive prompts.
+    Shutdown,
 }
 
 /// The items of the icon's menu in the browser's language ("ru", "uk",
@@ -51,8 +53,8 @@ mod imp {
                     PostMessageW, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
                     SetMenuDefaultItem, TrackPopupMenu, HICON, IMAGE_ICON, LR_DEFAULTCOLOR,
                     MF_SEPARATOR, MF_STRING, SM_CXSMICON, SM_CYSMICON, TPM_BOTTOMALIGN,
-                    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_LBUTTONUP, WM_NULL,
-                    WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+                    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_ENDSESSION,
+                    WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
                 },
             },
         },
@@ -284,6 +286,10 @@ mod imp {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        if msg == WM_ENDSESSION && wparam.0 != 0 {
+            notify(TrayCommand::Shutdown);
+            return LRESULT(0);
+        }
         if msg == CALLBACK {
             match lparam.0 as u32 {
                 WM_LBUTTONUP => notify(TrayCommand::Show),
