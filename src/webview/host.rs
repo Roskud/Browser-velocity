@@ -1632,15 +1632,18 @@ impl ContentView {
         }
     }
 
-    /// Suspends the page (scripts paused, memory trimmed). The view must be
-    /// hidden. Returns false when unsupported or refused.
-    pub fn suspend(&self) -> bool {
+    /// Asks the engine to suspend the page (scripts paused). The view must
+    /// be hidden. Whether the engine did comes later, to `answered`;
+    /// returns false when the request could not be made (`answered` is then
+    /// never called).
+    pub fn suspend(&self, answered: impl FnOnce(bool) + 'static) -> bool {
         #[cfg(windows)]
         {
-            super::win::suspend(&self.webview)
+            super::win::suspend(&self.webview, answered)
         }
         #[cfg(not(windows))]
         {
+            let _ = answered;
             false
         }
     }

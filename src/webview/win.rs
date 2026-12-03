@@ -906,16 +906,23 @@ pub fn set_muted(webview: &WebView, muted: bool) -> bool {
     }
 }
 
-/// Asks WebView2 to suspend the page. The request is refused by the engine
-/// when the page must keep running (e.g. it is visible).
-pub fn suspend(webview: &WebView) -> bool {
+/// Asks WebView2 to suspend the page. Whether it did comes later, on this
+/// thread, to `answered`: the engine refuses when the page must keep
+/// running (it is visible, for one). Returns false when the request could
+/// not be made at all; `answered` is then never called.
+pub fn suspend(webview: &WebView, answered: impl FnOnce(bool) + 'static) -> bool {
     // SAFETY: plain method calls on a live WebView.
     unsafe {
         webview
             .webview()
             .cast::<ICoreWebView2_3>()
             .and_then(|w| {
-                w.TrySuspend(&TrySuspendCompletedHandler::create(Box::new(|_, _| Ok(()))))
+                w.TrySuspend(&TrySuspendCompletedHandler::create(Box::new(
+                    move |result, suspended| {
+                        answered(result.is_ok() && suspended);
+                        Ok(())
+                    },
+                )))
             })
             .is_ok()
     }

@@ -5323,7 +5323,13 @@ struct ManyTabs {
     loaded: EngineSnapshot,
     asleep: EngineSnapshot,
     unloaded: EngineSnapshot,
+    /// Requests to suspend a page that could be made.
     slept: usize,
+    /// The engine's answers until then (suspended, refused), as the
+    /// counters stood before the requests and when the tabs were read
+    /// asleep.
+    answers_before: (u64, u64),
+    answers: (u64, u64),
     restore_started: Option<Instant>,
 }
 
@@ -5358,6 +5364,8 @@ fn step_many_tabs(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             asleep: EngineSnapshot::default(),
             unloaded: EngineSnapshot::default(),
             slept: 0,
+            answers_before: (0, 0),
+            answers: (0, 0),
             restore_started: None,
         });
         return Poll::Pending;
@@ -5397,6 +5405,8 @@ fn step_many_tabs(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             let Some(win) = app.windows.values_mut().next() else {
                 return Poll::Fail("no window".into());
             };
+            let counters = core.metrics.counters();
+            many.answers_before = (counters.tabs_slept, counters.tabs_sleep_refused);
             many.slept = many
                 .tabs
                 .iter()
@@ -5409,6 +5419,11 @@ fn step_many_tabs(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         // Asleep: read, then unload every tab.
         2 if settled => {
             many.asleep = EngineSnapshot::of(app);
+            let counters = app.core.metrics.counters();
+            many.answers = (
+                counters.tabs_slept - many.answers_before.0,
+                counters.tabs_sleep_refused - many.answers_before.1,
+            );
             let core = &mut app.core;
             let Some(win) = app.windows.values_mut().next() else {
                 return Poll::Fail("no window".into());
@@ -5459,8 +5474,9 @@ fn step_many_tabs(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                 "{MANY_TABS} background tabs opened in {:.0} ms of the window's thread ({:.1} ms each); \
                  engine memory above the start (working set / private, MB): loaded {:.0} / {:.0} \
                  ({:.1} / {:.1} per tab; engine processes {} -> {}, of them renderers {} -> {}), \
-                 asleep ({} of {MANY_TABS} slept) {:.0} / {:.0}, unloaded {:.0} / {:.0} (renderer \
-                 processes {}); an unloaded tab was back with its page in {:.0} ms",
+                 asleep ({} of {MANY_TABS} asked to sleep; the engine suspended {}, refused {}) \
+                 {:.0} / {:.0}, unloaded {:.0} / {:.0} (renderer processes {}); an unloaded tab \
+                 was back with its page in {:.0} ms",
                 many.open_ms,
                 many.open_ms / tabs,
                 loaded_ws,
@@ -5472,6 +5488,8 @@ fn step_many_tabs(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                 many.base.renderers,
                 many.loaded.renderers,
                 many.slept,
+                many.answers.0,
+                many.answers.1,
                 asleep_ws,
                 asleep_private,
                 unloaded_ws,

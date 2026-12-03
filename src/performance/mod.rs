@@ -50,6 +50,8 @@ struct Inner {
     navigations: VecDeque<NavTiming>,
     tabs_created: u64,
     tabs_slept: u64,
+    /// Requests to suspend a page that the engine refused.
+    tabs_sleep_refused: u64,
     tabs_discarded: u64,
     blocked_requests: u64,
     /// Time spent creating WebViews (count, total ms, max ms).
@@ -83,6 +85,7 @@ impl Metrics {
                 navigations: VecDeque::new(),
                 tabs_created: 0,
                 tabs_slept: 0,
+                tabs_sleep_refused: 0,
                 tabs_discarded: 0,
                 blocked_requests: 0,
                 webview_creations: (0, 0.0, 0.0),
@@ -181,8 +184,14 @@ impl Metrics {
         self.with(|inner| inner.tabs_created += 1);
     }
 
+    /// A page the engine has suspended.
     pub fn count_tab_slept(&self) {
         self.with(|inner| inner.tabs_slept += 1);
+    }
+
+    /// A page the engine would not suspend.
+    pub fn count_tab_sleep_refused(&self) {
+        self.with(|inner| inner.tabs_sleep_refused += 1);
     }
 
     pub fn count_tab_discarded(&self) {
@@ -197,6 +206,7 @@ impl Metrics {
         self.with(|inner| Counters {
             tabs_created: inner.tabs_created,
             tabs_slept: inner.tabs_slept,
+            tabs_sleep_refused: inner.tabs_sleep_refused,
             tabs_discarded: inner.tabs_discarded,
             blocked_requests: inner.blocked_requests,
             webviews_created: inner.webview_creations.0,
@@ -228,6 +238,7 @@ impl Metrics {
 pub struct Counters {
     pub tabs_created: u64,
     pub tabs_slept: u64,
+    pub tabs_sleep_refused: u64,
     pub tabs_discarded: u64,
     pub blocked_requests: u64,
     pub webviews_created: u64,

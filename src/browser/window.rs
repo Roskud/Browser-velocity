@@ -1524,21 +1524,54 @@ impl BrowserWindow {
         let Some(view) = self.views.get(&id) else {
             return false;
         };
-        // Only after suspend() has actually succeeded: it fails on an
-        // older WebView2 runtime that lacks the interface it needs (a
-        // real, expected case - see host.rs), and low-memory has no
-        // matching reset path unless tab.state actually becomes Sleeping
-        // (activate_tab's reset is gated on was_sleeping).
-        if !view.suspend() {
+        let window = self.id();
+        let asked_ms = now_ms();
+        let events = core.events.clone();
+        // The request fails outright on an older WebView2 runtime that lacks
+        // the interface it needs (a real, expected case - see host.rs); then
+        // nothing changes. Otherwise the engine answers later.
+        let asked = view.suspend(move |suspended| {
+            let _ = events.send_event(UserEvent::Task(Box::new(move |app| {
+                if let Some(win) = app.windows.get_mut(&window) {
+                    win.sleep_answered(&mut app.core, id, asked_ms, suspended);
+                }
+            })));
+        });
+        if !asked {
             return false;
         }
-        view.set_low_memory(true);
         if let Some(tab) = self.strip.get_mut(id) {
             tab.state = TabState::Sleeping;
+            tab.sleep_asked_ms = asked_ms;
         }
-        core.metrics.count_tab_slept();
         self.dirty = true;
         true
+    }
+
+    /// The engine's answer to `sleep_tab`. A suspended page is also asked
+    /// to give memory back (activate_tab undoes both, since the tab is
+    /// Sleeping). A page the engine would not suspend runs on, so the tab
+    /// is live again, and a later pass of the housekeeping may ask again.
+    /// An answer to an earlier request - the tab was woken, unloaded or put
+    /// to sleep again since - changes nothing.
+    pub fn sleep_answered(&mut self, core: &mut Core, id: TabId, asked_ms: i64, suspended: bool) {
+        let Some(tab) = self.strip.get_mut(id) else {
+            return;
+        };
+        if tab.state != TabState::Sleeping || tab.sleep_asked_ms != asked_ms {
+            return;
+        }
+        if suspended {
+            if let Some(view) = self.views.get(&id) {
+                view.set_low_memory(true);
+            }
+            core.metrics.count_tab_slept();
+        } else {
+            tab.state = TabState::Live;
+            core.metrics.count_tab_sleep_refused();
+            tracing::debug!(tab = id, "the engine did not suspend the page: it runs on");
+            self.dirty = true;
+        }
     }
 
     // ------------------------------------------------------------ navigation --

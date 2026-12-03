@@ -87,6 +87,10 @@ pub struct Tab {
     /// was about to sleep or be unloaded; reset whenever it is activated.
     #[serde(skip)]
     pub input_check: InputCheck,
+    /// When the engine was last asked to suspend the page (ms, 0 if never):
+    /// its answer counts only for that request.
+    #[serde(skip)]
+    pub sleep_asked_ms: i64,
     pub security: Security,
     /// Error code when the tab shows the error page.
     pub error: Option<String>,
@@ -117,6 +121,7 @@ impl Tab {
             blocked: 0,
             last_audible_ms: 0,
             input_check: InputCheck::Unchecked,
+            sleep_asked_ms: 0,
             error: None,
             opener: None,
         }
