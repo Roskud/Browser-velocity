@@ -414,7 +414,7 @@ impl Core {
             crate::settings::Density::Compact => "compact",
         };
         format!(
-            "theme={theme}&accent={}&lang={}&density={density}&frame={}&platform={}{}",
+            "theme={theme}&accent={}&lang={}&density={density}&frame={}&platform={}&animations={}&floating_tabs={}&surfaces={}{}",
             self.settings.accent,
             self.language,
             if self.native_frame() {
@@ -423,6 +423,9 @@ impl Core {
                 "custom"
             },
             if cfg!(windows) { "windows" } else { "other" },
+            if self.settings.ui_animations { "1" } else { "0" },
+            if self.settings.floating_tabs { "1" } else { "0" },
+            if self.settings.translucent_surfaces { "1" } else { "0" },
             if private { "&private=1" } else { "" },
         )
     }
@@ -434,6 +437,9 @@ impl Core {
             "accent": self.settings.accent,
             "density": self.settings.density,
             "lang": self.language,
+            "ui_animations": self.settings.ui_animations,
+            "floating_tabs": self.settings.floating_tabs,
+            "translucent_surfaces": self.settings.translucent_surfaces,
         })
     }
 

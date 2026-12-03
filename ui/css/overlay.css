@@ -24,6 +24,15 @@ body.overlay {
   border-radius: var(--radius-m);
   background: var(--bg-elevated);
 }
+html[data-surfaces="on"] .popup {
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.06);
+}
+html[data-animations="off"] *,
+html[data-animations="off"] *::before,
+html[data-animations="off"] *::after {
+  transition-duration: 0s !important;
+  animation-duration: 0s !important;
+}
 .popup-scroll {
   overflow-y: auto;
   min-height: 0;

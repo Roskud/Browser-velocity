@@ -27,12 +27,15 @@ function resolve() {
 
 systemLight.addEventListener("change", resolve);
 
-/** Applies `{ theme, accent, density }` as sent by the host. */
+/** Applies `{ theme, accent, density, ui_animations, floating_tabs, translucent_surfaces }` as sent by the host. */
 export function applyUi(ui) {
   if (!ui) return;
   if (MODES.includes(ui.theme)) mode = ui.theme;
   if (typeof ui.accent === "string" && /^[a-z]{3,10}$/.test(ui.accent)) root.dataset.accent = ui.accent;
   if (ui.density) root.dataset.density = ui.density === "compact" ? "compact" : "comfortable";
+  if (typeof ui.ui_animations === "boolean") root.dataset.animations = ui.ui_animations ? "on" : "off";
+  if (typeof ui.floating_tabs === "boolean") root.dataset.floatingTabs = ui.floating_tabs ? "on" : "off";
+  if (typeof ui.translucent_surfaces === "boolean") root.dataset.surfaces = ui.translucent_surfaces ? "on" : "off";
   resolve();
 }
 

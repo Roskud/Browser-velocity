@@ -21,4 +21,7 @@
   root.dataset.frame = params.get("frame") === "native" ? "native" : "custom";
   if (params.get("private") === "1") root.dataset.private = "1";
   root.dataset.platform = params.get("platform") === "windows" ? "windows" : "other";
+  root.dataset.animations = params.get("animations") === "0" ? "off" : "on";
+  root.dataset.floatingTabs = params.get("floating_tabs") === "0" ? "off" : "on";
+  root.dataset.surfaces = params.get("surfaces") === "0" ? "off" : "on";
 })();

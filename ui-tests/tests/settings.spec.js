@@ -727,3 +727,23 @@ test("the import's boxes look unavailable while it runs", async ({ page }) => {
     expect(await box.evaluate((node) => getComputedStyle(node).opacity)).toBe("0.5");
   }
 });
+
+test("appearance customization toggles update settings and document dataset", async ({ page }) => {
+  await open(page, { ui_animations: true, floating_tabs: true, translucent_surfaces: true }, { section: "appearance" });
+  const toggles = page.locator("input[type='checkbox']");
+  await expect(toggles).toHaveCount(6);
+
+  await page.evaluate(() =>
+    window.__mock.emit("ui.config", {
+      theme: "dark",
+      accent: "violet",
+      density: "comfortable",
+      ui_animations: false,
+      floating_tabs: false,
+      translucent_surfaces: false,
+    })
+  );
+  expect(await page.evaluate(() => document.documentElement.dataset.animations)).toBe("off");
+  expect(await page.evaluate(() => document.documentElement.dataset.floatingTabs)).toBe("off");
+  expect(await page.evaluate(() => document.documentElement.dataset.surfaces)).toBe("off");
+});

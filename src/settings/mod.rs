@@ -114,6 +114,15 @@ pub struct Settings {
     pub show_bookmarks_bar: bool,
     pub native_window_frame: bool,
     pub density: Density,
+    /// Smooth UI micro-animations (tabs, buttons, popups, infobars).
+    #[serde(default = "yes")]
+    pub ui_animations: bool,
+    /// Modern Firefox-style floating pill tabs in the tab strip.
+    #[serde(default = "yes")]
+    pub floating_tabs: bool,
+    /// Soft translucent/layered highlights on popups, tabs, and focused inputs.
+    #[serde(default = "yes")]
+    pub translucent_surfaces: bool,
 
     // ---- Tabs ------------------------------------------------------------
     /// Minutes of inactivity before a background tab is suspended (0 = never).
@@ -207,6 +216,9 @@ impl Default for Settings {
             show_bookmarks_bar: true,
             native_window_frame: false,
             density: Density::Comfortable,
+            ui_animations: true,
+            floating_tabs: true,
+            translucent_surfaces: true,
 
             // Background tabs suspend after ten minutes idle - WebView2's
             // TrySuspend trims their memory and resumes them instantly - and

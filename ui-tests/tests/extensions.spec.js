@@ -992,7 +992,7 @@ test("a folder that is gone says so, and nothing is installed from it", async ({
     "extensions.import_folder": { __error: { code: "extension_folder_missing", message: "the folder of the extension is not there any more" } },
   });
   const dialog = page.locator(".dialog");
-  await dialog.locator(".ext-import-item input").check();
+  await dialog.locator(".ext-import-item input").click();
   await expect(dialog.locator(".ext-import-item .notice.danger")).toHaveText("Папка расширения не найдена: её переместили или удалили.");
   await expect(dialog.locator(".ext-import-item input")).not.toBeChecked();
   await expect(dialog.locator('[data-action="install-chosen"]')).toBeDisabled();

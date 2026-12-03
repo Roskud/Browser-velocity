@@ -567,9 +567,18 @@ impl App {
     }
 
     fn on_settings_changed(&mut self, keys: &[String]) {
-        let appearance = keys
-            .iter()
-            .any(|k| matches!(k.as_str(), "theme" | "accent" | "density" | "language"));
+        let appearance = keys.iter().any(|k| {
+            matches!(
+                k.as_str(),
+                "theme"
+                    | "accent"
+                    | "density"
+                    | "language"
+                    | "ui_animations"
+                    | "floating_tabs"
+                    | "translucent_surfaces"
+            )
+        });
         if keys.iter().any(|k| k == "language") {
             let language = state::resolve_language(&self.core.settings.language);
             if language != self.core.language {
