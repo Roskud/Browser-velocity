@@ -104,9 +104,14 @@ gtag('event', 'checkout', { event_callback: function () { document.title = 'Velo
 
 /// A page that is being written in (the whole document is editable, as an
 /// editor's is, and holds text): what the browser has to keep when the tab
-/// is in the background - unlike PAGE2, which holds nothing typed.
+/// is in the background - unlike IDLE_PAGE, which holds nothing typed.
 const DRAFT_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Velocity Draft Page</title></head>
 <body><p>A reply that is not sent yet</p><script>document.designMode = "on";</script></body></html>"#;
+
+/// A page that holds nothing typed, of its own: the step that opens it
+/// leaves its address in the history, where other steps look for theirs.
+const IDLE_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Velocity Idle Page</title></head>
+<body><form><input name="q" value="filled in by the site"></form></body></html>"#;
 
 /// A page with three matches of one word, for the find bar.
 const FIND_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Velocity Find Page</title></head>
@@ -409,6 +414,12 @@ fn serve(
             "text/html; charset=utf-8",
             "",
             DRAFT_PAGE.as_bytes().to_vec(),
+        ),
+        "/idle-page" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            "",
+            IDLE_PAGE.as_bytes().to_vec(),
         ),
         "/translate-page" => (
             "200 OK",
@@ -1568,7 +1579,10 @@ fn step_typed_input(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     let Some(win) = app.windows.values_mut().next() else {
         return Poll::Fail("no window".into());
     };
-    let (draft_url, plain_url) = (test.server.url("/draft-page"), test.server.url("/page2"));
+    let (draft_url, plain_url) = (
+        test.server.url("/draft-page"),
+        test.server.url("/idle-page"),
+    );
     if first {
         let draft = win.open_tab(
             core,
@@ -1592,7 +1606,7 @@ fn step_typed_input(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     let Some((draft, plain)) = test.typed_tabs else {
         return Poll::Fail("no tabs were opened".into());
     };
-    if !loaded(win, draft, "Velocity Draft Page") || !loaded(win, plain, "Velocity Test Page 2") {
+    if !loaded(win, draft, "Velocity Draft Page") || !loaded(win, plain, "Velocity Idle Page") {
         return Poll::Pending;
     }
     let (draft_check, plain_check) = (check(win, draft), check(win, plain));
