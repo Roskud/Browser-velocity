@@ -386,6 +386,7 @@ mod tests {
         "migration.run",
         "migration.extensions",
         "migration.extensions_take",
+        "migration.close_browser",
         "extensions.list",
         "extensions.install",
         "extensions.install_many",

@@ -703,14 +703,39 @@ pub fn gather(
     own_dir: &Path,
     language: Language,
 ) -> Result<Gathered, ImportError> {
+    gather_with_progress(source, options, own_dir, language, &|_| {})
+}
+
+/// Like [`gather`], telling `progress` which part it starts reading:
+/// `"bookmarks"`, `"history"`, `"cookies"` or `"tabs"`.
+pub fn gather_with_progress(
+    source: &Source,
+    options: Options,
+    own_dir: &Path,
+    language: Language,
+    progress: &dyn Fn(&'static str),
+) -> Result<Gathered, ImportError> {
     if !options.bookmarks && !options.history && !options.cookies && !options.tabs {
         return Err(ImportError::NothingChosen);
     }
     // What a run that was cut short may have left.
     remove_leftover_copies(own_dir);
+    if options.bookmarks || options.history {
+        progress(if options.bookmarks {
+            "bookmarks"
+        } else {
+            "history"
+        });
+    }
     let (marks, pages) = read_source(source, options, own_dir, language);
-    let cookies = options.cookies.then(|| read_cookies(source, own_dir));
-    let tabs = options.tabs.then(|| sessions::read_tabs(source));
+    let cookies = options.cookies.then(|| {
+        progress("cookies");
+        read_cookies(source, own_dir)
+    });
+    let tabs = options.tabs.then(|| {
+        progress("tabs");
+        sessions::read_tabs(source)
+    });
     for (part, failed) in [
         (
             Part::Bookmarks,

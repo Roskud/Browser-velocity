@@ -229,6 +229,59 @@ test("files a browser running in the background keeps locked: what to turn off",
   expect(errors.filter((error) => !error.includes("migration.run"))).toEqual([]);
 });
 
+test("a locked file offers to close the other browser and runs the import again", async ({ page }) => {
+  const report = clone(defaults["migration.run"]);
+  report.browser = "Microsoft Edge";
+  report.history = { imported: 0, limit: 20000, error: "migration_history_locked" };
+  const errors = await open(page, { "migration.run": report, "migration.close_browser": { closed: ["Microsoft Edge"] } });
+  await untick(page, "extensions");
+  await page.locator('[data-action="import-run"]').click();
+  const close = page.locator('[data-action="import-close-browser"]');
+  await expect(close).toHaveText("Закрыть Microsoft Edge и повторить");
+  // Nothing is closed before the click.
+  expect(await count(page, "migration.close_browser")).toBe(0);
+  const fine = clone(defaults["migration.run"]);
+  fine.browser = "Microsoft Edge";
+  await page.evaluate((fine) => (window.__mock.fixtures["migration.run"] = fine), fine);
+  await close.click();
+  await expect.poll(() => count(page, "migration.close_browser")).toBe(1);
+  expect(await last(page, "migration.close_browser")).toEqual({ id: EDGE.id });
+  await expect.poll(() => count(page, "migration.run")).toBe(2);
+  await expect(close).toHaveCount(0);
+  // A browser that would not close: said so, and the import is not repeated.
+  report.history = { imported: 0, limit: 20000, error: "migration_history_locked" };
+  await page.evaluate((report) => (window.__mock.fixtures["migration.run"] = report), report);
+  await page.locator('[data-action="import-run"]').click();
+  await page.evaluate(() => (window.__mock.fixtures["migration.close_browser"] = { __error: { code: "migration_close_failed", message: "x" } }));
+  await page.locator('[data-action="import-close-browser"]').click();
+  await expect(page.locator(".notice.danger")).toContainText("Не удалось закрыть Microsoft Edge");
+  expect(await count(page, "migration.run")).toBe(3);
+  expect(errors.filter((error) => !error.includes("migration.close_browser"))).toEqual([]);
+});
+
+test("a running import says which part it is at", async ({ page }) => {
+  const report = clone(defaults["migration.run"]);
+  const errors = await open(page, { "migration.run": { __delay: 1500, __data: report } });
+  await untick(page, "extensions");
+  const run = page.locator('[data-action="import-run"]');
+  await run.click();
+  await expect(run).toHaveText("Перенос…");
+  for (const [stage, words] of [
+    ["bookmarks", "Читаю закладки и историю…"],
+    ["cookies", "Читаю входы на сайты…"],
+    ["writing", "Сохраняю перенесённое…"],
+  ]) {
+    await page.evaluate((stage) => window.__mock.emit("migration.progress", { stage }), stage);
+    await expect(run).toHaveText(words);
+  }
+  // An unknown stage keeps the general words.
+  await page.evaluate(() => window.__mock.emit("migration.progress", { stage: "something_new" }));
+  await expect(run).toHaveText("Перенос…");
+  await expect(page.locator(".notice.ok, .notice.warn").first()).toBeVisible();
+  await expect(run).toHaveText("Перенести");
+  expect(errors).toEqual([]);
+});
+
 test("the hint about an HTML file names the menu item the bookmarks page has", async ({ page }) => {
   const errors = await open(page);
   const hint = page.locator(".section-note", { hasText: "файлом HTML" });
