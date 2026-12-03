@@ -240,7 +240,6 @@ export default {
 
   // ---- Новая вкладка ----
   "newtab.search_placeholder": "Введите поисковый запрос или адрес",
-  "newtab.remove_site": "Убрать с этой страницы",
   "newtab.private_title": "Приватное окно",
   "newtab.private_text":
     "История, файлы cookie и данные сайтов удалятся после закрытия окна. Загрузки и закладки сохранятся. Ваши действия по-прежнему видны провайдеру, работодателю и сайтам, которые вы посещаете.",
@@ -1919,4 +1918,13 @@ export default {
   "pm.rule.change_route": "Сменить прокси или маршрут…",
   "pm.rule.turn_off": "Выключить правило",
   "pm.rule.turn_on": "Включить правило",
+  "newtab.sites_label": "Ваши сайты",
+  "newtab.menu_open_window": "Открыть в новом окне",
+  "newtab.menu_copy": "Копировать адрес",
+  "newtab.deleted": "«{name}» убран со стартовой страницы",
+  "newtab.undo": "Отменить",
+  "newtab.add_button": "Добавить",
+  "newtab.url_hint": "Значок сайта появится, когда он будет открыт. Порядок меняется перетаскиванием.",
+  "newtab.url_required": "Введите адрес сайта.",
+  "newtab.url_invalid": "Это не адрес сайта. Пример: example.com или https://example.com",
 };

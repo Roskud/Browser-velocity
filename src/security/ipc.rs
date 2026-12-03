@@ -179,8 +179,6 @@ const CAPABILITIES: &[(&str, &[Who])] = &[
         &[Who::Page(P::NewTab), Who::Page(P::Settings)],
     ),
     // --- history -------------------------------------------------------------
-    ("history.top_sites", &[Who::Page(P::NewTab)]),
-    ("history.remove_site", &[Who::Page(P::NewTab)]),
     ("history.", &[Who::Page(P::History)]),
     // --- bookmarks -----------------------------------------------------------
     ("bookmarks.bar", &[Who::Chrome, Who::Page(P::NewTab)]),
@@ -369,7 +367,7 @@ mod tests {
         "settings.reset",
         "history.query",
         "history.clear",
-        "history.top_sites",
+        "newtab.sites",
         "bookmarks.tree",
         "bookmarks.add",
         "bookmarks.import",
@@ -605,13 +603,15 @@ mod tests {
                     "tabs.close",
                     "profiles.delete",
                     "window.close",
-                    "history.top_sites",
+                    "newtab.add_site",
+                    "onboarding.apply",
                 ],
             ),
             (
                 P::NewTab,
                 &[
-                    "history.top_sites",
+                    "newtab.sites",
+                    "newtab.move_site",
                     "nav.go",
                     "omnibox.query",
                     "settings.get",

@@ -1,10 +1,10 @@
 // velocity://newtab - search box, manual shortcuts, and first-run onboarding.
 
-import { call, send } from "../lib/bridge.js";
+import { call, send, on } from "../lib/bridge.js";
 import { h, icon, mount, favicon, debounce, queryParam } from "../lib/dom.js";
 import { t, has, lang } from "../lib/i18n.js";
 import { applyUi } from "../lib/appearance.js";
-import { initPage, openUrl, dialog, toggle, select, notice, showError } from "../lib/page.js";
+import { initPage, openUrl, dialog, toggle, select, notice, showError, errorText, toast, withContextMenu } from "../lib/page.js";
 
 const info = await initPage("page.newtab");
 const app = document.getElementById("app");
@@ -18,7 +18,7 @@ const input = h("input.nt-input", {
   attrs: { "aria-label": t("newtab.search_placeholder") },
 });
 const suggestions = h("div.nt-suggestions.hidden");
-const sites = h("div.nt-sites");
+const sites = h("div.nt-sites", { attrs: { role: "list", "aria-label": t("newtab.sites_label") } });
 
 let items = [];
 let selected = -1;
@@ -129,69 +129,73 @@ function tick() {
   setTimeout(tick, 60_000 - (now.getSeconds() * 1000 + now.getMilliseconds()) + 50);
 }
 
-let tileMenu = null;
+// ------------------------------------------------------------- Shortcuts ----
+// Only the sites the user added: nothing comes from the history, so a site
+// deleted here never comes back by itself.
 
-function closeTileMenu() {
-  if (!tileMenu) return;
-  const { node, onDown, onKey } = tileMenu;
-  tileMenu = null;
-  node.remove();
-  window.removeEventListener("mousedown", onDown, true);
-  window.removeEventListener("keydown", onKey, true);
-  window.removeEventListener("scroll", closeTileMenu, true);
-  window.removeEventListener("resize", closeTileMenu);
+const WEB_URL = /^https?:\/\//i;
+let siteList = [];
+let dragged = null;
+
+/** A hue of its own for a site without an icon, so letters are told apart. */
+function hueOf(text) {
+  let hash = 0;
+  for (const char of text) hash = (hash * 31 + char.codePointAt(0)) >>> 0;
+  return hash % 360;
 }
 
-function openTileMenu(x, y, site) {
-  closeTileMenu();
-  const makeItem = (labelKey, iconName, action, onClick) =>
-    h(
-      "button.page-menu-item",
-      {
-        attrs: { role: "menuitem", "data-action": action },
-        onclick: async () => {
-          closeTileMenu();
-          try {
-            await onClick();
-          } catch (error) {
-            showError(error);
-          }
-        },
-      },
-      icon(iconName),
-      h("span", { text: t(labelKey) })
-    );
-  const node = h(
-    "div.page-menu.nt-tile-menu",
-    { attrs: { role: "menu" } },
-    makeItem("newtab.menu_open", "external", "tile-open", () => openUrl(site.url)),
-    makeItem("newtab.menu_open_tab", "tab", "tile-open-tab", () => send("tabs.open", { url: site.url, disposition: "background" })),
-    makeItem("newtab.menu_edit", "edit", "tile-edit", () => openSiteDialog(site)),
-    makeItem("newtab.menu_delete", "trash", "tile-delete", async () => {
-      await call("newtab.delete_site", { id: site.id });
-      await loadSites();
-    })
-  );
-  document.body.appendChild(node);
-  const left = Math.max(8, Math.min(x, window.innerWidth - node.offsetWidth - 8));
-  const top = Math.max(8, Math.min(y, window.innerHeight - node.offsetHeight - 8));
-  node.style.left = `${left}px`;
-  node.style.top = `${top}px`;
+async function copyAddress(site) {
+  try {
+    await navigator.clipboard.writeText(site.url);
+    toast(t("common.copied"), "ok");
+  } catch {
+    showError({ code: "clipboard_failed" });
+  }
+}
 
-  const onDown = (event) => {
-    if (!node.contains(event.target)) closeTileMenu();
-  };
-  const onKey = (event) => {
-    if (event.key === "Escape") {
-      event.stopPropagation();
-      closeTileMenu();
-    }
-  };
-  tileMenu = { node, onDown, onKey };
-  window.addEventListener("mousedown", onDown, true);
-  window.addEventListener("keydown", onKey, true);
-  window.addEventListener("scroll", closeTileMenu, true);
-  window.addEventListener("resize", closeTileMenu);
+function siteMenu(site) {
+  return [
+    { label: t("newtab.menu_open"), icon: "external", action: "tile-open", onclick: () => openUrl(site.url) },
+    { label: t("newtab.menu_open_tab"), icon: "tab", action: "tile-open-tab", onclick: () => send("tabs.open", { url: site.url, disposition: "background" }) },
+    { label: t("newtab.menu_open_window"), icon: "window", action: "tile-open-window", onclick: () => send("tabs.open", { url: site.url, disposition: "new_window" }) },
+    { label: t("newtab.menu_copy"), icon: "copy", action: "tile-copy", onclick: () => copyAddress(site) },
+    "-",
+    { label: t("newtab.menu_edit"), icon: "edit", action: "tile-edit", onclick: () => openSiteDialog(site) },
+    { label: t("newtab.menu_delete"), icon: "trash", action: "tile-delete", danger: true, onclick: () => deleteSite(site) },
+  ];
+}
+
+/** Deletes a shortcut, with "Undo" that puts it back where it was. */
+async function deleteSite(site) {
+  const index = siteList.findIndex((candidate) => candidate.id === site.id);
+  try {
+    await call("newtab.delete_site", { id: site.id });
+  } catch (error) {
+    showError(error);
+    return;
+  }
+  await loadSites();
+  toast(t("newtab.deleted", { name: site.title }), "ok", {
+    label: t("newtab.undo"),
+    onclick: async () => {
+      try {
+        const again = await call("newtab.add_site", { title: site.title, url: site.url });
+        if (index >= 0) await call("newtab.move_site", { id: again.id, index });
+      } catch (error) {
+        showError(error);
+      }
+      await loadSites();
+    },
+  });
+}
+
+async function moveSite(site, index) {
+  try {
+    await call("newtab.move_site", { id: site.id, index });
+  } catch (error) {
+    showError(error);
+  }
+  await loadSites();
 }
 
 async function openSiteDialog(site) {
@@ -200,6 +204,7 @@ async function openSiteDialog(site) {
     maxLength: 120,
     placeholder: t("newtab.title_placeholder"),
     value: site ? site.title : "",
+    attrs: { "data-field": "title" },
   });
   const urlInput = h("input.input", {
     type: "url",
@@ -207,38 +212,74 @@ async function openSiteDialog(site) {
     placeholder: t("newtab.url_placeholder"),
     value: site ? site.url : "",
     spellcheck: false,
+    attrs: { "data-field": "url", "aria-describedby": "nt-url-error" },
   });
-  await dialog({
+  const problem = h("div.field-error", { hidden: true, attrs: { id: "nt-url-error", role: "alert" } });
+  urlInput.addEventListener("input", () => (problem.hidden = true));
+  const saved = await dialog({
     title: t(site ? "newtab.edit_title" : "newtab.add_title"),
     iconName: site ? "edit" : "plus",
     build: () =>
       h(
         "div.form",
         h("label.field", h("span.field-label", { text: t("newtab.field_title") }), titleInput),
-        h("label.field", h("span.field-label", { text: t("newtab.field_url") }), urlInput)
+        h("label.field", h("span.field-label", { text: t("newtab.field_url") }), urlInput, problem),
+        h("div.hint", { text: t("newtab.url_hint") })
       ),
     buttons: [
       { label: t("common.cancel"), kind: "ghost", value: false },
       {
-        label: t("common.save"),
+        label: t(site ? "common.save" : "newtab.add_button"),
         kind: "primary",
+        action: "save-site",
         onclick: async () => {
+          if (!urlInput.value.trim()) {
+            problem.textContent = t("newtab.url_required");
+            problem.hidden = false;
+            urlInput.focus();
+            return false;
+          }
           const payload = { title: titleInput.value, url: urlInput.value };
-          if (site) await call("newtab.update_site", { id: site.id, ...payload });
-          else await call("newtab.add_site", payload);
+          try {
+            if (site) await call("newtab.update_site", { id: site.id, ...payload });
+            else await call("newtab.add_site", payload);
+          } catch (error) {
+            // Said where it is put right, not in a notice that goes away.
+            problem.textContent = error && error.code === "url_not_allowed" ? t("newtab.url_invalid") : errorText(error);
+            problem.hidden = false;
+            urlInput.focus();
+            return false;
+          }
+          return true;
         },
       },
     ],
   });
-  await loadSites();
+  if (saved) await loadSites();
 }
 
-function siteTile(site) {
+function clearDropMarks() {
+  for (const node of sites.querySelectorAll(".drop-before, .drop-after")) node.classList.remove("drop-before", "drop-after");
+}
+
+function siteTile(site, index) {
   const label = site.title || site.host.replace(/^www\./, "");
+  const iconBox = h("span.nt-site-icon", favicon(site.favicon, site.host || label));
+  if (!site.favicon) {
+    iconBox.classList.add("lettered");
+    iconBox.style.setProperty("--tile-hue", String(hueOf(site.host || label)));
+  }
+  // A real link: its address shows on hover and goes along when it is
+  // dragged out; a click opens it through the browser.
   const tile = h(
     "a.nt-site",
-    { href: "#", title: `${label}\n${site.url}`, dataset: { siteId: site.id } },
-    h("span.nt-site-icon", favicon(site.favicon, site.host)),
+    {
+      href: WEB_URL.test(site.url) ? site.url : "#",
+      title: `${label}\n${site.url}`,
+      dataset: { siteId: site.id },
+      attrs: { role: "listitem", "aria-keyshortcuts": "Alt+ArrowLeft Alt+ArrowRight" },
+    },
+    iconBox,
     h("span.nt-site-label", { text: label })
   );
   tile.addEventListener("click", (event) => {
@@ -246,29 +287,72 @@ function siteTile(site) {
     openUrl(site.url, event);
   });
   tile.addEventListener("auxclick", (event) => {
-    if (event.button === 1) openUrl(site.url, event);
-  });
-  tile.addEventListener("contextmenu", (event) => {
+    if (event.button !== 1) return;
     event.preventDefault();
-    event.stopPropagation();
-    openTileMenu(event.clientX, event.clientY, site);
+    openUrl(site.url, event);
+  });
+  // Its own menu even though it is a link: edit and delete are only here.
+  withContextMenu(tile, () => siteMenu(site), true);
+  // Alt+arrows move a shortcut, as dragging does.
+  tile.addEventListener("keydown", (event) => {
+    if (!event.altKey || (event.key !== "ArrowLeft" && event.key !== "ArrowRight")) return;
+    event.preventDefault();
+    const to = index + (event.key === "ArrowLeft" ? -1 : 1);
+    if (to < 0 || to >= siteList.length) return;
+    moveSite(site, to).then(() => {
+      const moved = sites.querySelector(`[data-site-id="${site.id}"]`);
+      if (moved) moved.focus();
+    });
+  });
+  tile.addEventListener("dragstart", (event) => {
+    dragged = site;
+    tile.classList.add("dragging");
+    event.dataTransfer.effectAllowed = "copyMove";
+    event.dataTransfer.setData("text/uri-list", site.url);
+    event.dataTransfer.setData("text/plain", site.url);
+  });
+  tile.addEventListener("dragend", () => {
+    dragged = null;
+    tile.classList.remove("dragging");
+    clearDropMarks();
+  });
+  tile.addEventListener("dragover", (event) => {
+    if (!dragged || dragged.id === site.id) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "move";
+    const box = tile.getBoundingClientRect();
+    const after = event.clientX > box.left + box.width / 2;
+    clearDropMarks();
+    tile.classList.add(after ? "drop-after" : "drop-before");
+  });
+  tile.addEventListener("dragleave", () => tile.classList.remove("drop-before", "drop-after"));
+  tile.addEventListener("drop", (event) => {
+    if (!dragged || dragged.id === site.id) return;
+    event.preventDefault();
+    const box = tile.getBoundingClientRect();
+    const after = event.clientX > box.left + box.width / 2;
+    const from = siteList.findIndex((candidate) => candidate.id === dragged.id);
+    let to = index + (after ? 1 : 0);
+    if (from < to) to -= 1;
+    const moving = dragged;
+    clearDropMarks();
+    if (from !== to) moveSite(moving, to);
   });
   return tile;
 }
 
 function addSiteButton() {
-  const button = h(
+  return h(
     "button.nt-site.nt-site-add",
     {
       type: "button",
       title: t("newtab.add_site"),
-      attrs: { "data-action": "add-site" },
+      attrs: { "data-action": "add-site", "aria-label": t("newtab.add_site") },
       onclick: () => openSiteDialog(null),
     },
     h("span.nt-site-icon.add", icon("plus")),
     h("span.nt-site-label", { text: t("newtab.add_site") })
   );
-  return button;
 }
 
 async function loadSites() {
@@ -277,8 +361,13 @@ async function loadSites() {
     return;
   }
   const list = await call("newtab.sites");
-  mount(sites, ...(list || []).map(siteTile), addSiteButton());
+  siteList = Array.isArray(list) ? list : [];
+  // The "+" is always there, however many sites there are.
+  mount(sites, ...siteList.map(siteTile), addSiteButton());
 }
+
+// Added, changed or deleted in another tab or window.
+on("newtab.changed", () => loadSites().catch(() => {}));
 
 // ------------------------------------------------------------ Onboarding ----
 

@@ -238,7 +238,6 @@ export default {
 
   // ---- Нова вкладка ----
   "newtab.search_placeholder": "Введіть пошуковий запит або адресу",
-  "newtab.remove_site": "Прибрати з цієї сторінки",
   "newtab.private_title": "Приватне вікно",
   "newtab.private_text": "Історію, файли cookie й дані сайтів буде видалено після закриття вікна. Завантаження та закладки збережуться. Ваші дії, як і раніше, видно провайдеру, роботодавцю та сайтам, які ви відвідуєте.",
 
@@ -1915,4 +1914,13 @@ export default {
   "pm.rule.change_route": "Змінити проксі або маршрут…",
   "pm.rule.turn_off": "Вимкнути правило",
   "pm.rule.turn_on": "Увімкнути правило",
+  "newtab.sites_label": "Ваші сайти",
+  "newtab.menu_open_window": "Відкрити в новому вікні",
+  "newtab.menu_copy": "Копіювати адресу",
+  "newtab.deleted": "«{name}» прибрано зі стартової сторінки",
+  "newtab.undo": "Скасувати",
+  "newtab.add_button": "Додати",
+  "newtab.url_hint": "Значок сайту з'явиться, коли його буде відкрито. Порядок змінюється перетягуванням.",
+  "newtab.url_required": "Введіть адресу сайту.",
+  "newtab.url_invalid": "Це не адреса сайту. Приклад: example.com або https://example.com",
 };

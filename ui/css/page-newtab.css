@@ -148,14 +148,20 @@ body.page-newtab {
   color: var(--accent);
 }
 
-/* Up to four tiles a row, centred under the search box however many there
- * are: four grid tracks would be centred, not the tiles in them. */
+/* Up to four tiles a row (six in a wide window), centred under the search
+ * box however many there are: grid tracks would be centred, not the tiles
+ * in them. As many shortcuts as the user adds; the "+" is always last. */
 .nt-sites {
   display: flex;
   flex-wrap: wrap;
   justify-content: center;
   gap: 12px;
   max-width: calc(4 * 132px + 3 * 12px);
+}
+@media (min-width: 1100px) {
+  .nt-sites {
+    max-width: calc(6 * 132px + 5 * 12px);
+  }
 }
 .nt-sites:empty {
   display: none;
@@ -215,17 +221,43 @@ html[data-animations="on"][data-page-motion="on"] .nt-site:hover {
   color: var(--accent);
   font-size: calc(18px + var(--font-delta));
 }
+/* A site without an icon yet: its letter on a colour of its own. */
+.nt-site-icon.lettered {
+  border-color: hsl(var(--tile-hue, 250) 60% 55% / 0.35);
+  background: hsl(var(--tile-hue, 250) 70% 55% / 0.16);
+}
+.nt-site-icon.lettered .favicon.letter {
+  color: hsl(var(--tile-hue, 250) 80% 72%);
+  font-weight: 600;
+}
+html[data-theme="light"] .nt-site-icon.lettered .favicon.letter {
+  color: hsl(var(--tile-hue, 250) 70% 38%);
+}
+.nt-site:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+/* Reordering by dragging: where it would land. */
+.nt-site.dragging {
+  opacity: 0.4;
+}
+.nt-site.drop-before {
+  box-shadow: -3px 0 0 0 var(--accent);
+}
+.nt-site.drop-after {
+  box-shadow: 3px 0 0 0 var(--accent);
+}
+.field-error {
+  margin-top: 6px;
+  color: var(--danger);
+  font-size: var(--font-size-s);
+}
 .nt-site-label {
   max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   font-size: var(--font-size-s);
-}
-.nt-tile-menu {
-  position: fixed;
-  z-index: 40;
-  min-width: 200px;
 }
 
 /* ---- Onboarding wizard -------------------------------------------------- */

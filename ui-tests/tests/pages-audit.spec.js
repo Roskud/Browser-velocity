@@ -63,7 +63,8 @@ for (const sites of [1, 3, 7]) {
       };
     });
     for (const middle of geometry.rows) expect(Math.abs(middle - geometry.search)).toBeLessThanOrEqual(1);
-    expect(geometry.perRow).toEqual(sites === 7 ? [4, 4] : [sites + 1]);
+    // Six a row in a wide window; the "+" always last.
+    expect(geometry.perRow).toEqual(sites === 7 ? [6, 2] : [sites + 1]);
     expect(await count(page, "history.top_sites")).toBe(0);
     expect(errors).toEqual([]);
   });
@@ -74,16 +75,21 @@ test("new tab: manual add, context menu edit and delete work without history", a
   await expect(page.locator(".nt-site:not(.nt-site-add)")).toHaveCount(0);
   await page.locator('[data-action="add-site"]').click();
   const addDialog = page.locator(".dialog");
+  await expect(addDialog.locator(".field-label")).toHaveText(["Site name", "URL"]);
   await addDialog.locator('input[type="text"]').fill("My Site");
   await addDialog.locator('input[type="url"]').fill("https://mysite.example");
-  await addDialog.getByRole("button", { name: "Save" }).click();
+  await addDialog.getByRole("button", { name: "Add" }).click();
   expect(await last(page, "newtab.add_site")).toEqual({ title: "My Site", url: "https://mysite.example" });
+  await expect(addDialog).toHaveCount(0);
 
-  // Render an added shortcut and open its right-click menu.
+  // An added shortcut: a real link, with a menu of its own.
   await open(page, "newtab");
   const firstTile = page.locator(".nt-site:not(.nt-site-add)").first();
+  await expect(firstTile).toHaveAttribute("href", "https://github.com/");
   await firstTile.click({ button: "right" });
-  await expect(page.locator(".nt-tile-menu")).toBeVisible();
+  const menu = page.locator(".page-menu");
+  await expect(menu).toBeVisible();
+  await expect(menu.locator(".page-menu-item")).toHaveText(["Open", "Open in new tab", "Open in new window", "Copy address", "Edit", "Delete"]);
   await page.locator('[data-action="tile-edit"]').click();
   const editDialog = page.locator(".dialog");
   await editDialog.locator('input[type="text"]').fill("GitHub Updated");
@@ -91,8 +97,59 @@ test("new tab: manual add, context menu edit and delete work without history", a
   expect(await last(page, "newtab.update_site")).toEqual({ id: 1, title: "GitHub Updated", url: "https://github.com/" });
 
   await firstTile.click({ button: "right" });
+  await page.locator('[data-action="tile-open-window"]').click();
+  expect(await last(page, "tabs.open")).toEqual({ url: "https://github.com/", disposition: "new_window" });
+
+  // Deleting says so, with Undo that puts it back where it was.
+  await firstTile.click({ button: "right" });
   await page.locator('[data-action="tile-delete"]').click();
   expect(await last(page, "newtab.delete_site")).toEqual({ id: 1 });
+  await expect(page.locator(".page-toast")).toContainText("removed from the start page");
+  await page.locator('.page-toast [data-action="toast-action"]').click();
+  await expect.poll(() => count(page, "newtab.move_site")).toBe(1);
+  expect(await last(page, "newtab.add_site")).toEqual({ title: "GitHub", url: "https://github.com/" });
+  expect(await last(page, "newtab.move_site")).toEqual({ id: 4, index: 0 });
+  expect(await count(page, "history.top_sites")).toBe(0);
+  expect(errors).toEqual([]);
+});
+
+test("new tab: a wrong address is said in the dialog, which stays open", async ({ page }) => {
+  await open(page, "newtab", {
+    overrides: { "newtab.add_site": { __error: { code: "url_not_allowed", message: "please enter a valid web address" } } },
+  });
+  await page.locator('[data-action="add-site"]').click();
+  const dialog = page.locator(".dialog");
+  // Empty: asked for, nothing sent.
+  await dialog.getByRole("button", { name: "Add" }).click();
+  await expect(dialog.locator(".field-error")).toHaveText("Enter the address of the site.");
+  expect(await count(page, "newtab.add_site")).toBe(0);
+  await dialog.locator('input[type="url"]').fill("javascript:alert(1)");
+  await dialog.getByRole("button", { name: "Add" }).click();
+  await expect(dialog.locator(".field-error")).toContainText("This is not a web address");
+  await expect(dialog).toBeVisible();
+  await expect(page.locator(".page-toast")).toHaveCount(0);
+});
+
+test("new tab: shortcuts are reordered by dragging or Alt+arrows, and follow changes made elsewhere", async ({ page }) => {
+  const errors = await open(page, "newtab", { overrides: { "newtab.move_site": { moved: true } } });
+  const tiles = page.locator(".nt-site:not(.nt-site-add)");
+  await expect(tiles).toHaveCount(3);
+  // Drag the third before the first.
+  await tiles.nth(2).dragTo(tiles.nth(0), { targetPosition: { x: 5, y: 20 } });
+  await expect.poll(() => last(page, "newtab.move_site")).toEqual({ id: 3, index: 0 });
+  // Alt+Right moves the focused one a place on.
+  await tiles.nth(0).focus();
+  await page.keyboard.press("Alt+ArrowRight");
+  await expect.poll(() => last(page, "newtab.move_site")).toEqual({ id: 1, index: 1 });
+  // The menu key opens the same menu as a right-click.
+  await tiles.nth(1).focus();
+  await page.keyboard.press("Shift+F10");
+  await expect(page.locator(".page-menu")).toBeVisible();
+  await page.keyboard.press("Escape");
+  // Changed in another tab: shown here too.
+  const before = await count(page, "newtab.sites");
+  await page.evaluate(() => window.__mock.emit("newtab.changed", {}));
+  await expect.poll(() => count(page, "newtab.sites")).toBe(before + 1);
   expect(errors).toEqual([]);
 });
 

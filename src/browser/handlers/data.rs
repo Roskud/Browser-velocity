@@ -69,6 +69,33 @@ fn bookmark_error(err: bookmarks::BookmarkError) -> CmdError {
 
 /// Applies a settings change: validate, persist, update the running state.
 /// Returns whether a restart is needed for it to take effect.
+/// Tells every New Tab page that is open that the shortcuts changed: the
+/// one that changed them and the others, in this window or another.
+fn newtab_changed(app: &App) {
+    for win in app.windows.values() {
+        win.broadcast_page_event("newtab.changed", &json!({}));
+    }
+}
+
+/// Runs a change of the New Tab shortcuts on the database thread, answers
+/// with its result and, when it worked, tells the open New Tab pages.
+fn newtab_write<F>(core: &Core, responder: Responder, work: F) -> Handled
+where
+    F: FnOnce(&mut rusqlite::Connection) -> Result<Value, CmdError> + Send + 'static,
+{
+    core.db_then(
+        move |conn| Ok(work(conn)),
+        move |app, result: crate::storage::Result<Result<Value, CmdError>>| {
+            let reply = result.map_err(CmdError::from).and_then(|reply| reply);
+            if reply.is_ok() {
+                newtab_changed(app);
+            }
+            responder.send(reply);
+        },
+    );
+    None
+}
+
 pub fn set_setting(
     win: &mut BrowserWindow,
     core: &mut Core,
@@ -287,62 +314,35 @@ pub fn handle(
         }))),
 
         // ---- history -----------------------------------------------------
-        "history.top_sites" => {
-            #[derive(Deserialize, Default)]
-            #[serde(default)]
-            struct Top {
-                limit: u32,
-            }
-            let top: Top = parse!(raw);
-            let limit = top.limit.clamp(1, 24);
-            core.db_then(
-                move |conn| history::top_sites(conn, limit),
-                move |app, result| {
-                    responder.send(result.map_err(CmdError::from).map(|sites| {
-                        Value::Array(
-                            sites
-                                .into_iter()
-                                .map(|site| {
-                                    json!({
-                                        "url": site.url, "title": site.title, "host": site.host,
-                                        "visits": site.visit_count,
-                                        "favicon": app.core.favicons.get(&site.host),
-                                    })
-                                })
-                                .collect(),
-                        )
-                    }))
-                },
-            );
-            None
-        }
-        "history.remove_site" => {
-            #[derive(Deserialize)]
-            struct Site {
-                host: String,
-            }
-            let site: Site = parse!(raw);
-            db(core, responder, move |conn| {
-                history::hide_top_site(conn, &site.host)?;
-                Ok(Value::Null)
-            })
-        }
         "newtab.sites" => {
+            // Only what the user added by hand: never sites from the history.
             core.db_then(
-                |conn| history::list_newtab_sites(conn),
+                |conn| {
+                    let sites = history::list_newtab_sites(conn)?;
+                    let hosts: Vec<String> = sites.iter().map(|site| site.host.clone()).collect();
+                    let icons = history::favicons_of(conn, &hosts)?;
+                    Ok((sites, icons))
+                },
                 move |app, result| {
-                    responder.send(result.map_err(CmdError::from).map(|sites| {
+                    responder.send(result.map_err(CmdError::from).map(|(sites, icons)| {
                         Value::Array(
                             sites
                                 .into_iter()
                                 .map(|site| {
+                                    // What a page reported this run is the
+                                    // newest; the stored one otherwise.
+                                    let favicon = app
+                                        .core
+                                        .favicons
+                                        .get(&site.host)
+                                        .or_else(|| icons.get(&site.host));
                                     json!({
                                         "id": site.id,
                                         "title": site.title,
                                         "url": site.url,
                                         "host": site.host,
                                         "position": site.position,
-                                        "favicon": app.core.favicons.get(&site.host),
+                                        "favicon": favicon,
                                     })
                                 })
                                 .collect(),
@@ -372,14 +372,15 @@ pub fn handle(
                 move |conn| history::add_newtab_site(conn, &title, &normalized, now),
                 move |app, result| match result {
                     Ok(Some(site)) => {
-                        let host = site.host.clone();
+                        let favicon = app.core.favicons.get(&site.host).cloned();
+                        newtab_changed(app);
                         responder.send(Ok(json!({
                             "id": site.id,
                             "title": site.title,
                             "url": site.url,
                             "host": site.host,
                             "position": site.position,
-                            "favicon": app.core.favicons.get(&host),
+                            "favicon": favicon,
                         })));
                     }
                     Ok(None) => responder.send(Err(CmdError::new(
@@ -407,12 +408,11 @@ pub fn handle(
                 )));
             };
             let title = upd.title;
-            db(
+            newtab_write(
                 core,
                 responder,
                 move |conn| match history::update_newtab_site(conn, upd.id, &title, &normalized)? {
-                    Ok(true) => Ok(json!({ "updated": true })),
-                    Ok(false) => Ok(json!({ "updated": false })),
+                    Ok(updated) => Ok(json!({ "updated": updated })),
                     Err(code) => Err(CmdError::new(code, "please enter a valid web address")),
                 },
             )
@@ -423,8 +423,19 @@ pub fn handle(
                 id: i64,
             }
             let del: DeleteSite = parse!(raw);
-            db(core, responder, move |conn| {
+            newtab_write(core, responder, move |conn| {
                 Ok(json!({ "deleted": history::delete_newtab_site(conn, del.id)? }))
+            })
+        }
+        "newtab.move_site" => {
+            #[derive(Deserialize)]
+            struct MoveSite {
+                id: i64,
+                index: usize,
+            }
+            let mv: MoveSite = parse!(raw);
+            newtab_write(core, responder, move |conn| {
+                Ok(json!({ "moved": history::move_newtab_site(conn, mv.id, mv.index)? }))
             })
         }
         "onboarding.state" => {

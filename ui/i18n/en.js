@@ -238,7 +238,6 @@ export default {
 
   // ---- New tab ----
   "newtab.search_placeholder": "Search the web or enter an address",
-  "newtab.remove_site": "Remove from this page",
   "newtab.private_title": "Private window",
   "newtab.private_text":
     "History, cookies and site data are deleted when you close this window. Downloads and bookmarks are kept. Your activity is still visible to your internet provider, employer and the sites you visit.",
@@ -1917,4 +1916,13 @@ export default {
   "pm.rule.change_route": "Change proxy or route…",
   "pm.rule.turn_off": "Switch the rule off",
   "pm.rule.turn_on": "Switch the rule on",
+  "newtab.sites_label": "Your sites",
+  "newtab.menu_open_window": "Open in new window",
+  "newtab.menu_copy": "Copy address",
+  "newtab.deleted": "\"{name}\" removed from the start page",
+  "newtab.undo": "Undo",
+  "newtab.add_button": "Add",
+  "newtab.url_hint": "The icon of the site appears once it has been opened. Drag a site to change the order.",
+  "newtab.url_required": "Enter the address of the site.",
+  "newtab.url_invalid": "This is not a web address. Example: example.com or https://example.com",
 };

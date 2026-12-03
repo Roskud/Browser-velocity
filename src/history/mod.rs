@@ -739,6 +739,53 @@ pub fn delete_newtab_site(conn: &Connection, id: i64) -> Result<bool> {
     Ok(conn.execute("DELETE FROM newtab_sites WHERE id = ?1", [id])? > 0)
 }
 
+/// Moves a shortcut to `index` in the order of the New Tab page (dragged
+/// there, or put back where it was by "Undo"). Returns whether it exists.
+pub fn move_newtab_site(conn: &mut Connection, id: i64, index: usize) -> Result<bool> {
+    let tx = conn.transaction()?;
+    let mut ids: Vec<i64> = tx
+        .prepare("SELECT id FROM newtab_sites ORDER BY position, id")?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let Some(from) = ids.iter().position(|candidate| *candidate == id) else {
+        return Ok(false);
+    };
+    let moved = ids.remove(from);
+    ids.insert(index.min(ids.len()), moved);
+    {
+        let mut update = tx.prepare("UPDATE newtab_sites SET position = ?2 WHERE id = ?1")?;
+        for (position, id) in ids.iter().enumerate() {
+            update.execute(params![id, position as i64 + 1])?;
+        }
+    }
+    tx.commit()?;
+    Ok(true)
+}
+
+/// The stored icons of these hosts. The New Tab page asks for its
+/// shortcuts' icons here: the browser keeps only the most recent ones in
+/// memory, and a shortcut to a site last visited long ago must still show
+/// its own.
+pub fn favicons_of(
+    conn: &Connection,
+    hosts: &[String],
+) -> Result<std::collections::HashMap<String, String>> {
+    let mut stmt = conn.prepare_cached("SELECT data FROM favicons WHERE host = ?1")?;
+    let mut out = std::collections::HashMap::new();
+    for host in hosts {
+        if host.is_empty() || out.contains_key(host) {
+            continue;
+        }
+        if let Some(data) = stmt
+            .query_row([host], |row| row.get::<_, String>(0))
+            .optional()?
+        {
+            out.insert(host.clone(), data);
+        }
+    }
+    Ok(out)
+}
+
 /// Hosts of all bookmarked addresses.
 pub fn bookmarked_hosts(conn: &Connection) -> Result<std::collections::HashSet<String>> {
     let mut stmt = conn.prepare("SELECT url FROM bookmarks WHERE url IS NOT NULL")?;
@@ -1725,5 +1772,69 @@ mod tests {
         assert_eq!(remaining[0].title, "Updated");
         assert_eq!(remaining[0].url, "https://updated.example/home");
         assert!(remaining.iter().all(|s| s.id != ids[1]));
+        // Clearing history keeps nothing of it on the page either: no site
+        // appears there by itself, and a deleted one never comes back.
+        record_visit(&conn, "https://s1.example/", "S1", 2_000, Transition::Typed).unwrap();
+        assert!(list_newtab_sites(&conn)
+            .unwrap()
+            .iter()
+            .all(|s| s.id != ids[1]));
+    }
+
+    #[test]
+    fn newtab_sites_can_be_reordered_and_put_back() {
+        let mut conn = conn();
+        let ids: Vec<i64> = ["a", "b", "c", "d"]
+            .iter()
+            .map(|name| {
+                add_newtab_site(&conn, name, &format!("{name}.example"), 1)
+                    .unwrap()
+                    .unwrap()
+                    .id
+            })
+            .collect();
+        let order = |conn: &Connection| -> Vec<String> {
+            list_newtab_sites(conn)
+                .unwrap()
+                .into_iter()
+                .map(|s| s.title)
+                .collect()
+        };
+        assert!(move_newtab_site(&mut conn, ids[3], 0).unwrap());
+        assert_eq!(order(&conn), ["d", "a", "b", "c"]);
+        assert!(move_newtab_site(&mut conn, ids[3], 99).unwrap());
+        assert_eq!(order(&conn), ["a", "b", "c", "d"]);
+        assert!(move_newtab_site(&mut conn, ids[0], 2).unwrap());
+        assert_eq!(order(&conn), ["b", "c", "a", "d"]);
+        // Undo of a delete: added again at the end, then moved back.
+        assert!(delete_newtab_site(&conn, ids[2]).unwrap());
+        assert_eq!(order(&conn), ["b", "a", "d"]);
+        let again = add_newtab_site(&conn, "c", "c.example", 2)
+            .unwrap()
+            .unwrap();
+        assert!(move_newtab_site(&mut conn, again.id, 1).unwrap());
+        assert_eq!(order(&conn), ["b", "c", "a", "d"]);
+        assert!(!move_newtab_site(&mut conn, 9_999, 0).unwrap());
+    }
+
+    #[test]
+    fn a_shortcut_finds_its_stored_icon() {
+        let conn = conn();
+        conn.execute(
+            "INSERT INTO favicons (host, data, updated_at) VALUES ('old.example', 'data:image/png;base64,AA==', 1)",
+            [],
+        )
+        .unwrap();
+        let icons = favicons_of(
+            &conn,
+            &[
+                "old.example".to_string(),
+                "none.example".to_string(),
+                String::new(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(icons.len(), 1);
+        assert_eq!(icons["old.example"], "data:image/png;base64,AA==");
     }
 }
