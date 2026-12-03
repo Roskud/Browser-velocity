@@ -1,4 +1,5 @@
-// Velocity Browser - the site: language, motion, gallery and the latest release.
+// Velocity Browser - the site: language, the living background, liquid
+// glass, the little demos, and the latest release.
 "use strict";
 
 (() => {
@@ -6,133 +7,110 @@
   const root = document.documentElement;
   root.classList.add("js");
   const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const finePointer = window.matchMedia("(pointer: fine)").matches;
 
   // ------------------------------------------------------------ language --
-  // The page is written in Russian; English replaces it. The language is
-  // the visitor's (Russian for those who read it - Ukrainian, Belarusian and
-  // Kazakh speakers included), unless they chose one here.
+  // Written in Russian; English replaces it. Russian for those who read it
+  // (Ukrainian, Belarusian and Kazakh speakers too), unless chosen here.
 
   const en = {
     title: "Velocity Browser — a Windows browser with built-in VPN and proxies",
     description:
       "A fast Windows browser on Chromium: built-in proxies and VPN (VLESS, REALITY, Hysteria 2), subscriptions that update themselves, per-site rules, ad blocking and a password manager.",
-    "nav.features": "Features",
-    "nav.vpn": "VPN & proxies",
+    "nav.inside": "Inside",
+    "nav.vpn": "VPN",
     "nav.screens": "Screenshots",
     "nav.faq": "FAQ",
     "nav.download": "Download",
-    "hero.badge": "New: VPN subscriptions update themselves",
-    "hero.title1": "A browser with",
-    "hero.title2": "built right in",
+    "hero.badge": "VPN subscriptions now update themselves",
+    "hero.l1": "A fast browser.",
+    "hero.l2": "VPN already inside.",
     "hero.lead":
-      "A fast Windows browser on the Chromium engine. Proxies, VLESS, REALITY and Hysteria 2 VPN keys, rules for every site, ad blocking and a password manager — without extensions or separate apps.",
+      "Velocity is a Windows browser on the Chromium engine where proxies, VLESS, REALITY and Hysteria 2 VPN keys, rules for every site and ad blocking simply work — no extensions, no separate apps.",
     "hero.cta": "Download for Windows",
     "hero.cta_sub": "latest version",
-    "hero.portable": "Portable version",
-    "hero.portable_sub": "one .exe, no install",
-    "hero.meta": "Windows 10 and 11 · 64-bit · free",
-    "chip.rule": "youtube.com → VPN",
-    "chip.left": "Subscription: 27 days left",
-    "chip.blocked": "Trackers blocked",
-    "stats.rust": "browser core",
-    "stats.engine": "Microsoft's WebView2 engine",
-    "stats.size": "installer",
-    "stats.langs": "interface languages",
-    "features.eyebrow": "Features",
-    "features.title": "Everything you need, already inside",
-    "features.lead":
-      "No need for a dozen extensions and a VPN client running on the side: Velocity does it itself and tells you honestly what is going on.",
-    "f.proxy.t": "Proxies and VPN, no extra apps",
-    "f.proxy.d":
-      "HTTP, HTTPS, SOCKS5 and VPN keys: VLESS (REALITY, TLS, gRPC, XHTTP) and Hysteria 2. Passwords and keys are stored encrypted.",
-    "f.sub.t": "Subscriptions update themselves",
-    "f.sub.d":
-      "Like Happ and v2rayN: paste the link once — keys update at every start and as often as the panel asks. Each key shows how many days and how much traffic are left.",
-    "f.rules.t": "Rules for every site",
-    "f.rules.d": "This site through the VPN, that one directly, an ad network blocked. A rule is one click away in the address bar.",
-    "f.kill.t": "No silent leaks",
-    "f.kill.d":
-      "When a proxy stops responding, sites do not go out directly: kill switch, backup servers and rotation. Deleting a proxy never breaks your rules — the browser offers a replacement.",
-    "f.ads.t": "Ad and tracker blocking",
-    "f.ads.d": "A built-in filter, tracking prevention, a WebRTC policy, site permissions and clearing data on exit.",
-    "f.pass.t": "Password manager",
-    "f.pass.d": "Offers to save a password after you sign in, fills it in and suggests a strong one on sign-up. Kept in Windows' protected storage.",
-    "f.import.t": "Move in within a minute",
-    "f.import.d": "Bookmarks, history, open tabs and sign-ins from Chrome, Edge, Yandex Browser, Opera, Brave, Vivaldi and Firefox.",
-    "f.ext.t": "Chrome and Edge extensions",
-    "f.ext.d": "Install from the Chrome Web Store and Microsoft Edge Add-ons — with a clear list of permissions before you do.",
-    "f.tabs.t": "Tabs that don't eat memory",
-    "f.tabs.d": "Background tabs sleep and unload, and the Performance page shows the memory and CPU of every process.",
-    "f.vol.t": "Volume up to 300%",
-    "f.vol.d": "Every tab has its own volume — make a quiet video louder, or tone down a noisy tab.",
-    "f.look.t": "Your look",
-    "f.look.d": "Light, dark or system theme, six accents, floating tabs, animations and a new tab backdrop — every effect can be turned off on its own.",
-    "f.start.t": "A start page that is yours",
-    "f.start.d": "A clock, search, and the sites you added yourself. No tiles from your history — what you delete stays deleted.",
-    "more.profiles": "Profiles",
-    "more.private": "Private windows",
-    "more.translate": "Page translation",
-    "more.tabproxy": "A proxy per tab",
-    "more.downloads": "Downloads with retry",
-    "more.recover": "Recovery from engine crashes",
-    "more.update": "One-click updates",
-    "more.tray": "Minimize to tray",
-    "vpn.eyebrow": "VPN subscriptions",
+    "hero.github": "Code on GitHub",
+    "hero.github_sub": "open source",
+    "hero.meta": "Windows 10 and 11 · 64-bit · free · a portable version needs no install",
+    "float.rule": "youtube.com → VPN",
+    "float.left": "27 days left",
+    "float.blocked": "trackers blocked",
+    "inside.title": "What's inside",
+    "inside.lead": "These aren't pictures — go on: switch the server, crank the volume, make a password.",
+    "b.servers.t": "Proxies and VPN, no extra apps",
+    "b.servers.d": "HTTP, HTTPS, SOCKS5, VLESS and Hysteria 2 — one click to switch, just like here.",
+    "b.servers.via": "Now through",
+    "srv.de": "Germany",
+    "srv.nl": "Netherlands",
+    "srv.fi": "Finland",
+    "srv.direct": "Direct",
+    "srv.direct_d": "no proxy",
+    "b.sub.t": "Subscriptions update themselves",
+    "b.sub.d": "At start and as often as the panel asks. Each key shows what's left.",
+    "b.sub.days": "days left",
+    "b.sub.updated": "updated just now",
+    "b.sub.keys": "3 keys · 1 new",
+    "b.vol.t": "Volume up to 300%",
+    "b.kill.t": "No silent leaks",
+    "b.kill.label": "Mandatory proxy",
+    "b.kill.on": "Proxy down — sites wait instead of going direct.",
+    "b.kill.off": "Proxy down — sites would go out directly, and you're told.",
+    "b.rules.t": "Every site its own road",
+    "b.rules.d": "A rule in one click from the address bar. Deleting a rule never touches its proxy.",
+    "b.rules.direct": "direct",
+    "b.rules.block": "block",
+    "b.pass.t": "Password manager",
+    "b.pass.d": "Saves, fills in and invents strong passwords.",
+    "b.pass.new": "Another",
+    "b.ads.t": "Ads and trackers",
+    "b.ads.d": "requests never reached you",
+    "b.import.t": "Move in within a minute",
+    "b.import.d": "Bookmarks, history, tabs and sign-ins.",
+    "b.import.yandex": "Yandex Browser",
+    "b.theme.t": "Your look",
+    "b.theme.d": "Dark, light or as Windows. Six accents.",
+    "b.theme.flip": "Switch theme",
+    "b.tabs.t": "Tabs fall asleep",
+    "b.tabs.d": "Background tabs spend no memory until you come back.",
+    "b.ext.t": "Chrome and Edge extensions",
+    "b.ext.d": "From the Chrome Web Store and Edge Add-ons — permissions shown first.",
+    "b.start.t": "A start page that's yours",
+    "b.start.d": "A clock, search and the sites you added. No tiles from your history.",
     "vpn.title": "Paste the link and forget it",
     "vpn.s1.t": "Paste a subscription link",
-    "vpn.s1.d": "or vless:// and hy2:// keys. The browser shows what is inside before anything is added — and warns you about unsafe keys.",
+    "vpn.s1.d": "or vless://, hy2:// keys. The browser shows what's inside before anything is added — and warns about unsafe keys.",
     "vpn.s2.t": "Keys update themselves",
-    "vpn.s2.d":
-      "At every start and as often as the panel asks. Rules, favourites and order stay; a key that disappears is marked, not silently removed.",
+    "vpn.s2.d": "At every start and as often as the panel asks. Rules and favourites stay; a key that disappears is marked, never silently removed.",
     "vpn.s3.t": "Time and traffic in sight",
     "vpn.s3.d": "Small text under every key: how long until the subscription ends and how much traffic is used.",
     "demo.facts": "27 days left · 259 MB of ∞ · 3 keys",
     "demo.refresh": "Update",
-    "demo.updated": "Updated just now · updates itself every 1 hour",
-    "demo.k1": "Germany",
-    "demo.k2": "Netherlands",
-    "demo.k3": "Finland",
-    "demo.new": "new",
     "demo.left": "⏱ 27 days left · 259 MB of ∞",
-    "rules.eyebrow": "Routing",
-    "rules.title": "Every site takes its own road",
-    "rules.lead":
-      "A rule is a site and an action: through a chosen proxy or VPN, directly, or blocked. The first match from the top wins, and “Check a route” tells you why a site goes the way it does.",
-    "rules.t1": "Deleting a rule never touches its proxy",
-    "rules.t2": "A proxy can be switched off without deleting it",
-    "rules.t3": "A rule's site whose proxy is unavailable is blocked, not sent directly",
-    "route.tab": "Tab",
-    "route.direct": "→ direct",
-    "route.block": "→ blocked",
-    "screens.eyebrow": "A closer look",
-    "screens.title": "Tidy, fast, nothing extra",
+    "demo.new": "new",
+    "screens.title": "How it looks",
     "shot.newtab": "New tab",
-    "shot.proxy": "Proxy Manager",
+    "shot.proxy": "Proxies",
     "shot.privacy": "Privacy",
     "shot.extensions": "Extensions",
     "shot.settings": "Settings",
     "shot.performance": "Performance",
-    "shot.dark": "Dark theme",
-    "shot.light": "Light theme",
     "honest.title": "Honest about privacy",
     "honest.text":
       "Proxies and VPNs hide your network address, but they do not make you anonymous: signing in and cookies still tell sites who you are. Velocity does not promise the impossible — it shows where each site really goes and never sends traffic directly without your consent.",
-    "dl.eyebrow": "Download",
-    "dl.title": "Velocity Browser",
     "dl.loading": "The latest version on GitHub",
     "dl.installer": "Installer",
     "dl.portable": "Portable version",
-    "dl.sums": "SHA256 checksums",
+    "dl.sums": "SHA256",
     "dl.all": "All versions",
     "dl.changes": "What's new",
+    "dl.github": "Source code",
     "dl.s1.t": "Download the installer",
     "dl.s1.d": "Windows 10 or 11 (x64) is needed. WebView2 comes with Windows 11; if it is missing, the installer offers to get it from Microsoft.",
     "dl.s2.t": "Confirm the start",
     "dl.s2.d": "The files are not signed with a certificate, so SmartScreen warns about an unknown publisher: “More info” → “Run anyway”.",
     "dl.s3.t": "Take the short setup",
     "dl.s3.d": "On the first start a wizard offers a theme and the basic connection settings — skip it and come back any time.",
-    "faq.eyebrow": "Questions",
-    "faq.title": "Frequently asked",
+    "faq.title": "Questions",
     "faq.q1": "Is it free?",
     "faq.a1": "Yes. Velocity is free and its source code is on GitHub. Proxies and VPN keys are your own — the browser sells no subscriptions.",
     "faq.q2": "Which VPNs and proxies are supported?",
@@ -149,23 +127,24 @@
     "faq.q6": "Is there a macOS or Linux version?",
     "faq.a6": "Not yet: Velocity is built on the WebView2 engine and runs on Windows 10 and 11 (x64).",
     "footer.source": "Source code on GitHub",
-    "footer.notices": "Third-party components",
     "footer.issues": "Report a problem",
-    rotate: ["VPN", "proxies", "site rules", "ad blocking"],
+    "footer.notices": "Third-party components",
     released: (date) => `Released ${date}`,
     sizeUnits: ["B", "KB", "MB", "GB"],
+    servers: { de: "Germany", nl: "Netherlands", fi: "Finland", direct: "direct connection" },
   };
 
   const ru = {
     title: document.title,
     description: document.querySelector('meta[name="description"]').content,
-    rotate: ["VPN", "прокси", "правила для сайтов", "защита от рекламы"],
     released: (date) => `Опубликована ${date}`,
     sizeUnits: ["Б", "КБ", "МБ", "ГБ"],
+    servers: { de: "Германия", nl: "Нидерланды", fi: "Финляндия", direct: "прямое подключение" },
+    "b.kill.off": "Прокси упал — сайты пойдут напрямую, и браузер об этом скажет.",
   };
-  // The Russian of every element is what the page itself says.
-  for (const node of document.querySelectorAll("[data-i18n]")) ru[node.dataset.i18n] = node.textContent;
-
+  for (const node of document.querySelectorAll("[data-i18n]")) {
+    if (!(node.dataset.i18n in ru)) ru[node.dataset.i18n] = node.textContent;
+  }
   const dictionaries = { ru, en };
   const RUSSIAN_READERS = ["ru", "uk", "be", "kk"];
 
@@ -176,7 +155,7 @@
       const saved = localStorage.getItem("velocity-site-lang");
       if (saved && dictionaries[saved]) return saved;
     } catch {
-      // Storage may be off; the visitor's language then decides.
+      // Storage may be off; the visitor's languages decide.
     }
     const languages = navigator.languages && navigator.languages.length ? navigator.languages : [navigator.language || "en"];
     for (const language of languages) {
@@ -189,6 +168,7 @@
 
   let lang = detectLanguage();
   const listeners = [];
+  const t = (key) => dictionaries[lang][key];
 
   function applyLanguage(next, remember) {
     lang = next;
@@ -209,50 +189,298 @@
       try {
         localStorage.setItem("velocity-site-lang", lang);
       } catch {
-        // Not remembered: the next visit asks the browser again.
+        // Not remembered.
       }
     }
     for (const listener of listeners) listener();
   }
-
   for (const button of document.querySelectorAll(".lang button")) {
     button.addEventListener("click", () => applyLanguage(button.dataset.lang, true));
   }
 
-  // -------------------------------------------------------------- rotator --
+  // ---------------------------------------------------- living background --
+  // A flowing field in the logo's colours, with a ribbon of light like the
+  // road through its V. Drawn small and stretched: it is soft anyway.
 
-  const rotator = document.querySelector(".rotator-word");
-  let rotateIndex = 0;
-  function showWord(index, animate) {
-    const words = dictionaries[lang].rotate;
-    const word = words[index % words.length];
-    if (!animate || reduced) {
-      rotator.textContent = word;
-      return;
+  const canvas = document.querySelector(".bg");
+  (function background() {
+    const gl = canvas.getContext("webgl", { antialias: false, alpha: false, powerPreference: "low-power" });
+    if (!gl) return;
+    const vertex = "attribute vec2 p;void main(){gl_Position=vec4(p,0.,1.);}";
+    const fragment = `
+precision mediump float;
+uniform vec2 res; uniform float time; uniform vec2 mouse; uniform float scroll;
+float hash(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}
+float noise(vec2 p){vec2 i=floor(p),f=fract(p);vec2 u=f*f*(3.-2.*f);
+  return mix(mix(hash(i),hash(i+vec2(1,0)),u.x),mix(hash(i+vec2(0,1)),hash(i+vec2(1,1)),u.x),u.y);}
+float fbm(vec2 p){float v=0.,a=.5;for(int i=0;i<5;i++){v+=a*noise(p);p=p*2.03+vec2(1.7,9.2);a*=.5;}return v;}
+void main(){
+  vec2 uv=gl_FragCoord.xy/res; vec2 p=(gl_FragCoord.xy-.5*res)/res.y;
+  float t=time*.045;
+  p.y+=scroll*.35;
+  p+=(mouse-.5)*.08;
+  vec2 q=vec2(fbm(p*1.3+vec2(0.,t)),fbm(p*1.3+vec2(5.2,1.3)-t));
+  vec2 w=vec2(fbm(p*1.5+2.2*q+vec2(1.7,9.2)+t*1.4),fbm(p*1.5+2.2*q+vec2(8.3,2.8)-t));
+  float f=fbm(p*1.15+2.6*w);
+  vec3 ink=vec3(.024,.032,.098);
+  vec3 cyan=vec3(.12,.9,1.),blue=vec3(.18,.42,1.),indigo=vec3(.27,.19,1.),violet=vec3(.55,.18,1.),magenta=vec3(.84,.3,1.);
+  vec3 col=mix(blue,violet,smoothstep(.2,.9,w.x));
+  col=mix(col,cyan,smoothstep(.45,.95,q.y)*.8);
+  col=mix(col,magenta,smoothstep(.55,1.,w.y)*.55);
+  col=mix(col,indigo,smoothstep(.6,1.,q.x)*.4);
+  float glow=smoothstep(.32,.92,f);
+  vec3 c=mix(ink,col,glow*.78);
+  // the ribbon of light
+  float y=.18*sin(p.x*1.6+t*7.)+.08*sin(p.x*3.7-t*5.)-.05;
+  float d=abs(p.y-y);
+  float ribbon=exp(-d*d*900.)*.55+exp(-d*d*60.)*.18;
+  ribbon*=smoothstep(-1.3,-.2,p.x)*smoothstep(1.6,.4,p.x);
+  c+=ribbon*mix(cyan,vec3(1.),.5);
+  // depth: darker at the edges and further down the page
+  c*=.55+.45*smoothstep(1.6,.15,length(p*vec2(.8,1.)));
+  c*=1.-.25*smoothstep(.0,1.,scroll);
+  gl_FragColor=vec4(c,1.);
+}`;
+    const compile = (type, source) => {
+      const shader = gl.createShader(type);
+      gl.shaderSource(shader, source);
+      gl.compileShader(shader);
+      return gl.getShaderParameter(shader, gl.COMPILE_STATUS) ? shader : null;
+    };
+    const vs = compile(gl.VERTEX_SHADER, vertex);
+    const fs = compile(gl.FRAGMENT_SHADER, fragment);
+    if (!vs || !fs) return;
+    const program = gl.createProgram();
+    gl.attachShader(program, vs);
+    gl.attachShader(program, fs);
+    gl.linkProgram(program);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) return;
+    gl.useProgram(program);
+    const buffer = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+    const location = gl.getAttribLocation(program, "p");
+    gl.enableVertexAttribArray(location);
+    gl.vertexAttribPointer(location, 2, gl.FLOAT, false, 0, 0);
+    const uRes = gl.getUniformLocation(program, "res");
+    const uTime = gl.getUniformLocation(program, "time");
+    const uMouse = gl.getUniformLocation(program, "mouse");
+    const uScroll = gl.getUniformLocation(program, "scroll");
+    const mouse = { x: 0.5, y: 0.5, tx: 0.5, ty: 0.5 };
+    const SCALE = 0.42;
+    const resize = () => {
+      canvas.width = Math.max(1, Math.round(innerWidth * SCALE));
+      canvas.height = Math.max(1, Math.round(innerHeight * SCALE));
+      gl.viewport(0, 0, canvas.width, canvas.height);
+    };
+    resize();
+    addEventListener("resize", resize);
+    addEventListener(
+      "pointermove",
+      (event) => {
+        mouse.tx = event.clientX / innerWidth;
+        mouse.ty = 1 - event.clientY / innerHeight;
+      },
+      { passive: true }
+    );
+    const started = performance.now();
+    let last = 0;
+    const frame = (now) => {
+      if (!reduced) requestAnimationFrame(frame);
+      if (document.hidden || now - last < 33) return;
+      last = now;
+      mouse.x += (mouse.tx - mouse.x) * 0.05;
+      mouse.y += (mouse.ty - mouse.y) * 0.05;
+      const scroll = Math.min(1, scrollY / Math.max(1, document.body.scrollHeight - innerHeight));
+      gl.uniform2f(uRes, canvas.width, canvas.height);
+      gl.uniform1f(uTime, reduced ? 40 : (now - started) / 1000 + 40);
+      gl.uniform2f(uMouse, mouse.x, mouse.y);
+      gl.uniform1f(uScroll, scroll);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    };
+    requestAnimationFrame((now) => {
+      frame(now + 40);
+      canvas.classList.add("ready");
+    });
+  })();
+
+  // ----------------------------------------------------------- liquid glass --
+  // In Chromium the edge of a glass surface bends what is behind it: a
+  // displacement map made for the surface's own size and corners, used by
+  // an SVG filter in its backdrop-filter. Elsewhere the glass stays frosted.
+
+  const chromium = !!(navigator.userAgentData && navigator.userAgentData.brands && navigator.userAgentData.brands.some((brand) => /Chromium|Chrome|Edge/.test(brand.brand)));
+  const SVGNS = "http://www.w3.org/2000/svg";
+  const defs = document.querySelector(".svg-defs defs");
+  let filterSeq = 0;
+
+  function displacementMap(width, height, radius, bezel) {
+    const scale = Math.min(1, 220 / Math.max(width, height));
+    const W = Math.max(8, Math.round(width * scale));
+    const H = Math.max(8, Math.round(height * scale));
+    const r = Math.min(radius * scale, W / 2, H / 2);
+    const b = Math.max(2, bezel * scale);
+    const map = document.createElement("canvas");
+    map.width = W;
+    map.height = H;
+    const context = map.getContext("2d");
+    const image = context.createImageData(W, H);
+    const data = image.data;
+    for (let y = 0; y < H; y += 1) {
+      for (let x = 0; x < W; x += 1) {
+        const px = x + 0.5 - W / 2;
+        const py = y + 0.5 - H / 2;
+        const qx = Math.abs(px) - (W / 2 - r);
+        const qy = Math.abs(py) - (H / 2 - r);
+        let distance;
+        let nx;
+        let ny;
+        if (qx > 0 && qy > 0) {
+          const length = Math.hypot(qx, qy) || 1;
+          distance = r - length;
+          nx = qx / length;
+          ny = qy / length;
+        } else if (qx > qy) {
+          distance = r - qx;
+          nx = 1;
+          ny = 0;
+        } else {
+          distance = r - qy;
+          nx = 0;
+          ny = 1;
+        }
+        nx *= Math.sign(px) || 1;
+        ny *= Math.sign(py) || 1;
+        const edge = Math.max(0, Math.min(1, 1 - distance / b));
+        const strength = edge * edge * (3 - 2 * edge);
+        const index = (y * W + x) * 4;
+        data[index] = 128 + nx * strength * 127;
+        data[index + 1] = 128 + ny * strength * 127;
+        data[index + 2] = 128;
+        data[index + 3] = 255;
+      }
     }
-    rotator.classList.add("out");
-    setTimeout(() => {
-      rotator.textContent = word;
-      rotator.classList.remove("out");
-    }, 320);
+    context.putImageData(image, 0, 0);
+    return map.toDataURL();
   }
-  listeners.push(() => showWord(rotateIndex, false));
-  if (!reduced) {
-    setInterval(() => {
+
+  const LIQUID = {
+    // [backdrop after the bend, depth of the bend in px, width of the bezel as a share of the smaller side]
+    lens: ["blur(1.2px) saturate(1.6) brightness(1.1)", 30, 0.62],
+    orb: ["blur(2px) saturate(1.8) brightness(1.06)", 60, 0.3],
+    default: ["blur(5px) saturate(1.9) brightness(1.05)", 44, 0.45],
+  };
+
+  function makeLiquid(element) {
+    const kind = element.dataset.liquid;
+    const [after, depth, bezelShare] = LIQUID[kind] || LIQUID.default;
+    const id = `lg-${(filterSeq += 1)}`;
+    const filter = document.createElementNS(SVGNS, "filter");
+    filter.setAttribute("id", id);
+    filter.setAttribute("x", "0");
+    filter.setAttribute("y", "0");
+    filter.setAttribute("width", "100%");
+    filter.setAttribute("height", "100%");
+    filter.setAttribute("color-interpolation-filters", "sRGB");
+    const image = document.createElementNS(SVGNS, "feImage");
+    image.setAttribute("x", "0");
+    image.setAttribute("y", "0");
+    image.setAttribute("preserveAspectRatio", "none");
+    image.setAttribute("result", "map");
+    const displace = document.createElementNS(SVGNS, "feDisplacementMap");
+    displace.setAttribute("in", "SourceGraphic");
+    displace.setAttribute("in2", "map");
+    displace.setAttribute("scale", String(depth));
+    displace.setAttribute("xChannelSelector", "R");
+    displace.setAttribute("yChannelSelector", "G");
+    filter.append(image, displace);
+    defs.append(filter);
+    let drawn = "";
+    const draw = () => {
+      const box = element.getBoundingClientRect();
+      const width = Math.round(box.width);
+      const height = Math.round(box.height);
+      if (!width || !height || `${width}x${height}` === drawn) return;
+      drawn = `${width}x${height}`;
+      const radius = parseFloat(getComputedStyle(element).borderTopLeftRadius) || 0;
+      const bezel = Math.min(width, height) * bezelShare;
+      image.setAttribute("href", displacementMap(width, height, Math.min(radius, width / 2, height / 2), bezel));
+      image.setAttribute("width", String(width));
+      image.setAttribute("height", String(height));
+      element.style.backdropFilter = `url(#${id}) ${after}`;
+    };
+    draw();
+    if ("ResizeObserver" in window) {
+      let pending = 0;
+      new ResizeObserver(() => {
+        clearTimeout(pending);
+        pending = setTimeout(draw, 120);
+      }).observe(element);
+    }
+  }
+
+  if (chromium && !reduced) {
+    for (const element of document.querySelectorAll("[data-liquid]")) {
+      // Coloured glass is opaque: nothing behind it to bend.
+      if (element.classList.contains("btn-accent")) continue;
+      makeLiquid(element);
+    }
+  }
+
+  // Light that follows the pointer over glass.
+  if (finePointer && !reduced) {
+    for (const glass of document.querySelectorAll(".glass, .btn-glass")) {
+      glass.addEventListener("pointermove", (event) => {
+        const box = glass.getBoundingClientRect();
+        glass.style.setProperty("--px", `${event.clientX - box.left}px`);
+        glass.style.setProperty("--py", `${event.clientY - box.top}px`);
+      });
+    }
+  }
+
+  // -------------------------------------------------------------- the lens --
+  // Follows the pointer over the hero; drifts on its own otherwise.
+
+  const hero = document.querySelector(".hero");
+  const lens = document.querySelector(".lens");
+  if (hero && lens && !reduced) {
+    const size = () => lens.offsetWidth || 190;
+    const state = { x: hero.clientWidth * 0.18, y: 140, tx: 0, ty: 0, pointer: false, last: 0 };
+    hero.addEventListener("pointermove", (event) => {
+      const box = hero.getBoundingClientRect();
+      state.tx = event.clientX - box.left - size() / 2;
+      state.ty = event.clientY - box.top - size() / 2;
+      state.pointer = true;
+      state.last = performance.now();
+    });
+    hero.addEventListener("pointerleave", () => (state.pointer = false));
+    const step = (now) => {
+      requestAnimationFrame(step);
       if (document.hidden) return;
-      rotateIndex += 1;
-      showWord(rotateIndex, true);
-    }, 2600);
+      if (!state.pointer || now - state.last > 4000) {
+        // A slow figure of eight across the headline.
+        const s = now / 5200;
+        const copy = hero.querySelector("h1").getBoundingClientRect();
+        const box = hero.getBoundingClientRect();
+        state.tx = copy.left - box.left + (copy.width - size()) * (0.5 + 0.45 * Math.sin(s));
+        state.ty = copy.top - box.top + (copy.height - size()) * (0.5 + 0.4 * Math.sin(s * 2));
+      }
+      state.x += (state.tx - state.x) * 0.08;
+      state.y += (state.ty - state.y) * 0.08;
+      lens.style.setProperty("--lx", `${state.x.toFixed(1)}px`);
+      lens.style.setProperty("--ly", `${state.y.toFixed(1)}px`);
+    };
+    requestAnimationFrame(step);
   }
 
   // ---------------------------------------------------- reveal on scroll --
 
   const groups = new Map();
-  for (const node of document.querySelectorAll(".reveal")) {
+  for (const node of document.querySelectorAll(".rise")) {
     const parent = node.parentElement;
     const index = groups.get(parent) || 0;
     groups.set(parent, index + 1);
-    node.style.setProperty("--delay", `${Math.min(index, 8) * 70}ms`);
+    node.style.setProperty("--delay", `${Math.min(index, 10) * 60}ms`);
   }
   const revealed = (node) => {
     node.classList.add("in");
@@ -269,62 +497,134 @@
       },
       { rootMargin: "0px 0px -8% 0px", threshold: 0.08 }
     );
-    for (const node of document.querySelectorAll(".reveal")) observer.observe(node);
+    for (const node of document.querySelectorAll(".rise")) observer.observe(node);
   } else {
-    for (const node of document.querySelectorAll(".reveal")) revealed(node);
+    for (const node of document.querySelectorAll(".rise")) revealed(node);
   }
 
   function countUp(node) {
     const target = Number(node.dataset.count) || 0;
+    if (node.dataset.counting) return;
+    node.dataset.counting = "1";
     if (reduced) {
       node.textContent = target.toLocaleString(lang);
       return;
     }
     const started = performance.now();
     const step = (now) => {
-      const progress = Math.min(1, (now - started) / 1600);
+      const progress = Math.min(1, (now - started) / 1800);
       const eased = 1 - Math.pow(1 - progress, 3);
       node.textContent = Math.round(target * eased).toLocaleString(lang);
       if (progress < 1) requestAnimationFrame(step);
+      else node.dataset.value = String(target);
     };
     requestAnimationFrame(step);
   }
 
-  // ------------------------------------------------------------------- nav --
-
-  const nav = document.querySelector(".nav");
-  const onScroll = () => nav.classList.toggle("scrolled", window.scrollY > 8);
-  window.addEventListener("scroll", onScroll, { passive: true });
-  onScroll();
-
-  // ----------------------------------------------------------- pointer fx --
-
-  if (!reduced && window.matchMedia("(pointer: fine)").matches) {
-    for (const card of document.querySelectorAll(".card")) {
-      card.addEventListener("pointermove", (event) => {
-        const box = card.getBoundingClientRect();
-        card.style.setProperty("--mx", `${event.clientX - box.left}px`);
-        card.style.setProperty("--my", `${event.clientY - box.top}px`);
-      });
-    }
-    const visual = document.querySelector(".hero-visual");
-    const win = document.querySelector(".window");
-    if (visual && win) {
-      visual.addEventListener("pointermove", (event) => {
-        const box = visual.getBoundingClientRect();
-        const x = (event.clientX - box.left) / box.width - 0.5;
-        const y = (event.clientY - box.top) / box.height - 0.5;
-        win.style.transform = `rotateY(${-9 + x * 12}deg) rotateX(${5 - y * 10}deg)`;
-        win.style.setProperty("--gx", `${(x + 0.5) * 100}%`);
-        win.style.setProperty("--gy", `${(y + 0.5) * 100}%`);
-      });
-      visual.addEventListener("pointerleave", () => {
-        win.style.transform = "";
-      });
-    }
+  // The blocker keeps blocking.
+  const ads = document.querySelector(".ads-count");
+  if (ads && !reduced) {
+    setInterval(() => {
+      if (!ads.dataset.value || document.hidden) return;
+      const value = Number(ads.dataset.value) + 1 + Math.floor(Math.random() * 3);
+      ads.dataset.value = String(value);
+      ads.textContent = value.toLocaleString(lang);
+    }, 1400);
   }
 
-  // --------------------------------------------------------------- gallery --
+  // ------------------------------------------------------------- demos ----
+
+  // Servers: pick one.
+  const serversTile = document.querySelector(".t-servers");
+  const options = [...document.querySelectorAll(".servers li")];
+  const via = document.querySelector(".route-now .via");
+  let server = "de";
+  function chooseServer(name, focus) {
+    server = name;
+    for (const option of options) {
+      const chosen = option.dataset.server === name;
+      option.setAttribute("aria-selected", String(chosen));
+      option.tabIndex = chosen ? 0 : -1;
+      if (chosen && focus) option.focus();
+    }
+    via.textContent = t("servers")[name];
+    serversTile.classList.toggle("direct", name === "direct");
+  }
+  for (const option of options) {
+    option.addEventListener("click", () => chooseServer(option.dataset.server, false));
+    option.addEventListener("keydown", (event) => {
+      const step = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 }[event.key];
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        chooseServer(option.dataset.server, true);
+      } else if (step) {
+        event.preventDefault();
+        const at = options.indexOf(option);
+        chooseServer(options[(at + step + options.length) % options.length].dataset.server, true);
+      }
+    });
+  }
+  listeners.push(() => chooseServer(server, false));
+
+  // Volume.
+  const range = document.querySelector(".vol-range");
+  const volumeTile = document.querySelector(".t-volume");
+  const volumeValue = document.querySelector(".vol-value");
+  const eq = document.querySelector(".eq");
+  const showVolume = () => {
+    const value = Number(range.value);
+    volumeValue.textContent = `${value}%`;
+    range.style.setProperty("--fill", `${(value / 300) * 100}%`);
+    eq.style.setProperty("--v", String(Math.max(0.05, value / 300)));
+    volumeTile.classList.toggle("boost", value > 100);
+  };
+  range.addEventListener("input", showVolume);
+  showVolume();
+
+  // Kill switch.
+  const kill = document.querySelector(".kill-toggle");
+  const killNote = document.querySelector(".kill-note");
+  const showKill = () => {
+    killNote.textContent = t(kill.checked ? "b.kill.on" : "b.kill.off");
+    killNote.classList.toggle("ok", kill.checked);
+    killNote.classList.toggle("warn", !kill.checked);
+  };
+  kill.addEventListener("change", showKill);
+  listeners.push(showKill);
+
+  // Passwords.
+  const passValue = document.querySelector(".pass-value");
+  const CHARS = "abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789!#$%&*+-=?@";
+  const strongPassword = () => {
+    const bytes = new Uint32Array(18);
+    crypto.getRandomValues(bytes);
+    return [...bytes].map((n, i) => (i === 6 || i === 12 ? "-" : CHARS[n % CHARS.length])).join("");
+  };
+  const newPassword = () => {
+    const target = strongPassword();
+    if (reduced) {
+      passValue.textContent = target;
+      return;
+    }
+    let frame = 0;
+    const scramble = () => {
+      frame += 1;
+      passValue.textContent = target
+        .split("")
+        .map((char, i) => (i < frame * 1.5 || char === "-" ? char : CHARS[Math.floor(Math.random() * CHARS.length)]))
+        .join("");
+      if (frame * 1.5 < target.length) requestAnimationFrame(scramble);
+    };
+    scramble();
+  };
+  document.querySelector(".pass-new").addEventListener("click", newPassword);
+  newPassword();
+
+  // Theme.
+  const themeTile = document.querySelector(".t-theme");
+  document.querySelector(".theme-flip").addEventListener("click", () => themeTile.classList.toggle("light"));
+
+  // ------------------------------------------------------------- gallery --
 
   const shots = {
     newtab: { url: "velocity://newtab", width: 1180, height: 398 },
@@ -334,36 +634,46 @@
     settings: { url: "velocity://settings", width: 1180, height: 760 },
     performance: { url: "velocity://performance", width: 1180, height: 760 },
   };
+  const seg = document.querySelector(".seg");
+  const thumb = document.createElement("span");
+  thumb.className = "seg-thumb";
+  seg.prepend(thumb);
   const image = document.querySelector(".gallery-img");
   const urlLabel = document.querySelector(".frame-url");
-  const tabs = [...document.querySelectorAll(".tabs button")];
+  const tabs = [...seg.querySelectorAll("button")];
+  let shot = "newtab";
+  const placeThumb = () => {
+    const active = tabs.find((tab) => tab.dataset.shot === shot);
+    if (!active) return;
+    thumb.style.width = `${active.offsetWidth}px`;
+    thumb.style.height = `${active.offsetHeight}px`;
+    thumb.style.transform = `translate(${active.offsetLeft}px, ${active.offsetTop}px)`;
+  };
   function selectShot(name, focus) {
-    const shot = shots[name];
-    if (!shot) return;
+    if (!shots[name]) return;
+    shot = name;
     for (const tab of tabs) {
       const selected = tab.dataset.shot === name;
       tab.setAttribute("aria-selected", String(selected));
       tab.tabIndex = selected ? 0 : -1;
       if (selected && focus) tab.focus();
     }
-    urlLabel.textContent = shot.url;
+    placeThumb();
+    urlLabel.textContent = shots[name].url;
     const swap = () => {
-      image.width = shot.width;
-      image.height = shot.height;
+      image.width = shots[name].width;
+      image.height = shots[name].height;
       image.src = `img/screenshot-${name}.png`;
       image.alt = tabs.find((tab) => tab.dataset.shot === name).textContent;
     };
-    if (reduced) {
-      swap();
-      return;
-    }
+    if (reduced) return swap();
     image.classList.add("swap");
     setTimeout(() => {
       swap();
       const done = () => image.classList.remove("swap");
       if (image.complete) requestAnimationFrame(done);
       else image.addEventListener("load", done, { once: true });
-    }, 220);
+    }, 200);
   }
   for (const tab of tabs) {
     tab.addEventListener("click", () => selectShot(tab.dataset.shot, false));
@@ -375,20 +685,49 @@
       selectShot(tabs[(at + step + tabs.length) % tabs.length].dataset.shot, true);
     });
   }
+  addEventListener("resize", placeThumb);
+  listeners.push(() => requestAnimationFrame(placeThumb));
   selectShot("newtab", false);
-  // Preloaded once the page is idle, so that a tab switches at once.
-  window.addEventListener("load", () => {
+  addEventListener("load", () => {
+    placeThumb();
     setTimeout(() => {
       for (const name of Object.keys(shots)) new Image().src = `img/screenshot-${name}.png`;
     }, 1200);
   });
 
-  // ------------------------------------------------------ latest release --
+  // ------------------------------------------- the release and the stars --
+  // From GitHub's API, kept for half an hour (it answers a visitor only so
+  // many times an hour). Without it the links still lead to the release.
+
+  const CACHE_MS = 30 * 60 * 1000;
+  function cached(key, url, pick, show) {
+    let entry = null;
+    try {
+      entry = JSON.parse(localStorage.getItem(key) || "null");
+    } catch {
+      entry = null;
+    }
+    if (entry && entry.data) show(entry.data);
+    if (entry && Date.now() - entry.at < CACHE_MS) return;
+    fetch(url, { headers: { Accept: "application/vnd.github+json" } })
+      .then((response) => (response.ok ? response.json() : null))
+      .then((json) => {
+        if (!json) return;
+        const data = pick(json);
+        if (!data) return;
+        try {
+          localStorage.setItem(key, JSON.stringify({ at: Date.now(), data }));
+        } catch {
+          // Not kept.
+        }
+        show(data);
+      })
+      .catch(() => {});
+  }
 
   let release = null;
-
   function formatSize(bytes) {
-    const units = dictionaries[lang].sizeUnits;
+    const units = t("sizeUnits");
     let value = bytes;
     let unit = 0;
     while (value >= 1024 && unit < units.length - 1) {
@@ -397,22 +736,21 @@
     }
     return `${value.toLocaleString(lang, { maximumFractionDigits: value >= 10 ? 0 : 1 })} ${units[unit]}`;
   }
-
   function showRelease() {
     if (!release) return;
     const version = String(release.tag_name || "").replace(/^v/, "");
-    const assets = Array.isArray(release.assets) ? release.assets : [];
+    const assets = release.assets || [];
     const installer = assets.find((asset) => /setup\.exe$/i.test(asset.name));
     const portable = assets.find((asset) => asset.name === "velocity.exe");
     const sums = assets.find((asset) => /^SHA256SUMS/i.test(asset.name));
     const date = release.published_at ? new Date(release.published_at).toLocaleDateString(lang, { day: "numeric", month: "long", year: "numeric" }) : "";
     for (const node of document.querySelectorAll(".release-version")) node.textContent = version;
-    for (const node of document.querySelectorAll(".release-date")) node.textContent = date ? dictionaries[lang].released(date) : "";
+    for (const node of document.querySelectorAll(".release-tag")) node.textContent = version;
+    for (const node of document.querySelectorAll(".release-date")) node.textContent = date ? t("released")(date) : "";
     for (const node of document.querySelectorAll(".release-line")) node.textContent = `v${version}${installer ? ` · ${formatSize(installer.size)}` : ""}`;
     if (installer) {
       for (const link of document.querySelectorAll(".download-installer")) link.href = installer.browser_download_url;
       for (const node of document.querySelectorAll(".installer-meta")) node.textContent = `${installer.name} · ${formatSize(installer.size)}`;
-      for (const node of document.querySelectorAll(".installer-size")) node.textContent = `≈ ${formatSize(installer.size)}`;
     }
     if (portable) {
       for (const link of document.querySelectorAll(".download-portable")) link.href = portable.browser_download_url;
@@ -421,43 +759,33 @@
     if (sums) for (const link of document.querySelectorAll(".sums-link")) link.href = sums.browser_download_url;
   }
   listeners.push(showRelease);
-
-  // Without it the buttons still lead to the latest release on GitHub. What
-  // GitHub said is kept for half an hour: its API answers a visitor only so
-  // many times an hour.
-  const CACHE_KEY = "velocity-site-release";
-  const CACHE_MS = 30 * 60 * 1000;
-  const keep = (data) => {
-    try {
-      const { tag_name, published_at, assets } = data;
-      const slim = (assets || []).map(({ name, size, browser_download_url }) => ({ name, size, browser_download_url }));
-      localStorage.setItem(CACHE_KEY, JSON.stringify({ at: Date.now(), data: { tag_name, published_at, assets: slim } }));
-    } catch {
-      // Not kept: asked again next time.
+  cached(
+    "velocity-site-release",
+    `https://api.github.com/repos/${REPO}/releases/latest`,
+    (json) =>
+      json.tag_name
+        ? {
+            tag_name: json.tag_name,
+            published_at: json.published_at,
+            assets: (json.assets || []).map(({ name, size, browser_download_url }) => ({ name, size, browser_download_url })),
+          }
+        : null,
+    (data) => {
+      release = data;
+      showRelease();
     }
-  };
-  let cached = null;
-  try {
-    cached = JSON.parse(localStorage.getItem(CACHE_KEY) || "null");
-  } catch {
-    cached = null;
-  }
-  if (cached && cached.data && cached.data.tag_name) {
-    release = cached.data;
-    showRelease();
-  }
-  if (!cached || Date.now() - cached.at > CACHE_MS) {
-    fetch(`https://api.github.com/repos/${REPO}/releases/latest`, { headers: { Accept: "application/vnd.github+json" } })
-      .then((response) => (response.ok ? response.json() : null))
-      .then((data) => {
-        if (data && data.tag_name) {
-          release = data;
-          keep(data);
-          showRelease();
-        }
-      })
-      .catch(() => {});
-  }
+  );
+  cached(
+    "velocity-site-stars",
+    `https://api.github.com/repos/${REPO}`,
+    (json) => (typeof json.stargazers_count === "number" ? { stars: json.stargazers_count } : null),
+    (data) => {
+      for (const node of document.querySelectorAll(".stars")) {
+        node.textContent = data.stars.toLocaleString(lang);
+        node.hidden = false;
+      }
+    }
+  );
 
   applyLanguage(lang, false);
 })();
