@@ -1041,6 +1041,11 @@ impl SelfTest {
                     run: step_graphics,
                 },
                 Step {
+                    name: "error_report_is_made_from_the_log",
+                    timeout: second(10),
+                    run: step_error_report,
+                },
+                Step {
                     name: "extension_installed_and_kept_to_websites",
                     timeout: second(60),
                     run: step_extension,
@@ -5899,6 +5904,40 @@ fn step_graphics(_test: &mut SelfTest, app: &mut App, _first: bool) -> Poll {
         return Poll::Fail(format!(
             "{detail} - with the default setting the engine runs with acceleration"
         ));
+    }
+    Poll::Pass(detail)
+}
+
+/// The error report as the Settings page would show it, made on a real
+/// Windows from this run's own log: the facts are there, the log's warnings
+/// are there (this run has written some by now), and neither the user's
+/// profile folder nor the name in it is.
+fn step_error_report(_test: &mut SelfTest, app: &mut App, _first: bool) -> Poll {
+    let report = crate::report::commands::make(&app.core, crate::report::Kind::Manual);
+    let text = report.markdown();
+    let detail = format!(
+        "{:?}: {} line(s) of the log, {} characters; version {}, system {:?}, engine {:?}",
+        report.title(),
+        report.log.len(),
+        text.chars().count(),
+        report.version,
+        report.os,
+        report.engine,
+    );
+    if report.version != crate::VERSION || report.os.is_empty() || report.engine.is_empty() {
+        return Poll::Fail(format!("{detail} - a fact is missing"));
+    }
+    if report.log.is_empty() {
+        return Poll::Fail(format!("{detail} - the log gave no line"));
+    }
+    if let Ok(home) = std::env::var("USERPROFILE") {
+        let user = home.rsplit(['\\', '/']).next().unwrap_or("");
+        let lower = text.to_lowercase();
+        if lower.contains(&home.to_lowercase())
+            || (user.len() > 2 && lower.contains(&format!("\\users\\{}", user.to_lowercase())))
+        {
+            return Poll::Fail(format!("{detail} - the report names the user's folder"));
+        }
     }
     Poll::Pass(detail)
 }
