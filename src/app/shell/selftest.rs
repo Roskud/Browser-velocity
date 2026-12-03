@@ -108,6 +108,26 @@ gtag('event', 'checkout', { event_callback: function () { document.title = 'Velo
 const DRAFT_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Velocity Draft Page</title></head>
 <body><p>A reply that is not sent yet</p><script>document.designMode = "on";</script></body></html>"#;
 
+/// One of the many tabs of `step_many_tabs`: an ordinary article - text,
+/// styles, a little script - with its number in the title.
+fn many_page(number: &str) -> String {
+    let number: String = number
+        .chars()
+        .filter(char::is_ascii_digit)
+        .take(4)
+        .collect();
+    let paragraph = "<p>Velocity measures what a tab costs: the memory of the engine's \
+        processes with the tab open, asleep and unloaded. This page stands in for an \
+        ordinary article - some text, a style sheet, a little script.</p>";
+    format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>Velocity Many {number}</title>\
+         <style>body{{font:16px/1.5 system-ui;max-width:720px;margin:auto}}p{{margin:0 0 1em}}</style>\
+         </head><body><h1>Tab {number}</h1>{}<script>document.body.dataset.ready = \"1\";</script>\
+         </body></html>",
+        paragraph.repeat(40)
+    )
+}
+
 /// A page that holds nothing typed, of its own: the step that opens it
 /// leaves its address in the history, where other steps look for theirs.
 const IDLE_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Velocity Idle Page</title></head>
@@ -421,6 +441,12 @@ fn serve(
             "",
             IDLE_PAGE.as_bytes().to_vec(),
         ),
+        many if many.starts_with("/many-") => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            "",
+            many_page(&many["/many-".len()..]).into_bytes(),
+        ),
         "/translate-page" => (
             "200 OK",
             "text/html; charset=utf-8",
@@ -500,6 +526,8 @@ pub struct SelfTest {
     /// The two background tabs of `step_typed_input`: the page being written
     /// in, and a page that holds nothing typed.
     typed_tabs: Option<(TabId, TabId)>,
+    /// The measurement of `step_many_tabs`, while it runs.
+    many: Option<ManyTabs>,
     /// Start of the idle measurement: when, and the processor time used
     /// until then by the browser process and by the engine (ms).
     idle_start: Option<(Instant, u64, u64)>,
@@ -894,6 +922,11 @@ impl SelfTest {
                     run: step_idle,
                 },
                 Step {
+                    name: "many_tabs_memory",
+                    timeout: second(60),
+                    run: step_many_tabs,
+                },
+                Step {
                     name: "extension_installed_and_kept_to_websites",
                     timeout: second(60),
                     run: step_extension,
@@ -938,6 +971,7 @@ impl SelfTest {
             switch_last: None,
             prepared_phase: 0,
             typed_tabs: None,
+            many: None,
             idle_start: None,
             menu_phase: 0,
             menu_shape: (0, 0),
@@ -4997,6 +5031,221 @@ fn step_clear_data(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
 
 /// How long the idle measurement lasts.
 const IDLE_WINDOW: Duration = Duration::from_secs(3);
+
+/// How many tabs `step_many_tabs` opens.
+const MANY_TABS: usize = 20;
+/// How long memory is left to settle after each change before it is read.
+const MANY_SETTLE: Duration = Duration::from_secs(3);
+
+/// The engine's processes at one moment, summed.
+#[derive(Clone, Copy, Debug, Default)]
+struct EngineSnapshot {
+    working_set: u64,
+    private_bytes: u64,
+    processes: usize,
+    renderers: usize,
+}
+
+impl EngineSnapshot {
+    fn of(app: &App) -> EngineSnapshot {
+        let processes = app.core.engine_processes();
+        EngineSnapshot {
+            working_set: processes.iter().map(|p| p.usage.working_set).sum(),
+            private_bytes: processes.iter().map(|p| p.usage.private_bytes).sum(),
+            processes: processes.len(),
+            renderers: processes.iter().filter(|p| p.kind == "renderer").count(),
+        }
+    }
+
+    /// Megabytes more than `base`, in working set and private memory.
+    fn above(&self, base: &EngineSnapshot) -> (f64, f64) {
+        let mb = |now: u64, then: u64| (now as f64 - then as f64) / (1024.0 * 1024.0);
+        (
+            mb(self.working_set, base.working_set),
+            mb(self.private_bytes, base.private_bytes),
+        )
+    }
+}
+
+/// Where `step_many_tabs` is.
+struct ManyTabs {
+    phase: u8,
+    tabs: Vec<TabId>,
+    since: Instant,
+    open_ms: f64,
+    base: EngineSnapshot,
+    loaded: EngineSnapshot,
+    asleep: EngineSnapshot,
+    unloaded: EngineSnapshot,
+    slept: usize,
+    restore_started: Option<Instant>,
+}
+
+/// What tabs cost and what sleeping and unloading give back - measured on
+/// the real engine, not estimated: MANY_TABS background tabs with ordinary
+/// pages are opened, and the memory of the engine's processes is read with
+/// them loaded, asleep (`TrySuspend` and the low memory target) and
+/// unloaded; then one unloaded tab is opened again and timed. The figures
+/// are the report's; the step fails only if unloading does not end the
+/// tabs' renderer processes, which is what it is for.
+fn step_many_tabs(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    if first {
+        let base = EngineSnapshot::of(app);
+        let core = &mut app.core;
+        let Some(win) = app.windows.values_mut().next() else {
+            return Poll::Fail("no window".into());
+        };
+        let started = Instant::now();
+        let tabs: Vec<TabId> = (1..=MANY_TABS)
+            .map(|n| {
+                let url = test.server.url(&format!("/many-{n}"));
+                win.open_tab(core, &url, InsertAt::End, false, None, DEFAULT_CONTEXT)
+            })
+            .collect();
+        test.many = Some(ManyTabs {
+            phase: 0,
+            tabs,
+            since: Instant::now(),
+            open_ms: started.elapsed().as_secs_f64() * 1000.0,
+            base,
+            loaded: EngineSnapshot::default(),
+            asleep: EngineSnapshot::default(),
+            unloaded: EngineSnapshot::default(),
+            slept: 0,
+            restore_started: None,
+        });
+        return Poll::Pending;
+    }
+    let Some(many) = test.many.as_mut() else {
+        return Poll::Fail("the tabs were not opened".into());
+    };
+    let settled = many.since.elapsed() >= MANY_SETTLE;
+    match many.phase {
+        // Every tab has its page.
+        0 => {
+            let Some(win) = app.windows.values().next() else {
+                return Poll::Fail("no window".into());
+            };
+            let loaded = many
+                .tabs
+                .iter()
+                .filter(|id| {
+                    win.strip.get(**id).is_some_and(|tab| {
+                        !tab.loading
+                            && tab.state == TabState::Live
+                            && tab.title.starts_with("Velocity Many ")
+                    })
+                })
+                .count();
+            test.progress = Some(format!("{loaded} of {MANY_TABS} tabs loaded"));
+            if loaded == MANY_TABS {
+                many.phase = 1;
+                many.since = Instant::now();
+            }
+            Poll::Pending
+        }
+        // Loaded and settled: read, then put every tab to sleep.
+        1 if settled => {
+            many.loaded = EngineSnapshot::of(app);
+            let core = &mut app.core;
+            let Some(win) = app.windows.values_mut().next() else {
+                return Poll::Fail("no window".into());
+            };
+            many.slept = many
+                .tabs
+                .iter()
+                .filter(|id| win.sleep_tab(core, **id))
+                .count();
+            many.phase = 2;
+            many.since = Instant::now();
+            Poll::Pending
+        }
+        // Asleep: read, then unload every tab.
+        2 if settled => {
+            many.asleep = EngineSnapshot::of(app);
+            let core = &mut app.core;
+            let Some(win) = app.windows.values_mut().next() else {
+                return Poll::Fail("no window".into());
+            };
+            for id in &many.tabs {
+                win.discard_tab(core, *id);
+            }
+            many.phase = 3;
+            many.since = Instant::now();
+            Poll::Pending
+        }
+        // Unloaded: read, then open one of them again.
+        3 if settled => {
+            many.unloaded = EngineSnapshot::of(app);
+            let core = &mut app.core;
+            let Some(win) = app.windows.values_mut().next() else {
+                return Poll::Fail("no window".into());
+            };
+            many.restore_started = Some(Instant::now());
+            win.activate_tab(core, many.tabs[0]);
+            many.phase = 4;
+            Poll::Pending
+        }
+        4 => {
+            let core = &mut app.core;
+            let Some(win) = app.windows.values_mut().next() else {
+                return Poll::Fail("no window".into());
+            };
+            let back = win.strip.get(many.tabs[0]).is_some_and(|tab| {
+                !tab.loading && tab.state == TabState::Live && tab.title == "Velocity Many 1"
+            });
+            if !back {
+                return Poll::Pending;
+            }
+            let restore_ms = many
+                .restore_started
+                .map_or(0.0, |at| at.elapsed().as_secs_f64() * 1000.0);
+            if let Some(id) = test.first_tab {
+                win.activate_tab(core, id);
+            }
+            win.close_tabs(core, &many.tabs);
+            let many = test.many.take().expect("present above");
+            let tabs = MANY_TABS as f64;
+            let (loaded_ws, loaded_private) = many.loaded.above(&many.base);
+            let (asleep_ws, asleep_private) = many.asleep.above(&many.base);
+            let (unloaded_ws, unloaded_private) = many.unloaded.above(&many.base);
+            let detail = format!(
+                "{MANY_TABS} background tabs opened in {:.0} ms of the window's thread ({:.1} ms each); \
+                 engine memory above the start (working set / private, MB): loaded {:.0} / {:.0} \
+                 ({:.1} / {:.1} per tab; engine processes {} -> {}, of them renderers {} -> {}), \
+                 asleep ({} of {MANY_TABS} slept) {:.0} / {:.0}, unloaded {:.0} / {:.0} (renderer \
+                 processes {}); an unloaded tab was back with its page in {:.0} ms",
+                many.open_ms,
+                many.open_ms / tabs,
+                loaded_ws,
+                loaded_private,
+                loaded_ws / tabs,
+                loaded_private / tabs,
+                many.base.processes,
+                many.loaded.processes,
+                many.base.renderers,
+                many.loaded.renderers,
+                many.slept,
+                asleep_ws,
+                asleep_private,
+                unloaded_ws,
+                unloaded_private,
+                many.unloaded.renderers,
+                restore_ms,
+            );
+            // Unloading is for ending the tabs' renderers: a couple may
+            // still be on their way out, or serve another tab.
+            if many.unloaded.renderers > many.base.renderers + 2 {
+                return Poll::Fail(format!(
+                    "{detail} - unloading left {} renderer processes where {} were before",
+                    many.unloaded.renderers, many.base.renderers
+                ));
+            }
+            Poll::Pass(detail)
+        }
+        _ => Poll::Pending,
+    }
+}
 
 fn engine_cpu_ms(app: &App) -> u64 {
     app.core
