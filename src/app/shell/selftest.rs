@@ -1808,21 +1808,25 @@ fn step_page_menu(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                 }
                 return Poll::Pending;
             };
-            let offers_new_tab = win.page_menu().is_some_and(|menu| {
-                matches!(
-                    menu.actions.first(),
-                    Some(crate::browser::context_menu::ContextAction::OpenInNewTab(target))
-                        if *target == link
-                )
+            use crate::browser::context_menu::ContextAction;
+            // "Open link" first, as in other browsers; "in a new tab" among
+            // the browser's own entries.
+            let opens_first = win.page_menu().is_some_and(|menu| {
+                matches!(menu.actions.first(), Some(ContextAction::OpenLink(target)) if *target == link)
             });
-            if !offers_new_tab {
+            let new_tab = win.page_menu().and_then(|menu| {
+                menu.actions.iter().position(|action| {
+                    matches!(action, ContextAction::OpenInNewTab(target) if *target == link)
+                })
+            });
+            let Some(new_tab) = new_tab.filter(|_| opens_first) else {
                 return Poll::Fail(format!(
-                    "the menu of a link does not offer to open it in a new tab ({own} own entries): {:?}",
+                    "the menu of a link does not offer to open it, then to open it in a new tab ({own} own entries): {:?}",
                     labels(win)
                 ));
-            }
+            };
             test.menu_shape.0 = own;
-            win.answer_page_menu(core, None, Some(0));
+            win.answer_page_menu(core, None, Some(new_tab));
             test.menu_phase = 5;
             Poll::Pending
         }
