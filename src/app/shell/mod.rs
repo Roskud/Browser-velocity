@@ -948,6 +948,22 @@ impl App {
             }
             return;
         }
+        if !force && self.core.settings.confirm_close_multiple && win.strip.len() > 1 {
+            win.closing = false;
+            let count = win.strip.len();
+            win.add_infobar(
+                "info",
+                "close-multiple-tabs",
+                "infobar.confirm_close_multiple",
+                json!({ "count": count }),
+                vec![InfobarAction {
+                    id: "close_anyway".into(),
+                    label_key: "infobar.close_anyway".into(),
+                    primary: true,
+                }],
+            );
+            return;
+        }
         if last {
             // `begin_exit` also forgets what was downloaded in private
             // windows: this one may well be the only private one.

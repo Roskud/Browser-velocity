@@ -510,7 +510,7 @@ fn infobar_action(win: &mut BrowserWindow, core: &mut Core, id: u64, action: &st
         ("proxy-down", "open_proxy") => {
             win.open_internal(core, crate::navigation::InternalPage::Proxy)
         }
-        ("close-with-downloads", "close_anyway") => {
+        ("close-with-downloads" | "close-multiple-tabs", "close_anyway") => {
             core.queue(AppAction::ForceCloseWindow(win.id()))
         }
         ("quit-with-downloads", "quit_anyway") => core.queue(AppAction::ForceQuit),

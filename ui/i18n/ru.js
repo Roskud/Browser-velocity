@@ -366,6 +366,7 @@ export default {
   "infobar.downloads_running": "Загрузки ещё выполняются. При закрытии браузера они будут отменены.",
   "infobar.window_downloads_running": "В этом окне ещё выполняются загрузки. При его закрытии они будут отменены.",
   "infobar.close_anyway": "Всё равно закрыть",
+  "infobar.confirm_close_multiple": "Закрыть окно? В нём открыто вкладок: {count}.",
   "infobar.external_open": "Сайт {site} пытается открыть приложение «{app}».",
   "infobar.external_open_unknown": "Этот веб-сайт пытается открыть приложение «{app}».",
   "infobar.external_always": "Всегда разрешать для этого сайта",

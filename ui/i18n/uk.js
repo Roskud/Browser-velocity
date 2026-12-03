@@ -362,6 +362,7 @@ export default {
   "infobar.downloads_running": "Завантаження ще виконуються. Під час закриття браузера їх буде скасовано.",
   "infobar.window_downloads_running": "У цьому вікні ще виконуються завантаження. Під час його закриття їх буде скасовано.",
   "infobar.close_anyway": "Все одно закрити",
+  "infobar.confirm_close_multiple": "Закрити вікно з {count} відкритими вкладками?",
   "infobar.external_open": "Сайт {site} намагається відкрити застосунок «{app}».",
   "infobar.external_open_unknown": "Цей вебсайт намагається відкрити застосунок «{app}».",
   "infobar.external_always": "Завжди дозволяти для цього сайту",

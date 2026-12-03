@@ -364,6 +364,7 @@ export default {
   "infobar.downloads_running": "Downloads are still running. Closing the browser will cancel them.",
   "infobar.window_downloads_running": "Downloads are still running in this window. Closing it will cancel them.",
   "infobar.close_anyway": "Close anyway",
+  "infobar.confirm_close_multiple": "Close this window with {count} open tabs?",
   "infobar.external_open": "{site} wants to open {app}.",
   "infobar.external_open_unknown": "This website wants to open {app}.",
   "infobar.external_always": "Always allow for this site",
