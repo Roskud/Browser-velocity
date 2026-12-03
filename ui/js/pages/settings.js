@@ -2348,6 +2348,7 @@ const views = {
           "div.group",
           row(t("set.passwords.autofill"), t("set.passwords.autofill.desc"), bool("password_autofill")),
           row(t("set.passwords.offer_save"), t("set.passwords.offer_save.desc"), bool("password_offer_save")),
+          row(t("set.passwords.suggest"), t("set.passwords.suggest.desc"), bool("password_suggest")),
           ...neverSaveRows(),
           row(t("set.autofill"), "", bool("general_autofill")),
           row(t("set.passwords.engine"), t("set.passwords.engine.desc"), bool("password_autosave"))

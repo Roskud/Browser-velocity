@@ -771,6 +771,10 @@ test("saved passwords: offering and saving have switches, and a site never offer
   await expect(autofill).toBeChecked();
   await autofill.uncheck({ force: true });
   await expect.poll(() => page.evaluate(() => window.__mock.last("settings.set"))).toEqual({ key: "password_autofill", value: false });
+  const suggest = page.locator(".row", { hasText: "Suggest a strong password when signing up" }).locator("input[type=checkbox]");
+  await expect(suggest).toBeChecked();
+  await suggest.uncheck({ force: true });
+  await expect.poll(() => page.evaluate(() => window.__mock.last("settings.set"))).toEqual({ key: "password_suggest", value: false });
   const chip = page.locator(".chip", { hasText: "http://old.example" });
   await expect(chip).toBeVisible();
   await chip.getByRole("button", { name: "Offer again for http://old.example" }).click();

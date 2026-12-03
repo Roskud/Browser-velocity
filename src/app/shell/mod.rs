@@ -1515,6 +1515,7 @@ const SPARE_SETTINGS: &[&str] = &[
     "general_autofill",
     "password_autofill",
     "password_offer_save",
+    "password_suggest",
     "block_notification_requests",
     "devtools_enabled",
     "file_urls_enabled",
