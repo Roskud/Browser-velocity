@@ -603,7 +603,9 @@ impl Core {
             block_notification_requests: self.settings.block_notification_requests,
             filter: self.filter.clone(),
             tracking: self.settings.tracking_prevention,
-            password_assist: self.settings.password_autofill || self.settings.password_offer_save,
+            password_assist: self.settings.password_autofill
+                || self.settings.password_offer_save
+                || self.settings.password_suggest,
         }
     }
 
