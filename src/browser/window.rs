@@ -284,6 +284,9 @@ pub struct BrowserWindow {
     pending_logins: HashMap<TabId, passwords::PendingLogin>,
     /// Saved accounts offered to the page of a tab.
     fill_offers: HashMap<TabId, passwords::FillOffer>,
+    /// A strong password offered to the page of a tab: its site and the
+    /// document it was offered to.
+    new_password_offers: HashMap<TabId, (String, u64)>,
     /// Sites whose saved accounts the user asked not to be offered in this
     /// window.
     password_fill_declined: std::collections::HashSet<String>,
@@ -476,6 +479,7 @@ impl BrowserWindow {
             translate_declined: Default::default(),
             pending_logins: HashMap::new(),
             fill_offers: HashMap::new(),
+            new_password_offers: HashMap::new(),
             password_fill_declined: Default::default(),
             nav: HashMap::new(),
             // A guess until the toolbar reports: it does with its first

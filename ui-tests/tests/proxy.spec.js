@@ -891,3 +891,44 @@ test("in Russian, numbers carry Russian units and the table fits a narrow window
   expect(header.height).toBeLessThan(40);
   expect(errors).toEqual([]);
 });
+
+test("the result of a check opens the proxy's check history", async ({ page }) => {
+  const now = Date.now();
+  const errors = await open(page, {
+    "proxy.history": [
+      { checked_at: now - 60000, ok: true, status: "ok", latency_ms: 80, external_ip: "203.0.113.10", country: "DE", error: null },
+      { checked_at: now - 3600000, ok: false, status: "auth_failed", latency_ms: null, external_ip: null, country: null, error: "rejected" },
+      { checked_at: now - 7200000, ok: true, status: "ok", latency_ms: 120, external_ip: "203.0.113.10", country: null, error: null },
+    ],
+  });
+  const row = page.locator("tbody tr", { hasText: "Frankfurt 1" });
+  await row.locator('[data-action="history"]').first().click();
+  expect(await page.evaluate(() => window.__mock.last("proxy.history"))).toEqual({ id: 7 });
+  const box = page.locator(".dialog");
+  await expect(box).toContainText("Check history — Frankfurt 1");
+  await expect(box).toContainText("Succeeded: 2 of 3, average latency 100 ms");
+  await expect(box.locator(".history-table tbody tr")).toHaveCount(3);
+  await expect(box.locator(".history-table tbody tr.bad")).toHaveCount(1);
+  await expect(box).toContainText("203.0.113.10 · DE");
+  expect(errors).toEqual([]);
+});
+
+test("proxies are moved by dragging or Alt+arrows, favorites stay first, and not while filtered", async ({ page }) => {
+  const errors = await open(page, { "proxy.move": null });
+  const row = (id) => page.locator(`.proxy-table tbody tr[data-id="${id}"]`);
+  await expect(row(8)).toHaveAttribute("draggable", "true");
+  await row(9).dragTo(row(8), { targetPosition: { x: 200, y: 4 } });
+  await expect.poll(() => page.evaluate(() => window.__mock.last("proxy.move"))).toEqual({ id: 9, index: 1 });
+  await row(8).focus();
+  await page.keyboard.press("Alt+ArrowDown");
+  await expect.poll(() => page.evaluate(() => window.__mock.last("proxy.move"))).toEqual({ id: 8, index: 2 });
+  // Not among the favorites.
+  const before = await page.evaluate(() => window.__mock.count("proxy.move"));
+  await row(9).dragTo(row(7), { targetPosition: { x: 200, y: 4 } });
+  expect(await page.evaluate(() => window.__mock.count("proxy.move"))).toBe(before);
+  // A filtered list is not in the list's own order.
+  await page.locator(".tools input[type=search], .toolbar input[type=search], input[type=search]").first().fill("Backup");
+  await expect(page.locator(".proxy-table tbody tr")).toHaveCount(1);
+  await expect(page.locator(".proxy-table tbody tr").first()).not.toHaveAttribute("draggable", "true");
+  expect(errors).toEqual([]);
+});

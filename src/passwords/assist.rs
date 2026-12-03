@@ -32,6 +32,9 @@ const MESSAGE_KEY: &str = "velocity_login";
 pub enum LoginMessage {
     /// The document has a visible password field.
     Form,
+    /// The user went into a field for a new password (a sign-up form or a
+    /// form to change the password).
+    Signup,
     /// The user submitted a sign-in form with this user name and password.
     Submitted { username: String, password: Secret },
 }
@@ -40,6 +43,7 @@ impl std::fmt::Debug for LoginMessage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             LoginMessage::Form => f.write_str("Form"),
+            LoginMessage::Signup => f.write_str("Signup"),
             LoginMessage::Submitted { .. } => f.write_str("Submitted(***)"),
         }
     }
@@ -61,6 +65,7 @@ pub fn parse(body: &str) -> Option<LoginMessage> {
     let message = value.get(MESSAGE_KEY)?;
     match message.get("kind")?.as_str()? {
         "form" => Some(LoginMessage::Form),
+        "signup" => Some(LoginMessage::Signup),
         "submit" => {
             let username = message.get("username")?.as_str()?.trim();
             let password = message.get("password")?.as_str()?;
@@ -193,7 +198,20 @@ const PAGE_SCRIPT: &str = r#"(() => {
     document.addEventListener("keydown", (e) => {
       if (e.key === "Enter" && e.target && e.target.tagName === "INPUT") capture(e.target.form || document);
     }, true);
-    document.addEventListener("focusin", announce, true);
+    // A field for a new password: one the page marks so, or one of two or
+    // more empty password fields of a form (new and repeated).
+    const isNew = (el) => {
+      if (!el || el.tagName !== "INPUT" || el.type !== "password") return false;
+      if ((el.getAttribute("autocomplete") || "").toLowerCase().indexOf("new-password") >= 0) return true;
+      if ((el.getAttribute("autocomplete") || "").toLowerCase().indexOf("current-password") >= 0) return false;
+      const all = passwords(el.form || document);
+      return all.length >= 2 && all.every((field) => !field.value);
+    };
+    let offeredNew = false;
+    document.addEventListener("focusin", (e) => {
+      announce();
+      if (!offeredNew && isNew(e.target)) { offeredNew = true; send({ kind: "signup" }); }
+    }, true);
     document.addEventListener("DOMContentLoaded", () => {
       announce();
       if (announced || typeof MutationObserver !== "function") return;
@@ -256,6 +274,88 @@ pub fn fill_script(site: &str, username: &str, password: &Secret) -> String {
 }})()"#,
         site = json(site),
         username = json(username),
+        password = json(password.expose()),
+    )
+}
+
+/// The characters a suggested password is made of: letters and digits
+/// that cannot be taken for one another (no 0/O, 1/l/I), and symbols that
+/// sites accept almost everywhere.
+const LOWER: &[u8] = b"abcdefghijkmnopqrstuvwxyz";
+const UPPER: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ";
+const DIGITS: &[u8] = b"23456789";
+const SYMBOLS: &[u8] = b"-_.!?";
+/// The length of a suggested password: about 95 bits.
+pub const SUGGESTED_LENGTH: usize = 18;
+
+/// A strong random password, with at least one character of each kind (many
+/// sites require it), from the operating system's random source.
+pub fn suggest_password() -> Option<Secret> {
+    suggest_password_with(|bytes| getrandom::fill(bytes).is_ok())
+}
+
+fn suggest_password_with(mut fill: impl FnMut(&mut [u8]) -> bool) -> Option<Secret> {
+    let all: Vec<u8> = [LOWER, UPPER, DIGITS, SYMBOLS].concat();
+    // An unbiased index below `len`, from random bytes.
+    let mut pick = |len: usize| -> Option<usize> {
+        let limit = 256 - (256 % len);
+        loop {
+            let mut byte = [0u8; 1];
+            if !fill(&mut byte) {
+                return None;
+            }
+            if (byte[0] as usize) < limit {
+                return Some(byte[0] as usize % len);
+            }
+        }
+    };
+    let mut chars = zeroize::Zeroizing::new(Vec::with_capacity(SUGGESTED_LENGTH));
+    for set in [LOWER, UPPER, DIGITS, SYMBOLS] {
+        chars.push(set[pick(set.len())?]);
+    }
+    while chars.len() < SUGGESTED_LENGTH {
+        chars.push(all[pick(all.len())?]);
+    }
+    // Shuffled, so that the required kinds are not always first.
+    for i in (1..chars.len()).rev() {
+        let j = pick(i + 1)?;
+        chars.swap(i, j);
+    }
+    Some(Secret::new(String::from_utf8_lossy(&chars).into_owned()))
+}
+
+/// The script that puts `password` into every empty field for a new
+/// password of the document in the tab (the new one and its repetition),
+/// only if the document is still on `site`. It answers "filled", "moved"
+/// or "no-field".
+pub fn fill_new_password_script(site: &str, password: &Secret) -> String {
+    let json = |text: &str| serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into());
+    format!(
+        r#"(() => {{
+  const site = {site};
+  if (location.protocol + "//" + location.host !== site) return "moved";
+  const shown = (el) => !!el && !el.disabled && !el.readOnly && (el.offsetWidth > 0 || el.offsetHeight > 0 || el.getClientRects().length > 0);
+  const all = Array.prototype.filter.call(document.querySelectorAll("input[type=password]"), shown);
+  const marked = all.filter((el) => (el.getAttribute("autocomplete") || "").toLowerCase().indexOf("new-password") >= 0);
+  const focused = document.activeElement && all.indexOf(document.activeElement) >= 0 ? document.activeElement : null;
+  let targets = marked;
+  if (!targets.length) {{
+    const scope = (focused && focused.form) || document;
+    targets = all.filter((el) => (scope === document || el.form === scope) && !el.value).slice(-2);
+  }}
+  targets = targets.filter((el) => !el.value || el === focused);
+  if (!targets.length) return "no-field";
+  const password = {password};
+  for (const el of targets) {{
+    const proto = Object.getPrototypeOf(el);
+    const desc = Object.getOwnPropertyDescriptor(proto, "value") || Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");
+    if (desc && desc.set) desc.set.call(el, password); else el.value = password;
+    el.dispatchEvent(new Event("input", {{ bubbles: true }}));
+    el.dispatchEvent(new Event("change", {{ bubbles: true }}));
+  }}
+  return "filled";
+}})()"#,
+        site = json(site),
         password = json(password.expose()),
     )
 }
@@ -366,6 +466,34 @@ mod tests {
         assert!(script.contains(r#"const site = "https://example.com";"#));
         assert!(script.contains(r#"const username = "al\"ice</script>";"#));
         assert!(script.contains(r#"const password = "p\\w\"#));
+    }
+
+    #[test]
+    fn a_suggested_password_is_long_and_has_every_kind_of_character() {
+        for _ in 0..200 {
+            let password = suggest_password().unwrap();
+            let text = password.expose();
+            assert_eq!(text.len(), SUGGESTED_LENGTH);
+            for set in [LOWER, UPPER, DIGITS, SYMBOLS] {
+                assert!(text.bytes().any(|b| set.contains(&b)), "{set:?}");
+            }
+            assert!(!text.contains(['0', 'O', '1', 'l', 'I']));
+        }
+        assert_ne!(suggest_password(), suggest_password());
+        // No random source, no password.
+        assert_eq!(suggest_password_with(|_| false), None);
+    }
+
+    #[test]
+    fn a_signup_field_is_reported() {
+        assert_eq!(
+            parse(r#"{"velocity_login":{"kind":"signup"}}"#),
+            Some(LoginMessage::Signup)
+        );
+        assert!(
+            fill_new_password_script("https://a.example", &Secret::new("x\"y"))
+                .contains(r#"const password = "x\"y";"#)
+        );
     }
 
     #[test]

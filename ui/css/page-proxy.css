@@ -594,3 +594,66 @@ pre.pac {
 .fact-list li::marker {
   color: var(--text-3);
 }
+
+/* The result of a check and the reliability open the history of checks. */
+.history-open {
+  display: block;
+  width: 100%;
+  padding: 2px 4px;
+  margin: -2px -4px;
+  border: 0;
+  border-radius: var(--radius-s);
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: inherit;
+  cursor: pointer;
+}
+.history-open:hover {
+  background: var(--bg-2);
+}
+.history-open:focus-visible {
+  outline: 2px solid var(--accent);
+}
+.check-history .history-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--font-size-s);
+}
+.history-table th,
+.history-table td {
+  padding: 6px 8px;
+  border-top: 1px solid var(--line);
+  text-align: left;
+  white-space: nowrap;
+}
+.history-table td:nth-child(2) {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  white-space: normal;
+}
+.history-table tr.good td:nth-child(2) .icon {
+  color: var(--ok);
+}
+.history-table tr.bad td:nth-child(2) {
+  color: var(--danger);
+}
+
+/* Moving a proxy to another place in the list. */
+.proxy-table tr[draggable="true"] {
+  cursor: grab;
+}
+.proxy-table tr:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.proxy-table tr.dragging {
+  opacity: 0.45;
+}
+.proxy-table tr.drop-before td {
+  box-shadow: inset 0 2px 0 var(--accent);
+}
+.proxy-table tr.drop-after td {
+  box-shadow: inset 0 -2px 0 var(--accent);
+}
