@@ -581,6 +581,28 @@ test("downloads: clearing is offered only when something has finished, and a fai
   expect(errors.filter((error) => !/downloads\.remove/.test(error))).toEqual([]);
 });
 
+test("downloads: a failed or cancelled web download offers Retry, a finished one and a page's own data do not", async ({ page }) => {
+  const row = (id, url, state) => ({ id, url, path: `C:\\Users\\me\\Downloads\\f${id}.zip`, mime: "", total_bytes: 100, received_bytes: 40, state, danger: "safe", error: null, started_at: id, ended_at: id });
+  const errors = await open(page, "downloads", {
+    "downloads.list": [
+      row(1, "https://example.com/a.zip", "interrupted"),
+      row(2, "https://example.com/b.zip", "cancelled"),
+      row(3, "https://example.com/c.zip", "completed"),
+      row(4, "blob:https://example.com/1", "interrupted"),
+    ],
+    "downloads.retry": null,
+  });
+  const rows = page.locator(".list-item.download");
+  await expect(rows).toHaveCount(4);
+  await expect(rows.nth(0).locator('[data-action="retry"]')).toBeVisible();
+  await expect(rows.nth(1).locator('[data-action="retry"]')).toBeVisible();
+  await expect(rows.nth(2).locator('[data-action="retry"]')).toHaveCount(0);
+  await expect(rows.nth(3).locator('[data-action="retry"]')).toHaveCount(0);
+  await rows.nth(0).locator('[data-action="retry"]').click();
+  await expect.poll(() => page.evaluate(() => window.__mock.count("downloads.retry"))).toBe(1);
+  expect(errors).toEqual([]);
+});
+
 test("downloads: progress updates rows in place and does not flood the host with requests", async ({ page }) => {
   const errors = await open(page, "downloads");
   const pause = page.locator('.list-item.download.in_progress button.icon-btn').first();

@@ -427,9 +427,9 @@ function proxyRow(proxy) {
   const selectedDown = isSelected && !isCurrent && (proxy.down || state.failed_over || state.blocked || state.direct_fallback);
   const failure = proxy.last_check && !proxy.last_check.ok ? statusText(proxy.last_check.status) : "";
   const badges = [];
-  if (isCurrent) badges.push(h("span.badge.accent", { text: t("pm.badge.in_use") }));
+  if (isCurrent) badges.push(h("span.badge.accent", { text: t("pm.badge.in_use"), title: t("pm.badge.in_use") }));
   else if (selectedDown) badges.push(h("span.badge.warn", { text: t("pm.badge.selected_down"), title: failure }));
-  else if (isSelected) badges.push(h("span.badge", { text: t("pm.badge.selected") }));
+  else if (isSelected) badges.push(h("span.badge", { text: t("pm.badge.selected"), title: t("pm.badge.selected") }));
   if (proxy.down && !selectedDown) badges.push(h("span.badge.danger", { text: t("pm.badge.down"), title: failure }));
   const sub =
     endpoint(proxy) +
@@ -561,7 +561,7 @@ function proxiesView() {
               h("th.tight"),
               h("th", { text: t("pm.col.proxy") }),
               h("th.tight.type", { text: t("pm.col.type") }),
-              h("th", { text: t("pm.col.check") }),
+              h("th.probe-cell", { text: t("pm.col.check") }),
               h("th.tight.reliability-cell", { text: t("pm.col.reliability"), title: t("pm.col.reliability_hint") }),
               h("th.tight")
             )

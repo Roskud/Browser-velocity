@@ -101,7 +101,15 @@ pub fn script(percent: u16) -> String {
     for (const ev of ['play', 'playing', 'loadedmetadata', 'canplay']) {{
       document.addEventListener(ev, (e) => {{ if (e.target instanceof HTMLMediaElement) hook(e.target); }}, true);
     }}
-    new MutationObserver(() => {{ if (s.gain !== 1) all(); }}).observe(document.documentElement, {{ childList: true, subtree: true }});
+    // Pages that keep changing (feeds, chats) change the document many
+    // times a second: new media is looked for at most a few times a second,
+    // not after every change.
+    let queued = false;
+    new MutationObserver(() => {{
+      if (s.gain === 1 || queued) return;
+      queued = true;
+      setTimeout(() => {{ queued = false; if (s.gain !== 1) all(); }}, 200);
+    }}).observe(document.documentElement, {{ childList: true, subtree: true }});
   }}
   const results = all();
   if (results.includes('click')) return 'click';
@@ -141,6 +149,13 @@ mod tests {
         let script = script(250);
         assert!(script.contains("s.gain > 1 ? ensureOut() : s.ctx.destination"));
         assert!(script.contains("setTargetAtTime"));
+    }
+
+    #[test]
+    fn new_media_is_looked_for_at_most_a_few_times_a_second() {
+        let script = script(200);
+        assert!(script.contains("if (s.gain === 1 || queued) return;"));
+        assert!(script.contains("}, 200);"));
     }
 
     #[test]
