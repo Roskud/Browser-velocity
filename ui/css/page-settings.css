@@ -350,6 +350,12 @@ mark.found {
 /* Saved passwords: the search and the list inside the card of the privacy
  * page. An entry is its site and user name, what is shown, and three
  * buttons; a narrow window puts the buttons under it. */
+.saved-passwords-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+}
 .saved-passwords-tools {
   padding: 10px 16px;
   border-top: 1px solid var(--line);
