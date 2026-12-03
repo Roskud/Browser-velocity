@@ -1046,6 +1046,20 @@ impl BrowserWindow {
                 self.downloads.insert((view, key), (row, name));
                 core.queue(AppAction::DownloadsChanged);
             }
+            DownloadEvent::ChoosePath { request, suggested } => {
+                // The navigation that became this download ends here, as
+                // it does once a download starts: the dialog may stay open
+                // long after the engine reported it aborted.
+                if let Some(tab) = self.view_tabs.get(&view).copied() {
+                    let meta = self.nav.entry(tab).or_default();
+                    if meta.aborted.is_some() {
+                        self.settle_download_navigation(core, tab);
+                    } else if meta.started.is_some() {
+                        meta.became_download = true;
+                    }
+                }
+                self.choose_download_path(core, view, request, suggested);
+            }
             DownloadEvent::StorePackage { id, store } => {
                 // Like any download, the navigation that started it ends
                 // here and the tab keeps its page.
@@ -1301,6 +1315,58 @@ impl BrowserWindow {
     /// Hands `url` to the application registered for its scheme, through the
     /// shell (as Edge does after its own dialog). A failure is told in a
     /// toast of this window.
+    /// Shows the system's "Save as" dialog for a download that waits for
+    /// it, and settles the download with the answer. When the dialog cannot
+    /// be shown the file is saved in the downloads folder as usual, so a
+    /// download is never lost to a dialog.
+    fn choose_download_path(
+        &mut self,
+        core: &mut Core,
+        view: ViewId,
+        request: u64,
+        suggested: std::path::PathBuf,
+    ) {
+        #[cfg(windows)]
+        let owner = {
+            use tao::platform::windows::WindowExtWindows;
+            self.window.hwnd()
+        };
+        #[cfg(not(windows))]
+        let owner = 0;
+        let window = self.window.id();
+        let events = core.events.clone();
+        let fallback = suggested.clone();
+        let settle = move |shell: &mut crate::app::shell::App, path: Option<std::path::PathBuf>| {
+            if let Some(view) = shell
+                .windows
+                .get(&window)
+                .and_then(|win| win.view_by_id(view))
+            {
+                view.resolve_download_path(request, path);
+            }
+        };
+        let started =
+            crate::app::shell::platform::pick_save_path(owner, &suggested, move |picked| {
+                let path = match picked {
+                    Ok(path) => path,
+                    Err(err) => {
+                        tracing::warn!(%err, "save dialog failed; saving to the downloads folder");
+                        Some(unique_download_path(&fallback))
+                    }
+                };
+                let _ =
+                    events.send_event(crate::app::shell::UserEvent::Task(Box::new(move |shell| {
+                        settle(shell, path)
+                    })));
+            });
+        if let Err(err) = started {
+            tracing::warn!(%err, "save dialog unavailable; saving to the downloads folder");
+            if let Some(view) = self.view_by_id(view) {
+                view.resolve_download_path(request, Some(unique_download_path(&suggested)));
+            }
+        }
+    }
+
     pub fn launch_external(&mut self, core: &mut Core, url: &str, app_name: &str) {
         if crate::security::url_policy::decide_external(url, true)
             != crate::security::url_policy::ExternalDecision::Prompt
@@ -2297,6 +2363,18 @@ fn effective_stored_permission(stored: Option<bool>, private: bool) -> Option<bo
     } else {
         stored
     }
+}
+
+/// A free name next to `suggested` in its folder, claimed as an empty file
+/// as the downloads folder's names are.
+fn unique_download_path(suggested: &std::path::Path) -> std::path::PathBuf {
+    let dir = suggested.parent().unwrap_or(std::path::Path::new("."));
+    let _ = std::fs::create_dir_all(dir);
+    let name = suggested
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "download".to_string());
+    crate::downloads::claim_unique_path(dir, &name)
 }
 
 #[cfg(test)]

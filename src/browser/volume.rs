@@ -30,7 +30,8 @@ pub enum Outcome {
 }
 
 /// The script that sets the tab's volume to `percent` (0..=300; 100 = as the
-/// page plays it). Uses a gentle limiter above 100% and keeps following media
+/// page plays it). Uses a limiter above 100% only, glides between levels
+/// without a click, and keeps following media
 /// elements as tracks change or new elements appear.
 pub fn script(percent: u16) -> String {
     let gain = f64::from(percent.clamp(MIN_PERCENT, MAX_PERCENT)) / 100.0;
@@ -66,16 +67,30 @@ pub fn script(percent: u16) -> String {
     }}
     return s.ctx.state === 'running';
   }};
+  // Above 100% the sound goes through a limiter, so that a boost never
+  // clips; at 100% and below it does not, and the page sounds as it was
+  // made. A change of level glides over a few milliseconds: a jump
+  // clicks in the speakers.
+  const route = (node) => {{
+    const out = s.gain > 1 ? ensureOut() : s.ctx.destination;
+    if (node.out !== out) {{
+      try {{ node.disconnect(); }} catch (e) {{}}
+      node.connect(out);
+      node.out = out;
+    }}
+    try {{ node.gain.setTargetAtTime(s.gain, s.ctx.currentTime, 0.015); }} catch (e) {{ node.gain.value = s.gain; }}
+  }};
   const hook = (el) => {{
     const known = s.nodes.get(el);
-    if (known) {{ known.gain.value = s.gain; return 'applied'; }}
+    if (known) {{ route(known); return 'applied'; }}
     if (s.gain === 1) return 'applied';
     if (!ownSource(el)) {{ s.skipped += 1; return 'cross'; }}
     if (!ready()) return 'click';
     try {{
       const gain = s.ctx.createGain();
       gain.gain.value = s.gain;
-      s.ctx.createMediaElementSource(el).connect(gain).connect(ensureOut());
+      s.ctx.createMediaElementSource(el).connect(gain);
+      route(gain);
       s.nodes.set(el, gain);
       return 'applied';
     }} catch (e) {{ return 'applied'; }}
@@ -119,6 +134,13 @@ mod tests {
         assert!(script(75).contains("s.gain = 0.75;"));
         assert!(script(10_000).contains("s.gain = 3;"));
         assert!(script(0).contains("s.gain = 0;"));
+    }
+
+    #[test]
+    fn only_a_boost_goes_through_the_limiter_and_levels_glide() {
+        let script = script(250);
+        assert!(script.contains("s.gain > 1 ? ensureOut() : s.ctx.destination"));
+        assert!(script.contains("setTargetAtTime"));
     }
 
     #[test]

@@ -694,6 +694,100 @@ fn pick_folder_now(owner: isize, start: &Path) -> io::Result<Option<std::path::P
     }
 }
 
+/// Asks the user where to save a download, in the system's "Save as"
+/// dialog of the window `owner`, starting at `suggested` (its folder and
+/// file name). Like [`pick_folder`], the dialog runs on a thread of its own
+/// and `done` gets the answer there: the path chosen, or `None` when the
+/// dialog was closed without one. The dialog itself asks before replacing
+/// an existing file. Elsewhere than on Windows the error is of kind
+/// `Unsupported`.
+pub fn pick_save_path(
+    owner: isize,
+    suggested: &Path,
+    done: impl FnOnce(io::Result<Option<std::path::PathBuf>>) + Send + 'static,
+) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        let suggested = suggested.to_path_buf();
+        std::thread::Builder::new()
+            .name("velocity-save-dialog".into())
+            .spawn(move || {
+                use windows::Win32::System::Com::{
+                    CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
+                    COINIT_DISABLE_OLE1DDE,
+                };
+                // SAFETY: COM is prepared for this thread and released by it.
+                let prepared = unsafe {
+                    CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
+                }
+                .is_ok();
+                let picked = pick_save_path_now(owner, &suggested);
+                if prepared {
+                    // SAFETY: pairs the successful CoInitializeEx above.
+                    unsafe { CoUninitialize() };
+                }
+                done(picked);
+            })?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (owner, suggested, done);
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+}
+
+/// The "Save as" dialog itself, on a thread prepared for COM.
+#[cfg(windows)]
+fn pick_save_path_now(owner: isize, suggested: &Path) -> io::Result<Option<std::path::PathBuf>> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows::{
+        core::HSTRING,
+        Win32::{
+            Foundation::{ERROR_CANCELLED, HWND},
+            System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER},
+            UI::Shell::{
+                FileSaveDialog, IFileSaveDialog, IShellItem, SHCreateItemFromParsingName,
+                FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST, SIGDN_FILESYSPATH,
+            },
+        },
+    };
+    let failed = |err: windows::core::Error| io::Error::other(err.to_string());
+    // SAFETY: COM objects are used on the thread that created them, which
+    // has COM prepared; the string the shell allocates is freed once copied.
+    unsafe {
+        let dialog: IFileSaveDialog =
+            CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).map_err(failed)?;
+        let options = dialog.GetOptions().map_err(failed)?;
+        dialog
+            .SetOptions(options | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_OVERWRITEPROMPT)
+            .map_err(failed)?;
+        if let Some(folder) = suggested.parent() {
+            let _ = std::fs::create_dir_all(folder);
+            if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(
+                &HSTRING::from(folder.as_os_str()),
+                None,
+            ) {
+                let _ = dialog.SetFolder(&item);
+            }
+        }
+        if let Some(name) = suggested.file_name() {
+            let _ = dialog.SetFileName(&HSTRING::from(name));
+        }
+        let owner = (owner != 0).then_some(HWND(owner as _));
+        match dialog.Show(owner) {
+            Ok(()) => {}
+            Err(err) if err.code() == ERROR_CANCELLED.to_hresult() => return Ok(None),
+            Err(err) => return Err(failed(err)),
+        }
+        let item = dialog.GetResult().map_err(failed)?;
+        let name = item.GetDisplayName(SIGDN_FILESYSPATH).map_err(failed)?;
+        let path = std::ffi::OsString::from_wide(name.as_wide());
+        CoTaskMemFree(Some(name.0 as *const _));
+        Ok(Some(std::path::PathBuf::from(path)))
+    }
+}
+
 /// Facts about the session the process runs in, for diagnostics: whether
 /// there is an interactive desktop at all decides whether a web engine can
 /// show anything.

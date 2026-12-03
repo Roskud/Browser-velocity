@@ -25,6 +25,13 @@ pub enum DownloadEvent {
     /// The page started the download of an extension's package from a
     /// store; it was not saved, so that the extension is installed instead
     /// ([`crate::extensions::webstore::store_package`]).
+    /// The "Ask where to save" setting is on: the download waits until
+    /// the browser settles `request` with the place the user chose
+    /// (`ContentView::resolve_download_path`), or cancels it.
+    ChoosePath {
+        request: u64,
+        suggested: std::path::PathBuf,
+    },
     StorePackage {
         id: Option<String>,
         store: crate::extensions::webstore::Store,

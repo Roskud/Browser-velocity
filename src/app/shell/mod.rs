@@ -632,6 +632,7 @@ impl App {
             for (_, view) in win.views() {
                 view.set_file_urls_enabled(self.core.settings.file_urls_enabled);
                 view.set_download_dir(dir.clone());
+                view.set_ask_download_location(self.core.settings.ask_download_location);
             }
         }
         if keys.iter().any(|k| k.starts_with("proxy_")) {
