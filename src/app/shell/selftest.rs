@@ -455,6 +455,9 @@ pub struct SelfTest {
     first_tab: Option<TabId>,
     download_dir: PathBuf,
     chrome_height_before: f64,
+    /// What the window showed before the engine was made to fail: the
+    /// toolbar's view, the active tab, its address and title.
+    engine_exit: Option<(crate::webview::events::ViewId, TabId, String, String)>,
     finished: bool,
     /// The stand-in upstream proxy of the proxy steps.
     proxy: Option<ProxyFixture>,
@@ -868,6 +871,11 @@ impl SelfTest {
                     timeout: second(10),
                     run: step_session,
                 },
+                Step {
+                    name: "engine_crash_is_recovered_from",
+                    timeout: second(60),
+                    run: step_engine_exit,
+                },
             ],
             index: 0,
             step_started: Instant::now(),
@@ -877,6 +885,7 @@ impl SelfTest {
             first_tab: None,
             download_dir,
             chrome_height_before: 0.0,
+            engine_exit: None,
             finished: false,
             proxy: None,
             blocking_tab: None,
@@ -5103,5 +5112,77 @@ fn step_session(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             }
         }
         None => Poll::Pending,
+    }
+}
+
+/// The engine's browser process ends (here: is ended, as a crash or the
+/// system would end it). The window must come back by itself - a new
+/// toolbar, the tab on screen with its page loaded again, and a word to the
+/// user - instead of staying black until the browser is restarted.
+fn step_engine_exit(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    if !cfg!(windows) {
+        return Poll::Skip("the engine's processes are WebView2's".into());
+    }
+    if first {
+        let pid = app
+            .core
+            .contexts
+            .get(crate::tabs::DEFAULT_CONTEXT)
+            .and_then(|context| {
+                context
+                    .process_kinds()
+                    .into_iter()
+                    .find(|(_, kind)| kind == "browser")
+            })
+            .map(|(pid, _)| pid);
+        let Some(pid) = pid else {
+            return Poll::Fail("the engine's browser process was not found".into());
+        };
+        let Some(win) = window(app) else {
+            return Poll::Fail("no window".into());
+        };
+        let Some((tab, url, title, _)) = active_tab(win) else {
+            return Poll::Fail("no active tab".into());
+        };
+        test.engine_exit = Some((win.chrome_view().id, tab, url, title));
+        #[cfg(windows)]
+        if !crate::webview::win::terminate_process(pid) {
+            return Poll::Fail(format!(
+                "the engine's browser process {pid} could not be ended"
+            ));
+        }
+        #[cfg(not(windows))]
+        let _ = pid;
+        return Poll::Pending;
+    }
+    let Some((old_chrome, tab, url, _title)) = test.engine_exit.clone() else {
+        return Poll::Fail("nothing was recorded before the engine was ended".into());
+    };
+    let Some(win) = window(app) else {
+        return Poll::Fail("the window is gone".into());
+    };
+    let rebuilt = win.chrome_view().id != old_chrome;
+    let ready = win.chrome_ready();
+    let told = win.has_infobar(crate::browser::window::recovery::RESTARTED_TAG);
+    let shown = win.strip.active().map(|t| {
+        (
+            t.id == tab,
+            t.url == url,
+            !t.title.is_empty(),
+            t.loading,
+            t.state,
+        )
+    });
+    let view = win.active_view().is_some();
+    test.progress = Some(format!(
+        "toolbar rebuilt {rebuilt}, ready {ready}, notice {told}, tab view {view}, tab {shown:?}"
+    ));
+    match shown {
+        Some((true, true, true, false, TabState::Live)) if rebuilt && ready && told && view => {
+            Poll::Pass(format!(
+                "after the engine's browser process ended: new toolbar, {url} shown again, user told"
+            ))
+        }
+        _ => Poll::Pending,
     }
 }

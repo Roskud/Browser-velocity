@@ -221,6 +221,8 @@ const defaults = {
       startup_mode: "new_tab", homepage: "velocity://newtab", show_home_button: false, search_engine: "duckduckgo",
       custom_search_url: "", language: "auto", theme: "dark", accent: "violet", show_bookmarks_bar: true,
       native_window_frame: false, density: "comfortable",
+      ui_animations: true, tab_animations: true, popup_animations: true, page_animations: true,
+      floating_tabs: true, translucent_surfaces: true,
       ui_font_size: "medium", corner_style: "rounded", tinted_chrome: false, tab_close_buttons: "hover",
       thin_scrollbars: true, menu_icons: true, newtab_background: "glow",
       tab_sleep_minutes: 15, tab_discard_minutes: 120,

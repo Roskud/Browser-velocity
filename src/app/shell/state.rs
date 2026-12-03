@@ -208,6 +208,9 @@ pub struct Core {
     pub gpu_failed_at: Option<std::time::Instant>,
     pub gpu_failures: u32,
     pub gpu_notice_shown: bool,
+    /// When the engine's browser process ended lately (see
+    /// `browser::window::recovery`).
+    pub engine_exits: Vec<std::time::Instant>,
 }
 
 /// Maximum number of favicons kept in memory.
@@ -329,6 +332,7 @@ impl Core {
             gpu_failed_at: None,
             gpu_failures: 0,
             gpu_notice_shown: false,
+            engine_exits: Vec::new(),
         }
     }
 
