@@ -34,6 +34,16 @@ RequestExecutionLevel user
   !define OUT_FILE "VelocityBrowser-${VERSION}-setup.exe"
 !endif
 
+; Code signing (see docs/CODE_SIGNING.md). When the build has a certificate,
+; it passes the command that signs a file (scripts/sign-windows.ps1) as
+; SIGN_COMMAND: the uninstaller is signed before it is packed into the
+; installer, and the installer once it is complete. The command must succeed:
+; an unsigned file is not passed off as a signed build.
+!ifdef SIGN_COMMAND
+  !uninstfinalize '${SIGN_COMMAND} "%1"' = 0
+  !finalize '${SIGN_COMMAND} "%1"' = 0
+!endif
+
 !define PRODUCT "Velocity Browser"
 !define PUBLISHER "Velocity Browser contributors"
 !define EXE "velocity.exe"

@@ -103,6 +103,49 @@ jobs:
       - name: Release build
         run: cargo build --release
 
+      # Code signing (docs/CODE_SIGNING.md). The build is signed only when a
+      # certificate is set up for the repository - Azure Artifact Signing or
+      # a certificate file, as secrets; without one it stays unsigned, as
+      # before. The executable is signed here, before the self-test, so that
+      # what is tested is what is published.
+      - name: Code signing - is a certificate set up
+        id: signing
+        shell: pwsh
+        env:
+          AZURE_SIGNING_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_PROFILE: ${{ secrets.AZURE_SIGNING_PROFILE }}
+          SIGN_PFX_BASE64: ${{ secrets.SIGN_PFX_BASE64 }}
+        run: |
+          $mode = ./scripts/sign-windows.ps1 -ShowMode
+          "mode=$mode" >> $env:GITHUB_OUTPUT
+          if ($mode -eq 'none') {
+            Write-Host '::notice::No code signing certificate is set up for this repository: the build is not signed (see docs/CODE_SIGNING.md)'
+          } else {
+            Write-Host "code signing: $mode"
+          }
+
+      # The client of Artifact Signing for signtool runs on .NET 10.
+      - name: Code signing - .NET runtime for Artifact Signing
+        if: steps.signing.outputs.mode == 'azure'
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Code signing - the executable
+        if: steps.signing.outputs.mode != 'none'
+        shell: pwsh
+        env:
+          AZURE_SIGNING_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_PROFILE: ${{ secrets.AZURE_SIGNING_PROFILE }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          SIGN_PFX_BASE64: ${{ secrets.SIGN_PFX_BASE64 }}
+          SIGN_PFX_PASSWORD: ${{ secrets.SIGN_PFX_PASSWORD }}
+        run: ./scripts/sign-windows.ps1 target\release\velocity.exe
+
       - name: WebView2 Runtime
         shell: pwsh
         run: |
@@ -234,6 +277,16 @@ jobs:
 
       - name: Installer
         shell: pwsh
+        env:
+          SIGNING_MODE: ${{ steps.signing.outputs.mode }}
+          AZURE_SIGNING_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_PROFILE: ${{ secrets.AZURE_SIGNING_PROFILE }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          SIGN_PFX_BASE64: ${{ secrets.SIGN_PFX_BASE64 }}
+          SIGN_PFX_PASSWORD: ${{ secrets.SIGN_PFX_PASSWORD }}
         run: |
           $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches.Groups[1].Value
           # NSIS: the archive of version 3.13 from its own distribution,
@@ -262,7 +315,17 @@ jobs:
           Write-Host "makensis: $makensis"
           & $makensis /VERSION
           New-Item -ItemType Directory -Force dist | Out-Null
-          & $makensis "/DVERSION=$version" "/DBIN_DIR=$PWD\target\release" "/DOUT_FILE=$PWD\dist\VelocityBrowser-$version-setup.exe" installer\velocity.nsi
+          # Later steps build with the same compiler.
+          "MAKENSIS=$makensis" >> $env:GITHUB_ENV
+          # With a certificate, makensis signs the uninstaller and the
+          # installer itself, through the same script (installer/velocity.nsi).
+          $sign = @()
+          if ($env:SIGNING_MODE -and $env:SIGNING_MODE -ne 'none') {
+            $script = Join-Path $PWD 'scripts\sign-windows.ps1'
+            if ($script.Contains(' ')) { Write-Host "::error::the signing command cannot be passed to makensis from a path with spaces: $script"; exit 1 }
+            $sign = @("/DSIGN_COMMAND=pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $script")
+          }
+          & $makensis "/DVERSION=$version" "/DBIN_DIR=$PWD\target\release" "/DOUT_FILE=$PWD\dist\VelocityBrowser-$version-setup.exe" @sign installer\velocity.nsi
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           # The installer's own messages, as this makensis on this machine
           # compiled them: a second, uncompressed copy is made only to be
@@ -274,8 +337,61 @@ jobs:
           python scripts\check-installer-strings.py target\installer-check\uncompressed.exe installer\velocity.nsi installer\lang-ru.nsh
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item target\release\velocity.exe dist\velocity.exe
+          # Whether what is published is signed, and by whom: the release
+          # notes say so (scripts/prepare-release.py).
+          $setup = Get-Item "dist\VelocityBrowser-$version-setup.exe"
+          $signed = $env:SIGNING_MODE -and $env:SIGNING_MODE -ne 'none'
+          $publisher = ''
+          if ($signed) {
+            foreach ($file in @('dist\velocity.exe', $setup.FullName)) {
+              $signature = Get-AuthenticodeSignature -LiteralPath $file
+              if ($signature.Status -ne 'Valid' -or -not $signature.TimeStamperCertificate) { Write-Host "::error::$file is not validly signed with a time stamp: $($signature.Status)"; exit 1 }
+              $publisher = $signature.SignerCertificate.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)
+            }
+          }
+          @{ signed = [bool]$signed; mode = "$env:SIGNING_MODE"; publisher = $publisher } | ConvertTo-Json | Set-Content -Encoding utf8 dist\signing.json
+          Get-Content dist\signing.json | Out-Host
           Get-ChildItem dist | Format-Table Name, Length
           Get-FileHash dist\*.exe -Algorithm SHA256 | Format-Table Hash, Path
+
+      # Without a certificate of the repository's own, the signing script
+      # and the installer's signing hooks are still put through their paces:
+      # with a certificate made here and now, which nobody trusts, on copies
+      # of the files that are thrown away - never on what is published.
+      - name: Code signing - check of the signing with a throwaway certificate
+        if: steps.signing.outputs.mode == 'none'
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=Velocity signing check (not trusted)' -CertStoreLocation Cert:\CurrentUser\My -KeyExportPolicy Exportable -NotAfter (Get-Date).AddDays(1)
+          try {
+            $password = [guid]::NewGuid().ToString()
+            $pfx = Join-Path $env:RUNNER_TEMP 'signing-check.pfx'
+            Export-PfxCertificate -Cert $cert -FilePath $pfx -Password (ConvertTo-SecureString $password -AsPlainText -Force) | Out-Null
+            $env:SIGN_PFX_BASE64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes($pfx))
+            $env:SIGN_PFX_PASSWORD = $password
+            Remove-Item -LiteralPath $pfx
+            $check = Join-Path $env:RUNNER_TEMP 'signing-check'
+            New-Item -ItemType Directory -Force $check | Out-Null
+            Copy-Item target\release\velocity.exe (Join-Path $check 'velocity.exe')
+            ./scripts/sign-windows.ps1 -AllowUntrusted (Join-Path $check 'velocity.exe')
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            $script = Join-Path $PWD 'scripts\sign-windows.ps1'
+            $setup = Join-Path $check 'setup.exe'
+            & $env:MAKENSIS "/DVERSION=$version" "/DBIN_DIR=$check" "/DOUT_FILE=$setup" "/DSIGN_COMMAND=pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $script -AllowUntrusted" installer\velocity.nsi
+            if ($LASTEXITCODE -ne 0) { Write-Host "::error::makensis could not sign the uninstaller and the installer (exit code $LASTEXITCODE)"; exit 1 }
+            foreach ($file in @((Join-Path $check 'velocity.exe'), $setup)) {
+              $signature = Get-AuthenticodeSignature -LiteralPath $file
+              if (-not $signature.SignerCertificate -or $signature.SignerCertificate.Thumbprint -ne $cert.Thumbprint -or -not $signature.TimeStamperCertificate) {
+                Write-Host "::error::$file was not signed with the check's certificate and a time stamp"; exit 1
+              }
+            }
+            Write-Host 'the signing script signed the executable, and through makensis the uninstaller and the installer'
+          } finally {
+            ./scripts/sign-windows.ps1 -Cleanup
+            Remove-Item -LiteralPath "Cert:\CurrentUser\My\$($cert.Thumbprint)" -ErrorAction SilentlyContinue
+            Remove-Item -Recurse -Force (Join-Path $env:RUNNER_TEMP 'signing-check') -ErrorAction SilentlyContinue
+          }
 
       # The installer itself is exercised, not only compiled: a silent install,
       # the installed copy passing the end-to-end check from where it was
@@ -295,6 +411,15 @@ jobs:
           if ($install.ExitCode -ne 0) { Fail "the installer exited with code $($install.ExitCode)" }
           if (-not (Test-Path $exe)) { Fail 'velocity.exe was not installed' }
           if (-not (Test-Path (Join-Path $target 'uninstall.exe'))) { Fail 'no uninstaller was installed' }
+          # A signed build installs signed files: the browser, and the
+          # uninstaller that the installer writes out.
+          if ((Get-Content dist\signing.json -Raw | ConvertFrom-Json).signed) {
+            foreach ($file in @($exe, (Join-Path $target 'uninstall.exe'))) {
+              $signature = Get-AuthenticodeSignature -LiteralPath $file
+              if ($signature.Status -ne 'Valid') { Fail "$file, as installed, is not validly signed: $($signature.Status)" }
+            }
+            Write-Host 'installed files are signed'
+          }
           if (-not (Test-Path (Join-Path $target 'LICENSES-THIRD-PARTY.txt'))) { Fail 'the third-party licenses were not installed' }
           if (-not (Test-Path $key)) { Fail 'no entry in the list of installed applications' }
           if (-not (Test-Path $shortcut)) { Fail 'no Start menu shortcut' }
@@ -355,6 +480,12 @@ jobs:
           if (-not (Test-Path $marker)) { Fail 'a silent uninstall removed user data' }
           Write-Host 'uninstalled: program, shortcuts and registry entry are gone; user data was kept'
           Remove-Item -Recurse -Force $userData
+
+      # A certificate file written for signing does not stay on the machine.
+      - name: Code signing - clean up
+        if: always()
+        shell: pwsh
+        run: ./scripts/sign-windows.ps1 -Cleanup
 
       # Uploaded even when the self-test fails: the report and the browser log
       # are what explain the failure.

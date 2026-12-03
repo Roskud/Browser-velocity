@@ -41,6 +41,36 @@ def report(dist: pathlib.Path, name: str) -> dict:
     return data
 
 
+def signing(dist: pathlib.Path) -> dict:
+    """Whether the build was signed, as its CI job found it (`signing.json`).
+
+    A build without the file (made before signing was set up) is unsigned.
+    """
+    path = dist / "signing.json"
+    if not path.is_file():
+        return {"signed": False, "publisher": ""}
+    data = json.loads(path.read_text(encoding="utf-8-sig"))
+    return {"signed": data.get("signed") is True, "publisher": str(data.get("publisher") or "")}
+
+
+def signing_note(signed: dict) -> str:
+    """What the notes say about the signature of the files."""
+    if signed["signed"]:
+        publisher = f" («{signed['publisher']}»)" if signed["publisher"] else ""
+        return (
+            f"- Файлы подписаны сертификатом подписи кода{publisher} с меткой времени: Windows "
+            "показывает издателя, а подпись подтверждает, что файл не изменён после сборки. "
+            "SmartScreen может некоторое время предупреждать о новой версии, пока у неё не "
+            "накопится репутация («Подробнее» → «Выполнить в любом случае»)."
+        )
+    return (
+        "- Файлы **не подписаны** сертификатом подписи кода, поэтому Windows SmartScreen "
+        "предупредит о неизвестном издателе («Подробнее» → «Выполнить в любом случае»), а "
+        "некоторые антивирусы могут относиться к ним настороженно. Убедиться, что файл тот "
+        "самый, можно по контрольной сумме ниже."
+    )
+
+
 def changelog_section(text: str, version: str) -> str:
     """The body of the `## <version>` section of the changelog, or nothing."""
     lines, inside = [], False
@@ -130,6 +160,7 @@ def main() -> None:
     exe_size, setup_size = size("velocity.exe"), size(setup)
     built_steps, installed_steps = steps(built), steps(installed)
     checksums = "\n".join(sums)
+    signature = signing_note(signing(dist))
     blob = f"https://github.com/{repository}/blob/{commit}"
     changelog = root / "CHANGELOG.md"
     changes = ""
@@ -151,7 +182,7 @@ def main() -> None:
 ## Перед запуском
 
 - Нужен Microsoft Edge WebView2 Runtime. В Windows 11 он есть изначально; если его нет, установщик предложит скачать его с сайта Microsoft.
-- Файлы **не подписаны** сертификатом подписи кода, поэтому Windows SmartScreen предупредит о неизвестном издателе («Подробнее» → «Выполнить в любом случае»). Убедиться, что файл тот самый, можно по контрольной сумме ниже.
+{signature}
 - Обновление: начиная с 0.1.7 браузер сам сообщает о новой версии и ставит её по кнопке «Обновить» (Настройки → «Основные» → «Обновления»). Можно и вручную — запустить установщик поверх прежней версии; данные сохраняются.
 - Установка, обновление и удаление: [docs/INSTALL.md]({blob}/docs/INSTALL.md).
 
