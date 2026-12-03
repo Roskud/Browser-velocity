@@ -432,6 +432,50 @@ main {
   animation: ping 2.4s ease-out infinite;
 }
 
+.release-highlight {
+  overflow: hidden;
+  max-width: 60ch;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* On a phone the key change takes a second line rather than an ellipsis. */
+@media (max-width: 560px) {
+  .release-highlight {
+    max-width: none;
+    white-space: normal;
+  }
+}
+
+/* The key change arrives from GitHub after the page: it fades in. */
+.release-highlight.fresh {
+  animation: fresh 0.6s var(--ease);
+}
+
+@keyframes fresh {
+  from {
+    opacity: 0;
+    filter: blur(4px);
+  }
+}
+
+.chip-arrow {
+  width: 14px;
+  height: 14px;
+  margin-left: -2px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  transition: translate 0.3s var(--ease);
+}
+
+.chip:hover .chip-arrow,
+.chip:focus-visible .chip-arrow {
+  translate: 3px 0;
+}
+
 .release-tag {
   padding: 2px 9px;
   border-radius: 999px;
@@ -1881,5 +1925,218 @@ details p {
 
   .lens {
     display: none;
+  }
+}
+
+/* ----------------------------------------------------- the pointer -- */
+/* Tiles lean towards the pointer, the hero's cards drift with it, the
+ * download buttons are drawn to it: set by the script for a mouse or a
+ * pen, and never where motion is unwelcome. */
+
+@media (pointer: fine) and (prefers-reduced-motion: no-preference) {
+  .bento {
+    perspective: 1600px;
+  }
+
+  .bento .tile {
+    rotate: var(--tilt, 0 0 1 0deg);
+    transition: opacity 0.9s var(--ease), transform 0.9s var(--ease), filter 0.9s var(--ease), rotate 0.6s var(--ease);
+    transition-delay: var(--delay, 0s), var(--delay, 0s), var(--delay, 0s), 0s;
+  }
+
+  .bento .tile.tilting {
+    transition-duration: 0.9s, 0.9s, 0.9s, 0.12s;
+  }
+
+  .hero-art .orb {
+    translate: calc(var(--hx, 0) * -18px) calc(var(--hy, 0) * -14px);
+    transition: translate 0.8s var(--ease);
+  }
+
+  .hero-art .float {
+    transition: translate 0.6s var(--ease);
+  }
+
+  .hero-art .f1 {
+    translate: calc(var(--hx, 0) * 34px) calc(var(--hy, 0) * 26px);
+  }
+
+  .hero-art .f2 {
+    translate: calc(var(--hx, 0) * -42px) calc(var(--hy, 0) * 30px);
+  }
+
+  .hero-art .f3 {
+    translate: calc(var(--hx, 0) * 26px) calc(var(--hy, 0) * -34px);
+  }
+
+  .hero-art .f4 {
+    translate: calc(var(--hx, 0) * -30px) calc(var(--hy, 0) * -22px);
+  }
+
+  .btn.magnet {
+    translate: var(--pull, 0 0);
+    transition: transform 0.35s var(--spring), box-shadow 0.35s var(--ease), background 0.3s, translate 0.35s var(--ease);
+  }
+}
+
+/* ------------------------------------------------------ more demos -- */
+
+.rules li {
+  transition: background 0.4s;
+}
+
+.rules li[data-route="block"] .arrow {
+  background: linear-gradient(90deg, rgba(255, 92, 124, 0.05), rgba(255, 92, 124, 0.45));
+  background-size: 200% 100%;
+}
+
+.rules li[data-route="direct"] .arrow {
+  background: linear-gradient(90deg, rgba(255, 192, 77, 0.05), rgba(255, 192, 77, 0.45));
+  background-size: 200% 100%;
+}
+
+.rules .to {
+  border: 0;
+  cursor: pointer;
+  transition: background 0.3s, color 0.3s, transform 0.2s;
+}
+
+.rules .to:hover {
+  transform: translateY(-1px);
+}
+
+.rules .to:active {
+  transform: scale(0.94);
+}
+
+.rules .to:focus-visible,
+.tabs-demo button:focus-visible,
+.start-demo .plus:focus-visible,
+.import-chips button:focus-visible {
+  outline: 2px solid var(--cyan);
+  outline-offset: 2px;
+}
+
+.rules .to.flip {
+  animation: flip 0.45s var(--ease);
+}
+
+@keyframes flip {
+  from {
+    transform: rotateX(90deg);
+    opacity: 0.2;
+  }
+}
+
+.tabs-demo button {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 30px;
+  border: 0;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text-3);
+  font: 700 14px var(--font);
+  cursor: pointer;
+}
+
+.tabs-demo button.tab-live {
+  background: rgba(61, 242, 166, 0.16);
+  color: var(--ok);
+  animation: wake 0.5s var(--ease);
+}
+
+.tabs-demo button.tab-zz:hover,
+.tabs-demo button.tab-zz:focus-visible {
+  background: rgba(255, 255, 255, 0.14);
+  color: var(--text-2);
+  /* A tab under the pointer holds still to be clicked. */
+  animation-play-state: paused;
+}
+
+@keyframes wake {
+  from {
+    transform: scale(0.8);
+  }
+  60% {
+    transform: scale(1.08);
+  }
+}
+
+.start-demo {
+  flex-wrap: wrap;
+}
+
+.start-demo .plus {
+  display: grid;
+  place-items: center;
+  width: 46px;
+  height: 46px;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  box-shadow: inset 0 0 0 1.5px rgba(255, 255, 255, 0.35);
+  color: var(--text-2);
+  font: 700 18px var(--font);
+  cursor: pointer;
+  transition: box-shadow 0.3s, color 0.3s, transform 0.2s;
+}
+
+.start-demo .plus:hover {
+  box-shadow: inset 0 0 0 1.5px var(--cyan);
+  color: var(--cyan);
+  transform: rotate(90deg);
+}
+
+.start-demo .added {
+  animation: pop 0.4s var(--ease);
+}
+
+@keyframes pop {
+  from {
+    opacity: 0;
+    transform: scale(0.4);
+  }
+}
+
+.import-chips button {
+  padding: 6px 13px;
+  border: 0;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.1);
+  color: var(--text);
+  font: 500 13.5px var(--font);
+  cursor: pointer;
+  transition: background 0.3s, box-shadow 0.3s;
+}
+
+.import-chips button:hover {
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.import-chips button[aria-pressed="true"] {
+  background: rgba(61, 242, 166, 0.16);
+  box-shadow: inset 0 0 0 1px rgba(61, 242, 166, 0.45);
+}
+
+.import-chips button[aria-pressed="true"]::before {
+  content: "✓ ";
+  color: var(--ok);
+}
+
+.import-note {
+  min-height: 1.4em;
+  color: var(--text-2);
+  font-size: 13.5px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rules .to.flip,
+  .tabs-demo button.tab-live,
+  .start-demo .added,
+  .release-highlight.fresh {
+    animation: none;
   }
 }

@@ -54,10 +54,11 @@
     <section class="hero">
       <div class="lens" aria-hidden="true" data-liquid="lens"></div>
       <div class="hero-copy">
-        <a class="chip glass rise" href="#vpn">
+        <a class="chip glass rise release-chip" href="https://github.com/Roskud/Browser-velocity/releases/latest">
           <span class="chip-dot"></span>
           <span class="release-tag">0.1.51</span>
-          <span data-i18n="hero.badge">VPN-подписки теперь обновляются сами</span>
+          <span class="release-highlight" data-i18n="hero.badge">Что нового в этой версии</span>
+          <svg class="chip-arrow" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5"/></svg>
         </a>
         <h1 class="rise">
           <span class="line" data-i18n="hero.l1">Быстрый браузер.</span>
@@ -100,7 +101,7 @@
     <section class="section" id="inside">
       <header class="head rise">
         <h2 data-i18n="inside.title">Что внутри</h2>
-        <p data-i18n="inside.lead">Это не картинки — потрогайте: переключите сервер, выкрутите громкость, сгенерируйте пароль.</p>
+        <p data-i18n="inside.lead">Это не картинки — потрогайте: переключите сервер, выкрутите громкость, сгенерируйте пароль, поменяйте путь сайта, разбудите вкладку.</p>
       </header>
 
       <div class="bento">
@@ -144,9 +145,9 @@
         <article class="tile glass t-rules rise">
           <div class="tile-head"><h3 data-i18n="b.rules.t">Каждому сайту — свой путь</h3><p data-i18n="b.rules.d">Правило в один клик из адресной строки. Удаление правила никогда не трогает прокси.</p></div>
           <ul class="rules">
-            <li><span class="host">youtube.com</span><span class="arrow"></span><span class="to vpn">VPN</span></li>
-            <li><span class="host">bank.ru</span><span class="arrow"></span><span class="to direct" data-i18n="b.rules.direct">напрямую</span></li>
-            <li><span class="host">ads.net</span><span class="arrow"></span><span class="to block" data-i18n="b.rules.block">блок</span></li>
+            <li><span class="host">youtube.com</span><span class="arrow"></span><button type="button" class="to vpn" data-route="vpn">VPN</button></li>
+            <li><span class="host">bank.ru</span><span class="arrow"></span><button type="button" class="to direct" data-route="direct">напрямую</button></li>
+            <li><span class="host">ads.net</span><span class="arrow"></span><button type="button" class="to block" data-route="block">блок</button></li>
           </ul>
         </article>
 
@@ -165,7 +166,8 @@
         <!-- Import -->
         <article class="tile glass t-import rise">
           <div class="tile-head"><h3 data-i18n="b.import.t">Переезд за минуту</h3><p data-i18n="b.import.d">Закладки, история, вкладки и входы на сайты.</p></div>
-          <div class="chips"><span>Chrome</span><span>Edge</span><span data-i18n="b.import.yandex">Яндекс Браузер</span><span>Opera</span><span>Brave</span><span>Vivaldi</span><span>Firefox</span></div>
+          <div class="chips import-chips"><button type="button" aria-pressed="false">Chrome</button><button type="button" aria-pressed="false">Edge</button><button type="button" aria-pressed="false" data-i18n="b.import.yandex">Яндекс Браузер</button><button type="button" aria-pressed="false">Opera</button><button type="button" aria-pressed="false">Brave</button><button type="button" aria-pressed="false">Vivaldi</button><button type="button" aria-pressed="false">Firefox</button></div>
+          <p class="import-note" aria-live="polite"></p>
         </article>
 
         <!-- Theme -->
@@ -177,8 +179,8 @@
 
         <!-- Tabs -->
         <article class="tile glass t-tabs rise">
-          <div class="tile-head"><h3 data-i18n="b.tabs.t">Вкладки засыпают</h3><p data-i18n="b.tabs.d">Фоновые вкладки не тратят память, пока вы к ним не вернётесь.</p></div>
-          <div class="tabs-demo" aria-hidden="true"><span class="tab-live">●</span><span class="tab-zz">z</span><span class="tab-zz">z</span><span class="tab-zz">z</span></div>
+          <div class="tile-head"><h3 data-i18n="b.tabs.t">Вкладки засыпают</h3><p data-i18n="b.tabs.d">Фоновая вкладка засыпает через 15 минут, а через два часа отдаёт память. Набранный текст при этом не теряется.</p></div>
+          <div class="tabs-demo" role="group" aria-label="Вкладки"><button type="button" class="tab-live" aria-pressed="true">●</button><button type="button" class="tab-zz" aria-pressed="false">z</button><button type="button" class="tab-zz" aria-pressed="false">z</button><button type="button" class="tab-zz" aria-pressed="false">z</button></div>
         </article>
 
         <!-- Extensions -->
@@ -190,7 +192,7 @@
         <!-- Start page -->
         <article class="tile glass t-start rise">
           <div class="tile-head"><h3 data-i18n="b.start.t">Стартовая — только ваша</h3><p data-i18n="b.start.d">Часы, поиск и сайты, которые вы добавили сами. Без плиток из истории.</p></div>
-          <div class="start-demo" aria-hidden="true"><span>G</span><span>D</span><span>Y</span><span class="plus">+</span></div>
+          <div class="start-demo"><span aria-hidden="true">G</span><span aria-hidden="true">D</span><span aria-hidden="true">Y</span><button type="button" class="plus" aria-label="Добавить сайт" data-i18n-label="b.start.add">+</button></div>
         </article>
       </div>
     </section>
@@ -289,6 +291,9 @@
         <details class="glass rise"><summary data-i18n="faq.q4">Что будет, если VPN перестанет работать?</summary><p data-i18n="faq.a4">По умолчанию сайты не откроются напрямую: включён обязательный прокси (kill switch). Браузер попробует резервный сервер и сообщит о проблеме. Прямое подключение — только если вы сами это разрешили.</p></details>
         <details class="glass rise"><summary data-i18n="faq.q5">Как обновляется браузер?</summary><p data-i18n="faq.a5">Velocity сам сообщает о новой версии и обновляется по кнопке «Обновить сейчас». Можно поставить новую версию поверх старой — данные профиля сохраняются.</p></details>
         <details class="glass rise"><summary data-i18n="faq.q6">Есть ли версия для macOS или Linux?</summary><p data-i18n="faq.a6">Пока нет: Velocity построен на движке WebView2 и работает на Windows 10 и 11 (x64).</p></details>
+        <details class="glass rise"><summary data-i18n="faq.q7">Собирает ли Velocity данные обо мне?</summary><p data-i18n="faq.a7">Нет: в браузере нет телеметрии и статистики использования. Сам он выходит в сеть, только чтобы узнать о новой версии на GitHub и обновить ваши подписки; перевод страниц, проверки утечек и магазины расширений — только по вашему действию. Движок WebView2 от Microsoft проверяет опасные сайты и файлы через SmartScreen.</p></details>
+        <details class="glass rise"><summary data-i18n="faq.q8">Не утекают ли DNS-запросы мимо VPN?</summary><p data-i18n="faq.a8">При обязательном прокси — нет: имена сайтов разрешает прокси, а движку запрещено самому обращаться к DNS. Это проверяется на настоящем движке при каждой сборке по его собственному журналу сети. Проверить своё подключение можно на странице «Приватность» в браузере.</p></details>
+        <details class="glass rise"><summary data-i18n="faq.q9">Где хранятся мои пароли?</summary><p data-i18n="faq.a9">Только на вашем компьютере, в профиле браузера, зашифрованные средствами Windows: прочитать их может лишь ваша учётная запись. Никуда они не отправляются, а сайту пароль подставляется, только когда вы сами выбрали логин.</p></details>
       </div>
     </section>
   </main>

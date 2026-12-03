@@ -22,7 +22,7 @@
     "nav.screens": "Screenshots",
     "nav.faq": "FAQ",
     "nav.download": "Download",
-    "hero.badge": "VPN subscriptions now update themselves",
+    "hero.badge": "What's new in this version",
     "hero.l1": "A fast browser.",
     "hero.l2": "VPN already inside.",
     "hero.lead":
@@ -36,7 +36,7 @@
     "float.left": "27 days left",
     "float.blocked": "trackers blocked",
     "inside.title": "What's inside",
-    "inside.lead": "These aren't pictures — go on: switch the server, crank the volume, make a password.",
+    "inside.lead": "These aren't pictures — go on: switch the server, crank the volume, make a password, change a site's road, wake a tab.",
     "b.servers.t": "Proxies and VPN, no extra apps",
     "b.servers.d": "HTTP, HTTPS, SOCKS5, VLESS and Hysteria 2 — one click to switch, just like here.",
     "b.servers.via": "Now through",
@@ -71,7 +71,9 @@
     "b.theme.d": "Dark, light or as Windows. Six accents.",
     "b.theme.flip": "Switch theme",
     "b.tabs.t": "Tabs fall asleep",
-    "b.tabs.d": "Background tabs spend no memory until you come back.",
+    "b.tabs.d": "A background tab falls asleep after 15 minutes and gives its memory back after two hours. What you typed is not lost.",
+    "b.tabs.group": "Tabs",
+    "b.start.add": "Add a site",
     "b.ext.t": "Chrome and Edge extensions",
     "b.ext.d": "From the Chrome Web Store and Edge Add-ons — permissions shown first.",
     "b.start.t": "A start page that's yours",
@@ -126,12 +128,24 @@
     "faq.a5": "Velocity tells you about a new version and updates with “Update now”. You can also install a new version over the old one — your profile stays.",
     "faq.q6": "Is there a macOS or Linux version?",
     "faq.a6": "Not yet: Velocity is built on the WebView2 engine and runs on Windows 10 and 11 (x64).",
+    "faq.q7": "Does Velocity collect data about me?",
+    "faq.a7":
+      "No: the browser has no telemetry and no usage statistics. On its own it only goes online to look for a new version on GitHub and to refresh your subscriptions; page translation, leak checks and extension stores — only when you ask. The WebView2 engine by Microsoft checks dangerous sites and files with SmartScreen.",
+    "faq.q8": "Do DNS lookups leak around the VPN?",
+    "faq.a8":
+      "Not with the mandatory proxy: the proxy resolves site names, and the engine may not ask DNS itself. This is checked on the real engine in every build, from the engine's own network record. You can check your own connection on the browser's Privacy page.",
+    "faq.q9": "Where are my passwords kept?",
+    "faq.a9":
+      "Only on your computer, in the browser's profile, encrypted by Windows: only your Windows account can read them. They are sent nowhere, and a site gets a password only after you picked the sign-in yourself.",
     "footer.source": "Source code on GitHub",
     "footer.issues": "Report a problem",
     "footer.notices": "Third-party components",
     released: (date) => `Released ${date}`,
     sizeUnits: ["B", "KB", "MB", "GB"],
     servers: { de: "Germany", nl: "Netherlands", fi: "Finland", direct: "direct connection" },
+    routeLabel: (host, route) => `${host} → ${route}. Change the road`,
+    tabLabel: (number, live) => `Tab ${number}: ${live ? "open" : "asleep"}`,
+    imported: (from) => `Done: ${from.join(", ")} — bookmarks, history and sign-ins are here.`,
   };
 
   const ru = {
@@ -141,9 +155,18 @@
     sizeUnits: ["Б", "КБ", "МБ", "ГБ"],
     servers: { de: "Германия", nl: "Нидерланды", fi: "Финляндия", direct: "прямое подключение" },
     "b.kill.off": "Прокси упал — сайты пойдут напрямую, и браузер об этом скажет.",
+    "b.rules.direct": "напрямую",
+    "b.rules.block": "блок",
+    "b.tabs.group": "Вкладки",
+    routeLabel: (host, route) => `${host} → ${route}. Сменить путь`,
+    tabLabel: (number, live) => `Вкладка ${number}: ${live ? "открыта" : "спит"}`,
+    imported: (from) => `Готово: ${from.join(", ")} — закладки, история и входы на месте.`,
   };
   for (const node of document.querySelectorAll("[data-i18n]")) {
     if (!(node.dataset.i18n in ru)) ru[node.dataset.i18n] = node.textContent;
+  }
+  for (const node of document.querySelectorAll("[data-i18n-label]")) {
+    if (!(node.dataset.i18nLabel in ru)) ru[node.dataset.i18nLabel] = node.getAttribute("aria-label");
   }
   const dictionaries = { ru, en };
   const RUSSIAN_READERS = ["ru", "uk", "be", "kk"];
@@ -179,6 +202,10 @@
     for (const node of document.querySelectorAll("[data-i18n]")) {
       const text = dict[node.dataset.i18n];
       if (typeof text === "string") node.textContent = text;
+    }
+    for (const node of document.querySelectorAll("[data-i18n-label]")) {
+      const text = dict[node.dataset.i18nLabel];
+      if (typeof text === "string") node.setAttribute("aria-label", text);
     }
     for (const button of document.querySelectorAll(".lang button")) {
       const active = button.dataset.lang === lang;
@@ -438,6 +465,50 @@ void main(){
     }
   }
 
+  // Tiles lean towards the pointer, the hero's cards drift with it, and the
+  // download buttons are drawn to it - with a mouse or a pen, and only
+  // where motion is welcome.
+  if (finePointer && !reduced) {
+    for (const tile of document.querySelectorAll(".bento .tile")) {
+      tile.addEventListener("pointermove", (event) => {
+        const box = tile.getBoundingClientRect();
+        const x = (event.clientX - box.left) / box.width - 0.5;
+        const y = (event.clientY - box.top) / box.height - 0.5;
+        tile.style.setProperty("--tilt", `${(-y).toFixed(3)} ${x.toFixed(3)} 0 ${(Math.hypot(x, y) * 9).toFixed(2)}deg`);
+        tile.classList.add("tilting");
+      });
+      tile.addEventListener("pointerleave", () => {
+        tile.classList.remove("tilting");
+        tile.style.removeProperty("--tilt");
+      });
+    }
+
+    const art = document.querySelector(".hero-art");
+    const heroSection = document.querySelector(".hero");
+    if (art && heroSection) {
+      heroSection.addEventListener("pointermove", (event) => {
+        const box = heroSection.getBoundingClientRect();
+        art.style.setProperty("--hx", ((event.clientX - box.left) / box.width - 0.5).toFixed(3));
+        art.style.setProperty("--hy", ((event.clientY - box.top) / box.height - 0.5).toFixed(3));
+      });
+      heroSection.addEventListener("pointerleave", () => {
+        art.style.setProperty("--hx", "0");
+        art.style.setProperty("--hy", "0");
+      });
+    }
+
+    for (const button of document.querySelectorAll(".cta .btn-lg, .dock-buttons .btn-lg")) {
+      button.classList.add("magnet");
+      button.addEventListener("pointermove", (event) => {
+        const box = button.getBoundingClientRect();
+        const dx = event.clientX - (box.left + box.width / 2);
+        const dy = event.clientY - (box.top + box.height / 2);
+        button.style.setProperty("--pull", `${(dx * 0.12).toFixed(1)}px ${(dy * 0.22).toFixed(1)}px`);
+      });
+      button.addEventListener("pointerleave", () => button.style.removeProperty("--pull"));
+    }
+  }
+
   // -------------------------------------------------------------- the lens --
   // Follows the pointer over the hero; drifts on its own otherwise.
 
@@ -624,6 +695,82 @@ void main(){
   const themeTile = document.querySelector(".t-theme");
   document.querySelector(".theme-flip").addEventListener("click", () => themeTile.classList.toggle("light"));
 
+  // Rules: each site's road changes with a click.
+  const ROUTES = ["vpn", "direct", "block"];
+  const routeName = (route) => (route === "vpn" ? "VPN" : t(`b.rules.${route}`));
+  const routeButtons = [...document.querySelectorAll(".rules .to")];
+  const showRoute = (button) => {
+    const route = button.dataset.route;
+    button.classList.remove(...ROUTES);
+    button.classList.add(route);
+    button.textContent = routeName(route);
+    const host = button.parentElement.querySelector(".host").textContent;
+    button.setAttribute("aria-label", t("routeLabel")(host, routeName(route)));
+    button.parentElement.dataset.route = route;
+  };
+  for (const button of routeButtons) {
+    button.addEventListener("click", () => {
+      button.dataset.route = ROUTES[(ROUTES.indexOf(button.dataset.route) + 1) % ROUTES.length];
+      showRoute(button);
+      if (reduced) return;
+      button.classList.remove("flip");
+      void button.offsetWidth;
+      button.classList.add("flip");
+    });
+  }
+  listeners.push(() => routeButtons.forEach(showRoute));
+
+  // Tabs: wake one, and the one you leave falls asleep.
+  const tabButtons = [...document.querySelectorAll(".tabs-demo button")];
+  let liveTab = 0;
+  const showTabs = () =>
+    tabButtons.forEach((button, at) => {
+      const live = at === liveTab;
+      button.className = live ? "tab-live" : "tab-zz";
+      button.textContent = live ? "●" : "z";
+      button.setAttribute("aria-pressed", String(live));
+      button.setAttribute("aria-label", t("tabLabel")(at + 1, live));
+    });
+  tabButtons.forEach((button, at) =>
+    button.addEventListener("click", () => {
+      liveTab = at;
+      showTabs();
+    })
+  );
+  listeners.push(showTabs);
+
+  // Start page: the sites are the ones you add.
+  const startDemo = document.querySelector(".start-demo");
+  const plus = startDemo.querySelector(".plus");
+  const MORE_SITES = ["W", "M", "R"];
+  plus.addEventListener("click", () => {
+    const added = startDemo.querySelectorAll(".added");
+    if (added.length >= MORE_SITES.length) {
+      for (const site of added) site.remove();
+      return;
+    }
+    const site = document.createElement("span");
+    site.className = "added";
+    site.setAttribute("aria-hidden", "true");
+    site.textContent = MORE_SITES[added.length];
+    startDemo.insertBefore(site, plus);
+  });
+
+  // Moving in: pick the browsers you come from.
+  const importChips = [...document.querySelectorAll(".import-chips button")];
+  const importNote = document.querySelector(".import-note");
+  const showImported = () => {
+    const done = importChips.filter((chip) => chip.getAttribute("aria-pressed") === "true").map((chip) => chip.textContent);
+    importNote.textContent = done.length ? t("imported")(done) : "";
+  };
+  for (const chip of importChips) {
+    chip.addEventListener("click", () => {
+      chip.setAttribute("aria-pressed", String(chip.getAttribute("aria-pressed") !== "true"));
+      showImported();
+    });
+  }
+  listeners.push(showImported);
+
   // ------------------------------------------------------------- gallery --
 
   const shots = {
@@ -725,6 +872,19 @@ void main(){
       .catch(() => {});
   }
 
+  // The key change of a release: its notes carry it as hidden lines
+  // (`<!-- highlight-ru: ... -->`, `<!-- highlight-en: ... -->`) from its
+  // section of CHANGELOG.md. Notes without them keep "What's new".
+  const clean = (text) => text.replace(/\s+/g, " ").replace(/\.\s*$/, "").trim().slice(0, 140);
+  function highlightsOf(body) {
+    const text = String(body || "");
+    const marked = (language) => {
+      const match = new RegExp(`<!--\\s*highlight-${language}:\\s*([\\s\\S]*?)\\s*-->`).exec(text);
+      return match ? clean(match[1]) : "";
+    };
+    return { ru: marked("ru"), en: marked("en") };
+  }
+
   let release = null;
   function formatSize(bytes) {
     const units = t("sizeUnits");
@@ -748,6 +908,16 @@ void main(){
     for (const node of document.querySelectorAll(".release-tag")) node.textContent = version;
     for (const node of document.querySelectorAll(".release-date")) node.textContent = date ? t("released")(date) : "";
     for (const node of document.querySelectorAll(".release-line")) node.textContent = `v${version}${installer ? ` · ${formatSize(installer.size)}` : ""}`;
+    const highlight = release.highlight && release.highlight[lang];
+    for (const node of document.querySelectorAll(".release-highlight")) {
+      if (!highlight || node.textContent === highlight) continue;
+      node.textContent = highlight;
+      node.closest("a").title = highlight;
+      node.classList.remove("fresh");
+      void node.offsetWidth;
+      node.classList.add("fresh");
+    }
+    if (release.html_url) for (const link of document.querySelectorAll(".release-chip")) link.href = release.html_url;
     if (installer) {
       for (const link of document.querySelectorAll(".download-installer")) link.href = installer.browser_download_url;
       for (const node of document.querySelectorAll(".installer-meta")) node.textContent = `${installer.name} · ${formatSize(installer.size)}`;
@@ -760,13 +930,15 @@ void main(){
   }
   listeners.push(showRelease);
   cached(
-    "velocity-site-release",
+    "velocity-site-release-2",
     `https://api.github.com/repos/${REPO}/releases/latest`,
     (json) =>
       json.tag_name
         ? {
             tag_name: json.tag_name,
             published_at: json.published_at,
+            html_url: String(json.html_url || "").startsWith(`https://github.com/${REPO}/`) ? json.html_url : "",
+            highlight: highlightsOf(json.body),
             assets: (json.assets || []).map(({ name, size, browser_download_url }) => ({ name, size, browser_download_url })),
           }
         : null,

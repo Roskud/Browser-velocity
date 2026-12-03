@@ -13,6 +13,33 @@ fn the_changelog_has_a_section_for_this_version() {
     );
 }
 
+/// The site shows the key change of the latest release, from two hidden
+/// lines of its notes: they come from the version's section here.
+#[test]
+fn the_changelog_names_the_key_change_of_this_version() {
+    let changelog = include_str!("../CHANGELOG.md");
+    let heading = format!("## {VERSION}");
+    let section: String = changelog
+        .lines()
+        .skip_while(|line| line.trim_end() != heading)
+        .skip(1)
+        .take_while(|line| !line.starts_with("## "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for language in ["ru", "en"] {
+        let marker = format!("<!-- highlight-{language}: ");
+        let line = section
+            .lines()
+            .find(|line| line.starts_with(&marker))
+            .unwrap_or_else(|| panic!("the {heading} section has no \"{marker}... -->\" line"));
+        let text = line[marker.len()..].trim_end().trim_end_matches("-->").trim();
+        assert!(
+            (10..=60).contains(&text.chars().count()) && !text.contains("--"),
+            "the key change of {VERSION} in {language} should be a short line: {text:?}"
+        );
+    }
+}
+
 #[test]
 fn the_installer_script_defaults_to_this_version() {
     let script = include_str!("../installer/velocity.nsi");

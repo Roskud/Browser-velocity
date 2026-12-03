@@ -100,7 +100,7 @@ def unwrapped(text: str) -> str:
             continue
         begins = (
             not stripped
-            or stripped.startswith(("#", "|", ">", "- ", "* ", "+ "))
+            or stripped.startswith(("#", "|", ">", "- ", "* ", "+ ", "<!--"))
             or re.match(r"\d+[.)] ", stripped) is not None
         )
         previous = out[-1].strip() if out else ""
