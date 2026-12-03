@@ -1012,6 +1012,8 @@ impl BrowserWindow {
                 success,
                 cancelled,
                 error,
+                received_bytes,
+                total_bytes,
             } => {
                 let Some((row, name)) = self.downloads.remove(&(view, key)) else {
                     return;
@@ -1024,6 +1026,17 @@ impl BrowserWindow {
                 } else {
                     DownloadState::Interrupted
                 };
+                let (final_received, final_total) =
+                    if success && received_bytes <= 0 && total_bytes <= 0 {
+                        let size = path
+                            .as_deref()
+                            .and_then(|p| std::fs::metadata(p).ok())
+                            .and_then(|m| i64::try_from(m.len()).ok())
+                            .unwrap_or(0);
+                        (size, size)
+                    } else {
+                        (received_bytes, total_bytes)
+                    };
                 if let Some(path) = &path {
                     self.toast(
                         "ok",
@@ -1040,7 +1053,15 @@ impl BrowserWindow {
                     }
                 }
                 core.db.execute("finish download", move |conn| {
-                    downloads::finish(conn, row, state, path.as_deref(), error.as_deref())
+                    downloads::finish_with_bytes(
+                        conn,
+                        row,
+                        state,
+                        path.as_deref(),
+                        error.as_deref(),
+                        final_received,
+                        final_total,
+                    )
                 });
                 self.release_detached(view);
                 core.queue(AppAction::DownloadsChanged);
@@ -1978,7 +1999,7 @@ impl BrowserWindow {
     /// `browser::volume`. Kept for the tab, and put back on each new page
     /// it shows; the user is told when the page cannot be made louder yet.
     pub fn set_tab_volume(&mut self, core: &mut Core, id: TabId, percent: u16) {
-        let percent = percent.clamp(100, 300);
+        let percent = percent.clamp(0, 300);
         let Some(tab) = self.strip.get_mut(id) else {
             return;
         };

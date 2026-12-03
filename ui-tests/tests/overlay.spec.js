@@ -1211,14 +1211,21 @@ test("menu rows without an icon keep the column empty instead of a bullet", asyn
   await expect(page.locator(".menu-title").first()).toHaveCSS("text-transform", "none");
 });
 
-test("the tab menu makes the tab louder, with the level it is at checked", async ({ page }) => {
+test("the tab menu offers a smooth 0-300% volume slider with quick mute and reset", async ({ page }) => {
   const errors = await openPopup(page, "tab_menu", { id: 2 });
   await expect(page.locator(".menu-title", { hasText: "Volume" })).toHaveCount(1);
-  for (const level of ["100%", "150%", "200%", "300%"]) {
-    await expect(page.locator(".menu-item", { hasText: level })).toHaveCount(1);
-  }
-  await page.locator(".menu-item", { hasText: "200%" }).click();
+  const slider = page.locator('[data-action="volume-slider"]');
+  await expect(slider).toHaveAttribute("min", "0");
+  await expect(slider).toHaveAttribute("max", "300");
+  await expect(page.locator('[data-action="volume-reset"]')).toHaveText("100%");
+  await slider.fill("200");
+  await slider.dispatchEvent("change");
   expect(await page.evaluate(() => window.__mock.last("tabs.volume"))).toEqual({ id: 2, percent: 200 });
+  await expect(page.locator('[data-action="volume-reset"]')).toHaveText("200%");
+  await page.locator('[data-action="volume-mute"]').click();
+  expect(await page.evaluate(() => window.__mock.last("tabs.volume"))).toEqual({ id: 2, percent: 0 });
+  await page.locator('[data-action="volume-reset"]').click();
+  expect(await page.evaluate(() => window.__mock.last("tabs.volume"))).toEqual({ id: 2, percent: 100 });
   expect(errors).toEqual([]);
 });
 

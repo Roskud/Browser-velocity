@@ -36,6 +36,8 @@ pub enum DownloadEvent {
         success: bool,
         cancelled: bool,
         error: Option<String>,
+        received_bytes: i64,
+        total_bytes: i64,
     },
 }
 

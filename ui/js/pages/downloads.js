@@ -156,7 +156,7 @@ function stateLine(item) {
 function itemRow(item) {
   const active = item.state === "in_progress" || item.state === "paused";
   const done = item.state === "completed";
-  const percent = item.total_bytes > 0 ? Math.min(100, (item.received_bytes / item.total_bytes) * 100) : 0;
+  const percent = done ? 100 : item.total_bytes > 0 ? Math.min(100, (item.received_bytes / item.total_bytes) * 100) : 0;
   const name = h(done ? "button.linkish.title" : "div.title", { text: fileName(item.path), title: fileName(item.path) });
   if (done) name.addEventListener("click", () => open(item));
   const failed = !active && !done && item.state !== "cancelled";
@@ -220,7 +220,7 @@ function rowFor(item) {
   const known = rows.get(item.id);
   if (known && known.shape === shape) {
     // The same row: only the bar and the line under it change.
-    const percent = item.total_bytes > 0 ? Math.min(100, (item.received_bytes / item.total_bytes) * 100) : 0;
+    const percent = item.state === "completed" ? 100 : item.total_bytes > 0 ? Math.min(100, (item.received_bytes / item.total_bytes) * 100) : 0;
     const bar = known.node.querySelector(".bar > span");
     if (bar) bar.style.width = `${percent}%`;
     const lines = known.node.querySelectorAll(".grow > .sub");
@@ -265,7 +265,7 @@ function render() {
 
 // One request at a time, and not more often than every LOAD_GAP: every
 // running download reports its progress several times a second.
-const LOAD_GAP = 400;
+const LOAD_GAP = 150;
 let loading = false;
 let again = false;
 let lastLoad = 0;

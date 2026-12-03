@@ -72,6 +72,7 @@ function reportSize() {
 
 function menuItem(spec) {
   if (spec === "-") return h("div.menu-sep");
+  if (spec.node) return spec.node;
   if (spec.title) return h("div.menu-title", { text: spec.title });
   const button = h(
     "button.menu-item",
@@ -439,11 +440,66 @@ const views = {
       // (they cannot here: the engine gives extensions no tab's sound).
       "-",
       { title: t("tab.volume") },
-      ...[100, 150, 200, 300].map((percent) => ({
-        label: `${percent}%`,
-        checked: (tab.volume || 100) === percent,
-        action: act("tabs.volume", { percent }),
-      })),
+      (() => {
+        let vol = typeof tab.volume === "number" ? Math.max(0, Math.min(300, tab.volume)) : 100;
+        let lastNonZero = vol > 0 ? vol : 100;
+        let sendTimer = 0;
+        let lastSent = vol;
+        const muteBtn = h("button.icon-btn", {
+          type: "button",
+          attrs: { "data-action": "volume-mute", "aria-label": vol === 0 ? t("tab.unmute") : t("tab.mute") },
+          title: vol === 0 ? t("tab.unmute") : t("tab.mute"),
+        });
+        const slider = h("input.menu-volume-slider", {
+          type: "range",
+          min: "0",
+          max: "300",
+          step: "5",
+          value: String(vol),
+          attrs: { "data-action": "volume-slider", "aria-label": t("tab.volume") },
+        });
+        const valueBtn = h("button.menu-volume-value", {
+          type: "button",
+          text: `${vol}%`,
+          title: t("zoom.reset"),
+          attrs: { "data-action": "volume-reset" },
+        });
+        const sync = (next, immediate) => {
+          vol = next;
+          if (vol > 0) lastNonZero = vol;
+          slider.value = String(vol);
+          valueBtn.textContent = `${vol}%`;
+          mount(muteBtn, icon(vol === 0 ? "volume-off" : "volume"));
+          const label = vol === 0 ? t("tab.unmute") : t("tab.mute");
+          muteBtn.title = label;
+          muteBtn.setAttribute("aria-label", label);
+          const flush = () => {
+            sendTimer = 0;
+            if (lastSent === vol) return;
+            lastSent = vol;
+            send("tabs.volume", { id: tab.id, percent: vol });
+          };
+          clearTimeout(sendTimer);
+          if (immediate) flush();
+          else sendTimer = setTimeout(flush, 60);
+        };
+        mount(muteBtn, icon(vol === 0 ? "volume-off" : "volume"));
+        muteBtn.addEventListener("click", () => sync(vol === 0 ? lastNonZero : 0, true));
+        valueBtn.addEventListener("click", () => sync(100, true));
+        slider.addEventListener("input", () => {
+          let v = Number(slider.value);
+          // Gentle magnetic snap around 100% so returning to normal is effortless.
+          if (v >= 95 && v <= 105) v = 100;
+          sync(v, false);
+        });
+        slider.addEventListener("change", () => {
+          let v = Number(slider.value);
+          if (v >= 95 && v <= 105) v = 100;
+          sync(v, true);
+        });
+        current.cleanup.push(() => clearTimeout(sendTimer));
+        return { node: h("div.menu-volume", muteBtn, slider, valueBtn) };
+      })(),
       proxyItems.length ? "-" : null,
       proxyItems.length ? { title: t("tab.proxy_for_tab") } : null,
       proxyItems.length
@@ -704,14 +760,23 @@ const views = {
         )
       );
     }
-    for (const proxy of proxies) {
+    const favorites = proxies.filter((proxy) => proxy.favorite);
+    const others = proxies.filter((proxy) => !proxy.favorite);
+    const addProxyOption = (proxy) => {
       const check = proxy.last_check;
-      const meta = [check && check.country, check && check.ok ? formatMs(check.latency_ms) : ""].filter(Boolean).join(" · ");
+      const metaParts = [proxy.favorite ? "★" : "", check && check.country, check && check.ok ? formatMs(check.latency_ms) : ""].filter(Boolean);
+      const meta = metaParts.join(" · ");
       const dot = !check ? "" : check.ok ? "ok" : "danger";
       rows.push(
         option(proxy.name, state.mode === "fixed" && state.active_id === proxy.id, meta, () => apply("proxy.activate", { id: proxy.id }), dot)
       );
+    };
+    if (favorites.length) {
+      rows.push(h("div.menu-title", { text: t("pm.rot.pool.favorites") }));
+      for (const proxy of favorites) addProxyOption(proxy);
+      if (others.length) rows.push(h("div.menu-sep"));
     }
+    for (const proxy of others) addProxyOption(proxy);
     // The site in the active tab: sent through a proxy by a rule of its own
     // in one click, or taken back out of the rules.
     const siteBlock = (() => {
@@ -880,7 +945,11 @@ const views = {
       return stateLine(item);
     };
     const percentOf = (item) =>
-      item.total_bytes > 0 ? Math.min(100, Math.round((Math.max(0, item.received_bytes) / item.total_bytes) * 100)) : 0;
+      item.state === "completed"
+        ? 100
+        : item.total_bytes > 0
+          ? Math.min(100, Math.round((Math.max(0, item.received_bytes) / item.total_bytes) * 100))
+          : 0;
     const row = (item) => {
       const name = item.path.split(/[\\/]/).pop() || item.path;
       const running = item.state === "in_progress";

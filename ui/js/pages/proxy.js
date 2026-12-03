@@ -260,15 +260,17 @@ function modeControl() {
 
 function visibleProxies() {
   const needle = filter.text.trim().toLowerCase();
-  return state.proxies.filter((proxy) => {
-    if (filter.favorites && !proxy.favorite) return false;
-    if (filter.group && proxy.group !== filter.group) return false;
-    if (!needle) return true;
-    return [proxy.name, proxy.host, String(proxy.port), proxy.group, proxy.username, proxy.kind, proxy.notes]
-      .join(" ")
-      .toLowerCase()
-      .includes(needle);
-  });
+  return state.proxies
+    .filter((proxy) => {
+      if (filter.favorites && !proxy.favorite) return false;
+      if (filter.group && proxy.group !== filter.group) return false;
+      if (!needle) return true;
+      return [proxy.name, proxy.host, String(proxy.port), proxy.group, proxy.username, proxy.kind, proxy.notes]
+        .join(" ")
+        .toLowerCase()
+        .includes(needle);
+    })
+    .sort((a, b) => Number(!!b.favorite) - Number(!!a.favorite));
 }
 
 function proxyRow(proxy) {

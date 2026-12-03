@@ -1792,7 +1792,7 @@ fn attach_downloads(
                         };
                         // Progress events arrive per network chunk; a few
                         // updates per second are plenty for the UI.
-                        if last_report.get().elapsed() < Duration::from_millis(250) {
+                        if last_report.get().elapsed() < Duration::from_millis(120) {
                             return Ok(());
                         }
                         last_report.set(Instant::now());
@@ -1858,6 +1858,8 @@ fn attach_downloads(
                             cancelled: reason
                                 == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED,
                             error: (!success).then(|| format!("interrupt_reason_{}", reason.0)),
+                            received_bytes: received,
+                            total_bytes: total,
                         }));
                         // Our claimed name stays an empty file unless the
                         // engine wrote there: remove it when the data went

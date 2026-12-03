@@ -13,8 +13,10 @@
 //!   suspended, and the sound routed into it would stop until a click.
 //!   Then nothing is routed, and the user is told to click the page first.
 
-/// The levels offered, in percent.
-pub const LEVELS: &[u16] = &[100, 150, 200, 300];
+/// Supported volume range in percent (0 = silent, 100 = normal, 300 = 3x boost).
+pub const MIN_PERCENT: u16 = 0;
+pub const MAX_PERCENT: u16 = 300;
+pub const LEVELS: &[u16] = &[0, 100, 150, 200, 300];
 
 /// What the page answered: whether the boost is on, and why not if not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,25 +29,37 @@ pub enum Outcome {
     CrossOrigin,
 }
 
-/// The script that sets the tab's volume to `percent` (100 = as the page
-/// plays it). It keeps following media the page adds later.
+/// The script that sets the tab's volume to `percent` (0..=300; 100 = as the
+/// page plays it). Uses a gentle limiter above 100% and keeps following media
+/// elements as tracks change or new elements appear.
 pub fn script(percent: u16) -> String {
-    let gain = f64::from(percent.clamp(LEVELS[0], LEVELS[LEVELS.len() - 1])) / 100.0;
+    let gain = f64::from(percent.clamp(MIN_PERCENT, MAX_PERCENT)) / 100.0;
     format!(
         r#"(() => {{
-  const s = window.__velocityVolume || (window.__velocityVolume = {{ ctx: null, nodes: new WeakMap(), gain: 1, skipped: 0, watching: false }});
+  const s = window.__velocityVolume || (window.__velocityVolume = {{ ctx: null, comp: null, nodes: new WeakMap(), gain: 1, skipped: 0, watching: false }});
   s.gain = {gain};
   const ownSource = (el) => {{
     const src = el.currentSrc || el.src;
     if (!src || /^(blob|data|mediastream):/.test(src)) return true;
     try {{ return new URL(src, location.href).origin === location.origin || !!el.crossOrigin; }} catch (e) {{ return false; }}
   }};
+  const ensureOut = () => {{
+    if (!s.comp && s.ctx) {{
+      const c = s.ctx.createDynamicsCompressor();
+      c.threshold.value = -3;
+      c.knee.value = 6;
+      c.ratio.value = 12;
+      c.attack.value = 0.003;
+      c.release.value = 0.15;
+      c.connect(s.ctx.destination);
+      s.comp = c;
+    }}
+    return s.comp || s.ctx.destination;
+  }};
   const ready = () => {{
     if (!s.ctx) {{
       try {{ s.ctx = new AudioContext(); }} catch (e) {{ return false; }}
     }}
-    // Started asleep (no click in the page yet): woken as soon as the page
-    // allows it, and everything boosted then.
     if (s.ctx.state !== 'running' && !s.waking) {{
       s.waking = true;
       s.ctx.resume().then(() => {{ s.waking = false; if (s.ctx.state === 'running') all(); }}, () => {{ s.waking = false; }});
@@ -61,7 +75,7 @@ pub fn script(percent: u16) -> String {
     try {{
       const gain = s.ctx.createGain();
       gain.gain.value = s.gain;
-      s.ctx.createMediaElementSource(el).connect(gain).connect(s.ctx.destination);
+      s.ctx.createMediaElementSource(el).connect(gain).connect(ensureOut());
       s.nodes.set(el, gain);
       return 'applied';
     }} catch (e) {{ return 'applied'; }}
@@ -69,7 +83,9 @@ pub fn script(percent: u16) -> String {
   const all = () => Array.from(document.querySelectorAll('video, audio')).map(hook);
   if (!s.watching) {{
     s.watching = true;
-    document.addEventListener('play', (e) => {{ if (e.target instanceof HTMLMediaElement) hook(e.target); }}, true);
+    for (const ev of ['play', 'playing', 'loadedmetadata', 'canplay']) {{
+      document.addEventListener(ev, (e) => {{ if (e.target instanceof HTMLMediaElement) hook(e.target); }}, true);
+    }}
     new MutationObserver(() => {{ if (s.gain !== 1) all(); }}).observe(document.documentElement, {{ childList: true, subtree: true }});
   }}
   const results = all();
@@ -100,8 +116,9 @@ mod tests {
         assert!(script(200).contains("s.gain = 2;"));
         assert!(script(150).contains("s.gain = 1.5;"));
         assert!(script(100).contains("s.gain = 1;"));
+        assert!(script(75).contains("s.gain = 0.75;"));
         assert!(script(10_000).contains("s.gain = 3;"));
-        assert!(script(0).contains("s.gain = 1;"));
+        assert!(script(0).contains("s.gain = 0;"));
     }
 
     #[test]

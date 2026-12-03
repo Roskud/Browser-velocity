@@ -383,7 +383,8 @@ pub fn update_progress(
     state: DownloadState,
 ) -> Result<()> {
     conn.prepare_cached(
-        "UPDATE downloads SET received_bytes = ?2, total_bytes = ?3, state = ?4 WHERE id = ?1",
+        "UPDATE downloads SET received_bytes = ?2, total_bytes = ?3, state = ?4
+         WHERE id = ?1 AND state IN ('in_progress', 'paused')",
     )?
     .execute(params![id, received_bytes, total_bytes, state.as_str()])?;
     Ok(())
@@ -397,12 +398,30 @@ pub fn finish(
     path: Option<&str>,
     error: Option<&str>,
 ) -> Result<()> {
+    finish_with_bytes(conn, id, state, path, error, 0, 0)
+}
+
+/// Marks a download as finished, recording final byte counts when known so a
+/// fast download whose progress notifications were throttled still ends at 100%.
+pub fn finish_with_bytes(
+    conn: &Connection,
+    id: i64,
+    state: DownloadState,
+    path: Option<&str>,
+    error: Option<&str>,
+    received_bytes: i64,
+    total_bytes: i64,
+) -> Result<()> {
     conn.prepare_cached(
         "UPDATE downloads SET state = ?2, error = ?3, ended_at = ?4,
              path = COALESCE(?5, path),
              danger = CASE WHEN ?5 IS NULL THEN danger ELSE ?6 END,
-             received_bytes = CASE WHEN ?2 = 'completed' AND total_bytes > 0
-                                   THEN total_bytes ELSE received_bytes END
+             total_bytes = CASE WHEN ?2 = 'completed' AND ?7 > 0 THEN ?7
+                                WHEN ?2 = 'completed' AND total_bytes <= 0 AND ?8 > 0 THEN ?8
+                                ELSE total_bytes END,
+             received_bytes = CASE WHEN ?2 = 'completed'
+                                   THEN MAX(received_bytes, total_bytes, ?7, ?8)
+                                   ELSE received_bytes END
          WHERE id = ?1",
     )?
     .execute(params![
@@ -412,6 +431,8 @@ pub fn finish(
         now_ms(),
         path,
         path.map(|p| classify_danger(p).as_str()).unwrap_or("safe"),
+        total_bytes.max(0),
+        received_bytes.max(0),
     ])?;
     Ok(())
 }
@@ -892,6 +913,27 @@ mod tests {
         assert!(d.ended_at.is_some());
         assert_eq!(open_decision(&d), OpenDecision::Open);
         assert_eq!(active_count(&conn).unwrap(), 0);
+
+        // A delayed progress event cannot revert a finished download back to in_progress.
+        update_progress(&conn, id, 600, 1000, DownloadState::InProgress).unwrap();
+        let after = get(&conn, id).unwrap().unwrap();
+        assert_eq!(after.state, DownloadState::Completed);
+        assert_eq!(after.received_bytes, 1000);
+
+        // Instant download with unknown total (-1) still ends at 100% with final bytes.
+        let fast = insert(
+            &conn,
+            "https://example.com/fast.txt",
+            "/d/fast.txt",
+            "",
+            -1,
+            false,
+        )
+        .unwrap();
+        finish_with_bytes(&conn, fast, DownloadState::Completed, None, None, 512, 512).unwrap();
+        let fast_row = get(&conn, fast).unwrap().unwrap();
+        assert_eq!(fast_row.state, DownloadState::Completed);
+        assert_eq!((fast_row.received_bytes, fast_row.total_bytes), (512, 512));
     }
 
     #[test]

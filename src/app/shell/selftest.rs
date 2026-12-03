@@ -4027,15 +4027,18 @@ fn step_theme(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             .map(|_| ())
             .map_err(|err| err.to_string())
     };
+    let system_theme = if core.system_dark { "dark" } else { "light" };
+    let flipped_theme = if core.system_dark { "light" } else { "dark" };
     let next = match test.theme_phase {
-        // A new profile starts dark.
-        1 if scheme.is_some() && follows("dark") => set(win, core, "light"),
-        2 if follows("light") => set(win, core, "dark"),
-        3 if follows("dark") => {
+        // A new profile starts in the system theme.
+        1 if scheme.is_some() && follows(system_theme) => set(win, core, flipped_theme),
+        2 if follows(flipped_theme) => set(win, core, system_theme),
+        3 if follows(system_theme) => set(win, core, "system"),
+        4 if follows(system_theme) => {
             return Poll::Pass(if cfg!(windows) {
-                "the toolbar and the color scheme offered to pages followed the theme from dark to light and back, with no restart".into()
+                "the toolbar and the color scheme offered to pages followed the theme across system, light and dark, with no restart".into()
             } else {
-                "the toolbar followed the theme from dark to light and back, with no restart (the engine is told the color scheme on WebView2 only)".into()
+                "the toolbar followed the theme across system, light and dark, with no restart (the engine is told the color scheme on WebView2 only)".into()
             });
         }
         _ => return Poll::Pending,

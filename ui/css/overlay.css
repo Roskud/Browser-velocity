@@ -150,6 +150,40 @@ body.overlay {
   width: 26px;
   height: 26px;
 }
+.menu-volume {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 8px;
+}
+.menu-volume .icon-btn {
+  width: 24px;
+  height: 24px;
+  flex: none;
+}
+.menu-volume-slider {
+  flex: 1 1 auto;
+  min-width: 96px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+.menu-volume-value {
+  min-width: 42px;
+  padding: 2px 4px;
+  border: 0;
+  border-radius: var(--radius-s);
+  background: transparent;
+  color: var(--text-2);
+  font-size: var(--font-size-s);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  cursor: pointer;
+}
+.menu-volume-value:hover {
+  background: var(--bg-2);
+  color: var(--text-1);
+}
 
 /* ---- Address-bar palette ------------------------------------------------ */
 .palette {

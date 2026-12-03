@@ -202,7 +202,7 @@ impl Default for Settings {
             custom_search_url: String::new(),
             language: "auto".into(),
 
-            theme: Theme::Dark,
+            theme: Theme::System,
             accent: "violet".into(),
             show_bookmarks_bar: true,
             native_window_frame: false,
@@ -535,7 +535,7 @@ mod tests {
     fn defaults_are_valid() {
         let settings = Settings::default();
         settings.validate().unwrap();
-        assert_eq!(settings.theme, Theme::Dark);
+        assert_eq!(settings.theme, Theme::System);
         assert_eq!(settings.proxy_mode, ProxyMode::Direct);
         assert!(!settings.proxy_is_mandatory());
     }
