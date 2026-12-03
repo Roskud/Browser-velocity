@@ -1340,9 +1340,6 @@ impl BrowserWindow {
         }
     }
 
-    /// Hands `url` to the application registered for its scheme, through the
-    /// shell (as Edge does after its own dialog). A failure is told in a
-    /// toast of this window.
     /// Shows the system's "Save as" dialog for the next download waiting
     /// for one, unless a dialog of the window is open, and settles that
     /// download with the answer. When the dialog cannot be shown the file is
@@ -1404,6 +1401,9 @@ impl BrowserWindow {
         }
     }
 
+    /// Hands `url` to the application registered for its scheme, through the
+    /// shell (as Edge does after its own dialog). A failure is told in a
+    /// toast of this window.
     pub fn launch_external(&mut self, core: &mut Core, url: &str, app_name: &str) {
         if crate::security::url_policy::decide_external(url, true)
             != crate::security::url_policy::ExternalDecision::Prompt

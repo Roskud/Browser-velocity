@@ -95,6 +95,12 @@
 }
 .proxy-table .cell-main .badge {
   flex: none;
+  /* A block, so that a badge wider than a squeezed column ends in "…". */
+  display: inline-block;
+  line-height: 20px;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .proxy-table .sub-kind {
   display: none;
@@ -165,6 +171,15 @@
   .proxy-table th.type,
   .proxy-table td.type {
     display: none;
+  }
+  /* The last check gives up room to the name: the name is what the row
+   * is about, and the check's own words are in its tooltip. */
+  .proxy-table .probe {
+    min-width: 0;
+    max-width: 150px;
+  }
+  .proxy-table th.probe-cell {
+    white-space: normal;
   }
   .proxy-table .sub-kind {
     display: inline;
