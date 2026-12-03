@@ -660,7 +660,22 @@ pub fn handle(
             core.proxy
                 .fetch_keys(address, trusted, device, move |result| {
                     responder.send(match result {
-                        Ok(text) => Ok(json!({ "text": text, "unprotected": plain })),
+                        Ok(fetched) => {
+                            let mut payload = json!({
+                                "text": fetched.text,
+                                "unprotected": plain,
+                            });
+                            if !fetched.meta.is_empty() {
+                                payload["meta"] = json!({
+                                    "title": fetched.meta.title,
+                                    "upload": fetched.meta.upload,
+                                    "download": fetched.meta.download,
+                                    "total": fetched.meta.total,
+                                    "expire": fetched.meta.expire,
+                                });
+                            }
+                            Ok(payload)
+                        }
                         // Not a failure to report and forget: a question for
                         // the user, with what they would be trusting.
                         Err(subscription::FetchError::Untrusted {

@@ -16,7 +16,7 @@ use super::vless::{self, link::VlessConfig};
 /// Most keys taken from one text.
 pub const MAX_KEYS: usize = 1000;
 /// The largest text looked at.
-pub const MAX_TEXT_BYTES: usize = 1024 * 1024;
+pub const MAX_TEXT_BYTES: usize = 4 * 1024 * 1024;
 
 /// A key this browser can use: the server a link names, for either protocol.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -152,6 +152,401 @@ pub fn read(text: &str, allow_insecure: bool) -> Vec<Key> {
     read_limited(text, allow_insecure).keys
 }
 
+/// Returns whether `text` looks like a subscription payload (plain links,
+/// base64-encoded links, Xray/Happ JSON `outbounds`, or Clash YAML `proxies`).
+pub fn looks_like_subscription_payload(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed
+        .chars()
+        .take(256)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if lower.starts_with("<!doctype") || lower.starts_with("<html") {
+        return false;
+    }
+    if trimmed.contains("://") {
+        return true;
+    }
+    if try_decode_base64_links(trimmed).is_some() {
+        return true;
+    }
+    extract_structured_links(trimmed).is_some()
+}
+
+fn try_decode_base64_links(text: &str) -> Option<String> {
+    let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    let compact = compact.trim_end_matches('=');
+    let bytes = base64::engine::general_purpose::STANDARD_NO_PAD
+        .decode(compact)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(compact))
+        .ok()?;
+    let inner = String::from_utf8(bytes).ok()?;
+    inner.contains("://").then_some(inner)
+}
+
+fn pct_encode_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(*b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn format_host_port(host: &str, port: u64) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+fn extract_xray_json_links(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if !trimmed.starts_with('{') && !trimmed.starts_with('[') {
+        return None;
+    }
+    let root: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+    let outbounds = root
+        .get("outbounds")
+        .and_then(|v| v.as_array())
+        .or_else(|| root.as_array())?;
+    let mut lines = Vec::new();
+    for ob in outbounds {
+        let Some(proto) = ob.get("protocol").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let proto_lc = proto.to_ascii_lowercase();
+        if matches!(
+            proto_lc.as_str(),
+            "freedom" | "blackhole" | "dns" | "direct" | "block"
+        ) {
+            continue;
+        }
+        let tag = ob.get("tag").and_then(|v| v.as_str()).unwrap_or("");
+        if proto_lc != "vless" {
+            lines.push(format!("{proto_lc}://unsupported#{tag}"));
+            continue;
+        }
+        let Some(vnext) = ob.pointer("/settings/vnext/0").and_then(|v| v.as_object()) else {
+            continue;
+        };
+        let Some(address) = vnext.get("address").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(port) = vnext.get("port").and_then(|v| v.as_u64()) else {
+            continue;
+        };
+        let Some(user) = vnext
+            .get("users")
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.first())
+            .and_then(|v| v.as_object())
+        else {
+            continue;
+        };
+        let Some(uuid) = user.get("id").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let mut params: Vec<(&str, String)> = Vec::new();
+        if let Some(flow) = user
+            .get("flow")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            params.push(("flow", flow.to_string()));
+        }
+        let stream = ob.get("streamSettings").and_then(|v| v.as_object());
+        let net = stream
+            .and_then(|s| s.get("network"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("tcp");
+        params.push(("type", net.to_string()));
+        let sec = stream
+            .and_then(|s| s.get("security"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("none");
+        params.push(("security", sec.to_string()));
+        if let Some(tls) = stream
+            .and_then(|s| s.get("tlsSettings"))
+            .and_then(|v| v.as_object())
+        {
+            if let Some(sni) = tls
+                .get("serverName")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                params.push(("sni", sni.to_string()));
+            }
+            if let Some(fp) = tls
+                .get("fingerprint")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                params.push(("fp", fp.to_string()));
+            }
+            if tls.get("allowInsecure").and_then(|v| v.as_bool()) == Some(true) {
+                params.push(("allowInsecure", "1".to_string()));
+            }
+        }
+        if let Some(reality) = stream
+            .and_then(|s| s.get("realitySettings"))
+            .and_then(|v| v.as_object())
+        {
+            if let Some(sni) = reality
+                .get("serverName")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                params.push(("sni", sni.to_string()));
+            }
+            if let Some(fp) = reality
+                .get("fingerprint")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                params.push(("fp", fp.to_string()));
+            }
+            if let Some(pbk) = reality
+                .get("publicKey")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                params.push(("pbk", pbk.to_string()));
+            }
+            if let Some(sid) = reality
+                .get("shortId")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                params.push(("sid", sid.to_string()));
+            }
+        }
+        if let Some(grpc) = stream
+            .and_then(|s| s.get("grpcSettings"))
+            .and_then(|v| v.as_object())
+        {
+            if let Some(sn) = grpc
+                .get("serviceName")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                params.push(("serviceName", sn.to_string()));
+            }
+        }
+        if let Some(xhttp) = stream
+            .and_then(|s| s.get("xhttpSettings"))
+            .and_then(|v| v.as_object())
+        {
+            if let Some(path) = xhttp
+                .get("path")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                params.push(("path", path.to_string()));
+            }
+            if let Some(host) = xhttp
+                .get("host")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                params.push(("host", host.to_string()));
+            }
+            if let Some(mode) = xhttp
+                .get("mode")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                params.push(("mode", mode.to_string()));
+            }
+        }
+        let query = params
+            .into_iter()
+            .map(|(k, v)| format!("{k}={}", pct_encode_component(&v)))
+            .collect::<Vec<_>>()
+            .join("&");
+        let frag = if tag.is_empty() {
+            String::new()
+        } else {
+            format!("#{}", pct_encode_component(tag))
+        };
+        lines.push(format!(
+            "vless://{}@{}?{}{}",
+            pct_encode_component(uuid),
+            format_host_port(address, port),
+            query,
+            frag
+        ));
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+fn unquote_yaml(raw: &str) -> &str {
+    let s = raw.trim();
+    if (s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2)
+        || (s.starts_with('"') && s.ends_with('"') && s.len() >= 2)
+    {
+        &s[1..s.len() - 1]
+    } else {
+        s
+    }
+}
+
+fn extract_clash_yaml_links(text: &str) -> Option<String> {
+    if !text.lines().any(|l| l.trim() == "proxies:") {
+        return None;
+    }
+    let mut in_proxies = false;
+    let mut current: Option<std::collections::HashMap<String, String>> = None;
+    let mut items = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if !in_proxies {
+            if trimmed == "proxies:" {
+                in_proxies = true;
+            }
+            continue;
+        }
+        if !line.starts_with(' ') && !line.starts_with('\t') && !trimmed.starts_with('-') {
+            break;
+        }
+        if let Some(rest) = trimmed.strip_prefix('-') {
+            if let Some(prev) = current.take() {
+                items.push(prev);
+            }
+            let mut map = std::collections::HashMap::new();
+            let rest = rest.trim();
+            if let Some((k, v)) = rest.split_once(':') {
+                map.insert(k.trim().to_ascii_lowercase(), unquote_yaml(v).to_string());
+            }
+            current = Some(map);
+        } else if let Some(map) = current.as_mut() {
+            if let Some((k, v)) = trimmed.split_once(':') {
+                map.insert(k.trim().to_ascii_lowercase(), unquote_yaml(v).to_string());
+            }
+        }
+    }
+    if let Some(last) = current.take() {
+        items.push(last);
+    }
+    let mut lines = Vec::new();
+    for item in items {
+        let Some(kind) = item.get("type").map(|s| s.to_ascii_lowercase()) else {
+            continue;
+        };
+        let name = item.get("name").map(String::as_str).unwrap_or("");
+        let frag = if name.is_empty() {
+            String::new()
+        } else {
+            format!("#{}", pct_encode_component(name))
+        };
+        let Some(server) = item.get("server").filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Some(port) = item.get("port").and_then(|p| p.parse::<u64>().ok()) else {
+            continue;
+        };
+        match kind.as_str() {
+            "vless" => {
+                let Some(uuid) = item.get("uuid").filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                let mut params: Vec<(&str, String)> = Vec::new();
+                let net = item.get("network").map(String::as_str).unwrap_or("tcp");
+                params.push(("type", net.to_string()));
+                if item.contains_key("public-key") {
+                    params.push(("security", "reality".to_string()));
+                } else if item.get("tls").is_some_and(|v| v == "true") {
+                    params.push(("security", "tls".to_string()));
+                } else {
+                    params.push(("security", "none".to_string()));
+                }
+                for (yaml_k, uri_k) in [
+                    ("servername", "sni"),
+                    ("sni", "sni"),
+                    ("client-fingerprint", "fp"),
+                    ("flow", "flow"),
+                    ("public-key", "pbk"),
+                    ("short-id", "sid"),
+                    ("grpc-service-name", "serviceName"),
+                    ("path", "path"),
+                    ("host", "host"),
+                ] {
+                    if let Some(val) = item.get(yaml_k).filter(|s| !s.is_empty()) {
+                        params.push((uri_k, val.clone()));
+                    }
+                }
+                if item.get("skip-cert-verify").is_some_and(|v| v == "true") {
+                    params.push(("allowInsecure", "1".to_string()));
+                }
+                let query = params
+                    .into_iter()
+                    .map(|(k, v)| format!("{k}={}", pct_encode_component(&v)))
+                    .collect::<Vec<_>>()
+                    .join("&");
+                lines.push(format!(
+                    "vless://{}@{}?{}{}",
+                    pct_encode_component(uuid),
+                    format_host_port(server, port),
+                    query,
+                    frag
+                ));
+            }
+            "hysteria2" => {
+                let Some(pw) = item.get("password").filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                let mut params: Vec<(&str, String)> = Vec::new();
+                if let Some(sni) = item.get("sni").filter(|s| !s.is_empty()) {
+                    params.push(("sni", sni.clone()));
+                }
+                if item.get("skip-cert-verify").is_some_and(|v| v == "true") {
+                    params.push(("insecure", "1".to_string()));
+                }
+                if let Some(pin) = item.get("fingerprint").filter(|s| !s.is_empty()) {
+                    params.push(("pinSHA256", pin.clone()));
+                }
+                let query = if params.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "?{}",
+                        params
+                            .into_iter()
+                            .map(|(k, v)| format!("{k}={}", pct_encode_component(&v)))
+                            .collect::<Vec<_>>()
+                            .join("&")
+                    )
+                };
+                lines.push(format!(
+                    "hysteria2://{}@{}{}{}",
+                    pct_encode_component(pw),
+                    format_host_port(server, port),
+                    query,
+                    frag
+                ));
+            }
+            other => {
+                lines.push(format!("{other}://unsupported{frag}"));
+            }
+        }
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+fn extract_structured_links(text: &str) -> Option<String> {
+    extract_xray_json_links(text).or_else(|| extract_clash_yaml_links(text))
+}
+
 /// Like [`read`], and also reports whether more non-empty lines remained
 /// beyond [`MAX_KEYS`].
 pub fn read_limited(text: &str, allow_insecure: bool) -> KeysRead {
@@ -164,24 +559,17 @@ pub fn read_limited(text: &str, allow_insecure: bool) -> KeysRead {
     let decoded;
     let mut text = text.trim();
     if !text.contains("://") {
-        // A subscription: the list in base64, in either alphabet, with or
-        // without padding, possibly wrapped.
-        let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
-        let compact = compact.trim_end_matches('=');
-        let bytes = base64::engine::general_purpose::STANDARD_NO_PAD
-            .decode(compact)
-            .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(compact));
-        match bytes.ok().and_then(|bytes| String::from_utf8(bytes).ok()) {
-            Some(inner) if inner.contains("://") => {
-                decoded = inner;
-                text = decoded.trim();
-            }
-            _ => {
-                return KeysRead {
-                    keys: Vec::new(),
-                    truncated: false,
-                }
-            }
+        // A subscription: base64 list, Xray/Happ JSON, or Clash YAML.
+        if let Some(inner) =
+            try_decode_base64_links(text).or_else(|| extract_structured_links(text))
+        {
+            decoded = inner;
+            text = decoded.trim();
+        } else {
+            return KeysRead {
+                keys: Vec::new(),
+                truncated: false,
+            };
         }
     }
     let mut keys = Vec::new();
@@ -371,5 +759,37 @@ mod tests {
         assert!(subscription_address("https://a.example/x\nhttps://b.example/y").is_none());
         assert!(subscription_address("ftp://a.example/x").is_none());
         assert!(subscription_address("just text").is_none());
+    }
+
+    #[test]
+    fn reads_xray_json_and_clash_yaml_subscriptions() {
+        let json_sub = format!(
+            r#"{{"outbounds":[
+                {{"tag":"Node 1","protocol":"vless","settings":{{"vnext":[{{"address":"198.51.100.10","port":443,"users":[{{"id":"{ID}","flow":"xtls-rprx-vision"}}]}}]}},"streamSettings":{{"network":"tcp","security":"reality","realitySettings":{{"serverName":"www.example.com","fingerprint":"chrome","publicKey":"{PBK}","shortId":"6ba85179"}}}}}},
+                {{"tag":"Direct","protocol":"freedom"}}
+            ]}}"#
+        );
+        assert!(looks_like_subscription_payload(&json_sub));
+        let json_keys = read(&json_sub, false);
+        assert_eq!(json_keys.len(), 1);
+        let first = json_keys[0].outcome.as_ref().unwrap();
+        assert_eq!(first.host(), "198.51.100.10");
+        assert_eq!(first.name(), "Node 1");
+
+        let yaml_sub = format!(
+            "proxies:\n  - name: 'YAML VLESS'\n    type: vless\n    server: 198.51.100.11\n    port: 443\n    uuid: {ID}\n    network: tcp\n    tls: true\n    servername: cdn.example.com\n  - name: 'YAML Hy2'\n    type: hysteria2\n    server: 198.51.100.12\n    port: 8443\n    password: secret\n    sni: cdn.example.com\n"
+        );
+        assert!(looks_like_subscription_payload(&yaml_sub));
+        let yaml_keys = read(&yaml_sub, false);
+        assert_eq!(yaml_keys.len(), 2);
+        assert_eq!(yaml_keys[0].outcome.as_ref().unwrap().name(), "YAML VLESS");
+        assert_eq!(
+            yaml_keys[1].outcome.as_ref().unwrap().kind(),
+            ProxyKind::Hysteria2
+        );
+
+        assert!(!looks_like_subscription_payload(
+            "<!DOCTYPE html><html><body>Hi</body></html>"
+        ));
     }
 }

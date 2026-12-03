@@ -530,6 +530,7 @@ export default {
   "pm.key.fetch": "Загрузить ключи",
   "pm.key.fetching": "Загрузка ключей…",
   "pm.key.fetched": "Ключи загружены.",
+  "pm.key.fetched_named": "Ключи загружены ({title}).",
   "pm.key.fetch_failed": "Не удалось загрузить ключи: {reason}.",
   "pm.key.fetch_error.bad_status": "сервер подписки ответил ошибкой",
   "pm.key.fetch_error.timeout": "сервер подписки не отвечает",

@@ -814,7 +814,9 @@ async function keyDialog(initial) {
       fetchOwner = null;
       previewSeq++;
       fetched = { address, text: answer.text };
-      mount(status, answer.unprotected ? notice("warn", t("pm.key.unprotected")) : notice("ok", t("pm.key.fetched")));
+      const title = answer.meta && answer.meta.title ? answer.meta.title : "";
+      const okMsg = title ? t("pm.key.fetched_named", { title }) : t("pm.key.fetched");
+      mount(status, answer.unprotected ? notice("warn", t("pm.key.unprotected")) : notice("ok", okMsg));
       await refresh();
     } catch (error) {
       if (seq !== fetchSeq || text.value.trim() !== address) return;

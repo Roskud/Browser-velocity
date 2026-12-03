@@ -526,6 +526,7 @@ export default {
   "pm.key.fetch": "Завантажити ключі",
   "pm.key.fetching": "Завантаження ключів…",
   "pm.key.fetched": "Ключі завантажено.",
+  "pm.key.fetched_named": "Ключі завантажено ({title}).",
   "pm.key.fetch_failed": "Не вдалося завантажити ключі: {reason}.",
   "pm.key.fetch_error.bad_status": "сервер підписки відповів помилкою",
   "pm.key.fetch_error.timeout": "сервер підписки не відповідає",

@@ -938,7 +938,13 @@ impl ProxyService {
         address: url::Url,
         trusted: Option<[u8; 32]>,
         device: Option<super::device::DeviceHeaders>,
-        done: impl FnOnce(Result<String, super::vless::subscription::FetchError>) + Send + 'static,
+        done: impl FnOnce(
+                Result<
+                    super::vless::subscription::FetchedSubscription,
+                    super::vless::subscription::FetchError,
+                >,
+            ) + Send
+            + 'static,
     ) {
         use super::vless::subscription::{self, FetchError};
         let unavailable = |detail: &str| {
@@ -964,8 +970,14 @@ impl ProxyService {
         let tls = self.shared.tls.clone();
         handle.spawn(async move {
             done(
-                subscription::fetch(&address, route.as_deref(), &tls, trusted, device.as_ref())
-                    .await,
+                subscription::fetch_with_meta(
+                    &address,
+                    route.as_deref(),
+                    &tls,
+                    trusted,
+                    device.as_ref(),
+                )
+                .await,
             );
         });
     }

@@ -528,6 +528,7 @@ export default {
   "pm.key.fetch": "Fetch the keys",
   "pm.key.fetching": "Fetching the keys…",
   "pm.key.fetched": "The keys were fetched.",
+  "pm.key.fetched_named": "The keys were fetched ({title}).",
   "pm.key.fetch_failed": "The keys could not be fetched: {reason}.",
   "pm.key.fetch_error.bad_status": "the subscription server returned an error",
   "pm.key.fetch_error.timeout": "the subscription server does not respond",

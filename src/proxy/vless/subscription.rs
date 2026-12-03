@@ -104,6 +104,89 @@ pub fn parse_fingerprint(text: &str) -> Option<[u8; 32]> {
     Some(fingerprint)
 }
 
+/// Fallback `User-Agent`s tried when a panel rejects or serves an HTML landing
+/// page to `Velocity-Browser`.
+const FALLBACK_AGENTS: &[&str] = &["v2rayN/6.45", "Happ/2.0", "clash-verge/v1.7.7"];
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SubscriptionMeta {
+    pub title: Option<String>,
+    pub upload: Option<u64>,
+    pub download: Option<u64>,
+    pub total: Option<u64>,
+    pub expire: Option<u64>,
+}
+
+impl SubscriptionMeta {
+    pub fn is_empty(&self) -> bool {
+        self.title.is_none()
+            && self.upload.is_none()
+            && self.download.is_none()
+            && self.total.is_none()
+            && self.expire.is_none()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchedSubscription {
+    pub text: String,
+    pub meta: SubscriptionMeta,
+}
+
+fn decode_profile_title(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let decoded = if let Some(b64) = trimmed
+        .strip_prefix("base64:")
+        .or_else(|| trimmed.strip_prefix("BASE64:"))
+    {
+        let compact: String = b64.chars().filter(|c| !c.is_whitespace()).collect();
+        let compact = compact.trim_end_matches('=');
+        let bytes = base64::engine::general_purpose::STANDARD_NO_PAD
+            .decode(compact)
+            .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(compact))
+            .ok()?;
+        String::from_utf8(bytes).ok()?
+    } else {
+        trimmed.to_string()
+    };
+    let clean: String = decoded
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(120)
+        .collect::<String>()
+        .trim()
+        .to_string();
+    (!clean.is_empty()).then_some(clean)
+}
+
+fn parse_meta(head: &str) -> SubscriptionMeta {
+    let mut meta = SubscriptionMeta::default();
+    if let Some(title) = tester::header(head, "profile-title") {
+        meta.title = decode_profile_title(title);
+    }
+    if let Some(info) = tester::header(head, "subscription-userinfo") {
+        for part in info.split(';') {
+            let Some((k, v)) = part.trim().split_once('=') else {
+                continue;
+            };
+            let Ok(num) = v.trim().parse::<u64>() else {
+                continue;
+            };
+            match k.trim().to_ascii_lowercase().as_str() {
+                "upload" => meta.upload = Some(num),
+                "download" => meta.download = Some(num),
+                "total" => meta.total = Some(num),
+                "expire" => meta.expire = Some(num),
+                _ => {}
+            }
+        }
+    }
+    meta
+}
+
 /// Fetches the text behind `address`, through `route` (directly if `None`).
 ///
 /// `trusted` is a certificate the user chose to accept for the host of
@@ -118,9 +201,36 @@ pub async fn fetch(
     trusted: Option<[u8; 32]>,
     device: Option<&DeviceHeaders>,
 ) -> Result<String, FetchError> {
+    fetch_with_meta(address, route, tls, trusted, device)
+        .await
+        .map(|res| res.text)
+}
+
+/// Like [`fetch`], and also returns parsed subscription metadata headers
+/// (`profile-title`, `subscription-userinfo`) when present.
+pub async fn fetch_with_meta(
+    address: &url::Url,
+    route: Option<&Upstream>,
+    tls: &TlsSettings,
+    trusted: Option<[u8; 32]>,
+    device: Option<&DeviceHeaders>,
+) -> Result<FetchedSubscription, FetchError> {
     tokio::time::timeout(TIMEOUT, fetch_within(address, route, tls, trusted, device))
         .await
         .unwrap_or(Err(FetchError::Timeout))
+}
+
+fn looks_like_html_or_empty(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower: String = trimmed
+        .chars()
+        .take(256)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    lower.starts_with("<!doctype") || lower.starts_with("<html")
 }
 
 async fn fetch_within(
@@ -129,7 +239,34 @@ async fn fetch_within(
     tls: &TlsSettings,
     trusted: Option<[u8; 32]>,
     device: Option<&DeviceHeaders>,
-) -> Result<String, FetchError> {
+) -> Result<FetchedSubscription, FetchError> {
+    let first = fetch_with_agent(address, route, tls, trusted, device, "Velocity-Browser").await;
+    let should_fallback = match &first {
+        Ok(res) => looks_like_html_or_empty(&res.text),
+        Err(FetchError::Exchange(_) | FetchError::Status(400..=599)) => true,
+        Err(_) => false,
+    };
+    if !should_fallback {
+        return first;
+    }
+    for agent in FALLBACK_AGENTS {
+        if let Ok(res) = fetch_with_agent(address, route, tls, trusted, device, agent).await {
+            if crate::proxy::keys::looks_like_subscription_payload(&res.text) {
+                return Ok(res);
+            }
+        }
+    }
+    first
+}
+
+async fn fetch_with_agent(
+    address: &url::Url,
+    route: Option<&Upstream>,
+    tls: &TlsSettings,
+    trusted: Option<[u8; 32]>,
+    device: Option<&DeviceHeaders>,
+    agent: &'static str,
+) -> Result<FetchedSubscription, FetchError> {
     let options = ConnectOptions {
         connect_timeout: Duration::from_secs(10),
         handshake_timeout: Duration::from_secs(15),
@@ -153,7 +290,7 @@ async fn fetch_within(
         // plain http, gets the request without it.
         let send_device = same_host && url.scheme() == "https";
         let client = Client {
-            agent: "Velocity-Browser",
+            agent,
             limit: MAX_TEXT_BYTES,
             extra: if send_device { extra } else { &[] },
         };
@@ -181,7 +318,12 @@ async fn fetch_within(
             return Err(refusal);
         }
         match fetched.status {
-            200 => return Ok(String::from_utf8_lossy(&fetched.body).into_owned()),
+            200 => {
+                return Ok(FetchedSubscription {
+                    text: String::from_utf8_lossy(&fetched.body).into_owned(),
+                    meta: parse_meta(&fetched.head),
+                })
+            }
             301 | 302 | 303 | 307 | 308 => {
                 let next = fetched
                     .location
@@ -655,5 +797,20 @@ mod tests {
             parse_fingerprint(&format_fingerprint(&fingerprint).to_lowercase()),
             Some(fingerprint)
         );
+    }
+
+    #[test]
+    fn parses_profile_title_and_userinfo_headers() {
+        let head = concat!(
+            "HTTP/1.1 200 OK\r\n",
+            "profile-title: base64:M0FMVVBBIFZQTg==\r\n",
+            "subscription-userinfo: upload=10; download=271795136; total=0; expire=1796473286\r\n",
+        );
+        let meta = parse_meta(head);
+        assert_eq!(meta.title.as_deref(), Some("3ALUPA VPN"));
+        assert_eq!(meta.upload, Some(10));
+        assert_eq!(meta.download, Some(271795136));
+        assert_eq!(meta.total, Some(0));
+        assert_eq!(meta.expire, Some(1796473286));
     }
 }
