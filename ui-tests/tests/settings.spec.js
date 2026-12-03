@@ -432,6 +432,8 @@ test.describe("names for assistive technology and the keyboard", () => {
 });
 
 test.describe("moving between sections fades the pane in", () => {
+  // These count the animations themselves.
+  test.use({ reducedMotion: "no-preference" });
   /**
    * Starts counting the "fade-in" animations of the pane from here on. The
    * page's own first fade is still running when open() returns, so the wait
@@ -728,10 +730,25 @@ test("the import's boxes look unavailable while it runs", async ({ page }) => {
   }
 });
 
+test("each animation has a switch of its own, held off while all animations are", async ({ page }) => {
+  const base = defaults["settings.get"];
+  const settings = { ...base, values: { ...base.values, ui_animations: false, tab_animations: true, popup_animations: true, page_animations: false } };
+  await open(page, { "settings.get": settings }, { section: "appearance" });
+  for (const name of ["Анимация вкладок", "Анимация меню и панелей", "Анимация страниц браузера"]) {
+    await expect(page.locator(".row", { hasText: name }).locator("input")).toBeDisabled();
+  }
+  await expect(page.locator(".row", { hasText: "Анимация вкладок" }).locator("input")).toBeChecked();
+  await page.evaluate(() =>
+    window.__mock.emit("ui.config", { ui_animations: true, tab_animations: false, popup_animations: true, page_animations: false })
+  );
+  const data = await page.evaluate(() => ({ ...document.documentElement.dataset }));
+  expect([data.animations, data.tabMotion, data.popupMotion, data.pageMotion]).toEqual(["on", "off", "on", "off"]);
+});
+
 test("appearance customization toggles update settings and document dataset", async ({ page }) => {
   await open(page, { ui_animations: true, floating_tabs: true, translucent_surfaces: true }, { section: "appearance" });
   const toggles = page.locator("input[type='checkbox']");
-  await expect(toggles).toHaveCount(6);
+  await expect(toggles).toHaveCount(9);
 
   await page.evaluate(() =>
     window.__mock.emit("ui.config", {

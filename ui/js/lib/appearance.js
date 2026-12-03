@@ -27,7 +27,11 @@ function resolve() {
 
 systemLight.addEventListener("change", resolve);
 
-/** Applies `{ theme, accent, density, ui_animations, floating_tabs, translucent_surfaces }` as sent by the host. */
+/**
+ * Applies `{ theme, accent, density, ui_animations, floating_tabs,
+ * translucent_surfaces, tab_animations, popup_animations, page_animations }`
+ * as sent by the host.
+ */
 export function applyUi(ui) {
   if (!ui) return;
   if (MODES.includes(ui.theme)) mode = ui.theme;
@@ -36,6 +40,9 @@ export function applyUi(ui) {
   if (typeof ui.ui_animations === "boolean") root.dataset.animations = ui.ui_animations ? "on" : "off";
   if (typeof ui.floating_tabs === "boolean") root.dataset.floatingTabs = ui.floating_tabs ? "on" : "off";
   if (typeof ui.translucent_surfaces === "boolean") root.dataset.surfaces = ui.translucent_surfaces ? "on" : "off";
+  if (typeof ui.tab_animations === "boolean") root.dataset.tabMotion = ui.tab_animations ? "on" : "off";
+  if (typeof ui.popup_animations === "boolean") root.dataset.popupMotion = ui.popup_animations ? "on" : "off";
+  if (typeof ui.page_animations === "boolean") root.dataset.pageMotion = ui.page_animations ? "on" : "off";
   resolve();
 }
 

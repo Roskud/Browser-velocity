@@ -414,7 +414,7 @@ impl Core {
             crate::settings::Density::Compact => "compact",
         };
         format!(
-            "theme={theme}&accent={}&lang={}&density={density}&frame={}&platform={}&animations={}&floating_tabs={}&surfaces={}{}",
+            "theme={theme}&accent={}&lang={}&density={density}&frame={}&platform={}&animations={}&floating_tabs={}&surfaces={}&motion={}{}",
             self.settings.accent,
             self.language,
             if self.native_frame() {
@@ -426,6 +426,7 @@ impl Core {
             if self.settings.ui_animations { "1" } else { "0" },
             if self.settings.floating_tabs { "1" } else { "0" },
             if self.settings.translucent_surfaces { "1" } else { "0" },
+            self.motion(),
             if private { "&private=1" } else { "" },
         )
     }
@@ -440,7 +441,30 @@ impl Core {
             "ui_animations": self.settings.ui_animations,
             "floating_tabs": self.settings.floating_tabs,
             "translucent_surfaces": self.settings.translucent_surfaces,
+            "tab_animations": self.settings.tab_animations,
+            "popup_animations": self.settings.popup_animations,
+            "page_animations": self.settings.page_animations,
         })
+    }
+
+    /// The animations of their own the documents may play, as letters
+    /// (t: tabs, p: popups, g: pages); "-" for none. The documents read it
+    /// from their address before their first paint.
+    fn motion(&self) -> String {
+        let mut letters = String::new();
+        for (on, letter) in [
+            (self.settings.tab_animations, 't'),
+            (self.settings.popup_animations, 'p'),
+            (self.settings.page_animations, 'g'),
+        ] {
+            if on {
+                letters.push(letter);
+            }
+        }
+        if letters.is_empty() {
+            letters.push('-');
+        }
+        letters
     }
 
     pub fn native_frame(&self) -> bool {

@@ -27,12 +27,6 @@ body.overlay {
 html[data-surfaces="on"] .popup {
   box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.06);
 }
-html[data-animations="off"] *,
-html[data-animations="off"] *::before,
-html[data-animations="off"] *::after {
-  transition-duration: 0s !important;
-  animation-duration: 0s !important;
-}
 .popup-scroll {
   overflow-y: auto;
   min-height: 0;
@@ -818,3 +812,22 @@ html[data-animations="off"] *::after {
   text-transform: uppercase;
   flex: none;
 }
+
+/* ---- Popup animations (Settings > Appearance > Menu and panel
+   animations) --------------------------------------------------------------
+   What the popup shows fades in. The popup itself keeps still: its size is
+   measured as it is shown. */
+@keyframes popup-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+html[data-animations="on"][data-popup-motion="on"] .popup.entering > * {
+  animation: popup-in var(--fast) var(--ease) both;
+}
+

@@ -24,4 +24,10 @@
   root.dataset.animations = params.get("animations") === "0" ? "off" : "on";
   root.dataset.floatingTabs = params.get("floating_tabs") === "0" ? "off" : "on";
   root.dataset.surfaces = params.get("surfaces") === "0" ? "off" : "on";
+  // Which animations of their own are on: t(abs), p(opups), (pa)g(es).
+  var motion = params.get("motion");
+  if (motion === null) motion = "tpg";
+  root.dataset.tabMotion = motion.indexOf("t") >= 0 ? "on" : "off";
+  root.dataset.popupMotion = motion.indexOf("p") >= 0 ? "on" : "off";
+  root.dataset.pageMotion = motion.indexOf("g") >= 0 ? "on" : "off";
 })();

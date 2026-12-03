@@ -445,6 +445,13 @@ const views = {
         let lastNonZero = vol > 0 ? vol : 100;
         let sendTimer = 0;
         let lastSent = vol;
+        const flush = () => {
+          clearTimeout(sendTimer);
+          sendTimer = 0;
+          if (lastSent === vol) return;
+          lastSent = vol;
+          send("tabs.volume", { id: tab.id, percent: vol });
+        };
         const muteBtn = h("button.icon-btn", {
           type: "button",
           attrs: { "data-action": "volume-mute", "aria-label": vol === 0 ? t("tab.unmute") : t("tab.mute") },
@@ -464,13 +471,6 @@ const views = {
           title: t("zoom.reset"),
           attrs: { "data-action": "volume-reset" },
         });
-        const flush = () => {
-          clearTimeout(sendTimer);
-          sendTimer = 0;
-          if (lastSent === vol) return;
-          lastSent = vol;
-          send("tabs.volume", { id: tab.id, percent: vol });
-        };
         const sync = (next, immediate) => {
           vol = next;
           if (vol > 0) lastNonZero = vol;
@@ -480,9 +480,8 @@ const views = {
           const label = vol === 0 ? t("tab.unmute") : t("tab.mute");
           muteBtn.title = label;
           muteBtn.setAttribute("aria-label", label);
-          clearTimeout(sendTimer);
           if (immediate) flush();
-          else sendTimer = setTimeout(flush, 60);
+          else if (!sendTimer) sendTimer = setTimeout(flush, 60);
         };
         mount(muteBtn, icon(vol === 0 ? "volume-off" : "volume"));
         muteBtn.addEventListener("click", () => sync(vol === 0 ? lastNonZero : 0, true));
@@ -498,10 +497,9 @@ const views = {
           if (v >= 95 && v <= 105) v = 100;
           sync(v, true);
         });
-        // The menu closing right after a drag still sets where it ended.
-        current.cleanup.push(() => {
-          if (sendTimer) flush();
-        });
+        // The menu closing in the middle of a drag keeps the level it was
+        // left at.
+        current.cleanup.push(flush);
         return { node: h("div.menu-volume", muteBtn, slider, valueBtn) };
       })(),
       proxyItems.length ? "-" : null,
@@ -1661,6 +1659,8 @@ on("overlay.show", async (payload) => {
   }
   popup.classList.toggle("fill", !!current.fill);
   mount(popup, node);
+  // Played once per popup shown (see .popup.entering in overlay.css).
+  popup.classList.add("entering");
   if (!current.fill && ROW_KEY_KINDS.has(payload.kind)) enableRowKeys(popup, ".menu-item");
   reportSize();
 });

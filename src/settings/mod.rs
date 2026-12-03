@@ -123,6 +123,16 @@ pub struct Settings {
     /// Soft translucent/layered highlights on popups, tabs, and focused inputs.
     #[serde(default = "yes")]
     pub translucent_surfaces: bool,
+    /// New tabs slide open and the active tab's highlight moves smoothly.
+    #[serde(default = "yes")]
+    pub tab_animations: bool,
+    /// Menus and popups fade in, scaled from where they open.
+    #[serde(default = "yes")]
+    pub popup_animations: bool,
+    /// The browser's own pages fade in, and their cards lift under the
+    /// pointer.
+    #[serde(default = "yes")]
+    pub page_animations: bool,
 
     // ---- Tabs ------------------------------------------------------------
     /// Minutes of inactivity before a background tab is suspended (0 = never).
@@ -219,6 +229,9 @@ impl Default for Settings {
             ui_animations: true,
             floating_tabs: true,
             translucent_surfaces: true,
+            tab_animations: true,
+            popup_animations: true,
+            page_animations: true,
 
             // Background tabs suspend after ten minutes idle - WebView2's
             // TrySuspend trims their memory and resumes them instantly - and

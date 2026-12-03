@@ -1058,7 +1058,10 @@ impl BrowserWindow {
                         meta.became_download = true;
                     }
                 }
-                self.choose_download_path(core, view, request, suggested);
+                // One dialog at a time: a second download asks once the
+                // first is answered.
+                self.save_queue.push_back((view, request, suggested));
+                self.next_save_dialog(core);
             }
             DownloadEvent::StorePackage { id, store } => {
                 // Like any download, the navigation that started it ends
@@ -1312,54 +1315,63 @@ impl BrowserWindow {
         }
     }
 
-    /// Shows the system's "Save as" dialog for a download that waits for
-    /// it, and settles the download with the answer. When the dialog cannot
-    /// be shown the file is saved in the downloads folder as usual, so a
-    /// download is never lost to a dialog.
-    fn choose_download_path(
-        &mut self,
-        core: &mut Core,
-        view: ViewId,
-        request: u64,
-        suggested: std::path::PathBuf,
-    ) {
-        #[cfg(windows)]
-        let owner = {
-            use tao::platform::windows::WindowExtWindows;
-            self.window.hwnd()
-        };
-        #[cfg(not(windows))]
-        let owner = 0;
-        let window = self.window.id();
-        let events = core.events.clone();
-        let fallback = suggested.clone();
-        let settle = move |shell: &mut crate::app::shell::App, path: Option<std::path::PathBuf>| {
-            if let Some(view) = shell
-                .windows
-                .get(&window)
-                .and_then(|win| win.view_by_id(view))
-            {
-                view.resolve_download_path(request, path);
+    /// Shows the system's "Save as" dialog for the next download waiting
+    /// for one, unless a dialog of the window is open, and settles that
+    /// download with the answer. When the dialog cannot be shown the file is
+    /// saved in its folder as usual, so a download is never lost to a
+    /// dialog.
+    pub(crate) fn next_save_dialog(&mut self, core: &mut Core) {
+        while !self.save_dialog_open {
+            let Some((view, request, suggested)) = self.save_queue.pop_front() else {
+                return;
+            };
+            // A tab closed meanwhile cancelled its download.
+            if self.view_by_id(view).is_none() {
+                continue;
             }
-        };
-        let started =
-            crate::app::shell::platform::pick_save_path(owner, &suggested, move |picked| {
-                let path = match picked {
-                    Ok(path) => path,
-                    Err(err) => {
-                        tracing::warn!(%err, "save dialog failed; saving to the downloads folder");
-                        Some(unique_download_path(&fallback))
+            #[cfg(windows)]
+            let owner = {
+                use tao::platform::windows::WindowExtWindows;
+                self.window.hwnd()
+            };
+            #[cfg(not(windows))]
+            let owner = 0;
+            let window = self.window.id();
+            let events = core.events.clone();
+            let fallback = suggested.clone();
+            let started = crate::app::shell::platform::pick_save_path(
+                owner,
+                &suggested,
+                move |picked| {
+                    let path = match picked {
+                        Ok(path) => path,
+                        Err(err) => {
+                            tracing::warn!(%err, "save dialog failed; saving to the downloads folder");
+                            Some(unique_download_path(&fallback))
+                        }
+                    };
+                    let _ = events.send_event(crate::app::shell::UserEvent::Task(Box::new(
+                        move |shell| {
+                            let Some(win) = shell.windows.get_mut(&window) else {
+                                return;
+                            };
+                            win.save_dialog_open = false;
+                            if let Some(view) = win.view_by_id(view) {
+                                view.resolve_download_path(request, path);
+                            }
+                            win.next_save_dialog(&mut shell.core);
+                        },
+                    )));
+                },
+            );
+            match started {
+                Ok(()) => self.save_dialog_open = true,
+                Err(err) => {
+                    tracing::warn!(%err, "save dialog unavailable; saving to the downloads folder");
+                    if let Some(view) = self.view_by_id(view) {
+                        view.resolve_download_path(request, Some(unique_download_path(&suggested)));
                     }
-                };
-                let _ =
-                    events.send_event(crate::app::shell::UserEvent::Task(Box::new(move |shell| {
-                        settle(shell, path)
-                    })));
-            });
-        if let Err(err) = started {
-            tracing::warn!(%err, "save dialog unavailable; saving to the downloads folder");
-            if let Some(view) = self.view_by_id(view) {
-                view.resolve_download_path(request, Some(unique_download_path(&suggested)));
+                }
             }
         }
     }

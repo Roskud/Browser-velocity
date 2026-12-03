@@ -586,6 +586,26 @@ test("empty tab-strip space drags the window, and a double click there maximizes
   expect(errors).toEqual([]);
 });
 
+for (const floating of ["1", "0"]) {
+  test(`the new-tab button is centred on the tabs (floating tabs ${floating === "1" ? "on" : "off"})`, async ({ page }) => {
+    const errors = await open(page, {}, `theme=dark&accent=violet&lang=en&frame=custom&platform=windows&floating_tabs=${floating}`);
+    const middle = (box) => box.y + box.height / 2;
+    const tab = await page.locator(".tab.active").boundingBox();
+    const plus = await page.locator("#new-tab").boundingBox();
+    expect(Math.abs(middle(tab) - middle(plus))).toBeLessThanOrEqual(1);
+    const strip = await page.locator("#tabstrip").boundingBox();
+    if (floating === "1") {
+      // A pill with room above and below it, as in Firefox.
+      expect(tab.y - strip.y).toBeGreaterThanOrEqual(3);
+      expect(strip.y + strip.height - (tab.y + tab.height)).toBeGreaterThanOrEqual(3);
+    } else {
+      // A tab that joins the toolbar below it.
+      expect(Math.round(strip.y + strip.height - (tab.y + tab.height))).toBe(0);
+    }
+    expect(errors).toEqual([]);
+  });
+}
+
 test("with a native window frame, that same empty space is left to the OS: no drag, no maximize", async ({ page }) => {
   const errors = await open(page, {}, "theme=dark&accent=violet&lang=en&frame=native&platform=windows");
   const tabsBox = await page.locator("#tabs").boundingBox();
@@ -1878,3 +1898,52 @@ test("the shield keeps its glyph while the state comes again, so a click with a 
   await expect(shield).toHaveAttribute("data-icon", "shield");
   expect(errors).toEqual([]);
 });
+
+test.describe("tab animations", () => {
+  test.use({ reducedMotion: "no-preference" });
+
+  test("a tab opened later opens out; the tabs of the start and a strip with the animation off do not", async ({ page }) => {
+    const errors = await open(page);
+    expect(await page.locator(".tab[data-opening]").count()).toBe(0);
+    const next = JSON.parse(JSON.stringify(snapshot));
+    next.tabs.push({ ...next.tabs[0], id: 99, title: "Opened later", url: "https://example.com/" });
+    await page.evaluate((state) => window.__mock.emit("state", state), next);
+    const opened = page.locator('.tab[data-id="99"]');
+    await expect(opened).toHaveAttribute("data-opening", "");
+    // Once open, it is a tab like the others.
+    await expect(opened).not.toHaveAttribute("data-opening", /.*/);
+
+    await page.evaluate(() => window.__mock.emit("ui.config", { tab_animations: false }));
+    next.tabs.push({ ...next.tabs[0], id: 100, title: "Quietly", url: "https://example.org/" });
+    await page.evaluate((state) => window.__mock.emit("state", state), next);
+    await expect(page.locator('.tab[data-id="100"]')).toHaveCount(1);
+    expect(await page.locator('.tab[data-id="100"]').getAttribute("data-opening")).toBeNull();
+    expect(errors).toEqual([]);
+  });
+
+  test("a tab that opens out into a full strip makes the tabs scroll, and is brought into view", async ({ page }) => {
+    const errors = await open(page);
+    // Just as many tabs as fit at their narrowest: nothing scrolls yet.
+    // (Counted without the animation, so that each tab has its width.)
+    await page.evaluate(() => window.__mock.emit("ui.config", { tab_animations: false }));
+    let count = 2;
+    for (;;) {
+      await page.evaluate((state) => window.__mock.emit("state", state), manyTabs(count + 1, 0));
+      if ((await stripView(page)).overflows) break;
+      count += 1;
+    }
+    await page.evaluate((state) => window.__mock.emit("state", state), manyTabs(count, 0));
+    expect((await stripView(page)).overflows).toBe(false);
+    // One more, opened in front: it opens out from nothing.
+    await page.evaluate(() => window.__mock.emit("ui.config", { tab_animations: true }));
+    await page.evaluate((state) => window.__mock.emit("state", state), manyTabs(count + 1, count));
+    await expect(page.locator(".tab[data-opening]")).toHaveCount(1);
+    await expect(page.locator(".tab[data-opening]")).toHaveCount(0);
+    const view = await stripView(page);
+    expect(view.overflows).toBe(true);
+    expect(view.left).not.toBe("none");
+    expect(view.activeInView).toBe(true);
+    expect(errors).toEqual([]);
+  });
+});
+

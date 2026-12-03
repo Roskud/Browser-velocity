@@ -50,6 +50,8 @@ let state = null;
 const favicons = new Map();
 /** Tab elements by id, reused across renders. */
 const tabNodes = new Map();
+/** Whether the strip has shown its tabs once. */
+let tabsShown = false;
 /** Extension icons by id (pushed separately: the state is resent often). */
 let extensionIcons = {};
 /** Counts the icon maps received, so a new one redraws the pins. */
@@ -166,6 +168,25 @@ function renderTabs() {
     if (!node) {
       node = createTabNode(tab.id);
       tabNodes.set(tab.id, node);
+      // A tab opened after the strip first appeared opens out (see
+      // .tab[data-opening] in chrome.css); the tabs of the start do not.
+      const motion = document.documentElement.dataset;
+      if (tabsShown && motion.animations === "on" && motion.tabMotion === "on") {
+        node.dataset.opening = "";
+        const opened = (event) => {
+          if (event.animationName !== "tab-open") return;
+          delete node.dataset.opening;
+          node.removeEventListener("animationend", opened);
+          node.removeEventListener("animationcancel", opened);
+          // The strip was fitted while the tab had no width yet: now that
+          // it has, the tabs may need to scroll, and the active one to be
+          // brought into view.
+          fitTabScroll();
+          if (state && state.active === tab.id) revealActiveTab();
+        };
+        node.addEventListener("animationend", opened);
+        node.addEventListener("animationcancel", opened);
+      }
     }
     const active = tab.id === state.active;
     const cls = tabClasses(tab, active);
@@ -204,6 +225,7 @@ function renderTabs() {
       favicons.delete(id);
     }
   }
+  tabsShown = true;
   fitTabScroll();
   // Only a tab made active, or one opened or closed, moves the strip: a
   // title that changes elsewhere leaves it where the user scrolled it.
