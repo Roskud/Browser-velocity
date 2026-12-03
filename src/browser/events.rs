@@ -127,6 +127,26 @@ impl BrowserWindow {
                 tracing::warn!(kind, "a detached view's process failed");
                 self.fail_detached_downloads(core, view);
             }
+            // The engine as a whole ending is dealt with for every window
+            // at once, before the event gets here (`App::on_engine_exit`).
+            // What is left for the toolbar and the popup document is their
+            // own renderer, or the GPU process, failing.
+            ViewEvent::ProcessFailed { kind } if role == ViewRole::Chrome => {
+                tracing::warn!(kind, "the toolbar's engine process failed");
+                match kind.as_str() {
+                    "gpu" => self.after_gpu_failure(core),
+                    "renderer" | "browser" => self.reload_chrome_document(core),
+                    _ => {}
+                }
+            }
+            ViewEvent::ProcessFailed { kind } if role == ViewRole::Overlay => {
+                tracing::warn!(kind, "the popup document's engine process failed");
+                match kind.as_str() {
+                    "gpu" => self.after_gpu_failure(core),
+                    "renderer" | "browser" => self.drop_overlay(core, "its renderer ended"),
+                    _ => {}
+                }
+            }
             other => {
                 if let ViewRole::Tab(tab) = role {
                     self.on_tab_event(core, view, tab, other);
@@ -1167,7 +1187,7 @@ impl BrowserWindow {
     /// A view whose process just failed can never report `Finished` for
     /// whatever it was downloading. Interrupts each of the view's downloads
     /// the same way a real `Finished { success: false, .. }` would.
-    fn fail_downloads_of(&mut self, core: &mut Core, view: ViewId) {
+    pub(super) fn fail_downloads_of(&mut self, core: &mut Core, view: ViewId) {
         let failing: Vec<(u64, i64, String)> = self
             .downloads
             .iter()
@@ -2177,13 +2197,23 @@ impl BrowserWindow {
 
     /// The engine's GPU process ended (it starts again by itself). What it
     /// drew can stay on screen as black areas until the page is drawn
-    /// anew, so the page in view is drawn anew. When it keeps happening, the
-    /// user is offered to turn hardware acceleration off - the usual cure
-    /// for a graphics driver the engine does not get along with.
+    /// anew, so the page in view, the toolbar and an open popup are drawn
+    /// anew. When it keeps happening, the user is offered to turn hardware
+    /// acceleration off - the usual cure for a graphics driver the engine
+    /// does not get along with.
     fn after_gpu_failure(&mut self, core: &mut Core) {
         if let Some(view) = self.active_view() {
             view.set_visible(false);
             view.set_visible(true);
+        }
+        // The toolbar was drawn by the same GPU process, and so was a popup
+        // that is open: they could stay black just the same.
+        self.redraw_chrome();
+        if self.overlay_is_shown() {
+            if let Some(overlay) = self.overlay_view() {
+                overlay.set_visible(false);
+                overlay.set_visible(true);
+            }
         }
         // Every view of the engine reports the same failure: one within a
         // few seconds of the last is that one.

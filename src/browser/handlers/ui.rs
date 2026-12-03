@@ -492,9 +492,9 @@ fn infobar_action(win: &mut BrowserWindow, core: &mut Core, id: u64, action: &st
     }
     match (tag, action) {
         ("restore-session", "restore") => core.queue(AppAction::RestorePreviousSession(win.id())),
-        ("restart-required", "restart") | ("runtime-updated", "restart") => {
-            core.queue(AppAction::Restart)
-        }
+        ("restart-required", "restart")
+        | ("runtime-updated", "restart")
+        | ("engine-unstable", "restart") => core.queue(AppAction::Restart),
         ("update-available", "update") => win.open_display_or_focus(
             core,
             &format!(

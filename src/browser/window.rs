@@ -37,6 +37,7 @@ use crate::{
 };
 
 pub(crate) mod extension_popup;
+pub mod recovery;
 
 /// The least time between two states sent to the toolbar.
 const STATE_GAP: std::time::Duration = std::time::Duration::from_millis(33);
@@ -418,11 +419,6 @@ impl BrowserWindow {
             fullscreen: false,
         };
 
-        let chrome_id = core.allocate_view_id();
-        let sink = core.sink(window.id(), chrome_id);
-        let document = format!("chrome.html?{}", core.ui_query(options.private));
-        let flavor = core.flavor;
-        let devtools = core.settings.devtools_enabled;
         let started = Instant::now();
         crate::app::shell::watchdog::stage("create_toolbar_view");
         let chrome = {
@@ -431,23 +427,7 @@ impl BrowserWindow {
                 #[cfg(not(windows))]
                 fixed: &fixed,
             };
-            let context = core.default_context()?;
-            create_ui_view(
-                &parent,
-                context,
-                UiSpec {
-                    id: chrome_id,
-                    document,
-                    bounds: layout.chrome(),
-                    visible: true,
-                    flavor,
-                    devtools,
-                    appearance,
-                    rounded: false,
-                },
-                sink,
-            )
-            .map_err(|err| err.to_string())?
+            create_chrome_view(core, &parent, window.id(), options.private, layout.chrome())?
         };
         core.metrics
             .record_webview_creation(started.elapsed().as_secs_f64() * 1000.0);
@@ -2387,6 +2367,41 @@ impl BrowserWindow {
     pub fn chrome_height(&self) -> f64 {
         self.chrome_height.height
     }
+}
+
+/// Creates the toolbar WebView of a window, loading the toolbar document.
+/// Used when the window opens and when the toolbar has to be built anew
+/// because the engine process behind it ended (see `recovery`).
+fn create_chrome_view(
+    core: &mut Core,
+    parent: &Parent<'_>,
+    window: WindowId,
+    private: bool,
+    bounds: Rect,
+) -> Result<UiView, String> {
+    let id = core.allocate_view_id();
+    let sink = core.sink(window, id);
+    let document = format!("chrome.html?{}", core.ui_query(private));
+    let flavor = core.flavor;
+    let devtools = core.settings.devtools_enabled;
+    let appearance = core.appearance();
+    let context = core.default_context()?;
+    create_ui_view(
+        parent,
+        context,
+        UiSpec {
+            id,
+            document,
+            bounds,
+            visible: bounds.height > 0.0,
+            flavor,
+            devtools,
+            appearance,
+            rounded: false,
+        },
+        sink,
+    )
+    .map_err(|err| err.to_string())
 }
 
 /// Error-page code of a tab that is not loaded until the browser has been
