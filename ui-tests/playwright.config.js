@@ -17,6 +17,10 @@ module.exports = defineConfig({
     viewport: { width: 1280, height: 800 },
     // The UI is designed for a dark graphite theme by default.
     colorScheme: "dark",
+    // Geometry is measured at once: the UI's own animations (which follow
+    // prefers-reduced-motion) are done before they start. Tests of the
+    // animations themselves ask for motion.
+    reducedMotion: "reduce",
   },
   webServer: {
     command: "node server.js",

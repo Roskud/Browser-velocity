@@ -449,3 +449,30 @@ kbd {
   font-weight: 700;
   text-transform: uppercase;
 }
+
+/* ---- Motion -------------------------------------------------------------
+ * "Smooth UI animations" off stops every transition and animation of the
+ * document; each animation below also has a switch of its own
+ * (Settings > Appearance > Customization), read from data-tab-motion,
+ * data-popup-motion and data-page-motion. */
+html[data-animations="off"] *,
+html[data-animations="off"] *::before,
+html[data-animations="off"] *::after {
+  transition-duration: 0s !important;
+  animation-duration: 0s !important;
+}
+
+/* The browser's pages fade in as they open. */
+@keyframes page-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+html[data-animations="on"][data-page-motion="on"] body > #app {
+  animation: page-in var(--medium) var(--ease) both;
+}

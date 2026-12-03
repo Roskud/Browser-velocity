@@ -2035,6 +2035,10 @@ const views = {
       h(
         "div.group",
         row(t("set.ui_animations"), t("set.ui_animations.desc"), bool("ui_animations")),
+        // Each animation on its own; all of them stop with the one above.
+        ...["tab_animations", "popup_animations", "page_animations"].map((key) =>
+          row(t(`set.${key}`), t(`set.${key}.desc`), toggle(value(key), (checked) => set(key, checked), !value("ui_animations")))
+        ),
         row(t("set.floating_tabs"), t("set.floating_tabs.desc"), bool("floating_tabs")),
         row(t("set.translucent_surfaces"), t("set.translucent_surfaces.desc"), bool("translucent_surfaces"))
       )

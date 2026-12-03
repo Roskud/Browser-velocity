@@ -1251,6 +1251,39 @@ test("the tab menu offers a smooth 0-300% volume slider with quick mute and rese
   expect(errors).toEqual([]);
 });
 
+test("a level dragged to keeps itself when the menu closes before the slider settles", async ({ page }) => {
+  const errors = await openPopup(page, "tab_menu", { id: 2 });
+  const slider = page.locator('[data-action="volume-slider"]');
+  // A drag reports "input" only; the menu closes before any "change".
+  await slider.evaluate((node) => {
+    for (const value of ["150", "180", "240"]) {
+      node.value = value;
+      node.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+  });
+  await page.evaluate(() => window.__mock.emit("overlay.hide", {}));
+  await expect.poll(() => page.evaluate(() => window.__mock.last("tabs.volume"))).toEqual({ id: 2, percent: 240 });
+  expect(errors).toEqual([]);
+});
+
+test("the volume slider snaps to 100% near normal and sends while dragged", async ({ page }) => {
+  await openPopup(page, "tab_menu", { id: 2 });
+  const slider = page.locator('[data-action="volume-slider"]');
+  await slider.evaluate((node) => {
+    node.value = "250";
+    node.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  // A drag is heard as it goes, not only when the pointer lets go.
+  await expect.poll(() => page.evaluate(() => window.__mock.last("tabs.volume"))).toEqual({ id: 2, percent: 250 });
+  await slider.evaluate((node) => {
+    node.value = "105";
+    node.dispatchEvent(new Event("input", { bubbles: true }));
+    node.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  await expect(page.locator('[data-action="volume-reset"]')).toHaveText("100%");
+  expect(await page.evaluate(() => window.__mock.last("tabs.volume"))).toEqual({ id: 2, percent: 100 });
+});
+
 // ------------------------------------------------------------- extensions --
 
 const UBLOCK = "ddkjiahejlhfcafbddmgiahcphecmpfh";
@@ -2044,3 +2077,19 @@ test("downloads popup keeps up with two downloads that report all the time", asy
   await expect(page.locator(".dl-item")).toHaveCount(2);
   expect(errors).toEqual([]);
 });
+
+test.describe("popup animations", () => {
+  test.use({ reducedMotion: "no-preference" });
+
+  test("what a popup shows fades in, and does not with the switch off", async ({ page }) => {
+    const errors = await openPopup(page, "proxy");
+    const running = () => page.evaluate(() => document.getAnimations().filter((a) => a.animationName === "popup-in").length);
+    await expect(page.locator(".popup.entering")).toHaveCount(1);
+    expect(await page.evaluate(() => getComputedStyle(document.querySelector(".popup > *")).animationName)).toBe("popup-in");
+    await page.evaluate(() => window.__mock.emit("ui.config", { popup_animations: false }));
+    expect(await page.evaluate(() => getComputedStyle(document.querySelector(".popup > *")).animationName)).toBe("none");
+    expect(await running()).toBe(0);
+    expect(errors).toEqual([]);
+  });
+});
+

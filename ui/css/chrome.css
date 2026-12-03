@@ -151,7 +151,9 @@ body.chrome {
   opacity: 0;
 }
 .tab:hover {
-  background: var(--bg-2);
+  /* A step towards the active tab's color, never past it: the tab under
+     the pointer must not look more chosen than the chosen one. */
+  background: color-mix(in srgb, var(--bg-1) 60%, var(--bg-0));
   color: var(--text-1);
 }
 .tab.active {
@@ -899,9 +901,27 @@ body.chrome {
 }
 
 /* ---- Customization & Firefox-inspired polish ---------------------------- */
+/* Floating tabs, as in Firefox: pills centred in the strip with a little
+   room between them and no separators. */
+html[data-floating-tabs="on"] .tabs {
+  align-items: center;
+}
 html[data-floating-tabs="on"] .tab {
   height: calc(var(--tabstrip-height) - 8px);
+  /* The room between the pills is drawn, not laid out: the strip's
+     scrolling counts the tabs edge to edge. */
+  border: solid transparent;
+  border-width: 0 1px;
+  background-clip: padding-box;
   border-radius: var(--radius-m);
+}
+html[data-floating-tabs="on"] .tab::before {
+  display: none;
+}
+/* The buttons next to the tabs stay centred on them. */
+html[data-floating-tabs="on"] .new-tab,
+html[data-floating-tabs="on"] .tab-scroll {
+  margin-bottom: calc((var(--tabstrip-height) - 28px) / 2);
 }
 html[data-floating-tabs="on"] .tab.active {
   box-shadow: 0 1px 4px rgb(0 0 0 / 0.22);
@@ -938,9 +958,35 @@ html[data-animations="on"] .infobar {
 html[data-animations="on"] .icon-btn:active {
   background: var(--bg-4);
 }
-html[data-animations="off"] *,
-html[data-animations="off"] *::before,
-html[data-animations="off"] *::after {
-  transition-duration: 0s !important;
-  animation-duration: 0s !important;
+
+/* ---- Tab animations (Settings > Appearance > Tab animations) ---------- */
+/* A new tab opens out of nothing; the accent line of the tab made active
+   grows from its middle. */
+@keyframes tab-open {
+  from {
+    max-width: 0;
+    min-width: 0;
+    opacity: 0;
+  }
+  to {
+    max-width: 240px;
+    opacity: 1;
+  }
 }
+@keyframes tab-accent-in {
+  from {
+    transform: scaleX(0.2);
+    opacity: 0;
+  }
+  to {
+    transform: none;
+    opacity: 1;
+  }
+}
+html[data-animations="on"][data-tab-motion="on"] .tab[data-opening] {
+  animation: tab-open var(--medium) var(--ease);
+}
+html[data-animations="on"][data-tab-motion="on"] .tab.active::after {
+  animation: tab-accent-in var(--medium) var(--ease);
+}
+
