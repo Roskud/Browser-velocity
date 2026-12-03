@@ -1452,6 +1452,8 @@ const SPARE_SETTINGS: &[&str] = &[
     "adblock_enabled",
     "password_autosave",
     "general_autofill",
+    "password_autofill",
+    "password_offer_save",
     "block_notification_requests",
     "devtools_enabled",
     "file_urls_enabled",

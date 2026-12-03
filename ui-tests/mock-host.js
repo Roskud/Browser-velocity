@@ -223,7 +223,7 @@ const defaults = {
       native_window_frame: false, density: "comfortable", tab_sleep_minutes: 15, tab_discard_minutes: 120,
       preload_new_tab: true, confirm_close_multiple: true, new_tab_next_to_current: true, download_dir: "",
       ask_download_location: false, tracking_prevention: "balanced", adblock_enabled: true, webrtc_policy: "auto",
-      password_autosave: false, general_autofill: false, block_notification_requests: false,
+      password_autosave: false, general_autofill: false, password_autofill: true, password_offer_save: true, password_never_save: ["http://old.example"], block_notification_requests: false,
       clear_on_exit: { history: false, downloads: false, cookies: false, cache: false },
       hardware_acceleration: true, devtools_enabled: false, file_urls_enabled: false,
       update_notifications_enabled: true,

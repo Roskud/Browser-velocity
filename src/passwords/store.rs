@@ -89,6 +89,150 @@ pub fn add_if_new(
     Ok(true)
 }
 
+/// The saved passwords of any of `sites`, as the list shows them: the
+/// accounts a page of one of those sites may be filled with.
+pub fn for_sites(conn: &Connection, sites: &[String]) -> Result<Vec<SavedPassword>> {
+    let mut found = Vec::new();
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, site, username, created_ms FROM saved_passwords
+         WHERE site = ?1 ORDER BY username COLLATE NOCASE, id",
+    )?;
+    for site in sites {
+        let rows = stmt.query_map([site], |row| {
+            Ok(SavedPassword {
+                id: row.get(0)?,
+                site: row.get(1)?,
+                username: row.get(2)?,
+                created_ms: row.get(3)?,
+            })
+        })?;
+        for row in rows {
+            let row = row?;
+            // The same user name under two spellings of the site (with and
+            // without "www.") is offered once: the exact site comes first.
+            if !found
+                .iter()
+                .any(|seen: &SavedPassword| seen.username == row.username)
+            {
+                found.push(row);
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// What saving a password just used to sign in would do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveOutcome {
+    /// The site and user name already have exactly this password.
+    Known,
+    /// The site has no password for this user name yet.
+    New,
+    /// The site has another password for this user name.
+    Changed,
+}
+
+/// Compares a password used to sign in with what is saved for the site and
+/// user name. A saved password the vault cannot read counts as changed, so
+/// that the user can save the one that works.
+pub fn compare(
+    conn: &Connection,
+    vault: &dyn SecretVault,
+    site: &str,
+    username: &str,
+    password: &Secret,
+) -> Result<SaveOutcome> {
+    let stored: Option<Vec<u8>> = conn
+        .prepare_cached("SELECT secret FROM saved_passwords WHERE site = ?1 AND username = ?2")?
+        .query_row(params![site, username], |row| row.get(0))
+        .optional()?;
+    let Some(blob) = stored else {
+        return Ok(SaveOutcome::New);
+    };
+    match vault.unprotect(&blob) {
+        Ok(saved) if saved == *password => Ok(SaveOutcome::Known),
+        Ok(_) => Ok(SaveOutcome::Changed),
+        Err(err @ VaultError::Os(_)) => Err(read_error(err)),
+        Err(_) => Ok(SaveOutcome::Changed),
+    }
+}
+
+/// Saves a password for the site and user name, replacing the one saved
+/// before, if any. Returns the entry's id.
+pub fn save(
+    conn: &Connection,
+    vault: &dyn SecretVault,
+    site: &str,
+    username: &str,
+    password: &Secret,
+) -> Result<i64> {
+    let secret = vault.protect(password).map_err(write_error)?;
+    let old: Option<(i64, Vec<u8>)> = conn
+        .prepare_cached("SELECT id, secret FROM saved_passwords WHERE site = ?1 AND username = ?2")?
+        .query_row(params![site, username], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .optional()?;
+    if let Some((id, blob)) = old {
+        conn.prepare_cached(
+            "UPDATE saved_passwords SET secret = ?2, created_ms = ?3 WHERE id = ?1",
+        )?
+        .execute(params![id, secret, now_ms()])?;
+        vault.forget(&blob);
+        return Ok(id);
+    }
+    conn.prepare_cached(
+        "INSERT INTO saved_passwords (site, username, secret, created_ms)
+         VALUES (?1, ?2, ?3, ?4)",
+    )?
+    .execute(params![site, username, secret, now_ms()])?;
+    Ok(conn.last_insert_rowid())
+}
+
+/// Changes the site, the user name and, if given, the password of entry
+/// `id`. Another entry with the same site and user name is
+/// [`Error::Duplicate`].
+pub fn update(
+    conn: &Connection,
+    vault: &dyn SecretVault,
+    id: i64,
+    site: &str,
+    username: &str,
+    password: Option<&Secret>,
+) -> Result<()> {
+    let old: Vec<u8> = conn
+        .prepare_cached("SELECT secret FROM saved_passwords WHERE id = ?1")?
+        .query_row([id], |row| row.get(0))
+        .optional()?
+        .ok_or(Error::NotFound)?;
+    let taken: Option<i64> = conn
+        .prepare_cached(
+            "SELECT id FROM saved_passwords WHERE site = ?1 AND username = ?2 AND id <> ?3",
+        )?
+        .query_row(params![site, username, id], |row| row.get(0))
+        .optional()?;
+    if taken.is_some() {
+        return Err(Error::Duplicate);
+    }
+    match password {
+        Some(password) => {
+            let secret = vault.protect(password).map_err(write_error)?;
+            conn.prepare_cached(
+                "UPDATE saved_passwords SET site = ?2, username = ?3, secret = ?4 WHERE id = ?1",
+            )?
+            .execute(params![id, site, username, secret])?;
+            vault.forget(&old);
+        }
+        None => {
+            conn.prepare_cached(
+                "UPDATE saved_passwords SET site = ?2, username = ?3 WHERE id = ?1",
+            )?
+            .execute(params![id, site, username])?;
+        }
+    }
+    Ok(())
+}
+
 /// Deletes one entry, and has the vault forget its password first. Returns
 /// false if there was no such entry.
 pub fn delete(conn: &Connection, vault: &dyn SecretVault, id: i64) -> Result<bool> {
@@ -233,6 +377,83 @@ mod tests {
         assert!(matches!(reveal(&conn, &after, id), Err(Error::Unreadable)));
         // The entry itself is still listed, so it can be deleted.
         assert_eq!(list(&conn).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_sign_in_is_compared_saved_and_replaced() {
+        let conn = db();
+        let vault = MemoryVault::new();
+        let pw = Secret::new("one");
+        assert_eq!(
+            compare(&conn, &vault, "https://a.example", "ann", &pw).unwrap(),
+            SaveOutcome::New
+        );
+        let id = save(&conn, &vault, "https://a.example", "ann", &pw).unwrap();
+        assert_eq!(
+            compare(&conn, &vault, "https://a.example", "ann", &pw).unwrap(),
+            SaveOutcome::Known
+        );
+        let two = Secret::new("two");
+        assert_eq!(
+            compare(&conn, &vault, "https://a.example", "ann", &two).unwrap(),
+            SaveOutcome::Changed
+        );
+        // Saving again replaces the password of the same entry.
+        assert_eq!(
+            save(&conn, &vault, "https://a.example", "ann", &two).unwrap(),
+            id
+        );
+        assert_eq!(reveal(&conn, &vault, id).unwrap().expose(), "two");
+        assert_eq!(list(&conn).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_accounts_of_several_spellings_of_a_site_are_offered_once_each() {
+        let conn = db();
+        let vault = MemoryVault::new();
+        let pw = Secret::new("x");
+        save(&conn, &vault, "https://www.a.example", "ann", &pw).unwrap();
+        save(&conn, &vault, "https://a.example", "ann", &pw).unwrap();
+        save(&conn, &vault, "http://a.example", "bob", &pw).unwrap();
+        save(&conn, &vault, "https://b.example", "eve", &pw).unwrap();
+        let sites = crate::passwords::assist::candidate_sites("https://a.example");
+        let found = for_sites(&conn, &sites).unwrap();
+        let names: Vec<(&str, &str)> = found
+            .iter()
+            .map(|saved| (saved.site.as_str(), saved.username.as_str()))
+            .collect();
+        assert_eq!(
+            names,
+            vec![("https://a.example", "ann"), ("http://a.example", "bob")]
+        );
+    }
+
+    #[test]
+    fn an_entry_is_edited_unless_another_has_its_site_and_user() {
+        let conn = db();
+        let vault = MemoryVault::new();
+        let a = save(&conn, &vault, "https://a.example", "ann", &Secret::new("1")).unwrap();
+        save(&conn, &vault, "https://a.example", "bob", &Secret::new("2")).unwrap();
+        assert!(matches!(
+            update(&conn, &vault, a, "https://a.example", "bob", None),
+            Err(Error::Duplicate)
+        ));
+        update(&conn, &vault, a, "https://a.example", "anna", None).unwrap();
+        assert_eq!(reveal(&conn, &vault, a).unwrap().expose(), "1");
+        update(
+            &conn,
+            &vault,
+            a,
+            "https://c.example",
+            "anna",
+            Some(&Secret::new("3")),
+        )
+        .unwrap();
+        assert_eq!(reveal(&conn, &vault, a).unwrap().expose(), "3");
+        assert!(matches!(
+            update(&conn, &vault, 999, "https://c.example", "x", None),
+            Err(Error::NotFound)
+        ));
     }
 
     #[test]

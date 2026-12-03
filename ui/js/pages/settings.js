@@ -1554,6 +1554,37 @@ function translationRows() {
   return rows;
 }
 
+/** The sites the user asked never to be offered to save a password for. */
+function neverSaveRows() {
+  const never = value("password_never_save") || [];
+  if (!never.length) return [];
+  const siteName = (site) => site.replace(/^https:\/\//, "");
+  return [
+    h(
+      "div.row.stack",
+      h("div.text", h("div.label", { text: t("set.passwords.never") })),
+      h(
+        "div.chips",
+        never.map((site) =>
+          h(
+            "span.chip",
+            h("span", { text: siteName(site) }),
+            h(
+              "button.icon-btn",
+              {
+                title: t("set.passwords.never.remove", { site: siteName(site) }),
+                attrs: { "data-site": site },
+                onclick: () => set("password_never_save", never.filter((other) => other !== site)),
+              },
+              icon("close")
+            )
+          )
+        )
+      )
+    ),
+  ];
+}
+
 // ---- The default browser -------------------------------------------------------
 //
 // Windows lets no application make itself the default browser, and has no
@@ -2136,7 +2167,14 @@ const views = {
       ),
       section(
         t("set.forms"),
-        h("div.group", row(t("set.passwords"), t("set.passwords.desc"), bool("password_autosave")), row(t("set.autofill"), "", bool("general_autofill")))
+        h(
+          "div.group",
+          row(t("set.passwords.autofill"), t("set.passwords.autofill.desc"), bool("password_autofill")),
+          row(t("set.passwords.offer_save"), t("set.passwords.offer_save.desc"), bool("password_offer_save")),
+          ...neverSaveRows(),
+          row(t("set.autofill"), "", bool("general_autofill")),
+          row(t("set.passwords.engine"), t("set.passwords.engine.desc"), bool("password_autosave"))
+        )
       ),
       savedPasswordsSection(),
       section(

@@ -2,16 +2,21 @@
 //! and looked up again on the Settings page - search, reveal one at a time,
 //! copy, delete.
 //!
-//! There is no autofill, no sync and no export, and a password is never sent
-//! to a website: it leaves this module only as a [`Secret`] for the Settings
-//! page to show or copy. In the database it is stored as the blob the OS
-//! vault returned (DPAPI on Windows), never as plaintext.
+//! A page is filled with a saved password only when the user picks the
+//! account in the bar the browser shows for that page's site
+//! ([`assist`]); a password the user signs in with is saved only when they
+//! say so in the bar that offers it. There is no sync. In the database a
+//! password is stored as the blob the OS vault returned (DPAPI on Windows),
+//! never as plaintext.
 //!
+//! * [`assist`] - the page script that finds sign-in forms and fills them,
+//!   and which saved passwords a page may be filled with.
 //! * [`csv`] - reads CSV text as the browsers write their exports.
 //! * [`import`] - turns the rows of an export into saved passwords.
 //! * [`store`] - the table, and the reads and deletions the page asks for.
 //! * [`commands`] - the IPC commands, for the Settings page only.
 
+pub mod assist;
 pub mod csv;
 pub mod import;
 pub mod store;
@@ -20,7 +25,10 @@ pub mod store;
 pub mod commands;
 
 pub use import::{import_csv, normalize_site, ImportReport, Skip, SkipReason};
-pub use store::{add_if_new, delete, delete_all, list, reveal, SavedPassword};
+pub use store::{
+    add_if_new, compare, delete, delete_all, for_sites, list, reveal, save, update, SaveOutcome,
+    SavedPassword,
+};
 
 /// The largest export accepted, in bytes: what one IPC message can carry
 /// (`security::ipc::MAX_MESSAGE_BYTES`). A bigger one is refused whole, not cut.
@@ -43,6 +51,12 @@ pub enum Error {
     Unreadable,
     #[error("the operating system refused to protect the password: {0}")]
     Protect(String),
+    #[error("a password for this site and user name is already saved")]
+    Duplicate,
+    #[error("the site is not a web address")]
+    BadSite,
+    #[error("the password is empty")]
+    EmptyPassword,
     #[error("database error: {0}")]
     Database(#[from] rusqlite::Error),
 }
@@ -56,6 +70,9 @@ impl Error {
             Error::NotFound => "not_found",
             Error::Unreadable => "password_unreadable",
             Error::Protect(_) => "internal",
+            Error::Duplicate => "duplicate",
+            Error::BadSite => "bad_site",
+            Error::EmptyPassword => "empty_password",
             Error::Database(_) => "storage",
         }
     }

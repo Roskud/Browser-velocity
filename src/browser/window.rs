@@ -37,6 +37,7 @@ use crate::{
 };
 
 pub(crate) mod extension_popup;
+mod passwords;
 
 /// The least time between two states sent to the toolbar.
 const STATE_GAP: std::time::Duration = std::time::Duration::from_millis(33);
@@ -181,6 +182,9 @@ pub struct NavMeta {
     /// The page asked for the camera or the microphone: likely a call or a
     /// recording, kept awake until the next page.
     pub media_capture: bool,
+    /// Counts the documents loaded in this tab: what was offered to one is
+    /// not done to the next.
+    pub document: u64,
 }
 
 pub use super::infobars::{Infobar, InfobarAction, Infobars};
@@ -275,6 +279,13 @@ pub struct BrowserWindow {
     /// Sites whose offer of a translation the user turned down in this
     /// window: it is not made again until the window closes.
     pub translate_declined: std::collections::HashSet<String>,
+    /// Sign-ins the user may want saved, per tab (`passwords`).
+    pending_logins: HashMap<TabId, passwords::PendingLogin>,
+    /// Saved accounts offered to the page of a tab.
+    fill_offers: HashMap<TabId, passwords::FillOffer>,
+    /// Sites whose saved accounts the user asked not to be offered in this
+    /// window.
+    password_fill_declined: std::collections::HashSet<String>,
     pub nav: HashMap<TabId, NavMeta>,
     chrome_height: ChromeHeight,
     /// Number of the last state snapshot sent to the toolbar.
@@ -483,6 +494,9 @@ impl BrowserWindow {
             page_tokens: HashMap::new(),
             store_offer: None,
             translate_declined: Default::default(),
+            pending_logins: HashMap::new(),
+            fill_offers: HashMap::new(),
+            password_fill_declined: Default::default(),
             nav: HashMap::new(),
             // A guess until the toolbar reports: it does with its first
             // state.
@@ -1000,6 +1014,7 @@ impl BrowserWindow {
     /// popup) is withdrawn.
     pub(super) fn remove_view(&mut self, id: TabId) {
         self.forget_tab_requests(id);
+        self.forget_tab_logins(id);
         if let Some(view) = self.views.remove(&id) {
             self.view_tabs.remove(&view.id);
             view.set_visible(false);
@@ -1036,6 +1051,10 @@ impl BrowserWindow {
             self.dirty = true;
         }
         self.blocked_popups.remove(&id);
+        self.forget_fill_offer(id);
+        if !keep_external {
+            self.pending_logins.remove(&id);
+        }
     }
 
     /// A popup a page asked for without a user gesture was not opened. The
