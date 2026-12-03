@@ -958,6 +958,9 @@ const views = {
         : item.total_bytes > 0
           ? Math.min(100, Math.round((Math.max(0, item.received_bytes) / item.total_bytes) * 100))
           : 0;
+    // Started again from its address (a page's own data: or blob: address is
+    // gone with the page).
+    const retryable = (item) => /^https?:/i.test(item.url || "");
     const row = (item) => {
       const name = item.path.split(/[\\/]/).pop() || item.path;
       const running = item.state === "in_progress";
@@ -996,6 +999,7 @@ const views = {
         running || paused ? button("close", t("downloads.cancel"), () => send("downloads.cancel", { id: item.id })) : null,
         done ? button("external", t("downloads.open"), () => open(item, false)) : null,
         done ? button("folder", t("downloads.show"), () => call("downloads.show", { id: item.id }).catch(failed(item))) : null,
+        ended && retryable(item) ? button("reload", t("dl.retry"), () => send("downloads.retry", { id: item.id }), "retry") : null,
         ended ? button("close", t("dl.remove"), () => remove(item), "remove") : null
       );
       if (asking !== item.id) return node;

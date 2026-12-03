@@ -187,6 +187,14 @@ function itemRow(item) {
         : null,
       active ? h("button.icon-btn", { title: t("common.cancel"), onclick: () => act("downloads.cancel", item.id) }, icon("close")) : null,
       done ? h("button.icon-btn", { title: t("dl.show"), onclick: () => act("downloads.show", item.id) }, icon("folder")) : null,
+      // A failed or cancelled download from the web can be started again.
+      !active && !done && /^https?:/i.test(item.url || "")
+        ? h(
+            "button.icon-btn",
+            { title: t("dl.retry"), attrs: { "data-action": "retry" }, onclick: () => act("downloads.retry", item.id) },
+            icon("reload")
+          )
+        : null,
       // Only takes it off the list: the file stays where it is.
       !active
         ? h(

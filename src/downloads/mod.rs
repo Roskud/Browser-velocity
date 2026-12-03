@@ -489,6 +489,18 @@ pub fn list(conn: &Connection, text: &str, limit: u32, offset: u32) -> Result<Ve
     Ok(found)
 }
 
+/// Can a download that stopped be started again from its address? Only one
+/// that failed or was cancelled, and only from the web: a `data:` or `blob:`
+/// address belonged to the page that made it and is gone with it.
+pub fn retryable(download: &Download) -> bool {
+    matches!(
+        download.state,
+        DownloadState::Interrupted | DownloadState::Cancelled
+    ) && url::Url::parse(&download.url)
+        .map(|url| matches!(url.scheme(), "http" | "https"))
+        .unwrap_or(false)
+}
+
 /// Removes an entry from the list (the file on disk is left alone).
 pub fn remove(conn: &Connection, id: i64) -> Result<()> {
     conn.execute("DELETE FROM downloads WHERE id = ?1", [id])?;
@@ -1027,6 +1039,31 @@ mod tests {
             get(&conn, a).unwrap().unwrap().error.as_deref(),
             Some("network")
         );
+    }
+
+    #[test]
+    fn only_a_stopped_web_download_can_be_retried() {
+        let conn = conn();
+        let mut ids = Vec::new();
+        for (url, state) in [
+            ("https://example.com/a.zip", Some(DownloadState::Interrupted)),
+            ("http://example.com/b.zip", Some(DownloadState::Cancelled)),
+            ("https://example.com/c.zip", Some(DownloadState::Completed)),
+            ("https://example.com/d.zip", None),
+            ("blob:https://example.com/1", Some(DownloadState::Interrupted)),
+            ("data:text/plain,hi", Some(DownloadState::Interrupted)),
+        ] {
+            let id = insert(&conn, url, "/d/x", "", -1, false).unwrap();
+            if let Some(state) = state {
+                finish(&conn, id, state, None, None).unwrap();
+            }
+            ids.push(id);
+        }
+        let retryable: Vec<bool> = ids
+            .iter()
+            .map(|id| retryable(&get(&conn, *id).unwrap().unwrap()))
+            .collect();
+        assert_eq!(retryable, [true, true, false, false, false, false]);
     }
 
     #[test]
