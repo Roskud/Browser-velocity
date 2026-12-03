@@ -748,7 +748,7 @@ test("each animation has a switch of its own, held off while all animations are"
 test("appearance customization toggles update settings and document dataset", async ({ page }) => {
   await open(page, { ui_animations: true, floating_tabs: true, translucent_surfaces: true }, { section: "appearance" });
   const toggles = page.locator("input[type='checkbox']");
-  await expect(toggles).toHaveCount(13);
+  await expect(toggles).toHaveCount(14);
 
   await page.evaluate(() =>
     window.__mock.emit("ui.config", {

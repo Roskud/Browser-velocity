@@ -393,8 +393,8 @@ const views = {
       { icon: "trash", label: t("menu.clear_data"), hint: mod + "Shift+Del", command: "clear_browsing_data" },
       "-",
       { icon: "settings", label: t("menu.settings"), command: "open_settings" },
-      { icon: "info", label: t("menu.about"), command: "open_about" },
-      "-",
+      // "About" is in Settings (its last section): the menu still fits a
+      // 1366x768 screen with "Exit" at its end.
       { icon: "power", label: t("menu.exit"), command: "quit" },
     ]);
     // Zoom is a group of its own, ahead of the page tools. (The theme is
