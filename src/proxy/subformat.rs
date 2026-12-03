@@ -1,0 +1,887 @@
+//! The forms a VPN subscription comes in, turned into one list of share
+//! links (one `scheme://...` per line) that [`super::keys`] reads.
+//!
+//! Panels (Remnawave, Marzban, 3x-ui, Marzneshin ...) answer each client in
+//! the form it understands, chosen by its `User-Agent`:
+//!
+//! - links, one per line, plain or in base64 (either alphabet, padded or
+//!   not, wrapped or not) - v2rayN, v2rayNG, Happ, Streisand;
+//! - Xray JSON: one configuration (`{"outbounds": [...]}`), a list of them
+//!   (`[{"remarks": .., "outbounds": [..]}, ..]`, what Happ and Streisand
+//!   get), or a bare list of outbounds;
+//! - sing-box JSON (`{"outbounds": [{"type": "vless", "server": ..}]}`);
+//! - Clash / Mihomo YAML (`proxies:` in block or flow style).
+//!
+//! Servers of a protocol this browser has no client for are kept as a line
+//! `<protocol>://unsupported#<name>`, so that the user is told about them.
+//! Lines of the list that start with `#` are comments (Happ puts the
+//! subscription's title and traffic there).
+
+use base64::Engine;
+use serde_json::{Map, Value};
+
+/// The list of links in `text`, whatever form it came in; `None` when it is
+/// none of them (an HTML page, a notice, an empty answer).
+pub fn links(text: &str) -> Option<String> {
+    let text = text.trim_start_matches('\u{feff}').trim();
+    if text.is_empty() || text.starts_with('<') {
+        return None;
+    }
+    if text.starts_with('{') || text.starts_with('[') {
+        return json_links(text);
+    }
+    if has_link_line(text) {
+        return Some(text.to_string());
+    }
+    if let Some(found) = yaml_links(text) {
+        return Some(found);
+    }
+    let inner = decode_base64(text)?;
+    let inner = inner.trim_start_matches('\u{feff}').trim();
+    if inner.starts_with('{') || inner.starts_with('[') {
+        return json_links(inner);
+    }
+    if has_link_line(inner) {
+        return Some(inner.to_string());
+    }
+    yaml_links(inner)
+}
+
+/// What the body itself says about the subscription: Happ's comment lines
+/// `#profile-title: ..` and `#subscription-userinfo: ..`, in the list or in
+/// its base64.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct BodyMeta {
+    pub title: Option<String>,
+    pub userinfo: Option<String>,
+}
+
+pub fn body_meta(text: &str) -> BodyMeta {
+    let text = text.trim_start_matches('\u{feff}').trim();
+    let decoded;
+    let list = if has_link_line(text) || text.starts_with('#') {
+        text
+    } else {
+        match decode_base64(text) {
+            Some(inner) => {
+                decoded = inner;
+                decoded.as_str()
+            }
+            None => text,
+        }
+    };
+    let mut meta = BodyMeta::default();
+    for line in list.lines().take(64) {
+        let Some(comment) = line.trim().strip_prefix('#') else {
+            continue;
+        };
+        let Some((key, value)) = comment.split_once(':') else {
+            continue;
+        };
+        let value = value.trim();
+        if value.is_empty() {
+            continue;
+        }
+        match key.trim().to_ascii_lowercase().as_str() {
+            "profile-title" if meta.title.is_none() => meta.title = Some(value.to_string()),
+            "subscription-userinfo" if meta.userinfo.is_none() => {
+                meta.userinfo = Some(value.to_string())
+            }
+            _ => {}
+        }
+    }
+    meta
+}
+
+/// Does a line of `text` start with a share link (`vless://`, `hy2://`,
+/// `ss://` ...)? Addresses of web pages are not share links.
+pub fn has_link_line(text: &str) -> bool {
+    text.lines().any(|line| {
+        let line = line.trim();
+        let Some((scheme, rest)) = line.split_once("://") else {
+            return false;
+        };
+        !rest.is_empty()
+            && (2..=16).contains(&scheme.len())
+            && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+            && !matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https")
+    })
+}
+
+fn decode_base64(text: &str) -> Option<String> {
+    let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    let compact = compact.trim_end_matches('=');
+    if compact.is_empty() {
+        return None;
+    }
+    let bytes = base64::engine::general_purpose::STANDARD_NO_PAD
+        .decode(compact)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(compact))
+        .ok()?;
+    String::from_utf8(bytes).ok()
+}
+
+// ------------------------------------------------------------------ links --
+
+fn pct(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn host_port(host: &str, port: u64) -> String {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+/// A share link from its parts; empty values are left out.
+fn link(
+    scheme: &str,
+    user: &str,
+    host: &str,
+    port: u64,
+    params: &[(&str, String)],
+    name: &str,
+) -> String {
+    let query = params
+        .iter()
+        .filter(|(_, v)| !v.is_empty())
+        .map(|(k, v)| format!("{k}={}", pct(v)))
+        .collect::<Vec<_>>()
+        .join("&");
+    let mut out = format!("{scheme}://{}@{}", pct(user), host_port(host, port));
+    if !query.is_empty() {
+        out.push('?');
+        out.push_str(&query);
+    }
+    if !name.is_empty() {
+        out.push('#');
+        out.push_str(&pct(name));
+    }
+    out
+}
+
+fn unsupported(protocol: &str, name: &str) -> String {
+    let protocol: String = protocol
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(16)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if name.is_empty() {
+        format!("{protocol}://unsupported")
+    } else {
+        format!("{protocol}://unsupported#{}", pct(name))
+    }
+}
+
+/// Outbounds that only route (no server): left out without a word.
+fn is_routing_only(kind: &str) -> bool {
+    matches!(
+        kind,
+        "freedom" | "blackhole" | "dns" | "direct" | "block" | "selector" | "urltest" | "loopback"
+    )
+}
+
+// ------------------------------------------------------------------- JSON --
+
+fn json_links(text: &str) -> Option<String> {
+    let root: Value = serde_json::from_str(text).ok()?;
+    let mut lines = Vec::new();
+    match &root {
+        Value::Array(items) => {
+            for item in items {
+                if item.get("outbounds").is_some() {
+                    // A list of whole configurations (Happ, Streisand).
+                    config_links(item, &mut lines);
+                } else {
+                    outbound_link(item, "", &mut lines);
+                }
+            }
+        }
+        Value::Object(_) => config_links(&root, &mut lines),
+        _ => return None,
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// The servers of one configuration. Its `remarks` names them when the
+/// outbounds have only generic tags ("proxy").
+fn config_links(config: &Value, lines: &mut Vec<String>) {
+    let Some(outbounds) = config.get("outbounds").and_then(Value::as_array) else {
+        return;
+    };
+    let remarks = config.get("remarks").and_then(Value::as_str).unwrap_or("");
+    let servers: Vec<&Value> = outbounds
+        .iter()
+        .filter(|ob| {
+            let kind = ob
+                .get("protocol")
+                .or_else(|| ob.get("type"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            !kind.is_empty() && !is_routing_only(&kind)
+        })
+        .collect();
+    let single = servers.len() == 1;
+    for ob in servers {
+        let tag = ob.get("tag").and_then(Value::as_str).unwrap_or("");
+        let name = if remarks.is_empty() {
+            tag.to_string()
+        } else if single || tag.is_empty() || tag == "proxy" {
+            remarks.to_string()
+        } else {
+            format!("{remarks} {tag}")
+        };
+        outbound_link(ob, &name, lines);
+    }
+}
+
+fn outbound_link(ob: &Value, name: &str, lines: &mut Vec<String>) {
+    let name = if name.is_empty() {
+        ob.get("tag").and_then(Value::as_str).unwrap_or("")
+    } else {
+        name
+    };
+    if let Some(protocol) = ob.get("protocol").and_then(Value::as_str) {
+        let protocol = protocol.to_ascii_lowercase();
+        if is_routing_only(&protocol) {
+            return;
+        }
+        match protocol.as_str() {
+            "vless" => {
+                if let Some(line) = xray_vless(ob, name) {
+                    lines.push(line);
+                }
+            }
+            "hysteria" | "hysteria2" => {
+                if let Some(line) = xray_hysteria(ob, name) {
+                    lines.push(line);
+                }
+            }
+            other => lines.push(unsupported(other, name)),
+        }
+    } else if let Some(kind) = ob.get("type").and_then(Value::as_str) {
+        let kind = kind.to_ascii_lowercase();
+        if is_routing_only(&kind) {
+            return;
+        }
+        match kind.as_str() {
+            "vless" => {
+                if let Some(line) = singbox_vless(ob, name) {
+                    lines.push(line);
+                }
+            }
+            "hysteria2" => {
+                if let Some(line) = singbox_hysteria2(ob, name) {
+                    lines.push(line);
+                }
+            }
+            other => lines.push(unsupported(other, name)),
+        }
+    }
+}
+
+fn s(value: Option<&Value>) -> &str {
+    value.and_then(Value::as_str).unwrap_or("")
+}
+
+fn port_of(value: Option<&Value>) -> Option<u64> {
+    let value = value?;
+    value
+        .as_u64()
+        .or_else(|| value.as_str().and_then(|p| p.trim().parse().ok()))
+        .filter(|p| (1..=65535).contains(p))
+}
+
+fn xray_vless(ob: &Value, name: &str) -> Option<String> {
+    // The server: `settings.vnext[0]` (classic), or `settings` itself
+    // (the flat form of newer Xray).
+    let settings = ob.get("settings")?;
+    let server = settings.pointer("/vnext/0").unwrap_or(settings);
+    let address = s(server.get("address"));
+    let port = port_of(server.get("port"))?;
+    let user = server.pointer("/users/0").unwrap_or(server);
+    let id = s(user.get("id"));
+    if address.is_empty() || id.is_empty() {
+        return None;
+    }
+    let mut params: Vec<(&str, String)> = Vec::new();
+    params.push(("encryption", s(user.get("encryption")).to_string()));
+    params.push(("flow", s(user.get("flow")).to_string()));
+    let empty = Value::Object(Map::new());
+    let stream = ob.get("streamSettings").unwrap_or(&empty);
+    let network = match s(stream.get("network")) {
+        "" | "raw" => "tcp",
+        "splithttp" => "xhttp",
+        other => other,
+    };
+    params.push(("type", network.to_string()));
+    let security = match s(stream.get("security")) {
+        "" => "none",
+        other => other,
+    };
+    params.push(("security", security.to_string()));
+    if let Some(tls) = stream.get("tlsSettings") {
+        params.push(("sni", s(tls.get("serverName")).to_string()));
+        params.push(("fp", s(tls.get("fingerprint")).to_string()));
+        params.push(("alpn", string_list(tls.get("alpn"))));
+        if tls.get("allowInsecure").and_then(Value::as_bool) == Some(true) {
+            params.push(("allowInsecure", "1".into()));
+        }
+    }
+    if let Some(reality) = stream.get("realitySettings") {
+        params.push(("sni", s(reality.get("serverName")).to_string()));
+        params.push(("fp", s(reality.get("fingerprint")).to_string()));
+        params.push(("pbk", s(reality.get("publicKey")).to_string()));
+        params.push(("sid", s(reality.get("shortId")).to_string()));
+        params.push(("spx", s(reality.get("spiderX")).to_string()));
+    }
+    if let Some(grpc) = stream.get("grpcSettings") {
+        params.push(("serviceName", s(grpc.get("serviceName")).to_string()));
+        params.push(("authority", s(grpc.get("authority")).to_string()));
+        if grpc.get("multiMode").and_then(Value::as_bool) == Some(true) {
+            params.push(("mode", "multi".into()));
+        }
+    }
+    for key in ["xhttpSettings", "splithttpSettings"] {
+        if let Some(xhttp) = stream.get(key) {
+            params.push(("path", s(xhttp.get("path")).to_string()));
+            params.push(("host", s(xhttp.get("host")).to_string()));
+            params.push(("mode", s(xhttp.get("mode")).to_string()));
+            if let Some(extra) = xhttp.get("extra").filter(|e| e.is_object()) {
+                params.push(("extra", extra.to_string()));
+            }
+        }
+    }
+    for key in ["wsSettings", "httpupgradeSettings"] {
+        if let Some(ws) = stream.get(key) {
+            params.push(("path", s(ws.get("path")).to_string()));
+            let host = s(ws.get("host"));
+            let host = if host.is_empty() {
+                s(ws.pointer("/headers/Host"))
+            } else {
+                host
+            };
+            params.push(("host", host.to_string()));
+        }
+    }
+    if let Some(mask) = stream.get("finalmask").filter(|m| !m.is_null()) {
+        params.push(("fm", mask.to_string()));
+    }
+    Some(link("vless", id, address, port, &params, name))
+}
+
+fn xray_hysteria(ob: &Value, name: &str) -> Option<String> {
+    let settings = ob.get("settings")?;
+    let server = settings.pointer("/servers/0").unwrap_or(settings);
+    let address = s(server.get("address"));
+    let port = port_of(server.get("port"))?;
+    let password = {
+        let p = s(server.get("password"));
+        if p.is_empty() {
+            s(server.get("auth"))
+        } else {
+            p
+        }
+    };
+    if address.is_empty() || password.is_empty() {
+        return None;
+    }
+    let empty = Value::Object(Map::new());
+    let stream = ob.get("streamSettings").unwrap_or(&empty);
+    let mut params: Vec<(&str, String)> = Vec::new();
+    if let Some(tls) = stream.get("tlsSettings") {
+        params.push(("sni", s(tls.get("serverName")).to_string()));
+        if tls.get("allowInsecure").and_then(Value::as_bool) == Some(true) {
+            params.push(("insecure", "1".into()));
+        }
+    }
+    Some(link("hysteria2", password, address, port, &params, name))
+}
+
+fn singbox_vless(ob: &Value, name: &str) -> Option<String> {
+    let address = s(ob.get("server"));
+    let port = port_of(ob.get("server_port"))?;
+    let id = s(ob.get("uuid"));
+    if address.is_empty() || id.is_empty() {
+        return None;
+    }
+    let mut params: Vec<(&str, String)> = vec![("flow", s(ob.get("flow")).to_string())];
+    let transport = ob.get("transport");
+    let network = match s(transport.and_then(|t| t.get("type"))) {
+        "" => "tcp",
+        "http" => "h2",
+        other => other,
+    };
+    params.push(("type", network.to_string()));
+    let tls = ob
+        .get("tls")
+        .filter(|t| t.get("enabled").and_then(Value::as_bool) != Some(false));
+    let reality = tls
+        .and_then(|t| t.get("reality"))
+        .filter(|r| r.get("enabled").and_then(Value::as_bool) != Some(false));
+    let security = match (tls, reality) {
+        (_, Some(_)) => "reality",
+        (Some(_), None) => "tls",
+        _ => "none",
+    };
+    params.push(("security", security.to_string()));
+    if let Some(tls) = tls {
+        params.push(("sni", s(tls.get("server_name")).to_string()));
+        params.push(("fp", s(tls.pointer("/utls/fingerprint")).to_string()));
+        params.push(("alpn", string_list(tls.get("alpn"))));
+        if tls.get("insecure").and_then(Value::as_bool) == Some(true) {
+            params.push(("allowInsecure", "1".into()));
+        }
+    }
+    if let Some(reality) = reality {
+        params.push(("pbk", s(reality.get("public_key")).to_string()));
+        params.push(("sid", s(reality.get("short_id")).to_string()));
+    }
+    if let Some(t) = transport {
+        params.push(("serviceName", s(t.get("service_name")).to_string()));
+        params.push(("path", s(t.get("path")).to_string()));
+        let host = match t.get("host") {
+            Some(Value::Array(_)) => string_list(t.get("host")),
+            other => s(other).to_string(),
+        };
+        params.push(("host", host));
+    }
+    Some(link("vless", id, address, port, &params, name))
+}
+
+fn singbox_hysteria2(ob: &Value, name: &str) -> Option<String> {
+    let address = s(ob.get("server"));
+    let port = port_of(ob.get("server_port")).unwrap_or(443);
+    let password = s(ob.get("password"));
+    if address.is_empty() || password.is_empty() {
+        return None;
+    }
+    let mut params: Vec<(&str, String)> = Vec::new();
+    if let Some(tls) = ob.get("tls") {
+        params.push(("sni", s(tls.get("server_name")).to_string()));
+        if tls.get("insecure").and_then(Value::as_bool) == Some(true) {
+            params.push(("insecure", "1".into()));
+        }
+    }
+    if let Some(obfs) = ob.get("obfs") {
+        params.push(("obfs", s(obfs.get("type")).to_string()));
+        params.push(("obfs-password", s(obfs.get("password")).to_string()));
+    }
+    Some(link("hysteria2", password, address, port, &params, name))
+}
+
+fn string_list(value: Option<&Value>) -> String {
+    match value {
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(","),
+        Some(Value::String(text)) => text.clone(),
+        _ => String::new(),
+    }
+}
+
+// ------------------------------------------------------------------- YAML --
+
+fn unquote(raw: &str) -> String {
+    let t = raw.trim();
+    let t = if t.len() >= 2
+        && ((t.starts_with('\'') && t.ends_with('\'')) || (t.starts_with('"') && t.ends_with('"')))
+    {
+        &t[1..t.len() - 1]
+    } else {
+        // A comment after a plain value.
+        t.split(" #").next().unwrap_or(t).trim()
+    };
+    t.to_string()
+}
+
+/// Flattens a flow mapping (`{name: a, reality-opts: {public-key: b}}`)
+/// into its `key: value` pairs, nested ones included. Lists (`[h2, http/1.1]`)
+/// are kept whole, as their text.
+fn flow_pairs(text: &str, out: &mut Vec<(String, String)>) {
+    let mut part = String::new();
+    let mut quote: Option<char> = None;
+    let mut list_depth = 0usize;
+    let flush = |part: &mut String, out: &mut Vec<(String, String)>| {
+        if let Some((k, v)) = part.split_once(':') {
+            let v = v.trim();
+            if !v.is_empty() {
+                out.push((k.trim().to_ascii_lowercase(), unquote(v)));
+            }
+        }
+        part.clear();
+    };
+    for c in text.chars() {
+        match quote {
+            Some(q) => {
+                part.push(c);
+                if c == q {
+                    quote = None;
+                }
+                continue;
+            }
+            None if c == '\'' || c == '"' => {
+                quote = Some(c);
+                part.push(c);
+                continue;
+            }
+            None => {}
+        }
+        match c {
+            '[' => {
+                list_depth += 1;
+                part.push(c);
+            }
+            ']' => {
+                list_depth = list_depth.saturating_sub(1);
+                part.push(c);
+            }
+            ',' if list_depth == 0 => flush(&mut part, out),
+            '{' if list_depth == 0 => {
+                // `key: {` opens a nested map: its key says nothing itself.
+                part.clear();
+            }
+            '}' if list_depth == 0 => flush(&mut part, out),
+            _ => part.push(c),
+        }
+    }
+    flush(&mut part, out);
+}
+
+fn yaml_items(text: &str) -> Vec<Vec<(String, String)>> {
+    let mut items = Vec::new();
+    let mut in_proxies = false;
+    let mut item_indent: Option<usize> = None;
+    let mut current: Option<Vec<(String, String)>> = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = line.len() - line.trim_start().len();
+        if !in_proxies {
+            if indent == 0 && trimmed.starts_with("proxies:") {
+                in_proxies = true;
+                let rest = trimmed["proxies:".len()..].trim();
+                // `proxies: [{..}, {..}]` on one line.
+                if rest.starts_with('[') {
+                    let inner = rest.trim_start_matches('[').trim_end_matches(']');
+                    for chunk in inner.split("},") {
+                        let mut pairs = Vec::new();
+                        flow_pairs(chunk, &mut pairs);
+                        items.push(pairs);
+                    }
+                    in_proxies = false;
+                }
+            }
+            continue;
+        }
+        // The next top-level key ends the list.
+        if indent == 0 && !trimmed.starts_with('-') {
+            break;
+        }
+        let new_item = trimmed.starts_with('-') && item_indent.is_none_or(|i| i == indent);
+        if new_item {
+            item_indent = Some(indent);
+            if let Some(prev) = current.take() {
+                items.push(prev);
+            }
+            let rest = trimmed[1..].trim();
+            let mut pairs = Vec::new();
+            if rest.starts_with('{') {
+                flow_pairs(rest, &mut pairs);
+            } else if let Some((k, v)) = rest.split_once(':') {
+                pairs.push((k.trim().to_ascii_lowercase(), unquote(v)));
+            }
+            current = Some(pairs);
+        } else if let Some(pairs) = current.as_mut() {
+            // A key of the item, or of a map nested in it (`reality-opts:`,
+            // `ws-opts:` ...): read as if it were the item's own.
+            let rest = trimmed.trim_start_matches('-').trim();
+            if rest.contains('{') {
+                flow_pairs(rest, pairs);
+            } else if let Some((k, v)) = rest.split_once(':') {
+                let v = unquote(v);
+                if !v.is_empty() {
+                    pairs.push((k.trim().to_ascii_lowercase(), v));
+                }
+            }
+        }
+    }
+    if let Some(last) = current.take() {
+        items.push(last);
+    }
+    items
+}
+
+fn yaml_links(text: &str) -> Option<String> {
+    if !text
+        .lines()
+        .any(|l| !l.starts_with(char::is_whitespace) && l.trim_start().starts_with("proxies:"))
+    {
+        return None;
+    }
+    let mut lines = Vec::new();
+    for pairs in yaml_items(text) {
+        let get = |key: &str| {
+            pairs
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.as_str())
+                .unwrap_or("")
+        };
+        let kind = get("type").to_ascii_lowercase();
+        let name = get("name");
+        if kind.is_empty() || is_routing_only(&kind) {
+            continue;
+        }
+        let server = get("server");
+        let Some(port) = get("port")
+            .parse::<u64>()
+            .ok()
+            .filter(|p| (1..=65535).contains(p))
+        else {
+            continue;
+        };
+        if server.is_empty() {
+            continue;
+        }
+        let truthy = |key: &str| matches!(get(key), "true" | "1");
+        match kind.as_str() {
+            "vless" => {
+                let id = get("uuid");
+                if id.is_empty() {
+                    continue;
+                }
+                let security = if !get("public-key").is_empty() {
+                    "reality"
+                } else if truthy("tls") {
+                    "tls"
+                } else {
+                    "none"
+                };
+                let sni = if get("servername").is_empty() {
+                    get("sni")
+                } else {
+                    get("servername")
+                };
+                let network = match get("network") {
+                    "" => "tcp",
+                    "http" => "h2",
+                    other => other,
+                };
+                let mut params: Vec<(&str, String)> = vec![
+                    ("flow", get("flow").to_string()),
+                    ("type", network.to_string()),
+                    ("security", security.to_string()),
+                    ("sni", sni.to_string()),
+                    ("fp", get("client-fingerprint").to_string()),
+                    ("pbk", get("public-key").to_string()),
+                    ("sid", get("short-id").to_string()),
+                    ("serviceName", get("grpc-service-name").to_string()),
+                    ("path", get("path").to_string()),
+                    ("host", get("host").to_string()),
+                ];
+                let alpn = get("alpn")
+                    .trim_matches(|c| c == '[' || c == ']')
+                    .replace(' ', "");
+                params.push(("alpn", alpn));
+                if truthy("skip-cert-verify") {
+                    params.push(("allowInsecure", "1".into()));
+                }
+                lines.push(link("vless", id, server, port, &params, name));
+            }
+            "hysteria2" => {
+                let password = get("password");
+                if password.is_empty() {
+                    continue;
+                }
+                let mut params: Vec<(&str, String)> = vec![
+                    ("sni", get("sni").to_string()),
+                    ("obfs", get("obfs").to_string()),
+                    ("obfs-password", get("obfs-password").to_string()),
+                    ("pinSHA256", get("fingerprint").to_string()),
+                ];
+                if truthy("skip-cert-verify") {
+                    params.push(("insecure", "1".into()));
+                }
+                lines.push(link("hysteria2", password, server, port, &params, name));
+            }
+            other => lines.push(unsupported(other, name)),
+        }
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ID: &str = "b831381d-6324-4d53-ad4f-8cda48b30811";
+    const PBK: &str = "Z84J2IelR9ch3k8VtlVhhs5ycBUlXA7wHBWcBrjqnAw";
+
+    #[test]
+    fn plain_and_base64_lists() {
+        let list = format!(
+            "vless://{ID}@a.example:443?security=tls&sni=a.example#A\nhy2://pw@b.example:443#B"
+        );
+        assert_eq!(links(&list).as_deref(), Some(list.as_str()));
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&list);
+        // Wrapped at 76 columns, as some panels send it.
+        let wrapped: String = encoded
+            .as_bytes()
+            .chunks(76)
+            .map(|c| std::str::from_utf8(c).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(links(&wrapped).as_deref(), Some(list.as_str()));
+        let url_safe = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&list);
+        assert_eq!(links(&url_safe).as_deref(), Some(list.as_str()));
+    }
+
+    #[test]
+    fn pages_and_notices_are_no_list() {
+        for text in [
+            "",
+            "   ",
+            "<!DOCTYPE html><html><a href=\"https://x.example\">x</a></html>",
+            "\n  <html lang=\"ru\"><body>vless://looks-like-but-is-a-page</body></html>",
+            "Subscription not found",
+            "https://example.com/some/page",
+            "{\"error\": \"not found\"}",
+        ] {
+            assert_eq!(links(text), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn xray_list_of_configurations_as_happ_gets_it() {
+        // The form Remnawave gives Happ and Streisand: one configuration per
+        // server, named by `remarks`, its server in the outbound "proxy",
+        // with DNS servers whose addresses are https URLs.
+        let json = format!(
+            r#"[
+              {{"remarks": "🇳🇱 Netherlands", "dns": {{"servers": ["https://1.1.1.1/dns-query"]}},
+                "outbounds": [
+                  {{"tag": "proxy", "protocol": "vless", "settings": {{"vnext": [{{"address": "nl.example", "port": 443, "users": [{{"id": "{ID}", "flow": "xtls-rprx-vision", "encryption": "none"}}]}}]}},
+                    "streamSettings": {{"network": "raw", "security": "reality", "realitySettings": {{"serverName": "www.example.com", "fingerprint": "chrome", "publicKey": "{PBK}", "shortId": "6ba85179", "spiderX": "/"}},
+                      "finalmask": {{"tcp": [{{"type": "fragment", "settings": {{"packets": "tlshello"}}}}]}}}}}},
+                  {{"tag": "direct", "protocol": "freedom"}},
+                  {{"tag": "block", "protocol": "blackhole"}}
+                ]}},
+              {{"remarks": "DE Trojan", "outbounds": [{{"tag": "proxy", "protocol": "trojan", "settings": {{}}}}]}}
+            ]"#
+        );
+        let out = links(&json).unwrap();
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 2, "{out}");
+        assert!(
+            lines[0].starts_with(&format!("vless://{ID}@nl.example:443?")),
+            "{}",
+            lines[0]
+        );
+        assert!(lines[0].contains("type=tcp"));
+        assert!(lines[0].contains("security=reality"));
+        assert!(lines[0].contains(&format!("pbk={PBK}")));
+        assert!(lines[0].contains("fm=%7B"));
+        assert!(lines[0].ends_with("#%F0%9F%87%B3%F0%9F%87%B1%20Netherlands"));
+        assert_eq!(lines[1], "trojan://unsupported#DE%20Trojan");
+    }
+
+    #[test]
+    fn singbox_configuration() {
+        let json = format!(
+            r#"{{"dns": {{"servers": [{{"address": "https://8.8.8.8/dns-query"}}]}},
+               "outbounds": [
+                 {{"type": "selector", "tag": "select", "outbounds": ["NL"]}},
+                 {{"type": "vless", "tag": "NL", "server": "nl.example", "server_port": 443, "uuid": "{ID}", "flow": "xtls-rprx-vision",
+                   "tls": {{"enabled": true, "server_name": "www.example.com", "utls": {{"enabled": true, "fingerprint": "chrome"}},
+                            "reality": {{"enabled": true, "public_key": "{PBK}", "short_id": "6ba85179"}}}}}},
+                 {{"type": "hysteria2", "tag": "FI", "server": "fi.example", "server_port": 8443, "password": "secret",
+                   "tls": {{"enabled": true, "server_name": "cdn.example"}}}},
+                 {{"type": "direct", "tag": "direct"}}
+               ]}}"#
+        );
+        let out = links(&json).unwrap();
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 2, "{out}");
+        assert!(lines[0].contains("security=reality") && lines[0].ends_with("#NL"));
+        assert_eq!(
+            lines[1],
+            "hysteria2://secret@fi.example:8443?sni=cdn.example#FI"
+        );
+    }
+
+    #[test]
+    fn clash_block_and_flow_styles_with_urls_elsewhere() {
+        let yaml = format!(
+            "mixed-port: 7890\n\
+             dns:\n  nameserver:\n    - https://1.1.1.1/dns-query\n\
+             proxies:\n\
+             \x20 - name: \"NL\"\n\
+             \x20   type: vless\n\
+             \x20   server: nl.example\n\
+             \x20   port: 443\n\
+             \x20   uuid: {ID}\n\
+             \x20   network: tcp\n\
+             \x20   tls: true\n\
+             \x20   alpn:\n\
+             \x20     - h2\n\
+             \x20   servername: www.example.com\n\
+             \x20   client-fingerprint: chrome\n\
+             \x20   reality-opts:\n\
+             \x20     public-key: {PBK}\n\
+             \x20     short-id: 6ba85179\n\
+             \x20 - {{name: FI, type: hysteria2, server: fi.example, port: 8443, password: secret, sni: cdn.example}}\n\
+             \x20 - {{name: 'SS, fast', type: ss, server: ss.example, port: 8388, cipher: aes-128-gcm, password: x}}\n\
+             proxy-groups:\n  - name: auto\n    type: url-test\n\
+             rule-providers:\n  r:\n    url: https://example.com/rules.yaml\n"
+        );
+        let out = links(&yaml).unwrap();
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 3, "{out}");
+        assert!(lines[0].contains("security=reality"), "{}", lines[0]);
+        assert!(lines[0].contains("sni=www.example.com"));
+        assert!(lines[0].contains("sid=6ba85179"));
+        assert!(lines[0].ends_with("#NL"));
+        assert_eq!(
+            lines[1],
+            "hysteria2://secret@fi.example:8443?sni=cdn.example#FI"
+        );
+        assert_eq!(lines[2], "ss://unsupported#SS%2C%20fast");
+    }
+
+    #[test]
+    fn happ_comment_lines_carry_the_title() {
+        let list = format!(
+            "#profile-title: base64:0JzQvtC5IFZQTg==\n#subscription-userinfo: upload=1; download=2; total=3; expire=4\nvless://{ID}@a.example:443?security=tls&sni=a.example#A"
+        );
+        let meta = body_meta(&list);
+        assert_eq!(meta.title.as_deref(), Some("base64:0JzQvtC5IFZQTg=="));
+        assert_eq!(
+            meta.userinfo.as_deref(),
+            Some("upload=1; download=2; total=3; expire=4")
+        );
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&list);
+        assert_eq!(body_meta(&encoded), meta);
+        assert!(links(&list).is_some());
+    }
+}

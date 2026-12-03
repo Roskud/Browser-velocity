@@ -104,9 +104,23 @@ pub fn parse_fingerprint(text: &str) -> Option<[u8; 32]> {
     Some(fingerprint)
 }
 
-/// Fallback `User-Agent`s tried when a panel rejects or serves an HTML landing
-/// page to `Velocity-Browser`.
-const FALLBACK_AGENTS: &[&str] = &["v2rayN/6.45", "Happ/2.0", "clash-verge/v1.7.7"];
+/// `User-Agent`s of VPN clients, tried in turn when the panel did not give
+/// the browser's own request a list of servers (an HTML page for browsers,
+/// an empty answer, a notice, an error status). Panels (Remnawave, Marzban,
+/// 3x-ui, Marzneshin) choose the format of the answer by the client they
+/// recognise in this header; each value is matched by its prefix there.
+/// Happ first: it is the client panels most often require, and the one the
+/// device headers belong to. Then the clients that get plain or base64
+/// links, then those that get Clash YAML and sing-box JSON, which this
+/// browser reads too.
+const FALLBACK_AGENTS: &[&str] = &[
+    "Happ/3.10.2",
+    "v2rayNG/1.10.16",
+    "v2rayN/7.14.4",
+    "Streisand/1.6.5",
+    "clash-verge/v2.3.1",
+    "sing-box/1.12.0",
+];
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SubscriptionMeta {
@@ -163,25 +177,39 @@ fn decode_profile_title(raw: &str) -> Option<String> {
 }
 
 fn parse_meta(head: &str) -> SubscriptionMeta {
-    let mut meta = SubscriptionMeta::default();
+    let mut meta = tester::header(head, "subscription-userinfo")
+        .map(parse_userinfo)
+        .unwrap_or_default();
     if let Some(title) = tester::header(head, "profile-title") {
         meta.title = decode_profile_title(title);
     }
-    if let Some(info) = tester::header(head, "subscription-userinfo") {
-        for part in info.split(';') {
-            let Some((k, v)) = part.trim().split_once('=') else {
-                continue;
-            };
-            let Ok(num) = v.trim().parse::<u64>() else {
-                continue;
-            };
-            match k.trim().to_ascii_lowercase().as_str() {
-                "upload" => meta.upload = Some(num),
-                "download" => meta.download = Some(num),
-                "total" => meta.total = Some(num),
-                "expire" => meta.expire = Some(num),
-                _ => {}
-            }
+    meta
+}
+
+/// Reads `upload=..; download=..; total=..; expire=..` (the
+/// `subscription-userinfo` header, or the same line in the body).
+fn parse_userinfo(info: &str) -> SubscriptionMeta {
+    let mut meta = SubscriptionMeta::default();
+    for part in info.split(';') {
+        let Some((k, v)) = part.trim().split_once('=') else {
+            continue;
+        };
+        // Some panels send fractions ("total=0.0"); whole bytes are meant.
+        let Some(num) = v.trim().parse::<u64>().ok().or_else(|| {
+            v.trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|f| *f >= 0.0)
+                .map(|f| f as u64)
+        }) else {
+            continue;
+        };
+        match k.trim().to_ascii_lowercase().as_str() {
+            "upload" => meta.upload = Some(num),
+            "download" => meta.download = Some(num),
+            "total" => meta.total = Some(num),
+            "expire" => meta.expire = Some(num),
+            _ => {}
         }
     }
     meta
@@ -220,19 +248,6 @@ pub async fn fetch_with_meta(
         .unwrap_or(Err(FetchError::Timeout))
 }
 
-fn looks_like_html_or_empty(text: &str) -> bool {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return true;
-    }
-    let lower: String = trimmed
-        .chars()
-        .take(256)
-        .collect::<String>()
-        .to_ascii_lowercase();
-    lower.starts_with("<!doctype") || lower.starts_with("<html")
-}
-
 async fn fetch_within(
     address: &url::Url,
     route: Option<&Upstream>,
@@ -241,22 +256,61 @@ async fn fetch_within(
     device: Option<&DeviceHeaders>,
 ) -> Result<FetchedSubscription, FetchError> {
     let first = fetch_with_agent(address, route, tls, trusted, device, "Velocity-Browser").await;
-    let should_fallback = match &first {
-        Ok(res) => looks_like_html_or_empty(&res.text),
-        Err(FetchError::Exchange(_) | FetchError::Status(400..=599)) => true,
-        Err(_) => false,
-    };
-    if !should_fallback {
-        return first;
+    if !worth_another_agent(&first, device.is_some()) {
+        return first.map(with_body_meta);
     }
+    let mut last_error = None;
     for agent in FALLBACK_AGENTS {
-        if let Ok(res) = fetch_with_agent(address, route, tls, trusted, device, agent).await {
-            if crate::proxy::keys::looks_like_subscription_payload(&res.text) {
-                return Ok(res);
+        match fetch_with_agent(address, route, tls, trusted, device, agent).await {
+            Ok(res) if crate::proxy::keys::looks_like_subscription_payload(&res.text) => {
+                tracing::debug!(agent, "subscription answered a client agent");
+                return Ok(with_body_meta(res));
             }
+            Ok(_) => {}
+            // The panel said why it gives no keys (the device limit): that
+            // answer is final, and the one to show.
+            Err(err @ FetchError::DeviceLimit(_)) => return Err(err),
+            Err(err) => last_error = Some(err),
         }
     }
-    first
+    // Nothing better: what the browser's own request got, unless that was
+    // a page and a client's request a reason.
+    match (first, last_error) {
+        (Ok(res), Some(err)) if res.text.trim().is_empty() => Err(err),
+        (first, _) => first.map(with_body_meta),
+    }
+}
+
+/// Is an answer to the browser's own request no list of servers, so that
+/// the request is worth making again as a VPN client?
+fn worth_another_agent(first: &Result<FetchedSubscription, FetchError>, device: bool) -> bool {
+    match first {
+        Ok(res) => !crate::proxy::keys::looks_like_subscription_payload(&res.text),
+        Err(FetchError::Exchange(_) | FetchError::Status(400..=599)) => true,
+        // Some panels accept the device only from the clients they know.
+        Err(FetchError::DeviceNotAccepted(_)) => device,
+        Err(_) => false,
+    }
+}
+
+/// Adds what the body says about the subscription (Happ's `#profile-title:`
+/// lines) where the headers did not say it.
+fn with_body_meta(mut res: FetchedSubscription) -> FetchedSubscription {
+    let body = crate::proxy::keys::body_metadata(&res.text);
+    let meta = &mut res.meta;
+    if meta.title.is_none() {
+        meta.title = body.title.as_deref().and_then(decode_profile_title);
+    }
+    if meta.total.is_none() && meta.expire.is_none() && meta.upload.is_none() {
+        if let Some(info) = body.userinfo.as_deref() {
+            let parsed = parse_userinfo(info);
+            meta.upload = parsed.upload;
+            meta.download = parsed.download;
+            meta.total = parsed.total;
+            meta.expire = parsed.expire;
+        }
+    }
+    res
 }
 
 async fn fetch_with_agent(
@@ -410,6 +464,9 @@ fn panel_notice(head: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the test servers answer: a list of one key.
+    const KEYS: &str = "hy2://secret@vpn.example:443#One";
     use crate::proxy::testkit::{HttpOrigin, OriginBehavior};
 
     fn no_roots() -> TlsSettings {
@@ -436,7 +493,7 @@ mod tests {
     #[tokio::test]
     async fn an_untrusted_certificate_is_named_and_then_accepted_only_as_named() {
         let (origin, roots) =
-            HttpOrigin::start_tls(OriginBehavior::text("keys"), "sub.example").await;
+            HttpOrigin::start_tls(OriginBehavior::text(KEYS), "sub.example").await;
         let address = url::Url::parse(&format!("https://localhost:{}/sub", origin.port())).unwrap();
 
         // The system (here: nobody) does not vouch for the certificate.
@@ -460,7 +517,7 @@ mod tests {
         let text = fetch(&address, None, &no_roots(), Some(fingerprint), None)
             .await
             .unwrap();
-        assert_eq!(text, "keys");
+        assert_eq!(text, KEYS);
         assert_eq!(origin.requests().len(), 1);
 
         // Another certificate than the accepted one is still refused.
@@ -486,13 +543,12 @@ mod tests {
 
     #[tokio::test]
     async fn a_trusted_certificate_needs_no_question() {
-        let (origin, roots) =
-            HttpOrigin::start_tls(OriginBehavior::text("keys"), "localhost").await;
+        let (origin, roots) = HttpOrigin::start_tls(OriginBehavior::text(KEYS), "localhost").await;
         let address = url::Url::parse(&format!("https://localhost:{}/sub", origin.port())).unwrap();
         let trusted = TlsSettings::with_roots(roots).unwrap();
         assert_eq!(
             fetch(&address, None, &trusted, None, None).await.unwrap(),
-            "keys"
+            KEYS
         );
     }
 
@@ -530,8 +586,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_device_headers_are_sent_only_when_asked() {
-        let (origin, roots) =
-            HttpOrigin::start_tls(OriginBehavior::text("keys"), "localhost").await;
+        let (origin, roots) = HttpOrigin::start_tls(OriginBehavior::text(KEYS), "localhost").await;
         let address = url::Url::parse(&format!("https://localhost:{}/sub", origin.port())).unwrap();
         let trusted = TlsSettings::with_roots(roots).unwrap();
 
@@ -619,8 +674,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_device_header_with_a_line_break_is_never_sent() {
-        let (origin, roots) =
-            HttpOrigin::start_tls(OriginBehavior::text("keys"), "localhost").await;
+        let (origin, roots) = HttpOrigin::start_tls(OriginBehavior::text(KEYS), "localhost").await;
         let address = url::Url::parse(&format!("https://localhost:{}/sub", origin.port())).unwrap();
         let trusted = TlsSettings::with_roots(roots).unwrap();
         let broken = DeviceHeaders {
@@ -812,5 +866,56 @@ mod tests {
         assert_eq!(meta.download, Some(271795136));
         assert_eq!(meta.total, Some(0));
         assert_eq!(meta.expire, Some(1796473286));
+    }
+
+    #[tokio::test]
+    async fn a_page_for_browsers_is_asked_again_as_a_vpn_client() {
+        // A panel that shows browsers its web page and gives the list only
+        // to the clients it knows, and its title only to those.
+        let (origin, roots) = HttpOrigin::start_tls(
+            OriginBehavior::text("<!doctype html><html><body>Subscription page</body></html>"),
+            "localhost",
+        )
+        .await;
+        origin.answer_agent("Happ/", KEYS);
+        let address = url::Url::parse(&format!("https://localhost:{}/sub", origin.port())).unwrap();
+        let trusted = TlsSettings::with_roots(roots).unwrap();
+        let fetched = fetch_with_meta(&address, None, &trusted, None, None)
+            .await
+            .unwrap();
+        assert_eq!(fetched.text, KEYS);
+        let agents: Vec<String> = origin
+            .requests()
+            .iter()
+            .map(|r| r.header("user-agent").unwrap_or("").to_string())
+            .collect();
+        assert_eq!(agents.len(), 2, "{agents:?}");
+        assert!(agents[0].starts_with("Velocity-Browser/"));
+        // A client's agent is sent as it is, without the browser's version.
+        assert_eq!(agents[1], FALLBACK_AGENTS[0]);
+    }
+
+    #[tokio::test]
+    async fn a_notice_for_unknown_clients_is_asked_again_and_titles_come_from_the_body() {
+        let (origin, roots) =
+            HttpOrigin::start_tls(OriginBehavior::text("Unsupported client"), "localhost").await;
+        let list = format!("#profile-title: base64:M0FMVVBBIFZQTg==\n{KEYS}");
+        origin.answer_agent("clash-verge/", &list);
+        let address = url::Url::parse(&format!("https://localhost:{}/sub", origin.port())).unwrap();
+        let trusted = TlsSettings::with_roots(roots).unwrap();
+        let fetched = fetch_with_meta(&address, None, &trusted, None, None)
+            .await
+            .unwrap();
+        assert_eq!(fetched.text, list);
+        assert_eq!(fetched.meta.title.as_deref(), Some("3ALUPA VPN"));
+    }
+
+    #[tokio::test]
+    async fn a_list_on_the_first_request_is_taken_at_once() {
+        let (origin, roots) = HttpOrigin::start_tls(OriginBehavior::text(KEYS), "localhost").await;
+        let address = url::Url::parse(&format!("https://localhost:{}/sub", origin.port())).unwrap();
+        let trusted = TlsSettings::with_roots(roots).unwrap();
+        fetch(&address, None, &trusted, None, None).await.unwrap();
+        assert_eq!(origin.requests().len(), 1);
     }
 }
