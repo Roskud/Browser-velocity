@@ -457,6 +457,8 @@ pub struct SelfTest {
     chrome_height_before: f64,
     /// What the window showed before the engine was made to fail: the
     /// toolbar's view, the active tab, its address and title.
+    /// Progress of the minimize step: 0 asked to minimize, 1 asked to restore.
+    minimize_phase: u8,
     engine_exit: Option<(crate::webview::events::ViewId, TabId, String, String)>,
     finished: bool,
     /// The stand-in upstream proxy of the proxy steps.
@@ -872,6 +874,11 @@ impl SelfTest {
                     run: step_session,
                 },
                 Step {
+                    name: "minimize_and_restore_show_the_views_again",
+                    timeout: second(20),
+                    run: step_minimize,
+                },
+                Step {
                     name: "engine_crash_is_recovered_from",
                     timeout: second(60),
                     run: step_engine_exit,
@@ -885,6 +892,7 @@ impl SelfTest {
             first_tab: None,
             download_dir,
             chrome_height_before: 0.0,
+            minimize_phase: 0,
             engine_exit: None,
             finished: false,
             proxy: None,
@@ -5194,5 +5202,63 @@ fn step_engine_exit(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             ))
         }
         _ => Poll::Pending,
+    }
+}
+
+/// The window goes to the taskbar and comes back. While it is there its
+/// views are hidden (as WebView2 asks of its hosts); when it is back, the
+/// toolbar and the page are shown again and fill the window, instead of
+/// leaving it black.
+fn step_minimize(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    let Some(win) = window(app) else {
+        return Poll::Fail("no window".into());
+    };
+    if first {
+        test.minimize_phase = 0;
+        win.window.set_minimized(true);
+        return Poll::Pending;
+    }
+    if test.minimize_phase == 0 {
+        if !win.is_minimized() {
+            test.progress = Some("waiting for the window to be minimized".into());
+            return Poll::Pending;
+        }
+        #[cfg(windows)]
+        {
+            let hidden = !win.chrome_view().is_shown()
+                && win.active_view().is_some_and(|view| !view.is_shown());
+            if !hidden {
+                return Poll::Fail("views stayed shown while the window was minimized".into());
+            }
+        }
+        test.minimize_phase = 1;
+        win.window.set_minimized(false);
+        return Poll::Pending;
+    }
+    if win.is_minimized() || win.window.is_minimized() {
+        test.progress = Some("waiting for the window to come back".into());
+        return Poll::Pending;
+    }
+    #[cfg(windows)]
+    {
+        use tao::platform::windows::WindowExtWindows;
+        let shown =
+            win.chrome_view().is_shown() && win.active_view().is_some_and(|view| view.is_shown());
+        let parent = windows::Win32::Foundation::HWND(win.window.hwnd() as _);
+        let geometry = win.active_view().and_then(|view| view.geometry(parent));
+        test.progress = Some(format!("shown {shown}, tab view {geometry:?}"));
+        match geometry {
+            Some((rect, client)) if shown && rect.2 > 0 && (rect.2 - client.0).abs() <= 2 => {
+                Poll::Pass(format!(
+                    "hidden while minimized; shown again at {}x{} px",
+                    rect.2, rect.3
+                ))
+            }
+            _ => Poll::Pending,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        Poll::Pass("minimized and restored".into())
     }
 }

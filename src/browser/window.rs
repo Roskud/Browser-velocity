@@ -320,6 +320,9 @@ pub struct BrowserWindow {
     /// A "Save as" dialog of the window is open.
     pub(crate) save_dialog_open: bool,
     pub closing: bool,
+    /// Whether the window was minimized when its size last changed (see
+    /// `recovery::follow_minimized`).
+    minimized: bool,
 }
 
 /// Role of a WebView inside a window.
@@ -504,6 +507,7 @@ impl BrowserWindow {
             save_queue: std::collections::VecDeque::new(),
             save_dialog_open: false,
             closing: false,
+            minimized: false,
         };
 
         match options.tabs {
@@ -609,7 +613,9 @@ impl BrowserWindow {
     pub fn layout(&mut self) {
         let layout = self.layout_now();
         let chrome = layout.chrome();
-        self.chrome.set_visible(chrome.height > 0.0);
+        // Hidden while the window is minimized (`recovery::follow_minimized`).
+        self.chrome
+            .set_visible(chrome.height > 0.0 && !self.minimized);
         self.chrome.set_bounds(chrome);
         // Views of other tabs are placed when they are next shown.
         self.layout_epoch += 1;
