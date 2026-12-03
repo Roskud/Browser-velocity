@@ -39,8 +39,8 @@ pub fn handle(
 /// acceleration setting and whether the engine of the default context runs
 /// with it (it is a start argument of the engine: a change of the setting
 /// holds from the next start), and how often the engine's GPU process
-/// failed in this run.
-fn gpu_state(core: &Core) -> Value {
+/// failed in this run. The self-test reads it too.
+pub fn gpu_state(core: &Core) -> Value {
     let engine_accelerated = core
         .contexts
         .get(crate::tabs::DEFAULT_CONTEXT)

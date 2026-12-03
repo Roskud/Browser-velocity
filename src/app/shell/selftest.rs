@@ -927,6 +927,11 @@ impl SelfTest {
                     run: step_many_tabs,
                 },
                 Step {
+                    name: "graphics_adapters_listed",
+                    timeout: second(10),
+                    run: step_graphics,
+                },
+                Step {
                     name: "extension_installed_and_kept_to_websites",
                     timeout: second(60),
                     run: step_extension,
@@ -5292,6 +5297,58 @@ fn step_idle(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     // and the self-test's own polling can account for.
     if own_used * 10 > wall_ms {
         return Poll::Fail(format!("{detail} - the browser process is busy while idle"));
+    }
+    Poll::Pass(detail)
+}
+
+/// What the Performance page says about the graphics, read on a real
+/// Windows: DXGI lists at least the software renderer on every Windows 10
+/// and 11, so an empty list means the reading is broken. The engine here
+/// runs with the default setting, so with acceleration on.
+fn step_graphics(_test: &mut SelfTest, app: &mut App, _first: bool) -> Poll {
+    let state = crate::performance::commands::gpu_state(&app.core);
+    let adapters = state["adapters"].as_array().cloned().unwrap_or_default();
+    let listed = adapters
+        .iter()
+        .map(|adapter| {
+            let mut words = format!(
+                "{} ({}, {} MB own, {} MB shared",
+                adapter["name"].as_str().unwrap_or("?"),
+                adapter["vendor"].as_str().unwrap_or("?"),
+                adapter["dedicated_memory"].as_u64().unwrap_or(0) >> 20,
+                adapter["shared_memory"].as_u64().unwrap_or(0) >> 20,
+            );
+            if adapter["primary"] == true {
+                words.push_str(", primary");
+            }
+            if adapter["software"] == true {
+                words.push_str(", software");
+            }
+            words.push(')');
+            words
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    let detail = format!(
+        "{} adapter(s): {listed}; acceleration set {}, the running engine accelerated: {}; graphics process failures {}",
+        adapters.len(),
+        state["acceleration"],
+        state["engine_accelerated"],
+        state["failures"],
+    );
+    if adapters.is_empty() {
+        return Poll::Fail(format!("{detail} - DXGI listed no adapter"));
+    }
+    if adapters
+        .iter()
+        .any(|adapter| adapter["name"].as_str().is_none_or(str::is_empty))
+    {
+        return Poll::Fail(format!("{detail} - an adapter has no name"));
+    }
+    if state["acceleration"] != true || state["engine_accelerated"] != true {
+        return Poll::Fail(format!(
+            "{detail} - with the default setting the engine runs with acceleration"
+        ));
     }
     Poll::Pass(detail)
 }
