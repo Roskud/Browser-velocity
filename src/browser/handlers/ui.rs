@@ -412,7 +412,10 @@ fn infobar_action(win: &mut BrowserWindow, core: &mut Core, id: u64, action: &st
     }
     if tag.starts_with("external:") {
         if let Some(answer) = crate::browser::infobars::external_answer(&bar, action, checked) {
-            win.resolve_external_protocol(answer.tab, answer.request, answer.allow);
+            if answer.allow {
+                let app = bar.params["app"].as_str().unwrap_or("").to_string();
+                win.launch_external(core, &answer.url, &app);
+            }
             if let Some((origin, kind)) = answer.remember.filter(|_| !win.private) {
                 core.remember_permission(&origin, &kind, true);
             }

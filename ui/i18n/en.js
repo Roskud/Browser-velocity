@@ -355,6 +355,8 @@ export default {
   "toast.download_failed_unnamed": "Download failed",
   "toast.default_browser_failed": "Could not open Windows Settings",
   "toast.blocked_scheme": "This kind of address can't be opened",
+  "toast.external_no_app": "No app is installed to open «{scheme}:» links",
+  "toast.external_failed": "Couldn't start {app}",
   "toast.tab_crashed": "The page crashed. Reload it to continue.",
   "toast.volume_needs_click": "Click the page once, then the tab gets louder.",
   "toast.volume_cross_origin": "This page's sound comes from another site and cannot be made louder.",

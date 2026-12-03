@@ -72,10 +72,12 @@ fn permission_tag(tab: TabId, request: u64) -> String {
     format!("permission:{tab}:{request}")
 }
 
-/// The tag of the bar that asks about external protocol launch `request` of
-/// the page in `tab`.
-fn external_tag(tab: TabId, request: u64) -> String {
-    format!("external:{tab}:{request}")
+/// The tag of the bar that asks whether the page in `tab` may open the
+/// application of `scheme`. One bar per tab and scheme: a page that tries
+/// again (many sign-in pages do, every second or so) updates the bar's
+/// address instead of stacking another bar.
+fn external_tag(tab: TabId, scheme: &str) -> String {
+    format!("external:{tab}:{scheme}")
 }
 
 /// The tag of the bar that says the page in `tab` was refused a pop-up.
@@ -121,7 +123,8 @@ pub fn permission_answer(bar: &Infobar, action: &str) -> Option<PermissionAnswer
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExternalAnswer {
     pub tab: TabId,
-    pub request: u64,
+    /// The address to hand to the application.
+    pub url: String,
     pub allow: bool,
     /// `(origin, permission_kind)` when the user checked "always allow for
     /// this site" and clicked "open".
@@ -131,14 +134,14 @@ pub struct ExternalAnswer {
 /// Reads what pressing `action` (with `checked` state of the "always allow"
 /// checkbox) on `bar` answers, if `bar` is an external-protocol bar.
 pub fn external_answer(bar: &Infobar, action: &str, checked: bool) -> Option<ExternalAnswer> {
-    let (tab, request) = bar.tag.strip_prefix("external:")?.split_once(':')?;
+    let (tab, _) = bar.tag.strip_prefix("external:")?.split_once(':')?;
     let allow = action == "open";
     let param = |name: &str| bar.params.get(name).and_then(Value::as_str).unwrap_or("");
-    let (origin, scheme) = (param("origin"), param("scheme"));
+    let (origin, scheme, url) = (param("origin"), param("scheme"), param("url"));
     Some(ExternalAnswer {
         tab: tab.parse().ok()?,
-        request: request.parse().ok()?,
-        allow,
+        url: url.to_string(),
+        allow: allow && !url.is_empty(),
         remember: (allow && checked && !origin.is_empty() && !scheme.is_empty())
             .then(|| (origin.to_string(), format!("external:{scheme}"))),
     })
@@ -183,14 +186,15 @@ impl Infobars {
     }
 
     /// Asks whether the page in `tab`, of `origin`, may open an external
-    /// application (`app_name`) for `scheme` (request `request`).
+    /// application (`app_name`) for `scheme` with `url`. Returns whether
+    /// anything shown changed.
     pub fn ask_external(
         &mut self,
         tab: TabId,
-        request: u64,
         origin: &str,
         scheme: &str,
         app_name: &str,
+        url: &str,
     ) -> bool {
         let site = display_site(origin);
         let has_site = !site.is_empty() && !origin.is_empty();
@@ -200,7 +204,7 @@ impl Infobars {
             "scheme": scheme,
             "app": app_name,
             "tab": tab,
-            "request": request,
+            "url": url,
         });
         let actions = vec![
             action("open", "infobar.external_btn_open", true),
@@ -211,9 +215,16 @@ impl Infobars {
         } else {
             "infobar.external_open_unknown"
         };
-        let tag = external_tag(tab, request);
-        let (id, added) = self.add(Some(tab), "info", &tag, text_key, params, actions);
-        if added && has_site {
+        let tag = external_tag(tab, scheme);
+        let (id, added) = self.add(Some(tab), "info", &tag, text_key, params.clone(), actions);
+        if !added {
+            // The page asked again: the latest address is the one to open.
+            if let Some(bar) = self.bars.iter_mut().find(|b| b.id == id) {
+                bar.params = params;
+            }
+            return false;
+        }
+        if has_site {
             if let Some(bar) = self.bars.iter_mut().find(|b| b.id == id) {
                 bar.checkbox = Some(InfobarCheckbox {
                     id: "always".to_string(),
@@ -287,14 +298,15 @@ impl Infobars {
     /// somebody else. Returns the permission requests that were waiting, to
     /// be refused, and whether any bar went.
     pub fn forget_tab(&mut self, tab: TabId) -> (Vec<u64>, bool) {
-        let (permissions, _, changed) = self.forget_tab_all(tab);
-        (permissions, changed)
+        self.forget_tab_keeping(tab, false)
     }
 
-    /// Takes away what the page of `tab` was asking (permissions, external
-    /// protocol launches, and tab-scoped notices). Returns `(permission_reqs,
-    /// external_reqs, changed)`.
-    pub fn forget_tab_all(&mut self, tab: TabId) -> (Vec<u64>, Vec<u64>, bool) {
+    /// Like [`Infobars::forget_tab`], but for a tab that only loaded another
+    /// document: with `keep_external`, a question about opening an
+    /// application stays. Such a question holds nothing in the engine (the
+    /// launch is cancelled there), and a sign-in page often moves on to a
+    /// "you can close this tab" page right after asking.
+    pub fn forget_tab_keeping(&mut self, tab: TabId, keep_external: bool) -> (Vec<u64>, bool) {
         let asking = format!("permission:{tab}:");
         let ext_asking = format!("external:{tab}:");
         let popup = popup_tag(tab);
@@ -304,20 +316,15 @@ impl Infobars {
             .filter_map(|bar| bar.tag.strip_prefix(&asking))
             .filter_map(|request| request.parse().ok())
             .collect();
-        let external = self
-            .bars
-            .iter()
-            .filter_map(|bar| bar.tag.strip_prefix(&ext_asking))
-            .filter_map(|request| request.parse().ok())
-            .collect();
         let before = self.bars.len();
         self.bars.retain(|bar| {
-            bar.tab != Some(tab)
-                && !bar.tag.starts_with(&asking)
-                && !bar.tag.starts_with(&ext_asking)
-                && bar.tag != popup
+            let external = bar.tag.starts_with(&ext_asking);
+            if external {
+                return keep_external;
+            }
+            bar.tab != Some(tab) && !bar.tag.starts_with(&asking) && bar.tag != popup
         });
-        (permissions, external, self.bars.len() != before)
+        (permissions, self.bars.len() != before)
     }
 
     pub fn iter(&self) -> std::slice::Iter<'_, Infobar> {
@@ -496,10 +503,10 @@ mod tests {
         let mut bars = Infobars::default();
         assert!(bars.ask_external(
             2,
-            17,
             "https://accounts.example",
             "antigravity",
-            "Antigravity"
+            "Antigravity",
+            "antigravity://auth?code=1"
         ));
         let bar = bars.iter().next().unwrap().clone();
         assert_eq!(bar.text_key, "infobar.external_open");
@@ -512,40 +519,45 @@ mod tests {
             external_answer(&bar, "open", false),
             Some(ExternalAnswer {
                 tab: 2,
-                request: 17,
+                url: "antigravity://auth?code=1".into(),
                 allow: true,
                 remember: None,
             })
         );
         // Clicking Open with checkbox checked remembers external:<scheme>.
         assert_eq!(
-            external_answer(&bar, "open", true),
-            Some(ExternalAnswer {
-                tab: 2,
-                request: 17,
-                allow: true,
-                remember: Some((
-                    "https://accounts.example".into(),
-                    "external:antigravity".into()
-                )),
-            })
+            external_answer(&bar, "open", true).unwrap().remember,
+            Some((
+                "https://accounts.example".into(),
+                "external:antigravity".into()
+            ))
         );
         // Clicking Cancel or dismissing refuses and never remembers.
-        assert_eq!(
-            external_answer(&bar, "cancel", true),
-            Some(ExternalAnswer {
-                tab: 2,
-                request: 17,
-                allow: false,
-                remember: None,
-            })
-        );
-        // Closing/navigating away withdraws pending external requests too.
-        assert_eq!(bars.forget_tab_all(2), (vec![], vec![17], true));
-        assert_eq!(bars.forget_tab_all(2), (vec![], vec![], false));
+        let cancel = external_answer(&bar, "cancel", true).unwrap();
+        assert!(!cancel.allow);
+        assert_eq!(cancel.remember, None);
+
+        // The page asks again: one bar, with the newest address.
+        assert!(!bars.ask_external(
+            2,
+            "https://accounts.example",
+            "antigravity",
+            "Antigravity",
+            "antigravity://auth?code=2"
+        ));
+        assert_eq!(bars.len(), 1);
+        let bar = bars.iter().next().unwrap();
+        assert_eq!(bar.params["url"], "antigravity://auth?code=2");
+
+        // Another document in the tab keeps the question; closing the tab
+        // takes it away.
+        assert_eq!(bars.forget_tab_keeping(2, true), (vec![], false));
+        assert_eq!(bars.len(), 1);
+        assert_eq!(bars.forget_tab(2), (vec![], true));
+        assert_eq!(bars.len(), 0);
 
         // Missing origin omits the checkbox and uses unknown-site copy.
-        assert!(bars.ask_external(3, 18, "", "opengate", "OpenGate"));
+        assert!(bars.ask_external(3, "", "opengate", "OpenGate", "opengate://key"));
         let unknown = bars.iter().next().unwrap();
         assert_eq!(unknown.text_key, "infobar.external_open_unknown");
         assert!(unknown.checkbox.is_none());

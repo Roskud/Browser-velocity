@@ -1088,7 +1088,13 @@ impl ContentShared {
             // launch policy (and the engine's own confirmation) applies -
             // provided the policy could be attached. On a runtime too old
             // for that, such links go nowhere.
-            NavDecision::External => cfg!(windows) && self.external_policy.get(),
+            NavDecision::External => {
+                // The navigation ends as "aborted" whatever becomes of the
+                // launch; the browser is told first, so that it keeps the
+                // tab's page instead of showing an error for it.
+                sink.send(ViewEvent::ExternalStarting { url: target });
+                cfg!(windows) && self.external_policy.get()
+            }
             NavDecision::Deny(_) => {
                 self.denied_navigations
                     .set(self.denied_navigations.get() + 1);
@@ -1800,14 +1806,6 @@ impl ContentView {
     pub fn resolve_permission(&self, request: u64, allow: Option<bool>) {
         #[cfg(windows)]
         self.win.resolve_permission(request, allow);
-        #[cfg(not(windows))]
-        let _ = (request, allow);
-    }
-
-    /// Answers a pending external-protocol launch request.
-    pub fn resolve_external_protocol(&self, request: u64, allow: bool) {
-        #[cfg(windows)]
-        self.win.resolve_external_protocol(request, allow);
         #[cfg(not(windows))]
         let _ = (request, allow);
     }

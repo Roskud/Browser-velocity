@@ -190,12 +190,14 @@ impl BrowserWindow {
                 // A new document: the previous page's bridge token is void,
                 // and so is whatever it was asking the user.
                 self.forget_page_token(id);
-                self.forget_tab_requests(id);
+                self.forget_page_requests(id);
                 // And an error page the previous document was to make room
                 // for can no longer arrive.
                 let meta = self.nav.entry(id).or_default();
                 meta.error_page_due = false;
                 meta.restart_after_error_page = None;
+                // A document came: no hand-off to an application is pending.
+                meta.external_nav = None;
                 meta.translated = false;
                 meta.media_capture = false;
                 meta.translate_busy = false;
@@ -311,20 +313,41 @@ impl BrowserWindow {
                     }
                     return;
                 }
-                let is_external_handoff = matches!(
-                    error_status,
-                    web_error_status::CONNECTION_ABORTED
-                        | web_error_status::OPERATION_CANCELED
-                        | web_error_status::REDIRECT_FAILED
-                ) && ((!crate::navigation::is_web_url(&url)
-                    && !internal::is_internal_platform_url(core.flavor, &url))
-                    || self
-                        .nav
-                        .get(&id)
-                        .and_then(|meta| meta.external_uri_at)
-                        .is_some_and(|at| at.elapsed() < Duration::from_secs(5)));
+                // A navigation to an application's protocol never brings a
+                // document: the engine reports it as aborted (or, for a
+                // scheme no application claims, as failed some other way).
+                // The tab keeps its page; there is nothing to report as a
+                // broken connection.
+                let external_nav = self
+                    .nav
+                    .get_mut(&id)
+                    .and_then(|meta| meta.external_nav.take());
+                let recent_launch = self
+                    .nav
+                    .get(&id)
+                    .and_then(|meta| meta.external_uri_at)
+                    .is_some_and(|at| at.elapsed() < Duration::from_secs(5));
+                let is_external_handoff = external_nav.is_some()
+                    || (matches!(
+                        error_status,
+                        web_error_status::CONNECTION_ABORTED
+                            | web_error_status::OPERATION_CANCELED
+                            | web_error_status::REDIRECT_FAILED
+                    ) && ((!crate::navigation::is_web_url(&url)
+                        && !internal::is_internal_platform_url(core.flavor, &url))
+                        || recent_launch));
                 if is_external_handoff {
                     self.settle_aborted_external_navigation(core, id);
+                    if let Some((scheme, false)) = external_nav {
+                        // No application answered for the scheme.
+                        if is_active && !scheme.is_empty() {
+                            self.toast(
+                                "warn",
+                                "toast.external_no_app",
+                                json!({ "scheme": scheme }),
+                            );
+                        }
+                    }
                     return;
                 }
                 if error_status == web_error_status::CONNECTION_ABORTED
@@ -548,14 +571,24 @@ impl BrowserWindow {
                 kind,
                 user_initiated,
             } => self.on_permission_request(core, id, request, origin, kind, user_initiated),
+            ViewEvent::ExternalStarting { url } => {
+                let scheme = url
+                    .split(':')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                let meta = self.nav.entry(id).or_default();
+                meta.external_uri_at = Some(Instant::now());
+                meta.external_nav = Some((scheme, false));
+            }
             ViewEvent::ExternalProtocol {
-                request,
                 url,
                 origin,
                 scheme,
                 app_name,
                 ..
-            } => self.on_external_protocol(core, id, request, &url, &origin, &scheme, &app_name),
+            } => self.on_external_protocol(core, id, &url, &origin, &scheme, &app_name),
             ViewEvent::ContextMenu {
                 request,
                 x,
@@ -602,7 +635,12 @@ impl BrowserWindow {
                 }
             }
             ViewEvent::ExternalBlocked { .. } => {
-                self.nav.entry(id).or_default().external_uri_at = Some(Instant::now());
+                let meta = self.nav.entry(id).or_default();
+                meta.external_uri_at = Some(Instant::now());
+                // Answered: the policy's toast says why nothing opened.
+                if let Some((_, seen)) = meta.external_nav.as_mut() {
+                    *seen = true;
+                }
                 if is_active {
                     self.toast("warn", "toast.blocked_scheme", json!({}));
                 }
@@ -1225,21 +1263,24 @@ impl BrowserWindow {
     }
 
     /// Handles a request from a tab to launch an external application via a
-    /// custom URI scheme.
-    #[allow(clippy::too_many_arguments)]
+    /// custom URI scheme. The engine's launch is already cancelled: the
+    /// application is started here, once the user agrees (or has agreed for
+    /// the site before).
     fn on_external_protocol(
         &mut self,
         core: &mut Core,
         id: TabId,
-        request: u64,
-        _url: &str,
+        url: &str,
         origin: &str,
         scheme: &str,
         app_name: &str,
     ) {
-        self.nav.entry(id).or_default().external_uri_at = Some(Instant::now());
-        if scheme.is_empty() {
-            self.resolve_external_protocol(id, request, false);
+        let meta = self.nav.entry(id).or_default();
+        meta.external_uri_at = Some(Instant::now());
+        if let Some((_, seen)) = meta.external_nav.as_mut() {
+            *seen = true;
+        }
+        if scheme.is_empty() || url.is_empty() {
             return;
         }
         let site = navigation::origin_of(origin).unwrap_or_default();
@@ -1248,23 +1289,38 @@ impl BrowserWindow {
             if effective_stored_permission(core.permission_for(&site, &kind), self.private)
                 == Some(true)
             {
-                self.resolve_external_protocol(id, request, true);
+                self.launch_external(core, url, app_name);
                 return;
             }
         }
-        if self
-            .infobars
-            .ask_external(id, request, &site, scheme, app_name)
-        {
+        if self.infobars.ask_external(id, &site, scheme, app_name, url) {
             self.mark_dirty();
         }
     }
 
-    /// Answers a pending external-protocol launch request of a tab.
-    pub fn resolve_external_protocol(&mut self, id: TabId, request: u64, allow: bool) {
-        if let Some(view) = self.view(id) {
-            view.resolve_external_protocol(request, allow);
+    /// Hands `url` to the application registered for its scheme, through the
+    /// shell (as Edge does after its own dialog). A failure is told in a
+    /// toast of this window.
+    pub fn launch_external(&mut self, core: &mut Core, url: &str, app_name: &str) {
+        if crate::security::url_policy::decide_external(url, true)
+            != crate::security::url_policy::ExternalDecision::Prompt
+        {
+            return;
         }
+        let events = core.events.clone();
+        let window = self.window.id();
+        let app = app_name.to_string();
+        crate::app::shell::platform::launch_protocol(url, move |result| {
+            if let Err(err) = result {
+                tracing::warn!(%err, "external application did not start");
+                let _ =
+                    events.send_event(crate::app::shell::UserEvent::Task(Box::new(move |shell| {
+                        if let Some(win) = shell.windows.get_mut(&window) {
+                            win.toast("danger", "toast.external_failed", json!({ "app": app }));
+                        }
+                    })));
+            }
+        });
     }
 
     // --------------------------------------------------------------- overlay --

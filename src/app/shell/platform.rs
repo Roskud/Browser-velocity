@@ -56,6 +56,15 @@ pub fn open_external_url(url: &str) -> io::Result<()> {
     wait_for_shell(move || open_url_now(&url), EXTERNAL_OPEN_LIMIT)
 }
 
+/// Starts the application registered for the scheme of `url` (`tg:`,
+/// `opengate:` ...), on the shell's own thread, and tells `done` whether the
+/// system did. Only called after the user agreed (or agreed for the site
+/// before) and the external-protocol policy let the address through.
+pub fn launch_protocol(url: &str, done: impl FnOnce(io::Result<()>) + Send + 'static) {
+    let url = url.to_string();
+    on_shell_thread(move || open_url_now(&url), done);
+}
+
 /// Registers this copy of the browser as one Windows can make the default
 /// (see `app::default_browser`), then opens the page of Windows Settings
 /// where the user does that - an application cannot do it itself. Tells
