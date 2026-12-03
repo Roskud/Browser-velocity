@@ -143,6 +143,8 @@ const navTable = h(
   navBody
 );
 const navNone = h("p.section-note", { text: t("perf.nav.none") });
+// The memory of the system, and whether the browser takes it for short.
+const memoryNote = h("p.section-note.perf-memory", { hidden: true, attrs: { role: "status" } });
 let navShown = "";
 
 function build() {
@@ -173,6 +175,7 @@ function build() {
     section(
       t("perf.tabs.title"),
       h("p.section-note", { text: t("perf.tabs.note") }),
+      memoryNote,
       h(
         "table.table.perf-tabs",
         h("thead", h("tr", h("th", { text: t("perf.col.tab") }), h("th.state", { text: t("perf.col.state") }), h("th.action"))),
@@ -247,6 +250,20 @@ function updateGraphics(gpu, engine) {
   );
 }
 
+/** The line about the memory of the system, and what a shortage of it does. */
+function updateMemory(memory) {
+  memoryNote.hidden = !memory;
+  if (!memory) return;
+  const mb = 1024 * 1024;
+  const text = t("perf.system_memory", {
+    available: formatBytes(memory.available_mb * mb),
+    total: formatBytes(memory.total_mb * mb),
+  });
+  const shown = memory.short ? `${text} ${t("perf.system_memory.short")}` : text;
+  if (memoryNote.textContent !== shown) memoryNote.textContent = shown;
+  memoryNote.classList.toggle("is-short", !!memory.short);
+}
+
 function update(snapshot, tabs) {
   const engine = snapshot.engine_processes || [];
   updateGraphics(snapshot.gpu, engine);
@@ -262,6 +279,7 @@ function update(snapshot, tabs) {
   );
   tiles.engine.set(engine.length ? formatBytes(engineMemory) : "–", tn("perf.processes", engine.length));
   tiles.tabs.set(String(tabs.tabs.length), t("perf.tabs.detail", { live, asleep, unloaded }));
+  updateMemory(snapshot.system_memory);
 
   // Start-up milestones, on one scale: the latest is the whole bar.
   const startup = snapshot.startup || [];
@@ -371,7 +389,13 @@ function update(snapshot, tabs) {
     formatNumber(counted.tab_switches || 0),
     counted.tab_switches ? t("perf.webviews.avg", { avg: formatMs(counted.tab_switch_avg_ms), max: formatMs(counted.tab_switch_max_ms) }) : ""
   );
-  counters.slept.set(formatNumber(counted.tabs_slept || 0), t("perf.discarded", { n: counted.tabs_discarded || 0 }));
+  const forMemory = counted.tabs_unloaded_for_memory || 0;
+  counters.slept.set(
+    formatNumber(counted.tabs_slept || 0),
+    forMemory
+      ? t("perf.discarded_memory", { n: counted.tabs_discarded || 0, m: forMemory })
+      : t("perf.discarded", { n: counted.tabs_discarded || 0 })
+  );
   counters.blocked.set(formatNumber(counted.blocked_requests || 0));
   counters.db.set(formatNumber(snapshot.database.jobs), t("perf.db.detail", { max: formatMs(snapshot.database.max_micros / 1000) }));
 }

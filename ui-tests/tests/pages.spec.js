@@ -815,6 +815,28 @@ test("performance: shows measurements and can unload a tab", async ({ page }) =>
   expect(errors).toEqual([]);
 });
 
+test("performance: the memory of the system, and what a shortage of it did", async ({ page }) => {
+  const snapshot = JSON.parse(JSON.stringify(defaults["perf.snapshot"]));
+  const errors = await open(page, "performance", { "perf.snapshot": snapshot });
+  const note = page.locator(".perf-memory");
+  await expect(note).toHaveText("System memory: 7.14\u00a0GB free of 15.9\u00a0GB.");
+  await expect(note).not.toHaveClass(/is-short/);
+  await expect(page.locator(".tile", { hasText: "Tabs paused" })).toContainText("1 unloaded");
+  // Short of memory: said so, in the warning colour, and the counter tells
+  // how many tabs went for it.
+  snapshot.system_memory = { total_mb: 8192, available_mb: 300, short: true };
+  snapshot.counters = { ...snapshot.counters, tabs_discarded: 3, tabs_unloaded_for_memory: 2 };
+  await page.evaluate((value) => (window.__mock.fixtures["perf.snapshot"] = value), snapshot);
+  await expect(note).toContainText("System memory: 300\u00a0MB free of 8\u00a0GB. Memory is short:", { timeout: 6000 });
+  await expect(note).toHaveClass(/is-short/);
+  await expect(page.locator(".tile", { hasText: "Tabs paused" })).toContainText("3 unloaded, 2 of them for lack of memory");
+  // A host that cannot read it shows no line.
+  snapshot.system_memory = null;
+  await page.evaluate((value) => (window.__mock.fixtures["perf.snapshot"] = value), snapshot);
+  await expect(note).toBeHidden({ timeout: 6000 });
+  expect(errors).toEqual([]);
+});
+
 test("performance: Russian units, and a long address does not widen the page", async ({ page }) => {
   await page.setViewportSize({ width: 900, height: 700 });
   const tabs = JSON.parse(JSON.stringify(defaults["tabs.list"]));

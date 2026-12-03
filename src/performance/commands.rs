@@ -27,11 +27,25 @@ pub fn handle(
             "tabs": win.strip.len(),
             "views": win.views().count(),
             "gpu": gpu_state(core),
+            "system_memory": system_memory(core),
         }))),
         _ => Some(Err(CmdError::new(
             "unknown_command",
             format!("no handler for '{command}'"),
         ))),
+    }
+}
+
+/// The memory of the system, and whether the browser takes it for short:
+/// then background tabs are put to sleep and unloaded (`App::relieve_memory`).
+fn system_memory(core: &Core) -> Value {
+    match core.system_memory() {
+        Some(memory) => json!({
+            "total_mb": memory.total_mb,
+            "available_mb": memory.available_mb,
+            "short": super::memory::is_short(memory),
+        }),
+        None => Value::Null,
     }
 }
 

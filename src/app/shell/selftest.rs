@@ -23,6 +23,7 @@ use std::{
 use serde_json::{json, Value};
 
 use super::App;
+use crate::performance::memory::SystemMemory;
 use crate::{
     browser::{window::BrowserWindow, Command},
     tabs::{
@@ -540,6 +541,8 @@ pub struct SelfTest {
     typed_tabs: Option<(TabId, TabId)>,
     /// The measurement of `step_many_tabs`, while it runs.
     many: Option<ManyTabs>,
+    /// Progress of `step_memory_short`.
+    memory_short: Option<MemoryShortCheck>,
     /// Where the engine writes its record of its network activity for the
     /// network contexts created during the test (see `webview::net_log`).
     net_log_dir: PathBuf,
@@ -1036,6 +1039,11 @@ impl SelfTest {
                     run: step_many_tabs,
                 },
                 Step {
+                    name: "short_of_memory_tabs_are_unloaded_oldest_first",
+                    timeout: second(40),
+                    run: step_memory_short,
+                },
+                Step {
                     name: "graphics_adapters_listed",
                     timeout: second(10),
                     run: step_graphics,
@@ -1091,6 +1099,7 @@ impl SelfTest {
             prepared_phase: 0,
             typed_tabs: None,
             many: None,
+            memory_short: None,
             net_log_dir,
             names: None,
             webrtc: None,
@@ -1210,9 +1219,15 @@ impl SelfTest {
         tracing::info!(step = name, status, detail = %detail, "self-test step");
         if status == "fail" {
             // Whatever the step left behind must not fail the next ones: a
-            // popup on screen, a proxy mode that holds tabs back, or a
-            // private window (the steps that use one look for theirs among
-            // the windows that are private).
+            // popup on screen, a proxy mode that holds tabs back, a private
+            // window (the steps that use one look for theirs among the
+            // windows that are private), a stand-in for the system's memory
+            // that is short of it, or the browser's own look at the memory
+            // held back.
+            app.core.memory_stand_in = None;
+            app.next_memory_check = app
+                .next_memory_check
+                .min(Instant::now() + super::MEMORY_CHECK_INTERVAL);
             let core = &mut app.core;
             let direct = core.settings.proxy_mode == crate::proxy::config::ProxyMode::Direct;
             for (id, win) in app.windows.iter_mut() {
@@ -5906,6 +5921,280 @@ fn step_graphics(_test: &mut SelfTest, app: &mut App, _first: bool) -> Poll {
         ));
     }
     Poll::Pass(detail)
+}
+
+/// A system short of memory, and one that is not: what the step about it
+/// has the browser take instead of the real reading (a machine of CI must
+/// not be made short of memory for real).
+const MEMORY_SHORT: SystemMemory = SystemMemory {
+    total_mb: 8192,
+    available_mb: 300,
+    commit_limit_mb: 12288,
+    commit_available_mb: 4096,
+};
+const MEMORY_PLENTY: SystemMemory = SystemMemory {
+    total_mb: 8192,
+    available_mb: 4096,
+    commit_limit_mb: 12288,
+    commit_available_mb: 4096,
+};
+
+/// Where `step_memory_short` is.
+struct MemoryShortCheck {
+    phase: u8,
+    /// The page being written in (left 30 minutes ago), two plain pages
+    /// (left 20 and 10 minutes ago) and a page left a moment ago.
+    draft: TabId,
+    older: TabId,
+    old: TabId,
+    recent: TabId,
+    /// The counters before (suspended, refused, unloaded for memory).
+    before: (u64, u64, u64),
+    /// The tabs in the order they were unloaded.
+    unloaded: Vec<TabId>,
+    passes: u32,
+}
+
+/// While the system is short of memory, background tabs left a while ago
+/// are put to sleep, and then unloaded one at a time, the one left the
+/// longest ago first - on the real engine, with the browser's own pass
+/// (`App::relieve_memory`) and the system's memory taken from a stand-in.
+/// The page being written in sleeps but is not unloaded, the tab left a
+/// moment ago is not touched, and once there is memory again nothing more
+/// happens. The step makes the passes itself, one each poll (the browser's
+/// own look at the memory is held back meanwhile), and moves the time the
+/// pages went to sleep back by `PRESSURE_SLEEP_MS` once the engine has
+/// suspended them, instead of waiting for it.
+fn step_memory_short(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    const TITLES: [&str; 4] = [
+        "Velocity Draft Page",
+        "Velocity Many 1",
+        "Velocity Many 2",
+        "Velocity Idle Page",
+    ];
+    // Held back for the step, given back when it ends.
+    app.next_memory_check = Instant::now() + Duration::from_secs(3600);
+    if first {
+        if app.core.settings.tab_discard_minutes == 0 {
+            app.next_memory_check = Instant::now() + super::MEMORY_CHECK_INTERVAL;
+            return Poll::Skip("unloading tabs is turned off in the settings".into());
+        }
+        let core = &mut app.core;
+        let Some(win) = app.windows.values_mut().next() else {
+            return Poll::Fail("no window".into());
+        };
+        let mut open = |path: &str| {
+            win.open_tab(
+                core,
+                &test.server.url(path),
+                InsertAt::End,
+                false,
+                None,
+                DEFAULT_CONTEXT,
+            )
+        };
+        test.memory_short = Some(MemoryShortCheck {
+            phase: 0,
+            draft: open("/draft-page"),
+            older: open("/many-1"),
+            old: open("/many-2"),
+            recent: open("/idle-page"),
+            before: (0, 0, 0),
+            unloaded: Vec::new(),
+            passes: 0,
+        });
+        return Poll::Pending;
+    }
+    let Some(check) = test.memory_short.as_mut() else {
+        return Poll::Fail("the tabs were not opened".into());
+    };
+    let tabs = [check.draft, check.older, check.old, check.recent];
+    let state = |app: &App, id: TabId| {
+        app.windows
+            .values()
+            .next()
+            .and_then(|win| win.strip.get(id))
+            .map(|tab| (tab.state, tab.input_check))
+    };
+    let now = crate::storage::now_ms();
+    let minute = 60_000;
+    // The tab left a moment ago stays that, however long the step takes.
+    if let Some(tab) = app
+        .windows
+        .values_mut()
+        .next()
+        .and_then(|win| win.strip.get_mut(check.recent))
+    {
+        tab.last_active_ms = now - 30_000;
+    }
+    let ended = |app: &mut App, test_tabs: &[TabId]| {
+        app.core.memory_stand_in = None;
+        app.next_memory_check = Instant::now() + super::MEMORY_CHECK_INTERVAL;
+        let core = &mut app.core;
+        if let Some(win) = app.windows.values_mut().next() {
+            win.close_tabs(core, test_tabs);
+        }
+    };
+    match check.phase {
+        // Every page is there; then they are made old and memory short.
+        0 => {
+            let Some(win) = app.windows.values_mut().next() else {
+                return Poll::Fail("no window".into());
+            };
+            let loaded = tabs.iter().zip(TITLES).all(|(id, title)| {
+                win.strip.get(*id).is_some_and(|tab| {
+                    !tab.loading && tab.state == TabState::Live && tab.title == title
+                })
+            });
+            if !loaded {
+                test.progress = Some("the pages are loading".into());
+                return Poll::Pending;
+            }
+            for (id, left) in [
+                (check.draft, 30 * minute),
+                (check.older, 20 * minute),
+                (check.old, 10 * minute),
+            ] {
+                if let Some(tab) = win.strip.get_mut(id) {
+                    tab.last_active_ms = now - left;
+                }
+            }
+            let counters = app.core.metrics.counters();
+            check.before = (
+                counters.tabs_slept,
+                counters.tabs_sleep_refused,
+                counters.tabs_unloaded_for_memory,
+            );
+            app.core.memory_stand_in = Some(MEMORY_SHORT);
+            check.phase = 1;
+            Poll::Pending
+        }
+        // Passes until the three old pages are asleep: each is asked about
+        // typed input first, then put to sleep, and the engine answers.
+        1 => {
+            check.passes += 1;
+            if !app.relieve_memory() {
+                ended(app, &tabs);
+                return Poll::Fail("the stand-in short of memory was not taken as such".into());
+            }
+            let counters = app.core.metrics.counters();
+            let suspended = counters.tabs_slept - check.before.0;
+            let refused = counters.tabs_sleep_refused - check.before.1;
+            let states: Vec<_> = tabs.iter().map(|id| state(app, *id)).collect();
+            test.progress = Some(format!(
+                "pass {}: {states:?}; suspended {suspended}, refused {refused}",
+                check.passes
+            ));
+            if refused > 0 {
+                ended(app, &tabs);
+                return Poll::Fail(format!(
+                    "the engine refused to suspend {refused} page(s): {states:?}"
+                ));
+            }
+            if counters.tabs_unloaded_for_memory > check.before.2 {
+                ended(app, &tabs);
+                return Poll::Fail(format!(
+                    "a tab was unloaded before it had slept: {states:?}"
+                ));
+            }
+            let asleep = [check.draft, check.older, check.old]
+                .iter()
+                .all(|id| state(app, *id).is_some_and(|(state, _)| state == TabState::Sleeping));
+            if !asleep || suspended < 3 {
+                return Poll::Pending;
+            }
+            // Asleep long enough, as far as the pass can tell.
+            if let Some(win) = app.windows.values_mut().next() {
+                for id in [check.draft, check.older, check.old] {
+                    if let Some(tab) = win.strip.get_mut(id) {
+                        tab.sleep_asked_ms -= lifecycle::PRESSURE_SLEEP_MS;
+                    }
+                }
+            }
+            check.phase = 2;
+            Poll::Pending
+        }
+        // Passes until both plain pages are unloaded: one each pass, the
+        // one left the longest ago first.
+        2 => {
+            check.passes += 1;
+            app.relieve_memory();
+            let fresh: Vec<TabId> = tabs
+                .iter()
+                .copied()
+                .filter(|id| {
+                    state(app, *id).is_some_and(|(state, _)| state == TabState::Unloaded)
+                        && !check.unloaded.contains(id)
+                })
+                .collect();
+            if fresh.len() > 1 {
+                ended(app, &tabs);
+                return Poll::Fail(format!("one pass unloaded {} tabs", fresh.len()));
+            }
+            check.unloaded.extend(fresh);
+            let states: Vec<_> = tabs.iter().map(|id| state(app, *id)).collect();
+            test.progress = Some(format!(
+                "pass {}: unloaded {:?}; {states:?}",
+                check.passes, check.unloaded
+            ));
+            if check.unloaded.len() < 2 {
+                return Poll::Pending;
+            }
+            // Nothing else goes however long memory stays short, and nothing
+            // at all once there is memory again.
+            app.relieve_memory();
+            let short_again = app.relieve_memory();
+            app.core.memory_stand_in = Some(MEMORY_PLENTY);
+            let plenty = !app.relieve_memory() && !app.core.memory_short;
+            let counters = app.core.metrics.counters();
+            let unloaded_for_memory = counters.tabs_unloaded_for_memory - check.before.2;
+            let states: Vec<_> = tabs.iter().map(|id| state(app, *id)).collect();
+            let order = check.unloaded.clone();
+            let expected = vec![check.older, check.old];
+            let draft = state(app, check.draft);
+            let recent = state(app, check.recent);
+            let passes = check.passes;
+            test.memory_short = None;
+            if let Some(id) = test.first_tab {
+                let core = &mut app.core;
+                if let Some(win) = app.windows.values_mut().next() {
+                    win.activate_tab(core, id);
+                }
+            }
+            ended(app, &tabs);
+            let detail = format!(
+                "short of memory (a stand-in reading: {} MB available of {}): the pages left \
+                 20 and 10 minutes ago were asked about typed input, slept (the engine \
+                 suspended 3 of 3) and were unloaded {:?} in {passes} passes, one per pass; \
+                 the page being written in ended {draft:?}, the page left 30 seconds ago \
+                 {recent:?}; with memory again the pass {} ({unloaded_for_memory} counted)",
+                MEMORY_SHORT.available_mb,
+                MEMORY_SHORT.total_mb,
+                order,
+                if plenty { "did nothing" } else { "still acted" },
+            );
+            if order != expected {
+                return Poll::Fail(format!(
+                    "{detail} - expected the page left 20 minutes ago first ({expected:?})"
+                ));
+            }
+            if draft.map(|(state, _)| state) != Some(TabState::Sleeping) {
+                return Poll::Fail(format!(
+                    "{detail} - the page being written in must sleep and stay loaded"
+                ));
+            }
+            if recent != Some((TabState::Live, InputCheck::Unchecked)) {
+                return Poll::Fail(format!(
+                    "{detail} - the tab left a moment ago must not be touched"
+                ));
+            }
+            if !short_again || !plenty || unloaded_for_memory != 2 {
+                return Poll::Fail(format!("{detail} - states {states:?}"));
+            }
+            Poll::Pass(detail)
+        }
+        _ => Poll::Fail("lost track of the step".into()),
+    }
 }
 
 /// The error report as the Settings page would show it, made on a real

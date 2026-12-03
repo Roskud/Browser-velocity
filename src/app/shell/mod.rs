@@ -43,7 +43,7 @@ use crate::{
     tabs::{
         lifecycle::{self, LifecycleAction, LifecyclePolicy, TabActivity},
         session::{self, Session},
-        InsertAt, TabState, DEFAULT_CONTEXT,
+        InsertAt, Tab, TabId, TabState, DEFAULT_CONTEXT,
     },
     ui::ipc::{reply_script, CmdResult},
     webview::events::{ViewEvent, ViewId},
@@ -79,6 +79,10 @@ pub enum UserEvent {
 const SESSION_SAVE_DELAY: Duration = Duration::from_millis(1500);
 /// How often background tabs are checked against the sleep/discard policy.
 const HOUSEKEEPING_INTERVAL: Duration = Duration::from_secs(30);
+/// How often the memory of the system is looked at, and again while it is
+/// short (one tab is unloaded each time: see `App::relieve_memory`).
+const MEMORY_CHECK_INTERVAL: Duration = Duration::from_secs(10);
+const MEMORY_SHORT_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 /// How often a translated page is asked for text added since (a chat's new
 /// messages, more of an endless list): only while one is shown.
 const TRANSLATE_FOLLOW_GAP: Duration = Duration::from_secs(2);
@@ -115,6 +119,8 @@ pub struct App {
     exit_code: Option<i32>,
     session_save_due: Option<Instant>,
     next_housekeeping: Instant,
+    /// When to look at the memory of the system again.
+    next_memory_check: Instant,
     /// When to look again for VPN subscriptions that are due an update.
     next_subscription_check: Instant,
     warmup_due: Option<Instant>,
@@ -156,6 +162,7 @@ impl App {
             exit_code: None,
             session_save_due: None,
             next_housekeeping: Instant::now() + HOUSEKEEPING_INTERVAL,
+            next_memory_check: Instant::now() + MEMORY_CHECK_INTERVAL,
             next_subscription_check: Instant::now() + subscriptions::CHECK_EVERY,
             warmup_due: Some(Instant::now() + WARMUP_DELAY),
             spare_due: Some(Instant::now() + SPARE_VIEW_STARTUP_DELAY),
@@ -1430,36 +1437,44 @@ impl App {
         }
     }
 
-    /// Applies the sleep/discard policy to background tabs.
-    fn housekeeping(&mut self) {
-        let policy = LifecyclePolicy {
+    fn lifecycle_policy(&self) -> LifecyclePolicy {
+        LifecyclePolicy {
             sleep_minutes: self.core.settings.tab_sleep_minutes,
             discard_minutes: self.core.settings.tab_discard_minutes,
-        };
+        }
+    }
+
+    /// What the lifecycle policy is to know of a tab of `win` beyond the
+    /// tab itself.
+    fn tab_activity(win: &BrowserWindow, tab: &Tab) -> TabActivity {
+        TabActivity {
+            is_active: win.strip.active_id() == Some(tab.id),
+            has_active_download: win
+                .view(tab.id)
+                .map(|v| v.has_active_downloads())
+                .unwrap_or(false),
+            // The page asked for the camera or the microphone (the engine
+            // reports no capture as such).
+            is_capturing: win.nav.get(&tab.id).is_some_and(|meta| meta.media_capture),
+        }
+    }
+
+    /// Applies the sleep/discard policy to background tabs.
+    fn housekeeping(&mut self) {
+        let policy = self.lifecycle_policy();
         let now = now_ms();
         let ids: Vec<WindowId> = self.windows.keys().copied().collect();
         for window_id in ids {
             let Some(win) = self.windows.get_mut(&window_id) else {
                 continue;
             };
-            let active = win.strip.active_id();
             let decisions: Vec<_> = win
                 .strip
                 .tabs()
                 .iter()
                 .filter(|tab| matches!(tab.state, TabState::Live | TabState::Sleeping))
                 .map(|tab| {
-                    let downloading = win
-                        .view(tab.id)
-                        .map(|v| v.has_active_downloads())
-                        .unwrap_or(false);
-                    let activity = TabActivity {
-                        is_active: active == Some(tab.id),
-                        has_active_download: downloading,
-                        // The page asked for the camera or the microphone
-                        // (the engine reports no capture as such).
-                        is_capturing: win.nav.get(&tab.id).is_some_and(|meta| meta.media_capture),
-                    };
+                    let activity = Self::tab_activity(win, tab);
                     (tab.id, lifecycle::decide(policy, tab, activity, now))
                 })
                 .collect();
@@ -1478,6 +1493,94 @@ impl App {
                 }
             }
         }
+    }
+
+    /// While the system is short of memory: background tabs left a while
+    /// ago are put to sleep (each page is asked about typed input first),
+    /// and of those asleep long enough, the one left the longest ago is
+    /// unloaded - one each pass, the memory looked at again before the
+    /// next. Sleep lets the system take a page's memory when it needs it;
+    /// unloading gives it back at once (docs/PERFORMANCE.md). What may
+    /// happen to a tab is `lifecycle::under_pressure`. Returns whether the
+    /// memory is short.
+    pub(crate) fn relieve_memory(&mut self) -> bool {
+        let Some(memory) = self.core.system_memory() else {
+            return false;
+        };
+        let short = crate::performance::memory::is_short(memory);
+        if short != self.core.memory_short {
+            self.core.memory_short = short;
+            if short {
+                tracing::warn!(
+                    available_mb = memory.available_mb,
+                    total_mb = memory.total_mb,
+                    commit_available_mb = memory.commit_available_mb,
+                    commit_limit_mb = memory.commit_limit_mb,
+                    "the system is short of memory: background tabs are put to sleep and unloaded"
+                );
+            } else {
+                tracing::info!(
+                    available_mb = memory.available_mb,
+                    total_mb = memory.total_mb,
+                    "the system has memory again"
+                );
+            }
+        }
+        if !short {
+            return false;
+        }
+        let policy = self.lifecycle_policy();
+        let now = now_ms();
+        // The tab to unload: left the longest ago, of all windows.
+        let mut oldest: Option<(i64, WindowId, TabId)> = None;
+        let ids: Vec<WindowId> = self.windows.keys().copied().collect();
+        for window_id in ids {
+            let Some(win) = self.windows.get_mut(&window_id) else {
+                continue;
+            };
+            let decisions: Vec<_> = win
+                .strip
+                .tabs()
+                .iter()
+                .map(|tab| {
+                    let activity = Self::tab_activity(win, tab);
+                    (
+                        tab.id,
+                        tab.last_active_ms,
+                        lifecycle::under_pressure(policy, tab, activity, now),
+                    )
+                })
+                .collect();
+            for (tab, left_ms, decision) in decisions {
+                match decision {
+                    LifecycleAction::Keep => {}
+                    LifecycleAction::CheckInput => win.check_input(&self.core, tab),
+                    LifecycleAction::Sleep => {
+                        win.sleep_tab(&mut self.core, tab);
+                    }
+                    LifecycleAction::Discard => {
+                        if oldest.is_none_or(|(oldest_ms, _, _)| left_ms < oldest_ms) {
+                            oldest = Some((left_ms, window_id, tab));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((_, window_id, tab)) = oldest {
+            let unloaded = self
+                .windows
+                .get_mut(&window_id)
+                .is_some_and(|win| win.discard_tab(&mut self.core, tab));
+            if unloaded {
+                self.core.metrics.count_tab_unloaded_for_memory();
+                tracing::info!(
+                    tab,
+                    available_mb = memory.available_mb,
+                    "a background tab was unloaded: the system is short of memory"
+                );
+            }
+        }
+        true
     }
 
     /// Runs after each batch of events.
@@ -1623,6 +1726,15 @@ impl App {
             self.housekeeping();
             self.core.tick();
         }
+        if now >= self.next_memory_check {
+            let short = self.relieve_memory();
+            self.next_memory_check = now
+                + if short {
+                    MEMORY_SHORT_CHECK_INTERVAL
+                } else {
+                    MEMORY_CHECK_INTERVAL
+                };
+        }
         if now >= self.next_subscription_check {
             self.next_subscription_check = now + subscriptions::CHECK_EVERY;
             self.refresh_due_subscriptions(false);
@@ -1684,7 +1796,7 @@ impl App {
         if let Some(code) = self.exit_code {
             return ControlFlow::ExitWithCode(code);
         }
-        let mut next = self.next_housekeeping;
+        let mut next = self.next_housekeeping.min(self.next_memory_check);
         let test_due = self
             .self_test
             .as_ref()

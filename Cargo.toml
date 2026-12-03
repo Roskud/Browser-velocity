@@ -1,6 +1,6 @@
 [package]
 name = "velocity-browser"
-version = "0.1.53"
+version = "0.1.54"
 edition = "2021"
 rust-version = "1.89"
 description = "Velocity Browser - a fast, privacy-focused Windows browser built on WebView2"

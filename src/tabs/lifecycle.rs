@@ -64,25 +64,29 @@ pub struct TabActivity {
     pub is_capturing: bool,
 }
 
-pub fn decide(
-    policy: LifecyclePolicy,
-    tab: &Tab,
-    activity: TabActivity,
-    now_ms: i64,
-) -> LifecycleAction {
+/// A tab that is in use one way or another, whatever the timers or the
+/// memory say: shown, sounding (or a few minutes ago), downloading, in a
+/// call, loading, pinned - or without a page to suspend or unload.
+fn in_use(tab: &Tab, activity: TabActivity, now_ms: i64) -> bool {
     // Sound a few minutes ago: music between two tracks, a call gone quiet.
     const RECENTLY_AUDIBLE_MS: i64 = 5 * 60_000;
-    if activity.is_active
+    activity.is_active
         || now_ms.saturating_sub(tab.last_audible_ms) < RECENTLY_AUDIBLE_MS
         || activity.has_active_download
         || activity.is_capturing
         || tab.loading
         || tab.audible
         || tab.pinned
-    {
-        return LifecycleAction::Keep;
-    }
-    if !matches!(tab.state, TabState::Live | TabState::Sleeping) {
+        || !matches!(tab.state, TabState::Live | TabState::Sleeping)
+}
+
+pub fn decide(
+    policy: LifecyclePolicy,
+    tab: &Tab,
+    activity: TabActivity,
+    now_ms: i64,
+) -> LifecycleAction {
+    if in_use(tab, activity, now_ms) {
         return LifecycleAction::Keep;
     }
     // A tab that was never activated (opened in the background) is measured
@@ -138,6 +142,59 @@ pub fn decide(
         }
     }
     LifecycleAction::Keep
+}
+
+/// How long a tab must have been left before a shortage of memory may put
+/// it to sleep or unload it: the tab the user has just left is the one they
+/// are the most likely to go back to.
+pub const PRESSURE_IDLE_MS: i64 = 2 * 60_000;
+
+/// How long a web page sleeps before a shortage of memory may unload it.
+/// Sleep is what lets the system take the page's memory first, without
+/// losing anything, and it stops the page's own scripts before the page is
+/// gone (as on the timers' way, a web page is never unloaded while it runs).
+pub const PRESSURE_SLEEP_MS: i64 = 30_000;
+
+/// What becomes of a background tab while the system is short of memory
+/// (`performance::memory::is_short`): what the timers would do with it,
+/// without waiting for their minutes - once it has been left for
+/// [`PRESSURE_IDLE_MS`]. Everything that keeps a tab from the timers keeps
+/// it from this too: being in use ([`in_use`]), typed input (it may sleep,
+/// it is not unloaded), and timers the user turned off (no sleep and no
+/// unloading at all: nothing; no unloading: sleep only).
+///
+/// The caller unloads one tab at a time, the one left the longest ago, and
+/// looks at the memory again before the next (`App::relieve_memory`).
+pub fn under_pressure(
+    policy: LifecyclePolicy,
+    tab: &Tab,
+    activity: TabActivity,
+    now_ms: i64,
+) -> LifecycleAction {
+    if in_use(tab, activity, now_ms) {
+        return LifecycleAction::Keep;
+    }
+    if now_ms.saturating_sub(tab.last_active_ms) < PRESSURE_IDLE_MS {
+        return LifecycleAction::Keep;
+    }
+    let may_sleep = policy.sleep_minutes > 0 || policy.discard_minutes > 0;
+    // Internal pages are unloaded by either timer (see `decide`); web
+    // pages by the unloading one only.
+    let internal = tab.url.starts_with("velocity://");
+    let may_unload = policy.discard_minutes > 0 || (internal && may_sleep);
+    let wanted = match tab.state {
+        // An internal page goes straight away, as on the timers' way.
+        _ if internal => may_unload.then_some(LifecycleAction::Discard),
+        TabState::Live => may_sleep.then_some(LifecycleAction::Sleep),
+        TabState::Sleeping => (may_unload
+            && now_ms.saturating_sub(tab.sleep_asked_ms) >= PRESSURE_SLEEP_MS)
+            .then_some(LifecycleAction::Discard),
+        _ => None,
+    };
+    match wanted {
+        Some(action) => mind_typed_input(action, tab, now_ms),
+        None => LifecycleAction::Keep,
+    }
 }
 
 /// What becomes of `wanted` (a Sleep or a Discard the timers call for) given
@@ -590,5 +647,204 @@ mod tests {
             let assigns = rest.starts_with('=') && !rest.starts_with("==");
             assert!(!assigns, "assignment at {at}: {}", &script[at..]);
         }
+    }
+
+    /// A shortage of memory does what the timers do, without their minutes:
+    /// sleep first, unload once the page has slept a while.
+    #[test]
+    fn short_of_memory_a_tab_left_a_while_ago_sleeps_then_is_unloaded() {
+        let now = 600 * MIN;
+        let mut tab = live_tab();
+        tab.last_active_ms = now - PRESSURE_IDLE_MS + 1;
+        assert_eq!(
+            under_pressure(POLICY, &tab, idle(), now),
+            LifecycleAction::Keep,
+            "the tab just left is kept"
+        );
+        tab.last_active_ms = now - PRESSURE_IDLE_MS;
+        assert_eq!(
+            under_pressure(POLICY, &tab, idle(), now),
+            LifecycleAction::Sleep
+        );
+        // Asleep: unloaded once it has slept for a while, not before.
+        tab.state = TabState::Sleeping;
+        tab.sleep_asked_ms = now - PRESSURE_SLEEP_MS + 1;
+        assert_eq!(
+            under_pressure(POLICY, &tab, idle(), now),
+            LifecycleAction::Keep
+        );
+        tab.sleep_asked_ms = now - PRESSURE_SLEEP_MS;
+        assert_eq!(
+            under_pressure(POLICY, &tab, idle(), now),
+            LifecycleAction::Discard
+        );
+        // An internal page reloads at once: it goes without sleeping.
+        let mut page = live_tab();
+        page.url = "velocity://history".into();
+        page.last_active_ms = now - PRESSURE_IDLE_MS;
+        assert_eq!(
+            under_pressure(POLICY, &page, idle(), now),
+            LifecycleAction::Discard
+        );
+    }
+
+    #[test]
+    fn what_keeps_a_tab_from_the_timers_keeps_it_from_a_shortage_of_memory() {
+        let now = 600 * MIN;
+        let mut asleep = live_tab();
+        asleep.state = TabState::Sleeping;
+        let held = [
+            (
+                live_tab(),
+                TabActivity {
+                    is_active: true,
+                    ..idle()
+                },
+            ),
+            (
+                asleep.clone(),
+                TabActivity {
+                    has_active_download: true,
+                    ..idle()
+                },
+            ),
+            (
+                live_tab(),
+                TabActivity {
+                    is_capturing: true,
+                    ..idle()
+                },
+            ),
+            (
+                Tab {
+                    pinned: true,
+                    ..asleep.clone()
+                },
+                idle(),
+            ),
+            (
+                Tab {
+                    audible: true,
+                    ..live_tab()
+                },
+                idle(),
+            ),
+            (
+                Tab {
+                    last_audible_ms: now - MIN,
+                    ..asleep.clone()
+                },
+                idle(),
+            ),
+            (
+                Tab {
+                    loading: true,
+                    ..live_tab()
+                },
+                idle(),
+            ),
+            (
+                Tab {
+                    state: TabState::Unloaded,
+                    ..live_tab()
+                },
+                idle(),
+            ),
+            (
+                Tab {
+                    state: TabState::Crashed,
+                    ..live_tab()
+                },
+                idle(),
+            ),
+        ];
+        for (tab, activity) in held {
+            assert_eq!(
+                under_pressure(POLICY, &tab, activity, now),
+                LifecycleAction::Keep,
+                "{tab:?} {activity:?}"
+            );
+        }
+    }
+
+    /// Typed input is never lost to a shortage of memory: the page may sleep,
+    /// which keeps it, but is not unloaded; a page not asked yet is asked.
+    #[test]
+    fn short_of_memory_typed_input_is_kept() {
+        let now = 600 * MIN;
+        let mut tab = live_tab();
+        tab.input_check = InputCheck::Unchecked;
+        assert_eq!(
+            under_pressure(POLICY, &tab, idle(), now),
+            LifecycleAction::CheckInput
+        );
+        tab.input_check = InputCheck::Pending { since_ms: now - 1 };
+        assert_eq!(
+            under_pressure(POLICY, &tab, idle(), now),
+            LifecycleAction::Keep
+        );
+        tab.input_check = InputCheck::Unsaved;
+        assert_eq!(
+            under_pressure(POLICY, &tab, idle(), now),
+            LifecycleAction::Sleep
+        );
+        tab.state = TabState::Sleeping;
+        assert_eq!(
+            under_pressure(POLICY, &tab, idle(), now),
+            LifecycleAction::Keep
+        );
+        // Put to sleep without being asked: taken to hold input.
+        tab.input_check = InputCheck::Unchecked;
+        assert_eq!(
+            under_pressure(POLICY, &tab, idle(), now),
+            LifecycleAction::Keep
+        );
+    }
+
+    /// Timers the user turned off are not overridden by a shortage of
+    /// memory: no unloading means sleep only, neither timer means nothing.
+    #[test]
+    fn short_of_memory_the_timers_turned_off_stay_off() {
+        let now = 600 * MIN;
+        let mut asleep = live_tab();
+        asleep.state = TabState::Sleeping;
+        let mut internal = live_tab();
+        internal.url = "velocity://settings".into();
+        let off = LifecyclePolicy {
+            sleep_minutes: 0,
+            discard_minutes: 0,
+        };
+        for tab in [&live_tab(), &asleep, &internal] {
+            assert_eq!(under_pressure(off, tab, idle(), now), LifecycleAction::Keep);
+        }
+        let sleep_only = LifecyclePolicy {
+            sleep_minutes: 15,
+            discard_minutes: 0,
+        };
+        assert_eq!(
+            under_pressure(sleep_only, &live_tab(), idle(), now),
+            LifecycleAction::Sleep
+        );
+        assert_eq!(
+            under_pressure(sleep_only, &asleep, idle(), now),
+            LifecycleAction::Keep
+        );
+        // An internal page is unloaded by either timer, as on their way.
+        assert_eq!(
+            under_pressure(sleep_only, &internal, idle(), now),
+            LifecycleAction::Discard
+        );
+        let unload_only = LifecyclePolicy {
+            sleep_minutes: 0,
+            discard_minutes: 120,
+        };
+        assert_eq!(
+            under_pressure(unload_only, &live_tab(), idle(), now),
+            LifecycleAction::Sleep
+        );
+        assert_eq!(
+            under_pressure(unload_only, &asleep, idle(), now),
+            LifecycleAction::Discard
+        );
     }
 }

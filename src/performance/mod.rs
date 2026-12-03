@@ -12,6 +12,7 @@
 pub mod commands;
 pub mod engine;
 pub mod gpu;
+pub mod memory;
 
 use std::{
     collections::VecDeque,
@@ -53,6 +54,8 @@ struct Inner {
     /// Requests to suspend a page that the engine refused.
     tabs_sleep_refused: u64,
     tabs_discarded: u64,
+    /// Of those, unloaded because the system was short of memory.
+    tabs_unloaded_for_memory: u64,
     blocked_requests: u64,
     /// Time spent creating WebViews (count, total ms, max ms).
     webview_creations: (u64, f64, f64),
@@ -87,6 +90,7 @@ impl Metrics {
                 tabs_slept: 0,
                 tabs_sleep_refused: 0,
                 tabs_discarded: 0,
+                tabs_unloaded_for_memory: 0,
                 blocked_requests: 0,
                 webview_creations: (0, 0.0, 0.0),
                 prepared_views_used: (0, 0.0),
@@ -198,6 +202,10 @@ impl Metrics {
         self.with(|inner| inner.tabs_discarded += 1);
     }
 
+    pub fn count_tab_unloaded_for_memory(&self) {
+        self.with(|inner| inner.tabs_unloaded_for_memory += 1);
+    }
+
     pub fn count_blocked(&self, n: u64) {
         self.with(|inner| inner.blocked_requests += n);
     }
@@ -208,6 +216,7 @@ impl Metrics {
             tabs_slept: inner.tabs_slept,
             tabs_sleep_refused: inner.tabs_sleep_refused,
             tabs_discarded: inner.tabs_discarded,
+            tabs_unloaded_for_memory: inner.tabs_unloaded_for_memory,
             blocked_requests: inner.blocked_requests,
             webviews_created: inner.webview_creations.0,
             webview_create_avg_ms: if inner.webview_creations.0 > 0 {
@@ -240,6 +249,8 @@ pub struct Counters {
     pub tabs_slept: u64,
     pub tabs_sleep_refused: u64,
     pub tabs_discarded: u64,
+    /// Of `tabs_discarded`, unloaded because the system was short of memory.
+    pub tabs_unloaded_for_memory: u64,
     pub blocked_requests: u64,
     pub webviews_created: u64,
     pub webview_create_avg_ms: f64,

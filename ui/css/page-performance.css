@@ -69,3 +69,8 @@
 .perf-gpu .gpu-badges {
   color: var(--text-2);
 }
+
+/* The memory of the system; in the warning colour while it is short. */
+.perf-memory.is-short {
+  color: var(--warn);
+}

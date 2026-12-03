@@ -228,6 +228,13 @@ pub struct Core {
     /// on has its engine write a record of its network activity there (see
     /// `webview::net_log`).
     pub engine_net_log_dir: Option<PathBuf>,
+    /// Whether the system was short of memory when last looked at (see
+    /// `App::relieve_memory`).
+    pub memory_short: bool,
+    /// Only the self-test sets it: the memory of the system as it is to be
+    /// taken instead of the real one, to see what the browser does when
+    /// the system is short of it.
+    pub memory_stand_in: Option<crate::performance::memory::SystemMemory>,
 }
 
 /// Maximum number of favicons kept in memory.
@@ -352,7 +359,15 @@ impl Core {
             gpu_notice_shown: false,
             engine_exits: Vec::new(),
             engine_net_log_dir: None,
+            memory_short: false,
+            memory_stand_in: None,
         }
+    }
+
+    /// The memory of the system: the self-test's stand-in, if it set one.
+    pub fn system_memory(&self) -> Option<crate::performance::memory::SystemMemory> {
+        self.memory_stand_in
+            .or_else(crate::performance::memory::system_memory)
     }
 
     pub fn allocate_view_id(&mut self) -> ViewId {
