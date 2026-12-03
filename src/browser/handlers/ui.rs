@@ -554,14 +554,7 @@ fn infobar_action(win: &mut BrowserWindow, core: &mut Core, id: u64, action: &st
                 }
             }
             if action == "review" {
-                win.open_display_or_focus(
-                    core,
-                    &format!(
-                        "{}/{}?report=crash",
-                        crate::navigation::InternalPage::Settings.display_url(),
-                        crate::navigation::internal::ABOUT_SECTION
-                    ),
-                );
+                win.open_display_or_focus(core, &crate::report::crash_report_url());
             }
         }
         _ => {}

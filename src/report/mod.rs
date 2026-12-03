@@ -14,7 +14,7 @@
 //! GitHub's form for a new issue, filled in, for the user to send from their
 //! own account.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 #[cfg(shell)]
@@ -44,13 +44,27 @@ fn relay_from(value: Option<&str>) -> Option<url::Url> {
         .filter(|url| url.scheme() == "https" && url.host_str().is_some())
 }
 
+/// The section of the settings that shows the report of the last run's
+/// crash at once (`REPORT_SECTION` in `settings.js`); the page then names
+/// its "About" section in the address.
+pub const SETTINGS_SECTION: &str = "report";
+
+/// Where the question after a crash leads: the settings, with the report.
+pub fn crash_report_url() -> String {
+    format!(
+        "{}/{SETTINGS_SECTION}",
+        crate::navigation::InternalPage::Settings.display_url()
+    )
+}
+
 /// Why a report is made.
-#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
     /// The last run did not end as it should: offered at the next start.
     Crash,
     /// Asked for from the settings.
+    #[default]
     Manual,
 }
 
@@ -685,5 +699,40 @@ PANIC unix_ms=1764666000000 thread=main at src/browser/window.rs:1234:5: index o
         assert_eq!(value["version"], "0.1.52");
         assert_eq!(value["comment"], "ok");
         assert_eq!(value["log"].as_array().unwrap().len(), report.log.len());
+    }
+
+    /// The question after a crash leads to a section the settings know as
+    /// the report's: a name the page does not know would show the first
+    /// section and no report.
+    #[test]
+    fn the_question_after_a_crash_opens_the_report_in_the_settings() {
+        let url = crash_report_url();
+        assert_eq!(
+            crate::navigation::internal::parse_display(&url),
+            Some((
+                crate::navigation::InternalPage::Settings,
+                SETTINGS_SECTION.to_string()
+            ))
+        );
+        let page = include_str!("../../ui/js/pages/settings.js");
+        assert!(
+            page.contains(&format!("const REPORT_SECTION = \"{SETTINGS_SECTION}\";")),
+            "settings.js names the report's section otherwise"
+        );
+    }
+
+    /// What the settings page asks for comes as it sends it.
+    #[test]
+    fn the_kind_comes_as_the_page_names_it() {
+        assert_eq!(
+            serde_json::from_value::<Kind>(json!("crash")).ok(),
+            Some(Kind::Crash)
+        );
+        assert_eq!(
+            serde_json::from_value::<Kind>(json!("manual")).ok(),
+            Some(Kind::Manual)
+        );
+        assert!(serde_json::from_value::<Kind>(json!("other")).is_err());
+        assert_eq!(Kind::default(), Kind::Manual);
     }
 }

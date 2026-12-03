@@ -3,13 +3,14 @@
 
 use std::time::Duration;
 
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::{Kind, Report, Sources};
 use crate::{
     app::shell::{state::Responder, Core},
     browser::{handlers::Handled, window::BrowserWindow},
-    ui::ipc::CmdError,
+    ui::ipc::{args, CmdError},
 };
 
 /// How long the relay is waited for.
@@ -17,11 +18,21 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 /// The relay's answer is a few words: the address of the issue.
 const ANSWER_LIMIT: usize = 16 * 1024;
 
-fn kind_of(raw: &Value) -> Kind {
-    match raw.get("kind").and_then(Value::as_str) {
-        Some("crash") => Kind::Crash,
-        _ => Kind::Manual,
-    }
+/// The arguments of `report.preview`.
+#[derive(Deserialize)]
+struct Preview {
+    #[serde(default)]
+    kind: Kind,
+}
+
+/// The arguments of `report.send`: the report the user was shown, and what
+/// they wrote.
+#[derive(Deserialize)]
+struct Send {
+    #[serde(default)]
+    kind: Kind,
+    #[serde(default)]
+    comment: String,
 }
 
 /// The report as it would go now, made from the log on disk.
@@ -56,7 +67,11 @@ pub fn handle(
         // What the user is shown before anything goes: the whole text, and
         // where it would go.
         "report.preview" => {
-            let report = make(core, kind_of(raw));
+            let preview = match args::<Preview>(raw) {
+                Ok(preview) => preview,
+                Err(err) => return Some(Err(err)),
+            };
+            let report = make(core, preview.kind);
             Some(Ok(json!({
                 "title": report.title(),
                 "text": report.markdown(),
@@ -66,8 +81,11 @@ pub fn handle(
         // The same report, with the user's words: to the relay, or - in a
         // build without one - GitHub's form, filled in, in a new tab.
         "report.send" => {
-            let comment = raw.get("comment").and_then(Value::as_str).unwrap_or("");
-            let report = make(core, kind_of(raw)).with_comment(comment);
+            let send = match args::<Send>(raw) {
+                Ok(send) => send,
+                Err(err) => return Some(Err(err)),
+            };
+            let report = make(core, send.kind).with_comment(&send.comment);
             let Some(relay) = super::relay() else {
                 win.open_url(
                     core,
