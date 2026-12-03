@@ -469,8 +469,12 @@ pub fn attach_extension_popup(
         attach_downloads(
             webview,
             Rc::new(RefCell::new(spec.download_dir.clone())),
+            // An extension's own window saves without asking: its page
+            // has no browser window of its own to hold the dialog.
+            Rc::new(Cell::new(false)),
             sink.clone(),
             downloads.clone(),
+            Rc::new(RefCell::new(HashMap::new())),
         ),
     );
     log_failure(
@@ -948,6 +952,8 @@ pub struct ContentExtras {
     downloads: Rc<RefCell<HashMap<u64, ICoreWebView2DownloadOperation>>>,
     permissions: Rc<RefCell<HashMap<u64, PendingPermission>>>,
     menus: Rc<RefCell<HashMap<u64, PendingMenu>>>,
+    /// Downloads waiting for the user to choose where they are saved.
+    saves: PendingSaves,
     pub(super) filters: Rc<RequestFilters>,
     /// The text of the engine's find session in progress, if one is.
     find_term: RefCell<Option<String>>,
@@ -1060,6 +1066,33 @@ impl ContentExtras {
         !self.downloads.borrow().is_empty()
     }
 
+    /// Settles a download waiting for its place: saved at `path`, or
+    /// cancelled when the user closed the dialog (`None`).
+    pub fn resolve_download_path(&self, request: u64, path: Option<PathBuf>) {
+        let Some(pending) = self.saves.borrow_mut().remove(&request) else {
+            return;
+        };
+        // SAFETY: the args and deferral are kept alive by `pending`, on the
+        // engine's thread.
+        unsafe {
+            match path {
+                Some(path) => {
+                    let begun = pending.args.DownloadOperation().and_then(|operation| {
+                        pending
+                            .tracker
+                            .begin(&pending.args, &operation, path, false)
+                    });
+                    if begun.is_err() {
+                        let _ = pending.args.SetCancel(true);
+                    }
+                    log_failure("download start", begun);
+                }
+                None => log_failure("download cancel", pending.args.SetCancel(true)),
+            }
+            log_failure("download deferral", pending.deferral.Complete());
+        }
+    }
+
     /// Answers a pending permission request. `None` leaves the decision to
     /// the engine's default (deny for most kinds without a prompt).
     pub fn resolve_permission(&self, request: u64, allow: Option<bool>) {
@@ -1108,6 +1141,10 @@ impl Drop for ContentExtras {
         for request in menus {
             self.select_context_menu_item(request, None);
         }
+        let saves: Vec<u64> = self.saves.borrow().keys().copied().collect();
+        for request in saves {
+            self.resolve_download_path(request, None);
+        }
     }
 }
 
@@ -1150,6 +1187,7 @@ pub fn attach_content(
 ) -> ContentExtras {
     let extras = ContentExtras {
         downloads: Rc::new(RefCell::new(HashMap::new())),
+        saves: Rc::new(RefCell::new(HashMap::new())),
         permissions: Rc::new(RefCell::new(HashMap::new())),
         menus: Rc::new(RefCell::new(HashMap::new())),
         filters: Rc::new(RequestFilters::new(webview)),
@@ -1184,8 +1222,10 @@ pub fn attach_content(
         attach_downloads(
             webview,
             shared.download_dir.clone(),
+            shared.ask_download_location.clone(),
             sink.clone(),
             extras.downloads.clone(),
+            extras.saves.clone(),
         ),
     );
     log_failure(
@@ -1715,17 +1755,179 @@ pub fn read_cookies(
     }
 }
 
+/// A download that waits for the user to choose where it is saved.
+pub(super) struct PendingSave {
+    args: ICoreWebView2DownloadStartingEventArgs,
+    deferral: ICoreWebView2Deferral,
+    tracker: Rc<DownloadTracker>,
+}
+
+pub(super) type PendingSaves = Rc<RefCell<HashMap<u64, PendingSave>>>;
+
+/// What following a download takes once its path is known: where its
+/// events go and the operations kept for pause, resume and cancel.
+struct DownloadTracker {
+    sink: ViewSink,
+    operations: Rc<RefCell<HashMap<u64, ICoreWebView2DownloadOperation>>>,
+    next_key: Cell<u64>,
+}
+
+impl DownloadTracker {
+    /// Saves the download to `path` and reports it from now on. `claimed`
+    /// says the browser created `path` as an empty file to reserve the name
+    /// (and may remove it if the engine wrote elsewhere).
+    ///
+    /// # Safety
+    /// `args` and `operation` are live objects of the engine, used on its
+    /// thread.
+    unsafe fn begin(
+        &self,
+        args: &ICoreWebView2DownloadStartingEventArgs,
+        operation: &ICoreWebView2DownloadOperation,
+        path: std::path::PathBuf,
+        claimed: bool,
+    ) -> WinResult<()> {
+        let url = com_string(|v| operation.Uri(v));
+        let mime = com_string(|v| operation.MimeType(v));
+        let mut total = -1i64;
+        let _ = operation.TotalBytesToReceive(&mut total);
+        args.SetResultFilePath(&HSTRING::from(path.as_os_str()))?;
+        // The browser has its own downloads UI.
+        args.SetHandled(true)?;
+
+        let key = self.next_key.get();
+        self.next_key.set(key + 1);
+        self.operations.borrow_mut().insert(key, operation.clone());
+        self.sink.send(ViewEvent::Download(DownloadEvent::Started {
+            key,
+            url,
+            path: path.to_string_lossy().into_owned(),
+            mime,
+            total_bytes: total,
+        }));
+
+        let mut inner_token = 0i64;
+        let progress_sink = self.sink.clone();
+        let last_report = Cell::new(Instant::now() - Duration::from_secs(1));
+        operation.add_BytesReceivedChanged(
+            &BytesReceivedChangedEventHandler::create(Box::new(move |operation, _| {
+                let Some(operation) = operation else {
+                    return Ok(());
+                };
+                // Progress events arrive per network chunk; a few
+                // updates per second are plenty for the UI.
+                if last_report.get().elapsed() < Duration::from_millis(120) {
+                    return Ok(());
+                }
+                last_report.set(Instant::now());
+                let (mut received, mut total) = (0i64, -1i64);
+                let _ = operation.BytesReceived(&mut received);
+                let _ = operation.TotalBytesToReceive(&mut total);
+                progress_sink.send(ViewEvent::Download(DownloadEvent::Progress {
+                    key,
+                    received_bytes: received,
+                    total_bytes: total,
+                    paused: false,
+                }));
+                Ok(())
+            })),
+            &mut inner_token,
+        )?;
+
+        let state_sink = self.sink.clone();
+        let state_operations = self.operations.clone();
+        // The empty file claimed for this name, if one was; the engine may
+        // write its data under another name if it found this one taken.
+        let claimed = claimed.then(|| path.clone());
+        operation.add_StateChanged(
+            &StateChangedEventHandler::create(Box::new(move |operation, _| {
+                let Some(operation) = operation else {
+                    return Ok(());
+                };
+                let mut state = COREWEBVIEW2_DOWNLOAD_STATE::default();
+                operation.State(&mut state)?;
+                let (mut received, mut total) = (0i64, -1i64);
+                let _ = operation.BytesReceived(&mut received);
+                let _ = operation.TotalBytesToReceive(&mut total);
+                if state == COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS {
+                    state_sink.send(ViewEvent::Download(DownloadEvent::Progress {
+                        key,
+                        received_bytes: received,
+                        total_bytes: total,
+                        paused: false,
+                    }));
+                    return Ok(());
+                }
+                if state == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED
+                    && com_bool(|v| operation.CanResume(v))
+                {
+                    // Paused by the user: still an active download.
+                    state_sink.send(ViewEvent::Download(DownloadEvent::Progress {
+                        key,
+                        received_bytes: received,
+                        total_bytes: total,
+                        paused: true,
+                    }));
+                    return Ok(());
+                }
+                state_operations.borrow_mut().remove(&key);
+                let success = state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED;
+                let mut reason = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON::default();
+                let _ = operation.InterruptReason(&mut reason);
+                let result_path = com_string(|v| operation.ResultFilePath(v));
+                state_sink.send(ViewEvent::Download(DownloadEvent::Finished {
+                    key,
+                    path: success.then(|| result_path.clone()),
+                    success,
+                    cancelled: reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED,
+                    error: (!success).then(|| format!("interrupt_reason_{}", reason.0)),
+                    received_bytes: received,
+                    total_bytes: total,
+                }));
+                // Our claimed name stays an empty file unless the
+                // engine wrote there: remove it when the data went
+                // elsewhere, and any partial file of a download that
+                // did not finish. Never a file that holds data.
+                let result = std::path::PathBuf::from(&result_path);
+                if let Some(claimed) = &claimed {
+                    if result != *claimed && std::fs::metadata(claimed).is_ok_and(|m| m.len() == 0)
+                    {
+                        let _ = std::fs::remove_file(claimed);
+                    }
+                }
+                if !success && !result_path.is_empty() {
+                    let _ = std::fs::remove_file(&result);
+                }
+                Ok(())
+            })),
+            &mut inner_token,
+        )?;
+        Ok(())
+    }
+}
+
 /// Wires real downloads: started from a tab, or from an extension's own
 /// window (its popup, which has no `ContentShared` of its own - only the
 /// one cell its downloads are saved under).
+///
+/// With `ask` on, a download waits (the engine's deferral) while the
+/// browser asks the user where to save it; `pending` keeps it until
+/// [`ContentExtras::resolve_download_path`] settles it.
 fn attach_downloads(
     webview: &WebView,
     download_dir: Rc<RefCell<PathBuf>>,
+    ask: Rc<Cell<bool>>,
     sink: ViewSink,
     operations: Rc<RefCell<HashMap<u64, ICoreWebView2DownloadOperation>>>,
+    pending: PendingSaves,
 ) -> WinResult<()> {
     let core4 = webview.webview().cast::<ICoreWebView2_4>()?;
-    let next_key = Rc::new(Cell::new(1u64));
+    let tracker = Rc::new(DownloadTracker {
+        sink: sink.clone(),
+        operations,
+        next_key: Cell::new(1),
+    });
+    let next_request = Cell::new(1u64);
     let mut token = 0i64;
     // SAFETY: registering event handlers on a live WebView / download.
     unsafe {
@@ -1734,9 +1936,6 @@ fn attach_downloads(
                 let Some(args) = args else { return Ok(()) };
                 let operation = args.DownloadOperation()?;
                 let url = com_string(|v| operation.Uri(v));
-                let mime = com_string(|v| operation.MimeType(v));
-                let mut total = -1i64;
-                let _ = operation.TotalBytesToReceive(&mut total);
 
                 // The engine suggests a path in its default folder; keep only
                 // the file name, sanitize it and place it in our folder.
@@ -1765,120 +1964,30 @@ fn attach_downloads(
                     return Ok(());
                 }
                 let dir = download_dir.borrow().clone();
+                if ask.get() {
+                    // No engine dialog: the browser shows the system's own
+                    // "Save as" and settles the download with the answer.
+                    args.SetHandled(true)?;
+                    let deferral = args.GetDeferral()?;
+                    let request = next_request.get();
+                    next_request.set(request + 1);
+                    pending.borrow_mut().insert(
+                        request,
+                        PendingSave {
+                            args: args.clone(),
+                            deferral,
+                            tracker: tracker.clone(),
+                        },
+                    );
+                    sink.send(ViewEvent::Download(DownloadEvent::ChoosePath {
+                        request,
+                        suggested: dir.join(crate::downloads::sanitize_filename(&file_name)),
+                    }));
+                    return Ok(());
+                }
                 let _ = std::fs::create_dir_all(&dir);
                 let path = crate::downloads::claim_unique_path(&dir, &file_name);
-                args.SetResultFilePath(&HSTRING::from(path.as_os_str()))?;
-                // The browser has its own downloads UI.
-                args.SetHandled(true)?;
-
-                let key = next_key.get();
-                next_key.set(key + 1);
-                operations.borrow_mut().insert(key, operation.clone());
-                sink.send(ViewEvent::Download(DownloadEvent::Started {
-                    key,
-                    url,
-                    path: path.to_string_lossy().into_owned(),
-                    mime,
-                    total_bytes: total,
-                }));
-
-                let mut inner_token = 0i64;
-                let progress_sink = sink.clone();
-                let last_report = Cell::new(Instant::now() - Duration::from_secs(1));
-                operation.add_BytesReceivedChanged(
-                    &BytesReceivedChangedEventHandler::create(Box::new(move |operation, _| {
-                        let Some(operation) = operation else {
-                            return Ok(());
-                        };
-                        // Progress events arrive per network chunk; a few
-                        // updates per second are plenty for the UI.
-                        if last_report.get().elapsed() < Duration::from_millis(120) {
-                            return Ok(());
-                        }
-                        last_report.set(Instant::now());
-                        let (mut received, mut total) = (0i64, -1i64);
-                        let _ = operation.BytesReceived(&mut received);
-                        let _ = operation.TotalBytesToReceive(&mut total);
-                        progress_sink.send(ViewEvent::Download(DownloadEvent::Progress {
-                            key,
-                            received_bytes: received,
-                            total_bytes: total,
-                            paused: false,
-                        }));
-                        Ok(())
-                    })),
-                    &mut inner_token,
-                )?;
-
-                let state_sink = sink.clone();
-                let state_operations = operations.clone();
-                // The empty file claimed above for this name; the engine may
-                // write its data under another name if it found this one taken.
-                let claimed = path.clone();
-                operation.add_StateChanged(
-                    &StateChangedEventHandler::create(Box::new(move |operation, _| {
-                        let Some(operation) = operation else {
-                            return Ok(());
-                        };
-                        let mut state = COREWEBVIEW2_DOWNLOAD_STATE::default();
-                        operation.State(&mut state)?;
-                        let (mut received, mut total) = (0i64, -1i64);
-                        let _ = operation.BytesReceived(&mut received);
-                        let _ = operation.TotalBytesToReceive(&mut total);
-                        if state == COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS {
-                            state_sink.send(ViewEvent::Download(DownloadEvent::Progress {
-                                key,
-                                received_bytes: received,
-                                total_bytes: total,
-                                paused: false,
-                            }));
-                            return Ok(());
-                        }
-                        if state == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED
-                            && com_bool(|v| operation.CanResume(v))
-                        {
-                            // Paused by the user: still an active download.
-                            state_sink.send(ViewEvent::Download(DownloadEvent::Progress {
-                                key,
-                                received_bytes: received,
-                                total_bytes: total,
-                                paused: true,
-                            }));
-                            return Ok(());
-                        }
-                        state_operations.borrow_mut().remove(&key);
-                        let success = state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED;
-                        let mut reason = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON::default();
-                        let _ = operation.InterruptReason(&mut reason);
-                        let result_path = com_string(|v| operation.ResultFilePath(v));
-                        state_sink.send(ViewEvent::Download(DownloadEvent::Finished {
-                            key,
-                            path: success.then(|| result_path.clone()),
-                            success,
-                            cancelled: reason
-                                == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED,
-                            error: (!success).then(|| format!("interrupt_reason_{}", reason.0)),
-                            received_bytes: received,
-                            total_bytes: total,
-                        }));
-                        // Our claimed name stays an empty file unless the
-                        // engine wrote there: remove it when the data went
-                        // elsewhere, and any partial file of a download that
-                        // did not finish. Never a file that holds data.
-                        let result = std::path::PathBuf::from(&result_path);
-                        if result != claimed
-                            && std::fs::metadata(&claimed).is_ok_and(|m| m.len() == 0)
-                        {
-                            let _ = std::fs::remove_file(&claimed);
-                        }
-                        if !success && !result_path.is_empty() {
-                            let _ = std::fs::remove_file(&result);
-                        }
-                        Ok(())
-                    })),
-                    &mut inner_token,
-                )?;
-                Ok(())
+                tracker.begin(&args, &operation, path, true)
             })),
             &mut token,
         )

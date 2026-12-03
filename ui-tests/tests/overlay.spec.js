@@ -298,6 +298,28 @@ test("proxy switcher shows the route and switches proxies", async ({ page }) => 
   expect(errors).toEqual([]);
 });
 
+test("proxy switcher lists every favorite first and keeps the proxy in use", async ({ page }) => {
+  const base = defaults["proxy.state"].proxies[0];
+  const proxies = Array.from({ length: 20 }, (_, index) => ({
+    ...base,
+    id: 200 + index,
+    name: `Proxy ${index + 1}`,
+    favorite: index >= 14,
+    last_check: null,
+  }));
+  const state = { ...defaults["proxy.state"], proxies, mode: "fixed", active_id: 213, current_id: 213 };
+  const errors = await openPopup(page, "proxy", {}, { "proxy.state": state });
+  const names = page.locator(".proxy-option .name");
+  // direct, system, rotation; then the 6 favorites; then others up to 12
+  // rows, and the proxy in use although it comes later.
+  await expect(names.nth(3)).toHaveText("Proxy 15");
+  await expect(names.nth(8)).toHaveText("Proxy 20");
+  await expect(page.locator(".proxy-option", { hasText: "Proxy 14" })).toHaveCount(1);
+  await expect(page.locator(".proxy-option.active")).toContainText("Proxy 14");
+  await expect(page.locator(".proxy-option")).toHaveCount(3 + 12 + 1);
+  expect(errors).toEqual([]);
+});
+
 test("proxy switcher says when a site rule decides the route of the open page", async ({ page }) => {
   const state = Object.assign({}, defaults["proxy.state"], {
     page: { label: "Amsterdam SOCKS", proxied: true, status: "ok", via: "rule" },

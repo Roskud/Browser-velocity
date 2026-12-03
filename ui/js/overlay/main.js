@@ -705,7 +705,15 @@ const views = {
     // Favorites first; the popup is a quick switch, the full list lives in
     // the Proxy Manager.
     const all = (state.proxies || []).slice().sort((a, b) => Number(b.favorite) - Number(a.favorite));
-    const proxies = all.slice(0, 12);
+    // Every favorite is offered (that is what marking one is for), then
+    // others up to a dozen rows; the proxy in use is always among them.
+    const proxies = all.filter((proxy) => proxy.favorite);
+    for (const proxy of all) {
+      if (proxies.length >= 12) break;
+      if (!proxy.favorite) proxies.push(proxy);
+    }
+    const inUse = state.mode === "fixed" ? all.find((proxy) => proxy.id === state.active_id) : null;
+    if (inUse && !proxies.includes(inUse)) proxies.push(inUse);
     const current = all.find((proxy) => proxy.id === state.current_id) || null;
     const statusKey = state.paused
       ? "proxy.tip.paused"

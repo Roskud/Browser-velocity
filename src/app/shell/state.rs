@@ -555,6 +555,7 @@ impl Core {
             password_autosave: self.settings.password_autosave,
             appearance: self.appearance(),
             download_dir: self.download_dir(),
+            ask_download_location: self.settings.ask_download_location,
             block_notification_requests: self.settings.block_notification_requests,
             filter: self.filter.clone(),
             tracking: self.settings.tracking_prevention,

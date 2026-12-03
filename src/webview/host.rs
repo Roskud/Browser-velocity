@@ -1029,6 +1029,9 @@ pub struct ContentShared {
     /// which carries navigation-attribution and filter state a download
     /// has no business touching.
     pub download_dir: Rc<RefCell<PathBuf>>,
+    /// Ask where to save each download (the "Ask where to save" setting);
+    /// live for the same reason as `download_dir`.
+    pub ask_download_location: Rc<Cell<bool>>,
     /// Downloads in progress (development shell bookkeeping).
     pub active_downloads: Cell<u32>,
     pub flavor: UrlFlavor,
@@ -1113,6 +1116,8 @@ pub struct ContentSettings {
     pub password_autosave: bool,
     pub appearance: Appearance,
     pub download_dir: PathBuf,
+    /// Ask for a file name and folder before each download is saved.
+    pub ask_download_location: bool,
     pub block_notification_requests: bool,
     /// The content filter shared by every view of the profile.
     pub filter: std::sync::Arc<crate::privacy::FilterShared>,
@@ -1193,6 +1198,7 @@ pub fn create_content_view(
         rejected_messages: Cell::new(0),
         denied_navigations: Cell::new(0),
         download_dir: Rc::new(RefCell::new(spec.settings.download_dir.clone())),
+        ask_download_location: Rc::new(Cell::new(spec.settings.ask_download_location)),
         active_downloads: Cell::new(0),
         flavor,
     });
@@ -1550,6 +1556,20 @@ impl ContentView {
 
     pub fn set_download_dir(&self, dir: PathBuf) {
         *self.shared.download_dir.borrow_mut() = dir;
+    }
+
+    pub fn set_ask_download_location(&self, ask: bool) {
+        self.shared.ask_download_location.set(ask);
+    }
+
+    /// Settles a download that waits for the user to choose where it is
+    /// saved (`DownloadEvent::ChoosePath`): `Some` saves it there, `None`
+    /// cancels it.
+    pub fn resolve_download_path(&self, request: u64, path: Option<PathBuf>) {
+        #[cfg(windows)]
+        self.win.resolve_download_path(request, path);
+        #[cfg(not(windows))]
+        let _ = (request, path);
     }
 
     pub fn rejected_messages(&self) -> u64 {
