@@ -184,14 +184,20 @@ impl Core {
         self.restart_pending || self.proxy.restart_wanted(&self.settings)
     }
 
-    /// Download indicator of the toolbar.
-    pub fn downloads_summary(&self) -> Value {
-        let active = self.downloads_live.len();
-        let (received, total) = self
-            .downloads_live
-            .values()
-            .filter(|(_, total)| *total > 0)
-            .fold((0i64, 0i64), |acc, (r, t)| (acc.0 + r, acc.1 + t));
+    /// Download indicator of the toolbar of a window (`private`: of a
+    /// private one): the downloads of its own kind, as its list shows them.
+    pub fn downloads_summary(&self, private: bool) -> Value {
+        let live = || {
+            self.downloads_live
+                .values()
+                .filter(move |download| download.private == private)
+        };
+        let active = live().count();
+        let (received, total) = live()
+            .filter(|download| download.total > 0)
+            .fold((0i64, 0i64), |acc, download| {
+                (acc.0 + download.received, acc.1 + download.total)
+            });
         json!({
             "active": active,
             "progress": if total > 0 { Some(received as f64 / total as f64) } else { None },

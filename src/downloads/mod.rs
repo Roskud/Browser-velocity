@@ -85,6 +85,13 @@ pub struct Download {
     pub error: Option<String>,
     pub started_at: i64,
     pub ended_at: Option<i64>,
+    /// Started in a private window: listed only to private windows.
+    #[serde(skip)]
+    pub private: bool,
+    /// The network context of the tab it was made in (`default`, or
+    /// `proxy:<id>` for a tab bound to a proxy): it is started again there.
+    #[serde(skip)]
+    pub context: String,
 }
 
 /// File types that are inert when opened: they are shown or played, and
@@ -280,12 +287,14 @@ fn row_to_download(row: &rusqlite::Row<'_>) -> rusqlite::Result<Download> {
         error: row.get(7)?,
         started_at: row.get(8)?,
         ended_at: row.get(9)?,
+        private: row.get(10)?,
+        context: row.get(11)?,
         path,
     })
 }
 
-const COLUMNS: &str =
-    "id, url, path, mime, total_bytes, received_bytes, state, error, started_at, ended_at";
+const COLUMNS: &str = "id, url, path, mime, total_bytes, received_bytes, state, error, \
+     started_at, ended_at, private, context";
 
 /// The largest number a download was recorded under (0: none).
 pub fn max_id(conn: &Connection) -> Result<i64> {
@@ -294,6 +303,24 @@ pub fn max_id(conn: &Connection) -> Result<i64> {
             row.get(0)
         })?,
     )
+}
+
+/// Where a download was made: in a private window or not, and in which
+/// network context (see [`Download::context`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Origin {
+    pub private: bool,
+    pub context: String,
+}
+
+impl Origin {
+    /// An ordinary window's tab of the default context.
+    pub fn default_context() -> Origin {
+        Origin {
+            private: false,
+            context: crate::tabs::DEFAULT_CONTEXT.to_string(),
+        }
+    }
 }
 
 /// Records a download under a number the caller chose (the browser numbers
@@ -305,11 +332,11 @@ pub fn insert_with_id(
     path: &str,
     mime: &str,
     total_bytes: i64,
-    private: bool,
+    origin: &Origin,
 ) -> Result<()> {
     conn.prepare_cached(
-        "INSERT INTO downloads (id, url, path, mime, total_bytes, received_bytes, state, danger, started_at, private)
-         VALUES (?1, ?2, ?3, ?4, ?5, 0, 'in_progress', ?6, ?7, ?8)",
+        "INSERT INTO downloads (id, url, path, mime, total_bytes, received_bytes, state, danger, started_at, private, context)
+         VALUES (?1, ?2, ?3, ?4, ?5, 0, 'in_progress', ?6, ?7, ?8, ?9)",
     )?
     .execute(params![
         id,
@@ -319,7 +346,8 @@ pub fn insert_with_id(
         total_bytes,
         classify_danger(path).as_str(),
         now_ms(),
-        private
+        origin.private,
+        origin.context
     ])?;
     Ok(())
 }
@@ -457,30 +485,40 @@ pub fn get(conn: &Connection, id: i64) -> Result<Option<Download>> {
 }
 
 /// Downloads, newest first, optionally filtered by URL/path substring.
+/// `private`: those of private windows, for a private window; the others,
+/// for an ordinary one - what was downloaded in a private window is not
+/// shown in an ordinary one, as in other browsers.
 ///
 /// The text is compared without regard to case in every alphabet, not only
 /// in ASCII as SQLite's `lower()` and `LIKE` do: a file saved as
 /// "Отчёт.pdf" is found by "отчёт". The list of downloads is short enough
 /// to be compared here rather than kept folded in a column of its own.
-pub fn list(conn: &Connection, text: &str, limit: u32, offset: u32) -> Result<Vec<Download>> {
+pub fn list(
+    conn: &Connection,
+    text: &str,
+    limit: u32,
+    offset: u32,
+    private: bool,
+) -> Result<Vec<Download>> {
     let limit = limit.min(1000);
     let needle = crate::history::fold(text.trim());
     if needle.is_empty() {
         // The list as it is (asked for again with every progress report):
         // only the page itself is read.
         let mut stmt = conn.prepare_cached(&format!(
-            "SELECT {COLUMNS} FROM downloads ORDER BY started_at DESC, id DESC LIMIT ?1 OFFSET ?2"
+            "SELECT {COLUMNS} FROM downloads WHERE private = ?3
+             ORDER BY started_at DESC, id DESC LIMIT ?1 OFFSET ?2"
         ))?;
-        let rows = stmt.query_map(params![limit, offset], row_to_download)?;
+        let rows = stmt.query_map(params![limit, offset, private], row_to_download)?;
         return rows
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(Into::into);
     }
     let limit = limit as usize;
     let mut stmt = conn.prepare_cached(&format!(
-        "SELECT {COLUMNS} FROM downloads ORDER BY started_at DESC, id DESC"
+        "SELECT {COLUMNS} FROM downloads WHERE private = ?1 ORDER BY started_at DESC, id DESC"
     ))?;
-    let mut rows = stmt.query_map([], row_to_download)?;
+    let mut rows = stmt.query_map([private], row_to_download)?;
     let mut found = Vec::new();
     let mut skipped = 0;
     while found.len() < limit {
@@ -578,7 +616,7 @@ mod tests {
             "/d/b.zip",
             "",
             20,
-            false,
+            &Origin::default_context(),
         )
         .unwrap();
         assert_eq!(max_id(&conn).unwrap(), first + 1);
@@ -593,7 +631,7 @@ mod tests {
             "/d/c.zip",
             "",
             0,
-            false
+            &Origin::default_context()
         )
         .is_err());
     }
@@ -1072,6 +1110,84 @@ mod tests {
     }
 
     #[test]
+    fn a_window_lists_the_downloads_of_its_own_kind() {
+        let conn = conn();
+        let normal = insert(
+            &conn,
+            "https://example.com/report.pdf",
+            "/d/report.pdf",
+            "",
+            -1,
+            false,
+        )
+        .unwrap();
+        let private = insert(
+            &conn,
+            "https://example.com/secret.pdf",
+            "/d/secret.pdf",
+            "",
+            -1,
+            true,
+        )
+        .unwrap();
+        let ids = |private: bool, text: &str| -> Vec<i64> {
+            list(&conn, text, 10, 0, private)
+                .unwrap()
+                .into_iter()
+                .map(|d| d.id)
+                .collect()
+        };
+        // What was downloaded in a private window is not shown in an
+        // ordinary one, searched for or not - and the other way round.
+        assert_eq!(ids(false, ""), [normal]);
+        assert_eq!(ids(false, "secret"), Vec::<i64>::new());
+        assert_eq!(ids(false, "pdf"), [normal]);
+        assert_eq!(ids(true, ""), [private]);
+        assert_eq!(ids(true, "pdf"), [private]);
+        assert!(get(&conn, private).unwrap().unwrap().private);
+        assert!(!get(&conn, normal).unwrap().unwrap().private);
+    }
+
+    #[test]
+    fn the_context_a_download_was_made_in_is_kept() {
+        let conn = conn();
+        let origin = Origin {
+            private: false,
+            context: "proxy:5".into(),
+        };
+        insert_with_id(
+            &conn,
+            7,
+            "https://example.com/a.zip",
+            "/d/a.zip",
+            "",
+            -1,
+            &origin,
+        )
+        .unwrap();
+        let made = get(&conn, 7).unwrap().unwrap();
+        assert_eq!(made.context, "proxy:5");
+        assert!(!made.private);
+        // Recorded without one (before contexts were kept): the default.
+        let older = insert(
+            &conn,
+            "https://example.com/b.zip",
+            "/d/b.zip",
+            "",
+            -1,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            get(&conn, older).unwrap().unwrap().context,
+            crate::tabs::DEFAULT_CONTEXT
+        );
+        // Neither is told to the page that lists them.
+        let listed = serde_json::to_value(get(&conn, 7).unwrap().unwrap()).unwrap();
+        assert!(listed.get("context").is_none() && listed.get("private").is_none());
+    }
+
+    #[test]
     fn interrupted_and_cancelled_cannot_be_opened() {
         let conn = conn();
         let a = insert(
@@ -1160,7 +1276,7 @@ mod tests {
         .unwrap();
         finish(&conn, done, DownloadState::Completed, None, None).unwrap();
         assert_eq!(mark_stale_interrupted(&conn).unwrap(), 1);
-        let all = list(&conn, "", 10, 0).unwrap();
+        let all = list(&conn, "", 10, 0, false).unwrap();
         assert_eq!(
             all.iter()
                 .filter(|d| d.state == DownloadState::Interrupted)
@@ -1197,17 +1313,17 @@ mod tests {
         )
         .unwrap();
         finish(&conn, a, DownloadState::Completed, None, None).unwrap();
-        assert_eq!(list(&conn, "report", 10, 0).unwrap().len(), 1);
-        assert_eq!(list(&conn, "", 10, 0).unwrap().len(), 2);
-        assert_eq!(list(&conn, "", 1, 1).unwrap().len(), 1);
+        assert_eq!(list(&conn, "report", 10, 0, false).unwrap().len(), 1);
+        assert_eq!(list(&conn, "", 10, 0, false).unwrap().len(), 2);
+        assert_eq!(list(&conn, "", 1, 1, false).unwrap().len(), 1);
         assert_eq!(
             clear_finished(&conn).unwrap(),
             1,
             "running downloads stay listed"
         );
-        assert_eq!(list(&conn, "", 10, 0).unwrap()[0].id, b);
+        assert_eq!(list(&conn, "", 10, 0, false).unwrap()[0].id, b);
         remove(&conn, b).unwrap();
-        assert!(list(&conn, "", 10, 0).unwrap().is_empty());
+        assert!(list(&conn, "", 10, 0, false).unwrap().is_empty());
     }
 
     #[test]
@@ -1222,7 +1338,7 @@ mod tests {
             insert(&conn, url, path, "", -1, false).unwrap();
         }
         let names = |text: &str| -> Vec<String> {
-            list(&conn, text, 10, 0)
+            list(&conn, text, 10, 0, false)
                 .unwrap()
                 .into_iter()
                 .map(|d| file_name_of(&d.path))
@@ -1238,7 +1354,7 @@ mod tests {
         assert!(names("нет такого").is_empty());
         // Newest first, and paging counts only what matched.
         assert_eq!(names("загрузки").len(), 4);
-        let page = list(&conn, "загрузки", 2, 1).unwrap();
+        let page = list(&conn, "загрузки", 2, 1, false).unwrap();
         assert_eq!(
             page.iter()
                 .map(|d| file_name_of(&d.path))

@@ -1814,7 +1814,7 @@ impl BrowserWindow {
             },
             "proxy": core.proxy_summary(active),
             "privacy": { "protection": protection },
-            "downloads": core.downloads_summary(),
+            "downloads": core.downloads_summary(self.private),
             "profile": { "name": core.profile.name, "color": core.profile.color },
             "extensions": crate::extensions::toolbar::toolbar(
                 &core.extensions_installed,

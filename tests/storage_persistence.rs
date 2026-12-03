@@ -150,7 +150,7 @@ fn everything_survives_a_restart() {
         assert!(saved.clean_exit);
         assert_eq!(saved.tab_count(), 2);
         // Nothing was ever downloaded.
-        assert!(downloads::list(conn, "", 10, 0)?.is_empty());
+        assert!(downloads::list(conn, "", 10, 0, false)?.is_empty());
         Ok(())
     })
     .unwrap();

@@ -781,8 +781,17 @@ pub fn handle(
             }
             let list: List = parse!(raw);
             let limit = if list.limit == 0 { 200 } else { list.limit };
+            // A window lists the downloads of its own kind: what was
+            // downloaded in a private window is not shown in an ordinary one.
+            let private = win.private;
             db(core, responder, move |conn| {
-                to_value(downloads::list(conn, &list.text, limit, list.offset)?)
+                to_value(downloads::list(
+                    conn,
+                    &list.text,
+                    limit,
+                    list.offset,
+                    private,
+                )?)
             })
         }
         "downloads.open" | "downloads.show" => {
@@ -854,28 +863,37 @@ pub fn handle(
                 return Some(Err(CmdError::invalid("the download is still running")));
             }
             let window = win.id();
+            let private = win.private;
             // The downloads page retries in its own tab: a response that is
             // downloaded leaves the page where it is (as any download does),
             // and one that turns out to be a page shows why the file is not
             // there any more. The download bubble has no tab of its own; it
-            // opens the address in a new one.
+            // opens the address in a new one. A download made in a tab bound
+            // to a proxy is asked for again in a new tab of that context -
+            // through that proxy, never by the default route - and one made
+            // in a private window only from a private window.
             let tab = caller.tab;
             core.db_then(
                 move |conn| {
                     let found = downloads::get(conn, id.id)?;
-                    let url = match found {
-                        Some(d) if downloads::retryable(&d) => d.url,
-                        Some(_) => return Ok(None),
-                        None => return Ok(None),
+                    let (url, context) = match found {
+                        Some(d) if d.private != private => return Ok(Err("another_window_kind")),
+                        Some(d) if downloads::retryable(&d) => (d.url, d.context),
+                        Some(_) | None => return Ok(Err("not_retryable")),
                     };
                     // The new attempt is a row of its own; the failed one goes.
                     downloads::remove(conn, id.id)?;
-                    Ok(Some(url))
+                    Ok(Ok((url, context)))
                 },
                 move |app, found| {
-                    let url = match found {
-                        Ok(Some(url)) => url,
-                        Ok(None) => {
+                    let (url, context) = match found {
+                        Ok(Ok(found)) => found,
+                        Ok(Err("another_window_kind")) => {
+                            return responder.send(Err(CmdError::invalid(
+                                "this download was made in another kind of window",
+                            )))
+                        }
+                        Ok(Err(_)) => {
                             return responder.send(Err(CmdError::invalid(
                                 "this download cannot be started again",
                             )))
@@ -886,14 +904,29 @@ pub fn handle(
                         return responder.send(Ok(Value::Null));
                     };
                     let core = &mut app.core;
-                    match tab.filter(|tab| win.strip.get(*tab).is_some()) {
+                    let own_tab = tab.filter(|tab| {
+                        win.strip
+                            .get(*tab)
+                            .is_some_and(|tab| tab.context == context)
+                    });
+                    match own_tab {
                         Some(tab) => win.navigate_display(core, tab, &url, false, false),
-                        None => win.open_url(
+                        None if context == crate::tabs::DEFAULT_CONTEXT => win.open_url(
                             core,
                             &url,
                             crate::browser::window::Disposition::Foreground,
                             None,
                         ),
+                        None => {
+                            win.open_tab(
+                                core,
+                                &url,
+                                crate::tabs::InsertAt::AfterActive,
+                                true,
+                                None,
+                                &context,
+                            );
+                        }
                     }
                     core.queue(AppAction::DownloadsChanged);
                     responder.send(Ok(Value::Null));

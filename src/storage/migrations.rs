@@ -435,6 +435,17 @@ CREATE TABLE proxy_subscription_dropped (
 ) WITHOUT ROWID;
 "#,
     },
+    Migration {
+        version: 13,
+        name: "the network context a download was made in",
+        // A download made in a tab bound to its own proxy is started again
+        // ("Retry") in a tab of that same context - through that proxy -
+        // and not by the default route; recorded downloads from before
+        // this were made in the default context.
+        sql: r#"
+ALTER TABLE downloads ADD COLUMN context TEXT NOT NULL DEFAULT 'default';
+"#,
+    },
 ];
 
 /// Schema of the installation-wide database (`global.db`).

@@ -4489,7 +4489,7 @@ fn step_download(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     }
     let rows = core
         .db
-        .call(|conn| crate::downloads::list(conn, "velocity-selftest", 5, 0))
+        .call(|conn| crate::downloads::list(conn, "velocity-selftest", 5, 0, false))
         .unwrap_or_default();
     let Some(row) = rows.first() else {
         return Poll::Pending;

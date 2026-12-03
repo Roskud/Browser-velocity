@@ -96,6 +96,16 @@ pub enum AppAction {
     ForceQuit,
 }
 
+/// A download under way, as the toolbar's indicator counts it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LiveDownload {
+    pub received: i64,
+    /// -1 when the size is unknown.
+    pub total: i64,
+    /// Made in a private window: counted only in private windows.
+    pub private: bool,
+}
+
 pub struct Core {
     /// Posts events to the UI thread.
     pub events: EventLoopProxy<UserEvent>,
@@ -160,8 +170,9 @@ pub struct Core {
     /// run did not get to exit cleanly. Cleared before the first tab of this
     /// run is created.
     pub pending_exit_clear: Option<crate::webview::host::DataKinds>,
-    /// Running downloads: row id -> (received, total) bytes.
-    pub downloads_live: HashMap<i64, (i64, i64)>,
+    /// Running downloads: row id -> bytes so far and in all, and whether a
+    /// private window made it.
+    pub downloads_live: HashMap<i64, LiveDownload>,
     /// Stored site permission decisions: (origin, kind) -> allow.
     pub permissions: HashMap<(String, String), bool>,
     /// The content filter shared by every web view of the profile.

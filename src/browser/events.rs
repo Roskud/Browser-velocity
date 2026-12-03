@@ -13,7 +13,10 @@ use super::{
     window::{BrowserWindow, Disposition, InfobarAction, ViewRole},
 };
 use crate::{
-    app::shell::{state::AppAction, Core},
+    app::shell::{
+        state::{AppAction, LiveDownload},
+        Core,
+    },
     downloads::{self, DownloadState},
     history::{self, Transition},
     navigation::{
@@ -1054,7 +1057,17 @@ impl BrowserWindow {
                 // progress that follows at once is routed by this number,
                 // and its writes queue up behind this one. (Waiting for the
                 // database held the window still while it was busy.)
-                let private = self.private;
+                // Where it was made goes with it: a private window lists
+                // only its own, and "Retry" goes by the tab's own route
+                // (an extension's window has the default one).
+                let origin = downloads::Origin {
+                    private: self.private,
+                    context: self
+                        .view_tabs
+                        .get(&view)
+                        .and_then(|tab| self.strip.get(*tab))
+                        .map_or_else(|| DEFAULT_CONTEXT.to_string(), |tab| tab.context.clone()),
+                };
                 core.last_download_id += 1;
                 let row = core.last_download_id;
                 core.db.execute("record a download", move |conn| {
@@ -1065,10 +1078,17 @@ impl BrowserWindow {
                         &insert_path,
                         &mime,
                         total_bytes,
-                        private,
+                        &origin,
                     )
                 });
-                core.downloads_live.insert(row, (0, total_bytes));
+                core.downloads_live.insert(
+                    row,
+                    LiveDownload {
+                        received: 0,
+                        total: total_bytes,
+                        private: self.private,
+                    },
+                );
                 if core.settings.notify_on_download_start {
                     self.toast("info", "toast.download_started", json!({ "name": name }));
                 }
@@ -1119,8 +1139,14 @@ impl BrowserWindow {
                 let Some(row) = self.downloads.get(&(view, key)).map(|(row, _)| *row) else {
                     return;
                 };
-                core.downloads_live
-                    .insert(row, (received_bytes, total_bytes));
+                core.downloads_live.insert(
+                    row,
+                    LiveDownload {
+                        received: received_bytes,
+                        total: total_bytes,
+                        private: self.private,
+                    },
+                );
                 let state = if paused {
                     DownloadState::Paused
                 } else {
