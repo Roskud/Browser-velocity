@@ -1046,11 +1046,17 @@ mod tests {
         let conn = conn();
         let mut ids = Vec::new();
         for (url, state) in [
-            ("https://example.com/a.zip", Some(DownloadState::Interrupted)),
+            (
+                "https://example.com/a.zip",
+                Some(DownloadState::Interrupted),
+            ),
             ("http://example.com/b.zip", Some(DownloadState::Cancelled)),
             ("https://example.com/c.zip", Some(DownloadState::Completed)),
             ("https://example.com/d.zip", None),
-            ("blob:https://example.com/1", Some(DownloadState::Interrupted)),
+            (
+                "blob:https://example.com/1",
+                Some(DownloadState::Interrupted),
+            ),
             ("data:text/plain,hi", Some(DownloadState::Interrupted)),
         ] {
             let id = insert(&conn, url, "/d/x", "", -1, false).unwrap();

@@ -464,6 +464,13 @@ const views = {
           title: t("zoom.reset"),
           attrs: { "data-action": "volume-reset" },
         });
+        const flush = () => {
+          clearTimeout(sendTimer);
+          sendTimer = 0;
+          if (lastSent === vol) return;
+          lastSent = vol;
+          send("tabs.volume", { id: tab.id, percent: vol });
+        };
         const sync = (next, immediate) => {
           vol = next;
           if (vol > 0) lastNonZero = vol;
@@ -473,12 +480,6 @@ const views = {
           const label = vol === 0 ? t("tab.unmute") : t("tab.mute");
           muteBtn.title = label;
           muteBtn.setAttribute("aria-label", label);
-          const flush = () => {
-            sendTimer = 0;
-            if (lastSent === vol) return;
-            lastSent = vol;
-            send("tabs.volume", { id: tab.id, percent: vol });
-          };
           clearTimeout(sendTimer);
           if (immediate) flush();
           else sendTimer = setTimeout(flush, 60);
@@ -497,7 +498,10 @@ const views = {
           if (v >= 95 && v <= 105) v = 100;
           sync(v, true);
         });
-        current.cleanup.push(() => clearTimeout(sendTimer));
+        // The menu closing right after a drag still sets where it ended.
+        current.cleanup.push(() => {
+          if (sendTimer) flush();
+        });
         return { node: h("div.menu-volume", muteBtn, slider, valueBtn) };
       })(),
       proxyItems.length ? "-" : null,
