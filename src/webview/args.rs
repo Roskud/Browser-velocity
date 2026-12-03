@@ -128,6 +128,29 @@ pub fn check_args_are_safe(args: &str) -> Result<(), ArgsError> {
     Ok(())
 }
 
+/// Every lookup the engine would make itself fails before it reaches the
+/// network; only loopback names are left (the gateway's address, and pages
+/// on this computer, which the engine reaches directly). Chromium's own
+/// advice for a proxy that must not leak DNS. The switch is on the
+/// forbidden list: this fixed rule is added by `build_browser_args` after
+/// the check, so it cannot come in any other way.
+const NO_ENGINE_LOOKUPS: &str = "--host-resolver-rules=\"MAP * ~NOTFOUND , EXCLUDE 127.0.0.1 , \
+EXCLUDE localhost , EXCLUDE *.localhost , EXCLUDE ::1 , EXCLUDE [::1]\"";
+
+/// Whether the engine is kept from looking up names itself. In the strict
+/// mode - every request to the gateway, which has the proxy resolve names,
+/// and WebRTC kept to the proxy - the engine has no name to look up, yet
+/// WebRTC looked up the names of its STUN and TURN servers itself, by DNS,
+/// around the proxy (the self-test's record of the engine showed it), and
+/// went on to reach the TURN server through the proxy by name all the
+/// same. Where the user has let WebRTC use UDP directly, its STUN servers
+/// have to be found, so the rule is left out.
+pub fn engine_lookups_blocked(config: &BrowserArgsConfig) -> bool {
+    config.kill_switch
+        && matches!(config.network, NetworkMode::Gateway { .. })
+        && webrtc_is_guarded(config)
+}
+
 /// WebRTC IP handling policy value for the Chromium switch, if any.
 fn webrtc_policy_value(config: &BrowserArgsConfig) -> Option<&'static str> {
     match config.webrtc {
@@ -223,8 +246,12 @@ pub fn build_browser_args(config: &BrowserArgsConfig) -> Result<String, ArgsErro
         args.push("--disable-gpu".into());
     }
 
-    let joined = args.join(" ");
+    let mut joined = args.join(" ");
     check_args_are_safe(&joined)?;
+    if engine_lookups_blocked(config) {
+        joined.push(' ');
+        joined.push_str(NO_ENGINE_LOOKUPS);
+    }
     Ok(joined)
 }
 
@@ -312,6 +339,75 @@ mod tests {
         assert!(!webrtc_is_guarded(&default_context_config(
             &relaxed, gateway
         )));
+    }
+
+    #[test]
+    fn only_the_strict_mode_keeps_the_engine_from_looking_up_names() {
+        use crate::{proxy::config::ProxyMode, settings::Settings};
+        let gateway = NetworkMode::Gateway { port: 1 };
+        let blocked = |config: &BrowserArgsConfig| {
+            let args = build_browser_args(config).unwrap();
+            assert_eq!(
+                args.contains("--host-resolver-rules"),
+                engine_lookups_blocked(config),
+                "{args}"
+            );
+            engine_lookups_blocked(config)
+        };
+        // A mandatory proxy, WebRTC kept to it: nothing to look up.
+        let fixed = Settings {
+            proxy_mode: ProxyMode::Fixed,
+            ..Settings::default()
+        };
+        let strict = default_context_config(&fixed, gateway.clone());
+        assert!(blocked(&strict));
+        let args = build_browser_args(&strict).unwrap();
+        assert!(args.ends_with(
+            "--host-resolver-rules=\"MAP * ~NOTFOUND , EXCLUDE 127.0.0.1 , EXCLUDE localhost , \
+             EXCLUDE *.localhost , EXCLUDE ::1 , EXCLUDE [::1]\""
+        ));
+        // A tab bound to a proxy is always strict.
+        assert!(blocked(&BrowserArgsConfig {
+            network: gateway.clone(),
+            webrtc: WebRtcPolicy::Auto,
+            kill_switch: true,
+            hardware_acceleration: true,
+        }));
+        // Browsing directly behind the gateway, a proxy without the kill
+        // switch, a PAC script (which may send a site directly), the
+        // system's settings, a direct connection: lookups stay.
+        assert!(!blocked(&default_context_config(
+            &Settings::default(),
+            gateway.clone()
+        )));
+        let optional = Settings {
+            proxy_kill_switch: false,
+            ..fixed.clone()
+        };
+        assert!(!blocked(&default_context_config(
+            &optional,
+            gateway.clone()
+        )));
+        for network in [
+            NetworkMode::PacUrl("https://pac.example/proxy.pac".into()),
+            NetworkMode::System,
+            NetworkMode::Direct,
+        ] {
+            assert!(!blocked(&BrowserArgsConfig {
+                network,
+                webrtc: WebRtcPolicy::Auto,
+                kill_switch: true,
+                hardware_acceleration: true,
+            }));
+        }
+        // WebRTC let onto UDP by the user needs its STUN servers found.
+        let relaxed = Settings {
+            webrtc_policy: WebRtcPolicy::Default,
+            ..fixed
+        };
+        assert!(!blocked(&default_context_config(&relaxed, gateway)));
+        // The switch still cannot come in any other way.
+        assert!(check_args_are_safe("--host-resolver-rules=MAP * 1.2.3.4").is_err());
     }
 
     #[test]
@@ -430,14 +526,26 @@ mod tests {
             for webrtc in policies {
                 for kill_switch in [false, true] {
                     for hardware_acceleration in [false, true] {
-                        let args = build_browser_args(&BrowserArgsConfig {
+                        let config = BrowserArgsConfig {
                             network: network.clone(),
                             webrtc,
                             kill_switch,
                             hardware_acceleration,
-                        })
-                        .unwrap();
-                        check_args_are_safe(&args).unwrap();
+                        };
+                        let args = build_browser_args(&config).unwrap();
+                        // The one forbidden switch the browser adds itself
+                        // is its own fixed rule, only where it belongs and
+                        // only once; everything else passes the check.
+                        assert_eq!(
+                            args.matches("--host-resolver-rules").count(),
+                            usize::from(engine_lookups_blocked(&config)),
+                            "{args}"
+                        );
+                        assert_eq!(
+                            args.contains(NO_ENGINE_LOOKUPS),
+                            engine_lookups_blocked(&config)
+                        );
+                        check_args_are_safe(&args.replace(NO_ENGINE_LOOKUPS, "")).unwrap();
                     }
                 }
             }

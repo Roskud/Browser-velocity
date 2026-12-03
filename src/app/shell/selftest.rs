@@ -441,6 +441,12 @@ fn serve(
             "",
             IDLE_PAGE.as_bytes().to_vec(),
         ),
+        "/webrtc-page" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            "",
+            WEBRTC_PAGE.as_bytes().to_vec(),
+        ),
         "/name-hints" => (
             "200 OK",
             "text/html; charset=utf-8",
@@ -539,6 +545,8 @@ pub struct SelfTest {
     net_log_dir: PathBuf,
     /// Progress of `step_names_through_proxy`.
     names: Option<NameCheck>,
+    /// Progress of `step_webrtc_through_proxy`.
+    webrtc: Option<WebRtcCheck>,
     /// Start of the idle measurement: when, and the processor time used
     /// until then by the browser process and by the engine (ms).
     idle_start: Option<(Instant, u64, u64)>,
@@ -690,6 +698,37 @@ const NAME_HINTS: &[(&str, &str)] = &[
     ("stun", "stun.velocity-hints.invalid"),
     ("turn", "turn.velocity-hints.invalid"),
 ];
+
+/// A WebRTC call that gathers its candidates with a STUN server named in
+/// the address (`?stun=ip:port`) and puts them in `window.__webrtc`.
+const WEBRTC_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Velocity WebRTC</title></head>
+<body><p>call</p>
+<script>
+(async () => {
+  const stun = new URLSearchParams(location.search).get("stun");
+  const candidates = [];
+  let state = "started";
+  try {
+    const call = new RTCPeerConnection({ iceServers: [{ urls: "stun:" + stun }] });
+    window.__call = call;
+    call.createDataChannel("probe");
+    call.onicecandidate = (event) => {
+      if (event.candidate && event.candidate.candidate) candidates.push(event.candidate.candidate);
+    };
+    const gathered = new Promise((resolve) => {
+      call.onicegatheringstatechange = () => { if (call.iceGatheringState === "complete") resolve(); };
+      setTimeout(resolve, 8000);
+    });
+    await call.setLocalDescription(await call.createOffer());
+    await gathered;
+    state = call.iceGatheringState;
+  } catch (error) {
+    state = "error: " + error;
+  }
+  window.__webrtc = { state, candidates };
+  document.title = "Velocity WebRTC done";
+})();
+</script></body></html>"#;
 
 const NAME_HINTS_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Velocity Name Hints</title>
 <link rel="dns-prefetch" href="//dns-prefetch.velocity-hints.invalid">
@@ -957,6 +996,11 @@ impl SelfTest {
                     run: step_names_through_proxy,
                 },
                 Step {
+                    name: "proxied_tab_webrtc_sends_nothing_around_the_proxy",
+                    timeout: second(60),
+                    run: step_webrtc_through_proxy,
+                },
+                Step {
                     name: "data_is_cleared_in_every_open_store",
                     timeout: second(60),
                     run: step_clear_data,
@@ -1034,6 +1078,7 @@ impl SelfTest {
             many: None,
             net_log_dir,
             names: None,
+            webrtc: None,
             idle_start: None,
             menu_phase: 0,
             menu_shape: (0, 0),
@@ -5116,14 +5161,35 @@ fn step_names_through_proxy(test: &mut SelfTest, app: &mut App, first: bool) -> 
             }
         })
         .collect();
+    // Names the engine asked its resolver about and had answered on this
+    // computer: nothing left it, but the report says so.
+    let local: Vec<String> = findings
+        .asked_locally()
+        .into_iter()
+        .filter(|name| *name != page.as_str() && *name != marker.as_str())
+        .map(|name| {
+            let events = findings
+                .lookups
+                .get(name)
+                .map(|events| events.join(" | "))
+                .unwrap_or_default();
+            format!("{name}: [{events}]")
+        })
+        .collect();
     let detail = format!(
-        "engine record of {} events, {}; {}",
+        "engine record of {} events, {}; {}; asked of the engine's resolver and answered on \
+         this computer: {}",
         findings.events,
         record
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("?"),
-        described.join("; ")
+        described.join("; "),
+        if local.is_empty() {
+            "none".to_string()
+        } else {
+            local.join("; ")
+        }
     );
     // Only host names: the two page addresses carry a path, which no
     // lookup does.
@@ -5133,18 +5199,221 @@ fn step_names_through_proxy(test: &mut SelfTest, app: &mut App, first: bool) -> 
         .filter(|name| *name != page.as_str() && *name != marker.as_str())
         .collect();
     if !looked_up.is_empty() {
+        // What each lookup was, in the record's own words.
+        let lookups: Vec<String> = looked_up
+            .iter()
+            .map(|name| {
+                let events = findings
+                    .lookups
+                    .get(*name)
+                    .map(|events| events.join(" | "))
+                    .unwrap_or_default();
+                format!("{name}: [{events}]")
+            })
+            .collect();
         return Poll::Fail(format!(
-            "the engine looked up {} itself, around the proxy - {detail}",
-            looked_up.join(", ")
+            "the engine looked up {} itself, beyond this computer and around the proxy - {detail}; the lookups: {}",
+            looked_up.join(", "),
+            lookups.join("; ")
         ));
     }
     Poll::Pass(format!(
-        "no name was looked up by the engine itself - {detail}"
+        "no name was looked up by the engine itself beyond this computer - {detail}"
     ))
 }
 
 fn second_of(n: u64) -> Duration {
     Duration::from_secs(n)
+}
+
+/// Progress of `step_webrtc_through_proxy`.
+struct WebRtcCheck {
+    phase: u8,
+    /// Stands in for a STUN server: a UDP socket on this computer's own
+    /// address, which only counts what reaches it.
+    socket: std::net::UdpSocket,
+    stun: String,
+    control_tab: Option<TabId>,
+    /// What the call in an ordinary tab gathered and sent: its candidates
+    /// and the packets that reached the stand-in.
+    control: Option<(Vec<String>, usize)>,
+    answer: Arc<std::sync::Mutex<Option<String>>>,
+    asked: bool,
+}
+
+impl WebRtcCheck {
+    /// Packets that have reached the stand-in since the last count.
+    fn packets(&self) -> usize {
+        let mut buffer = [0u8; 1500];
+        let mut count = 0;
+        while self.socket.recv_from(&mut buffer).is_ok() {
+            count += 1;
+        }
+        count
+    }
+}
+
+/// The address of this computer that traffic to the outside leaves from,
+/// found without sending anything (a UDP socket only picks its route).
+fn own_address() -> Option<std::net::IpAddr> {
+    let probe = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    probe.connect("192.0.2.1:9").ok()?;
+    let ip = probe.local_addr().ok()?.ip();
+    (!ip.is_loopback() && !ip.is_unspecified()).then_some(ip)
+}
+
+/// The candidates of a WebRTC call that use UDP: each would tell a STUN
+/// server or the other side an address, around the proxy.
+fn udp_candidates(candidates: &[String]) -> Vec<&String> {
+    candidates
+        .iter()
+        .filter(|candidate| {
+            candidate
+                .split_whitespace()
+                .nth(2)
+                .is_some_and(|transport| transport.eq_ignore_ascii_case("udp"))
+        })
+        .collect()
+}
+
+/// WebRTC sends UDP straight to STUN servers and peers, which reveals the
+/// real address to them whatever the proxy; a tab bound to a proxy runs with
+/// the policy that forbids UDP outside the proxy. The same call - a STUN
+/// server on this computer's own address - is made first in an ordinary tab,
+/// where it must reach the server (else the check would prove nothing), then
+/// in the tab bound to the proxy, where no packet may reach it and no UDP
+/// candidate may be gathered.
+fn step_webrtc_through_proxy(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    let Some(fixture) = &test.proxy else {
+        return Poll::Fail("no proxy fixture".into());
+    };
+    let core = &mut app.core;
+    let Some(win) = app.windows.values_mut().next() else {
+        return Poll::Fail("no window".into());
+    };
+    if first {
+        let Some(ip) = own_address() else {
+            return Poll::Skip("this computer has no address outside itself".into());
+        };
+        let socket = match std::net::UdpSocket::bind((ip, 0)) {
+            Ok(socket) => socket,
+            Err(err) => return Poll::Fail(format!("cannot open the stand-in STUN server: {err}")),
+        };
+        if let Err(err) = socket.set_nonblocking(true) {
+            return Poll::Fail(format!("cannot open the stand-in STUN server: {err}"));
+        }
+        let stun = match socket.local_addr() {
+            Ok(address) => address.to_string(),
+            Err(err) => return Poll::Fail(format!("cannot open the stand-in STUN server: {err}")),
+        };
+        let control_tab = win.open_tab(
+            core,
+            &test.server.url(&format!("/webrtc-page?stun={stun}")),
+            InsertAt::End,
+            false,
+            None,
+            DEFAULT_CONTEXT,
+        );
+        test.webrtc = Some(WebRtcCheck {
+            phase: 0,
+            socket,
+            stun,
+            control_tab: Some(control_tab),
+            control: None,
+            answer: Arc::new(std::sync::Mutex::new(None)),
+            asked: false,
+        });
+        return Poll::Pending;
+    }
+    let Some(check) = &mut test.webrtc else {
+        return Poll::Fail("the check was not started".into());
+    };
+    let tab = match check.phase {
+        0 => check.control_tab.unwrap_or(fixture.tab),
+        _ => fixture.tab,
+    };
+    let done = win
+        .strip
+        .get(tab)
+        .is_some_and(|tab| !tab.loading && tab.title == "Velocity WebRTC done");
+    if !done {
+        return Poll::Pending;
+    }
+    // The call has finished gathering: what did the page see?
+    let answer = check.answer.lock().ok().and_then(|mut slot| slot.take());
+    let Some(answer) = answer else {
+        if !check.asked {
+            let Some(view) = win.view(tab) else {
+                return Poll::Fail("the tab of the call has no view".into());
+            };
+            let slot = check.answer.clone();
+            view.eval_with_result("JSON.stringify(window.__webrtc)", move |answer| {
+                if let Ok(mut slot) = slot.lock() {
+                    *slot = Some(answer);
+                }
+            });
+            check.asked = true;
+        }
+        return Poll::Pending;
+    };
+    check.asked = false;
+    // The engine answers with a JSON string holding the JSON of the result.
+    let result = serde_json::from_str::<String>(&answer)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+    let Some(result) = result else {
+        return Poll::Fail(format!("the call's result could not be read: {answer:?}"));
+    };
+    let candidates: Vec<String> = result["candidates"]
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .filter_map(|candidate| candidate.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let state = result["state"].as_str().unwrap_or("?").to_string();
+    let packets = check.packets();
+    if check.phase == 0 {
+        if packets == 0 {
+            return Poll::Fail(format!(
+                "in an ordinary tab the call ({state}, {} candidate(s)) sent nothing to the stand-in \
+                 STUN server at {}, so the check would prove nothing",
+                candidates.len(),
+                check.stun
+            ));
+        }
+        check.control = Some((candidates, packets));
+        if let Some(control_tab) = check.control_tab.take() {
+            win.close_tab(core, control_tab);
+        }
+        win.navigate_display(
+            core,
+            fixture.tab,
+            &format!("http://{PROXY_ONLY_HOST}/webrtc-page?stun={}", check.stun),
+            true,
+            false,
+        );
+        check.phase = 1;
+        return Poll::Pending;
+    }
+    let (control, control_packets) = check.control.clone().unwrap_or_default();
+    let udp = udp_candidates(&candidates);
+    let detail = format!(
+        "in an ordinary tab the call gathered {} candidate(s), {} over UDP, and {control_packets} \
+         packet(s) reached the stand-in STUN server; in the tab bound to the proxy it ended \
+         {state:?} with {} candidate(s), {} over UDP, and {packets} packet(s) reached it",
+        control.len(),
+        udp_candidates(&control).len(),
+        candidates.len(),
+        udp.len(),
+    );
+    if packets > 0 || !udp.is_empty() {
+        return Poll::Fail(format!(
+            "WebRTC went around the proxy - {detail}; UDP candidates: {udp:?}"
+        ));
+    }
+    Poll::Pass(detail)
 }
 
 /// Clearing browsing data reaches every store that is open.
