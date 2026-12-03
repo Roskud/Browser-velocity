@@ -375,18 +375,30 @@ pub fn is_private(conn: &Connection, id: i64) -> Result<bool> {
         .unwrap_or(false))
 }
 
+/// Records the progress of a running download. `interrupted`: the engine
+/// stopped it (why, as `interrupt_reason_<n>`) and it waits to be resumed -
+/// kept in `error` while it does, so that the list says it failed rather
+/// than that the user paused it; `None` (running again, or paused by the
+/// user) clears it.
 pub fn update_progress(
     conn: &Connection,
     id: i64,
     received_bytes: i64,
     total_bytes: i64,
     state: DownloadState,
+    interrupted: Option<&str>,
 ) -> Result<()> {
     conn.prepare_cached(
-        "UPDATE downloads SET received_bytes = ?2, total_bytes = ?3, state = ?4
+        "UPDATE downloads SET received_bytes = ?2, total_bytes = ?3, state = ?4, error = ?5
          WHERE id = ?1 AND state IN ('in_progress', 'paused')",
     )?
-    .execute(params![id, received_bytes, total_bytes, state.as_str()])?;
+    .execute(params![
+        id,
+        received_bytes,
+        total_bytes,
+        state.as_str(),
+        interrupted
+    ])?;
     Ok(())
 }
 
@@ -902,7 +914,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(active_count(&conn).unwrap(), 1);
-        update_progress(&conn, id, 400, 1000, DownloadState::InProgress).unwrap();
+        update_progress(&conn, id, 400, 1000, DownloadState::InProgress, None).unwrap();
         let d = get(&conn, id).unwrap().unwrap();
         assert_eq!(
             (d.received_bytes, d.state),
@@ -927,7 +939,7 @@ mod tests {
         assert_eq!(active_count(&conn).unwrap(), 0);
 
         // A delayed progress event cannot revert a finished download back to in_progress.
-        update_progress(&conn, id, 600, 1000, DownloadState::InProgress).unwrap();
+        update_progress(&conn, id, 600, 1000, DownloadState::InProgress, None).unwrap();
         let after = get(&conn, id).unwrap().unwrap();
         assert_eq!(after.state, DownloadState::Completed);
         assert_eq!(after.received_bytes, 1000);
@@ -946,6 +958,59 @@ mod tests {
         let fast_row = get(&conn, fast).unwrap().unwrap();
         assert_eq!(fast_row.state, DownloadState::Completed);
         assert_eq!((fast_row.received_bytes, fast_row.total_bytes), (512, 512));
+    }
+
+    #[test]
+    fn a_download_the_engine_stopped_says_why_until_it_runs_again() {
+        let conn = conn();
+        let id = insert(
+            &conn,
+            "https://example.com/big.iso",
+            "/d/big.iso",
+            "",
+            1000,
+            false,
+        )
+        .unwrap();
+        update_progress(&conn, id, 300, 1000, DownloadState::InProgress, None).unwrap();
+        // The network failed; the engine can resume it: still active,
+        // waiting to be resumed, with the reason.
+        update_progress(
+            &conn,
+            id,
+            300,
+            1000,
+            DownloadState::Paused,
+            Some("interrupt_reason_12"),
+        )
+        .unwrap();
+        let stopped = get(&conn, id).unwrap().unwrap();
+        assert_eq!(stopped.state, DownloadState::Paused);
+        assert!(stopped.state.is_active());
+        assert_eq!(stopped.error.as_deref(), Some("interrupt_reason_12"));
+        assert_eq!(active_count(&conn).unwrap(), 1);
+        // Resumed: running, and the reason is gone.
+        update_progress(&conn, id, 400, 1000, DownloadState::InProgress, None).unwrap();
+        let running = get(&conn, id).unwrap().unwrap();
+        assert_eq!(running.state, DownloadState::InProgress);
+        assert_eq!(running.error, None);
+        // Paused by the user: no reason.
+        update_progress(&conn, id, 450, 1000, DownloadState::Paused, None).unwrap();
+        assert_eq!(get(&conn, id).unwrap().unwrap().error, None);
+        // A late report cannot touch a download that has ended.
+        finish(&conn, id, DownloadState::Cancelled, None, None).unwrap();
+        update_progress(
+            &conn,
+            id,
+            500,
+            1000,
+            DownloadState::Paused,
+            Some("interrupt_reason_14"),
+        )
+        .unwrap();
+        let ended = get(&conn, id).unwrap().unwrap();
+        assert_eq!(ended.state, DownloadState::Cancelled);
+        assert_eq!(ended.error, None);
     }
 
     #[test]

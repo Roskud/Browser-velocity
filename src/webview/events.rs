@@ -20,7 +20,14 @@ pub enum DownloadEvent {
         key: u64,
         received_bytes: i64,
         total_bytes: i64,
+        /// Stopped, and can be resumed.
         paused: bool,
+        /// Stopped by the engine, not by the user: why
+        /// (`interrupt_reason_<n>`, as `Finished::error`). A network
+        /// failure the engine could resume is still a failure, not a
+        /// pause the user chose, and is shown as such. `None` when the
+        /// download runs or the user paused it.
+        interrupted: Option<String>,
     },
     /// The page started the download of an extension's package from a
     /// store; it was not saved, so that the extension is installed instead

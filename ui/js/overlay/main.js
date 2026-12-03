@@ -1001,7 +1001,12 @@ const views = {
         h(
           "div.info",
           h("div.name", { text: name, title: item.path }),
-          h("div.sub", { class: note || item.state === "interrupted" ? "failed" : "", text: note || line, title: note || line }),
+          h("div.sub", {
+            // Failed, or stopped by the engine and waiting to be resumed.
+            class: note || item.state === "interrupted" || (paused && item.error) ? "failed" : "",
+            text: note || line,
+            title: note || line,
+          }),
           // Of unknown size, or before the first bytes: a moving stripe.
           running || (paused && known)
             ? h(
@@ -1055,7 +1060,15 @@ const views = {
     // row out of the list and back drops a press or the focus on it.
     const rows = new Map();
     const shapeOf = (item) =>
-      [item.state, item.path, item.danger, item.total_bytes > 0, asking === item.id, notes.get(item.id) || ""].join("|");
+      [
+        item.state,
+        item.path,
+        item.danger,
+        item.total_bytes > 0,
+        asking === item.id,
+        notes.get(item.id) || "",
+        item.state === "paused" && !!item.error,
+      ].join("|");
     const update = (node, item) => {
       const element = Array.isArray(node) ? node[0] : node;
       const bar = element.querySelector(".dl-bar");

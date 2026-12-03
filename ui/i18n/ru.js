@@ -1435,6 +1435,8 @@ export default {
   "dl.state.progress_unknown": "Получено {done}",
   "dl.state.paused": "Приостановлено · {done} из {total}",
   "dl.state.paused_unknown": "Приостановлено · {done}",
+  "dl.state.interrupted": "Прервано",
+  "dl.state.interrupted_reason": "Прервано: {reason}",
   "dl.state.cancelled": "Отменено",
   "dl.state.failed": "Ошибка",
   "dl.state.failed_reason": "Ошибка: {reason}",

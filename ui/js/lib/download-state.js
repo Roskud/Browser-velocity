@@ -46,8 +46,9 @@ export function failureReason(error) {
 
 /**
  * The line under a download's name: "18 MB of 50 MB", "Paused · 512 KB",
- * "Failed: network error"… A running download that has received nothing
- * yet is "Starting…".
+ * "Interrupted: network error · 512 KB of 2 MB" (the engine stopped it and
+ * it can be resumed), "Failed: network error"… A running download that has
+ * received nothing yet is "Starting…".
  */
 export function stateLine(item) {
   const size = item.total_bytes > 0 ? formatBytes(item.total_bytes) : "";
@@ -56,8 +57,17 @@ export function stateLine(item) {
     case "in_progress":
       if (!(item.received_bytes > 0)) return t("downloads.starting");
       return size ? t("dl.state.progress", { done, total: size }) : t("dl.state.progress_unknown", { done });
-    case "paused":
+    case "paused": {
+      if (item.error) {
+        // Stopped by the engine - a network or server failure it can go on
+        // from - not paused by the user: said so, with the reason.
+        const reason = failureReason(item.error);
+        const head = reason ? t("dl.state.interrupted_reason", { reason }) : t("dl.state.interrupted");
+        const progress = size ? t("dl.state.progress", { done, total: size }) : t("dl.state.progress_unknown", { done });
+        return `${head} · ${progress}`;
+      }
       return size ? t("dl.state.paused", { done, total: size }) : t("dl.state.paused_unknown", { done });
+    }
     case "completed":
       return [size, relativeTime(item.ended_at || item.started_at)].filter(Boolean).join(" · ");
     case "cancelled":

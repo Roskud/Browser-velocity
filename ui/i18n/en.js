@@ -1433,6 +1433,8 @@ export default {
   "dl.state.progress_unknown": "{done} received",
   "dl.state.paused": "Paused · {done} of {total}",
   "dl.state.paused_unknown": "Paused · {done}",
+  "dl.state.interrupted": "Interrupted",
+  "dl.state.interrupted_reason": "Interrupted: {reason}",
   "dl.state.cancelled": "Cancelled",
   "dl.state.failed": "Failed",
   "dl.state.failed_reason": "Failed: {reason}",

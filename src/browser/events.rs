@@ -1114,6 +1114,7 @@ impl BrowserWindow {
                 received_bytes,
                 total_bytes,
                 paused,
+                interrupted,
             } => {
                 let Some(row) = self.downloads.get(&(view, key)).map(|(row, _)| *row) else {
                     return;
@@ -1126,7 +1127,14 @@ impl BrowserWindow {
                     DownloadState::InProgress
                 };
                 core.db.execute("download progress", move |conn| {
-                    downloads::update_progress(conn, row, received_bytes, total_bytes, state)
+                    downloads::update_progress(
+                        conn,
+                        row,
+                        received_bytes,
+                        total_bytes,
+                        state,
+                        interrupted.as_deref(),
+                    )
                 });
                 core.queue(AppAction::DownloadsChanged);
             }

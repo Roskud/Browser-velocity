@@ -586,6 +586,25 @@ test("downloads: sizes, reasons and states in Russian", async ({ page }) => {
   expect(errors).toEqual([]);
 });
 
+test("downloads: one the network stopped says so and can be resumed; one the user paused is a pause", async ({ page }) => {
+  const errors = await open(page, "downloads", {
+    "downloads.list": [
+      { id: 1, url: "https://example.com/b.iso", path: "C:\\Users\\me\\Downloads\\b.iso", mime: "", total_bytes: 6203355136, received_bytes: 1610612736, state: "paused", danger: "safe", error: "interrupt_reason_14", started_at: 1, ended_at: null },
+      { id: 2, url: "https://example.com/c.iso", path: "C:\\Users\\me\\Downloads\\c.iso", mime: "", total_bytes: 6203355136, received_bytes: 1610612736, state: "paused", danger: "safe", error: null, started_at: 1, ended_at: null },
+      { id: 3, url: "https://example.com/d.iso", path: "C:\\Users\\me\\Downloads\\d.iso", mime: "", total_bytes: 1000, received_bytes: 0, state: "in_progress", danger: "safe", error: null, started_at: 1, ended_at: null },
+    ],
+  }, "ru");
+  const rows = page.locator(".list-item.download");
+  await expect(rows.nth(0).locator(".danger-text")).toHaveText("Прервано: сбой сети · 1,5\u00a0ГБ из 5,78\u00a0ГБ");
+  await rows.nth(0).getByRole("button", { name: "Продолжить" }).click();
+  expect(await page.evaluate(() => window.__mock.last("downloads.resume"))).toEqual({ id: 1 });
+  await expect(rows.nth(1)).toContainText("Приостановлено · 1,5\u00a0ГБ из 5,78\u00a0ГБ");
+  await expect(rows.nth(1).locator(".danger-text")).toHaveCount(0);
+  // Nothing received yet: starting, as the toolbar's popup says.
+  await expect(rows.nth(2)).toContainText("Начинается…");
+  expect(errors).toEqual([]);
+});
+
 test("downloads: clearing is offered only when something has finished, and a failed removal is not reported as done", async ({ page }) => {
   let errors = await open(page, "downloads", {
     "downloads.list": [

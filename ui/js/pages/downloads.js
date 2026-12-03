@@ -1,8 +1,8 @@
 // velocity://downloads
 import { call, on } from "../lib/bridge.js";
 import { h, icon, mount, debounce } from "../lib/dom.js";
-import { t, has } from "../lib/i18n.js";
-import { formatBytes, relativeTime } from "../lib/format.js";
+import { t } from "../lib/i18n.js";
+import { stateLine } from "../lib/download-state.js";
 import { initPage, confirmDialog, emptyState, showError, toast } from "../lib/page.js";
 
 await initPage("page.downloads");
@@ -95,62 +95,9 @@ async function open(item) {
   if (ok) await act("downloads.open", item.id, { confirmed: true });
 }
 
-// Why the engine stopped a download (COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON,
-// sent as "interrupt_reason_<n>"), in a few plain words.
-const INTERRUPT_REASONS = {
-  1: "file",
-  2: "access_denied",
-  3: "disk_full",
-  4: "name_too_long",
-  5: "too_large",
-  6: "virus",
-  7: "file",
-  8: "policy",
-  9: "security_check",
-  10: "file",
-  11: "file",
-  12: "network",
-  13: "timeout",
-  14: "network",
-  15: "server",
-  16: "network",
-  17: "server",
-  18: "server_file",
-  19: "server_file",
-  20: "no_permission",
-  21: "certificate",
-  22: "no_permission",
-  23: "server",
-  24: "server",
-  25: "server_file",
-  27: "browser_closed",
-  29: "crashed",
-};
-
-function failureReason(error) {
-  if (!error) return "";
-  const number = /^interrupt_reason_(\d+)$/.exec(error);
-  const reason = number ? INTERRUPT_REASONS[number[1]] : error;
-  return reason && has(`dl.error.${reason}`) ? t(`dl.error.${reason}`) : "";
-}
-
-function stateLine(item) {
-  const size = item.total_bytes > 0 ? formatBytes(item.total_bytes) : "";
-  const done = formatBytes(item.received_bytes);
-  switch (item.state) {
-    case "in_progress":
-      return size ? t("dl.state.progress", { done, total: size }) : t("dl.state.progress_unknown", { done });
-    case "paused":
-      return size ? t("dl.state.paused", { done, total: size }) : t("dl.state.paused_unknown", { done });
-    case "completed":
-      return [size, relativeTime(item.ended_at || item.started_at)].filter(Boolean).join(" · ");
-    case "cancelled":
-      return t("dl.state.cancelled");
-    default: {
-      const reason = failureReason(item.error);
-      return reason ? t("dl.state.failed_reason", { reason }) : t("dl.state.failed");
-    }
-  }
+/** A download the engine stopped (not the user), that can be resumed. */
+function stopped(item) {
+  return item.state === "paused" && !!item.error;
 }
 
 function itemRow(item) {
@@ -159,7 +106,9 @@ function itemRow(item) {
   const percent = done ? 100 : item.total_bytes > 0 ? Math.min(100, (item.received_bytes / item.total_bytes) * 100) : 0;
   const name = h(done ? "button.linkish.title" : "div.title", { text: fileName(item.path), title: fileName(item.path) });
   if (done) name.addEventListener("click", () => open(item));
-  const failed = !active && !done && item.state !== "cancelled";
+  // Failed, or stopped by the engine and waiting to be resumed (a network
+  // failure): the line under it says why, in red.
+  const failed = (!active && !done && item.state !== "cancelled") || stopped(item);
   return h(
     "div.list-item.download",
     { class: item.state },
@@ -220,7 +169,7 @@ const rows = new Map();
 
 /** What a row is made of, apart from its progress. */
 function shapeOf(item) {
-  return [item.state, item.path, item.url, item.danger, item.total_bytes > 0].join("|");
+  return [item.state, item.path, item.url, item.danger, item.total_bytes > 0, stopped(item)].join("|");
 }
 
 function rowFor(item) {

@@ -1912,6 +1912,7 @@ impl DownloadTracker {
                     received_bytes: received,
                     total_bytes: total,
                     paused: false,
+                    interrupted: None,
                 }));
                 Ok(())
             })),
@@ -1939,25 +1940,33 @@ impl DownloadTracker {
                         received_bytes: received,
                         total_bytes: total,
                         paused: false,
+                        interrupted: None,
                     }));
                     return Ok(());
                 }
+                let mut reason = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON::default();
+                let _ = operation.InterruptReason(&mut reason);
                 if state == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED
                     && com_bool(|v| operation.CanResume(v))
                 {
-                    // Paused by the user: still an active download.
+                    // Still an active download that can be resumed - but
+                    // the engine reports a network or server failure it
+                    // could resume the same way as a pause the user asked
+                    // for. Only the latter is a pause.
+                    let interrupted = (reason
+                        != COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED)
+                        .then(|| format!("interrupt_reason_{}", reason.0));
                     state_sink.send(ViewEvent::Download(DownloadEvent::Progress {
                         key,
                         received_bytes: received,
                         total_bytes: total,
                         paused: true,
+                        interrupted,
                     }));
                     return Ok(());
                 }
                 state_operations.borrow_mut().remove(&key);
                 let success = state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED;
-                let mut reason = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON::default();
-                let _ = operation.InterruptReason(&mut reason);
                 let result_path = com_string(|v| operation.ResultFilePath(v));
                 state_sink.send(ViewEvent::Download(DownloadEvent::Finished {
                     key,

@@ -720,6 +720,31 @@ test("downloads popup says in words what each download is doing", async ({ page 
   expect(errors).toEqual([]);
 });
 
+test("downloads popup tells a download the network stopped from one the user paused", async ({ page }) => {
+  const errors = await openPopup(page, "downloads", {}, {
+    "downloads.list": [
+      { id: 1, url: "https://example.com/big.iso", path: "C:\\Users\\me\\Downloads\\big.iso", mime: "", total_bytes: 1048576, received_bytes: 524288, state: "paused", danger: "safe", error: "interrupt_reason_12", started_at: 1, ended_at: null },
+      { id: 2, url: "https://example.com/stream", path: "C:\\Users\\me\\Downloads\\stream.bin", mime: "", total_bytes: -1, received_bytes: 4096, state: "paused", danger: "safe", error: "interrupt_reason_999", started_at: 1, ended_at: null },
+      { id: 3, url: "https://example.com/archive.zip", path: "C:\\Users\\me\\Downloads\\archive.zip", mime: "", total_bytes: 1048576, received_bytes: 524288, state: "paused", danger: "safe", error: null, started_at: 1, ended_at: null },
+    ],
+  });
+  const rows = page.locator(".dl-item");
+  // Stopped by the engine: why, in words, as a failure - and it can still
+  // be resumed or cancelled.
+  await expect(rows.nth(0).locator(".sub")).toHaveText("Interrupted: network error · 512\u00a0KB of 1\u00a0MB");
+  await expect(rows.nth(0).locator(".sub")).toHaveClass(/failed/);
+  await rows.nth(0).getByRole("button", { name: "Resume" }).click();
+  expect(await page.evaluate(() => window.__mock.last("downloads.resume"))).toEqual({ id: 1 });
+  await expect(rows.nth(0).getByRole("button", { name: "Cancel" })).toBeVisible();
+  // A reason without words still says it was interrupted, not paused.
+  await expect(rows.nth(1).locator(".sub")).toHaveText("Interrupted · 4\u00a0KB received");
+  await expect(page.locator(".dl-item .sub")).not.toContainText(["interrupt_reason"]);
+  // Paused by the user: a pause, not a failure.
+  await expect(rows.nth(2).locator(".sub")).toHaveText("Paused · 512\u00a0KB of 1\u00a0MB");
+  await expect(rows.nth(2).locator(".sub")).not.toHaveClass(/failed/);
+  expect(errors).toEqual([]);
+});
+
 test("downloads popup asks before opening a file that can run programs", async ({ page }) => {
   const errors = await openPopup(page, "downloads", {}, {
     "downloads.list": DOWNLOADS,
