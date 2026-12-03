@@ -651,6 +651,7 @@ impl App {
                     | "thin_scrollbars"
                     | "menu_icons"
                     | "newtab_background"
+                    | "newtab_clock"
             )
         });
         if keys.iter().any(|k| k == "language") {
