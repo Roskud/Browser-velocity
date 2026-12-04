@@ -1403,10 +1403,20 @@ impl App {
     /// tray, that window comes back: nothing else would reach it.
     /// Writes the taskbar's tasks (`jump_list`) when the browser starts and
     /// when its language changes. Not in the self-test: its profile is a
-    /// folder of the moment, which the tasks would name.
+    /// folder of the moment, which the tasks would name. Not from another
+    /// profile than the default one either: every profile runs the same
+    /// program, whose one list of tasks is Windows' - the tasks open their
+    /// windows in the default profile, whichever profile was started last.
     fn sync_jump_list(&mut self) {
+        let other_profile = self
+            .core
+            .args
+            .profile
+            .as_deref()
+            .is_some_and(|profile| profile != crate::profiles::DEFAULT_PROFILE_ID);
         if self.self_test.is_some()
             || self.core.args.self_test.is_some()
+            || other_profile
             || self.jump_list_language.as_deref() == Some(self.core.language.as_str())
         {
             return;
@@ -1414,7 +1424,7 @@ impl App {
         self.jump_list_language = Some(self.core.language.clone());
         jump_list::write(
             &self.core.language,
-            self.core.args.profile.as_deref(),
+            None,
             self.core.args.user_data_dir.as_deref(),
         );
     }
