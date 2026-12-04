@@ -21,6 +21,7 @@ const POPUP_KINDS: &[&str] = &[
     "omnibox_menu",
     "main_menu",
     "tab_menu",
+    "tab_search",
     "bookmark_folder",
     "bookmark_menu",
     "bookmark",

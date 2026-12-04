@@ -99,6 +99,41 @@ html[data-surfaces="on"] .popup {
 .menu-item .check-mark {
   color: var(--accent);
 }
+/* The search over the window's tabs. */
+.tab-search {
+  width: min(420px, var(--max-w, 800px));
+  gap: 6px;
+}
+.tab-search-input {
+  flex: none;
+  height: 34px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-s, 6px);
+  background: var(--bg-1);
+  color: var(--text-1);
+  font: inherit;
+  outline: none;
+}
+.tab-search-input:focus {
+  border-color: var(--accent);
+}
+.tab-search-list {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  max-height: 420px;
+  overflow-y: auto;
+}
+.tab-search-list .menu-item .label {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tab-search-list .empty {
+  padding: 10px;
+  color: var(--text-3);
+}
 /* A folder of bookmarks: long lists scroll, long names are cut. */
 .bm-menu {
   max-width: min(360px, var(--max-w, 800px));

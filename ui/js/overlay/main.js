@@ -575,6 +575,79 @@ const views = {
     return menu(items);
   },
 
+  // The window's tabs, searched by their titles and addresses
+  // (Ctrl+Shift+A): typed words narrow the list, the arrows choose, Enter
+  // or a click switches to the tab.
+  async tab_search() {
+    const { tabs, active } = await call("tabs.list");
+    const box = h("div.menu.tab-search");
+    const input = h("input.tab-search-input", {
+      attrs: { type: "search", placeholder: t("tab_search.placeholder"), "aria-label": t("tab_search.placeholder"), spellcheck: "false", autocomplete: "off" },
+    });
+    const list = h("div.tab-search-list", { attrs: { role: "listbox", "aria-label": t("tab_search.placeholder") } });
+    let found = [];
+    let selected = 0;
+    let shown = false;
+    const pick = (tab) => {
+      if (!tab) return;
+      send("tabs.activate", { id: tab.id });
+      close();
+    };
+    const draw = () => {
+      const words = input.value.toLocaleLowerCase().split(/\s+/).filter(Boolean);
+      found = tabs.filter((tab) => {
+        const text = `${tab.title || ""} ${tab.url || ""}`.toLocaleLowerCase();
+        return words.every((word) => text.includes(word));
+      });
+      selected = Math.min(selected, Math.max(0, found.length - 1));
+      if (!found.length) {
+        mount(list, h("div.empty", { text: t("tab_search.none") }));
+      } else {
+        mount(
+          list,
+          found.map((tab, index) => {
+            const button = h(
+              "button.menu-item",
+              {
+                class: index === selected ? "selected" : "",
+                title: tab.url || "",
+                attrs: { role: "option", "aria-selected": String(index === selected), tabindex: "-1" },
+              },
+              favicon(null, tab.title || tab.url),
+              h("span.label", { text: tab.title || tab.url || t("tab.untitled") }),
+              tab.id === active ? h("span.hint", { text: t("tab_search.current") }) : null
+            );
+            button.addEventListener("click", () => pick(tab));
+            return button;
+          })
+        );
+        const chosen = list.children[selected];
+        if (chosen) chosen.scrollIntoView({ block: "nearest" });
+      }
+      if (shown) reportSize();
+    };
+    input.addEventListener("input", () => {
+      selected = 0;
+      draw();
+    });
+    input.addEventListener("keydown", (event) => {
+      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        event.preventDefault();
+        if (!found.length) return;
+        selected = (selected + (event.key === "ArrowDown" ? 1 : found.length - 1)) % found.length;
+        draw();
+      } else if (event.key === "Enter") {
+        event.preventDefault();
+        pick(found[selected]);
+      }
+    });
+    mount(box, [input, list]);
+    draw();
+    shown = true;
+    requestAnimationFrame(() => input.focus());
+    return box;
+  },
+
   // A folder of bookmarks as a menu. Folders inside it open in place, with a
   // row that leads back; `skip` leaves out the first bookmarks (those that
   // fit on the bookmarks bar).

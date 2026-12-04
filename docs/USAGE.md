@@ -7,6 +7,7 @@
 | Ctrl+T / Ctrl+W / Ctrl+Shift+T | Новая вкладка / закрыть / вернуть закрытую |
 | Ctrl+Tab, Ctrl+Shift+Tab, Ctrl+1…9 | Переключение вкладок |
 | Ctrl+Shift+K | Дублировать вкладку |
+| Ctrl+Shift+A | Поиск по открытым вкладкам окна |
 | Ctrl+Shift+PageUp / PageDown | Переместить вкладку |
 | Ctrl+N / Ctrl+Shift+N | Новое окно / приватное окно |
 | Ctrl+L, F6, Alt+D | Адресная строка |

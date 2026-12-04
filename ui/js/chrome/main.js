@@ -1378,6 +1378,7 @@ on("ui.popup", ({ kind }) => {
     zoom: [els.zoom.classList.contains("hidden") ? els.star : els.zoom, "end"],
     site_info: [els.siteInfo, "start"],
     extensions_menu: [els.extensions, "end"],
+    tab_search: [els.newTab, "start"],
   };
   const entry = anchors[kind];
   if (!entry) return;

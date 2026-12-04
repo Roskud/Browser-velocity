@@ -11,6 +11,8 @@ pub enum Command {
     CloseTab,
     ReopenClosedTab,
     DuplicateTab,
+    /// The window's tabs, searched by title and address.
+    SearchTabs,
     TogglePinTab,
     ToggleMuteTab,
     NextTab,
@@ -74,6 +76,7 @@ const NAMED: &[(Command, &str)] = &[
     (Command::CloseTab, "close_tab"),
     (Command::ReopenClosedTab, "reopen_closed_tab"),
     (Command::DuplicateTab, "duplicate_tab"),
+    (Command::SearchTabs, "search_tabs"),
     (Command::TogglePinTab, "toggle_pin_tab"),
     (Command::ToggleMuteTab, "toggle_mute_tab"),
     (Command::NextTab, "next_tab"),

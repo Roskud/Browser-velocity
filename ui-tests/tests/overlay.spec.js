@@ -448,6 +448,33 @@ test("tab menu moves a tab to another of the browser's windows, named by the pag
   expect(await page.evaluate(() => window.__mock.last("tabs.move_to_window"))).toEqual({ id: 2, window: 7 });
 });
 
+test("the tab search narrows the window's tabs as words are typed and switches to the one chosen", async ({ page }) => {
+  await openPopup(page, "tab_search");
+  const input = page.locator(".tab-search-input");
+  await expect(input).toBeFocused();
+  const rows = page.locator(".tab-search-list .menu-item");
+  await expect(rows).toHaveCount(4);
+  // The tab shown now is marked.
+  await expect(rows.nth(1)).toContainText("Current");
+  // Words of the title or the address, in any order and case.
+  await input.fill("LEARN rust");
+  await expect(rows).toHaveCount(1);
+  await expect(rows.first()).toContainText("Rust Programming Language");
+  await input.fill("example");
+  await expect(rows).toHaveCount(1);
+  await input.fill("");
+  await expect(rows).toHaveCount(4);
+  // The arrows choose, Enter switches.
+  await input.press("ArrowDown");
+  await input.press("ArrowDown");
+  await expect(rows.nth(2)).toHaveClass(/selected/);
+  await input.press("ArrowUp");
+  await input.press("Enter");
+  expect(await page.evaluate(() => window.__mock.last("tabs.activate"))).toEqual({ id: 2 });
+  await input.fill("nothing like this");
+  await expect(page.locator(".tab-search-list .empty")).toHaveText("No tab matches");
+});
+
 test("tab menu can move a tab into a proxy container", async ({ page }) => {
   await openPopup(page, "tab_menu", { id: 2 });
   await page.locator(".menu-item", { hasText: "Amsterdam SOCKS" }).click();

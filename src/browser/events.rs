@@ -1656,6 +1656,7 @@ impl BrowserWindow {
                 }
             }
             Command::MainMenu => self.request_popup("main_menu"),
+            Command::SearchTabs => self.request_popup("tab_search"),
             Command::ToggleBookmarksBar => {
                 let show = !core.settings.show_bookmarks_bar;
                 if let Err(err) =
