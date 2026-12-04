@@ -46,8 +46,21 @@ jobs:
         shell: bash
         run: |
           rustc --version
-          cargo build --release 2>&1 | tail -n 60
+          cargo build --release --locked 2>&1 | tail -n 60
           test "${PIPESTATUS[0]}" -eq 0
+      - name: ANGLE next to the program (Windows)
+        if: runner.os == 'Windows'
+        working-directory: engines/servo-probe
+        shell: bash
+        run: |
+          # Servo's `no-wgl` builds ANGLE as two DLLs; surfman loads
+          # libEGL.dll at run time, from the program's folder.
+          for dll in libEGL.dll libGLESv2.dll; do
+            found=$(find target/release/build -path '*mozangle-*/out/*' -name "$dll" | head -n 1)
+            test -n "$found" || { echo "$dll was not built"; exit 1; }
+            cp "$found" target/release/
+            ls -la "target/release/$dll"
+          done
       - name: Run the probe
         working-directory: engines/servo-probe
         shell: bash

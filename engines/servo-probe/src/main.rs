@@ -9,15 +9,15 @@
 
 use std::cell::{Cell, RefCell};
 use std::io::{BufRead, BufReader, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::rc::Rc;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use dpi::PhysicalSize;
 use servo::{
-    EventLoopWaker, JSValue, LoadStatus, Preferences, RenderingContext, ServoBuilder,
+    EventLoopWaker, JSValue, LoadStatus, Preferences, RenderingContext, Servo, ServoBuilder,
     SoftwareRenderingContext, WebView, WebViewBuilder, WebViewDelegate,
 };
 
@@ -28,35 +28,81 @@ const PAGE: &str = "<!doctype html><html><head><meta charset=utf-8><title>pendin
 <style>html,body{margin:0;height:100%;background:#6a4cff}</style></head><body>\
 <script>document.title = 'Velocity Servo ' + 'probe';</script></body></html>";
 
+/// What the stand-in proxy was asked, in order: each connection's first
+/// line and, inside a CONNECT tunnel, the first line of what came through it.
+type Asked = Arc<Mutex<Vec<String>>>;
+
+/// Reads a request's head: its first line, the rest skipped. `None` when
+/// the connection closed or sent something that is not a line of text.
+fn read_head(reader: &mut BufReader<TcpStream>) -> Option<String> {
+    let mut first = Vec::new();
+    reader.read_until(b'\n', &mut first).ok()?;
+    let first = String::from_utf8(first).ok()?;
+    if first.is_empty() {
+        return None;
+    }
+    let mut header = String::new();
+    while reader.read_line(&mut header).is_ok_and(|read| read > 2) {
+        header.clear();
+    }
+    Some(first.trim().to_string())
+}
+
 /// A stand-in proxy: answers every request it is sent with the page, and
-/// counts them. A request for an `.invalid` site can only have come here.
-fn start_proxy(asked: Arc<AtomicUsize>, first_line: Arc<std::sync::Mutex<String>>) -> u16 {
+/// notes them. A request for an `.invalid` site can only have come here.
+/// Servo reaches its proxy through a CONNECT tunnel, for `http:` too: the
+/// tunnel is opened, and the request that comes through it - plain HTTP
+/// for an `http:` page - is answered with the page.
+fn start_proxy(asked: Asked) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").expect("a port for the proxy");
     let port = listener.local_addr().expect("its address").port();
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
-            let mut reader = BufReader::new(stream.try_clone().expect("the connection"));
-            let mut line = String::new();
-            if reader.read_line(&mut line).is_err() {
-                continue;
-            }
-            // The rest of the request's head.
-            let mut header = String::new();
-            while reader.read_line(&mut header).is_ok_and(|read| read > 2) {
-                header.clear();
-            }
-            asked.fetch_add(1, Ordering::SeqCst);
-            if let Ok(mut first) = first_line.lock() {
-                if first.is_empty() {
-                    *first = line.trim().to_string();
+            let asked = asked.clone();
+            std::thread::spawn(move || {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
+                let Ok(clone) = stream.try_clone() else {
+                    return;
+                };
+                let mut reader = BufReader::new(clone);
+                let mut stream = stream;
+                let note = |line: String| {
+                    if let Ok(mut asked) = asked.lock() {
+                        asked.push(line);
+                    }
+                };
+                let Some(first) = read_head(&mut reader) else {
+                    return;
+                };
+                note(first.clone());
+                if first.starts_with("CONNECT ") {
+                    if stream
+                        .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                        .is_err()
+                    {
+                        return;
+                    }
+                    // TLS inside the tunnel starts with a handshake record
+                    // (0x16), which is not a line of text.
+                    match reader.fill_buf() {
+                        Ok(bytes) if bytes.first() == Some(&0x16) => {
+                            note("(TLS inside the tunnel)".to_string());
+                            return;
+                        }
+                        Ok(_) => {}
+                        Err(_) => return,
+                    }
+                    let Some(inner) = read_head(&mut reader) else {
+                        return;
+                    };
+                    note(format!("tunnel: {inner}"));
                 }
-            }
-            let mut stream = stream;
-            let _ = write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{PAGE}",
-                PAGE.len()
-            );
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{PAGE}",
+                    PAGE.len()
+                );
+            });
         }
     });
     port
@@ -78,6 +124,7 @@ impl EventLoopWaker for Waker {
 struct Delegate {
     complete: Cell<bool>,
     title: RefCell<Option<String>>,
+    frames: Cell<usize>,
 }
 
 impl WebViewDelegate for Delegate {
@@ -89,6 +136,25 @@ impl WebViewDelegate for Delegate {
     fn notify_page_title_changed(&self, _webview: WebView, title: Option<String>) {
         *self.title.borrow_mut() = title;
     }
+    /// A frame is ready: the embedder paints it into the rendering context.
+    /// Without this nothing is drawn and a screenshot never comes.
+    fn notify_new_frame_ready(&self, webview: WebView) {
+        self.frames.set(self.frames.get() + 1);
+        webview.paint();
+    }
+}
+
+/// Spins Servo's event loop until `done`, or until `limit` has passed.
+fn spin_until(servo: &Servo, done: &dyn Fn() -> bool, limit: Duration) -> bool {
+    let start = Instant::now();
+    while !done() {
+        if start.elapsed() > limit {
+            return false;
+        }
+        servo.spin_event_loop();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    true
 }
 
 struct Report {
@@ -109,14 +175,24 @@ fn main() {
     let mut report = Report { checks: Vec::new() };
     let picture_path = std::env::args().nth(1);
 
-    let asked = Arc::new(AtomicUsize::new(0));
-    let first_line = Arc::new(std::sync::Mutex::new(String::new()));
-    let proxy = start_proxy(asked.clone(), first_line.clone());
+    let asked: Asked = Arc::default();
+    let proxy = start_proxy(asked.clone());
+    let asked_so_far = || asked.lock().map(|asked| asked.clone()).unwrap_or_default();
 
-    let rendering = Rc::new(
-        SoftwareRenderingContext::new(PhysicalSize { width: 800, height: 600 })
-            .expect("a software rendering context"),
-    );
+    let rendering = match SoftwareRenderingContext::new(PhysicalSize {
+        width: 800,
+        height: 600,
+    }) {
+        Ok(rendering) => Rc::new(rendering),
+        Err(err) => {
+            report.check(
+                "rendering_context",
+                false,
+                format!("no software rendering context: {err:?}"),
+            );
+            finish(&report, started);
+        }
+    };
     report.check(
         "rendering_context",
         rendering.make_current().is_ok(),
@@ -143,28 +219,21 @@ fn main() {
         .url(address)
         .build();
 
-    let spin_until = |done: &dyn Fn() -> bool, limit: Duration| -> bool {
-        let start = Instant::now();
-        while !done() {
-            if start.elapsed() > limit {
-                return false;
-            }
-            servo.spin_event_loop();
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        true
-    };
-
     let loaded_at = Instant::now();
-    let loaded = spin_until(&|| delegate.complete.get(), Duration::from_secs(90));
+    let loaded = spin_until(&servo, &|| delegate.complete.get(), Duration::from_secs(90));
+    let lines = asked_so_far();
+    // The page's own request: plain HTTP for `/` of the `.invalid` site,
+    // through the tunnel or straight to the proxy.
+    let page_request = lines.iter().any(|line| {
+        let line = line.strip_prefix("tunnel: ").unwrap_or(line);
+        line == "GET / HTTP/1.1" || line == "GET http://probe.velocity.invalid/ HTTP/1.1"
+    });
     report.check(
         "page_loads_through_the_proxy",
-        loaded && asked.load(Ordering::SeqCst) > 0,
+        loaded && page_request,
         format!(
-            "loaded: {loaded} in {} ms; requests the proxy had: {}; the first: {:?}",
-            loaded_at.elapsed().as_millis(),
-            asked.load(Ordering::SeqCst),
-            first_line.lock().map(|line| line.clone()).unwrap_or_default()
+            "loaded: {loaded} in {} ms; the proxy was asked: {lines:?}",
+            loaded_at.elapsed().as_millis()
         ),
     );
 
@@ -179,12 +248,19 @@ fn main() {
             });
         });
     }
-    spin_until(&|| answer.borrow().is_some(), Duration::from_secs(20));
+    spin_until(
+        &servo,
+        &|| answer.borrow().is_some(),
+        Duration::from_secs(20),
+    );
     let answered = answer.borrow().clone().unwrap_or_default();
     report.check(
         "page_script_runs",
         answered == format!("{PAGE_TITLE}|42"),
-        format!("the page answered {answered:?}; title told to the embedder: {:?}", delegate.title.borrow()),
+        format!(
+            "the page answered {answered:?}; title told to the embedder: {:?}",
+            delegate.title.borrow()
+        ),
     );
 
     let picture: Rc<RefCell<Option<Result<servo::RgbaImage, String>>>> = Rc::default();
@@ -194,7 +270,12 @@ fn main() {
             *picture.borrow_mut() = Some(result.map_err(|err| format!("{err:?}")));
         });
     }
-    spin_until(&|| picture.borrow().is_some(), Duration::from_secs(30));
+    spin_until(
+        &servo,
+        &|| picture.borrow().is_some(),
+        Duration::from_secs(30),
+    );
+    let frames = delegate.frames.get();
     match picture.borrow_mut().take() {
         Some(Ok(image)) => {
             let (width, height) = image.dimensions();
@@ -209,19 +290,48 @@ fn main() {
             report.check(
                 "page_is_drawn",
                 drawn,
-                format!("{width}x{height}, the middle is {middle:?}, the page's colour {PAGE_COLOUR:?}"),
+                format!(
+                    "{width}x{height}, the middle is {middle:?}, the page's colour {PAGE_COLOUR:?}; frames painted: {frames}"
+                ),
             );
         }
-        Some(Err(err)) => report.check("page_is_drawn", false, format!("no picture: {err}")),
-        None => report.check("page_is_drawn", false, "no picture in time"),
+        Some(Err(err)) => report.check(
+            "page_is_drawn",
+            false,
+            format!("no picture: {err}; frames painted: {frames}"),
+        ),
+        None => report.check(
+            "page_is_drawn",
+            false,
+            format!("no picture in time; frames painted: {frames}"),
+        ),
     }
 
+    // Servo shuts down when the last handle to it goes: dropping it spins
+    // its event loop until the engine's threads have finished.
+    let stopping = Instant::now();
     drop(webview);
-    let failed = report.checks.iter().filter(|(_, passed, _)| !passed).count();
+    drop(servo);
+    report.check(
+        "engine_shuts_down",
+        true,
+        format!("in {} ms", stopping.elapsed().as_millis()),
+    );
+    drop(rendering);
+    finish(&report, started);
+}
+
+fn finish(report: &Report, started: Instant) -> ! {
+    let failed = report
+        .checks
+        .iter()
+        .filter(|(_, passed, _)| !passed)
+        .count();
     println!(
         "== {} checks, {failed} failed, {} ms in all ==",
         report.checks.len(),
         started.elapsed().as_millis()
     );
+    let _ = std::io::stdout().flush();
     std::process::exit(if failed == 0 { 0 } else { 1 });
 }

@@ -14,5 +14,13 @@ dpi = "0.1"
 url = "2.5"
 rustls = { version = "0.23", default-features = false, features = ["logging", "std", "tls12"] }
 
+# Windows: ANGLE over Direct3D 11 instead of WGL. Surfman's WGL device needs
+# WGL_NV_DX_interop, which a machine with no graphics driver (CI, a virtual
+# machine, Remote Desktop) does not have; ANGLE's software adapter (WARP)
+# works there. The build leaves libEGL.dll and libGLESv2.dll, which have to
+# sit next to the program.
+[target.'cfg(windows)'.dependencies]
+servo = { version = "=0.8.0", features = ["no-wgl"] }
+
 # Not a member of the browser's workspace.
 [workspace]
