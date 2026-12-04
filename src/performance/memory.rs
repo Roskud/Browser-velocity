@@ -38,7 +38,19 @@ pub fn reserve_mb(total_mb: u64) -> u64 {
 /// Whether the system is short of memory: of physical memory, or of what
 /// programs may still allocate.
 pub fn is_short(memory: SystemMemory) -> bool {
-    let short = |available: u64, total: u64| total > 0 && available < reserve_mb(total);
+    below(memory, reserve_mb)
+}
+
+/// Whether the system, short of memory when last looked at, still is: until
+/// a quarter more than [`reserve_mb`] is free again. A reading that hovers
+/// about the mark then does not have the browser go back and forth (and
+/// fill its log with it) every few seconds.
+pub fn still_short(memory: SystemMemory) -> bool {
+    below(memory, |total| reserve_mb(total) + reserve_mb(total) / 4)
+}
+
+fn below(memory: SystemMemory, mark: impl Fn(u64) -> u64) -> bool {
+    let short = |available: u64, total: u64| total > 0 && available < mark(total);
     short(memory.available_mb, memory.total_mb)
         || short(memory.commit_available_mb, memory.commit_limit_mb)
 }
@@ -128,6 +140,20 @@ mod tests {
             commit_limit_mb: 0,
             commit_available_mb: 0,
         }));
+    }
+
+    #[test]
+    fn short_of_memory_lasts_until_a_quarter_more_is_free() {
+        // 8 GiB: short below 409 MiB free, and still short below 511.
+        assert!(is_short(memory(8 * 1024, 400)));
+        assert!(!is_short(memory(8 * 1024, 450)));
+        assert!(still_short(memory(8 * 1024, 450)));
+        assert!(still_short(memory(8 * 1024, 510)));
+        assert!(!still_short(memory(8 * 1024, 511)));
+        // Whatever is short at the mark is still short above it.
+        for available in [0, 100, 300, 408] {
+            assert!(still_short(memory(8 * 1024, available)));
+        }
     }
 
     #[test]

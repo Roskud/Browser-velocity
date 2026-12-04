@@ -83,6 +83,9 @@ const HOUSEKEEPING_INTERVAL: Duration = Duration::from_secs(30);
 /// short (one tab is unloaded each time: see `App::relieve_memory`).
 const MEMORY_CHECK_INTERVAL: Duration = Duration::from_secs(10);
 const MEMORY_SHORT_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+/// The least time between two warnings in the log that the system is short
+/// of memory.
+const MEMORY_WARNING_GAP: Duration = Duration::from_secs(600);
 /// How often a translated page is asked for text added since (a chat's new
 /// messages, more of an endless list): only while one is shown.
 const TRANSLATE_FOLLOW_GAP: Duration = Duration::from_secs(2);
@@ -1507,16 +1510,32 @@ impl App {
         let Some(memory) = self.core.system_memory() else {
             return false;
         };
-        let short = crate::performance::memory::is_short(memory);
+        let short = if self.core.memory_short {
+            crate::performance::memory::still_short(memory)
+        } else {
+            crate::performance::memory::is_short(memory)
+        };
         if short != self.core.memory_short {
             self.core.memory_short = short;
-            if short {
+            let warn = short
+                && self
+                    .core
+                    .memory_warned_at
+                    .is_none_or(|at| at.elapsed() >= MEMORY_WARNING_GAP);
+            if warn {
+                self.core.memory_warned_at = Some(Instant::now());
                 tracing::warn!(
                     available_mb = memory.available_mb,
                     total_mb = memory.total_mb,
                     commit_available_mb = memory.commit_available_mb,
                     commit_limit_mb = memory.commit_limit_mb,
                     "the system is short of memory: background tabs are put to sleep and unloaded"
+                );
+            } else if short {
+                tracing::info!(
+                    available_mb = memory.available_mb,
+                    total_mb = memory.total_mb,
+                    "the system is short of memory again"
                 );
             } else {
                 tracing::info!(

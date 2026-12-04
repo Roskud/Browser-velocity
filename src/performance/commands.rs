@@ -43,7 +43,8 @@ fn system_memory(core: &Core) -> Value {
         Some(memory) => json!({
             "total_mb": memory.total_mb,
             "available_mb": memory.available_mb,
-            "short": super::memory::is_short(memory),
+            // As the browser acts on it, or as the reading is now.
+            "short": core.memory_short || super::memory::is_short(memory),
         }),
         None => Value::Null,
     }

@@ -231,6 +231,10 @@ pub struct Core {
     /// Whether the system was short of memory when last looked at (see
     /// `App::relieve_memory`).
     pub memory_short: bool,
+    /// When the log was last told that the system is short of memory: at
+    /// most once in `MEMORY_WARNING_GAP`, so that a shortage that comes and
+    /// goes does not crowd the warnings an error report carries.
+    pub memory_warned_at: Option<std::time::Instant>,
     /// Only the self-test sets it: the memory of the system as it is to be
     /// taken instead of the real one, to see what the browser does when
     /// the system is short of it.
@@ -360,6 +364,7 @@ impl Core {
             engine_exits: Vec::new(),
             engine_net_log_dir: None,
             memory_short: false,
+            memory_warned_at: None,
             memory_stand_in: None,
         }
     }
