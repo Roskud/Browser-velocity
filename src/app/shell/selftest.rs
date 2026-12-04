@@ -3444,9 +3444,7 @@ fn step_extension_windows(test: &mut SelfTest, app: &mut App, first: bool) -> Po
                 .ok()
                 .and_then(|text| serde_json::from_str(&text).ok())
                 .unwrap_or(Value::Null);
-            if !path.join(rules::BRIDGE_PAGE).is_file()
-                || manifest["background"]["service_worker"] != "velocity/background.js"
-            {
+            if !rules::is_equipped(&path) {
                 return Poll::Fail(format!(
                     "the extension was not given windows: its background is {}",
                     manifest["background"]

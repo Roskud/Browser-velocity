@@ -9,9 +9,11 @@
 //!
 //! * `velocity/windows.js` gives its background and its pages
 //!   `chrome.windows`, and the pages of its windows in `chrome.tabs.query`;
-//!   its background service worker is started through it
-//!   (`velocity/background.js`). It does nothing where the engine has
-//!   `chrome.windows` of its own;
+//!   its background service worker is started through it, by a script of
+//!   Velocity's beside it (`velocity-background.js`). The engine has a
+//!   `chrome.windows` of its own, but its `create` opens no window: the
+//!   shim takes its place, and answers with the engine's where there is no
+//!   bridge;
 //! * `velocity/bridge.html` is a page Velocity keeps open, unseen, while the
 //!   extension runs: it takes the calls of the extension's own pages and
 //!   background - not of its content scripts, which run in web pages - to
@@ -38,8 +40,6 @@ pub const SHIM_FILE: &str = "velocity/windows.js";
 /// The page Velocity keeps open for the extension.
 pub const BRIDGE_PAGE: &str = "velocity/bridge.html";
 const BRIDGE_SCRIPT_FILE: &str = "velocity/bridge.js";
-/// The background, started through the shim.
-const WORKER_FILE: &str = "velocity/background.js";
 
 pub const SHIM: &str = include_str!("windows_shim.js");
 const BRIDGE_HTML: &str = include_str!("windows_bridge.html");
@@ -129,74 +129,114 @@ pub fn equip(dir: &Path) -> io::Result<Equipped> {
     let text = fs::read_to_string(&manifest_path)?;
     let mut manifest: Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-    let already = background_entry(&manifest) == Some(WORKER_FILE.to_string());
-    if !already && !wants_windows(dir) {
+    if is_wrapped(dir, &manifest) {
+        write_own_files(dir)?;
+        return Ok(Equipped::Yes);
+    }
+    if !wants_windows(dir) {
         return Ok(Equipped::NotWanted);
     }
-    if !already && dir.join(DIR).exists() {
+    if dir.join(DIR).exists() {
         return Ok(Equipped::NameTaken);
     }
-    let Some(worker) = (if already {
-        Some(read_wrapped_worker(dir).unwrap_or_default())
-    } else {
-        wrap_background(&mut manifest)
-    }) else {
+    let Some(background) = manifest.get_mut("background") else {
         return Ok(Equipped::NoBackground);
     };
-    let own = dir.join(DIR);
-    fs::create_dir_all(&own)?;
-    write_if_changed(&dir.join(SHIM_FILE), SHIM.as_bytes())?;
-    write_if_changed(&dir.join(BRIDGE_PAGE), BRIDGE_HTML.as_bytes())?;
-    write_if_changed(&dir.join(BRIDGE_SCRIPT_FILE), BRIDGE_SCRIPT.as_bytes())?;
-    if !already {
-        let module = manifest["background"]["type"] == "module";
-        write_if_changed(
-            &dir.join(WORKER_FILE),
-            worker_script(&worker.path, module).as_bytes(),
-        )?;
-        let text = serde_json::to_string_pretty(&manifest)
-            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-        // Whole or not at all: a manifest cut short would break the
-        // extension.
-        let fresh = dir.join("manifest.json.velocity");
-        fs::write(&fresh, text)?;
-        fs::rename(&fresh, &manifest_path)?;
-    } else if worker.path.is_empty() {
+    let mut wrapper = None;
+    if let Some(original) = background["service_worker"].as_str().map(str::to_string) {
+        if !is_plain_path(&original) {
+            return Ok(Equipped::NoBackground);
+        }
+        let path = wrapper_path(dir, &original);
+        let module = background["type"] == "module";
+        background["service_worker"] = json!(path);
+        wrapper = Some((path, worker_script(&original, module)));
+    } else if let Some(scripts) = background.get_mut("scripts").and_then(Value::as_array_mut) {
+        // Manifest V2: the shim is the first of the background scripts.
+        if scripts.is_empty() {
+            return Ok(Equipped::NoBackground);
+        }
+        scripts.insert(0, json!(SHIM_FILE));
+    } else {
         return Ok(Equipped::NoBackground);
     }
+    write_own_files(dir)?;
+    if let Some((path, script)) = wrapper {
+        fs::write(dir.join(&path), script)?;
+    }
+    let text = serde_json::to_string_pretty(&manifest)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    // Whole or not at all: a manifest cut short would break the extension.
+    let fresh = dir.join("manifest.json.velocity");
+    fs::write(&fresh, text)?;
+    fs::rename(&fresh, &manifest_path)?;
     Ok(Equipped::Yes)
 }
 
-/// Where the background of a Manifest V3 extension starts, or the first
-/// script of a Manifest V2 one.
-fn background_entry(manifest: &Value) -> Option<String> {
+/// Velocity's own files, in its folder of the extension.
+fn write_own_files(dir: &Path) -> io::Result<()> {
+    fs::create_dir_all(dir.join(DIR))?;
+    write_if_changed(&dir.join(SHIM_FILE), SHIM.as_bytes())?;
+    write_if_changed(&dir.join(BRIDGE_PAGE), BRIDGE_HTML.as_bytes())?;
+    write_if_changed(&dir.join(BRIDGE_SCRIPT_FILE), BRIDGE_SCRIPT.as_bytes())
+}
+
+/// Is the extension at `dir` given windows: Velocity's bridge page there,
+/// and its background started through the shim?
+pub fn is_equipped(dir: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(dir.join("manifest.json")) else {
+        return false;
+    };
+    let Ok(manifest) = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) else {
+        return false;
+    };
+    dir.join(BRIDGE_PAGE).is_file() && is_wrapped(dir, &manifest)
+}
+
+/// Does the extension's background start through the shim already?
+fn is_wrapped(dir: &Path, manifest: &Value) -> bool {
     let background = &manifest["background"];
-    background["service_worker"]
-        .as_str()
-        .or_else(|| background["scripts"].get(0).and_then(Value::as_str))
-        .map(str::to_string)
-}
-
-/// The extension's own background, as [`equip`] found it.
-#[derive(Debug, Default)]
-struct Worker {
-    path: String,
-}
-
-/// Has the manifest start the background through the shim; returns the
-/// extension's own background script, or `None` if it has none Velocity can
-/// start that way.
-fn wrap_background(manifest: &mut Value) -> Option<Worker> {
-    let background = manifest.get_mut("background")?;
-    if let Some(worker) = background["service_worker"].as_str().map(str::to_string) {
-        background["service_worker"] = json!(WORKER_FILE);
-        return Some(Worker { path: worker });
+    if let Some(worker) = background["service_worker"].as_str() {
+        return is_plain_path(worker)
+            && fs::read_to_string(dir.join(worker.trim_start_matches('/')))
+                .is_ok_and(|text| text.starts_with(WRAPPER_HEADER));
     }
-    // Manifest V2: the shim is the first of the background scripts.
-    let scripts = background.get_mut("scripts")?.as_array_mut()?;
-    let first = scripts.first()?.as_str()?.to_string();
-    scripts.insert(0, json!(SHIM_FILE));
-    Some(Worker { path: first })
+    background["scripts"].get(0).and_then(Value::as_str) == Some(SHIM_FILE)
+}
+
+/// A path of a file of the extension, under its folder: no part of it
+/// leads out of it or anywhere else.
+fn is_plain_path(path: &str) -> bool {
+    let path = path.strip_prefix('/').unwrap_or(path);
+    !path.is_empty()
+        && path.split('/').all(|part| {
+            !part.is_empty() && part != "." && part != ".." && !part.contains(['\\', ':', '\0'])
+        })
+}
+
+/// The first line of the script that starts an extension's background
+/// through the shim: how Velocity knows it for its own.
+const WRAPPER_HEADER: &str =
+    "// Velocity Browser: windows for the extension (velocity/windows.js), then the extension.";
+/// The name of that script. It goes beside the extension's own background
+/// script, in the same folder: what that script reaches by a relative
+/// address - `importScripts("x.js")`, a `fetch`, the parts of a bundle -
+/// is reached from the folder of the worker that runs it.
+const WRAPPER_NAME: &str = "velocity-background";
+
+/// Where the script that starts the background `original` through the
+/// shim goes: beside it, under a name of Velocity's no file of the
+/// extension has.
+fn wrapper_path(dir: &Path, original: &str) -> String {
+    let original = original.trim_start_matches('/');
+    let folder = original.rfind('/').map_or("", |at| &original[..=at]);
+    (0..1000)
+        .map(|n| match n {
+            0 => format!("{folder}{WRAPPER_NAME}.js"),
+            n => format!("{folder}{WRAPPER_NAME}-{n}.js"),
+        })
+        .find(|name| !dir.join(name).exists())
+        .unwrap_or_else(|| format!("{folder}{WRAPPER_NAME}-velocity.js"))
 }
 
 /// The script that starts the extension's background after the shim.
@@ -204,20 +244,10 @@ fn worker_script(original: &str, module: bool) -> String {
     let original = format!("/{}", original.trim_start_matches('/'));
     let original = serde_json::to_string(&original).unwrap_or_default();
     if module {
-        format!("// Velocity Browser: windows for the extension (velocity/windows.js), then the extension.\nimport \"/{SHIM_FILE}\";\nimport {original};\n")
+        format!("{WRAPPER_HEADER}\nimport \"/{SHIM_FILE}\";\nimport {original};\n")
     } else {
-        format!("// Velocity Browser: windows for the extension (velocity/windows.js), then the extension.\nimportScripts(\"/{SHIM_FILE}\", {original});\n")
+        format!("{WRAPPER_HEADER}\nimportScripts(\"/{SHIM_FILE}\", {original});\n")
     }
-}
-
-/// The extension's own background named in `velocity/background.js`.
-fn read_wrapped_worker(dir: &Path) -> Option<Worker> {
-    let text = fs::read_to_string(dir.join(WORKER_FILE)).ok()?;
-    let start = text.rfind("\"/")? + 2;
-    let end = start + text[start..].find('"')?;
-    Some(Worker {
-        path: text[start..end].to_string(),
-    })
 }
 
 fn write_if_changed(path: &Path, content: &[u8]) -> io::Result<()> {
@@ -687,9 +717,15 @@ mod tests {
         let manifest: Value =
             serde_json::from_str(&fs::read_to_string(dir.path().join("manifest.json")).unwrap())
                 .unwrap();
-        assert_eq!(manifest["background"]["service_worker"], WORKER_FILE);
+        // Beside the extension's own background script.
+        assert_eq!(
+            manifest["background"]["service_worker"],
+            "velocity-background.js"
+        );
         assert_eq!(manifest["name"], "x");
-        let worker = fs::read_to_string(dir.path().join(WORKER_FILE)).unwrap();
+        assert!(is_equipped(dir.path()));
+        let worker = fs::read_to_string(dir.path().join("velocity-background.js")).unwrap();
+        assert!(worker.starts_with(WRAPPER_HEADER), "{worker}");
         assert!(
             worker.contains("importScripts(\"/velocity/windows.js\", \"/background.js\")"),
             "{worker}"
@@ -710,9 +746,69 @@ mod tests {
             SHIM
         );
         assert_eq!(
-            fs::read_to_string(dir.path().join(WORKER_FILE)).unwrap(),
+            fs::read_to_string(dir.path().join("velocity-background.js")).unwrap(),
             worker
         );
+        let manifest_again: Value =
+            serde_json::from_str(&fs::read_to_string(dir.path().join("manifest.json")).unwrap())
+                .unwrap();
+        assert_eq!(manifest_again, manifest);
+    }
+
+    #[test]
+    fn the_starting_script_goes_beside_the_extensions_own_under_a_free_name() {
+        let dir = extension(&[
+            (
+                "manifest.json",
+                r#"{"manifest_version": 3, "name": "x", "version": "1", "background": {"service_worker": "/dist/sw.js"}}"#,
+            ),
+            (
+                "dist/sw.js",
+                "importScripts('chunk.js'); chrome.windows.create({});",
+            ),
+            ("dist/velocity-background.js", "the extension's own"),
+        ]);
+        assert_eq!(equip(dir.path()).unwrap(), Equipped::Yes);
+        let manifest: Value =
+            serde_json::from_str(&fs::read_to_string(dir.path().join("manifest.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            manifest["background"]["service_worker"],
+            "dist/velocity-background-1.js"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("dist/velocity-background.js")).unwrap(),
+            "the extension's own"
+        );
+        let worker = fs::read_to_string(dir.path().join("dist/velocity-background-1.js")).unwrap();
+        assert!(worker.contains("\"/dist/sw.js\""), "{worker}");
+        // A background named out of the extension's folder is left alone.
+        for strange in [
+            "../sw.js",
+            "a/../../sw.js",
+            "C:/sw.js",
+            "a\\sw.js",
+            "a//sw.js",
+        ] {
+            let manifest = format!(
+                r#"{{"manifest_version": 3, "name": "x", "version": "1", "background": {{"service_worker": {}}}}}"#,
+                json!(strange)
+            );
+            let dir = extension(&[
+                ("manifest.json", manifest.as_str()),
+                ("w.js", "chrome.windows.create({});"),
+            ]);
+            assert_eq!(
+                equip(dir.path()).unwrap(),
+                Equipped::NoBackground,
+                "{strange}"
+            );
+            assert_eq!(
+                fs::read_to_string(dir.path().join("manifest.json")).unwrap(),
+                manifest
+            );
+            assert!(!dir.path().join(DIR).exists());
+        }
     }
 
     #[test]
@@ -725,7 +821,7 @@ mod tests {
             ("js/main.js", "await chrome.windows.getCurrent();"),
         ]);
         assert_eq!(equip(dir.path()).unwrap(), Equipped::Yes);
-        let worker = fs::read_to_string(dir.path().join(WORKER_FILE)).unwrap();
+        let worker = fs::read_to_string(dir.path().join("js/velocity-background.js")).unwrap();
         let shim = worker.find("import \"/velocity/windows.js\";").unwrap();
         let own = worker.find("import \"/js/main.js\";").unwrap();
         assert!(shim < own, "{worker}");
@@ -769,6 +865,12 @@ mod tests {
             manifest["background"]["scripts"],
             json!([SHIM_FILE, "a.js", "b.js"])
         );
+        // Done again: still equipped, nothing added twice.
+        assert_eq!(equip(dir.path()).unwrap(), Equipped::Yes);
+        let again: Value =
+            serde_json::from_str(&fs::read_to_string(dir.path().join("manifest.json")).unwrap())
+                .unwrap();
+        assert_eq!(again, manifest);
         // A folder of Velocity's name of its own: nothing is changed.
         let manifest = r#"{"manifest_version": 3, "name": "x", "version": "1", "background": {"service_worker": "w.js"}}"#;
         let dir = extension(&[
