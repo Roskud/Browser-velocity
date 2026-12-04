@@ -4478,6 +4478,8 @@ fn step_extension_windows(test: &mut SelfTest, app: &mut App, first: bool) -> Po
             if let Some(win) =
                 main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
             {
+                // The page asking is the one the user is on: the tab shown.
+                win.activate_tab(core, tab);
                 win.navigate_display(core, tab, &web_page, true, false);
             }
             check.phase = 2;
@@ -4628,18 +4630,19 @@ fn step_extension_windows(test: &mut SelfTest, app: &mut App, first: bool) -> Po
                     .detail
                     .push_str("; the page in the tab had the focus back");
             } else if waited {
-                let browser_focused = app
+                let holder = app
                     .windows
                     .values()
-                    .find(|win| win.strip.get(tab).is_some())
-                    .map(|win| win.window.is_focused());
+                    .find(|win| win.strip.get(tab).is_some());
+                let browser_focused = holder.map(|win| win.window.is_focused());
+                let shown = holder.map(|win| win.strip.active_id() == Some(tab));
                 let given = app.extension_windows.focus_given;
                 // Without a user at the desktop the system may give no window
                 // of the browser's the focus: then there was none to hand
                 // back, and that is said, not passed over.
                 if given != 0 || browser_focused == Some(true) {
                     return Poll::Fail(format!(
-                        "{}; but the page in the tab did not get the focus back once the extension's window closed (the page's last answer {:?}; the browser's window focused: {browser_focused:?}; focus given to the extension's windows {given} time(s))",
+                        "{}; but the page in the tab did not get the focus back once the extension's window closed (the page's last answer {:?}; the browser's window focused: {browser_focused:?}; the page's tab the one shown: {shown:?}; focus given to the extension's windows {given} time(s))",
                         check.detail, check.last_answer
                     ));
                 }
