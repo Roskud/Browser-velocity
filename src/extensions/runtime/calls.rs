@@ -7,7 +7,7 @@
 //! with who sent it, sends what [`Effects::send`] holds, and does what
 //! [`Effects::requests`] asks, answering each with [`answer`].
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 
 use serde_json::{json, Value};
@@ -192,6 +192,9 @@ pub struct Runtime {
     router: Router,
     /// A message's call in the router, to the asker's call id.
     asked: BTreeMap<u64, u64>,
+    /// Content scripts whose channel the page's own scripts cannot reach
+    /// (see [`Runtime::part_sealed`]).
+    sealed: BTreeSet<Endpoint>,
 }
 
 impl Runtime {
@@ -204,8 +207,33 @@ impl Runtime {
         self.router.started(endpoint);
     }
 
+    /// The engine's layer vouches that this content script's channel is
+    /// its own: the page's scripts can neither send through it nor hear
+    /// what comes to it.
+    ///
+    /// Without that, a content script runs as the page does. An engine
+    /// with no isolated worlds (Servo) runs content scripts in the page's
+    /// own world, where the page's scripts can call the same bridge and
+    /// say what frame they are. Such a part is trusted as the page: it may
+    /// send its extension messages (which the extension must check, as any
+    /// web content), but it has none of the extension's storage, nor its
+    /// changes. Only an engine's layer can know the channel is sealed; a
+    /// message never can say so of itself.
+    pub fn part_sealed(&mut self, endpoint: &Endpoint) {
+        if self.router.is_running(endpoint) {
+            self.sealed.insert(endpoint.clone());
+        }
+    }
+
+    /// Is this part one of the extension's own, or a content script on a
+    /// sealed channel: trusted with the extension's data?
+    fn trusted(&self, endpoint: &Endpoint) -> bool {
+        !matches!(endpoint.place, Place::ContentScript { .. }) || self.sealed.contains(endpoint)
+    }
+
     /// A part stopped: its ports close at their other ends.
     pub fn part_stopped(&mut self, endpoint: &Endpoint) -> Effects {
+        self.sealed.remove(endpoint);
         let mut effects = Effects::default();
         for (port, other) in self.router.stopped(endpoint) {
             effects.to(&other, json!({"type": "port.closed", "port": port.id}));
@@ -229,6 +257,8 @@ impl Runtime {
     pub fn tab_closed(&mut self, tab: u64) -> Effects {
         self.tab_navigated(tab);
         let mut effects = Effects::default();
+        self.sealed
+            .retain(|part| !matches!(part.place, Place::ContentScript { tab: t, .. } if t == tab));
         for (port, other) in self.router.tab_closed(tab) {
             effects.to(&other, json!({"type": "port.closed", "port": port.id}));
         }
@@ -463,10 +493,11 @@ impl Runtime {
         let (namespace, name) = method.rsplit_once('.').unwrap_or(("", method));
 
         // Content scripts have runtime messaging and storage, as in Chrome;
-        // the rest is for the extension's own pages.
+        // the rest is for the extension's own pages. Storage only on a
+        // sealed channel (`part_sealed`): otherwise the page could reach it.
         if from_content
             && !matches!(method, "runtime.sendMessage" | "runtime.connect")
-            && !namespace.starts_with("storage.")
+            && !(namespace.starts_with("storage.") && self.trusted(&caller.endpoint))
         {
             return fail(format!("{method} is not available in content scripts"));
         }
@@ -826,7 +857,8 @@ impl Runtime {
                 "args": [changes_json(&changes), area.name()],
             });
             for part in self.router.running_of(&extension) {
-                if area == Area::Session && matches!(part.place, Place::ContentScript { .. }) {
+                let content = matches!(part.place, Place::ContentScript { .. });
+                if content && (area == Area::Session || !self.trusted(&part)) {
                     continue;
                 }
                 effects.to(&part, event.clone());
@@ -916,6 +948,26 @@ mod tests {
             "https://www.youtube.com/",
         );
 
+        // A content script whose channel the page can reach is the page:
+        // no storage, and no news of its changes.
+        let effects = runtime.from_part(&from, &call(9, "storage.local.get", json!([null])), &[]);
+        assert_eq!(effects.send[0].1["type"], "error");
+        let background_caller =
+            caller(Place::Background, &format!("chrome-extension://{ID}/bg.js"));
+        let effects = runtime.from_part(
+            &background_caller,
+            &call(10, "storage.local.set", json!([{"secret": 1}])),
+            &[],
+        );
+        assert!(effects.send.iter().all(|(to, _)| *to != content));
+        runtime.from_part(
+            &background_caller,
+            &call(11, "storage.local.remove", json!(["secret"])),
+            &[],
+        );
+        // A message never makes itself sealed: only the engine's layer does.
+        runtime.part_sealed(&content);
+
         let effects = runtime.from_part(
             &from,
             &call(1, "storage.local.set", json!([{"on": true}])),
@@ -932,6 +984,8 @@ mod tests {
 
         // Read back by a fresh runtime from the file.
         let mut again = super::tests::runtime(SKIP, &dir);
+        again.part_started(content.clone());
+        again.part_sealed(&content);
         let effects = again.from_part(&from, &call(2, "storage.local.get", json!(["on"])), &[]);
         assert_eq!(
             effects.send,
