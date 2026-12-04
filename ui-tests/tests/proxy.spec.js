@@ -958,6 +958,18 @@ test("checking all proxies shows its progress and what came of it, while the pag
   await expect(panel).toContainText("All proxies checked");
   await expect(panel.locator(".pm-batch-counts")).toHaveText(["Working: 1Unreachable: 1Failed: 1"]);
   await expect(page.locator('.page-header [data-action="test-all"]')).toBeEnabled();
+  // Those that did not work can be checked again on their own.
+  const retry = panel.locator('[data-action="batch-retry"]');
+  await expect(retry).toHaveText("Check the 2 that did not work again");
+  await page.evaluate(() => { window.__mock.fixtures["proxy.test"] = { started: [8, 9] }; });
+  await retry.click();
+  expect(await last(page, "proxy.test")).toEqual({ ids: [8, 9] });
+  await expect(panel).toContainText("Checking proxies: 0 of 2");
+  await expect(retry).toHaveCount(0);
+  await checked(8, { ok: true, status: "ok", latency_ms: 90, checked_at: Date.now(), error: null });
+  await checked(9, { ok: true, status: "ok", latency_ms: 95, checked_at: Date.now(), error: null });
+  await expect(panel.locator(".pm-batch-counts")).toHaveText(["Working: 2Unreachable: 0Failed: 0"]);
+  await expect(retry).toHaveCount(0);
   await panel.locator('[data-action="batch-close"]').click();
   await expect(panel).toHaveCount(0);
 });

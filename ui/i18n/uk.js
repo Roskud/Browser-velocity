@@ -454,6 +454,7 @@ export default {
   "pm.batch.ok": "Працюють: {count}",
   "pm.batch.unreachable": "Недоступні: {count}",
   "pm.batch.failed": "Помилка: {count}",
+  "pm.batch.retry": "Перевірити знову непрацюючі ({count})",
   "pm.nothing_to_test": "Зараз немає чого перевіряти.",
   "pm.checking": "Перевірка…",
   "pm.never_checked": "Ще не перевірявся",

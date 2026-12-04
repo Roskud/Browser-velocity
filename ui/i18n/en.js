@@ -456,6 +456,7 @@ export default {
   "pm.batch.ok": "Working: {count}",
   "pm.batch.unreachable": "Unreachable: {count}",
   "pm.batch.failed": "Failed: {count}",
+  "pm.batch.retry": "Check the {count} that did not work again",
   "pm.nothing_to_test": "Nothing to check right now.",
   "pm.checking": "Checking…",
   "pm.never_checked": "Not checked yet",

@@ -907,9 +907,10 @@ function batchCounts() {
   return counts;
 }
 
-async function testAll() {
+/** Checks every proxy, or only `ids` (those that did not work last time). */
+async function testAll(ids = []) {
   try {
-    const result = await call("proxy.test", { ids: [] });
+    const result = await call("proxy.test", { ids });
     if (!result.started.length) {
       toast(t("pm.nothing_to_test"));
       return;
@@ -927,6 +928,11 @@ function batchPanel() {
   const done = Math.min(batch.results.size, total);
   const finished = done >= total;
   const counts = batchCounts();
+  // What did not work, to be checked again on its own.
+  const failing = batch.ids.filter((id) => {
+    const result = batch.results.get(id);
+    return result && !result.ok;
+  });
   return h(
     "div.pm-batch",
     { class: finished ? "done" : "", attrs: { role: "status", "aria-live": "polite" } },
@@ -943,7 +949,10 @@ function batchPanel() {
       h("span.ok", { text: t("pm.batch.ok", { count: counts.ok }) }),
       h("span.unreachable", { text: t("pm.batch.unreachable", { count: counts.unreachable }) }),
       h("span.failed", { text: t("pm.batch.failed", { count: counts.failed }) })
-    )
+    ),
+    finished && failing.length
+      ? h("button.btn", { attrs: { "data-action": "batch-retry" }, onclick: () => testAll(failing) }, t("pm.batch.retry", { count: failing.length }))
+      : null
   );
 }
 
