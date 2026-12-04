@@ -371,6 +371,57 @@ test("minutes are typed into a narrow field", async ({ page }) => {
   }
 });
 
+test.describe("modes of memory", () => {
+  test("a memory mode sets the timers and the prepared tab together", async ({ page }) => {
+    // The fixture's values are of no mode: none is chosen, and the row says so.
+    const errors = await open(page, {}, { section: "tabs" });
+    const modes = page.getByRole("radiogroup", { name: "Режим", exact: true });
+    await expect(modes.getByRole("radio")).toHaveText(["Экономия памяти", "Баланс", "Скорость"]);
+    await expect(modes.getByRole("radio", { checked: true })).toHaveCount(0);
+    await expect(page.locator(".row", { has: modes })).toContainText("Свои значения");
+    await modes.getByRole("radio", { name: "Экономия памяти" }).click();
+    await expect
+      .poll(() => page.evaluate(() => window.__mock.calls.filter((call) => call.cmd === "settings.set").map((call) => call.args)))
+      .toEqual([
+        { key: "tab_sleep_minutes", value: 5 },
+        { key: "tab_discard_minutes", value: 30 },
+        { key: "preload_new_tab", value: false },
+      ]);
+    expect(errors).toEqual([]);
+  });
+
+  test("the mode the values match is shown, and only what differs is saved", async ({ page }) => {
+    const settings = clone(defaults["settings.get"]);
+    Object.assign(settings.values, { tab_sleep_minutes: 10, tab_discard_minutes: 120, preload_new_tab: true });
+    const errors = await open(page, { "settings.get": settings }, { section: "tabs" });
+    const modes = page.getByRole("radiogroup", { name: "Режим", exact: true });
+    await expect(modes.getByRole("radio", { checked: true })).toHaveText("Баланс");
+    await expect(page.locator(".row", { has: modes })).toContainText("выгружаются через 2 часа");
+    await modes.getByRole("radio", { name: "Скорость" }).click();
+    await expect
+      .poll(() => page.evaluate(() => window.__mock.calls.filter((call) => call.cmd === "settings.set").map((call) => call.args)))
+      .toEqual([
+        { key: "tab_sleep_minutes", value: 30 },
+        { key: "tab_discard_minutes", value: 480 },
+      ]);
+    expect(errors).toEqual([]);
+  });
+
+  test("a value the host refuses stops the rest of a mode", async ({ page }) => {
+    const errors = await open(
+      page,
+      { "settings.set": { __error: { code: "setting_invalid", message: "tab timeout is out of range" } } },
+      { section: "tabs" }
+    );
+    await page.getByRole("radiogroup", { name: "Режим", exact: true }).getByRole("radio", { name: "Скорость" }).click();
+    await expect.poll(() => count(page, "settings.set")).toBe(1);
+    await page.waitForTimeout(150);
+    expect(await count(page, "settings.set")).toBe(1);
+    await expect(page.locator(".page-toast")).toBeVisible();
+    expect(errors.filter((error) => !/out of range/.test(error))).toEqual([]);
+  });
+});
+
 test.describe("accent colours", () => {
   test("are named in words and say which one is chosen", async ({ page }) => {
     const errors = await open(page, {}, { section: "appearance" });

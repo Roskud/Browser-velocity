@@ -307,6 +307,49 @@ function textRow(label, description, key, options) {
   return node;
 }
 
+/**
+ * Modes of memory: sets of the settings under them, each of which has an
+ * effect docs/PERFORMANCE.md measures - when background tabs sleep and are
+ * unloaded, and whether the next new tab is prepared ahead. The mode shown
+ * is the one the values match; none when they were set otherwise.
+ */
+const MEMORY_MODES = [
+  ["saving", { tab_sleep_minutes: 5, tab_discard_minutes: 30, preload_new_tab: false }],
+  ["balanced", { tab_sleep_minutes: 10, tab_discard_minutes: 120, preload_new_tab: true }],
+  ["speed", { tab_sleep_minutes: 30, tab_discard_minutes: 480, preload_new_tab: true }],
+];
+
+function memoryMode() {
+  const found = MEMORY_MODES.find(([, values]) => Object.entries(values).every(([key, wanted]) => value(key) === wanted));
+  return found ? found[0] : "custom";
+}
+
+/** Saves what differs of a mode, in order; a refusal stops the rest. */
+async function setMemoryMode(mode) {
+  const values = Object.fromEntries(MEMORY_MODES)[mode];
+  if (!values) return;
+  for (const [key, wanted] of Object.entries(values)) {
+    if (value(key) !== wanted && (await save(key, wanted))) break;
+  }
+  await reload();
+}
+
+function memoryModeRow() {
+  const mode = memoryMode();
+  return keywords(
+    row(
+      t("set.memory.mode"),
+      t(`set.memory.mode.${mode}.desc`),
+      segmented(
+        MEMORY_MODES.map(([id]) => [id, t(`set.memory.mode.${id}`)]),
+        mode,
+        (chosen) => setMemoryMode(chosen)
+      )
+    ),
+    t("set.memory.mode.keywords")
+  );
+}
+
 function minutes(key) {
   const input = h("input.input.number", { type: "number", min: 0, max: 1440, value: value(key), attrs: { "data-field": key } });
   const commit = () => {
@@ -2488,6 +2531,7 @@ const views = {
       t("set.memory"),
       h(
         "div.group",
+        memoryModeRow(),
         row(t("set.memory.sleep"), t("set.memory.sleep.desc"), minutes("tab_sleep_minutes")),
         row(t("set.memory.discard"), t("set.memory.discard.desc"), minutes("tab_discard_minutes")),
         row(t("set.memory.preload"), t("set.memory.preload.desc"), bool("preload_new_tab")),
