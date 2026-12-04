@@ -281,7 +281,15 @@ impl App {
                 }
                 return;
             }
-            TabDestination::Window { id, .. } if *id == from || !self.windows.contains_key(id) => {
+            // Only into a window of its own kind - checked before the tab
+            // leaves its window, which closes if it was its last.
+            TabDestination::Window { id, .. }
+                if *id == from
+                    || self
+                        .windows
+                        .get(id)
+                        .is_none_or(|win| win.private != private) =>
+            {
                 return;
             }
             _ => {}
