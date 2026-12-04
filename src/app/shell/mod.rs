@@ -3,7 +3,7 @@
 pub mod data;
 mod diagnose;
 mod extension_windows;
-mod jump_list;
+pub(crate) mod jump_list;
 pub mod platform;
 mod selftest;
 pub mod services;

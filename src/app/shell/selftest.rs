@@ -1139,6 +1139,11 @@ impl SelfTest {
                     run: step_extension_windows,
                 },
                 Step {
+                    name: "taskbar_tasks_are_written",
+                    timeout: second(10),
+                    run: step_taskbar_tasks,
+                },
+                Step {
                     name: "extension_site_switch_reaches_open_tabs",
                     timeout: second(60),
                     run: step_site_switch,
@@ -3255,6 +3260,36 @@ fn step_import(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             }
         }
     }
+}
+
+/// The tasks of the browser's button on the taskbar ("New window", "New
+/// private window") are written through the Windows Shell - every call of
+/// it answered - in both languages, and taken away again: they would name
+/// the self-test's profile of the moment.
+fn step_taskbar_tasks(_test: &mut SelfTest, app: &mut App, _first: bool) -> Poll {
+    use super::jump_list;
+    if !cfg!(windows) {
+        return Poll::Skip("the taskbar's tasks are Windows'".into());
+    }
+    let args = &app.core.args;
+    for language in ["ru", "en"] {
+        if let Err(err) = jump_list::try_write(
+            language,
+            args.profile.as_deref(),
+            args.user_data_dir.as_deref(),
+        ) {
+            return Poll::Fail(format!(
+                "the tasks in {language} could not be written: {err}"
+            ));
+        }
+    }
+    if let Err(err) = jump_list::clear() {
+        return Poll::Fail(format!("written, the tasks could not be taken away: {err}"));
+    }
+    let (new, private) = jump_list::labels("ru");
+    Poll::Pass(format!(
+        "\"{new}\" and \"{private}\" (and in English) were written as the tasks of the browser's button, and taken away again"
+    ))
 }
 
 /// The extension of `step_site_switch`: a switch for a site in its window,

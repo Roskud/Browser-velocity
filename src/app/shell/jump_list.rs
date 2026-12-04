@@ -117,6 +117,18 @@ mod platform {
         }
     }
 
+    /// Takes the browser's tasks away.
+    pub fn clear() -> Result<(), String> {
+        // SAFETY: COM calls on an object created here, on a thread where COM
+        // is initialized.
+        unsafe {
+            let list: ICustomDestinationList =
+                CoCreateInstance(&DestinationList, None, CLSCTX_INPROC_SERVER)
+                    .map_err(|err| err.to_string())?;
+            list.DeleteList(None).map_err(|err| err.to_string())
+        }
+    }
+
     /// One task: the program with `arguments`, its icon, and `title`.
     unsafe fn task(
         exe: &std::path::Path,
@@ -146,23 +158,42 @@ mod platform {
 
 /// Writes the tasks (on Windows; nothing elsewhere).
 pub fn write(language: &str, profile: Option<&str>, user_data_dir: Option<&std::path::Path>) {
+    match try_write(language, profile, user_data_dir) {
+        Ok(()) => tracing::debug!(language, "the taskbar's tasks were written"),
+        Err(err) => tracing::warn!(%err, "the taskbar's tasks could not be written"),
+    }
+}
+
+/// Writes the tasks, and says why it could not if it could not.
+pub fn try_write(
+    language: &str,
+    profile: Option<&str>,
+    user_data_dir: Option<&std::path::Path>,
+) -> Result<(), String> {
     #[cfg(windows)]
     {
-        let exe = match std::env::current_exe() {
-            Ok(exe) => exe,
-            Err(err) => {
-                tracing::warn!(%err, "the taskbar's tasks: the browser's program is not known");
-                return;
-            }
-        };
+        let exe = std::env::current_exe().map_err(|err| err.to_string())?;
         let prefix = profile_arguments(profile, user_data_dir);
-        match platform::write(&exe, &prefix, labels(language)) {
-            Ok(()) => tracing::debug!(language, "the taskbar's tasks were written"),
-            Err(err) => tracing::warn!(%err, "the taskbar's tasks could not be written"),
-        }
+        platform::write(&exe, &prefix, labels(language))
     }
     #[cfg(not(windows))]
-    let _ = (language, profile, user_data_dir);
+    {
+        let _ = (language, profile, user_data_dir);
+        Err("the taskbar's tasks are Windows'".into())
+    }
+}
+
+/// Takes the tasks away (the self-test, which writes them to see that it
+/// can, leaves none naming its profile of the moment).
+pub fn clear() -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        platform::clear()
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(())
+    }
 }
 
 #[cfg(test)]
