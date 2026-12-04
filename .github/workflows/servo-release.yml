@@ -1,0 +1,138 @@
+# Velocity on Servo: a pre-release (docs/SERVO.md). Started by hand only;
+# the stable browser's CI and its releases do not depend on it.
+#
+# The tag is v<version of Cargo.toml>-servo.<number>; the release is marked
+# a pre-release and never "Latest", so the stable browser is not offered it
+# (src/update: a pre-release, or a tag with a suffix, is never an update).
+# Its files carry "Servo" in their names, beside SHA256SUMS.txt.
+#
+# Until the browser has its Servo build (feature `servo-engine`, program
+# `velocity-servo`), the build step fails, and nothing is published.
+name: Servo pre-release
+
+on:
+  workflow_dispatch:
+    inputs:
+      number:
+        description: "Pre-release number N (the tag is v<version>-servo.N)"
+        required: true
+        type: string
+
+concurrency:
+  group: servo-release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Windows x64 - Velocity on Servo
+    runs-on: windows-latest
+    timeout-minutes: 150
+    outputs:
+      tag: ${{ steps.name.outputs.tag }}
+      version: ${{ steps.name.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: The pre-release's name
+        id: name
+        shell: bash
+        env:
+          NUMBER: ${{ inputs.number }}
+        run: |
+          set -u
+          if ! [[ "$NUMBER" =~ ^[1-9][0-9]{0,3}$ ]]; then
+            echo "::error::The pre-release number must be a whole number from 1, not '$NUMBER'."
+            exit 1
+          fi
+          base="$(python -c "import tomllib; print(tomllib.load(open('Cargo.toml', 'rb'))['package']['version'])")"
+          version="$base-servo.$NUMBER"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+          echo "pre-release v$version"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: servo-release
+      - name: Build Velocity on Servo
+        shell: bash
+        run: |
+          cargo build --release --locked --features servo-engine --bin velocity-servo
+      - name: Package
+        shell: bash
+        env:
+          VERSION: ${{ steps.name.outputs.version }}
+        run: |
+          set -eu
+          dir="dist/VelocityBrowser-Servo-$VERSION-windows-x64"
+          mkdir -p "$dir"
+          cp target/release/velocity-servo.exe "$dir/"
+          # Servo's `no-wgl` build draws through ANGLE: its two DLLs go
+          # next to the program.
+          for dll in libEGL.dll libGLESv2.dll; do
+            found=$(find target/release/build -path '*mozangle-*/out/*' -name "$dll" | head -n 1)
+            test -n "$found" || { echo "::error::$dll was not built"; exit 1; }
+            cp "$found" "$dir/"
+          done
+          cp LICENSE* THIRD-PARTY-NOTICES.md "$dir/" 2>/dev/null || true
+          (cd dist && 7z a -tzip "VelocityBrowser-Servo-$VERSION-windows-x64.zip" "VelocityBrowser-Servo-$VERSION-windows-x64" >/dev/null)
+          rm -rf "$dir"
+          (cd dist && sha256sum ./*.zip | sed 's# \./# #' > SHA256SUMS.txt && cat SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: velocity-servo-windows-x64
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish the pre-release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: velocity-servo-windows-x64
+          path: release
+      - name: Publish (pre-release, never "Latest")
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.build.outputs.tag }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -u
+          case "$TAG" in
+            v*-servo.*) ;;
+            *) echo "::error::'$TAG' is not a Servo pre-release tag"; exit 1 ;;
+          esac
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::error::Release $TAG already exists. Give another number."
+            exit 1
+          fi
+          (cd release && sha256sum -c SHA256SUMS.txt)
+          for file in release/*; do
+            case "$(basename "$file")" in
+              SHA256SUMS.txt|*Servo*) ;;
+              *) echo "::error::$file does not say Servo in its name"; exit 1 ;;
+            esac
+          done
+          cat > notes.md <<EOF
+          **Экспериментальная сборка Velocity на движке Servo.** Не замена стабильной версии:
+          многие сайты работают не полностью, расширений Chrome, passkey и видео с DRM нет.
+          Стабильная версия — на странице Latest. Что работает и что нет: docs/SERVO.md.
+
+          *An experimental build of Velocity on the Servo engine — not a replacement for the
+          stable version.*
+
+          Commit: $GITHUB_SHA. Checksums: SHA256SUMS.txt.
+          EOF
+          gh release create "$TAG" release/* --target "$GITHUB_SHA" \
+            --title "Velocity on Servo $VERSION (pre-release)" \
+            --notes-file notes.md --prerelease --latest=false
+          url="$(gh release view "$TAG" --json url --jq .url)"
+          echo "published: $url"
+          echo "Published the pre-release [Velocity on Servo $VERSION]($url)" >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,28 @@
+# Velocity on Servo, the network (docs/SERVO-NETWORK.md): does everything a
+# page asks for go through the proxy set in Servo's preferences, and nothing
+# around it when the proxy is gone? A crate of its own, outside the
+# browser's build.
+[package]
+name = "velocity-servo-netcheck"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MPL-2.0"
+
+[dependencies]
+servo = "=0.8.0"
+dpi = "0.1"
+url = "2.5"
+rustls = { version = "0.23", default-features = false, features = ["logging", "std", "tls12"] }
+
+# Windows: ANGLE (WARP) instead of WGL, as in engines/servo-probe.
+[target.'cfg(windows)'.dependencies]
+servo = { version = "=0.8.0", features = ["no-wgl"] }
+
+# Servo's network layer with Velocity's two changes (engines/patches/servo-net):
+# a proxy tunnel to the address's own port, and WebSocket through the proxy.
+[patch.crates-io]
+servo-net = { path = "../patches/servo-net" }
+
+# Not a member of the browser's workspace.
+[workspace]

@@ -119,6 +119,10 @@ pub struct Asset {
 pub struct Release {
     /// The tag, as published (for example `v0.1.7`).
     pub tag: String,
+    /// A pre-release (GitHub's flag, or a tag with a suffix such as
+    /// `v0.2.0-servo.1`): never offered to the stable browser, whatever its
+    /// number.
+    pub prerelease: bool,
     /// The version in the tag, without a leading `v`.
     pub version: String,
     /// The release's title and notes.
@@ -187,8 +191,14 @@ pub fn parse_latest(json: &[u8]) -> Result<Release, UpdateError> {
             }
         }
     }
+    let prerelease = value
+        .get("prerelease")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+        || is_prerelease_tag(&tag);
     Ok(Release {
         version: version_of(&tag).to_string(),
+        prerelease,
         tag,
         name: string("name"),
         notes: string("body"),
@@ -198,10 +208,24 @@ pub fn parse_latest(json: &[u8]) -> Result<Release, UpdateError> {
     })
 }
 
-/// Is this asset the Windows installer? (`VelocityBrowser-<version>-setup.exe`.)
+/// Does the tag name a pre-release - a version with a suffix after its
+/// numbers (`v0.2.0-servo.1`, `v1.0.0-beta`)?
+pub fn is_prerelease_tag(tag: &str) -> bool {
+    version_of(tag).contains('-')
+}
+
+/// Is this asset the stable browser's Windows installer?
+/// (`VelocityBrowser-<version>-setup.exe`.) The installer of another build
+/// (`VelocityBrowser-Servo-...`) or of a pre-release version is not.
 pub fn is_installer(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    lower.starts_with("velocitybrowser-") && lower.ends_with("-setup.exe")
+    let Some(version) = lower
+        .strip_prefix("velocitybrowser-")
+        .and_then(|rest| rest.strip_suffix("-setup.exe"))
+    else {
+        return false;
+    };
+    !version.is_empty() && version.chars().all(|c| c.is_ascii_digit() || c == '.')
 }
 
 /// Is `latest` a higher version than `current`? Versions are dotted numbers
@@ -302,7 +326,8 @@ impl UpdateStatus {
 
     /// The status from a release GitHub returned.
     pub fn from_release(release: &Release) -> UpdateStatus {
-        let newer = is_newer(crate::VERSION, &release.version);
+        // A pre-release is never an update of the stable browser.
+        let newer = !release.prerelease && is_newer(crate::VERSION, &release.version);
         UpdateStatus {
             current: crate::VERSION.to_string(),
             latest: Some(release.version.clone()),
@@ -415,5 +440,64 @@ mod tests {
         assert!(is_installer("velocitybrowser-1.0.0-SETUP.EXE"));
         assert!(!is_installer("velocity.exe"));
         assert!(!is_installer("VelocityBrowser-0.1.7-portable.zip"));
+        // Another build's installer, or a pre-release's, is not the stable one.
+        assert!(!is_installer(
+            "VelocityBrowser-Servo-0.2.0-servo.1-setup.exe"
+        ));
+        assert!(!is_installer("VelocityBrowser-0.2.0-servo.1-setup.exe"));
+        assert!(!is_installer("VelocityBrowser--setup.exe"));
+    }
+
+    fn release_json(tag: &str, prerelease: Option<bool>) -> Vec<u8> {
+        let mut value = serde_json::json!({
+            "tag_name": tag,
+            "name": tag,
+            "body": "notes",
+            "html_url": format!("https://github.com/{REPO}/releases/tag/{tag}"),
+            "assets": [{
+                "name": format!("VelocityBrowser-{}-setup.exe", version_of(tag)),
+                "browser_download_url": "https://github.com/x/setup.exe",
+                "size": 10
+            }]
+        });
+        if let Some(flag) = prerelease {
+            value["prerelease"] = serde_json::json!(flag);
+        }
+        serde_json::to_vec(&value).unwrap()
+    }
+
+    #[test]
+    fn a_prerelease_with_a_higher_number_is_not_offered() {
+        let release = parse_latest(&release_json("v99.0.0", Some(true))).unwrap();
+        assert!(release.prerelease);
+        let status = UpdateStatus::from_release(&release);
+        assert!(!status.newer);
+        assert!(!status.installable);
+        assert!(status.notes.is_empty());
+    }
+
+    #[test]
+    fn a_servo_tag_is_a_prerelease_even_without_the_flag() {
+        for tag in ["v99.0.0-servo.1", "v99.0.0-servo.12"] {
+            let release = parse_latest(&release_json(tag, None)).unwrap();
+            assert!(release.prerelease, "{tag}");
+            assert!(!UpdateStatus::from_release(&release).newer, "{tag}");
+        }
+        let flagged_false = parse_latest(&release_json("v99.0.0-servo.1", Some(false))).unwrap();
+        assert!(flagged_false.prerelease);
+        assert!(!UpdateStatus::from_release(&flagged_false).newer);
+    }
+
+    #[test]
+    fn a_stable_release_with_a_higher_number_is_offered_as_before() {
+        let release = parse_latest(&release_json("v99.0.0", Some(false))).unwrap();
+        assert!(!release.prerelease);
+        let status = UpdateStatus::from_release(&release);
+        assert!(status.newer);
+        assert_eq!(status.notes, "notes");
+        assert_eq!(status.installable, cfg!(windows));
+        // No flag at all: as GitHub answered before it had one.
+        let unflagged = parse_latest(&release_json("v99.0.0", None)).unwrap();
+        assert!(UpdateStatus::from_release(&unflagged).newer);
     }
 }

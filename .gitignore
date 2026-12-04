@@ -12,3 +12,4 @@ Thumbs.db
 /.idea/
 /target-*/
 /engines/servo-probe/target
+/engines/servo-netcheck/target
