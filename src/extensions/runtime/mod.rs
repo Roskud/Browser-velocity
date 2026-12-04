@@ -10,3 +10,4 @@
 
 pub mod content_scripts;
 pub mod patterns;
+pub mod storage;
