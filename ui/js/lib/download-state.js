@@ -3,6 +3,7 @@
 
 import { t, has } from "./i18n.js";
 import { formatBytes, relativeTime } from "./format.js";
+import { h, icon } from "./dom.js";
 
 // Why the engine stopped a download (COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON,
 // sent as "interrupt_reason_<n>"), in a few plain words.
@@ -115,4 +116,43 @@ export function stateLine(item) {
       return reason ? t("dl.state.failed_reason", { reason }) : t("dl.state.failed");
     }
   }
+}
+
+/** File kinds by the extension of the name, for the colour of a file's
+ * badge in the lists of downloads. */
+const KINDS = {
+  program: ["exe", "msi", "msix", "appx", "bat", "cmd", "ps1", "com", "scr", "dmg", "pkg", "deb", "rpm", "apk", "appimage", "jar"],
+  archive: ["zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "xz", "zst", "iso", "cab"],
+  image: ["png", "jpg", "jpeg", "gif", "webp", "avif", "bmp", "svg", "ico", "heic", "tif", "tiff"],
+  video: ["mp4", "mkv", "webm", "avi", "mov", "wmv", "m4v", "flv"],
+  audio: ["mp3", "flac", "wav", "ogg", "m4a", "aac", "opus", "wma"],
+  document: ["pdf", "doc", "docx", "odt", "rtf", "txt", "md", "xls", "xlsx", "ods", "csv", "ppt", "pptx", "odp", "epub", "fb2", "djvu"],
+};
+
+/** The extension of a file's name, in lower case ("" without one). */
+export function extensionOf(path) {
+  const name = String(path || "").split(/[\\/]/).pop();
+  const dot = name.lastIndexOf(".");
+  return dot > 0 ? name.slice(dot + 1).toLowerCase() : "";
+}
+
+/** The kind of a file by its name: program, archive, image, video, audio,
+ * document or other. */
+export function fileKind(path) {
+  const extension = extensionOf(path);
+  for (const [kind, list] of Object.entries(KINDS)) if (list.includes(extension)) return kind;
+  return "other";
+}
+
+/** The few letters a file's badge shows: its extension, at most four. */
+export function badgeText(path) {
+  const extension = extensionOf(path);
+  return extension && extension.length <= 4 ? extension.toUpperCase() : "";
+}
+
+/** A file's badge: a tile coloured by its kind, with its extension (or a
+ * file's glyph when it has none to show). */
+export function fileBadge(path) {
+  const text = badgeText(path);
+  return h("span.file-badge", { dataset: { kind: fileKind(path) }, attrs: { "aria-hidden": "true" } }, text ? h("span", { text }) : icon("file"));
 }

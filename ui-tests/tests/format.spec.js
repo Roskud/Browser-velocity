@@ -24,3 +24,16 @@ test("relativeTime hands off from minutes to hours before the minute count would
   // Comfortably within the hour branch, unaffected by the fix.
   expect(await formatCall(page, "relativeTime", [now - 7200 * 1000])).toBe("2 h ago");
 });
+
+test("a downloaded file's kind and badge come from its name", async ({ page }) => {
+  await page.goto("/overlay.html?lang=en");
+  const result = await page.evaluate(async () => {
+    const lib = await import("/js/lib/download-state.js");
+    return {
+      kinds: ["C:\\Downloads\\setup.EXE", "/home/a/b.tar.gz", "photo.jpeg", "film.mkv", "song.flac", "report.pdf", "data.bin", "README"].map(lib.fileKind),
+      texts: ["report.pdf", "archive.zst", "noext", "page.webmanifest", "C:\\dir.with.dots\\file"].map(lib.badgeText),
+    };
+  });
+  expect(result.kinds).toEqual(["program", "archive", "image", "video", "audio", "document", "other", "other"]);
+  expect(result.texts).toEqual(["PDF", "ZST", "", "", ""]);
+});

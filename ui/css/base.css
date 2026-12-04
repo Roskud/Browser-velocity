@@ -495,3 +495,29 @@ html[data-animations="off"] *::after {
 html[data-animations="on"][data-page-motion="on"] body > #app {
   animation: page-in var(--medium) var(--ease) both;
 }
+
+/* A file's badge in the lists of downloads: its extension on a tile
+   coloured by its kind. */
+.file-badge {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--kind, var(--text-3)) 16%, transparent);
+  color: var(--kind, var(--text-2));
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+.file-badge .icon {
+  width: 17px;
+  height: 17px;
+}
+.file-badge[data-kind="program"] { --kind: #5b8cff; }
+.file-badge[data-kind="archive"] { --kind: #f0a43a; }
+.file-badge[data-kind="image"] { --kind: #3fbf7f; }
+.file-badge[data-kind="video"] { --kind: #e0569a; }
+.file-badge[data-kind="audio"] { --kind: #a56bff; }
+.file-badge[data-kind="document"] { --kind: #e5544b; }
