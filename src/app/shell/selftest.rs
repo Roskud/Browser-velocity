@@ -170,6 +170,9 @@ setTimeout(function () {{ location.href = {}; }}, 150);
 }
 
 const DOWNLOAD_BODY: &[u8] = b"velocity download test payload\n";
+/// A file of a type that can run programs (it runs nothing: these bytes
+/// are no program).
+const EXE_DOWNLOAD_BODY: &[u8] = b"MZ velocity self-test: not a program\n";
 /// The "address that failed" a hostile server puts into its redirect to the
 /// error page. If the redirect were followed, this is what the address bar
 /// would show and what the session would load again later.
@@ -497,6 +500,12 @@ fn serve(
             "text/html; charset=utf-8",
             "",
             hostile_page(internal_url).into_bytes(),
+        ),
+        "/tool.exe" => (
+            "200 OK",
+            "application/octet-stream",
+            "Content-Disposition: attachment; filename=\"velocity-selftest-tool.exe\"\r\n",
+            EXE_DOWNLOAD_BODY.to_vec(),
         ),
         "/download" => (
             "200 OK",
@@ -1013,6 +1022,11 @@ impl SelfTest {
                     name: "download",
                     timeout: second(30),
                     run: step_download,
+                },
+                Step {
+                    name: "program_download_ends_or_waits_for_a_decision",
+                    timeout: second(40),
+                    run: step_program_download,
                 },
                 Step {
                     name: "third_party_tracker_is_blocked",
@@ -5170,6 +5184,106 @@ fn step_download(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             Poll::Pending
         }
         other => Poll::Fail(format!("download ended as {other:?}: {:?}", row.error)),
+    }
+}
+
+/// A file that can run programs is downloaded: it is saved under its own
+/// name - no empty file left at it, no "(1)" - or, when the engine holds it
+/// for the user's decision (its check of the file's type, SmartScreen), the
+/// browser does not hide the engine's downloads window where that decision
+/// is made, and the download is shown as waiting for it rather than as
+/// still downloading. The held download is then cancelled.
+fn step_program_download(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    if !cfg!(windows) {
+        return Poll::Skip("downloads are only wired for WebView2".into());
+    }
+    let url = test.server.url("/tool.exe");
+    let dir = test.download_dir.clone();
+    let name = "velocity-selftest-tool.exe";
+    let Some(id) = test.first_tab else {
+        return Poll::Fail("no tab".into());
+    };
+    let core = &mut app.core;
+    let Some(win) = app.windows.values_mut().next() else {
+        return Poll::Fail("no window".into());
+    };
+    if first {
+        test.extension_since = None;
+        win.navigate_input(core, id, &url, false);
+        return Poll::Pending;
+    }
+    let rows = core
+        .db
+        .call(|conn| crate::downloads::list(conn, "velocity-selftest-tool", 5, 0, false))
+        .unwrap_or_default();
+    let Some(row) = rows.into_iter().find(|row| row.url == url) else {
+        return Poll::Pending;
+    };
+    let leftovers = || -> Vec<String> {
+        std::fs::read_dir(&dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .filter(|file| file.starts_with("velocity-selftest-tool"))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    match row.state {
+        crate::downloads::DownloadState::Completed => {
+            let path = PathBuf::from(&row.path);
+            if path != dir.join(name) {
+                return Poll::Fail(format!("saved as {}, not under its own name", row.path));
+            }
+            match std::fs::read(&path) {
+                Ok(bytes) if bytes == EXE_DOWNLOAD_BODY => {}
+                other => {
+                    return Poll::Fail(format!("the saved file is not the download: {other:?}"))
+                }
+            }
+            let files = leftovers();
+            if files != [name.to_string()] {
+                return Poll::Fail(format!(
+                    "the folder has {files:?} of it, not the file alone"
+                ));
+            }
+            Poll::Pass(format!(
+                "the engine let it end: saved as {name}, nothing else of it in the folder"
+            ))
+        }
+        crate::downloads::DownloadState::InProgress
+            if row.total_bytes > 0 && row.received_bytes >= row.total_bytes =>
+        {
+            // Held: every byte there, not ended. Looked at once it has been
+            // so for a moment (a download that just ends passes through).
+            let since = *test.extension_since.get_or_insert_with(Instant::now);
+            if since.elapsed() < Duration::from_millis(1500) {
+                return Poll::Pending;
+            }
+            let open = win.view(id).and_then(|view| view.download_dialog_open());
+            if open != Some(true) {
+                return Poll::Fail(format!(
+                    "the engine holds the download for a decision, but its downloads window is not open ({open:?})"
+                ));
+            }
+            let files = leftovers();
+            if files.iter().any(|file| file.contains("(1)")) {
+                return Poll::Fail(format!("a second name was made for it: {files:?}"));
+            }
+            core.queue(super::state::AppAction::ControlDownload {
+                row: row.id,
+                action: crate::webview::host::DownloadAction::Cancel,
+            });
+            Poll::Pass(format!(
+                "the engine held it for the user's decision with all {} bytes there; its downloads window, where that is decided, was open; the files of it in the folder: {files:?}; cancelled",
+                row.total_bytes
+            ))
+        }
+        crate::downloads::DownloadState::InProgress | crate::downloads::DownloadState::Paused => {
+            Poll::Pending
+        }
+        other => Poll::Fail(format!("the download ended as {other:?}: {:?}", row.error)),
     }
 }
 

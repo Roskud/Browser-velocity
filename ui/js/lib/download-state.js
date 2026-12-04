@@ -50,12 +50,23 @@ export function failureReason(error) {
  * it can be resumed), "Failed: network error"… A running download that has
  * received nothing yet is "Starting…".
  */
+/**
+ * Every byte is there and the download has not ended: the engine holds it
+ * for the user's decision (a program, by SmartScreen or by its type), which
+ * is made in its own downloads window. A download that just ends passes
+ * through this for an instant only.
+ */
+export function awaitingDecision(item) {
+  return item.state === "in_progress" && item.total_bytes > 0 && item.received_bytes >= item.total_bytes;
+}
+
 export function stateLine(item) {
   const size = item.total_bytes > 0 ? formatBytes(item.total_bytes) : "";
   const done = formatBytes(Math.max(0, item.received_bytes || 0));
   switch (item.state) {
     case "in_progress":
       if (!(item.received_bytes > 0)) return t("downloads.starting");
+      if (awaitingDecision(item)) return t("dl.state.awaiting", { total: size });
       return size ? t("dl.state.progress", { done, total: size }) : t("dl.state.progress_unknown", { done });
     case "paused": {
       if (item.error) {

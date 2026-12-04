@@ -839,7 +839,7 @@ pub fn handle(
             });
             None
         }
-        "downloads.cancel" | "downloads.pause" | "downloads.resume" => {
+        "downloads.cancel" | "downloads.pause" | "downloads.resume" | "downloads.review" => {
             #[derive(Deserialize)]
             struct Id {
                 id: i64,
@@ -848,6 +848,7 @@ pub fn handle(
             let action = match command {
                 "downloads.pause" => crate::webview::host::DownloadAction::Pause,
                 "downloads.resume" => crate::webview::host::DownloadAction::Resume,
+                "downloads.review" => crate::webview::host::DownloadAction::Review,
                 _ => crate::webview::host::DownloadAction::Cancel,
             };
             core.queue(AppAction::ControlDownload { row: id.id, action });

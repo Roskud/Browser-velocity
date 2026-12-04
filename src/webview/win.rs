@@ -424,6 +424,7 @@ impl PopupExtras {
                 DownloadControl::Pause => operation.Pause(),
                 DownloadControl::Resume => operation.Resume(),
                 DownloadControl::Cancel => operation.Cancel(),
+                DownloadControl::Check => Ok(()),
             }
             .is_ok()
         }
@@ -1038,6 +1039,31 @@ pub enum DownloadControl {
     Pause,
     Resume,
     Cancel,
+    /// Changes nothing: is the download there?
+    Check,
+}
+
+/// Is the engine's own downloads window open over `webview`? `None` if this
+/// engine has none.
+pub fn download_dialog_open(webview: &WebView) -> Option<bool> {
+    // SAFETY: a plain property read on a live WebView.
+    unsafe {
+        let core = webview.webview().cast::<ICoreWebView2_9>().ok()?;
+        Some(com_bool(|v| core.IsDefaultDownloadDialogOpen(v)))
+    }
+}
+
+/// Opens the engine's own downloads window over `webview` (see
+/// `DownloadAction::Review`). False if this engine has none.
+pub fn open_download_dialog(webview: &WebView) -> bool {
+    // SAFETY: a plain call on a live WebView.
+    unsafe {
+        webview
+            .webview()
+            .cast::<ICoreWebView2_9>()
+            .and_then(|core| core.OpenDefaultDownloadDialog())
+            .is_ok()
+    }
 }
 
 impl ContentExtras {
@@ -1119,6 +1145,7 @@ impl ContentExtras {
                 DownloadControl::Pause => operation.Pause(),
                 DownloadControl::Resume => operation.Resume(),
                 DownloadControl::Cancel => operation.Cancel(),
+                DownloadControl::Check => Ok(()),
             }
             .is_ok()
         }
@@ -1140,9 +1167,7 @@ impl ContentExtras {
             match path {
                 Some(path) => {
                     let begun = pending.args.DownloadOperation().and_then(|operation| {
-                        pending
-                            .tracker
-                            .begin(&pending.args, &operation, path, false)
+                        pending.tracker.begin(&pending.args, &operation, path)
                     });
                     if begun.is_err() {
                         let _ = pending.args.SetCancel(true);
@@ -1864,9 +1889,15 @@ struct DownloadTracker {
 }
 
 impl DownloadTracker {
-    /// Saves the download to `path` and reports it from now on. `claimed`
-    /// says the browser created `path` as an empty file to reserve the name
-    /// (and may remove it if the engine wrote elsewhere).
+    /// Saves the download to `path` and reports it from now on. The name is
+    /// released (`downloads::release_path`) when the download ends.
+    ///
+    /// A file that can run programs is left to the engine's own downloads
+    /// window as well (`handled` false): the engine holds such a download,
+    /// all its bytes received, until the user keeps it there - Windows'
+    /// SmartScreen and the engine's check of the file's type ask only in
+    /// that window, and there is no way to answer them otherwise. Hidden,
+    /// the download would never end.
     ///
     /// # Safety
     /// `args` and `operation` are live objects of the engine, used on its
@@ -1876,15 +1907,16 @@ impl DownloadTracker {
         args: &ICoreWebView2DownloadStartingEventArgs,
         operation: &ICoreWebView2DownloadOperation,
         path: std::path::PathBuf,
-        claimed: bool,
     ) -> WinResult<()> {
         let url = com_string(|v| operation.Uri(v));
         let mime = com_string(|v| operation.MimeType(v));
         let mut total = -1i64;
         let _ = operation.TotalBytesToReceive(&mut total);
         args.SetResultFilePath(&HSTRING::from(path.as_os_str()))?;
-        // The browser has its own downloads UI.
-        args.SetHandled(true)?;
+        // The browser has its own downloads UI - but see above.
+        let executable = crate::downloads::classify_danger(&path.to_string_lossy())
+            == crate::downloads::Danger::Executable;
+        args.SetHandled(!executable)?;
 
         let key = self.next_key.get();
         self.next_key.set(key + 1);
@@ -1905,15 +1937,17 @@ impl DownloadTracker {
                 let Some(operation) = operation else {
                     return Ok(());
                 };
-                // Progress events arrive per network chunk; a few
-                // updates per second are plenty for the UI.
-                if last_report.get().elapsed() < Duration::from_millis(120) {
-                    return Ok(());
-                }
-                last_report.set(Instant::now());
                 let (mut received, mut total) = (0i64, -1i64);
                 let _ = operation.BytesReceived(&mut received);
                 let _ = operation.TotalBytesToReceive(&mut total);
+                // Progress events arrive per network chunk; a few
+                // updates per second are plenty for the UI - but the last
+                // one, all bytes there, is always told.
+                let all = total > 0 && received >= total;
+                if !all && last_report.get().elapsed() < Duration::from_millis(120) {
+                    return Ok(());
+                }
+                last_report.set(Instant::now());
                 progress_sink.send(ViewEvent::Download(DownloadEvent::Progress {
                     key,
                     received_bytes: received,
@@ -1928,9 +1962,7 @@ impl DownloadTracker {
 
         let state_sink = self.sink.clone();
         let state_operations = self.operations.clone();
-        // The empty file claimed for this name, if one was; the engine may
-        // write its data under another name if it found this one taken.
-        let claimed = claimed.then(|| path.clone());
+        let reserved = path.clone();
         operation.add_StateChanged(
             &StateChangedEventHandler::create(Box::new(move |operation, _| {
                 let Some(operation) = operation else {
@@ -1984,17 +2016,9 @@ impl DownloadTracker {
                     received_bytes: received,
                     total_bytes: total,
                 }));
-                // Our claimed name stays an empty file unless the
-                // engine wrote there: remove it when the data went
-                // elsewhere, and any partial file of a download that
-                // did not finish. Never a file that holds data.
+                crate::downloads::release_path(&reserved);
+                // A partial file of a download that did not finish goes.
                 let result = std::path::PathBuf::from(&result_path);
-                if let Some(claimed) = &claimed {
-                    if result != *claimed && std::fs::metadata(claimed).is_ok_and(|m| m.len() == 0)
-                    {
-                        let _ = std::fs::remove_file(claimed);
-                    }
-                }
                 if !success && !result_path.is_empty() {
                     let _ = std::fs::remove_file(&result);
                 }
@@ -2086,8 +2110,12 @@ fn attach_downloads(
                     return Ok(());
                 }
                 let _ = std::fs::create_dir_all(&dir);
-                let path = crate::downloads::claim_unique_path(&dir, &file_name);
-                tracker.begin(&args, &operation, path, true)
+                let path = crate::downloads::reserve_unique_path(&dir, &file_name);
+                let begun = tracker.begin(&args, &operation, path.clone());
+                if begun.is_err() {
+                    crate::downloads::release_path(&path);
+                }
+                begun
             })),
             &mut token,
         )

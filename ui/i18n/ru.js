@@ -1436,6 +1436,8 @@ export default {
   "hist.summary#other": "{n} посещений",
   "dl.search": "Поиск в загрузках",
   "dl.clear": "Очистить список",
+  "dl.review": "Подтвердить сохранение",
+  "dl.state.awaiting": "Ждёт подтверждения · {total} · сохраните файл в окне загрузок",
   "dl.pause": "Пауза",
   "dl.resume": "Продолжить",
   "dl.retry": "Повторить",

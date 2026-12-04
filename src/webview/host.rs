@@ -1419,7 +1419,7 @@ fn attach_basic_downloads<'a>(
     sink: ViewSink,
 ) -> WebViewBuilder<'a> {
     use super::events::DownloadEvent;
-    let keys: Rc<RefCell<Vec<(u64, String)>>> = Rc::new(RefCell::new(Vec::new()));
+    let keys: Rc<RefCell<Vec<(u64, String, PathBuf)>>> = Rc::new(RefCell::new(Vec::new()));
     let next_key = Rc::new(Cell::new(1u64));
     let started_keys = keys.clone();
     let started_sink = sink.clone();
@@ -1440,13 +1440,15 @@ fn attach_basic_downloads<'a>(
             }
             let dir = shared.download_dir.borrow().clone();
             let _ = std::fs::create_dir_all(&dir);
-            *path = crate::downloads::claim_unique_path(&dir, &suggested);
+            *path = crate::downloads::reserve_unique_path(&dir, &suggested);
             let key = next_key.get();
             next_key.set(key + 1);
             shared
                 .active_downloads
                 .set(shared.active_downloads.get() + 1);
-            started_keys.borrow_mut().push((key, url.clone()));
+            started_keys
+                .borrow_mut()
+                .push((key, url.clone(), path.clone()));
             started_sink.send(ViewEvent::Download(DownloadEvent::Started {
                 key,
                 url,
@@ -1459,8 +1461,12 @@ fn attach_basic_downloads<'a>(
         .with_download_completed_handler(move |url, path, success| {
             let key = {
                 let mut keys = keys.borrow_mut();
-                match keys.iter().position(|(_, u)| *u == url) {
-                    Some(index) => keys.remove(index).0,
+                match keys.iter().position(|(_, u, _)| *u == url) {
+                    Some(index) => {
+                        let (key, _, reserved) = keys.remove(index);
+                        crate::downloads::release_path(&reserved);
+                        key
+                    }
                     None => return,
                 }
             };
@@ -1931,17 +1937,34 @@ impl ContentView {
         let _ = (request, item);
     }
 
+    /// Is the engine's own downloads window open over this view (the
+    /// self-test)? `None` where the engine has none.
+    pub fn download_dialog_open(&self) -> Option<bool> {
+        #[cfg(windows)]
+        {
+            super::win::download_dialog_open(&self.webview)
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+
     /// Pauses, resumes or cancels one of this view's downloads.
     pub fn control_download(&self, key: u64, action: DownloadAction) -> bool {
         #[cfg(windows)]
         {
             use super::win::DownloadControl;
+            if action == DownloadAction::Review {
+                return super::win::open_download_dialog(&self.webview)
+                    && self.win.control_download(key, DownloadControl::Check);
+            }
             self.win.control_download(
                 key,
                 match action {
                     DownloadAction::Pause => DownloadControl::Pause,
                     DownloadAction::Resume => DownloadControl::Resume,
-                    DownloadAction::Cancel => DownloadControl::Cancel,
+                    _ => DownloadControl::Cancel,
                 },
             )
         }
@@ -1966,12 +1989,16 @@ impl ExtensionPopupView {
         #[cfg(windows)]
         {
             use super::win::DownloadControl;
+            if action == DownloadAction::Review {
+                return super::win::open_download_dialog(&self.webview)
+                    && self.win.control_download(key, DownloadControl::Check);
+            }
             self.win.control_download(
                 key,
                 match action {
                     DownloadAction::Pause => DownloadControl::Pause,
                     DownloadAction::Resume => DownloadControl::Resume,
-                    DownloadAction::Cancel => DownloadControl::Cancel,
+                    _ => DownloadControl::Cancel,
                 },
             )
         }
@@ -2003,6 +2030,10 @@ pub enum DownloadAction {
     Pause,
     Resume,
     Cancel,
+    /// Shows the engine's own downloads window, where a download it holds
+    /// for the user's decision (a program, by SmartScreen) is kept or
+    /// discarded.
+    Review,
 }
 
 #[cfg(test)]

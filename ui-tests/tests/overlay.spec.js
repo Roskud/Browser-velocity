@@ -745,6 +745,24 @@ test("downloads popup tells a download the network stopped from one the user pau
   expect(errors).toEqual([]);
 });
 
+test("a download held for the user's decision says so and opens the engine's window to decide", async ({ page }) => {
+  const errors = await openPopup(page, "downloads", {}, {
+    "downloads.list": [
+      // Every byte is there, and the engine has not let it end: a program
+      // it holds until the user keeps it (SmartScreen).
+      { id: 7, url: "https://example.com/velocity.exe", path: "C:\\Users\\me\\Downloads\\velocity.exe", mime: "", total_bytes: 11811328, received_bytes: 11811328, state: "in_progress", danger: "executable", error: null, started_at: 1, ended_at: null },
+    ],
+  });
+  const row = page.locator(".dl-item").first();
+  await expect(row.locator(".sub")).toHaveText("Waiting for your decision · 11.3\u00a0MB · keep the file in the downloads window");
+  // Not a pause: there is nothing left to download.
+  await expect(row.getByRole("button", { name: "Pause" })).toHaveCount(0);
+  await row.getByRole("button", { name: "Review and keep" }).click();
+  expect(await page.evaluate(() => window.__mock.last("downloads.review"))).toEqual({ id: 7 });
+  await expect(row.getByRole("button", { name: "Cancel" })).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
 test("downloads popup asks before opening a file that can run programs", async ({ page }) => {
   const errors = await openPopup(page, "downloads", {}, {
     "downloads.list": DOWNLOADS,

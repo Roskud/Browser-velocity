@@ -234,20 +234,35 @@ pub fn unique_path(dir: &Path, filename: &str, exists: impl Fn(&Path) -> bool) -
     dir.join(format!("{stem} ({}){ext}", now_ms()))
 }
 
-/// [`unique_path`], but claims the winning candidate by creating it (empty)
-/// as the very check for whether it is free, instead of only looking. A
-/// plain existence check can let two downloads whose suggested name matches
-/// and that both start before either file lands on disk resolve to the same
-/// "unique" path; this closes that race the same way an OS-level write
-/// already would, by making the first one there win outright.
-pub fn claim_unique_path(dir: &Path, filename: &str) -> PathBuf {
-    unique_path(dir, filename, |candidate| {
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(candidate)
-            .is_err()
-    })
+/// Names given to downloads still running, kept in memory: a name is free
+/// when there is no such file and no running download has it. Nothing is
+/// written to claim a name - an empty file left in its place was taken by
+/// the engine for a file that exists, and it then saved under another name
+/// ("file (1).exe"), leaving the empty one behind.
+static RESERVED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+fn reserved() -> std::sync::MutexGuard<'static, Vec<PathBuf>> {
+    RESERVED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// [`unique_path`] for a download that starts now: a name no file and no
+/// other running download has, kept for this one until [`release_path`].
+/// Two downloads of the same name that start before either file lands on
+/// disk get different names.
+pub fn reserve_unique_path(dir: &Path, filename: &str) -> PathBuf {
+    let mut reserved = reserved();
+    let path = unique_path(dir, filename, |candidate| {
+        candidate.exists() || reserved.iter().any(|taken| taken == candidate)
+    });
+    reserved.push(path.clone());
+    path
+}
+
+/// The download that had `path` reserved has ended (or saves elsewhere).
+pub fn release_path(path: &Path) {
+    reserved().retain(|taken| taken != path);
 }
 
 /// What the browser does when asked to open a downloaded file.
@@ -592,8 +607,8 @@ pub fn mark_stale_interrupted(conn: &Connection) -> Result<Vec<PathBuf>> {
 
 /// Removes what a download cut short by the browser's end (a crash, the
 /// power) leaves behind of the browser's own doing, and returns how many
-/// files went: the empty file the browser created to reserve the download's
-/// name, and the engine's file of the data received so far
+/// files went: an empty file at the download's name (versions before 0.1.56
+/// made one to reserve the name), and the engine's file of the data received so far
 /// (`<name>.crdownload`) - no later run can go on with it, and "Retry"
 /// starts afresh. A file at the download's name that holds data is never
 /// touched.
@@ -956,17 +971,28 @@ mod tests {
     }
 
     #[test]
-    fn claiming_a_path_reserves_it_against_a_second_download_of_the_same_name() {
+    fn a_reserved_name_is_not_given_twice_and_nothing_is_written() {
         let dir = tempfile::tempdir().unwrap();
-        // Two downloads suggested as "a.txt" before either has actually
-        // landed on disk must not resolve to the same file: the first
-        // claim wins outright, the second moves on to "a (1).txt".
-        let first = claim_unique_path(dir.path(), "a.txt");
+        // Two downloads suggested as "a.txt" before either has landed on
+        // disk do not get the same file, and no file is made for either.
+        let first = reserve_unique_path(dir.path(), "a.txt");
         assert_eq!(first, dir.path().join("a.txt"));
-        assert!(first.exists());
-        let second = claim_unique_path(dir.path(), "a.txt");
+        assert!(!first.exists());
+        let second = reserve_unique_path(dir.path(), "a.txt");
         assert_eq!(second, dir.path().join("a (1).txt"));
-        assert_ne!(first, second);
+        // A file there takes the name as well.
+        std::fs::write(dir.path().join("b.exe"), b"x").unwrap();
+        assert_eq!(
+            reserve_unique_path(dir.path(), "b.exe"),
+            dir.path().join("b (1).exe")
+        );
+        // Once the first download ended, its name is free again.
+        release_path(&first);
+        assert_eq!(reserve_unique_path(dir.path(), "a.txt"), first);
+        for path in [first, second, dir.path().join("b (1).exe")] {
+            release_path(&path);
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]
@@ -1327,8 +1353,10 @@ mod tests {
     #[test]
     fn what_a_download_cut_short_leaves_of_the_browser_s_own_doing_goes() {
         let dir = tempfile::tempdir().unwrap();
-        // The name the browser claimed (empty) and the engine's partial file.
-        let claimed = claim_unique_path(dir.path(), "big.iso");
+        // The empty file earlier versions of the browser made to reserve
+        // the name, and the engine's partial file.
+        let claimed = dir.path().join("big.iso");
+        std::fs::write(&claimed, b"").unwrap();
         let partial = dir.path().join("big.iso.crdownload");
         std::fs::write(&partial, b"half of it").unwrap();
         assert_eq!(remove_leftovers(&claimed), 2);

@@ -1434,6 +1434,8 @@ export default {
   "hist.summary#other": "{n} visits",
   "dl.search": "Search downloads",
   "dl.clear": "Clear all",
+  "dl.review": "Review and keep",
+  "dl.state.awaiting": "Waiting for your decision · {total} · keep the file in the downloads window",
   "dl.pause": "Pause",
   "dl.resume": "Resume",
   "dl.retry": "Retry",

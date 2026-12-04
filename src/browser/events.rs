@@ -2469,8 +2469,8 @@ fn effective_stored_permission(stored: Option<bool>, private: bool) -> Option<bo
     }
 }
 
-/// A free name next to `suggested` in its folder, claimed as an empty file
-/// as the downloads folder's names are.
+/// A free name next to `suggested` in its folder, reserved as the
+/// downloads folder's names are (`downloads::reserve_unique_path`).
 fn unique_download_path(suggested: &std::path::Path) -> std::path::PathBuf {
     let dir = suggested.parent().unwrap_or(std::path::Path::new("."));
     let _ = std::fs::create_dir_all(dir);
@@ -2478,7 +2478,7 @@ fn unique_download_path(suggested: &std::path::Path) -> std::path::PathBuf {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "download".to_string());
-    crate::downloads::claim_unique_path(dir, &name)
+    crate::downloads::reserve_unique_path(dir, &name)
 }
 
 #[cfg(test)]

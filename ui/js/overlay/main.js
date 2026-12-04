@@ -10,7 +10,7 @@ import { t, tn, has, localize, lang } from "../lib/i18n.js";
 import { formatBytes, formatMs, relativeTime } from "../lib/format.js";
 import { applyUi } from "../lib/appearance.js";
 import { routeName, routeText } from "../lib/route.js";
-import { stateLine } from "../lib/download-state.js";
+import { awaitingDecision, stateLine } from "../lib/download-state.js";
 import { profileName, profileInitial } from "../lib/profile.js";
 
 const popup = document.getElementById("popup");
@@ -1016,7 +1016,10 @@ const views = {
               )
             : null
         ),
-        running ? button("pause", t("dl.pause"), () => send("downloads.pause", { id: item.id })) : null,
+        running && awaitingDecision(item)
+          ? button("shield", t("dl.review"), () => send("downloads.review", { id: item.id }), "review")
+          : null,
+        running && !awaitingDecision(item) ? button("pause", t("dl.pause"), () => send("downloads.pause", { id: item.id })) : null,
         paused ? button("play", t("dl.resume"), () => send("downloads.resume", { id: item.id })) : null,
         running || paused ? button("close", t("downloads.cancel"), () => send("downloads.cancel", { id: item.id })) : null,
         done ? button("external", t("downloads.open"), () => open(item, false)) : null,
@@ -1066,6 +1069,7 @@ const views = {
         item.danger,
         item.total_bytes > 0,
         asking === item.id,
+        awaitingDecision(item),
         notes.get(item.id) || "",
         item.state === "paused" && !!item.error,
       ].join("|");
