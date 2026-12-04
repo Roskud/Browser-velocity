@@ -3387,9 +3387,8 @@ struct SwitchCheck {
 /// address without loading (`history.pushState`, as a video site does
 /// between videos) is heard by the background, through
 /// `webNavigation.onHistoryStateUpdated` and `tabs.onUpdated`. What the
-/// window's `tabs.query({active, currentWindow})` finds is reported: in the
-/// browser's own window of an extension, the engine has no window of its own
-/// to call current.
+/// window's `tabs.query({active, currentWindow})` finds is the site's tab,
+/// as in Chrome: the engine itself would give the window's own page.
 fn step_site_switch(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     use crate::extensions::{
         package::Package,
@@ -3658,6 +3657,20 @@ fn step_site_switch(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                     if seen["stored"] != "true" {
                         return Poll::Fail(format!(
                             "the switch flipped on was not kept: the page loaded again found {seen}"
+                        ));
+                    }
+                    // Asked from the window shown over the browser's,
+                    // the current window's active tab is the site's, as in
+                    // Chrome - not the window's own page.
+                    let asked: Value = serde_json::from_str(&check.popup).unwrap_or(Value::Null);
+                    let active: Vec<&str> = asked["active"]
+                        .as_array()
+                        .map(|list| list.iter().filter_map(Value::as_str).collect())
+                        .unwrap_or_default();
+                    if active.len() != 1 || !active[0].contains("/switch-page") {
+                        return Poll::Fail(format!(
+                            "the extension's window asked for the active tab of the current window and was not given the site's: {}",
+                            check.popup
                         ));
                     }
                     let message = if check.seen["message"] == "true" {

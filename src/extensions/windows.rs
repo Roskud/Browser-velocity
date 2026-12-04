@@ -63,9 +63,9 @@ pub const BROWSER_WINDOW_ID: i64 = 1;
 const MAX_SCANNED_FILES: usize = 2_000;
 const MAX_SCANNED_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Does the extension's code use windows of its own? Only then is the
-/// bridge kept open for it: a page costs memory, and most extensions never
-/// open a window.
+/// Does the extension's code use windows of its own, or ask from its pages
+/// for the active tab of the current window? Only then is the bridge kept
+/// open for it: a page costs memory, and most extensions do neither.
 pub fn wants_windows(dir: &Path) -> bool {
     let mut files = 0usize;
     let mut bytes = 0u64;
@@ -98,7 +98,13 @@ pub fn wants_windows(dir: &Path) -> bool {
             }
             if let Ok(text) = fs::read(&path) {
                 let text = String::from_utf8_lossy(&text);
-                if text.contains("chrome.windows") || text.contains("browser.windows") {
+                // Windows of its own; or its pages ask which tab is the
+                // active one of the current window, which the shim answers
+                // in the extension's toolbar window as Chrome does.
+                if text.contains("chrome.windows")
+                    || text.contains("browser.windows")
+                    || (text.contains("tabs.query") && text.contains("currentWindow"))
+                {
                     return true;
                 }
             }
@@ -385,6 +391,11 @@ pub enum Request {
     Tabs {
         query: Value,
     },
+    /// The active tab of the browser's window, for a page of the
+    /// extension's shown over it (its toolbar window): the engine counts
+    /// that page as the active tab of a window of its own, where in Chrome
+    /// the page's "current window" is the browser's.
+    ActiveTab,
     /// `chrome.tabs.get` of the tab of one of Velocity's windows.
     GetTab {
         id: i64,
@@ -487,6 +498,7 @@ impl Request {
             }
             "remove" => Request::Remove { id: id_of(&first)? },
             "tabs" => Request::Tabs { query: first },
+            "activeTab" => Request::ActiveTab,
             "tabs.get" | "tabs.update" | "tabs.remove" => {
                 let id = first
                     .as_i64()
@@ -865,6 +877,23 @@ mod tests {
         let shim = worker.find("import \"/velocity/windows.js\";").unwrap();
         let own = worker.find("import \"/js/main.js\";").unwrap();
         assert!(shim < own, "{worker}");
+    }
+
+    #[test]
+    fn a_popup_asking_for_the_current_window_s_tab_gets_the_shim() {
+        let dir = extension(&[
+            (
+                "manifest.json",
+                r#"{"manifest_version": 3, "name": "x", "version": "1", "background": {"service_worker": "w.js"}, "action": {"default_popup": "popup.html"}}"#,
+            ),
+            ("w.js", "chrome.storage.onChanged.addListener(() => {});"),
+            (
+                "popup.js",
+                "const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });",
+            ),
+        ]);
+        assert_eq!(equip(dir.path()).unwrap(), Equipped::Yes);
+        assert!(is_equipped(dir.path()));
     }
 
     #[test]

@@ -226,6 +226,12 @@
   // for its own window among the tabs to bring it forward or close it.
   // Queries about the current window are left to the engine alone.
   const tabs = api.tabs;
+  // The address of the page this script runs in (a page of the extension's,
+  // or its background).
+  let here = "";
+  try {
+    here = String(globalThis.location && globalThis.location.href ? globalThis.location.href : "");
+  } catch (error) {}
   if (tabs && typeof tabs.query === "function") {
     const engineQuery = tabs.query.bind(tabs);
     const query = function (info, callback) {
@@ -261,13 +267,53 @@
         const shown = new Set(own.map((tab) => tab.url));
         // A page of Velocity's window the engine lists as well is told once,
         // as Velocity has it (with its window).
-        return engineTabs.filter((tab) => !shown.has(tab.url)).concat(own);
+        const merged = engineTabs.filter((tab) => !shown.has(tab.url)).concat(own);
+        if (!wantsCurrent || !here || !engineTabs.some((tab) => tab.url === here)) return merged;
+        return browsersTab(asked, merged);
       });
       if (typeof callback !== "function") return promise;
       promise.then(callback, () => callback([]));
       return undefined;
     };
     define(tabs, "query", query);
+
+    // The page asking, shown over the browser's window (its toolbar
+    // window): the engine counts it as the active tab of a window of its
+    // own, where in Chrome the page's current window is the browser's and
+    // its active tab the site the user is on - the tab a site's switch in
+    // that window is for. Velocity says which tab that is; the engine's own
+    // record of it is answered (its id, for sending it messages). Without
+    // an answer, what the engine said stands.
+    function browsersTab(asked, merged) {
+      return call("activeTab", [], false).then(
+        (active) => {
+          if (!active || typeof active.url !== "string") return merged;
+          const rest = Object.assign({}, asked);
+          delete rest.currentWindow;
+          delete rest.lastFocusedWindow;
+          delete rest.active;
+          delete rest.windowId;
+          return new Promise((resolve) => {
+            try {
+              const result = engineQuery(rest, (found) => {
+                void api.runtime.lastError;
+                resolve(Array.isArray(found) ? found : []);
+              });
+              if (result && typeof result.then === "function") result.then(resolve, () => resolve([]));
+            } catch (error) {
+              resolve([]);
+            }
+          }).then((found) => {
+            const same = found.filter((tab) => tab.url === active.url);
+            if (!same.length) return merged;
+            const chosen = same.find((tab) => tab.active) || same[0];
+            if (asked.active === true) return [Object.assign({}, chosen, { active: true })];
+            return merged.filter((tab) => tab.url !== here).concat(chosen);
+          });
+        },
+        () => merged,
+      );
+    }
 
     // Calls about the tab of one of Velocity's windows go to Velocity, as
     // when a password manager closes its window by its tab; the engine's

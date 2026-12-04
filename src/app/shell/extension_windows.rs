@@ -1076,6 +1076,17 @@ impl App {
                 }
                 Ok(Value::Null)
             }
+            Request::ActiveTab => {
+                let tab = self
+                    .browser_window_for_extensions()
+                    .and_then(|win| win.strip.active())
+                    .filter(|tab| {
+                        tab.url.starts_with("http://") || tab.url.starts_with("https://")
+                    });
+                Ok(tab
+                    .map(|tab| json!({ "url": tab.url, "title": tab.title }))
+                    .unwrap_or(Value::Null))
+            }
             Request::Tabs { query } => {
                 let mine: Vec<&OwnWindow> = windows
                     .windows
