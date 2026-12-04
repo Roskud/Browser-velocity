@@ -134,9 +134,11 @@ impl ClearOnExit {
     }
 }
 
-/// The widgets the new tab page offers: the weather of a place, and how
-/// busy the computer is (processor and memory).
-pub const NEWTAB_WIDGETS: &[&str] = &["weather", "system"];
+/// The widgets the new tab page offers: the weather of a place, how busy
+/// the computer is (processor and memory), and a note of the user's.
+pub const NEWTAB_WIDGETS: &[&str] = &["weather", "system", "note"];
+/// The most the note widget holds.
+pub const NEWTAB_NOTE_MAX_CHARS: usize = 2000;
 
 /// All persisted settings of one profile.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -213,6 +215,9 @@ pub struct Settings {
     /// it.
     #[serde(default)]
     pub newtab_weather_city: String,
+    /// The text of the note widget: kept on this computer only.
+    #[serde(default)]
+    pub newtab_note: String,
 
     // ---- Tabs ------------------------------------------------------------
     /// Minutes of inactivity before a background tab is suspended (0 = never).
@@ -360,6 +365,7 @@ impl Default for Settings {
             newtab_clock: true,
             newtab_widgets: Vec::new(),
             newtab_weather_city: String::new(),
+            newtab_note: String::new(),
 
             // Background tabs suspend after ten minutes idle - WebView2's
             // TrySuspend trims their memory and resumes them instantly - and
@@ -581,6 +587,11 @@ impl Settings {
             return Err(
                 "newtab_weather_city: at most 100 characters, no control characters".into(),
             );
+        }
+        if self.newtab_note.chars().count() > NEWTAB_NOTE_MAX_CHARS {
+            return Err(format!(
+                "newtab_note: at most {NEWTAB_NOTE_MAX_CHARS} characters"
+            ));
         }
         if !ACCENTS.contains(&self.accent.as_str()) {
             return Err(format!("accent must be one of {ACCENTS:?}"));

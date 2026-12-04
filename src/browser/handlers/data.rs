@@ -318,7 +318,22 @@ pub fn handle(
         "newtab.widgets" => Some(Ok(json!({
             "widgets": core.settings.newtab_widgets,
             "city": core.settings.newtab_weather_city,
+            "note": core.settings.newtab_note,
         }))),
+        "newtab.set_note" => {
+            #[derive(Deserialize)]
+            struct Note {
+                text: String,
+            }
+            let note: Note = match args(raw) {
+                Ok(v) => v,
+                Err(err) => return Some(Err(err)),
+            };
+            if let Err(err) = set_setting(win, core, "newtab_note", json!(note.text)) {
+                return Some(Err(err));
+            }
+            done()
+        }
         "newtab.set_widgets" => {
             #[derive(Deserialize)]
             struct Widgets {

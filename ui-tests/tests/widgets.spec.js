@@ -25,7 +25,7 @@ test("widgets are added in their dialog, the weather with its place", async ({ p
   const errors = await open(page);
   await page.locator(".nt-customize").click();
   const dialog = page.locator(".dialog");
-  await expect(dialog.locator(".nt-widget-option")).toHaveCount(2);
+  await expect(dialog.locator(".nt-widget-option")).toHaveCount(3);
   // The place is asked for only with the weather chosen.
   await expect(dialog.locator('[data-field="city"]')).toBeHidden();
   await dialog.locator('[data-widget-option="weather"] .switch').click();
@@ -107,4 +107,16 @@ test("a private window has no widgets and no button for them", async ({ page }) 
   await expect(page.locator(".nt-customize")).toHaveCount(0);
   await expect(page.locator(".nt-widget")).toHaveCount(0);
   expect(await page.evaluate(() => window.__mock.count("newtab.widgets"))).toBe(0);
+});
+
+test("the note keeps what is written in it, a moment after the last key", async ({ page }) => {
+  const errors = await open(page, { "newtab.widgets": { widgets: ["note"], city: "", note: "milk" } });
+  const area = page.locator(".nt-note-text");
+  await expect(area).toHaveValue("milk");
+  await area.fill("milk, bread");
+  await expect.poll(() => page.evaluate(() => window.__mock.last("newtab.set_note"))).toEqual({ text: "milk, bread" });
+  await expect(page.locator(".nt-note-state")).toHaveText("Saved");
+  // Typed quickly: kept once, not at every key.
+  expect(await page.evaluate(() => window.__mock.count("newtab.set_note"))).toBe(1);
+  expect(errors).toEqual([]);
 });

@@ -817,3 +817,32 @@ html[data-theme="light"] .nt-site-icon.lettered .favicon.letter {
   color: var(--text-3);
   font-size: 12px;
 }
+/* The note: the user's own text, kept on this computer. */
+.nt-note .nt-widget-head {
+  justify-content: flex-start;
+}
+.nt-note-state {
+  margin-left: auto;
+  color: var(--text-3);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0;
+  text-transform: none;
+}
+.nt-note-text {
+  min-height: 84px;
+  resize: vertical;
+  padding: 8px 10px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-m);
+  background: color-mix(in srgb, var(--bg-2, var(--bg-1)) 70%, transparent);
+  color: var(--text-1);
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.45;
+  outline: none;
+  transition: border-color var(--fast);
+}
+.nt-note-text:focus {
+  border-color: var(--accent);
+}

@@ -374,9 +374,11 @@ on("newtab.changed", () => loadSites().catch(() => {}));
 // corner): the weather of a place the user names, and how busy the
 // computer is. Not in a private window.
 
-const WIDGETS = ["weather", "system"];
+const WIDGETS = ["weather", "system", "note"];
+/** The most a note holds (settings: NEWTAB_NOTE_MAX_CHARS). */
+const NOTE_MAX = 2000;
 const widgetsRow = h("div.nt-widgets", { attrs: { "aria-label": t("widgets.label") } });
-let widgetConfig = { widgets: [], city: "" };
+let widgetConfig = { widgets: [], city: "", note: "" };
 let systemTimer = 0;
 
 /** The look and words of a WMO weather code. */
@@ -488,10 +490,38 @@ function systemCard() {
   return card;
 }
 
+function noteCard() {
+  const card = h("section.nt-widget.nt-note", { attrs: { "data-widget": "note" } });
+  const state = h("span.nt-note-state", { attrs: { "aria-live": "polite" } });
+  const area = h("textarea.nt-note-text", {
+    maxLength: NOTE_MAX,
+    spellcheck: true,
+    placeholder: t("widgets.note_placeholder"),
+    value: widgetConfig.note,
+    attrs: { "aria-label": t("widgets.note"), rows: "4" },
+  });
+  // Kept a moment after the last key, on this computer only.
+  const save = debounce(async () => {
+    try {
+      await call("newtab.set_note", { text: area.value });
+      widgetConfig.note = area.value;
+      state.textContent = t("widgets.note_saved");
+    } catch (error) {
+      state.textContent = errorText(error);
+    }
+  }, 600);
+  area.addEventListener("input", () => {
+    state.textContent = "";
+    save();
+  });
+  mount(card, h("div.nt-widget-head", icon("edit"), h("span", { text: t("widgets.note") }), state), area);
+  return card;
+}
+
 function renderWidgets() {
   clearInterval(systemTimer);
   systemTimer = 0;
-  const cards = { weather: weatherCard, system: systemCard };
+  const cards = { weather: weatherCard, system: systemCard, note: noteCard };
   const shown = widgetConfig.widgets.filter((id) => cards[id]);
   widgetsRow.classList.toggle("hidden", shown.length === 0);
   mount(widgetsRow, shown.map((id) => cards[id]()));
@@ -503,6 +533,7 @@ async function loadWidgets() {
   widgetConfig = {
     widgets: Array.isArray(config && config.widgets) ? config.widgets : [],
     city: (config && config.city) || "",
+    note: (config && config.note) || "",
   };
   renderWidgets();
 }
@@ -521,7 +552,7 @@ async function openWidgetsDialog() {
     h(
       "div.nt-widget-option",
       { attrs: { "data-widget-option": id } },
-      h("span.nt-widget-option-icon", icon(id === "weather" ? "cloud-sun" : "cpu")),
+      h("span.nt-widget-option-icon", icon({ weather: "cloud-sun", system: "cpu", note: "edit" }[id])),
       h("span.nt-widget-option-text", h("strong", { text: t(`widgets.${id}`) }), h("span", { text: t(`widgets.${id}_about`) })),
       toggle(chosen.has(id), (on) => {
         if (on) chosen.add(id);
