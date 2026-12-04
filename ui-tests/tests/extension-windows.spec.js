@@ -322,3 +322,39 @@ test("news of the windows is heard from the bridge alone", async () => {
   expect(heard).toEqual([1000000001]);
   expect(background.chrome.windows.WINDOW_ID_NONE).toBe(-1);
 });
+
+test("the tab of a window of Velocity's is closed, read and brought forward through Velocity", async () => {
+  const ext = extension();
+  const host = bridge(ext, (call, answer) =>
+    answer(call.id, { value: call.method === "tabs.remove" ? null : { id: call.args[0], windowId: 1000000001 } }),
+  );
+  const engine = { removed: [], read: [] };
+  const background = ext.part(ORIGIN + "velocity/background.js", {
+    chrome: {
+      tabs: {
+        query: () => Promise.resolve([]),
+        get: (id, callback) => setTimeout(() => (engine.read.push(id), callback({ id, windowId: 1 }))),
+        update: (id, info, callback) => setTimeout(() => callback({ id, active: !!info.active })),
+        remove: (ids, callback) => setTimeout(() => (engine.removed.push(ids), callback())),
+      },
+    },
+  });
+  background.run(SHIM);
+  const tabs = background.chrome.tabs;
+  // Velocity's tab: Velocity's to answer.
+  await tabs.remove(2000000001);
+  expect(await tabs.get(2000000001)).toEqual({ id: 2000000001, windowId: 1000000001 });
+  await new Promise((resolve) => tabs.update(2000000001, { active: true }, resolve));
+  expect(host.calls.map((call) => [call.method, call.args[0]])).toEqual([
+    ["tabs.remove", 2000000001],
+    ["tabs.get", 2000000001],
+    ["tabs.update", 2000000001],
+  ]);
+  // The engine's tabs stay the engine's, also beside one of Velocity's.
+  expect(await new Promise((resolve) => tabs.get(5, resolve))).toEqual({ id: 5, windowId: 1 });
+  await tabs.remove([5, 2000000002]);
+  expect(engine.removed).toEqual([[5]]);
+  expect(engine.read).toEqual([5]);
+  expect(host.calls.length).toBe(4);
+  expect(host.calls[3]).toMatchObject({ method: "tabs.remove", args: [2000000002] });
+});

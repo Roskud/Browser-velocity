@@ -983,6 +983,49 @@ impl App {
                     Err("Velocity does not let an extension close the browser's window".into())
                 }
             }
+            Request::GetTab { id } | Request::UpdateTab { id, .. } | Request::RemoveTab { id }
+                if !windows
+                    .windows
+                    .iter()
+                    .any(|own| own.tab == id && own.extension == extension) =>
+            {
+                Err(format!("No tab with id: {id}."))
+            }
+            Request::GetTab { id } => {
+                let tab = windows
+                    .windows
+                    .iter()
+                    .find(|own| own.tab == id)
+                    .and_then(|own| own.facts().tab);
+                Ok(tab.map(|tab| rules::tab_json(&tab)).unwrap_or(Value::Null))
+            }
+            Request::UpdateTab { id, active } => {
+                let Some(own) = windows.windows.iter().find(|own| own.tab == id) else {
+                    return Some(Err(format!("No tab with id: {id}.")));
+                };
+                if active {
+                    own.window.set_minimized(false);
+                    own.window.set_focus();
+                    own.view.focus();
+                }
+                Ok(own
+                    .facts()
+                    .tab
+                    .map(|tab| rules::tab_json(&tab))
+                    .unwrap_or(Value::Null))
+            }
+            Request::RemoveTab { id } => {
+                let window = windows
+                    .windows
+                    .iter()
+                    .find(|own| own.tab == id)
+                    .map(|own| own.id);
+                if let Some(window) = window {
+                    self.extension_windows
+                        .close(window, "its extension closed its tab");
+                }
+                Ok(Value::Null)
+            }
             Request::Tabs { query } => {
                 let mine: Vec<&OwnWindow> = windows
                     .windows

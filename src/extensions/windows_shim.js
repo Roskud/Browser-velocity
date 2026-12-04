@@ -267,10 +267,62 @@
       promise.then(callback, () => callback([]));
       return undefined;
     };
+    define(tabs, "query", query);
+
+    // Calls about the tab of one of Velocity's windows go to Velocity, as
+    // when a password manager closes its window by its tab; the engine's
+    // own tabs stay the engine's.
+    const FIRST_TAB_ID = 2000000001;
+    const ours = (id) => typeof id === "number" && id >= FIRST_TAB_ID;
+    const settle = (promise, callback, name) => {
+      if (typeof callback !== "function") return promise;
+      promise.then(
+        (value) => callback(value),
+        (error) => {
+          console.warn(`chrome.tabs.${name}: ${error.message}`);
+          callback(undefined);
+        },
+      );
+      return undefined;
+    };
+    for (const name of ["get", "update"]) {
+      const own = tabs[name];
+      if (typeof own !== "function") continue;
+      define(tabs, name, function (...args) {
+        if (!ours(args[0])) return own.apply(tabs, args);
+        const callback = typeof args[args.length - 1] === "function" ? args.pop() : null;
+        return settle(call("tabs." + name, args, true), callback, name);
+      });
+    }
+    const engineRemove = tabs.remove;
+    if (typeof engineRemove === "function") {
+      define(tabs, "remove", function (ids, callback) {
+        const list = Array.isArray(ids) ? ids : [ids];
+        const mine = list.filter(ours);
+        if (!mine.length) return engineRemove.apply(tabs, arguments);
+        const theirs = list.filter((id) => !ours(id));
+        const engineDone = theirs.length
+          ? new Promise((resolve, reject) =>
+              engineRemove.call(tabs, theirs, () => {
+                const error = api.runtime.lastError;
+                if (error) reject(new Error(error.message));
+                else resolve();
+              }),
+            )
+          : Promise.resolve();
+        const done = Promise.all([...mine.map((id) => call("tabs.remove", [id], true)), engineDone]).then(
+          () => undefined,
+        );
+        return settle(done, callback, "remove");
+      });
+    }
+  }
+
+  function define(target, name, value) {
     try {
-      Object.defineProperty(tabs, "query", { value: query, configurable: true, enumerable: true, writable: true });
+      Object.defineProperty(target, name, { value, configurable: true, enumerable: true, writable: true });
     } catch (error) {
-      tabs.query = query;
+      target[name] = value;
     }
   }
 })();

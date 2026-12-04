@@ -3259,17 +3259,7 @@ async function steps(sender, result) {
   result.parent = { left: parent.left, top: parent.top, width: parent.width, height: parent.height, type: parent.type };
   result.before = (await chrome.tabs.query({ url: PAGE + "*" })).length;
   const key = "selftest_" + Date.now();
-  const connected = new Promise((resolve) => {
-    const timer = setTimeout(() => resolve(null), 15000);
-    chrome.runtime.onConnect.addListener((port) => {
-      if (port.name !== "selftest-popout") return;
-      port.onMessage.addListener((message) => {
-        clearTimeout(timer);
-        resolve(message);
-      });
-    });
-  });
-  const created = await chrome.windows.create({
+  const options = {
     type: "popup",
     focused: true,
     width: 380,
@@ -3277,27 +3267,70 @@ async function steps(sender, result) {
     left: parent.left + parent.width - 400,
     top: parent.top + 80,
     url: "popout.html?uilocation=popout&singleActionPopout=" + key,
-  });
-  result.created = {
-    id: created.id, type: created.type, tabs: (created.tabs || []).length,
-    left: created.left, top: created.top, width: created.width, height: created.height,
   };
-  result.connected = await connected;
-  const found = (await chrome.tabs.query({ url: PAGE + "*" })).find((tab) =>
-    tab.url.includes("singleActionPopout=" + key),
-  );
+  // The window, and its page calling back.
+  const first = await open(options);
+  result.created = describe(first.window);
+  result.connected = first.message;
+  // Asked for again: the window open for the same thing is found among
+  // the tabs and closed by its window, and a new one opens.
+  const found = await find(key);
   result.found = found ? { windowId: found.windowId, active: found.active } : null;
+  result.removed = found ? await closing(first.window.id, () => chrome.windows.remove(found.windowId)) : false;
+  const second = await open(options);
+  result.reopened = describe(second.window);
+  result.reconnected = second.message;
+  // Done with it: closed by its tab.
+  const last = await find(key);
+  result.closedByTab = last
+    ? await closing(second.window.id, async () => {
+        const tab = await chrome.tabs.get(last.id);
+        await chrome.tabs.remove(tab.id);
+      })
+    : false;
+  result.after = (await chrome.tabs.query({ url: PAGE + "*" })).length;
+}
+
+async function open(options) {
+  const message = new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(null), 15000);
+    const listener = (port) => {
+      if (port.name !== "selftest-popout") return;
+      chrome.runtime.onConnect.removeListener(listener);
+      port.onMessage.addListener((answer) => {
+        clearTimeout(timer);
+        resolve(answer);
+      });
+    };
+    chrome.runtime.onConnect.addListener(listener);
+  });
+  const window = await chrome.windows.create(options);
+  return { window, message: await message };
+}
+
+function describe(window) {
+  return {
+    id: window.id, type: window.type, tabs: (window.tabs || []).length,
+    left: window.left, top: window.top, width: window.width, height: window.height,
+  };
+}
+
+async function find(key) {
+  return (await chrome.tabs.query({ url: PAGE + "*" })).find((tab) => tab.url.includes("singleActionPopout=" + key));
+}
+
+function closing(id, close) {
   const removed = new Promise((resolve) => {
     const timer = setTimeout(() => resolve(false), 8000);
-    chrome.windows.onRemoved.addListener((id) => {
-      if (id !== created.id) return;
+    const listener = (removedId) => {
+      if (removedId !== id) return;
       clearTimeout(timer);
+      chrome.windows.onRemoved.removeListener(listener);
       resolve(true);
-    });
+    };
+    chrome.windows.onRemoved.addListener(listener);
   });
-  if (found) await chrome.windows.remove(found.windowId);
-  result.removed = await removed;
-  result.after = (await chrome.tabs.query({ url: PAGE + "*" })).length;
+  return Promise.resolve(close()).then(() => removed);
 }
 "#;
 const WINDOWS_EXTENSION_POPOUT: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Velocity self-test popout</title><script src="popout.js"></script></head><body><p>The extension's own window.</p></body></html>"#;
@@ -3539,14 +3572,30 @@ fn step_extension_windows(test: &mut SelfTest, app: &mut App, first: bool) -> Po
                     result["found"]
                 ));
             }
-            if result["removed"] != true || result["after"] != 0 || result["before"] != 0 {
+            if result["removed"] != true {
+                problems.push("closing the window by its window was not heard of".to_string());
+            }
+            let reopened = &result["reopened"];
+            let second = reopened["id"].as_i64().unwrap_or(0);
+            if second < rules::FIRST_WINDOW_ID || second == window {
                 problems.push(format!(
-                    "closing the window was not heard of (removed: {}, tabs before {}, after {})",
-                    result["removed"], result["before"], result["after"]
+                    "the window opened again is not a new one of Velocity's: {reopened}"
+                ));
+            }
+            if result["reconnected"]["current"] != json!(second) {
+                problems.push(format!(
+                    "the page in the window opened again does not know it as its own: {}",
+                    result["reconnected"]
+                ));
+            }
+            if result["closedByTab"] != true || result["after"] != 0 || result["before"] != 0 {
+                problems.push(format!(
+                    "closing the window by its tab was not heard of (closed: {}, tabs before {}, after {})",
+                    result["closedByTab"], result["before"], result["after"]
                 ));
             }
             let opened = app.extension_windows.opened - check.opened_before;
-            if opened != 1 || !app.extension_windows.open_windows().is_empty() {
+            if opened != 2 || !app.extension_windows.open_windows().is_empty() {
                 problems.push(format!(
                     "Velocity opened {opened} windows, {} still open",
                     app.extension_windows.open_windows().len()
@@ -3559,7 +3608,7 @@ fn step_extension_windows(test: &mut SelfTest, app: &mut App, first: bool) -> Po
                 ));
             }
             check.detail = format!(
-                "the engine's own chrome.windows: {}; the page's tab known to the extension: {} (window {}); the browser's window told as {}; the extension's window {} at ({}, {}) {} x {}, its page called back and knew it, found among the tabs, closed and heard of",
+                "the engine's own chrome.windows: {}; the page's tab known to the extension: {} (window {}); the browser's window told as {}; the extension's window {} at ({}, {}) {} x {}, its page called back and knew it, found among the tabs and closed by its window; opened again ({}) and closed by its tab, both heard of",
                 result["engine"],
                 result["senderTab"],
                 result["senderWindow"],
@@ -3569,6 +3618,7 @@ fn step_extension_windows(test: &mut SelfTest, app: &mut App, first: bool) -> Po
                 created["top"],
                 created["width"],
                 created["height"],
+                second,
             );
             // Removed, the bridge goes.
             check.phase = 3;

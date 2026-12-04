@@ -385,6 +385,27 @@ pub enum Request {
     Tabs {
         query: Value,
     },
+    /// `chrome.tabs.get` of the tab of one of Velocity's windows.
+    GetTab {
+        id: i64,
+    },
+    /// `chrome.tabs.update` of such a tab: only made active (its window
+    /// brought forward), nothing else of a tab is changed.
+    UpdateTab {
+        id: i64,
+        active: bool,
+    },
+    /// `chrome.tabs.remove` of such a tab: its window closes.
+    RemoveTab {
+        id: i64,
+    },
+}
+
+/// Is `id` the identifier of the tab of one of Velocity's windows? The
+/// script given to the extension sends Velocity the calls about those
+/// tabs only; the engine's own go to the engine.
+pub fn is_velocity_tab(id: i64) -> bool {
+    id >= FIRST_TAB_ID
 }
 
 impl Request {
@@ -466,6 +487,25 @@ impl Request {
             }
             "remove" => Request::Remove { id: id_of(&first)? },
             "tabs" => Request::Tabs { query: first },
+            "tabs.get" | "tabs.update" | "tabs.remove" => {
+                let id = first
+                    .as_i64()
+                    .filter(|id| is_velocity_tab(*id))
+                    .ok_or_else(|| format!("No tab with id: {first}."))?;
+                match method {
+                    "tabs.get" => Request::GetTab { id },
+                    "tabs.remove" => Request::RemoveTab { id },
+                    _ => {
+                        let info = args.get(1).cloned().unwrap_or(Value::Null);
+                        let truthy =
+                            |name: &str| info.get(name).and_then(Value::as_bool) == Some(true);
+                        Request::UpdateTab {
+                            id,
+                            active: truthy("active") || truthy("highlighted"),
+                        }
+                    }
+                }
+            }
             other => return Err(format!("chrome.windows.{other} is not offered")),
         })
     }
@@ -998,6 +1038,31 @@ mod tests {
                 types: None
             }
         );
+        assert_eq!(
+            Request::parse("tabs.remove", &[json!(FIRST_TAB_ID)], "").unwrap(),
+            Request::RemoveTab { id: FIRST_TAB_ID }
+        );
+        assert_eq!(
+            Request::parse(
+                "tabs.update",
+                &[json!(FIRST_TAB_ID), json!({"highlighted": true})],
+                ""
+            )
+            .unwrap(),
+            Request::UpdateTab {
+                id: FIRST_TAB_ID,
+                active: true
+            }
+        );
+        assert_eq!(
+            Request::parse("tabs.get", &[json!(FIRST_TAB_ID + 1)], "").unwrap(),
+            Request::GetTab {
+                id: FIRST_TAB_ID + 1
+            }
+        );
+        // The engine's own tabs are not Velocity's to touch.
+        assert!(Request::parse("tabs.remove", &[json!(5)], "").is_err());
+        assert!(!is_velocity_tab(5) && is_velocity_tab(FIRST_TAB_ID));
         assert!(Request::parse("remove", &[json!("x")], "").is_err());
         assert!(Request::parse("create", &[json!({"type": "devtools"})], "").is_err());
         assert!(Request::parse("removeAll", &[], "").is_err());
