@@ -430,6 +430,24 @@ test("tab menu moves a tab to a new window, when the window has another tab", as
   await expect(page.getByText("Move to new window")).toHaveCount(0);
 });
 
+test("tab menu moves a tab to another of the browser's windows, named by the page it shows", async ({ page }) => {
+  await openPopup(page, "tab_menu", { id: 2 });
+  // One window: no such entry.
+  await expect(page.locator(".menu-item", { hasText: "Move to window" })).toHaveCount(0);
+  const list = await page.evaluate(() => window.__mock.fixtures["tabs.list"]);
+  const long = "A page with a title far too long to be shown whole in a menu of the browser";
+  await installMockHost(page, { "tabs.list": { ...list, windows: [{ id: 7, title: long, tabs: 3 }, { id: 9, title: "", tabs: 1 }] } });
+  await page.goto("/overlay.html?theme=dark&lang=en");
+  await expect.poll(() => page.evaluate(() => window.__mock.count("overlay.ready"))).toBe(1);
+  await page.evaluate(() => window.__mock.emit("overlay.show", { kind: "tab_menu", data: { id: 2 }, generation: 3, max_width: 900, max_height: 600, anchor_width: 0 }));
+  const items = page.locator(".menu-item", { hasText: "Move to window" });
+  await expect(items).toHaveCount(2);
+  await expect(items.nth(0)).toContainText("Move to window: A page with a title far too long to be…");
+  await expect(items.nth(1)).toContainText("Move to window: Untitled");
+  await items.nth(0).click();
+  expect(await page.evaluate(() => window.__mock.last("tabs.move_to_window"))).toEqual({ id: 2, window: 7 });
+});
+
 test("tab menu can move a tab into a proxy container", async ({ page }) => {
   await openPopup(page, "tab_menu", { id: 2 });
   await page.locator(".menu-item", { hasText: "Amsterdam SOCKS" }).click();

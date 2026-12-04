@@ -352,6 +352,31 @@ impl App {
     /// The window of the same kind (private or not) whose tabs are at
     /// `point` (physical pixels of the screen), other than `except`, and
     /// where among its tabs.
+    /// Keeps the list of windows a tab's menu offers to move it to: while
+    /// there is only one window, none.
+    fn list_windows(&mut self) {
+        if self.windows.len() < 2 {
+            self.core.window_list.clear();
+            return;
+        }
+        let list = &mut self.core.window_list;
+        list.clear();
+        list.extend(self.windows.values().filter(|win| !win.closing).map(|win| {
+            super::shell::state::WindowEntry {
+                serial: win.serial,
+                id: win.id(),
+                private: win.private,
+                title: win
+                    .strip
+                    .active()
+                    .map(|tab| tab.title.clone())
+                    .unwrap_or_default(),
+                tabs: win.strip.len(),
+            }
+        }));
+        list.sort_by_key(|entry| entry.serial);
+    }
+
     fn window_with_tabs_at(
         &self,
         (x, y): (i32, i32),
@@ -1880,6 +1905,7 @@ impl App {
     fn pump(&mut self, target: &EventLoopWindowTarget<UserEvent>) {
         self.process_actions(target);
         self.refocus_after_extension_window();
+        self.list_windows();
         let now = Instant::now();
 
         if self.warmup_due.map(|due| now >= due).unwrap_or(false) {

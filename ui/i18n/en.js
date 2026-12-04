@@ -149,6 +149,8 @@ export default {
   "tab.reload": "Reload",
   "tab.duplicate": "Duplicate",
   "tab.move_to_new_window": "Move to new window",
+  "tab.move_to_window": "Move to window: {title}",
+  "tab.untitled": "Untitled",
   "tab.pin": "Pin",
   "tab.unpin": "Unpin",
   "tab.mute": "Mute tab",

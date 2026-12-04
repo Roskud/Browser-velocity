@@ -186,6 +186,35 @@ pub fn handle(
             win.tab_middles = bounds.tabs;
             done()
         }
+        "tabs.move_to_window" => {
+            #[derive(Deserialize)]
+            struct MoveTo {
+                id: TabId,
+                window: u64,
+            }
+            let to: MoveTo = parse!(raw);
+            if win.strip.get(to.id).is_none() {
+                return Some(Err(CmdError::invalid("no such tab")));
+            }
+            let Some(target) = core
+                .window_list
+                .iter()
+                .find(|entry| entry.serial == to.window && entry.private == win.private)
+                .map(|entry| entry.id)
+            else {
+                return Some(Err(CmdError::invalid("no such window")));
+            };
+            core.queue(crate::app::shell::state::AppAction::MoveTab {
+                from: win.id(),
+                tab: to.id,
+                // At the end of its tabs.
+                to: crate::app::shell::state::TabDestination::Window {
+                    id: target,
+                    index: usize::MAX,
+                },
+            });
+            done()
+        }
         "tabs.move_to_new_window" => {
             let tab: TabArg = parse!(raw);
             if win.strip.get(tab.id).is_none() {
@@ -257,6 +286,13 @@ pub fn handle(
             "active": win.strip.active_id(),
             "closed_count": win.strip.closed().count(),
             "views": win.views().count(),
+            // The other windows of its kind a tab can be moved to.
+            "windows": core
+                .window_list
+                .iter()
+                .filter(|entry| entry.serial != win.serial && entry.private == win.private)
+                .map(|entry| json!({ "id": entry.serial, "title": entry.title, "tabs": entry.tabs }))
+                .collect::<Vec<_>>(),
         }))),
         "tabs.bookmark" => bookmark_active(win, core, responder),
 

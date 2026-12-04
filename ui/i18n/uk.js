@@ -147,6 +147,8 @@ export default {
   "tab.reload": "Оновити",
   "tab.duplicate": "Дублювати",
   "tab.move_to_new_window": "Перемістити в нове вікно",
+  "tab.move_to_window": "Перемістити у вікно: {title}",
+  "tab.untitled": "Без назви",
   "tab.pin": "Закріпити",
   "tab.unpin": "Відкріпити",
   "tab.mute": "Вимкнути звук на вкладці",

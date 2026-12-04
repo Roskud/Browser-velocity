@@ -287,6 +287,9 @@ pub struct BrowserWindow {
     /// from the window's left), in the strip's order: where a tab dropped
     /// onto this window goes.
     pub(crate) tab_middles: Vec<(TabId, f64)>,
+    /// A number of its own for the run, by which a page names it (the
+    /// tab menu's "Move to window").
+    pub serial: u64,
     /// An export of proxies with their passwords the user has yet to confirm.
     proxy_export: Option<crate::proxy::commands::PendingExport>,
     /// Bridge tokens of internal pages, per tab.
@@ -494,6 +497,10 @@ impl BrowserWindow {
             blocked_popups: HashMap::new(),
             popup_times: HashMap::new(),
             tab_middles: Vec::new(),
+            serial: {
+                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            },
             proxy_export: None,
             page_tokens: HashMap::new(),
             store_offer: None,

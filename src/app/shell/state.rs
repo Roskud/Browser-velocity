@@ -107,6 +107,17 @@ pub enum AppAction {
     ForceQuit,
 }
 
+/// One of the browser's windows, as a tab's menu names it.
+#[derive(Debug, Clone)]
+pub struct WindowEntry {
+    pub serial: u64,
+    pub id: WindowId,
+    pub private: bool,
+    /// The title of its active tab.
+    pub title: String,
+    pub tabs: usize,
+}
+
 /// Where a moved tab goes.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TabDestination {
@@ -226,6 +237,9 @@ pub struct Core {
     /// in, and that window: their events, still posted under the old one,
     /// are taken there.
     pub view_windows: HashMap<ViewId, WindowId>,
+    /// The browser's windows while there is more than one: where a tab's
+    /// menu offers to move it.
+    pub window_list: Vec<WindowEntry>,
     /// Sites tried over HTTPS first that had none, reached over HTTP in
     /// this run (from ordinary windows): asked for again, they go straight
     /// to HTTP. Kept in memory only, and forgotten with the history.
@@ -385,6 +399,7 @@ impl Core {
             extension_problems: HashMap::new(),
             windowed_extensions: std::collections::HashSet::new(),
             view_windows: HashMap::new(),
+            window_list: Vec::new(),
             http_only_hosts: std::collections::HashSet::new(),
             extensions_wanted: Vec::new(),
             extensions_installed: Vec::new(),

@@ -13,6 +13,12 @@ import { routeName, routeText } from "../lib/route.js";
 import { awaitingDecision, awaitingIn, stateLine } from "../lib/download-state.js";
 import { profileName, profileInitial } from "../lib/profile.js";
 
+/** `text` cut to `limit` characters, with an ellipsis when cut. */
+function shorten(text, limit) {
+  const chars = Array.from(text.trim());
+  return chars.length > limit ? chars.slice(0, limit - 1).join("").trimEnd() + "…" : chars.join("");
+}
+
 const popup = document.getElementById("popup");
 let current = null; // { kind, data, limits, cleanup[] }
 let generation = 0;
@@ -408,7 +414,7 @@ const views = {
   },
 
   async tab_menu(data) {
-    const { tabs, closed_count: closedCount } = await call("tabs.list");
+    const { tabs, closed_count: closedCount, windows: otherWindows = [] } = await call("tabs.list");
     const tab = tabs.find((candidate) => candidate.id === data.id);
     if (!tab) return null;
     const act = (cmd, args) => () => {
@@ -431,6 +437,12 @@ const views = {
       { icon: "copy", label: t("tab.duplicate"), action: act("tabs.duplicate") },
       // The only tab of a window would only move the window.
       tabs.length > 1 ? { icon: "external", label: t("tab.move_to_new_window"), action: act("tabs.move_to_new_window") } : null,
+      // The browser's other windows, named by the page they show.
+      ...otherWindows.slice(0, 5).map((other) => ({
+        icon: "external",
+        label: t("tab.move_to_window", { title: shorten(other.title || t("tab.untitled"), 40) }),
+        action: act("tabs.move_to_window", { window: other.id }),
+      })),
       {
         icon: "pin",
         label: t(tab.pinned ? "tab.unpin" : "tab.pin"),
