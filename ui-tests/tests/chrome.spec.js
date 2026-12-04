@@ -689,6 +689,36 @@ test("dragging a tab reorders it", async ({ page }) => {
   expect(move).toEqual({ id: 2, index: 3 });
 });
 
+test("a tab dragged off the strip goes to where it is let go; brought back, it is only moved", async ({ page }) => {
+  await open(page);
+  const second = page.locator(".tab").nth(1);
+  const from = await second.boundingBox();
+  const strip = await page.locator("#tabs").boundingBox();
+  await page.mouse.move(from.x + from.width / 2, from.y + from.height / 2);
+  await page.mouse.down();
+  // Well below the strip: it comes off it, and shows so.
+  await page.mouse.move(from.x + from.width / 2 + 40, strip.y + strip.height + 160, { steps: 10 });
+  await expect(second).toHaveClass(/detaching/);
+  const screen = await page.evaluate(() => ({ x: window.screenX, y: window.screenY }));
+  await page.mouse.up();
+  const detach = await page.evaluate(() => window.__mock.last("tabs.detach"));
+  expect(detach.id).toBe(2);
+  // Where it was let go, on the screen.
+  expect(Math.round(detach.x - screen.x)).toBe(Math.round(from.x + from.width / 2 + 40));
+  expect(Math.round(detach.y - screen.y)).toBe(Math.round(strip.y + strip.height + 160));
+  expect(await page.evaluate(() => window.__mock.count("tabs.move"))).toBe(0);
+  await expect(page.locator(".tab.detaching")).toHaveCount(0);
+  // Off the strip and back onto it before letting go: no new window.
+  const fourth = await page.locator(".tab").nth(3).boundingBox();
+  await page.mouse.move(from.x + from.width / 2, from.y + from.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(from.x + from.width / 2, strip.y + strip.height + 160, { steps: 6 });
+  await page.mouse.move(fourth.x + fourth.width / 2, fourth.y + fourth.height / 2, { steps: 6 });
+  await page.mouse.up();
+  expect(await page.evaluate(() => window.__mock.count("tabs.detach"))).toBe(1);
+  expect(await page.evaluate(() => window.__mock.last("tabs.move"))).toEqual({ id: 2, index: 3 });
+});
+
 test("Russian localization and light theme apply from the URL", async ({ page }) => {
   await open(page, {}, "theme=light&accent=blue&lang=ru&frame=native&platform=windows");
   await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
