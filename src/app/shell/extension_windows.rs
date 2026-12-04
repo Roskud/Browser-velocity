@@ -88,6 +88,8 @@ pub struct ExtensionWindows {
     /// A window that had the focus closed: the page it was opened over gets
     /// the focus back (`App::refocus_after_extension_window`).
     refocus: bool,
+    /// What `close` found of the focus (the self-test's report).
+    closed_focus: Vec<String>,
 }
 
 impl Default for ExtensionWindows {
@@ -104,6 +106,7 @@ impl Default for ExtensionWindows {
             calls: 0,
             focus_given: 0,
             refocus: false,
+            closed_focus: Vec::new(),
         }
     }
 }
@@ -313,15 +316,27 @@ impl ExtensionWindows {
             return false;
         };
         let own = self.windows.remove(index);
-        // The focus goes back to the page only from a window that had it:
-        // one closed while the user is in another program takes nothing.
+        // The focus goes back to the page from a window that had it, or
+        // while the user is in the browser at all (the system may have told
+        // of the window losing the focus as it went); one closed while the
+        // user is in another program takes nothing from it.
         let had_focus = own.focused || own.window.is_focused();
-        tracing::debug!(extension = %own.extension, id, why, had_focus, "an extension's window closes");
+        let in_browser = super::platform::foreground_is_ours();
+        tracing::debug!(extension = %own.extension, id, why, had_focus, in_browser, "an extension's window closes");
+        self.closed_focus.push(format!(
+            "closed: had the focus {had_focus}, the browser in front {in_browser}"
+        ));
         self.tell(&own.context, &own.extension, "onRemoved", json!([id]));
         own.view.set_visible(false);
         drop(own);
-        self.refocus |= had_focus;
+        self.refocus |= had_focus || in_browser;
         true
+    }
+
+    /// What was found of the focus as windows closed since last asked (the
+    /// self-test's report).
+    pub fn take_closed_focus(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.closed_focus)
     }
 
     /// Closes the windows the browser's window `owner` owns, before it goes:
@@ -683,6 +698,11 @@ impl App {
     }
 
     pub(crate) fn refocus_after_extension_window(&mut self) {
+        for found in self.extension_windows.take_closed_focus() {
+            if self.page_focus_trace.len() < 32 {
+                self.page_focus_trace.push(found);
+            }
+        }
         // The system settles which window is active after the extension's
         // has gone, and may give the focus to the window itself after the
         // page was given it: it is given again a few times over the next
@@ -714,12 +734,16 @@ impl App {
         }
         // Another of its windows still open keeps the focus where it is.
         if !self.extension_windows.windows.is_empty() {
+            self.page_focus_trace
+                .push("not given: another window of an extension is open".into());
             return;
         }
         let Some(id) = self
             .browser_window_for_extensions()
             .map(|win| win.window.id())
         else {
+            self.page_focus_trace
+                .push("not given: no browser window".into());
             return;
         };
         if let Some(win) = self.windows.get(&id) {
