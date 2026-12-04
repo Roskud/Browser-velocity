@@ -90,7 +90,7 @@ jobs:
           # Servo's `no-wgl` build draws through ANGLE: its two DLLs go
           # next to the program.
           for dll in libEGL.dll libGLESv2.dll; do
-            found=$(find engines/velocity-servo/target/release/build -path '*mozangle-*/out/*' -name "$dll" | head -n 1)
+            found=$(find engines/velocity-servo/target/release/build -path '*mozangle*/out/*' -name "$dll" | head -n 1)
             test -n "$found" || { echo "::error::$dll was not built"; exit 1; }
             cp "$found" "$dir/"
           done
