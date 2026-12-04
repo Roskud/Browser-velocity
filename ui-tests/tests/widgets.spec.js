@@ -25,7 +25,7 @@ test("widgets are added in their dialog, the weather with its place", async ({ p
   const errors = await open(page);
   await page.locator(".nt-customize").click();
   const dialog = page.locator(".dialog");
-  await expect(dialog.locator(".nt-widget-option")).toHaveCount(3);
+  await expect(dialog.locator(".nt-widget-option")).toHaveCount(4);
   // The place is asked for only with the weather chosen.
   await expect(dialog.locator('[data-field="city"]')).toBeHidden();
   await dialog.locator('[data-widget-option="weather"] .switch').click();
@@ -118,5 +118,23 @@ test("the note keeps what is written in it, a moment after the last key", async 
   await expect(page.locator(".nt-note-state")).toHaveText("Saved");
   // Typed quickly: kept once, not at every key.
   expect(await page.evaluate(() => window.__mock.count("newtab.set_note"))).toBe(1);
+  expect(errors).toEqual([]);
+});
+
+test("the exchange rates show what a dollar, a euro and a yuan cost in the chosen currency", async ({ page }) => {
+  const errors = await open(page, {
+    "newtab.widgets": { widgets: ["rates"], city: "", note: "", currency: "RUB", currencies: ["RUB", "USD", "EUR"] },
+    "newtab.rates": { base: "RUB", rates: [["USD", 80], ["EUR", 92.5], ["CNY", 11.1]], updated: "" },
+  });
+  const rows = page.locator('.nt-widget[data-widget="rates"] .nt-rate');
+  await expect(rows).toHaveCount(3);
+  await expect(rows.nth(0).locator(".nt-rate-code")).toHaveText("USD");
+  await expect(rows.nth(0).locator("strong")).toContainText("80");
+  await expect(rows.nth(0).locator("strong")).toContainText("RUB");
+  // Another currency is chosen in the dialog.
+  await page.locator(".nt-customize").click();
+  await page.locator(".dialog select").selectOption("EUR");
+  await page.locator('.dialog [data-action="save-widgets"]').click();
+  await expect.poll(() => page.evaluate(() => window.__mock.last("newtab.set_currency"))).toEqual({ currency: "EUR" });
   expect(errors).toEqual([]);
 });

@@ -374,11 +374,11 @@ on("newtab.changed", () => loadSites().catch(() => {}));
 // corner): the weather of a place the user names, and how busy the
 // computer is. Not in a private window.
 
-const WIDGETS = ["weather", "system", "note"];
+const WIDGETS = ["weather", "rates", "system", "note"];
 /** The most a note holds (settings: NEWTAB_NOTE_MAX_CHARS). */
 const NOTE_MAX = 2000;
 const widgetsRow = h("div.nt-widgets", { attrs: { "aria-label": t("widgets.label") } });
-let widgetConfig = { widgets: [], city: "", note: "" };
+let widgetConfig = { widgets: [], city: "", note: "", currency: "USD", currencies: [] };
 let systemTimer = 0;
 
 /** The look and words of a WMO weather code. */
@@ -490,6 +490,44 @@ function systemCard() {
   return card;
 }
 
+function ratesCard() {
+  const card = h("section.nt-widget.nt-rates", { attrs: { "data-widget": "rates", "aria-busy": "true" } });
+  const head = () => h("div.nt-widget-head", icon("activity"), h("span", { text: t("widgets.rates") }));
+  mount(card, head(), h("div.nt-widget-body.muted", { text: t("widgets.loading") }));
+  const money = (value, currency) => {
+    try {
+      return new Intl.NumberFormat(lang, { style: "currency", currency, maximumFractionDigits: value < 10 ? 3 : 2 }).format(value);
+    } catch (error) {
+      return `${value.toFixed(2)} ${currency}`;
+    }
+  };
+  call("newtab.rates")
+    .then((answer) => {
+      mount(
+        card,
+        head(),
+        h(
+          "div.nt-rates-list",
+          answer.rates.map(([code, value]) => h("div.nt-rate", h("span.nt-rate-code", { text: code }), h("strong", { text: money(value, answer.base) })))
+        ),
+        h("div.nt-widget-foot", { text: t("widgets.rates_source") })
+      );
+    })
+    .catch(() => {
+      mount(
+        card,
+        head(),
+        h(
+          "div.nt-widget-body.muted",
+          h("span", { text: t("widgets.rates_unreachable") }),
+          h("button.btn.ghost.small", { type: "button", text: t("widgets.retry"), onclick: () => renderWidgets() })
+        )
+      );
+    })
+    .finally(() => card.removeAttribute("aria-busy"));
+  return card;
+}
+
 function noteCard() {
   const card = h("section.nt-widget.nt-note", { attrs: { "data-widget": "note" } });
   const state = h("span.nt-note-state", { attrs: { "aria-live": "polite" } });
@@ -521,7 +559,7 @@ function noteCard() {
 function renderWidgets() {
   clearInterval(systemTimer);
   systemTimer = 0;
-  const cards = { weather: weatherCard, system: systemCard, note: noteCard };
+  const cards = { weather: weatherCard, rates: ratesCard, system: systemCard, note: noteCard };
   const shown = widgetConfig.widgets.filter((id) => cards[id]);
   widgetsRow.classList.toggle("hidden", shown.length === 0);
   mount(widgetsRow, shown.map((id) => cards[id]()));
@@ -534,6 +572,8 @@ async function loadWidgets() {
     widgets: Array.isArray(config && config.widgets) ? config.widgets : [],
     city: (config && config.city) || "",
     note: (config && config.note) || "",
+    currency: (config && config.currency) || "USD",
+    currencies: Array.isArray(config && config.currencies) ? config.currencies : [],
   };
   renderWidgets();
 }
@@ -552,21 +592,33 @@ async function openWidgetsDialog() {
     h(
       "div.nt-widget-option",
       { attrs: { "data-widget-option": id } },
-      h("span.nt-widget-option-icon", icon({ weather: "cloud-sun", system: "cpu", note: "edit" }[id])),
+      h("span.nt-widget-option-icon", icon({ weather: "cloud-sun", rates: "activity", system: "cpu", note: "edit" }[id])),
       h("span.nt-widget-option-text", h("strong", { text: t(`widgets.${id}`) }), h("span", { text: t(`widgets.${id}_about`) })),
       toggle(chosen.has(id), (on) => {
         if (on) chosen.add(id);
         else chosen.delete(id);
         cityField.hidden = !chosen.has("weather");
+        currencyField.hidden = !chosen.has("rates");
       })
     )
   );
   const cityField = h("label.field", h("span.field-label", { text: t("widgets.city") }), cityInput, h("div.hint", { text: t("widgets.city_hint") }));
   cityField.hidden = !chosen.has("weather");
+  let currency = widgetConfig.currency;
+  const currencyField = h(
+    "label.field",
+    h("span.field-label", { text: t("widgets.currency") }),
+    select(
+      (widgetConfig.currencies.length ? widgetConfig.currencies : [currency]).map((code) => [code, code]),
+      currency,
+      (value) => (currency = value)
+    )
+  );
+  currencyField.hidden = !chosen.has("rates");
   const saved = await dialog({
     title: t("widgets.title"),
     iconName: "settings",
-    build: () => h("div.form", rows, cityField),
+    build: () => h("div.form", rows, cityField, currencyField),
     buttons: [
       { label: t("common.cancel"), kind: "ghost", value: false },
       {
@@ -578,6 +630,7 @@ async function openWidgetsDialog() {
           const widgets = WIDGETS.filter((id) => chosen.has(id));
           try {
             await call("newtab.set_widgets", { widgets, city: cityInput.value.trim() });
+            if (currency !== widgetConfig.currency) await call("newtab.set_currency", { currency });
           } catch (error) {
             showError(error);
             return false;

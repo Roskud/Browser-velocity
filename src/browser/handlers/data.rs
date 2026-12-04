@@ -264,6 +264,16 @@ fn range_start(range: &str) -> Option<i64> {
     })
 }
 
+/// The currency the rates widget shows rates in: the user's choice, or
+/// the one of the interface's language.
+fn rates_base(core: &Core) -> String {
+    if core.settings.newtab_currency.is_empty() {
+        crate::widgets::currency_for_language(&core.language).to_string()
+    } else {
+        core.settings.newtab_currency.clone()
+    }
+}
+
 pub fn handle(
     win: &mut BrowserWindow,
     core: &mut Core,
@@ -319,7 +329,55 @@ pub fn handle(
             "widgets": core.settings.newtab_widgets,
             "city": core.settings.newtab_weather_city,
             "note": core.settings.newtab_note,
+            "currency": rates_base(core),
+            "currencies": crate::widgets::CURRENCIES,
         }))),
+        "newtab.set_currency" => {
+            #[derive(Deserialize)]
+            struct Currency {
+                currency: String,
+            }
+            let asked: Currency = match args(raw) {
+                Ok(v) => v,
+                Err(err) => return Some(Err(err)),
+            };
+            if let Err(err) = set_setting(win, core, "newtab_currency", json!(asked.currency)) {
+                return Some(Err(err));
+            }
+            win.broadcast_page_event("newtab.widgets_changed", &json!({}));
+            done()
+        }
+        "newtab.rates" => {
+            let base = rates_base(core);
+            if let Some(rates) = crate::widgets::kept_rates(&base) {
+                return Some(to_value(rates));
+            }
+            let Some(address) = crate::widgets::rates_url(&base) else {
+                return Some(Err(CmdError::invalid("no such currency")));
+            };
+            // By the route of the user's ordinary tabs, as the weather.
+            core.proxy.download_in(
+                crate::tabs::DEFAULT_CONTEXT,
+                address,
+                "Velocity-Browser",
+                crate::widgets::WEATHER_MAX_ANSWER_BYTES,
+                crate::widgets::WEATHER_TIMEOUT,
+                move |answer| match answer
+                    .ok()
+                    .and_then(|bytes| crate::widgets::parse_rates(&base, &bytes))
+                {
+                    Some(rates) => {
+                        crate::widgets::keep_rates(&rates);
+                        responder.send(to_value(rates));
+                    }
+                    None => responder.send(Err(CmdError::new(
+                        "unreachable",
+                        "the exchange rates could not be had",
+                    ))),
+                },
+            );
+            None
+        }
         "newtab.set_note" => {
             #[derive(Deserialize)]
             struct Note {

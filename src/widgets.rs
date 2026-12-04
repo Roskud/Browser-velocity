@@ -1,5 +1,5 @@
 //! The new tab page's widgets that need more than the page has: the weather
-//! of a place the user named, and how busy the computer is.
+//! of a place the user named, exchange rates, and how busy the computer is.
 //!
 //! The weather comes from Open-Meteo, which needs no account and no key:
 //! the place's name goes to its geocoding service, its coordinates to its
@@ -7,7 +7,8 @@
 //! download_in`): with a proxy, through it; with the kill switch and no
 //! working proxy, not at all. Nothing else goes with them - no cookie, no
 //! identifier. An answer is kept for a quarter of an hour, so a new tab
-//! does not ask again.
+//! does not ask again. Exchange rates come the same way from
+//! open.er-api.com (no account, no key), kept for an hour.
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -133,6 +134,86 @@ pub fn keep_weather(city: &str, weather: &Weather) {
     }
 }
 
+/// The currencies the rates widget is shown in.
+pub const CURRENCIES: &[&str] = &[
+    "RUB", "UAH", "KZT", "BYN", "USD", "EUR", "GBP", "CNY", "TRY", "PLN",
+];
+/// The currencies whose rates it shows (each but the one it is shown in).
+pub const RATED: &[&str] = &["USD", "EUR", "CNY"];
+/// How long rates are shown before they are asked for again (the service
+/// updates them once a day).
+pub const RATES_FRESH_FOR: Duration = Duration::from_secs(60 * 60);
+
+/// The currency a language's speakers most likely count in.
+pub fn currency_for_language(language: &str) -> &'static str {
+    match language {
+        "ru" => "RUB",
+        "uk" => "UAH",
+        _ => "USD",
+    }
+}
+
+/// The address of the day's rates against `base`.
+pub fn rates_url(base: &str) -> Option<url::Url> {
+    if !CURRENCIES.contains(&base) {
+        return None;
+    }
+    url::Url::parse(&format!("https://open.er-api.com/v6/latest/{base}")).ok()
+}
+
+/// What one unit of each of [`RATED`] costs in `base`, from the service's
+/// answer (it gives how much of each one unit of `base` buys).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Rates {
+    pub base: String,
+    pub rates: Vec<(String, f64)>,
+    /// When the service last updated them, as it says it.
+    pub updated: String,
+}
+
+pub fn parse_rates(base: &str, answer: &[u8]) -> Option<Rates> {
+    let value: Value = serde_json::from_slice(answer).ok()?;
+    if value["result"] != "success" || value["base_code"] != base {
+        return None;
+    }
+    let rates = RATED
+        .iter()
+        .filter(|code| **code != base)
+        .filter_map(|code| {
+            let per_base = value["rates"][*code].as_f64()?;
+            (per_base > 0.0 && per_base.is_finite()).then(|| (code.to_string(), 1.0 / per_base))
+        })
+        .collect::<Vec<_>>();
+    if rates.is_empty() {
+        return None;
+    }
+    Some(Rates {
+        base: base.to_string(),
+        rates,
+        updated: value["time_last_update_utc"]
+            .as_str()
+            .unwrap_or("")
+            .chars()
+            .take(64)
+            .collect(),
+    })
+}
+
+static LAST_RATES: Mutex<Option<(Instant, Rates)>> = Mutex::new(None);
+
+/// The rates kept for `base`, while they are fresh.
+pub fn kept_rates(base: &str) -> Option<Rates> {
+    let last = LAST_RATES.lock().ok()?;
+    let (at, rates) = last.as_ref()?;
+    (rates.base == base && at.elapsed() < RATES_FRESH_FOR).then(|| rates.clone())
+}
+
+pub fn keep_rates(rates: &Rates) {
+    if let Ok(mut last) = LAST_RATES.lock() {
+        *last = Some((Instant::now(), rates.clone()));
+    }
+}
+
 /// How busy the computer is: its processor (none the first time asked) and
 /// its memory.
 pub fn system_load() -> Value {
@@ -208,6 +289,39 @@ mod tests {
         keep_weather("Kyiv ", &weather);
         assert_eq!(kept_weather("kyiv"), Some(weather));
         assert_eq!(kept_weather("Lviv"), None);
+    }
+
+    #[test]
+    fn rates_are_what_one_unit_costs_in_the_chosen_currency() {
+        assert!(rates_url("XXX").is_none());
+        assert_eq!(
+            rates_url("RUB").unwrap().as_str(),
+            "https://open.er-api.com/v6/latest/RUB"
+        );
+        let answer = br#"{"result":"success","base_code":"RUB","time_last_update_utc":"Fri, 04 Dec 2026 00:02:31 +0000","rates":{"RUB":1,"USD":0.0125,"EUR":0.0108,"CNY":0.0901}}"#;
+        let rates = parse_rates("RUB", answer).unwrap();
+        assert_eq!(rates.rates[0], ("USD".to_string(), 80.0));
+        assert_eq!(rates.rates.len(), 3);
+        // Shown in dollars: the dollar is not rated against itself.
+        let usd =
+            br#"{"result":"success","base_code":"USD","rates":{"USD":1,"EUR":0.8,"CNY":7.0}}"#;
+        let rates = parse_rates("USD", usd).unwrap();
+        assert_eq!(
+            rates
+                .rates
+                .iter()
+                .map(|(code, _)| code.as_str())
+                .collect::<Vec<_>>(),
+            ["EUR", "CNY"]
+        );
+        // Another base than asked, or an error: nothing.
+        assert!(parse_rates("RUB", usd).is_none());
+        assert!(parse_rates(
+            "RUB",
+            br#"{"result":"error","error-type":"unsupported-code"}"#
+        )
+        .is_none());
+        assert_eq!(currency_for_language("uk"), "UAH");
     }
 
     #[test]

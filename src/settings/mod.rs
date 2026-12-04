@@ -135,8 +135,9 @@ impl ClearOnExit {
 }
 
 /// The widgets the new tab page offers: the weather of a place, how busy
-/// the computer is (processor and memory), and a note of the user's.
-pub const NEWTAB_WIDGETS: &[&str] = &["weather", "system", "note"];
+/// the computer is (processor and memory), exchange rates, and a note of
+/// the user's.
+pub const NEWTAB_WIDGETS: &[&str] = &["weather", "rates", "system", "note"];
 /// The most the note widget holds.
 pub const NEWTAB_NOTE_MAX_CHARS: usize = 2000;
 
@@ -218,6 +219,10 @@ pub struct Settings {
     /// The text of the note widget: kept on this computer only.
     #[serde(default)]
     pub newtab_note: String,
+    /// The currency the rates widget shows rates in ("RUB"); empty: the
+    /// one of the interface's language.
+    #[serde(default)]
+    pub newtab_currency: String,
 
     // ---- Tabs ------------------------------------------------------------
     /// Minutes of inactivity before a background tab is suspended (0 = never).
@@ -366,6 +371,7 @@ impl Default for Settings {
             newtab_widgets: Vec::new(),
             newtab_weather_city: String::new(),
             newtab_note: String::new(),
+            newtab_currency: String::new(),
 
             // Background tabs suspend after ten minutes idle - WebView2's
             // TrySuspend trims their memory and resumes them instantly - and
@@ -587,6 +593,14 @@ impl Settings {
             return Err(
                 "newtab_weather_city: at most 100 characters, no control characters".into(),
             );
+        }
+        if !self.newtab_currency.is_empty()
+            && !crate::widgets::CURRENCIES.contains(&self.newtab_currency.as_str())
+        {
+            return Err(format!(
+                "newtab_currency must be one of {:?}",
+                crate::widgets::CURRENCIES
+            ));
         }
         if self.newtab_note.chars().count() > NEWTAB_NOTE_MAX_CHARS {
             return Err(format!(

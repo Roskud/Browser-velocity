@@ -846,3 +846,29 @@ html[data-theme="light"] .nt-site-icon.lettered .favicon.letter {
 .nt-note-text:focus {
   border-color: var(--accent);
 }
+/* Exchange rates: one row a currency. */
+.nt-rates-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.nt-rate {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 14px;
+}
+.nt-rate-code {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+}
+.nt-rate strong {
+  color: var(--text-1);
+  font-variant-numeric: tabular-nums;
+}
