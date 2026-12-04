@@ -144,6 +144,21 @@ impl BrowserWindow {
     /// window's left): before the first tab whose middle is right of it.
     pub fn tab_index_at(&self, x: f64) -> usize {
         let count = self.strip.len();
+        // Where the toolbar said the tabs are, while it still names the
+        // strip's tabs in their order.
+        let told = self.tab_middles.len() == count
+            && self
+                .tab_middles
+                .iter()
+                .enumerate()
+                .all(|(index, (id, _))| self.strip.index_of(*id) == Some(index));
+        if told {
+            return self
+                .tab_middles
+                .iter()
+                .filter(|(_, middle)| *middle < x)
+                .count();
+        }
         let width = super::logical_size(&self.window).0;
         if count == 0 || width <= 0.0 {
             return count;

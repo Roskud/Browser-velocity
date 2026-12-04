@@ -172,6 +172,20 @@ pub fn handle(
             });
             done()
         }
+        "tabs.bounds" => {
+            // Where the toolbar shows each tab: a tab dropped onto this
+            // window goes between the two it is dropped between.
+            #[derive(Deserialize)]
+            struct Bounds {
+                tabs: Vec<(TabId, f64)>,
+            }
+            let bounds: Bounds = parse!(raw);
+            if bounds.tabs.len() > 10_000 || bounds.tabs.iter().any(|(_, x)| !x.is_finite()) {
+                return Some(Err(CmdError::invalid("not tab positions")));
+            }
+            win.tab_middles = bounds.tabs;
+            done()
+        }
         "tabs.move_to_new_window" => {
             let tab: TabArg = parse!(raw);
             if win.strip.get(tab.id).is_none() {

@@ -283,6 +283,10 @@ pub struct BrowserWindow {
     blocked_popups: HashMap<TabId, BlockedPopups>,
     /// When the page of a tab last had tabs opened for it.
     popup_times: HashMap<TabId, Vec<Instant>>,
+    /// Where the toolbar last said each tab's middle is (logical pixels
+    /// from the window's left), in the strip's order: where a tab dropped
+    /// onto this window goes.
+    pub(crate) tab_middles: Vec<(TabId, f64)>,
     /// An export of proxies with their passwords the user has yet to confirm.
     proxy_export: Option<crate::proxy::commands::PendingExport>,
     /// Bridge tokens of internal pages, per tab.
@@ -489,6 +493,7 @@ impl BrowserWindow {
             detached: HashMap::new(),
             blocked_popups: HashMap::new(),
             popup_times: HashMap::new(),
+            tab_middles: Vec::new(),
             proxy_export: None,
             page_tokens: HashMap::new(),
             store_offer: None,

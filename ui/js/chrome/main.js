@@ -1107,6 +1107,30 @@ function reportLayout() {
   });
 }
 
+// Where each tab's middle is (logical pixels from the window's left), told
+// to the host when it changes: a tab dropped onto this window from another
+// one goes between the two it was dropped between.
+let lastBounds = "";
+let boundsFrame = 0;
+function reportTabBounds() {
+  if (boundsFrame) return;
+  boundsFrame = requestAnimationFrame(() => {
+    boundsFrame = 0;
+    if (!state) return;
+    const tabs = [];
+    for (const tab of state.tabs) {
+      const node = tabNodes.get(tab.id);
+      if (!node || !node.isConnected) return;
+      const box = node.getBoundingClientRect();
+      tabs.push([tab.id, Math.round(box.left + box.width / 2)]);
+    }
+    const text = JSON.stringify(tabs);
+    if (text === lastBounds) return;
+    lastBounds = text;
+    send("tabs.bounds", { tabs });
+  });
+}
+
 function render() {
   if (!state) return;
   root.dataset.maximized = state.window.maximized ? "1" : "0";
@@ -1122,6 +1146,7 @@ function render() {
   setIcon($("#wc-max"), state.window.maximized ? "win-restore" : "win-maximize");
   $("#wc-max").title = t(state.window.maximized ? "window.restore" : "window.maximize");
   renderTabs();
+  reportTabBounds();
   renderToolbar();
   renderBookmarks();
   renderFind();
@@ -1300,7 +1325,12 @@ function wire() {
     fitToolbar();
     placeToast();
     reportLayout();
+    reportTabBounds();
   }).observe(els.chrome);
+  // The tabs scrolled, or one opened out or closed: they stand elsewhere.
+  els.tabs.addEventListener("scroll", reportTabBounds, { passive: true });
+  els.tabs.addEventListener("transitionend", reportTabBounds);
+  els.tabs.addEventListener("animationend", reportTabBounds);
   // A wider or narrower window fits a different number of bookmarks.
   new ResizeObserver(() => {
     fitBookmarks();

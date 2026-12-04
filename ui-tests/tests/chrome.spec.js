@@ -719,6 +719,25 @@ test("a tab dragged off the strip goes to where it is let go; brought back, it i
   expect(await page.evaluate(() => window.__mock.last("tabs.move"))).toEqual({ id: 2, index: 3 });
 });
 
+test("the toolbar tells the host where each tab stands, so a tab dropped from another window lands between the right two", async ({ page }) => {
+  await open(page);
+  await expect.poll(() => page.evaluate(() => window.__mock.count("tabs.bounds"))).toBeGreaterThan(0);
+  const told = await page.evaluate(() => window.__mock.last("tabs.bounds"));
+  const tabs = page.locator(".tab");
+  const count = await tabs.count();
+  expect(told.tabs.length).toBe(count);
+  for (let index = 0; index < count; index++) {
+    const box = await tabs.nth(index).boundingBox();
+    const [id, middle] = told.tabs[index];
+    expect(String(id)).toBe(await tabs.nth(index).getAttribute("data-id"));
+    expect(Math.abs(middle - (box.x + box.width / 2))).toBeLessThanOrEqual(1);
+  }
+  // Nothing moved: nothing told again.
+  const before = await page.evaluate(() => window.__mock.count("tabs.bounds"));
+  await page.waitForTimeout(200);
+  expect(await page.evaluate(() => window.__mock.count("tabs.bounds"))).toBe(before);
+});
+
 test("Russian localization and light theme apply from the URL", async ({ page }) => {
   await open(page, {}, "theme=light&accent=blue&lang=ru&frame=native&platform=windows");
   await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
