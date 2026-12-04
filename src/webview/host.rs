@@ -1978,6 +1978,13 @@ impl ContentView {
         }
     }
 
+    /// Closes the engine's own downloads window over this view (the
+    /// self-test, once it has looked at it).
+    pub fn close_download_dialog(&self) {
+        #[cfg(windows)]
+        super::win::close_download_dialog(&self.webview);
+    }
+
     /// Is the engine's own downloads window open over this view (the
     /// self-test)? `None` where the engine has none.
     pub fn download_dialog_open(&self) -> Option<bool> {

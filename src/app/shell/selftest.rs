@@ -5744,6 +5744,11 @@ fn step_program_download(test: &mut SelfTest, app: &mut App, first: bool) -> Pol
                     "the folder has {files:?} of it, not the file alone"
                 ));
             }
+            // The engine's window, left on for such files, is not left over
+            // the page for the steps that follow.
+            if let Some(view) = win.view(id) {
+                view.close_download_dialog();
+            }
             Poll::Pass(format!(
                 "the engine let it end: saved as {name}, nothing else of it in the folder"
             ))
@@ -5771,6 +5776,9 @@ fn step_program_download(test: &mut SelfTest, app: &mut App, first: bool) -> Pol
                 row: row.id,
                 action: crate::webview::host::DownloadAction::Cancel,
             });
+            if let Some(view) = win.view(id) {
+                view.close_download_dialog();
+            }
             Poll::Pass(format!(
                 "the engine held it for the user's decision with all {} bytes there; its downloads window, where that is decided, was open; the files of it in the folder: {files:?}; cancelled",
                 row.total_bytes

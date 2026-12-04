@@ -1088,6 +1088,16 @@ pub fn download_dialog_open(webview: &WebView) -> Option<bool> {
     }
 }
 
+/// Closes the engine's own downloads window over `webview`, if it is open.
+pub fn close_download_dialog(webview: &WebView) {
+    // SAFETY: a plain call on a live WebView.
+    unsafe {
+        if let Ok(core) = webview.webview().cast::<ICoreWebView2_9>() {
+            let _ = core.CloseDefaultDownloadDialog();
+        }
+    }
+}
+
 /// Opens the engine's own downloads window over `webview` (see
 /// `DownloadAction::Review`). False if this engine has none.
 pub fn open_download_dialog(webview: &WebView) -> bool {
