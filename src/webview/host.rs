@@ -844,6 +844,10 @@ pub struct ExtensionPopupSpec {
     /// opened fresh every time.
     #[cfg_attr(not(windows), allow(dead_code))]
     pub download_dir: PathBuf,
+    /// Its pages get `chrome.windows` from Velocity
+    /// (`crate::extensions::windows::SHIM`): only for an extension that has
+    /// a bridge page open in this engine, which answers the calls.
+    pub windows: bool,
 }
 
 /// What an extension's window shows behind a page that paints no background
@@ -887,7 +891,16 @@ pub fn create_extension_popup_view(
         let nav_extension = extension.clone();
         let ipc_extension = extension.clone();
         let ipc_sink = sink.clone();
+        let title_sink = sink.clone();
+        let builder = if spec.windows {
+            builder.with_initialization_script(crate::extensions::windows::SHIM)
+        } else {
+            builder
+        };
         let builder = builder
+            .with_document_title_changed_handler(move |title| {
+                title_sink.send(ViewEvent::TitleChanged(title));
+            })
             .with_bounds(to_wry_rect(spec.bounds))
             .with_visible(false)
             .with_focused(false)

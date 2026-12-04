@@ -232,6 +232,11 @@ impl App {
                 );
             }
         }
+        if context == DEFAULT_CONTEXT && report.unavailable.is_none() {
+            // What runs there now: the extensions among these that open
+            // windows of their own get their bridge pages.
+            self.extension_bridges_wanted(&report.present);
+        }
         if context == DEFAULT_CONTEXT {
             let mut problems: HashMap<String, String> = report.refused.iter().cloned().collect();
             problems.extend(store::files_missing_problems(

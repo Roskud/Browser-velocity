@@ -82,6 +82,9 @@ pub enum AppAction {
     /// Hosts were added to the content filter: open views start watching
     /// requests to them.
     FilterDomainsAdded(Vec<String>),
+    /// Windows of extensions' own (`extension_windows`): bridge pages to
+    /// open or windows asked for, which need the event loop.
+    ExtensionWindows,
     /// Pause, resume or cancel a running download (by database row).
     ControlDownload {
         row: i64,
@@ -197,6 +200,10 @@ pub struct Core {
     /// What the engine would not do with an extension at the last time it
     /// was told what to run, by identifier, in its own words.
     pub extension_problems: HashMap<String, String>,
+    /// Extensions of the engine of ordinary tabs that have their bridge
+    /// page for windows of their own (`crate::extensions::windows`): their
+    /// pages in Velocity's views get `chrome.windows`.
+    pub windowed_extensions: std::collections::HashSet<String>,
     /// The installed extensions as the engines should have them.
     pub extensions_wanted: Vec<crate::extensions::store::Wanted>,
     /// The installed extensions as the extensions page lists them, by name:
@@ -350,6 +357,7 @@ impl Core {
             cookie_job: None,
             extensions_allowed: false,
             extension_problems: HashMap::new(),
+            windowed_extensions: std::collections::HashSet::new(),
             extensions_wanted: Vec::new(),
             extensions_installed: Vec::new(),
             extension_icons_sent: 0,

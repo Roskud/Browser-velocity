@@ -645,6 +645,10 @@ impl BrowserWindow {
             general_autofill: core.settings.general_autofill,
             password_autosave: core.settings.password_autosave,
             download_dir: core.download_dir(),
+            // Its own windows, where Velocity keeps the bridge for them: the
+            // engine of ordinary tabs (see `crate::extensions::windows`).
+            windows: context == crate::tabs::DEFAULT_CONTEXT
+                && core.windowed_extensions.contains(id),
         };
         let created = {
             let parent = self.parent();

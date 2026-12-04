@@ -412,6 +412,12 @@ fn serve(
             "",
             PAGE3.as_bytes().to_vec(),
         ),
+        "/windows-test" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            "",
+            b"<!doctype html><html><head><meta charset=\"utf-8\"><title>Windows test</title></head><body><p>A page that asks for a passkey.</p></body></html>".to_vec(),
+        ),
         "/scheme-page" => (
             "200 OK",
             "text/html; charset=utf-8",
@@ -549,6 +555,8 @@ pub struct SelfTest {
     many: Option<ManyTabs>,
     /// Progress of `step_memory_short`.
     memory_short: Option<MemoryShortCheck>,
+    /// Progress of `step_extension_windows`.
+    extension_windows: Option<WindowsCheck>,
     /// Where the engine writes its record of its network activity for the
     /// network contexts created during the test (see `webview::net_log`).
     net_log_dir: PathBuf,
@@ -1077,6 +1085,11 @@ impl SelfTest {
                     run: step_extension,
                 },
                 Step {
+                    name: "extension_opens_a_window_of_its_own",
+                    timeout: second(60),
+                    run: step_extension_windows,
+                },
+                Step {
                     name: "private_window_leaves_no_history",
                     timeout: second(40),
                     run: step_private,
@@ -1118,6 +1131,7 @@ impl SelfTest {
             typed_tabs: None,
             many: None,
             memory_short: None,
+            extension_windows: None,
             net_log_dir,
             names: None,
             webrtc: None,
@@ -3183,6 +3197,393 @@ fn step_import(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                 Poll::Pending
             }
         }
+    }
+}
+
+/// The extension of `step_extension_windows`: a password manager's way of
+/// asking for its window, in small. A content script of a web page asks
+/// the background, which - as such an extension does for a passkey - finds
+/// the window the page is in, looks among the tabs for a window of its own
+/// already open, opens its page in a window of the popup type beside the
+/// browser's, waits for that page to call back, finds it again among the
+/// tabs, closes it, and hears that it is closed.
+const WINDOWS_EXTENSION_MANIFEST: &str = r#"{
+  "manifest_version": 3,
+  "name": "Velocity self-test windows",
+  "version": "1.0",
+  "description": "Opens a window of its own the way a password manager does.",
+  "permissions": ["tabs"],
+  "host_permissions": ["<all_urls>"],
+  "content_scripts": [
+    { "matches": ["<all_urls>"], "js": ["content.js"], "run_at": "document_end" }
+  ],
+  "background": { "service_worker": "background.js" }
+}"#;
+const WINDOWS_EXTENSION_CONTENT: &str = r#"if (location.pathname === "/windows-test") {
+  const done = (result) =>
+    document.documentElement.setAttribute("data-velocity-windows", JSON.stringify(result));
+  chrome.runtime
+    .sendMessage({ velocityWindowsTest: true })
+    .then(done, (error) => done({ error: String((error && error.message) || error) }));
+}
+"#;
+const WINDOWS_EXTENSION_BACKGROUND: &str = r#"const PAGE = chrome.runtime.getURL("popout.html");
+
+chrome.runtime.onMessage.addListener((message, sender, respond) => {
+  if (!message || !message.velocityWindowsTest) return;
+  run(sender).then(respond, (error) => respond({ error: String((error && error.message) || error) }));
+  return true;
+});
+
+async function run(sender) {
+  const result = { shim: chrome.__velocityWindows === true, senderTab: !!sender.tab };
+  const senderWindow = sender.tab && typeof sender.tab.windowId === "number" ? sender.tab.windowId : null;
+  result.senderWindow = senderWindow;
+  let parent = null;
+  if (senderWindow !== null) parent = await chrome.windows.get(senderWindow, { populate: true }).catch(() => null);
+  if (!parent) parent = await chrome.windows.getCurrent();
+  result.parent = { left: parent.left, top: parent.top, width: parent.width, height: parent.height, type: parent.type };
+  result.before = (await chrome.tabs.query({ url: PAGE + "*" })).length;
+  const key = "selftest_" + Date.now();
+  const connected = new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(null), 15000);
+    chrome.runtime.onConnect.addListener((port) => {
+      if (port.name !== "selftest-popout") return;
+      port.onMessage.addListener((message) => {
+        clearTimeout(timer);
+        resolve(message);
+      });
+    });
+  });
+  const created = await chrome.windows.create({
+    type: "popup",
+    focused: true,
+    width: 380,
+    height: 570,
+    left: parent.left + parent.width - 400,
+    top: parent.top + 80,
+    url: "popout.html?uilocation=popout&singleActionPopout=" + key,
+  });
+  result.created = {
+    id: created.id, type: created.type, tabs: (created.tabs || []).length,
+    left: created.left, top: created.top, width: created.width, height: created.height,
+  };
+  result.connected = await connected;
+  const found = (await chrome.tabs.query({ url: PAGE + "*" })).find((tab) =>
+    tab.url.includes("singleActionPopout=" + key),
+  );
+  result.found = found ? { windowId: found.windowId, active: found.active } : null;
+  const removed = new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(false), 8000);
+    chrome.windows.onRemoved.addListener((id) => {
+      if (id !== created.id) return;
+      clearTimeout(timer);
+      resolve(true);
+    });
+  });
+  if (found) await chrome.windows.remove(found.windowId);
+  result.removed = await removed;
+  result.after = (await chrome.tabs.query({ url: PAGE + "*" })).length;
+  return result;
+}
+"#;
+const WINDOWS_EXTENSION_POPOUT: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Velocity self-test popout</title><script src="popout.js"></script></head><body><p>The extension's own window.</p></body></html>"#;
+const WINDOWS_EXTENSION_POPOUT_SCRIPT: &str = r#"(async () => {
+  let current = null;
+  try {
+    current = (await chrome.windows.getCurrent()).id;
+  } catch (error) {
+    current = String((error && error.message) || error);
+  }
+  const port = chrome.runtime.connect({ name: "selftest-popout" });
+  port.postMessage({ href: location.href, current, shim: chrome.__velocityWindows === true });
+})();
+"#;
+/// What the host asks the web page: what the extension answered its
+/// content script, once it has.
+const WINDOWS_PROBE: &str = "document.documentElement.getAttribute('data-velocity-windows')";
+
+/// Progress of `step_extension_windows`.
+#[derive(Default)]
+struct WindowsCheck {
+    phase: u8,
+    id: String,
+    /// The engine's word after the extension was installed (or removed).
+    report: Arc<std::sync::Mutex<Option<Result<crate::extensions::EngineReport, String>>>>,
+    /// The web page's last answer to `WINDOWS_PROBE`.
+    answer: Arc<std::sync::Mutex<Option<String>>>,
+    asked: Option<Instant>,
+    opened_before: u64,
+    detail: String,
+}
+
+/// An extension that opens a window of its own - the way a password manager
+/// opens its window to choose a passkey - gets one: installed, it is given
+/// Velocity's files for windows and its bridge page; a web page's request
+/// then makes its background open its page in a window of Velocity's,
+/// which its page and its background both know as the extension's own,
+/// find among the tabs and close, and whose closing the background hears
+/// of. Removed, its bridge goes. Where the engine runs no extensions there
+/// is nothing to try.
+fn step_extension_windows(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    use crate::extensions::{
+        package::Package,
+        store, windows as rules,
+        zip::testkit::{archive, File},
+    };
+    if !cfg!(windows) {
+        return Poll::Skip("extensions run in WebView2 only".into());
+    }
+    if !app.core.extensions_allowed {
+        return Poll::Skip("the engine of this run runs no extensions".into());
+    }
+    let Some(tab) = test.first_tab else {
+        return Poll::Fail("no tab".into());
+    };
+    let root = store::root_of(app.core.profile_paths.dir());
+    type Slot = Arc<std::sync::Mutex<Option<Result<crate::extensions::EngineReport, String>>>>;
+    fn sync(app: &mut App, slot: Slot) {
+        app.sync_extensions(Box::new(move |_, report| {
+            if let Ok(mut slot) = slot.lock() {
+                *slot = Some(Ok(report.clone()));
+            }
+        }));
+    }
+    if first {
+        let package = archive(&[
+            File::new("manifest.json", WINDOWS_EXTENSION_MANIFEST.as_bytes()),
+            File::new("content.js", WINDOWS_EXTENSION_CONTENT.as_bytes()),
+            File::new("background.js", WINDOWS_EXTENSION_BACKGROUND.as_bytes()),
+            File::new("popout.html", WINDOWS_EXTENSION_POPOUT.as_bytes()),
+            File::new("popout.js", WINDOWS_EXTENSION_POPOUT_SCRIPT.as_bytes()),
+        ]);
+        let package = match Package::from_bytes(&package, &["en"]) {
+            Ok(package) => package,
+            Err(err) => return Poll::Fail(format!("the package of the test is not one: {err}")),
+        };
+        let check = WindowsCheck {
+            id: package.id.clone(),
+            opened_before: app.extension_windows.opened,
+            ..Default::default()
+        };
+        let slot = check.report.clone();
+        test.extension_windows = Some(check);
+        app.core.db_then(
+            move |conn| Ok(store::install(conn, &root, &package, "").map_err(|err| err.to_string())),
+            move |app, installed| match installed {
+                Ok(Ok(_)) => sync(app, slot),
+                Ok(Err(err)) => {
+                    if let Ok(mut slot) = slot.lock() {
+                        *slot = Some(Err(format!("it could not be installed: {err}")));
+                    }
+                }
+                Err(err) => {
+                    if let Ok(mut slot) = slot.lock() {
+                        *slot = Some(Err(format!("it could not be installed: {err}")));
+                    }
+                }
+            },
+        );
+        return Poll::Pending;
+    }
+    let Some(check) = test.extension_windows.as_mut() else {
+        return Poll::Fail("the step was not started".into());
+    };
+    let id = check.id.clone();
+    let web_page = test.server.url("/windows-test");
+    let report = check.report.lock().ok().and_then(|mut slot| slot.take());
+    match check.phase {
+        // Installed: given Velocity's files, and run by the engine.
+        0 => {
+            let Some(report) = report else {
+                return Poll::Pending;
+            };
+            let report = match report {
+                Ok(report) => report,
+                Err(err) => return Poll::Fail(err),
+            };
+            if let Some(why) = report.unavailable {
+                return Poll::Fail(format!("the engine could not be told: {why}"));
+            }
+            if let Some((_, why)) = report.refused.iter().find(|(refused, _)| *refused == id) {
+                return Poll::Fail(format!("the engine did not take the extension: {why}"));
+            }
+            if !report
+                .present
+                .iter()
+                .any(|(present, running)| *present == id && *running)
+            {
+                return Poll::Fail(format!(
+                    "the engine does not run the extension: {:?}",
+                    report.present
+                ));
+            }
+            let Some(path) = app
+                .core
+                .extensions_wanted
+                .iter()
+                .find(|wanted| wanted.id == id)
+                .map(|wanted| wanted.path.clone())
+            else {
+                return Poll::Fail("the extension is not among those the engine is given".into());
+            };
+            let manifest: Value = std::fs::read_to_string(path.join("manifest.json"))
+                .ok()
+                .and_then(|text| serde_json::from_str(&text).ok())
+                .unwrap_or(Value::Null);
+            if !path.join(rules::BRIDGE_PAGE).is_file()
+                || manifest["background"]["service_worker"] != "velocity/background.js"
+            {
+                return Poll::Fail(format!(
+                    "the extension was not given windows: its background is {}",
+                    manifest["background"]
+                ));
+            }
+            check.phase = 1;
+            Poll::Pending
+        }
+        // Its bridge page opens and says it is there; then the web page
+        // asks for a passkey, as far as the extension is concerned.
+        1 => {
+            let bridges = app.extension_windows.bridges();
+            if !bridges.contains(&(id.clone(), true)) {
+                return Poll::Pending;
+            }
+            let core = &mut app.core;
+            if let Some(win) = app.windows.values_mut().next() {
+                win.navigate_display(core, tab, &web_page, true, false);
+            }
+            check.phase = 2;
+            Poll::Pending
+        }
+        // What the extension answered its page: asked until it has.
+        2 => {
+            let answer = check.answer.lock().ok().and_then(|mut slot| slot.take());
+            let result = answer
+                .as_deref()
+                .and_then(|answer| serde_json::from_str::<Value>(answer).ok())
+                .and_then(|answer| answer.as_str().map(str::to_string))
+                .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+            let Some(result) = result else {
+                let Some(win) = app.windows.values().next() else {
+                    return Poll::Fail("no window".into());
+                };
+                let ready = win
+                    .strip
+                    .get(tab)
+                    .is_some_and(|state| state.url == web_page && !state.loading);
+                if ready
+                    && check
+                        .asked
+                        .is_none_or(|asked| asked.elapsed() >= Duration::from_millis(400))
+                {
+                    if let Some(view) = win.view(tab) {
+                        let slot = check.answer.clone();
+                        view.eval_with_result(WINDOWS_PROBE, move |answer| {
+                            if let Ok(mut slot) = slot.lock() {
+                                *slot = Some(answer);
+                            }
+                        });
+                        check.asked = Some(Instant::now());
+                    }
+                }
+                return Poll::Pending;
+            };
+            if let Some(error) = result.get("error") {
+                return Poll::Fail(format!(
+                    "the extension's windows failed: {error}; all it said: {result}"
+                ));
+            }
+            let created = &result["created"];
+            let window = created["id"].as_i64().unwrap_or(0);
+            let connected = &result["connected"];
+            let mut problems = Vec::new();
+            if result["shim"] != true {
+                problems.push("the background has no windows of Velocity's (the engine's own were used, or none)".to_string());
+            }
+            if window < rules::FIRST_WINDOW_ID {
+                problems.push(format!(
+                    "the window opened is not one of Velocity's: {created}"
+                ));
+            }
+            if created["type"] != "popup" || created["tabs"] != 1 {
+                problems.push(format!("the window was described as {created}"));
+            }
+            if !connected["href"]
+                .as_str()
+                .is_some_and(|href| href.contains("popout.html"))
+            {
+                problems.push(format!(
+                    "the extension's page did not call back from its window: {connected}"
+                ));
+            }
+            if connected["current"] != json!(window) || connected["shim"] != true {
+                problems.push(format!(
+                    "the page in the window does not know it as its own: {connected}"
+                ));
+            }
+            if result["found"]["windowId"] != json!(window) {
+                problems.push(format!(
+                    "the window was not found among the tabs: {}",
+                    result["found"]
+                ));
+            }
+            if result["removed"] != true || result["after"] != 0 || result["before"] != 0 {
+                problems.push(format!(
+                    "closing the window was not heard of (removed: {}, tabs before {}, after {})",
+                    result["removed"], result["before"], result["after"]
+                ));
+            }
+            let opened = app.extension_windows.opened - check.opened_before;
+            if opened != 1 || !app.extension_windows.open_windows().is_empty() {
+                problems.push(format!(
+                    "Velocity opened {opened} windows, {} still open",
+                    app.extension_windows.open_windows().len()
+                ));
+            }
+            if !problems.is_empty() {
+                return Poll::Fail(format!(
+                    "{}; all the extension said: {result}",
+                    problems.join("; ")
+                ));
+            }
+            check.detail = format!(
+                "the page's tab known to the extension: {} (window {}); the browser's window told as {}; the extension's window {} at ({}, {}) {} x {}, its page called back and knew it, found among the tabs, closed and heard of",
+                result["senderTab"],
+                result["senderWindow"],
+                result["parent"],
+                window,
+                created["left"],
+                created["top"],
+                created["width"],
+                created["height"],
+            );
+            // Removed, the bridge goes.
+            check.phase = 3;
+            let slot = check.report.clone();
+            let removed = id.clone();
+            app.core.db_then(
+                move |conn| store::remove(conn, &root, &removed),
+                move |app, _| sync(app, slot),
+            );
+            Poll::Pending
+        }
+        // Removed: its bridge goes once the engine has let it go.
+        3 => {
+            if let Some(Err(err)) = report {
+                return Poll::Fail(format!("removing the extension failed: {err}"));
+            }
+            if app
+                .extension_windows
+                .bridges()
+                .iter()
+                .any(|(bridge, _)| *bridge == id)
+            {
+                return Poll::Pending;
+            }
+            Poll::Pass(check.detail.clone())
+        }
+        _ => Poll::Fail("lost track of the step".into()),
     }
 }
 

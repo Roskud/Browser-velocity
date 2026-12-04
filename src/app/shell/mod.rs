@@ -2,6 +2,7 @@
 
 pub mod data;
 mod diagnose;
+mod extension_windows;
 pub mod platform;
 mod selftest;
 pub mod services;
@@ -153,6 +154,8 @@ pub struct App {
     /// The window that closing hid in the tray instead of closing; it
     /// comes back with a click on the icon or a later launch.
     in_tray: Option<WindowId>,
+    /// The windows extensions open of their own, and their bridge pages.
+    pub extension_windows: extension_windows::ExtensionWindows,
 }
 
 impl App {
@@ -180,6 +183,7 @@ impl App {
             self_test: None,
             tray: None,
             in_tray: None,
+            extension_windows: extension_windows::ExtensionWindows::default(),
         }
     }
 
@@ -323,6 +327,9 @@ impl App {
     // ---------------------------------------------------------------- events --
 
     fn on_window_event(&mut self, id: WindowId, event: WindowEvent<'_>) {
+        if self.extension_windows.owns(id) {
+            return self.on_extension_window_event(id, event);
+        }
         match event {
             WindowEvent::CloseRequested => self.close_window(id, false),
             WindowEvent::Focused(true) => {
@@ -372,6 +379,13 @@ impl App {
 
     fn on_user_event(&mut self, event: UserEvent) {
         match event {
+            UserEvent::View {
+                window,
+                view,
+                event,
+            } if self.extension_windows.owns(window) => {
+                self.on_extension_windows_view_event(window, view, event)
+            }
             UserEvent::View {
                 window,
                 view,
@@ -458,6 +472,9 @@ impl App {
             "the engine's browser process ended; starting it again"
         );
         self.core.contexts.remove(context);
+        // The bridges and windows of extensions in it went with it; the
+        // bridges are opened again once it runs (`check_extension_bridges`).
+        self.extension_windows.forget_context(context);
         if context == DEFAULT_CONTEXT {
             self.core.spare_wanted = true;
         }
@@ -600,11 +617,14 @@ impl App {
                             view.control_download(key, action);
                         } else if let Some(popup) = win.extension_popup_view_by_id(view) {
                             popup.control_download(key, action);
+                        } else if let Some(own) = self.extension_windows.view_by_id(view) {
+                            own.control_download(key, action);
                         }
                         break;
                     }
                 }
             }
+            AppAction::ExtensionWindows => self.extension_windows_work(target),
             AppAction::RestorePreviousSession(id) => self.restore_previous_session(target, id),
             AppAction::HistoryCleared => self.on_history_cleared(),
         }
@@ -1465,6 +1485,7 @@ impl App {
 
     /// Applies the sleep/discard policy to background tabs.
     fn housekeeping(&mut self) {
+        self.check_extension_bridges();
         let policy = self.lifecycle_policy();
         let now = now_ms();
         let ids: Vec<WindowId> = self.windows.keys().copied().collect();
@@ -2065,6 +2086,20 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
         // Versions of extensions that were replaced, and extensions that
         // were removed while the engine still held their files.
         crate::extensions::store::collect_garbage(conn, &extensions_root)?;
+        // Extensions installed before Velocity gave extensions windows of
+        // their own get them now, once (each in a copy of its own).
+        match crate::extensions::store::equip_installed(conn, &extensions_root) {
+            Ok(moved) if !moved.is_empty() => {
+                tracing::info!(
+                    extensions = moved.len(),
+                    "installed extensions were given windows of their own"
+                );
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::warn!(%err, "installed extensions could not be given windows of their own")
+            }
+        }
         let extensions = crate::extensions::store::installed_and_wanted(conn, &extensions_root)?;
         let last_download = downloads::max_id(conn)?;
         Ok((settings, last_session, closed, extensions, last_download))

@@ -312,9 +312,13 @@ pub fn stage(
     }
     debug_assert!(is_valid_id(&package.id));
     let directory = new_directory_name(&package.manifest.version);
+    let written = root.join(&package.id).join(&directory);
     package
-        .write_to(&root.join(&package.id).join(&directory))
+        .write_to(&written)
         .map_err(|err| StoreError::Io(err.kind()))?;
+    // Windows of its own, if its code opens any - in the directory before
+    // any engine is given it: it is never changed after.
+    equip_for_windows(&package.id, &written);
     Ok(Staged {
         id: package.id.clone(),
         directory,
@@ -336,6 +340,101 @@ pub fn stage(
         }),
         state,
     })
+}
+
+/// Gives the extension at `dir` windows of its own if its code opens any
+/// (`super::windows::equip`). An extension that cannot be given them is
+/// installed all the same, as it was before.
+fn equip_for_windows(id: &str, dir: &Path) -> bool {
+    use super::windows::Equipped;
+    match super::windows::equip(dir) {
+        Ok(Equipped::Yes) => {
+            tracing::info!(id, "the extension gets windows of its own");
+            true
+        }
+        Ok(Equipped::NotWanted) => false,
+        Ok(other) => {
+            tracing::info!(
+                id,
+                ?other,
+                "the extension opens windows, but cannot be given them"
+            );
+            false
+        }
+        Err(err) => {
+            tracing::warn!(id, %err, "the extension could not be given windows of its own");
+            false
+        }
+    }
+}
+
+/// The file under the extensions' root that says the extensions installed
+/// before Velocity gave extensions windows of their own have been looked
+/// at ([`equip_installed`]).
+const WINDOWS_CHECKED: &str = ".windows-checked";
+
+/// Gives the extensions installed before Velocity had windows for them what
+/// one installed now gets ([`stage`]) - each in a new directory, a copy of
+/// its own, since the directory an engine has is never changed under it:
+/// the engines are given the new one as they are given a new version, and
+/// keep the extension's data. Done once for a profile; returns the
+/// identifiers given a new directory.
+pub fn equip_installed(conn: &Connection, root: &Path) -> storage::Result<Vec<String>> {
+    if !root.is_dir() || root.join(WINDOWS_CHECKED).exists() {
+        return Ok(Vec::new());
+    }
+    let _one = one_change_at_a_time();
+    let mut moved = Vec::new();
+    for extension in list(conn)? {
+        if !is_valid_id(&extension.id) || !is_directory_name(&extension.directory) {
+            continue;
+        }
+        let dir = root.join(&extension.id).join(&extension.directory);
+        if dir.join(super::windows::BRIDGE_PAGE).exists() || !super::windows::wants_windows(&dir) {
+            continue;
+        }
+        let directory = new_directory_name(&extension.version);
+        let copy = root.join(&extension.id).join(&directory);
+        if let Err(err) = copy_dir(&dir, &copy) {
+            tracing::warn!(id = %extension.id, %err, "the extension could not be copied to be given windows");
+            let _ = fs::remove_dir_all(&copy);
+            continue;
+        }
+        if !equip_for_windows(&extension.id, &copy) {
+            let _ = fs::remove_dir_all(&copy);
+            continue;
+        }
+        let changed = conn.execute(
+            "UPDATE extensions SET directory = ?1 WHERE id = ?2 AND directory = ?3",
+            params![directory, extension.id, extension.directory],
+        )?;
+        if changed == 1 {
+            moved.push(extension.id);
+        } else {
+            let _ = fs::remove_dir_all(&copy);
+        }
+    }
+    if let Err(err) = fs::write(root.join(WINDOWS_CHECKED), b"") {
+        tracing::warn!(%err, "cannot note that the extensions were looked at for windows");
+    }
+    Ok(moved)
+}
+
+/// Copies the directory `from` - files and folders, nothing else - to a
+/// new one, `to`.
+fn copy_dir(from: &Path, to: &Path) -> io::Result<()> {
+    fs::create_dir(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let target = to.join(entry.file_name());
+        if kind.is_dir() {
+            copy_dir(&entry.path(), &target)?;
+        } else if kind.is_file() {
+            fs::copy(entry.path(), &target)?;
+        }
+    }
+    Ok(())
 }
 
 /// Records a staged package: one short transaction, no files touched. An
@@ -751,6 +850,74 @@ mod tests {
         let told = serde_json::to_value(&installed).unwrap();
         assert!(told.get("directory").is_none());
         assert!(!told.to_string().contains(&installed.directory));
+    }
+
+    #[test]
+    fn an_extension_that_opens_windows_gets_them_when_installed_and_after() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = root_of(dir.path());
+        let mut conn = conn();
+        // Installed now: its directory has Velocity's files from the start.
+        use crate::extensions::zip::testkit::File;
+        let files = [
+            File::new("manifest.json", MANIFEST.as_bytes()),
+            File::new("content.js", b"document.title += ' [ext]';"),
+            File::new("worker.js", b"chrome.windows.create({ url: 'popup.html' });"),
+            File::new("popup.html", b"<!doctype html><title>popup</title>"),
+            File::new("options.html", b"<!doctype html><title>options</title>"),
+            File::stored("icons/48.png", &[0x89, b'P', b'N', b'G', 1, 2, 3]),
+            File::new(
+                "_locales/en/messages.json",
+                br#"{"name": {"message": "Opens windows"}, "description": {"message": "Does little."}}"#,
+            ),
+        ];
+        let bytes = crate::extensions::crx::testkit::package(
+            &archive(&files),
+            &Signer::rsa(),
+            &[&Signer::ecdsa()],
+        );
+        let package = Package::from_bytes(&bytes, &["en"]).unwrap();
+        let installed = install(&mut conn, &root, &package, "").unwrap();
+        let path = root.join(&installed.id).join(&installed.directory);
+        assert!(path.join(super::super::windows::BRIDGE_PAGE).is_file());
+        // Nothing to do for it after.
+        assert!(equip_installed(&conn, &root).unwrap().is_empty());
+    }
+
+    #[test]
+    fn extensions_installed_before_get_windows_in_a_new_directory_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = root_of(dir.path());
+        let mut conn = conn();
+        let installed = install(&mut conn, &root, &package(MANIFEST), "").unwrap();
+        let old = root.join(&installed.id).join(&installed.directory);
+        // As an earlier version of the browser left it: code that opens
+        // windows, and none of Velocity's files.
+        fs::write(old.join("worker.js"), "chrome.windows.getCurrent();").unwrap();
+        let _ = fs::remove_file(root.join(WINDOWS_CHECKED));
+        let manifest_before = fs::read(old.join("manifest.json")).unwrap();
+        assert_eq!(
+            equip_installed(&conn, &root).unwrap(),
+            std::slice::from_ref(&installed.id)
+        );
+        // The directory the engine has is left as it was.
+        assert_eq!(
+            fs::read(old.join("manifest.json")).unwrap(),
+            manifest_before
+        );
+        assert!(!old.join(super::super::windows::DIR).exists());
+        let now = get(&conn, &installed.id).unwrap().unwrap();
+        assert_ne!(now.directory, installed.directory);
+        let new = root.join(&now.id).join(&now.directory);
+        assert!(new.join(super::super::windows::BRIDGE_PAGE).is_file());
+        assert!(new.join("content.js").is_file());
+        assert_eq!(now.enabled, installed.enabled);
+        // Once a profile.
+        fs::write(new.join("velocity").join("bridge.html"), "").unwrap();
+        assert!(equip_installed(&conn, &root).unwrap().is_empty());
+        // The old directory goes at the next start.
+        assert_eq!(collect_garbage(&conn, &root).unwrap(), 1);
+        assert!(!old.exists() && new.exists());
     }
 
     #[test]

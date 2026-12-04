@@ -26,6 +26,7 @@ pub mod permissions;
 pub mod store;
 pub mod toolbar;
 pub mod webstore;
+pub mod windows;
 pub mod zip;
 
 use std::collections::VecDeque;
