@@ -130,7 +130,7 @@
     "faq.a6": "Not yet: Velocity is built on the WebView2 engine and runs on Windows 10 and 11 (x64).",
     "faq.q7": "Does Velocity collect data about me?",
     "faq.a7":
-      "No: the browser has no telemetry and no usage statistics. On its own it only goes online to look for a new version on GitHub and to refresh your subscriptions; page translation, leak checks and extension stores — only when you ask. The WebView2 engine by Microsoft checks dangerous sites and files with SmartScreen.",
+      "No: the browser has no telemetry and no usage statistics. On its own it only goes online to look for a new version on GitHub and to refresh your subscriptions; page translation, leak checks, extension stores and an error report — only when you ask, and you see the whole report before it goes. The WebView2 engine by Microsoft checks dangerous sites and files with SmartScreen.",
     "faq.q8": "Do DNS lookups or WebRTC leak around the VPN?",
     "faq.a8":
       "Not with the mandatory proxy: the proxy resolves site names, the engine may not ask DNS itself, and WebRTC calls go only through the proxy without revealing your real address. This is checked on the real engine in every build. You can check your own connection on the browser's Privacy page.",
