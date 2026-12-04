@@ -186,6 +186,18 @@ pub fn handle(
             win.tab_middles = bounds.tabs;
             done()
         }
+        "tabs.reopen_closed" => {
+            #[derive(Deserialize)]
+            struct Reopen {
+                nth: usize,
+            }
+            let reopen: Reopen = parse!(raw);
+            if reopen.nth >= win.strip.closed().count() {
+                return Some(Err(CmdError::invalid("no such closed tab")));
+            }
+            win.reopen_closed_tab_at(core, reopen.nth);
+            done()
+        }
         "tabs.move_to_window" => {
             #[derive(Deserialize)]
             struct MoveTo {
@@ -285,6 +297,13 @@ pub fn handle(
             "tabs": win.strip.tabs(),
             "active": win.strip.active_id(),
             "closed_count": win.strip.closed().count(),
+            // The tabs closed last, the last one first.
+            "closed": win
+                .strip
+                .closed()
+                .take(10)
+                .map(|closed| json!({ "title": closed.title, "url": closed.url }))
+                .collect::<Vec<_>>(),
             "views": win.views().count(),
             // The other windows of its kind a tab can be moved to.
             "windows": core

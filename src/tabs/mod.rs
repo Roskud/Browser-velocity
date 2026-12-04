@@ -367,6 +367,12 @@ impl TabStrip {
         self.closed.pop_back()
     }
 
+    /// Takes the closed tab `nth` from the one closed last (0 is that one).
+    pub fn take_closed(&mut self, nth: usize) -> Option<ClosedTab> {
+        let index = self.closed.len().checked_sub(nth + 1)?;
+        self.closed.remove(index)
+    }
+
     pub fn closed(&self) -> impl Iterator<Item = &ClosedTab> {
         self.closed.iter().rev()
     }
@@ -637,6 +643,11 @@ mod tests {
         let last = strip.pop_closed().unwrap();
         assert_eq!(last.url, format!("https://site{}.example/", ids.len() - 1));
         assert_eq!(strip.closed().count(), CLOSED_TABS_LIMIT - 1);
+        // One chosen from the list: the second closed last.
+        let second = strip.closed().nth(1).unwrap().url.clone();
+        assert_eq!(strip.take_closed(1).unwrap().url, second);
+        assert_eq!(strip.closed().count(), CLOSED_TABS_LIMIT - 2);
+        assert!(strip.take_closed(CLOSED_TABS_LIMIT).is_none());
     }
 
     #[test]

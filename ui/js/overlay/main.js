@@ -579,23 +579,45 @@ const views = {
   // (Ctrl+Shift+A): typed words narrow the list, the arrows choose, Enter
   // or a click switches to the tab.
   async tab_search() {
-    const { tabs, active } = await call("tabs.list");
+    const { tabs, active, closed = [] } = await call("tabs.list");
     const box = h("div.menu.tab-search");
     const input = h("input.tab-search-input", {
       attrs: { type: "search", placeholder: t("tab_search.placeholder"), "aria-label": t("tab_search.placeholder"), spellcheck: "false", autocomplete: "off" },
     });
     const list = h("div.tab-search-list", { attrs: { role: "listbox", "aria-label": t("tab_search.placeholder") } });
+    // The open tabs, then those closed last (opened again when chosen).
+    const entries = [
+      ...tabs.map((tab) => ({ tab })),
+      ...closed.map((tab, nth) => ({ tab, nth })),
+    ];
     let found = [];
     let selected = 0;
     let shown = false;
-    const pick = (tab) => {
-      if (!tab) return;
-      send("tabs.activate", { id: tab.id });
+    const pick = (entry) => {
+      if (!entry) return;
+      if (entry.nth === undefined) send("tabs.activate", { id: entry.tab.id });
+      else send("tabs.reopen_closed", { nth: entry.nth });
       close();
+    };
+    const row = (entry, index) => {
+      const { tab } = entry;
+      const button = h(
+        "button.menu-item",
+        {
+          class: index === selected ? "selected" : "",
+          title: tab.url || "",
+          attrs: { role: "option", "aria-selected": String(index === selected), tabindex: "-1" },
+        },
+        entry.nth === undefined ? favicon(null, tab.title || tab.url) : icon("history"),
+        h("span.label", { text: tab.title || tab.url || t("tab.untitled") }),
+        tab.id !== undefined && tab.id === active ? h("span.hint", { text: t("tab_search.current") }) : null
+      );
+      button.addEventListener("click", () => pick(entry));
+      return button;
     };
     const draw = () => {
       const words = input.value.toLocaleLowerCase().split(/\s+/).filter(Boolean);
-      found = tabs.filter((tab) => {
+      found = entries.filter(({ tab }) => {
         const text = `${tab.title || ""} ${tab.url || ""}`.toLocaleLowerCase();
         return words.every((word) => text.includes(word));
       });
@@ -603,25 +625,15 @@ const views = {
       if (!found.length) {
         mount(list, h("div.empty", { text: t("tab_search.none") }));
       } else {
-        mount(
-          list,
-          found.map((tab, index) => {
-            const button = h(
-              "button.menu-item",
-              {
-                class: index === selected ? "selected" : "",
-                title: tab.url || "",
-                attrs: { role: "option", "aria-selected": String(index === selected), tabindex: "-1" },
-              },
-              favicon(null, tab.title || tab.url),
-              h("span.label", { text: tab.title || tab.url || t("tab.untitled") }),
-              tab.id === active ? h("span.hint", { text: t("tab_search.current") }) : null
-            );
-            button.addEventListener("click", () => pick(tab));
-            return button;
-          })
-        );
-        const chosen = list.children[selected];
+        const rows = [];
+        found.forEach((entry, index) => {
+          if (entry.nth !== undefined && (index === 0 || found[index - 1].nth === undefined)) {
+            rows.push(h("div.menu-title", { text: t("tab_search.closed") }));
+          }
+          rows.push(row(entry, index));
+        });
+        mount(list, rows);
+        const chosen = list.querySelectorAll(".menu-item")[selected];
         if (chosen) chosen.scrollIntoView({ block: "nearest" });
       }
       if (shown) reportSize();

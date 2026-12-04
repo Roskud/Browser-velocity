@@ -1411,7 +1411,12 @@ impl BrowserWindow {
 
     /// Reopens the most recently closed tab.
     pub fn reopen_closed_tab(&mut self, core: &mut Core) {
-        let Some(closed) = self.strip.pop_closed() else {
+        self.reopen_closed_tab_at(core, 0);
+    }
+
+    /// Opens again the tab closed `nth` from the last one (0 is that one).
+    pub fn reopen_closed_tab_at(&mut self, core: &mut Core, nth: usize) {
+        let Some(closed) = self.strip.take_closed(nth) else {
             return;
         };
         let id = self.open_tab(

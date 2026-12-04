@@ -154,6 +154,7 @@ export default {
   "tab_search.placeholder": "Поиск по вкладкам",
   "tab_search.none": "Нет подходящих вкладок",
   "tab_search.current": "Текущая",
+  "tab_search.closed": "Недавно закрытые",
   "tab.pin": "Закрепить",
   "tab.unpin": "Открепить",
   "tab.mute": "Отключить звук на вкладке",

@@ -475,6 +475,29 @@ test("the tab search narrows the window's tabs as words are typed and switches t
   await expect(page.locator(".tab-search-list .empty")).toHaveText("No tab matches");
 });
 
+test("the tab search lists the tabs closed last after the open ones, and opens one again when chosen", async ({ page }) => {
+  await openPopup(page, "tab_search");
+  const list = await page.evaluate(() => window.__mock.fixtures["tabs.list"]);
+  const closed = [
+    { title: "Weather forecast", url: "https://weather.example/today" },
+    { title: "Rust release notes", url: "https://blog.rust-lang.org/" },
+  ];
+  await installMockHost(page, { "tabs.list": { ...list, closed } });
+  await page.goto("/overlay.html?theme=dark&lang=en");
+  await expect.poll(() => page.evaluate(() => window.__mock.count("overlay.ready"))).toBe(1);
+  await page.evaluate(() => window.__mock.emit("overlay.show", { kind: "tab_search", data: {}, generation: 3, max_width: 900, max_height: 600, anchor_width: 0 }));
+  const rows = page.locator(".tab-search-list .menu-item");
+  await expect(rows).toHaveCount(6);
+  await expect(page.locator(".tab-search-list .menu-title")).toHaveText("Recently closed");
+  // Narrowed by the same words: an open tab and a closed one.
+  const input = page.locator(".tab-search-input");
+  await input.fill("rust");
+  await expect(rows).toHaveCount(2);
+  await rows.nth(1).click();
+  // The second closed last, by its place in the list of closed tabs.
+  expect(await page.evaluate(() => window.__mock.last("tabs.reopen_closed"))).toEqual({ nth: 1 });
+});
+
 test("tab menu can move a tab into a proxy container", async ({ page }) => {
   await openPopup(page, "tab_menu", { id: 2 });
   await page.locator(".menu-item", { hasText: "Amsterdam SOCKS" }).click();

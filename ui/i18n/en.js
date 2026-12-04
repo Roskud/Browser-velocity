@@ -154,6 +154,7 @@ export default {
   "tab_search.placeholder": "Search tabs",
   "tab_search.none": "No tab matches",
   "tab_search.current": "Current",
+  "tab_search.closed": "Recently closed",
   "tab.pin": "Pin",
   "tab.unpin": "Unpin",
   "tab.mute": "Mute tab",
