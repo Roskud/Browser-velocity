@@ -4342,6 +4342,11 @@ struct WindowsCheck {
     since: Option<Instant>,
     /// The page's last answer about its focus, for the failure's detail.
     last_answer: Option<String>,
+    /// When the page was given the focus directly, the way back having
+    /// left it without: whether this desktop lets a page have it at all.
+    direct: Option<Instant>,
+    /// What was seen when it was.
+    before_direct: Option<String>,
 }
 
 /// An extension that opens a window of its own - the way a password manager
@@ -4625,30 +4630,57 @@ fn step_extension_windows(test: &mut SelfTest, app: &mut App, first: bool) -> Po
             let waited = check
                 .since
                 .is_some_and(|since| since.elapsed() > Duration::from_secs(5));
-            if focused {
-                check
-                    .detail
-                    .push_str("; the page in the tab had the focus back");
-            } else if waited {
+            let facts = |app: &App| {
                 let holder = app
                     .windows
                     .values()
                     .find(|win| win.strip.get(tab).is_some());
-                let browser_focused = holder.map(|win| win.window.is_focused());
-                let shown = holder.map(|win| win.strip.active_id() == Some(tab));
-                let given = app.extension_windows.focus_given;
-                // Without a user at the desktop the system may give no window
-                // of the browser's the focus: then there was none to hand
-                // back, and that is said, not passed over.
-                if given != 0 || browser_focused == Some(true) {
-                    return Poll::Fail(format!(
-                        "{}; but the page in the tab did not get the focus back once the extension's window closed (the page's last answer {:?}; the browser's window focused: {browser_focused:?}; the page's tab the one shown: {shown:?}; focus given to the extension's windows {given} time(s))",
-                        check.detail, check.last_answer
-                    ));
+                format!(
+                    "the browser's window focused: {:?}; the page's tab the one shown: {:?}; focus given to the extension's windows {} time(s)",
+                    holder.map(|win| win.window.is_focused()),
+                    holder.map(|win| win.strip.active_id() == Some(tab)),
+                    app.extension_windows.focus_given
+                )
+            };
+            if focused && check.direct.is_none() {
+                check
+                    .detail
+                    .push_str("; the page in the tab had the focus back");
+            } else if focused {
+                // Given directly it has it: the way back did not give it.
+                return Poll::Fail(format!(
+                    "{}; but the page in the tab did not get the focus back once the extension's window closed, though focused directly it had it ({})",
+                    check.detail,
+                    facts(app)
+                ));
+            } else if waited && check.direct.is_none() {
+                // Without it, does the page have the focus here at all when
+                // given it directly?
+                check.before_direct = Some(facts(app));
+                if let Some(win) = app
+                    .windows
+                    .values()
+                    .find(|win| win.strip.get(tab).is_some())
+                {
+                    win.window.set_focus();
+                    win.focus_content();
                 }
-                check.detail.push_str(
-                    "; whether the page gets the focus back could not be seen here: the system gave neither the browser's window nor the extension's any focus in this run",
-                );
+                check.direct = Some(Instant::now());
+                check.asked = None;
+                return Poll::Pending;
+            } else if check
+                .direct
+                .is_some_and(|since| since.elapsed() > Duration::from_secs(2))
+            {
+                // Not even then: this desktop gives a page no focus, and
+                // whether it comes back cannot be seen. Said, not passed
+                // over.
+                check.detail.push_str(&format!(
+                    "; whether the page gets the focus back could not be seen here: not even focused directly did it have it (the page's last answer {:?}; before: {}; after: {})",
+                    check.last_answer,
+                    check.before_direct.clone().unwrap_or_default(),
+                    facts(app)
+                ));
             } else {
                 if check
                     .asked
