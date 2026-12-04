@@ -303,3 +303,11 @@
 .ext-import-report > div {
   margin-top: 4px;
 }
+
+/* The pages about an extension (its store page, its site): links, in a row. */
+.ext-pages {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  margin-top: 6px;
+}

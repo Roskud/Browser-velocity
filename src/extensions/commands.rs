@@ -426,6 +426,31 @@ fn list_of(installed: &[Installed], core_state: &ListState) -> Value {
     })
 }
 
+/// Adds to each extension of `list` the pages about it a person can open
+/// (`webstore::pages_of`), read from its manifest.
+fn with_pages(list: &mut Value, installed: &[Installed], root: &std::path::Path) {
+    let Some(entries) = list["extensions"].as_array_mut() else {
+        return;
+    };
+    for (entry, extension) in entries.iter_mut().zip(installed) {
+        let manifest = std::fs::read_to_string(
+            root.join(&extension.id)
+                .join(&extension.directory)
+                .join("manifest.json"),
+        )
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')).ok());
+        let (homepage, store) = super::webstore::pages_of(
+            &extension.id,
+            &extension.source,
+            extension.verified,
+            manifest.as_ref(),
+        );
+        entry["homepage_url"] = json!(homepage);
+        entry["store_url"] = json!(store);
+    }
+}
+
 struct ListState {
     allowed: bool,
     held: bool,
@@ -588,8 +613,12 @@ pub fn handle(
         }
         "extensions.list" => {
             let state = ListState::of(core);
+            let root = store::root_of(core.profile_paths.dir());
             core.db_reply(responder, move |conn| {
-                Ok(list_of(&store::list(conn)?, &state))
+                let installed = store::list(conn)?;
+                let mut list = list_of(&installed, &state);
+                with_pages(&mut list, &installed, &root);
+                Ok(list)
             });
             None
         }

@@ -1132,3 +1132,31 @@ test("an extension the engine could not start is said so in the page's words, an
   await expect(page.locator('.ext-card[data-id="aaaabbbbccccddddeeeeffffgggghhhh"] .ext-icon span')).toHaveText("📝");
   expect(errors).toEqual([]);
 });
+
+test("the details of each extension link to its pages, or say there are none", async ({ page }) => {
+  const list = clone(extensionList);
+  // Installed from a file, with a site of its own and no store.
+  list.extensions.push({ ...clone(list.extensions[1]), id: "ppppoooonnnnmmmmllllkkkkjjjjiiii", name: "Site only", homepage_url: "https://example.org/tool" });
+  const errors = await open(page, { "extensions.list": list });
+  const card = (id) => page.locator(`.ext-card[data-id="${id}"]`);
+  // From the store: its page there and its developer's site.
+  const store = card("ddkjiahejlhfcafbddmgiahcphecmpfh");
+  await store.locator('[data-action="details"]').click();
+  await store.getByRole("button", { name: "Open the extension's page" }).click();
+  expect(await last(page, "tabs.open")).toEqual({ url: "https://chromewebstore.google.com/detail/ddkjiahejlhfcafbddmgiahcphecmpfh", disposition: "foreground" });
+  await store.getByRole("button", { name: "Developer's website" }).click();
+  expect(await last(page, "tabs.open")).toEqual({ url: "https://github.com/uBlockOrigin/uBOL-home", disposition: "foreground" });
+  // Only a site: that is the extension's page.
+  const site = card("ppppoooonnnnmmmmllllkkkkjjjjiiii");
+  await site.locator('[data-action="details"]').click();
+  await site.getByRole("button", { name: "Open the extension's page" }).click();
+  expect(await last(page, "tabs.open")).toEqual({ url: "https://example.org/tool", disposition: "foreground" });
+  // Neither: said so, and no link is made up.
+  const none = card("aaaabbbbccccddddeeeeffffgggghhhh");
+  await none.locator('[data-action="details"]').click();
+  await expect(none.locator(".ext-pages")).toHaveText("No page of the extension is known: it was installed from a file and names no website.");
+  await expect(none.locator(".ext-pages button")).toHaveCount(0);
+  // This page stays where it is.
+  expect(page.url()).toContain("/pages/extensions.html");
+  expect(errors).toEqual([]);
+});

@@ -238,6 +238,29 @@ async function act(work) {
   render();
 }
 
+/**
+ * The pages about the extension that it and its install name: its page in
+ * the store it came from, and its own site. They open in a new tab; this
+ * page stays. None named: said so.
+ */
+function pageLinks(extension) {
+  const links = [];
+  const link = (url, label, action) =>
+    h("button.linkish", {
+      type: "button",
+      text: label,
+      title: url,
+      attrs: { "data-action": action },
+      onclick: () => send("tabs.open", { url, disposition: "foreground" }),
+    });
+  if (extension.store_url) links.push(link(extension.store_url, t("ext.page.store"), "open-store-page"));
+  if (extension.homepage_url && extension.homepage_url !== extension.store_url) {
+    links.push(link(extension.homepage_url, extension.store_url ? t("ext.page.site") : t("ext.page.open"), "open-homepage"));
+  }
+  if (!links.length) return h("div.ext-pages.hint", { text: t("ext.page.none") });
+  return h("div.ext-pages", ...links);
+}
+
 function card(extension) {
   const usable = data.running && !data.held && extension.enabled && !extension.problem && !inPrivate;
   const unusableWhy = inPrivate ? t("ext.private") : "";
@@ -247,7 +270,8 @@ function card(extension) {
     "div.ext-details",
     { class: open ? "" : "hidden" },
     accessList(extension.assessment),
-    h("div.ext-meta", h("span", { text: `${sourceText(extension)} · ` }), h("span.mono", { text: extension.id }))
+    h("div.ext-meta", h("span", { text: `${sourceText(extension)} · ` }), h("span.mono", { text: extension.id })),
+    pageLinks(extension)
   );
   const more = h("button.btn.small", {
     class: open ? "active" : "",

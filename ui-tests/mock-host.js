@@ -85,12 +85,14 @@ const extensionList = {
       description: "An efficient content blocker.", enabled: true, origin: "crx", source: "chrome_web_store", verified: true, manifest_version: 3,
       assessment: { blockers: [], sites: { kind: "all" }, files: false, warnings: ["web_request", "active_tab", "scripting"], other: ["alarms", "storage"], optional: [], old_manifest: false, overrides_pages: false },
       options_page: "dashboard.html", popup_page: "popup.html", icon: null, installed_at: 1, updated_at: 1, problem: null, pinned: true,
+      store_url: "https://chromewebstore.google.com/detail/ddkjiahejlhfcafbddmgiahcphecmpfh", homepage_url: "https://github.com/uBlockOrigin/uBOL-home",
     },
     {
       id: "aaaabbbbccccddddeeeeffffgggghhhh", name: "Notes helper", version: "1.0",
       description: "", enabled: false, origin: "zip", source: "", verified: false, manifest_version: 3,
       assessment: { blockers: [], sites: { kind: "listed", hosts: ["*.example.com", "mail.example"] }, files: false, warnings: ["tabs"], other: ["storage"], optional: ["history"], old_manifest: false, overrides_pages: false },
       options_page: null, popup_page: null, icon: null, installed_at: 1, updated_at: 1, problem: null, pinned: false,
+      store_url: null, homepage_url: null,
     },
   ],
 };

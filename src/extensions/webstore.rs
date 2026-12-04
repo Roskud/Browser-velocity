@@ -705,8 +705,92 @@ pub fn store_package(url: &str, file_name: &str, page_url: &str) -> Option<Store
     })
 }
 
+/// The pages about an extension a person can open from its details, as
+/// the extension itself and its install say them - never made up: its own
+/// site (`homepage_url` of its manifest, web addresses only), and its page
+/// in the store it came from - recorded when it was fetched from there, or
+/// the store its manifest updates from, for an extension whose identifier
+/// its signature proves.
+pub fn pages_of(
+    id: &str,
+    source: &str,
+    verified: bool,
+    manifest: Option<&serde_json::Value>,
+) -> (Option<String>, Option<String>) {
+    let homepage = manifest
+        .and_then(|manifest| manifest.get("homepage_url"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|url| url.len() <= 2048)
+        .and_then(|url| url::Url::parse(url).ok())
+        .filter(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
+        .map(|url| url.to_string());
+    let store = match source {
+        "chrome_web_store" => Some(Store::ChromeWebStore),
+        "edge_addons" => Some(Store::EdgeAddons),
+        _ if verified => manifest
+            .and_then(|manifest| manifest.get("update_url"))
+            .and_then(serde_json::Value::as_str)
+            .and_then(|url| url::Url::parse(url.trim()).ok())
+            .and_then(|url| match url.host_str() {
+                Some("clients2.google.com") => Some(Store::ChromeWebStore),
+                Some("edge.microsoft.com") => Some(Store::EdgeAddons),
+                _ => None,
+            }),
+        _ => None,
+    };
+    let store = store
+        .filter(|_| super::id::is_valid_id(id))
+        .map(|store| match store {
+            Store::ChromeWebStore => format!("https://chromewebstore.google.com/detail/{id}"),
+            Store::EdgeAddons => format!("https://microsoftedge.microsoft.com/addons/detail/{id}"),
+        });
+    (homepage, store)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_extension_s_pages_are_those_it_and_its_store_name() {
+        use super::pages_of;
+        use serde_json::json;
+        let id = "nngceckbapebfimnlniiiahkandclblb";
+        let manifest = json!({ "homepage_url": "https://bitwarden.com/" });
+        assert_eq!(
+            pages_of(id, "chrome_web_store", true, Some(&manifest)),
+            (
+                Some("https://bitwarden.com/".into()),
+                Some(format!("https://chromewebstore.google.com/detail/{id}"))
+            )
+        );
+        assert_eq!(
+            pages_of(id, "edge_addons", true, None).1,
+            Some(format!(
+                "https://microsoftedge.microsoft.com/addons/detail/{id}"
+            ))
+        );
+        let updates = json!({ "update_url": "https://clients2.google.com/service/update2/crx" });
+        assert!(pages_of(id, "", true, Some(&updates)).1.is_some());
+        assert_eq!(pages_of(id, "", false, Some(&updates)), (None, None));
+        assert_eq!(pages_of(id, "", true, None), (None, None));
+        for bad in [
+            "javascript:alert(1)",
+            "file:///C:/x",
+            "chrome://settings",
+            "not a url",
+        ] {
+            assert_eq!(
+                pages_of(id, "", true, Some(&json!({ "homepage_url": bad }))).0,
+                None,
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            pages_of("not-an-id", "chrome_web_store", true, None).1,
+            None
+        );
+    }
+
     use super::*;
 
     const ID: &str = "ddkjiahejlhfcafbddmgiahcphecmpfh";
