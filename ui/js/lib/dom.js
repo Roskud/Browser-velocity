@@ -137,8 +137,17 @@ export function favicon(dataUrl, label) {
   if (typeof dataUrl === "string" && dataUrl.startsWith("data:image/")) {
     return h("img.favicon", { src: dataUrl, alt: "", draggable: false });
   }
-  const letter = initial((label || "").replace(/^(https?:\/\/)?(www\.)?/, "")) || "•";
-  return h("span.favicon.letter", { text: letter });
+  const name = (label || "").replace(/^(https?:\/\/)?(www\.)?/, "");
+  const letter = initial(name) || "•";
+  // A colour of its own for each site, so letters are told apart.
+  return h("span.favicon.letter", { text: letter, style: { "--letter-hue": String(hueOf(name.split("/")[0] || letter)) } });
+}
+
+/** A hue (0-359) of its own for a name, the same each time. */
+export function hueOf(text) {
+  let hash = 0;
+  for (const char of String(text)) hash = (hash * 31 + char.codePointAt(0)) >>> 0;
+  return hash % 360;
 }
 
 /** The browser's logo (`ui/img/logo.png`), as decoration beside its name. */

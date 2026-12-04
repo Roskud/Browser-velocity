@@ -462,11 +462,16 @@ kbd {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  background: var(--bg-4);
-  color: var(--text-2);
+  background: hsl(var(--letter-hue, 250) 65% 55% / 0.22);
+  color: hsl(var(--letter-hue, 250) 80% 74%);
   font-size: 9px;
   font-weight: 700;
   text-transform: uppercase;
+}
+
+[data-theme="light"] .favicon.letter {
+  background: hsl(var(--letter-hue, 250) 70% 55% / 0.16);
+  color: hsl(var(--letter-hue, 250) 70% 36%);
 }
 
 /* ---- Motion -------------------------------------------------------------

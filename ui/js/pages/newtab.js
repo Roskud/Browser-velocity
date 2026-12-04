@@ -1,7 +1,7 @@
 // velocity://newtab - search box, manual shortcuts, and first-run onboarding.
 
 import { call, send, on } from "../lib/bridge.js";
-import { h, icon, mount, favicon, debounce, queryParam, brandLogo } from "../lib/dom.js";
+import { h, icon, mount, favicon, debounce, queryParam, brandLogo, hueOf } from "../lib/dom.js";
 import { t, has, lang } from "../lib/i18n.js";
 import { applyUi } from "../lib/appearance.js";
 import { initPage, openUrl, dialog, toggle, select, notice, showError, errorText, toast, withContextMenu } from "../lib/page.js";
@@ -136,13 +136,6 @@ function tick() {
 const WEB_URL = /^https?:\/\//i;
 let siteList = [];
 let dragged = null;
-
-/** A hue of its own for a site without an icon, so letters are told apart. */
-function hueOf(text) {
-  let hash = 0;
-  for (const char of text) hash = (hash * 31 + char.codePointAt(0)) >>> 0;
-  return hash % 360;
-}
 
 async function copyAddress(site) {
   try {
