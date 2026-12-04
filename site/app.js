@@ -71,7 +71,7 @@
     "b.theme.d": "Dark, light or as Windows. Six accents.",
     "b.theme.flip": "Switch theme",
     "b.tabs.t": "Tabs fall asleep",
-    "b.tabs.d": "A background tab falls asleep after 15 minutes and gives its memory back after two hours. What you typed is not lost.",
+    "b.tabs.d": "A background tab falls asleep after 10 minutes and gives its memory back after two hours, sooner when memory runs short. What you typed is not lost.",
     "b.tabs.group": "Tabs",
     "b.start.add": "Add a site",
     "b.ext.t": "Chrome and Edge extensions",
