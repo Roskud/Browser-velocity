@@ -10,7 +10,7 @@ import { t, tn, has, localize, lang } from "../lib/i18n.js";
 import { formatBytes, formatMs, relativeTime } from "../lib/format.js";
 import { applyUi } from "../lib/appearance.js";
 import { routeName, routeText } from "../lib/route.js";
-import { awaitingDecision, awaitingIn, stateLine } from "../lib/download-state.js";
+import { awaitingDecision, awaitingIn, fileBadge, stateLine } from "../lib/download-state.js";
 import { profileName, profileInitial } from "../lib/profile.js";
 
 /** `text` cut to `limit` characters, with an ellipsis when cut. */
@@ -1096,7 +1096,7 @@ const views = {
       const node = h(
         "div.dl-item",
         { class: item.state, dataset: { id: item.id } },
-        risky ? icon("alert", "risky") : icon("file"),
+        risky ? icon("alert", "risky") : fileBadge(item.path),
         h(
           "div.info",
           h("div.name", { text: name, title: item.path }),
@@ -1116,7 +1116,17 @@ const views = {
             : null
         ),
         running && awaitingDecision(item)
-          ? button("shield", t("dl.review"), () => send("downloads.review", { id: item.id }), "review")
+          ? button(
+              "shield",
+              t("dl.review"),
+              () => {
+                // The engine's own window, where the decision is made,
+                // takes this list's place: never the two over each other.
+                send("downloads.review", { id: item.id });
+                close();
+              },
+              "review"
+            )
           : null,
         running && !awaitingDecision(item) ? button("pause", t("dl.pause"), () => send("downloads.pause", { id: item.id })) : null,
         paused ? button("play", t("dl.resume"), () => send("downloads.resume", { id: item.id })) : null,

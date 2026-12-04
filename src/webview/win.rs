@@ -1098,9 +1098,49 @@ pub fn close_download_dialog(webview: &WebView) {
     }
 }
 
+thread_local! {
+    /// The browser asked for the engine's own downloads window (the user's
+    /// "Review"): the one time it opens, it stays. Opened by the engine of
+    /// itself, as a program it holds for a decision starts downloading, it
+    /// is closed at once - the browser's own downloads list is shown then,
+    /// and two lists of downloads over each other were the result.
+    static DIALOG_ASKED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Keeps the engine's own downloads window to the times the browser asks
+/// for it (see `DIALOG_ASKED`).
+fn keep_download_dialog_to_asked(webview: &ICoreWebView2) {
+    // SAFETY: registering an event handler on a live WebView.
+    unsafe {
+        let Ok(core) = webview.cast::<ICoreWebView2_9>() else {
+            return;
+        };
+        let mut token = 0i64;
+        let _ = core.add_IsDefaultDownloadDialogOpenChanged(
+            &IsDefaultDownloadDialogOpenChangedEventHandler::create(Box::new(|sender, _| {
+                let Some(sender) = sender else {
+                    return Ok(());
+                };
+                let Ok(core) = sender.cast::<ICoreWebView2_9>() else {
+                    return Ok(());
+                };
+                let open = com_bool(|v| core.IsDefaultDownloadDialogOpen(v));
+                if !open {
+                    DIALOG_ASKED.with(|asked| asked.set(false));
+                } else if !DIALOG_ASKED.with(Cell::get) {
+                    let _ = core.CloseDefaultDownloadDialog();
+                }
+                Ok(())
+            })),
+            &mut token,
+        );
+    }
+}
+
 /// Opens the engine's own downloads window over `webview` (see
 /// `DownloadAction::Review`). False if this engine has none.
 pub fn open_download_dialog(webview: &WebView) -> bool {
+    DIALOG_ASKED.with(|asked| asked.set(true));
     // SAFETY: a plain call on a live WebView.
     unsafe {
         webview
@@ -2105,6 +2145,7 @@ fn attach_downloads(
     pending: PendingSaves,
 ) -> WinResult<()> {
     let core4 = webview.webview().cast::<ICoreWebView2_4>()?;
+    keep_download_dialog_to_asked(&webview.webview());
     let tracker = Rc::new(DownloadTracker {
         sink: sink.clone(),
         operations,
