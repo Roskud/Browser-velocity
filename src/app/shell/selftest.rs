@@ -1406,6 +1406,24 @@ impl SelfTest {
 
 // ---------------------------------------------------------------- steps --
 
+/// The browser's main window of the run: the one holding the first tab, or
+/// else the first ordinary window. Once a step has opened another window (a
+/// private one, a tab moved out), which window a map gives first is not
+/// fixed.
+fn main_window_id(
+    windows: &std::collections::HashMap<
+        tao::window::WindowId,
+        crate::browser::window::BrowserWindow,
+    >,
+    first_tab: Option<TabId>,
+) -> Option<tao::window::WindowId> {
+    windows
+        .iter()
+        .find(|(_, win)| first_tab.is_some_and(|tab| win.strip.get(tab).is_some()))
+        .or_else(|| windows.iter().find(|(_, win)| !win.private && !win.closing))
+        .map(|(id, _)| *id)
+}
+
 fn step_chrome_ready(_test: &mut SelfTest, app: &mut App, _first: bool) -> Poll {
     match window(app) {
         Some(win) if win.chrome_ready() => {
@@ -1495,7 +1513,9 @@ fn step_navigate(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         return Poll::Fail("no tab".into());
     };
     let core = &mut app.core;
-    let Some(win) = app.windows.values_mut().next() else {
+    let Some(win) =
+        main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
+    else {
         return Poll::Fail("no window".into());
     };
     if first {
@@ -1575,7 +1595,9 @@ fn step_internal_denied(test: &mut SelfTest, app: &mut App, first: bool) -> Poll
         return Poll::Fail("no tab".into());
     };
     let core = &mut app.core;
-    let Some(win) = app.windows.values_mut().next() else {
+    let Some(win) =
+        main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
+    else {
         return Poll::Fail("no window".into());
     };
     if first {
@@ -1607,7 +1629,9 @@ fn step_back(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         return Poll::Fail("no tab".into());
     };
     let core = &mut app.core;
-    let Some(win) = app.windows.values_mut().next() else {
+    let Some(win) =
+        main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
+    else {
         return Poll::Fail("no window".into());
     };
     if first {
@@ -1636,7 +1660,9 @@ fn step_internal_guard(test: &mut SelfTest, app: &mut App, first: bool) -> Poll 
     let page = test.server.url("/page3");
     let newtab_platform = app.core.to_platform_url("velocity://newtab", false);
     let core = &mut app.core;
-    let Some(win) = app.windows.values_mut().next() else {
+    let Some(win) =
+        main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
+    else {
         return Poll::Fail("no window".into());
     };
     if first {
@@ -1788,7 +1814,9 @@ fn step_internal_guard(test: &mut SelfTest, app: &mut App, first: bool) -> Poll 
 
 fn step_tabs(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     let core = &mut app.core;
-    let Some(win) = app.windows.values_mut().next() else {
+    let Some(win) =
+        main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
+    else {
         return Poll::Fail("no window".into());
     };
     if first {
@@ -1841,7 +1869,9 @@ fn step_typed_input(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             .is_some_and(|tab| !tab.loading && tab.title == title && tab.state == TabState::Live)
     }
     let core = &mut app.core;
-    let Some(win) = app.windows.values_mut().next() else {
+    let Some(win) =
+        main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
+    else {
         return Poll::Fail("no window".into());
     };
     let (draft_url, plain_url) = (
@@ -1946,7 +1976,9 @@ fn step_typed_input(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
 /// so is switching between the two once they are loaded.
 fn step_prepared_view(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     let core = &mut app.core;
-    let Some(win) = app.windows.values_mut().next() else {
+    let Some(win) =
+        main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
+    else {
         return Poll::Fail("no window".into());
     };
     if first {
@@ -2078,7 +2110,9 @@ fn step_page_menu(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         return Poll::Fail("no tab".into());
     };
     let core = &mut app.core;
-    let Some(win) = app.windows.values_mut().next() else {
+    let Some(win) =
+        main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
+    else {
         return Poll::Fail("no window".into());
     };
     if first {
@@ -2291,7 +2325,9 @@ fn step_popups(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         return Poll::Fail("no tab".into());
     };
     let core = &mut app.core;
-    let Some(win) = app.windows.values_mut().next() else {
+    let Some(win) =
+        main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
+    else {
         return Poll::Fail("no window".into());
     };
     if first {
@@ -2406,7 +2442,9 @@ fn step_popups(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
 
 fn step_overlay(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     let core = &mut app.core;
-    let Some(win) = app.windows.values_mut().next() else {
+    let Some(win) =
+        main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
+    else {
         return Poll::Fail("no window".into());
     };
     if first {
@@ -2452,7 +2490,9 @@ fn step_overlay(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
 
 fn step_layout_feedback(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     let core = &mut app.core;
-    let Some(win) = app.windows.values_mut().next() else {
+    let Some(win) =
+        main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
+    else {
         return Poll::Fail("no window".into());
     };
     use crate::browser::layout::{BOOKMARKS_BAR_HEIGHT, CHROME_BASE_HEIGHT};
@@ -2538,7 +2578,9 @@ fn step_layout_feedback(test: &mut SelfTest, app: &mut App, first: bool) -> Poll
 /// the toolbar, and removing it empties the bar again.
 fn step_bookmark_bar(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     let core = &mut app.core;
-    let Some(win) = app.windows.values_mut().next() else {
+    let Some(win) =
+        main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
+    else {
         return Poll::Fail("no window".into());
     };
     let url = win
@@ -2644,7 +2686,9 @@ fn step_import(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         .join("User Data")
         .join("Default");
     let core = &mut app.core;
-    let Some(win) = app.windows.values_mut().next() else {
+    let Some(win) =
+        main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
+    else {
         return Poll::Fail("no window".into());
     };
     if first {
@@ -4431,7 +4475,9 @@ fn step_extension_windows(test: &mut SelfTest, app: &mut App, first: bool) -> Po
                 return Poll::Pending;
             }
             let core = &mut app.core;
-            if let Some(win) = app.windows.values_mut().next() {
+            if let Some(win) =
+                main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
+            {
                 win.navigate_display(core, tab, &web_page, true, false);
             }
             check.phase = 2;
@@ -4446,7 +4492,9 @@ fn step_extension_windows(test: &mut SelfTest, app: &mut App, first: bool) -> Po
                 .and_then(|answer| answer.as_str().map(str::to_string))
                 .and_then(|text| serde_json::from_str::<Value>(&text).ok());
             let Some(result) = result else {
-                let Some(win) = app.windows.values().next() else {
+                let Some(win) = main_window_id(&app.windows, test.first_tab)
+                    .and_then(|id| app.windows.get(&id))
+                else {
                     return Poll::Fail("no window".into());
                 };
                 let ready = win
@@ -5731,9 +5779,11 @@ fn step_extension(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     }
 }
 
-fn step_zoom(_test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+fn step_zoom(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     let core = &mut app.core;
-    let Some(win) = app.windows.values_mut().next() else {
+    let Some(win) =
+        main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
+    else {
         return Poll::Fail("no window".into());
     };
     // The zoom of a web page is kept for its site.
@@ -5778,7 +5828,9 @@ fn step_find(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         return Poll::Fail("no tab".into());
     };
     let core = &mut app.core;
-    let Some(win) = app.windows.values_mut().next() else {
+    let Some(win) =
+        main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
+    else {
         return Poll::Fail("no window".into());
     };
     if first {
@@ -5836,7 +5888,9 @@ fn step_translate(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         return Poll::Fail("no tab".into());
     };
     let core = &mut app.core;
-    let Some(win) = app.windows.values_mut().next() else {
+    let Some(win) =
+        main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
+    else {
         return Poll::Fail("no window".into());
     };
     if first {
@@ -5921,7 +5975,9 @@ fn step_theme(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         return Poll::Fail("no tab".into());
     };
     let core = &mut app.core;
-    let Some(win) = app.windows.values_mut().next() else {
+    let Some(win) =
+        main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
+    else {
         return Poll::Fail("no window".into());
     };
     if first {
@@ -5975,7 +6031,9 @@ fn step_theme(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
 /// loaded again - and comes back, in the other language.
 fn step_language(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     let core = &mut app.core;
-    let Some(win) = app.windows.values_mut().next() else {
+    let Some(win) =
+        main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
+    else {
         return Poll::Fail("no window".into());
     };
     if first {
@@ -6040,7 +6098,9 @@ fn step_site_errors(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         return Poll::Fail("no tab".into());
     };
     let core = &mut app.core;
-    let Some(win) = app.windows.values_mut().next() else {
+    let Some(win) =
+        main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
+    else {
         return Poll::Fail("no window".into());
     };
     if first {
@@ -6132,7 +6192,9 @@ fn step_download(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         return Poll::Fail("no tab".into());
     };
     let core = &mut app.core;
-    let Some(win) = app.windows.values_mut().next() else {
+    let Some(win) =
+        main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
+    else {
         return Poll::Fail("no window".into());
     };
     if first {
@@ -6200,7 +6262,9 @@ fn step_program_download(test: &mut SelfTest, app: &mut App, first: bool) -> Pol
         return Poll::Fail("no tab".into());
     };
     let core = &mut app.core;
-    let Some(win) = app.windows.values_mut().next() else {
+    let Some(win) =
+        main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
+    else {
         return Poll::Fail("no window".into());
     };
     if first {
@@ -6312,7 +6376,9 @@ fn step_surrogate(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         return Poll::Skip("request blocking is wired for WebView2 only".into());
     }
     let core = &mut app.core;
-    let Some(win) = app.windows.values_mut().next() else {
+    let Some(win) =
+        main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
+    else {
         return Poll::Fail("no window".into());
     };
     if first {
@@ -6353,7 +6419,9 @@ fn step_blocking(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     }
     let port = test.server.port;
     let core = &mut app.core;
-    let Some(win) = app.windows.values_mut().next() else {
+    let Some(win) =
+        main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
+    else {
         return Poll::Fail("no window".into());
     };
     if first {
@@ -6584,7 +6652,9 @@ fn step_tab_proxy(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         }
         app.core.proxy.set_data(data, &app.core.settings);
         let core = &mut app.core;
-        let Some(win) = app.windows.values_mut().next() else {
+        let Some(win) =
+            main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
+        else {
             return Poll::Fail("no window".into());
         };
         let tab = win.open_tab(
@@ -6607,7 +6677,9 @@ fn step_tab_proxy(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     let Some(fixture) = &test.proxy else {
         return Poll::Fail("no proxy fixture".into());
     };
-    let Some(win) = app.windows.values_mut().next() else {
+    let Some(win) =
+        main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
+    else {
         return Poll::Fail("no window".into());
     };
     let Some(tab) = win.strip.get(fixture.tab) else {
@@ -6703,7 +6775,9 @@ fn step_names_recorded(test: &mut SelfTest, app: &mut App, first: bool) -> Poll 
         return Poll::Fail("no proxy fixture".into());
     };
     let core = &mut app.core;
-    let Some(win) = app.windows.values_mut().next() else {
+    let Some(win) =
+        main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
+    else {
         return Poll::Fail("no window".into());
     };
     if first {
@@ -6804,7 +6878,9 @@ fn step_names_in_net_log(test: &mut SelfTest, app: &mut App, first: bool) -> Pol
     let record =
         crate::webview::net_log::file_for(&test.net_log_dir, &format!("proxy:{}", fixture.id));
     let core = &mut app.core;
-    let Some(win) = app.windows.values_mut().next() else {
+    let Some(win) =
+        main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
+    else {
         return Poll::Fail("no window".into());
     };
     if first {
@@ -7058,7 +7134,9 @@ fn step_webrtc_through_proxy(test: &mut SelfTest, app: &mut App, first: bool) ->
         return Poll::Fail("no proxy fixture".into());
     };
     let core = &mut app.core;
-    let Some(win) = app.windows.values_mut().next() else {
+    let Some(win) =
+        main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
+    else {
         return Poll::Fail("no window".into());
     };
     if first {
@@ -7414,7 +7492,9 @@ fn step_many_tabs(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     if first {
         let base = EngineSnapshot::of(app);
         let core = &mut app.core;
-        let Some(win) = app.windows.values_mut().next() else {
+        let Some(win) =
+            main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
+        else {
             return Poll::Fail("no window".into());
         };
         let started = Instant::now();
@@ -7447,7 +7527,9 @@ fn step_many_tabs(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     match many.phase {
         // Every tab has its page.
         0 => {
-            let Some(win) = app.windows.values().next() else {
+            let Some(win) =
+                main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get(&id))
+            else {
                 return Poll::Fail("no window".into());
             };
             let loaded = many
@@ -7472,7 +7554,9 @@ fn step_many_tabs(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         1 if settled => {
             many.loaded = EngineSnapshot::of(app);
             let core = &mut app.core;
-            let Some(win) = app.windows.values_mut().next() else {
+            let Some(win) = main_window_id(&app.windows, test.first_tab)
+                .and_then(|id| app.windows.get_mut(&id))
+            else {
                 return Poll::Fail("no window".into());
             };
             let counters = core.metrics.counters();
@@ -7495,7 +7579,9 @@ fn step_many_tabs(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                 counters.tabs_sleep_refused - many.answers_before.1,
             );
             let core = &mut app.core;
-            let Some(win) = app.windows.values_mut().next() else {
+            let Some(win) = main_window_id(&app.windows, test.first_tab)
+                .and_then(|id| app.windows.get_mut(&id))
+            else {
                 return Poll::Fail("no window".into());
             };
             for id in &many.tabs {
@@ -7509,7 +7595,9 @@ fn step_many_tabs(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         3 if settled => {
             many.unloaded = EngineSnapshot::of(app);
             let core = &mut app.core;
-            let Some(win) = app.windows.values_mut().next() else {
+            let Some(win) = main_window_id(&app.windows, test.first_tab)
+                .and_then(|id| app.windows.get_mut(&id))
+            else {
                 return Poll::Fail("no window".into());
             };
             many.restore_started = Some(Instant::now());
@@ -7519,7 +7607,9 @@ fn step_many_tabs(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         }
         4 => {
             let core = &mut app.core;
-            let Some(win) = app.windows.values_mut().next() else {
+            let Some(win) = main_window_id(&app.windows, test.first_tab)
+                .and_then(|id| app.windows.get_mut(&id))
+            else {
                 return Poll::Fail("no window".into());
             };
             let back = win.strip.get(many.tabs[0]).is_some_and(|tab| {
@@ -7747,7 +7837,9 @@ fn step_memory_short(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             return Poll::Skip("unloading tabs is turned off in the settings".into());
         }
         let core = &mut app.core;
-        let Some(win) = app.windows.values_mut().next() else {
+        let Some(win) =
+            main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
+        else {
             return Poll::Fail("no window".into());
         };
         let mut open = |path: &str| {
@@ -7798,14 +7890,18 @@ fn step_memory_short(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         app.core.memory_stand_in = None;
         app.next_memory_check = Instant::now() + super::MEMORY_CHECK_INTERVAL;
         let core = &mut app.core;
-        if let Some(win) = app.windows.values_mut().next() {
+        if let Some(win) =
+            main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
+        {
             win.close_tabs(core, test_tabs);
         }
     };
     match check.phase {
         // Every page is there; then they are made old and memory short.
         0 => {
-            let Some(win) = app.windows.values_mut().next() else {
+            let Some(win) = main_window_id(&app.windows, test.first_tab)
+                .and_then(|id| app.windows.get_mut(&id))
+            else {
                 return Poll::Fail("no window".into());
             };
             let loaded = tabs.iter().zip(TITLES).all(|(id, title)| {
@@ -7896,7 +7992,9 @@ fn step_memory_short(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                 return Poll::Pending;
             }
             // Asleep long enough, as far as the pass can tell.
-            if let Some(win) = app.windows.values_mut().next() {
+            if let Some(win) =
+                main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
+            {
                 for id in [check.draft, check.older, check.old] {
                     if let Some(tab) = win.strip.get_mut(id) {
                         tab.sleep_asked_ms -= lifecycle::PRESSURE_SLEEP_MS;
@@ -7949,7 +8047,9 @@ fn step_memory_short(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             test.memory_short = None;
             if let Some(id) = test.first_tab {
                 let core = &mut app.core;
-                if let Some(win) = app.windows.values_mut().next() {
+                if let Some(win) = main_window_id(&app.windows, test.first_tab)
+                    .and_then(|id| app.windows.get_mut(&id))
+                {
                     win.activate_tab(core, id);
                 }
             }
@@ -8041,7 +8141,9 @@ fn step_tab_proxy_down(test: &mut SelfTest, app: &mut App, first: bool) -> Poll 
         return Poll::Fail("no proxy fixture".into());
     };
     let core = &mut app.core;
-    let Some(win) = app.windows.values_mut().next() else {
+    let Some(win) =
+        main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
+    else {
         return Poll::Fail("no window".into());
     };
     if first {
@@ -8126,7 +8228,9 @@ fn step_route_pause(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         return Poll::Fail("no tab".into());
     };
     let core = &mut app.core;
-    let Some(win) = app.windows.values_mut().next() else {
+    let Some(win) =
+        main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
+    else {
         return Poll::Fail("no window".into());
     };
     if first {
