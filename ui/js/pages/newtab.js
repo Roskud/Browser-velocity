@@ -369,6 +369,207 @@ async function loadSites() {
 // Added, changed or deleted in another tab or window.
 on("newtab.changed", () => loadSites().catch(() => {}));
 
+// --------------------------------------------------------------- Widgets ----
+// Cards under the sites, none until the user adds one ("Widgets" in the
+// corner): the weather of a place the user names, and how busy the
+// computer is. Not in a private window.
+
+const WIDGETS = ["weather", "system"];
+const widgetsRow = h("div.nt-widgets", { attrs: { "aria-label": t("widgets.label") } });
+let widgetConfig = { widgets: [], city: "" };
+let systemTimer = 0;
+
+/** The look and words of a WMO weather code. */
+function weatherKind(code, day) {
+  if (code === 0) return [day ? "sun" : "moon", "clear"];
+  if (code <= 2) return [day ? "cloud-sun" : "cloud", "partly"];
+  if (code === 3) return ["cloud", "overcast"];
+  if (code === 45 || code === 48) return ["fog", "fog"];
+  if ((code >= 51 && code <= 67) || (code >= 80 && code <= 82)) return ["rain", "rain"];
+  if ((code >= 71 && code <= 77) || code === 85 || code === 86) return ["snow", "snow"];
+  if (code >= 95) return ["storm", "storm"];
+  return ["cloud", "overcast"];
+}
+
+const degrees = (value) => `${Math.round(value) < 0 ? "−" : ""}${Math.abs(Math.round(value))}°`;
+
+function weatherCard() {
+  const card = h("section.nt-widget.nt-weather", { attrs: { "data-widget": "weather", "aria-busy": "true" } });
+  const head = h("div.nt-widget-head", icon("sun"), h("span", { text: t("widgets.weather") }));
+  mount(card, head, h("div.nt-widget-body.muted", { text: t("widgets.loading") }));
+  const fail = (text, action) =>
+    mount(
+      card,
+      head,
+      h(
+        "div.nt-widget-body.muted",
+        h("span", { text }),
+        action ? h("button.btn.ghost.small", { type: "button", text: action[0], onclick: action[1] }) : null
+      )
+    );
+  if (!widgetConfig.city) {
+    fail(t("widgets.weather_no_city"), [t("widgets.weather_set_city"), () => openWidgetsDialog()]);
+    card.removeAttribute("aria-busy");
+    return card;
+  }
+  call("newtab.weather")
+    .then((weather) => {
+      const [glyph, kind] = weatherKind(weather.code, weather.is_day);
+      const details = [];
+      if (typeof weather.feels_like === "number") details.push(t("widgets.feels_like", { value: degrees(weather.feels_like) }));
+      if (typeof weather.wind === "number") details.push(t("widgets.wind", { value: Math.round(weather.wind) }));
+      mount(
+        card,
+        h("div.nt-widget-head", icon(glyph), h("span", { text: weather.place.name, title: weather.place.country || "" })),
+        h(
+          "div.nt-weather-now",
+          h("span.nt-weather-icon", icon(glyph)),
+          h("strong.nt-weather-temp", { text: degrees(weather.temperature) }),
+          h("span.nt-weather-kind", { text: t(`widgets.sky.${kind}`) })
+        ),
+        details.length ? h("div.nt-widget-foot", { text: details.join(" · ") }) : null
+      );
+    })
+    .catch((error) => {
+      const code = error && error.code;
+      if (code === "place_not_found") fail(t("widgets.weather_not_found", { city: widgetConfig.city }), [t("widgets.weather_set_city"), () => openWidgetsDialog()]);
+      else fail(t("widgets.weather_unreachable"), [t("widgets.retry"), () => renderWidgets()]);
+    })
+    .finally(() => card.removeAttribute("aria-busy"));
+  return card;
+}
+
+function meter(label, percent, text) {
+  const value = Math.max(0, Math.min(100, percent || 0));
+  return h(
+    "div.nt-meter",
+    { class: value >= 85 ? "high" : value >= 60 ? "mid" : "" },
+    h("div.nt-meter-row", h("span", { text: label }), h("strong", { text })),
+    h(
+      "div.nt-meter-bar",
+      { attrs: { role: "meter", "aria-valuemin": "0", "aria-valuemax": "100", "aria-valuenow": String(Math.round(value)), "aria-label": label } },
+      h("span", { style: { width: `${value}%` } })
+    )
+  );
+}
+
+function systemCard() {
+  const card = h("section.nt-widget.nt-system", { attrs: { "data-widget": "system" } });
+  const head = h("div.nt-widget-head", icon("cpu"), h("span", { text: t("widgets.system") }));
+  const body = h("div.nt-widget-body");
+  mount(card, head, body);
+  const gb = (mb) => (mb / 1024).toFixed(1);
+  const update = async () => {
+    let load;
+    try {
+      load = await call("newtab.system");
+    } catch (error) {
+      load = null;
+    }
+    if (!load) {
+      mount(body, h("span.muted", { text: t("widgets.system_unavailable") }));
+      return;
+    }
+    const cpu = typeof load.cpu_percent === "number" ? load.cpu_percent : null;
+    const total = load.memory_total_mb || 0;
+    const used = load.memory_used_mb || 0;
+    mount(
+      body,
+      meter(t("widgets.cpu"), cpu ?? 0, cpu === null ? "…" : `${Math.round(cpu)}%`),
+      total ? meter(t("widgets.memory"), (used / total) * 100, t("widgets.memory_value", { used: gb(used), total: gb(total) })) : null
+    );
+  };
+  update();
+  // Every two seconds while the page is looked at.
+  systemTimer = setInterval(() => {
+    if (document.visibilityState === "visible") update();
+  }, 2000);
+  return card;
+}
+
+function renderWidgets() {
+  clearInterval(systemTimer);
+  systemTimer = 0;
+  const cards = { weather: weatherCard, system: systemCard };
+  const shown = widgetConfig.widgets.filter((id) => cards[id]);
+  widgetsRow.classList.toggle("hidden", shown.length === 0);
+  mount(widgetsRow, shown.map((id) => cards[id]()));
+}
+
+async function loadWidgets() {
+  if (info.private) return;
+  const config = await call("newtab.widgets");
+  widgetConfig = {
+    widgets: Array.isArray(config && config.widgets) ? config.widgets : [],
+    city: (config && config.city) || "",
+  };
+  renderWidgets();
+}
+
+async function openWidgetsDialog() {
+  const chosen = new Set(widgetConfig.widgets);
+  const cityInput = h("input.input", {
+    type: "text",
+    maxLength: 100,
+    value: widgetConfig.city,
+    placeholder: t("widgets.city_placeholder"),
+    spellcheck: false,
+    attrs: { "data-field": "city" },
+  });
+  const rows = WIDGETS.map((id) =>
+    h(
+      "div.nt-widget-option",
+      { attrs: { "data-widget-option": id } },
+      h("span.nt-widget-option-icon", icon(id === "weather" ? "cloud-sun" : "cpu")),
+      h("span.nt-widget-option-text", h("strong", { text: t(`widgets.${id}`) }), h("span", { text: t(`widgets.${id}_about`) })),
+      toggle(chosen.has(id), (on) => {
+        if (on) chosen.add(id);
+        else chosen.delete(id);
+        cityField.hidden = !chosen.has("weather");
+      })
+    )
+  );
+  const cityField = h("label.field", h("span.field-label", { text: t("widgets.city") }), cityInput, h("div.hint", { text: t("widgets.city_hint") }));
+  cityField.hidden = !chosen.has("weather");
+  const saved = await dialog({
+    title: t("widgets.title"),
+    iconName: "settings",
+    build: () => h("div.form", rows, cityField),
+    buttons: [
+      { label: t("common.cancel"), kind: "ghost", value: false },
+      {
+        label: t("common.save"),
+        kind: "primary",
+        action: "save-widgets",
+        onclick: async () => {
+          // In the order they are offered.
+          const widgets = WIDGETS.filter((id) => chosen.has(id));
+          try {
+            await call("newtab.set_widgets", { widgets, city: cityInput.value.trim() });
+          } catch (error) {
+            showError(error);
+            return false;
+          }
+          return true;
+        },
+      },
+    ],
+  });
+  if (saved) await loadWidgets();
+}
+
+// Changed in another tab or window.
+on("newtab.widgets_changed", () => loadWidgets().catch(() => {}));
+
+const customize = info.private
+  ? null
+  : h(
+      "button.nt-customize",
+      { type: "button", title: t("widgets.title"), attrs: { "data-action": "widgets" }, onclick: () => openWidgetsDialog() },
+      icon("settings"),
+      h("span", { text: t("widgets.button") })
+    );
+
 // ------------------------------------------------------------ Onboarding ----
 
 function themePreviewBox(mode) {
@@ -721,12 +922,15 @@ mount(
           )
         : null
     ),
-    sites
-  )
+    sites,
+    widgetsRow
+  ),
+  customize
 );
 
 tick();
 loadSites().catch(() => {});
+loadWidgets().catch(() => {});
 if ((info.onboarding_completed === false && !info.private) || queryParam("onboarding") === "1") {
   launchOnboarding();
 } else {

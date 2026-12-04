@@ -225,6 +225,7 @@ const defaults = {
     { id: 2, title: "Docs.rs", url: "https://docs.rs/", host: "docs.rs", position: 2, favicon: null },
     { id: 3, title: "Пример", url: "https://пример.рф/", host: "пример.рф", position: 3, favicon: null },
   ],
+  "newtab.widgets": { widgets: [], city: "" },
   "newtab.add_site": { id: 4, title: "Example", url: "https://example.com/", host: "example.com", position: 4, favicon: null },
   "newtab.update_site": { updated: true },
   "newtab.delete_site": { deleted: true },

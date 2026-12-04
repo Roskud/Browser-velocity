@@ -29,6 +29,7 @@ pub mod translate;
 pub mod ui;
 pub mod update;
 pub mod webview;
+pub mod widgets;
 
 /// Version of the browser (from Cargo.toml).
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

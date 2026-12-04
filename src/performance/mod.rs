@@ -10,6 +10,7 @@
 
 #[cfg(shell)]
 pub mod commands;
+pub mod cpu;
 pub mod engine;
 pub mod gpu;
 pub mod memory;

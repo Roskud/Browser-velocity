@@ -631,3 +631,189 @@ html[data-theme="light"] .nt-site-icon.lettered .favicon.letter {
 :root[data-nt-clock="off"] .nt-clock {
   display: none;
 }
+
+/* ---- Widgets: cards under the sites, none until the user adds one ---- */
+.nt-widgets {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 14px;
+  width: 100%;
+  max-width: calc(2 * 300px + 14px);
+}
+.nt-widget {
+  flex: 1 1 260px;
+  max-width: 300px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px 18px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-l);
+  background: color-mix(in srgb, var(--bg-1) 78%, transparent);
+  backdrop-filter: blur(18px) saturate(1.2);
+  box-shadow: 0 8px 28px rgb(0 0 0 / 0.18);
+  animation: nt-widget-in var(--medium, 220ms) var(--ease, ease) both;
+}
+@keyframes nt-widget-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+}
+:root[data-animations="off"] .nt-widget {
+  animation: none;
+}
+.nt-widget-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+}
+.nt-widget-head .icon {
+  width: 15px;
+  height: 15px;
+  color: var(--accent);
+}
+.nt-widget-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.nt-widget-body.muted {
+  align-items: flex-start;
+  gap: 10px;
+  color: var(--text-3);
+  font-size: 13px;
+}
+.nt-widget-foot {
+  color: var(--text-3);
+  font-size: 12px;
+}
+.nt-weather-now {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  grid-template-rows: auto auto;
+  column-gap: 14px;
+  align-items: center;
+}
+.nt-weather-icon {
+  grid-row: span 2;
+  display: grid;
+  place-items: center;
+  width: 52px;
+  height: 52px;
+  border-radius: 16px;
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--accent);
+}
+.nt-weather-icon .icon {
+  width: 30px;
+  height: 30px;
+}
+.nt-weather-temp {
+  font-size: 30px;
+  font-weight: 650;
+  line-height: 1.1;
+  color: var(--text-1);
+  font-variant-numeric: tabular-nums;
+}
+.nt-weather-kind {
+  color: var(--text-2);
+  font-size: 13px;
+}
+.nt-meter {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.nt-meter-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--text-2);
+  font-size: 13px;
+}
+.nt-meter-row strong {
+  color: var(--text-1);
+  font-variant-numeric: tabular-nums;
+}
+.nt-meter-bar {
+  height: 6px;
+  border-radius: 3px;
+  background: var(--bg-3);
+  overflow: hidden;
+}
+.nt-meter-bar > span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+  transition: width 600ms var(--ease, ease);
+}
+.nt-meter.mid .nt-meter-bar > span {
+  background: var(--warn, #e0a030);
+}
+.nt-meter.high .nt-meter-bar > span {
+  background: var(--danger);
+}
+/* "Widgets", in the corner: where the page is customized. */
+.nt-customize {
+  position: fixed;
+  right: 18px;
+  bottom: 18px;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 14px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--bg-1) 80%, transparent);
+  backdrop-filter: blur(14px);
+  color: var(--text-2);
+  font-size: 13px;
+  opacity: 0.75;
+  transition: opacity var(--fast), color var(--fast), border-color var(--fast);
+}
+.nt-customize:hover,
+.nt-customize:focus-visible {
+  opacity: 1;
+  color: var(--text-1);
+  border-color: var(--accent);
+}
+.nt-customize .icon {
+  width: 15px;
+  height: 15px;
+}
+.nt-widget-option {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-m);
+}
+.nt-widget-option-icon {
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--accent);
+}
+.nt-widget-option-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 13px;
+}
+.nt-widget-option-text span {
+  color: var(--text-3);
+  font-size: 12px;
+}

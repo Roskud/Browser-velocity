@@ -314,6 +314,101 @@ pub fn handle(
         }))),
 
         // ---- history -----------------------------------------------------
+        // ---- new tab widgets ------------------------------------------------
+        "newtab.widgets" => Some(Ok(json!({
+            "widgets": core.settings.newtab_widgets,
+            "city": core.settings.newtab_weather_city,
+        }))),
+        "newtab.set_widgets" => {
+            #[derive(Deserialize)]
+            struct Widgets {
+                widgets: Vec<String>,
+                #[serde(default)]
+                city: Option<String>,
+            }
+            let asked: Widgets = match args(raw) {
+                Ok(v) => v,
+                Err(err) => return Some(Err(err)),
+            };
+            if let Err(err) = set_setting(win, core, "newtab_widgets", json!(asked.widgets)) {
+                return Some(Err(err));
+            }
+            if let Some(city) = asked.city {
+                if let Err(err) = set_setting(win, core, "newtab_weather_city", json!(city.trim()))
+                {
+                    return Some(Err(err));
+                }
+            }
+            win.broadcast_page_event("newtab.widgets_changed", &json!({}));
+            done()
+        }
+        "newtab.system" => Some(Ok(crate::widgets::system_load())),
+        "newtab.weather" => {
+            let city = core.settings.newtab_weather_city.clone();
+            if city.trim().is_empty() {
+                return Some(Err(CmdError::new("no_city", "no place was named")));
+            }
+            if let Some(weather) = crate::widgets::kept_weather(&city) {
+                return Some(to_value(weather));
+            }
+            let Some(address) = crate::widgets::geocode_url(&city, &core.language) else {
+                return Some(Err(CmdError::new("no_city", "no place was named")));
+            };
+            let events = core.events.clone();
+            // Both requests go by the route of the user's ordinary tabs.
+            core.proxy.download_in(
+                crate::tabs::DEFAULT_CONTEXT,
+                address,
+                "Velocity-Browser",
+                crate::widgets::WEATHER_MAX_ANSWER_BYTES,
+                crate::widgets::WEATHER_TIMEOUT,
+                move |found| {
+                    let place = match found {
+                        Ok(bytes) => match crate::widgets::parse_place(&bytes) {
+                            Some(place) => place,
+                            None => {
+                                return responder.send(Err(CmdError::new(
+                                    "place_not_found",
+                                    "no such place",
+                                )))
+                            }
+                        },
+                        Err(err) => {
+                            tracing::debug!(error = %err, "the weather's place could not be looked up");
+                            return responder.send(Err(CmdError::new("unreachable", "the weather service could not be reached")));
+                        }
+                    };
+                    let Some(forecast) = crate::widgets::forecast_url(&place) else {
+                        return responder.send(Err(CmdError::new("unreachable", "no forecast")));
+                    };
+                    let _ = events.send_event(UserEvent::Task(Box::new(move |app: &mut App| {
+                        app.core.proxy.download_in(
+                            crate::tabs::DEFAULT_CONTEXT,
+                            forecast,
+                            "Velocity-Browser",
+                            crate::widgets::WEATHER_MAX_ANSWER_BYTES,
+                            crate::widgets::WEATHER_TIMEOUT,
+                            move |answer| {
+                                let weather = answer
+                                    .ok()
+                                    .and_then(|bytes| crate::widgets::parse_weather(place, &bytes));
+                                match weather {
+                                    Some(weather) => {
+                                        crate::widgets::keep_weather(&city, &weather);
+                                        responder.send(to_value(weather));
+                                    }
+                                    None => responder.send(Err(CmdError::new(
+                                        "unreachable",
+                                        "the weather service could not be reached",
+                                    ))),
+                                }
+                            },
+                        );
+                    })));
+                },
+            );
+            None
+        }
         "newtab.sites" => {
             // Only what the user added by hand: never sites from the history.
             core.db_then(

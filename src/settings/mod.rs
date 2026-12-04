@@ -134,6 +134,10 @@ impl ClearOnExit {
     }
 }
 
+/// The widgets the new tab page offers: the weather of a place, and how
+/// busy the computer is (processor and memory).
+pub const NEWTAB_WIDGETS: &[&str] = &["weather", "system"];
+
 /// All persisted settings of one profile.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
@@ -201,6 +205,14 @@ pub struct Settings {
     /// The time and a greeting above the new tab page's search box.
     #[serde(default = "yes")]
     pub newtab_clock: bool,
+    /// The widgets the user put on the new tab page, in their order (see
+    /// [`NEWTAB_WIDGETS`]): none until the user adds one.
+    #[serde(default)]
+    pub newtab_widgets: Vec<String>,
+    /// The place whose weather the weather widget shows, as the user typed
+    /// it.
+    #[serde(default)]
+    pub newtab_weather_city: String,
 
     // ---- Tabs ------------------------------------------------------------
     /// Minutes of inactivity before a background tab is suspended (0 = never).
@@ -346,6 +358,8 @@ impl Default for Settings {
             menu_icons: true,
             newtab_background: NewTabBackground::Glow,
             newtab_clock: true,
+            newtab_widgets: Vec::new(),
+            newtab_weather_city: String::new(),
 
             // Background tabs suspend after ten minutes idle - WebView2's
             // TrySuspend trims their memory and resumes them instantly - and
@@ -551,6 +565,23 @@ impl Settings {
 
     /// Semantic validation beyond what the types enforce.
     pub fn validate(&self) -> Result<(), String> {
+        for (index, widget) in self.newtab_widgets.iter().enumerate() {
+            if !NEWTAB_WIDGETS.contains(&widget.as_str()) {
+                return Err(format!(
+                    "newtab_widgets: each must be one of {NEWTAB_WIDGETS:?}"
+                ));
+            }
+            if self.newtab_widgets[..index].contains(widget) {
+                return Err("newtab_widgets: a widget is there once".into());
+            }
+        }
+        if self.newtab_weather_city.chars().count() > 100
+            || self.newtab_weather_city.chars().any(char::is_control)
+        {
+            return Err(
+                "newtab_weather_city: at most 100 characters, no control characters".into(),
+            );
+        }
         if !ACCENTS.contains(&self.accent.as_str()) {
             return Err(format!("accent must be one of {ACCENTS:?}"));
         }
