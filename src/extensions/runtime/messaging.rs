@@ -89,6 +89,20 @@ impl Router {
         self.running.insert(endpoint);
     }
 
+    /// The parts of `extension` that run now (for its events).
+    pub fn running_of(&self, extension: &str) -> Vec<Endpoint> {
+        self.running
+            .iter()
+            .filter(|endpoint| endpoint.extension == extension)
+            .cloned()
+            .collect()
+    }
+
+    /// Is this part running?
+    pub fn is_running(&self, endpoint: &Endpoint) -> bool {
+        self.running.contains(endpoint)
+    }
+
     /// A part stopped (its page closed or went elsewhere): the ports it had
     /// close, and those are returned for `onDisconnect` on their other end;
     /// calls it was to answer no longer wait for it.
