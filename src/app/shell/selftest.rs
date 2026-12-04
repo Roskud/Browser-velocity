@@ -4636,10 +4636,11 @@ fn step_extension_windows(test: &mut SelfTest, app: &mut App, first: bool) -> Po
                     .values()
                     .find(|win| win.strip.get(tab).is_some());
                 format!(
-                    "the browser's window focused: {:?}; the page's tab the one shown: {:?}; focus given to the extension's windows {} time(s)",
+                    "the browser's window focused: {:?}; the page's tab the one shown: {:?}; focus given to the extension's windows {} time(s); the tries to give it back: {:?}",
                     holder.map(|win| win.window.is_focused()),
                     holder.map(|win| win.strip.active_id() == Some(tab)),
-                    app.extension_windows.focus_given
+                    app.extension_windows.focus_given,
+                    app.page_focus_trace
                 )
             };
             if focused && check.direct.is_none() {

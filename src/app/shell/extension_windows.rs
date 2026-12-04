@@ -51,12 +51,19 @@ const BRIDGE_PATIENCE: Duration = Duration::from_secs(20);
 /// which window is active. (Given it only at once, the page went without:
 /// the system then gave the focus to the window itself; given it a while
 /// later, it had it.)
-const PAGE_FOCUS_TRIES_MS: [std::time::Duration; 5] = [
+///
+/// The engine lets the closed window's page go some time after: going, it
+/// may take the focus with it, so the tries go on for a few seconds - and
+/// stop as soon as the user does something in the browser (see
+/// `App::on_user_event`).
+const PAGE_FOCUS_TRIES_MS: [std::time::Duration; 7] = [
     std::time::Duration::from_millis(0),
     std::time::Duration::from_millis(150),
     std::time::Duration::from_millis(400),
     std::time::Duration::from_millis(900),
     std::time::Duration::from_millis(1500),
+    std::time::Duration::from_millis(2500),
+    std::time::Duration::from_millis(3500),
 ];
 
 /// The bridges, the windows, and the windows asked for.
@@ -683,11 +690,20 @@ impl App {
         // another program.
         if let Some((id, started, step)) = self.page_focus_pending {
             if std::time::Instant::now() >= started + PAGE_FOCUS_TRIES_MS[step] {
-                if super::platform::foreground_is_ours() {
+                let ours = super::platform::foreground_is_ours();
+                if ours {
                     if let Some(win) = self.windows.get(&id) {
                         win.window.set_focus();
                         win.focus_content();
                     }
+                }
+                // What each try found (the self-test's report).
+                if self.page_focus_trace.len() < 32 {
+                    self.page_focus_trace.push(format!(
+                        "{}ms:{}",
+                        started.elapsed().as_millis(),
+                        if ours { "given" } else { "not ours" }
+                    ));
                 }
                 self.page_focus_pending =
                     (step + 1 < PAGE_FOCUS_TRIES_MS.len()).then_some((id, started, step + 1));

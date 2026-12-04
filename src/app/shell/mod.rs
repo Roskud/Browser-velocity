@@ -164,6 +164,9 @@ pub struct App {
     /// its page is given the focus again while the system settles which
     /// window is active (`refocus_after_extension_window`).
     pub(crate) page_focus_pending: Option<(WindowId, std::time::Instant, usize)>,
+    /// What the tries to give the page the focus back found (the
+    /// self-test's report).
+    pub(crate) page_focus_trace: Vec<String>,
 }
 
 impl App {
@@ -194,6 +197,7 @@ impl App {
             extension_windows: extension_windows::ExtensionWindows::default(),
             jump_list_language: None,
             page_focus_pending: None,
+            page_focus_trace: Vec::new(),
         }
     }
 
@@ -633,6 +637,20 @@ impl App {
                     ViewEvent::Ipc { .. } | ViewEvent::Focused { .. } | ViewEvent::Command(_)
                 ) {
                     self.touch_focus(window);
+                }
+                // The user clicked somewhere, used a shortcut or the toolbar:
+                // the page is not given the focus back over that.
+                let user_acted = matches!(
+                    event,
+                    ViewEvent::Focused { by_browser: false } | ViewEvent::Command(_)
+                ) || (matches!(event, ViewEvent::Ipc { .. })
+                    && self
+                        .windows
+                        .get(&window)
+                        .is_some_and(|win| win.chrome_view().id == view));
+                if user_acted && self.page_focus_pending.is_some() {
+                    self.page_focus_pending = None;
+                    self.page_focus_trace.push("stopped: the user acted".into());
                 }
                 if let ViewEvent::ProcessFailed { kind } = &event {
                     if kind == "browser" {
