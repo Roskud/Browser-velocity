@@ -4283,6 +4283,8 @@ struct WindowsCheck {
     opened_before: u64,
     detail: String,
     since: Option<Instant>,
+    /// The page's last answer about its focus, for the failure's detail.
+    last_answer: Option<String>,
 }
 
 /// An extension that opens a window of its own - the way a password manager
@@ -4553,17 +4555,37 @@ fn step_extension_windows(test: &mut SelfTest, app: &mut App, first: bool) -> Po
         // own once its window is closed.
         4 => {
             let answer = check.answer.lock().ok().and_then(|mut slot| slot.take());
+            if answer.is_some() {
+                check.last_answer = answer.clone();
+            }
             let focused = answer.as_deref().map(str::trim) == Some("true");
-            if !focused {
-                if check
-                    .since
-                    .is_some_and(|since| since.elapsed() > Duration::from_secs(5))
-                {
+            let waited = check
+                .since
+                .is_some_and(|since| since.elapsed() > Duration::from_secs(5));
+            if focused {
+                check
+                    .detail
+                    .push_str("; the page in the tab had the focus back");
+            } else if waited {
+                let browser_focused = app
+                    .windows
+                    .values()
+                    .find(|win| win.strip.get(tab).is_some())
+                    .map(|win| win.window.is_focused());
+                let given = app.extension_windows.focus_given;
+                // Without a user at the desktop the system may give no window
+                // of the browser's the focus: then there was none to hand
+                // back, and that is said, not passed over.
+                if given != 0 || browser_focused == Some(true) {
                     return Poll::Fail(format!(
-                        "{}; but the page in the tab did not get the focus back once the extension's window closed ({answer:?})",
-                        check.detail
+                        "{}; but the page in the tab did not get the focus back once the extension's window closed (the page's last answer {:?}; the browser's window focused: {browser_focused:?}; focus given to the extension's windows {given} time(s))",
+                        check.detail, check.last_answer
                     ));
                 }
+                check.detail.push_str(
+                    "; whether the page gets the focus back could not be seen here: the system gave neither the browser's window nor the extension's any focus in this run",
+                );
+            } else {
                 if check
                     .asked
                     .is_none_or(|asked| asked.elapsed() >= Duration::from_millis(300))
@@ -4580,9 +4602,6 @@ fn step_extension_windows(test: &mut SelfTest, app: &mut App, first: bool) -> Po
                 }
                 return Poll::Pending;
             }
-            check
-                .detail
-                .push_str("; the page in the tab had the focus back");
             // Removed, the bridge goes.
             check.phase = 3;
             let slot = check.report.clone();

@@ -62,6 +62,9 @@ pub struct ExtensionWindows {
     /// Windows opened and calls answered since the start (the self-test).
     pub opened: u64,
     pub calls: u64,
+    /// Times the system gave one of its windows the focus (the self-test:
+    /// a desktop with nobody at it may give none).
+    pub focus_given: u64,
     /// A window that had the focus closed: the page it was opened over gets
     /// the focus back (`App::refocus_after_extension_window`).
     refocus: bool,
@@ -79,6 +82,7 @@ impl Default for ExtensionWindows {
             next_tab: rules::FIRST_TAB_ID,
             opened: 0,
             calls: 0,
+            focus_given: 0,
             refocus: false,
         }
     }
@@ -1100,6 +1104,7 @@ impl App {
         if let WindowEvent::Focused(focused) = event {
             if let Some(own) = windows.windows.iter_mut().find(|own| own.window.id() == id) {
                 own.focused = focused;
+                windows.focus_given += u64::from(focused);
             }
         }
         let Some(own) = windows.windows.iter().find(|own| own.window.id() == id) else {
