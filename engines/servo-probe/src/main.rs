@@ -266,12 +266,11 @@ fn main() {
     let loaded_at = Instant::now();
     let loaded = spin_until(&servo, &|| delegate.complete.get(), Duration::from_secs(90));
     let lines = asked_so_far();
-    // The page's own request: plain HTTP for `/` of the `.invalid` site,
-    // through the tunnel or straight to the proxy.
-    let page_request = lines.iter().any(|line| {
-        let line = line.strip_prefix("tunnel: ").unwrap_or(line);
-        line == "GET / HTTP/1.1" || line == "GET http://probe.velocity.invalid/ HTTP/1.1"
-    });
+    // The page's own request: a tunnel to the site's own port (80 for
+    // `http:`), and plain HTTP for `/` through it.
+    let page_request = lines.first().map(String::as_str)
+        == Some("CONNECT probe.velocity.invalid:80 HTTP/1.1")
+        && lines.iter().any(|line| line == "tunnel: GET / HTTP/1.1");
     report.check(
         "page_loads_through_the_proxy",
         loaded && page_request,

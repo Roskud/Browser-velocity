@@ -22,5 +22,13 @@ rustls = { version = "0.23", default-features = false, features = ["logging", "s
 [target.'cfg(windows)'.dependencies]
 servo = { version = "=0.8.0", features = ["no-wgl"] }
 
+# The engine as Velocity builds it: Servo's network layer with Velocity's
+# changes (engines/patches/servo-net) and one SQLite for the whole program
+# (engines/patches/SQLITE.md).
+[patch.crates-io]
+servo-net = { path = "../patches/servo-net" }
+servo-storage = { path = "../patches/servo-storage" }
+sea-query-rusqlite = { path = "../patches/sea-query-rusqlite" }
+
 # Not a member of the browser's workspace.
 [workspace]

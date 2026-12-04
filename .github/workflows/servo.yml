@@ -69,9 +69,11 @@ jobs:
         shell: bash
         run: |
           # Servo's `no-wgl` builds ANGLE as two DLLs; surfman loads
-          # libEGL.dll at run time, from the program's folder.
+          # libEGL.dll at run time, from the program's folder. The build
+          # script's folder is build/mozangle-<hash>/out in older Cargo,
+          # build/mozangle/<hash>/out in newer.
           for dll in libEGL.dll libGLESv2.dll; do
-            found=$(find target/release/build -path '*mozangle-*/out/*' -name "$dll" | head -n 1)
+            found=$(find target/release/build -path '*mozangle*/out/*' -name "$dll" | head -n 1)
             test -n "$found" || { echo "$dll was not built"; exit 1; }
             cp "$found" target/release/
             ls -la "target/release/$dll"
