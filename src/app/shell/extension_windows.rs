@@ -46,6 +46,19 @@ const MAX_WINDOWS: usize = 8;
 /// opened is reported in the log (once).
 const BRIDGE_PATIENCE: Duration = Duration::from_secs(20);
 
+/// When, after an extension's window closed, the page of the browser's
+/// window is given the focus: at once, and again while the system settles
+/// which window is active. (Given it only at once, the page went without:
+/// the system then gave the focus to the window itself; given it a while
+/// later, it had it.)
+const PAGE_FOCUS_TRIES_MS: [std::time::Duration; 5] = [
+    std::time::Duration::from_millis(0),
+    std::time::Duration::from_millis(150),
+    std::time::Duration::from_millis(400),
+    std::time::Duration::from_millis(900),
+    std::time::Duration::from_millis(1500),
+];
+
 /// The bridges, the windows, and the windows asked for.
 pub struct ExtensionWindows {
     /// The unseen window the bridge pages live in.
@@ -628,24 +641,29 @@ impl App {
     /// hands a passkey request on to the system's own (Windows Hello, a
     /// security key) once its window, offering it, is closed: without it
     /// the request waited minutes and then failed.
+    /// When the page is to be given the focus again next.
+    pub(crate) fn page_focus_due(&self) -> Option<std::time::Instant> {
+        self.page_focus_pending
+            .map(|(_, started, step)| started + PAGE_FOCUS_TRIES_MS[step])
+    }
+
     pub(crate) fn refocus_after_extension_window(&mut self) {
-        // The window may have been made active before it was asked to be
-        // (no news of it then follows): while it is active, its page is
-        // given the focus again on the next few turns, past the system's
-        // own handling of the activation.
-        if let Some((id, until, tries)) = self.page_focus_pending {
-            let now = std::time::Instant::now();
-            let active = self.windows.get(&id).filter(|win| win.window.is_focused());
-            self.page_focus_pending = match active {
-                _ if now >= until || tries == 0 => None,
-                Some(win) => {
-                    if let Some(view) = win.active_view() {
-                        view.focus();
+        // The system settles which window is active after the extension's
+        // has gone, and may give the focus to the window itself after the
+        // page was given it: it is given again a few times over the next
+        // moment - only while the user is in the browser, never taken from
+        // another program.
+        if let Some((id, started, step)) = self.page_focus_pending {
+            if std::time::Instant::now() >= started + PAGE_FOCUS_TRIES_MS[step] {
+                if super::platform::foreground_is_ours() {
+                    if let Some(win) = self.windows.get(&id) {
+                        win.window.set_focus();
+                        win.focus_content();
                     }
-                    (tries > 1).then_some((id, until, tries - 1))
                 }
-                None => Some((id, until, tries)),
-            };
+                self.page_focus_pending =
+                    (step + 1 < PAGE_FOCUS_TRIES_MS.len()).then_some((id, started, step + 1));
+            }
         }
         if !self.extension_windows.take_refocus() {
             return;
@@ -669,11 +687,7 @@ impl App {
         // The system makes the window active after this, and gives the
         // focus to the window itself then: the page takes it again when
         // that is told (`App::on_window_event`).
-        self.page_focus_pending = Some((
-            id,
-            std::time::Instant::now() + std::time::Duration::from_secs(2),
-            3,
-        ));
+        self.page_focus_pending = Some((id, std::time::Instant::now(), 1));
         self.touch_focus(id);
     }
 

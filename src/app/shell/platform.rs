@@ -912,6 +912,29 @@ pub fn session_facts() -> serde_json::Value {
     }
 }
 
+/// Whether the window the user is in (the system's foreground window)
+/// belongs to this browser: focus is given back within the browser only,
+/// never taken from another program.
+#[cfg(windows)]
+pub fn foreground_is_ours() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    // SAFETY: plain queries; the process id is written to a local.
+    unsafe {
+        let window = GetForegroundWindow();
+        if window.0.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(window, Some(&mut pid));
+        pid == std::process::id()
+    }
+}
+
+#[cfg(not(windows))]
+pub fn foreground_is_ours() -> bool {
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

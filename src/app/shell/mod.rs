@@ -160,9 +160,10 @@ pub struct App {
     /// The language the taskbar's tasks were last written in.
     jump_list_language: Option<String>,
     /// The browser's window given the focus back from an extension's
-    /// window, until when: its page takes the focus once the system has
-    /// made the window active (`refocus_after_extension_window`).
-    pub(crate) page_focus_pending: Option<(WindowId, std::time::Instant, u8)>,
+    /// window, when, and which of the tries (`PAGE_FOCUS_TRIES_MS`) is next:
+    /// its page is given the focus again while the system settles which
+    /// window is active (`refocus_after_extension_window`).
+    pub(crate) page_focus_pending: Option<(WindowId, std::time::Instant, usize)>,
 }
 
 impl App {
@@ -522,11 +523,10 @@ impl App {
                 // Made active again after an extension's window closed: the
                 // system gives the focus to the window itself, so the page
                 // is given it now, as before that window opened.
-                if let Some((pending, until, _)) = self.page_focus_pending.take() {
-                    if pending == id && std::time::Instant::now() < until {
-                        if let Some(view) = self.windows.get(&id).and_then(|win| win.active_view())
-                        {
-                            view.focus();
+                if let Some((pending, _, _)) = self.page_focus_pending {
+                    if pending == id {
+                        if let Some(win) = self.windows.get(&id) {
+                            win.focus_content();
                         }
                     }
                 }
@@ -2135,6 +2135,7 @@ impl App {
             self.hide_due,
             self.redraw_due,
             self.focus_due,
+            self.page_focus_due(),
             self.core.next_deadline(),
             test_due,
         ]
