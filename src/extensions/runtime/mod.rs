@@ -9,5 +9,6 @@
 //! The browser on WebView2 does not use it.
 
 pub mod content_scripts;
+pub mod messaging;
 pub mod patterns;
 pub mod storage;
