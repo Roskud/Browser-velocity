@@ -2148,7 +2148,18 @@ fn step_page_menu(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         (win.overlay_kind() == Some("page_menu"))
             .then(|| win.page_menu())
             .flatten()
-            .map(|menu| (menu.actions.len(), menu.rows.len()))
+            .map(|menu| {
+                // The browser's entries for a link (the page's screenshot,
+                // offered on the page itself, is not one).
+                let links = menu
+                    .actions
+                    .iter()
+                    .filter(|action| {
+                        **action != crate::browser::context_menu::ContextAction::CapturePage
+                    })
+                    .count();
+                (links, menu.rows.len())
+            })
     };
     let labels = |win: &BrowserWindow| -> Vec<String> {
         win.page_menu()
@@ -2215,6 +2226,16 @@ fn step_page_menu(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             if own != 0 {
                 return Poll::Fail(format!(
                     "the menu of an empty spot offers {own} link entries: {:?}",
+                    labels(win)
+                ));
+            }
+            let screenshot = win.page_menu().is_some_and(|menu| {
+                menu.actions
+                    .contains(&crate::browser::context_menu::ContextAction::CapturePage)
+            });
+            if !screenshot {
+                return Poll::Fail(format!(
+                    "the menu of a web page does not offer its screenshot: {:?}",
                     labels(win)
                 ));
             }
@@ -2304,7 +2325,7 @@ fn step_page_menu(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                 ),
             };
             Poll::Pass(format!(
-                "a right click opened the browser's own menu: on the page, {rows} rows of the engine's, and its refresh reloaded the page; on a link, {own} entries of the browser's first, and \"open link in new tab\" opened it in a background tab{repeated}"
+                "a right click opened the browser's own menu: on the page, {rows} rows (the engine's, and the page's screenshot), and its refresh reloaded the page; on a link, {own} entries of the browser's first, and \"open link in new tab\" opened it in a background tab{repeated}"
             ))
         }
     }

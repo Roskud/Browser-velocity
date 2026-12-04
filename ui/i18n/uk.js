@@ -144,6 +144,7 @@ export default {
   "page_menu.private_window": "Відкрити посилання в приватному вікні",
   "page_menu.through_proxy": "Відкрити посилання через проксі",
   "page_menu.image_new_tab": "Відкрити зображення в новій вкладці",
+  "page_menu.capture_page": "Знімок сторінки",
   "page_menu.search": "Шукати в {engine}: «{text}»",
   "zoom.reset": "Скинути",
   "tab.reload": "Оновити",

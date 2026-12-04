@@ -680,6 +680,7 @@ impl Core {
                 .collect(),
             private_window: true,
             new_window: true,
+            web_page: false,
         }
     }
 

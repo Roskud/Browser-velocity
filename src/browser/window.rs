@@ -2381,6 +2381,7 @@ impl BrowserWindow {
                 let at = opener.map(InsertAt::AfterOpener).unwrap_or(InsertAt::End);
                 self.open_tab(core, &url, at, false, opener, &format!("proxy:{proxy}"));
             }
+            ContextAction::CapturePage => self.capture_page(core),
             ContextAction::Search(query) => {
                 let url = core.search_engine().search_url(&query);
                 let at = opener.map(InsertAt::AfterOpener).unwrap_or(InsertAt::End);

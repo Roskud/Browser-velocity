@@ -629,6 +629,9 @@ impl BrowserWindow {
                     .is_some_and(|tab| tab.proxy_id().is_none());
                 config.private_window = unbound;
                 config.new_window = unbound;
+                config.web_page = self.strip.get(id).is_some_and(|tab| {
+                    tab.url.starts_with("http://") || tab.url.starts_with("https://")
+                });
                 let menu = super::context_menu::build(&target, &config, &items);
                 tracing::debug!(
                     request,

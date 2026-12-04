@@ -27,6 +27,8 @@ pub enum ContextAction {
     CopyText(String),
     /// Search the web for this text with the configured engine.
     Search(String),
+    /// A screenshot of the page as it is shown (Ctrl+Shift+S).
+    CapturePage,
 }
 
 /// What was right-clicked, as the engine reports it.
@@ -57,6 +59,9 @@ pub struct MenuConfig {
     /// to a proxy either, for the same reason: a new window starts on the
     /// default route. (From a private window it opens a private one.)
     pub new_window: bool,
+    /// Whether the page is a web page (not one of the browser's own):
+    /// only then is its screenshot offered.
+    pub web_page: bool,
 }
 
 /// One entry to add to the menu. An entry with children is a submenu.
@@ -122,6 +127,7 @@ mod label_key {
     pub const COPY_LINK_TEXT: &str = "page_menu.copy_link_text";
     pub const IMAGE_NEW_TAB: &str = "page_menu.image_new_tab";
     pub const SEARCH: &str = "page_menu.search";
+    pub const CAPTURE_PAGE: &str = "page_menu.capture_page";
 }
 
 fn entry(label: impl Into<String>, action: ContextAction) -> MenuEntry {
@@ -346,6 +352,7 @@ fn action_icon(action: &ContextAction) -> &'static str {
         ContextAction::OpenThroughProxy { .. } => "proxy",
         ContextAction::CopyText(_) => "copy",
         ContextAction::Search(_) => "search",
+        ContextAction::CapturePage => "monitor",
     }
 }
 
@@ -438,6 +445,23 @@ pub fn build(target: &ContextTarget, config: &MenuConfig, engine: &[ContextMenuI
             }
             // Submenus and hidden entries are left out.
             _ => {}
+        }
+    }
+    // The page itself (not a link, an image or a selection): its
+    // screenshot, last, as other browsers have it.
+    let on_page = target.link_url.is_none() && !target.is_image && target.selection.is_none();
+    if on_page && config.web_page {
+        if !menu.rows.is_empty() {
+            menu.rows.push(MenuRow::separator());
+        }
+        add_action(
+            &mut menu,
+            label_key::CAPTURE_PAGE.into(),
+            None,
+            ContextAction::CapturePage,
+        );
+        if let Some(row) = menu.rows.last_mut() {
+            row.hint = "Ctrl+Shift+S".into();
         }
     }
     menu
@@ -572,7 +596,34 @@ mod tests {
             proxies: vec![(7, "Frankfurt 1".into()), (8, "Amsterdam".into())],
             private_window: true,
             new_window: true,
+            web_page: false,
         }
+    }
+
+    #[test]
+    fn a_web_page_offers_its_screenshot_last_and_only_the_page_itself() {
+        let page = ContextTarget::default();
+        let web = MenuConfig {
+            web_page: true,
+            ..config()
+        };
+        let menu = build(&page, &web, &[]);
+        assert_eq!(
+            menu.rows.last().map(|row| row.label.as_str()),
+            Some(label_key::CAPTURE_PAGE)
+        );
+        assert_eq!(menu.actions.last(), Some(&ContextAction::CapturePage));
+        // Not over a link, nor on one of the browser's own pages.
+        let link = ContextTarget {
+            link_url: Some("https://example.com/".into()),
+            ..ContextTarget::default()
+        };
+        assert!(!build(&link, &web, &[])
+            .actions
+            .contains(&ContextAction::CapturePage));
+        assert!(!build(&page, &config(), &[])
+            .actions
+            .contains(&ContextAction::CapturePage));
     }
 
     #[test]

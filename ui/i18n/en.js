@@ -146,6 +146,7 @@ export default {
   "page_menu.private_window": "Open link in private window",
   "page_menu.through_proxy": "Open link through proxy",
   "page_menu.image_new_tab": "Open image in new tab",
+  "page_menu.capture_page": "Screenshot of the page",
   "page_menu.search": "Search {engine} for “{text}”",
   "zoom.reset": "Reset",
   "tab.reload": "Reload",
