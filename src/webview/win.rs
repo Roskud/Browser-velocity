@@ -1972,6 +1972,21 @@ impl DownloadTracker {
             mime,
             total_bytes: total,
         }));
+        // What arrived before the engine asked about the download (a small
+        // file can arrive whole with its answer) is told now: no change of
+        // the bytes received may follow to tell it, and a program the engine
+        // holds for a decision would stay "starting" with every byte there.
+        let mut received = 0i64;
+        let _ = operation.BytesReceived(&mut received);
+        if received > 0 {
+            self.sink.send(ViewEvent::Download(DownloadEvent::Progress {
+                key,
+                received_bytes: received,
+                total_bytes: total,
+                paused: false,
+                interrupted: None,
+            }));
+        }
 
         let mut inner_token = 0i64;
         let progress_sink = self.sink.clone();
