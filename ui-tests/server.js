@@ -21,12 +21,26 @@ const types = {
   ".png": "image/png",
 };
 
+// What the browser's protocol handler serves (src/ui/protocol.rs): the
+// shared directories, and the documents. Anything else is "not found" there,
+// and so here - a file the real browser would not serve must not seem to
+// load in the tests.
+const SHARED_DIRS = ["css/", "js/", "i18n/", "icons/", "img/"];
+const DOCUMENTS = ["chrome.html", "overlay.html"];
+function served(relative) {
+  return (
+    SHARED_DIRS.some((dir) => relative.startsWith(dir)) ||
+    DOCUMENTS.includes(relative) ||
+    (relative.startsWith("pages/") && relative.endsWith(".html"))
+  );
+}
+
 function start(port) {
   const server = http.createServer((request, response) => {
     const url = new URL(request.url, "http://localhost");
     const relative = decodeURIComponent(url.pathname).replace(/^\/+/, "");
     const file = path.join(root, relative);
-    if (!file.startsWith(root + path.sep) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) {
+    if (!served(relative) || !file.startsWith(root + path.sep) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) {
       response.writeHead(404, { "Content-Type": "text/plain" });
       response.end("not found");
       return;

@@ -31,8 +31,10 @@ pub struct AssetResponse {
     pub body: Cow<'static, [u8]>,
 }
 
-/// Directories with code and styling shared by both bundles.
-const SHARED_DIRS: &[&str] = &["css/", "js/", "i18n/", "icons/"];
+/// Directories with code, styling and images shared by both bundles. Every
+/// directory of `ui/` a document loads from must be here: anything else is
+/// answered "not found" (the browser's logo, under `img/`, once was).
+const SHARED_DIRS: &[&str] = &["css/", "js/", "i18n/", "icons/", "img/"];
 /// Top-level documents of the UI bundle.
 const UI_DOCUMENTS: &[&str] = &["chrome.html", "overlay.html"];
 
@@ -162,6 +164,27 @@ mod tests {
             .iter()
             .find(|(n, _)| n.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.as_str())
+    }
+
+    #[test]
+    fn every_file_of_the_ui_is_served_to_the_documents_that_load_it() {
+        // What a document loads by its path - a script, a style, the logo -
+        // has to be served in both bundles; only documents are kept apart.
+        for path in assets::paths() {
+            if path.ends_with(".html") || path.ends_with(".txt") {
+                continue;
+            }
+            for bundle in [Bundle::Ui, Bundle::Internal] {
+                let uri = format!("{}://localhost/{path}", bundle.protocol());
+                assert_eq!(get(bundle, &uri).status, 200, "{path} in {bundle:?}");
+            }
+        }
+        let logo = get(
+            Bundle::Internal,
+            &format!("{}://localhost/img/logo.png", Bundle::Internal.protocol()),
+        );
+        assert_eq!(logo.content_type, "image/png");
+        assert!(logo.body.starts_with(b"\x89PNG"));
     }
 
     #[test]

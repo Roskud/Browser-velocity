@@ -201,3 +201,22 @@ test("the new tab shows the time and a greeting, and hides them when asked", asy
   await expect(page.locator(".nt-clock")).toBeHidden();
   await expect(page.locator(".nt-logo")).toBeVisible();
 });
+
+// Every image of the browser's own documents loads - the logo in the first
+// run's setup, on the new tab page, in About and the side menus - from the
+// same paths the browser serves (ui-tests/server.js keeps to them).
+test("every image of the browser's documents loads", async ({ page }) => {
+  const broken = [];
+  for (const document of ["pages/newtab.html?onboarding=1", "pages/settings.html", "pages/about.html", "pages/extensions.html", "pages/proxy.html", "pages/downloads.html"]) {
+    await installMockHost(page, { "onboarding.state": { completed: false } });
+    await page.goto("/" + document);
+    await page.waitForLoadState("networkidle");
+    const images = await page.$$eval("img", (nodes) => nodes.map((node) => ({ src: node.getAttribute("src"), ok: node.complete && node.naturalWidth > 0 })));
+    for (const image of images) if (!image.ok) broken.push(`${document}: ${image.src}`);
+    if (document.includes("onboarding")) {
+      await expect(page.locator(".ob-brand img.brand-logo")).toHaveCount(1);
+      expect(await page.locator(".ob-brand img.brand-logo").evaluate((node) => node.naturalWidth)).toBeGreaterThan(0);
+    }
+  }
+  expect(broken).toEqual([]);
+});
