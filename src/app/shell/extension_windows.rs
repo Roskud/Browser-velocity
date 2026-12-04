@@ -1102,7 +1102,16 @@ impl App {
                 }
                 Ok(Value::Null)
             }
-            Request::ActiveTab => {
+            Request::ActiveTab { from } => {
+                // A page of one of its windows: that window is its current
+                // one, and the engine's answer (the page itself) stands.
+                let in_own_window = windows.windows.iter().any(|own| {
+                    own.extension == extension
+                        && without_fragment(&own.view.url()) == without_fragment(&from)
+                });
+                if in_own_window {
+                    return Some(Ok(Value::Null));
+                }
                 let tab = self
                     .browser_window_for_extensions()
                     .and_then(|win| win.strip.active())

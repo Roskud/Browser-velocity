@@ -394,8 +394,12 @@ pub enum Request {
     /// The active tab of the browser's window, for a page of the
     /// extension's shown over it (its toolbar window): the engine counts
     /// that page as the active tab of a window of its own, where in Chrome
-    /// the page's "current window" is the browser's.
-    ActiveTab,
+    /// the page's "current window" is the browser's. `from` is the page
+    /// asking: in one of Velocity's windows that window is its current one,
+    /// and its active tab the page itself, as in Chrome.
+    ActiveTab {
+        from: String,
+    },
     /// `chrome.tabs.get` of the tab of one of Velocity's windows.
     GetTab {
         id: i64,
@@ -498,7 +502,9 @@ impl Request {
             }
             "remove" => Request::Remove { id: id_of(&first)? },
             "tabs" => Request::Tabs { query: first },
-            "activeTab" => Request::ActiveTab,
+            "activeTab" => Request::ActiveTab {
+                from: from.to_string(),
+            },
             "tabs.get" | "tabs.update" | "tabs.remove" => {
                 let id = first
                     .as_i64()
