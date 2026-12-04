@@ -139,9 +139,13 @@ pub struct NavMeta {
     pub started: Option<Instant>,
     /// The navigation came from the address bar.
     pub typed: bool,
-    /// `https://` was assumed for a schemeless address; on a connection
-    /// failure the browser may retry once over HTTP.
+    /// `https://` was assumed for a schemeless address, or tried first for
+    /// an `http://` one; on a connection failure the browser may retry once
+    /// over HTTP.
     pub https_upgraded: bool,
+    /// The user asked for `http://` itself, and `https://` is tried first:
+    /// a rejected certificate sends the browser on over HTTP as well.
+    pub http_asked: bool,
     pub bookmarked: bool,
     /// Host for which the user continued past a certificate warning.
     pub cert_error_host: Option<String>,
@@ -1597,7 +1601,22 @@ impl BrowserWindow {
             NavTarget::Url {
                 url,
                 https_upgraded,
-            } => self.navigate_display(core, id, &url, typed, https_upgraded),
+            } => {
+                // HTTPS first - unless this site had none a moment ago.
+                let http_only = core.http_only_hosts.contains(&navigation::host_of(&url));
+                if https_upgraded && http_only {
+                    let url = navigation::omnibox::http_fallback(&url).unwrap_or(url);
+                    self.navigate_display(core, id, &url, typed, false);
+                } else if let Some(https) = (!https_upgraded && !http_only)
+                    .then(|| navigation::https_first(&url))
+                    .flatten()
+                {
+                    self.navigate_display(core, id, &https, typed, true);
+                    self.nav.entry(id).or_default().http_asked = true;
+                } else {
+                    self.navigate_display(core, id, &url, typed, https_upgraded);
+                }
+            }
             NavTarget::Search { url, .. } => self.navigate_display(core, id, &url, typed, false),
             NavTarget::Internal { display } => {
                 self.navigate_display(core, id, &display, typed, false)
@@ -1630,6 +1649,7 @@ impl BrowserWindow {
         meta.started = Some(Instant::now());
         meta.typed = typed;
         meta.https_upgraded = https_upgraded;
+        meta.http_asked = false;
         meta.pending_url = Some(display_url.to_string());
         meta.cert_error_host = None;
         meta.restart_after_error_page = std::mem::take(&mut meta.error_page_due)

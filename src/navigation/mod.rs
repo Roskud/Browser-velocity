@@ -10,7 +10,9 @@ mod tld_data;
 
 pub use errors::{classify_web_error, NavError, NavErrorKind};
 pub use internal::{InternalPage, OriginKind, UrlFlavor, INTERNAL_PROTOCOL, UI_PROTOCOL};
-pub use omnibox::{resolve_input, BlockReason, NavTarget, ResolveOptions};
+pub use omnibox::{
+    https_attempt_falls_back, https_first, resolve_input, BlockReason, NavTarget, ResolveOptions,
+};
 pub use search::{SearchEngine, BUILTIN_ENGINES};
 
 use serde::Serialize;

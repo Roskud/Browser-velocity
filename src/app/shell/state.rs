@@ -204,6 +204,10 @@ pub struct Core {
     /// page for windows of their own (`crate::extensions::windows`): their
     /// pages in Velocity's views get `chrome.windows`.
     pub windowed_extensions: std::collections::HashSet<String>,
+    /// Sites tried over HTTPS first that had none, reached over HTTP in
+    /// this run (from ordinary windows): asked for again, they go straight
+    /// to HTTP. Kept in memory only, and forgotten with the history.
+    pub http_only_hosts: std::collections::HashSet<String>,
     /// The installed extensions as the engines should have them.
     pub extensions_wanted: Vec<crate::extensions::store::Wanted>,
     /// The installed extensions as the extensions page lists them, by name:
@@ -358,6 +362,7 @@ impl Core {
             extensions_allowed: false,
             extension_problems: HashMap::new(),
             windowed_extensions: std::collections::HashSet::new(),
+            http_only_hosts: std::collections::HashSet::new(),
             extensions_wanted: Vec::new(),
             extensions_installed: Vec::new(),
             extension_icons_sent: 0,

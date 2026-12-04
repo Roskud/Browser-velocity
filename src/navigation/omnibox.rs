@@ -436,6 +436,42 @@ pub fn latin_from_russian_layout(text: &str) -> Option<String> {
     cyrillic.then_some(out)
 }
 
+/// HTTPS first: the `https://` address to try before an `http://` one the
+/// user asked for. Only for a name of the public DNS on HTTP's own port -
+/// not an IP address, `localhost`, a name of one label (a machine of the
+/// local network) or one under a domain that is not public (`.local`,
+/// `.lan`, `.internal`...): those rarely have HTTPS, and trying it would
+/// only hold them up. Should the attempt fail, the browser goes on over
+/// HTTP ([`https_attempt_falls_back`]).
+pub fn https_first(url: &str) -> Option<String> {
+    let mut parsed = url::Url::parse(url).ok()?;
+    if parsed.scheme() != "http" || parsed.port().is_some() {
+        return None;
+    }
+    let host = match parsed.host()? {
+        url::Host::Domain(host) => host.trim_end_matches('.').to_ascii_lowercase(),
+        url::Host::Ipv4(_) | url::Host::Ipv6(_) => return None,
+    };
+    if host == "localhost" || host.ends_with(".localhost") {
+        return None;
+    }
+    let (_, tld) = host.rsplit_once('.')?;
+    if !super::is_known_tld(tld) {
+        return None;
+    }
+    parsed.set_scheme("https").ok()?;
+    Some(parsed.to_string())
+}
+
+/// Does the failure of an address tried over HTTPS first send the browser
+/// on over HTTP? When the site cannot be reached that way, yes. A
+/// certificate the engine rejects as well - but only when the user asked
+/// for `http://` itself (`http_asked`): a typed name without a scheme
+/// keeps the certificate's warning, as before.
+pub fn https_attempt_falls_back(kind: super::NavErrorKind, http_asked: bool) -> bool {
+    kind.allows_http_fallback() || (http_asked && kind == super::NavErrorKind::Certificate)
+}
+
 /// The plain-HTTP variant of an `https://` URL, used for the one-time
 /// fallback after a failed upgraded navigation.
 pub fn http_fallback(url: &str) -> Option<String> {
@@ -465,6 +501,64 @@ mod tests {
 
     fn is_search(target: &NavTarget) -> bool {
         matches!(target, NavTarget::Search { .. })
+    }
+
+    #[test]
+    fn https_is_tried_first_for_public_names_on_http_s_own_port() {
+        assert_eq!(
+            https_first("http://example.com/a?b=1#c").as_deref(),
+            Some("https://example.com/a?b=1#c")
+        );
+        assert_eq!(
+            https_first("http://Example.COM:80/").as_deref(),
+            Some("https://example.com/")
+        );
+        assert_eq!(
+            https_first("http://xn--e1afmkfd.xn--p1ai/").as_deref(),
+            Some("https://xn--e1afmkfd.xn--p1ai/")
+        );
+        for local in [
+            "http://example.com:8080/",
+            "http://127.0.0.1/",
+            "http://[::1]/",
+            "http://localhost/",
+            "http://app.localhost/",
+            "http://router/",
+            "http://nas.local/",
+            "http://printer.lan/",
+            "http://service.internal/",
+            "https://example.com/",
+            "ftp://example.com/",
+            "not a url",
+        ] {
+            assert_eq!(https_first(local), None, "{local}");
+        }
+    }
+
+    #[test]
+    fn a_failed_https_attempt_goes_on_over_http_when_the_site_is_out_of_reach() {
+        use super::super::NavErrorKind as Kind;
+        for kind in [
+            Kind::Unreachable,
+            Kind::ConnectionLost,
+            Kind::Timeout,
+            Kind::BadResponse,
+        ] {
+            assert!(https_attempt_falls_back(kind, false));
+            assert!(https_attempt_falls_back(kind, true));
+        }
+        // A rejected certificate: over HTTP only if HTTP is what was asked.
+        assert!(https_attempt_falls_back(Kind::Certificate, true));
+        assert!(!https_attempt_falls_back(Kind::Certificate, false));
+        for kind in [
+            Kind::Dns,
+            Kind::Offline,
+            Kind::ProxyBlocked,
+            Kind::ProxyAuth,
+            Kind::Cancelled,
+        ] {
+            assert!(!https_attempt_falls_back(kind, true), "{kind:?}");
+        }
     }
 
     #[test]

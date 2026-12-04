@@ -1281,8 +1281,10 @@ impl App {
     fn on_history_cleared(&mut self) {
         self.previous_session = None;
         // The zoom kept for sites names sites that were visited, as the
-        // history did: it goes with it.
+        // history did: it goes with it - and so do the sites found to have
+        // no HTTPS.
         self.core.site_zoom.clear();
+        self.core.http_only_hosts.clear();
         self.core.db.execute("forget the zoom of sites", |conn| {
             conn.execute(
                 "DELETE FROM site_settings WHERE key = ?1",

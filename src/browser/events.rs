@@ -788,6 +788,7 @@ impl BrowserWindow {
             .filter(|u| !u.is_empty() && !u.starts_with("velocity://"))
             .unwrap_or_else(|| core.to_display_url(url));
         meta.https_upgraded = false;
+        meta.http_asked = false;
         tracing::debug!(http_status, code, "an error answer without a document");
         self.finish_navigation(core, id, false);
         self.show_error_page(core, id, &failed_url, code, &format!("HTTP {http_status}"));
@@ -814,6 +815,7 @@ impl BrowserWindow {
             .filter(|u| !u.is_empty() && !u.starts_with("velocity://"))
             .unwrap_or_else(|| core.to_display_url(url));
         let upgraded = std::mem::take(&mut meta.https_upgraded);
+        let http_asked = std::mem::take(&mut meta.http_asked);
         let typed = meta.typed;
         self.finish_navigation(core, id, false);
         // Behind the gateway the engine only knows that "the proxy" would
@@ -822,9 +824,15 @@ impl BrowserWindow {
         // When the route itself is the problem, plain HTTP would fare no
         // better - and must not be tried as if the site had failed.
         let route_problem = matches!(recorded, Some("proxy_blocked" | "proxy_auth"));
-        if upgraded && kind.allows_http_fallback() && !route_problem {
+        if upgraded && navigation::https_attempt_falls_back(kind, http_asked) && !route_problem {
             if let Some(fallback) = http_fallback(&failed_url) {
-                tracing::info!("HTTPS upgrade failed; retrying the typed address over HTTP");
+                tracing::info!("HTTPS first failed; going on to the address over HTTP");
+                // Not tried over HTTPS again in this run (a private
+                // window's visits are not kept even so).
+                if !self.private {
+                    core.http_only_hosts
+                        .insert(navigation::host_of(&failed_url));
+                }
                 self.navigate_display(core, id, &fallback, typed, false);
                 return;
             }
@@ -991,6 +999,7 @@ impl BrowserWindow {
         if success {
             meta.pending_url = None;
             meta.https_upgraded = false;
+            meta.http_asked = false;
         }
         let Some(started) = meta.started.take() else {
             // No navigation was in flight (e.g. a same-document change).
