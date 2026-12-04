@@ -104,6 +104,8 @@
     "tabs.onRemoved": event(),
     "tabs.onCreated": event(),
     "action.onClicked": event(),
+    "permissions.onAdded": event(),
+    "permissions.onRemoved": event(),
   };
 
   function storageArea(area) {
@@ -282,6 +284,30 @@
     buttons.pageAction = button([...common, ["show", "show"], ["hide", "hide"]]);
   }
 
+  const permissions = {
+    request: api("permissions.request"),
+    contains: api("permissions.contains"),
+    remove: api("permissions.remove"),
+    getAll: api("permissions.getAll"),
+    onAdded: events["permissions.onAdded"],
+    onRemoved: events["permissions.onRemoved"],
+  };
+
+  // An API given later (an optional permission) is there only once it is
+  // given, as in Chrome: extensions test for it (`chrome.scripting ?`).
+  // The browser puts the permissions the extension has now in
+  // __velocityExtensionPermissions; the events keep the list current.
+  const has = new Set(global.__velocityExtensionPermissions || manifest.permissions || []);
+  events["permissions.onAdded"].addListener((what) => (what.permissions || []).forEach((name) => has.add(name)));
+  events["permissions.onRemoved"].addListener((what) => (what.permissions || []).forEach((name) => has.delete(name)));
+
+  const scripting = {
+    registerContentScripts: api("scripting.registerContentScripts"),
+    getRegisteredContentScripts: api("scripting.getRegisteredContentScripts"),
+    unregisterContentScripts: api("scripting.unregisterContentScripts"),
+    updateContentScripts: api("scripting.updateContentScripts"),
+  };
+
   const messages = global.__velocityExtensionMessages || {};
   const i18n = {
     getMessage(name, substitutions) {
@@ -345,7 +371,17 @@
     }
   });
 
-  const chrome = Object.freeze({ runtime, storage, tabs, i18n, ...buttons });
+  const chrome = Object.freeze({
+    runtime,
+    storage,
+    tabs,
+    i18n,
+    permissions,
+    get scripting() {
+      return has.has("scripting") ? scripting : undefined;
+    },
+    ...buttons,
+  });
   Object.defineProperty(global, "__velocityChrome", { value: chrome });
   if (!global.chrome || !global.chrome.runtime || !global.chrome.runtime.id) {
     Object.defineProperty(global, "chrome", { value: chrome, configurable: true });

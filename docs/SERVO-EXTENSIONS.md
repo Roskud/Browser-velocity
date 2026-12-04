@@ -19,7 +19,8 @@ WebView2 запускает расширения Chrome сам (`src/extensions/
 | `i18n` | `chrome.i18n.getMessage`: цепочка локалей, плейсхолдеры, `$1..$9`, `@@extension_id`, `@@ui_locale`, bidi |
 | `action` | кнопка расширения: `action` (V3), `browserAction`, `pageAction` (V2) — заголовок, значок (пути по размерам или пиксели), бейдж и его цвета, popup (с запросом в адресе), вкл./выкл.; значения для вкладки поверх общих, сбрасываются, когда вкладка уходит на другую страницу или закрывается; что делает клик (popup, `onClicked`, ничего) |
 | `calls` | сторона браузера у моста `api.js`: `Runtime::from_part` принимает сообщение от части расширения (фон, своя страница, content script в кадре) и возвращает, что отправить каким частям (ответы, события, сообщения, порты) и что сделать браузеру (открыть, изменить, закрыть, перезагрузить вкладку, открыть настройки расширения); права и приватные вкладки проверяются здесь; content scripts получают только `runtime.sendMessage/connect` и `storage` (без `session`), как в Chrome; `button_clicked`, `tab_navigated`, `tab_closed`, `part_started/stopped` — события браузера |
-| `access` | права расширения: API из `permissions`, сайты из оставленных пользователем host-шаблонов, `activeTab`, видимость адреса вкладки, приватные окна |
+| `access` | права расширения: API из `permissions`, сайты из оставленных пользователем host-шаблонов, `activeTab`, видимость адреса вкладки, приватные окна; `chrome.permissions` — запрос только того, что названо в манифесте (`optional_*`), выдача, отзыв (обязательные не отзываются), проверка покрытия шаблонов |
+| `scripting` | `registerContentScripts`, `getRegisteredContentScripts`, `updateContentScripts`, `unregisterContentScripts`: проверка id, шаблонов и файлов (всё или ничего), сохранение между запусками (`persistAcrossSessions`) |
 
 ## Что Servo 0.8.0 даёт для расширений (по исходникам)
 
@@ -67,7 +68,7 @@ WebView2 запускает расширения Chrome сам (`src/extensions/
 `sendMessage`, `connect`, `lastError`, `onMessage`, `onConnect`, `onInstalled`,
 `onStartup`), `storage.local/sync/session` с `onChanged`, `tabs` (`query`,
 `get`, `create`, `update`, `remove`, `reload`, `sendMessage`, `connect`,
-события), `i18n.getMessage`, кнопка — `action`, `browserAction` или
+события), `i18n.getMessage`, `permissions`, `scripting` (есть, только пока выдано право `scripting`, как в Chrome), кнопка — `action`, `browserAction` или
 `pageAction`, как в манифесте (все вызовы идут как `action.<имя>`). Решений в нём нет: каждый вызов уходит в браузер,
 отвечает Rust-часть runtime.
 
@@ -77,7 +78,17 @@ WebView2 запускает расширения Chrome сам (`src/extensions/
   `onMessage(fn)` для сообщений из него (этап 3 агента A, с номером кадра);
 - `__velocityExtensionId`, `__velocityExtensionManifest`,
   `__velocityExtensionMessages` (сообщения i18n уже на языке браузера, с
-  разобранными `$NAME$`), `__velocityUiLanguage`.
+  разобранными `$NAME$`), `__velocityUiLanguage`,
+  `__velocityExtensionPermissions` (API-права, которые у расширения есть
+  сейчас: `access.all().apis`).
+
+Внедрение content scripts: `Runtime::injections(tab, адрес, top, private)` —
+скрипты из манифеста и зарегистрированные, только на страницах, к которым у
+расширения есть доступ, и только в приватных окнах, где оно разрешено.
+`permissions.request` браузер показывает пользователю
+(`Request::AskPermissions`); ответ — `Runtime::permission_decision`. Chrome
+требует, чтобы запрос шёл от действия пользователя: это проверяет слой
+движка, у runtime этого сведения нет.
 
 Сообщения моста:
 
@@ -100,13 +111,32 @@ WebView2 запускает расширения Chrome сам (`src/extensions/
 молчанием.
 
 Проверено в Chromium поверх заменителя моста:
-`ui-tests/tests/extension-api.spec.js` (9 тестов). В Servo не проверено —
+`ui-tests/tests/extension-api.spec.js` (10 тестов). В Servo не проверено —
 моста там ещё нет.
+
+## Проверка на Signal Skip 3.0.3
+
+Пакет скачан с сервера обновлений Chrome, в репозиторий не входит.
+- Манифест: YouTube и RuTube — в `optional_host_permissions`, `scripting` — в
+  `optional_permissions`; переключатель сайта в popup просит эти права, фон
+  по `permissions.onAdded` регистрирует content script `opt-in-youtube`.
+  Это же расширению нужно и в WebView2 (задача «переключатель YouTube»).
+- Его настоящий `background.js` запущен в Chromium поверх `api.js` с
+  записывающим заменителем моста: при старте — `storage.local.get`,
+  `permissions.contains`, бейдж `NEW`; после `permissions.onAdded` —
+  `scripting.registerContentScripts` с `opt-in-youtube`; ошибок нет. Это
+  проверка формы API, не работы в Servo: там расширение ещё не запускалось.
+- Тот же путь в Rust — тест
+  `a_site_switched_on_by_the_user_gets_its_content_script` (`calls.rs`):
+  запрос права, согласие, регистрация, внедрение на YouTube, после
+  перезапуска браузера, отключение.
+- Фон у него — MV3 service worker, в Velocity на Servo он пойдёт как страница
+  (см. выше); `background.js` не использует API worker'а, только `chrome.*`.
 
 ## Чего нет и что не заявляется
 
 - Совместимость с Chrome не заявляется без проверки на конкретных расширениях.
-  Для проверки нужны их файлы (например, Signal Skip) — их нужно запросить у
-  пользователя.
+  Пакеты расширений для проверки берутся с сервера обновлений Chrome и в
+  репозиторий не входят.
 - `webRequest` с блокировкой, `declarativeNetRequest`, `nativeMessaging`,
   `debugger`, `identity` — пока нет. Их место и порядок — после базовых API.

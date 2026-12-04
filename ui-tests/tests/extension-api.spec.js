@@ -234,3 +234,32 @@ test("a version 2 page action shows in a tab through the same calls", async ({ p
   expect(seen.action).toBe("undefined");
   expect(seen.badge).toBe("undefined");
 });
+
+test("permissions and scripting go to the browser, and their events come back", async ({ page }) => {
+  await open(page);
+  const seen = await page.evaluate(async () => {
+    const added = [];
+    const before = typeof chrome.scripting;
+    let during = null;
+    chrome.permissions.onAdded.addListener((what) => {
+      added.push(what);
+      during = typeof chrome.scripting;
+    });
+    const asked = chrome.permissions.request({ permissions: ["scripting"], origins: ["*://www.youtube.com/*"] });
+    window.deliver({ type: "result", id: 1, value: true });
+    window.deliver({ type: "event", name: "permissions.onAdded", args: [{ permissions: ["scripting"], origins: [] }] });
+    chrome.scripting.registerContentScripts([{ id: "a", matches: ["*://www.youtube.com/*"], js: ["c.js"] }]);
+    const result = { granted: await asked, added, before, during, sent: window.sent.map((call) => [call.method, call.args]) };
+    window.deliver({ type: "event", name: "permissions.onRemoved", args: [{ permissions: ["scripting"], origins: [] }] });
+    result.after = typeof chrome.scripting;
+    return result;
+  });
+  expect(seen.granted).toBe(true);
+  // Only once it is given, as in Chrome, and gone again with it.
+  expect([seen.before, seen.during, seen.after]).toEqual(["undefined", "object", "undefined"]);
+  expect(seen.added).toEqual([{ permissions: ["scripting"], origins: [] }]);
+  expect(seen.sent).toEqual([
+    ["permissions.request", [{ permissions: ["scripting"], origins: ["*://www.youtube.com/*"] }]],
+    ["scripting.registerContentScripts", [[{ id: "a", matches: ["*://www.youtube.com/*"], js: ["c.js"] }]]],
+  ]);
+});
