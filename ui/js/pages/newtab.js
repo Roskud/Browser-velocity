@@ -458,7 +458,8 @@ function systemCard() {
   const head = h("div.nt-widget-head", icon("cpu"), h("span", { text: t("widgets.system") }));
   const body = h("div.nt-widget-body");
   mount(card, head, body);
-  const gb = (mb) => (mb / 1024).toFixed(1);
+  // In the interface's language: 9,6 in Russian, 9.6 in English.
+  const gb = (mb) => (mb / 1024).toLocaleString(lang, { minimumFractionDigits: 1, maximumFractionDigits: 1 });
   const update = async () => {
     let load;
     try {
