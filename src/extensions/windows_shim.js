@@ -1,34 +1,47 @@
 // Velocity Browser - windows for an extension.
 //
-// The web engine gives an extension no windows of its own. Velocity opens
-// them itself, and this script gives the extension's background and its
-// pages the part of chrome.windows that extensions use - and the pages of
+// The web engine opens no window for an extension: its chrome.windows may
+// be there, but create() makes no window and answers nothing. Velocity
+// opens such windows itself, and this script gives the extension's
+// background and its pages a chrome.windows that does - and the pages of
 // those windows in chrome.tabs.query - by asking Velocity through the
 // extension's bridge page (velocity/bridge.html), which Velocity keeps open
-// in the engine for this extension. Where the engine has chrome.windows of
-// its own, this script does nothing.
+// in the engine of ordinary tabs. Where there is no bridge (the engine of a
+// tab bound to a proxy), what the engine's own chrome.windows answers is
+// answered, as before, and a window cannot be opened.
 (() => {
   const api = globalThis.chrome;
   if (!api || !api.runtime || !api.runtime.id) return;
-  if (api.windows && typeof api.windows.create === "function") return;
   if (api.__velocityWindows) return;
 
   const KEY = "__velocityWindows";
   const PORT = "velocity:windows";
   const BRIDGE = api.runtime.getURL("velocity/bridge.html");
-  // The bridge page is opened when the extension starts; a call made
-  // before it is there waits for it this long.
+  // The bridge page is opened when the extension starts; a call that only
+  // Velocity can answer, made before it is there, waits for it this long.
   const PATIENCE_MS = 8000;
+  // Identifiers Velocity gives its windows start here (extensions/windows.rs).
+  const FIRST_WINDOW_ID = 1000000001;
+  // What the engine has of its own, kept for what it can answer.
+  let engine = null;
+  try {
+    engine = api.windows || null;
+  } catch (error) {}
 
   // The windows of this extension Velocity has open, as far as this script
   // knows (from Velocity's answers and news); null until it knows.
   let open = null;
 
-  // One call to Velocity: a port of its own, answered on it. A call for a
-  // window waits a moment for the bridge page, which may be opening; a
-  // query of tabs does not - without the bridge there is nothing to add.
-  function call(method, args) {
-    const patient = method !== "tabs";
+  function noBridge() {
+    const error = new Error("Velocity has no windows for this extension here");
+    error.noBridge = true;
+    return error;
+  }
+
+  // One call to Velocity: a port of its own, answered on it. A patient call
+  // waits a moment for the bridge page, which may be opening; another one
+  // gives up at once when there is none.
+  function call(method, args, patient) {
     return new Promise((resolve, reject) => {
       const started = Date.now();
       const attempt = () => {
@@ -58,7 +71,7 @@
           if (answered) return;
           if (taken) reject(new Error("Velocity's bridge went away before it answered"));
           else if (patient && Date.now() - started < PATIENCE_MS) setTimeout(attempt, 150);
-          else reject(new Error("Velocity has no windows for this extension here"));
+          else reject(noBridge());
         });
         port.postMessage({ [KEY]: "call", method, args });
       };
@@ -66,14 +79,46 @@
     });
   }
 
+  // The engine's own method `name`, called as Chrome's APIs are called.
+  function engineCall(name, args) {
+    const own = engine && engine[name];
+    if (typeof own !== "function") return null;
+    return new Promise((resolve, reject) => {
+      try {
+        const result = own.call(engine, ...args, (value) => {
+          const error = api.runtime.lastError;
+          if (error) reject(new Error(error.message));
+          else resolve(value);
+        });
+        if (result && typeof result.then === "function") result.then(resolve, reject);
+      } catch (error) {
+        reject(error);
+      }
+    });
+  }
+
+  // Is the window `id` one of Velocity's?
+  const velocitys = (id) => typeof id === "number" && id >= FIRST_WINDOW_ID;
+
   // Chrome's APIs take a callback or return a promise; both are kept.
   function method(name, then) {
     return function (...args) {
       const callback = typeof args[args.length - 1] === "function" ? args.pop() : null;
-      const promise = call(name, args).then((value) => {
-        if (then) then(value);
-        return value;
-      });
+      // Only Velocity opens a window, and only it knows its own: such a
+      // call waits for the bridge, as does one the engine has no answer
+      // to. Anything else the engine answers where there is no bridge.
+      const patient =
+        name === "create" || velocitys(args[0]) || !(engine && typeof engine[name] === "function");
+      const promise = call(name, args, patient)
+        .catch((error) => {
+          const fallback = error.noBridge && name !== "create" && engineCall(name, args);
+          if (fallback) return fallback;
+          throw error;
+        })
+        .then((value) => {
+          if (then) then(value);
+          return value;
+        });
       if (!callback) return promise;
       promise.then(
         (value) => callback(value),
@@ -87,11 +132,34 @@
   }
 
   const listeners = new Map();
+  function dispatch(name, args) {
+    const set = listeners.get(name);
+    if (!set) return;
+    for (const listener of [...set]) {
+      try {
+        listener(...args);
+      } catch (error) {
+        console.error(error);
+      }
+    }
+  }
+  // An event: Velocity's news, and the engine's of its own windows - asked
+  // of the engine only once the extension listens, so that the engine does
+  // not wake the extension for events it never wanted.
   function event(name) {
     const set = new Set();
     listeners.set(name, set);
+    let relayed = false;
     return {
-      addListener: (listener) => set.add(listener),
+      addListener(listener) {
+        set.add(listener);
+        if (relayed) return;
+        relayed = true;
+        try {
+          const own = engine && engine[name];
+          if (own && typeof own.addListener === "function") own.addListener((...args) => dispatch(name, args));
+        } catch (error) {}
+      },
       removeListener: (listener) => set.delete(listener),
       hasListener: (listener) => set.has(listener),
       hasListeners: () => set.size > 0,
@@ -104,15 +172,7 @@
     if (!sender || sender.id !== api.runtime.id || sender.url !== BRIDGE) return;
     if (open && message.name === "onCreated" && message.args && message.args[0]) open.add(message.args[0].id);
     if (open && message.name === "onRemoved") open.delete(message.args && message.args[0]);
-    const set = listeners.get(message.name);
-    if (!set) return;
-    for (const listener of [...set]) {
-      try {
-        listener(...(message.args || []));
-      } catch (error) {
-        console.error(error);
-      }
-    }
+    dispatch(message.name, message.args || []);
   });
 
   const windows = {
@@ -141,13 +201,26 @@
     onFocusChanged: event("onFocusChanged"),
     onBoundsChanged: event("onBoundsChanged"),
   };
-  // The engine may have the name without a working API behind it.
+  // In the place of the engine's: on the namespace, or member by member
+  // where the namespace cannot be replaced.
   try {
     Object.defineProperty(api, "windows", { value: windows, configurable: true, enumerable: true, writable: true });
-  } catch (error) {
-    api.windows = windows;
+  } catch (error) {}
+  if (api.windows !== windows && api.windows) {
+    for (const [name, value] of Object.entries(windows)) {
+      try {
+        Object.defineProperty(api.windows, name, { value, configurable: true, enumerable: true, writable: true });
+      } catch (error) {}
+    }
   }
-  Object.defineProperty(api, "__velocityWindows", { value: true });
+  const installed = !!api.windows && api.windows.create === windows.create;
+  Object.defineProperty(api, KEY, { value: installed });
+  // What the engine had of its own (the self-test reports it).
+  let had = "none";
+  try {
+    if (engine) had = Object.keys(engine).sort().join(",") || "empty";
+  } catch (error) {}
+  Object.defineProperty(api, "__velocityWindowsEngine", { value: had });
 
   // The pages of those windows are tabs to the extension as well: it looks
   // for its own window among the tabs to bring it forward or close it.
@@ -173,7 +246,7 @@
       const none = wantsCurrent || (open !== null && open.size === 0);
       const ours = none
         ? Promise.resolve([])
-        : call("tabs", [asked]).then(
+        : call("tabs", [asked], false).then(
             (answer) => {
               open = new Set(answer && Array.isArray(answer.windows) ? answer.windows : []);
               return answer && Array.isArray(answer.tabs) ? answer.tabs : [];
@@ -184,11 +257,11 @@
               return [];
             },
           );
-      const promise = Promise.all([theirs, ours]).then(([engine, own]) => {
+      const promise = Promise.all([theirs, ours]).then(([engineTabs, own]) => {
         const shown = new Set(own.map((tab) => tab.url));
         // A page of Velocity's window the engine lists as well is told once,
         // as Velocity has it (with its window).
-        return engine.filter((tab) => !shown.has(tab.url)).concat(own);
+        return engineTabs.filter((tab) => !shown.has(tab.url)).concat(own);
       });
       if (typeof callback !== "function") return promise;
       promise.then(callback, () => callback([]));

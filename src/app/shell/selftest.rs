@@ -3236,7 +3236,21 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
 });
 
 async function run(sender) {
-  const result = { shim: chrome.__velocityWindows === true, senderTab: !!sender.tab };
+  // What was found so far goes with an error, to tell where it came.
+  const result = {
+    shim: chrome.__velocityWindows === true,
+    engine: chrome.__velocityWindowsEngine || null,
+    senderTab: !!sender.tab,
+  };
+  try {
+    await steps(sender, result);
+  } catch (error) {
+    result.error = String((error && error.message) || error);
+  }
+  return result;
+}
+
+async function steps(sender, result) {
   const senderWindow = sender.tab && typeof sender.tab.windowId === "number" ? sender.tab.windowId : null;
   result.senderWindow = senderWindow;
   let parent = null;
@@ -3284,7 +3298,6 @@ async function run(sender) {
   if (found) await chrome.windows.remove(found.windowId);
   result.removed = await removed;
   result.after = (await chrome.tabs.query({ url: PAGE + "*" })).length;
-  return result;
 }
 "#;
 const WINDOWS_EXTENSION_POPOUT: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Velocity self-test popout</title><script src="popout.js"></script></head><body><p>The extension's own window.</p></body></html>"#;
@@ -3548,7 +3561,8 @@ fn step_extension_windows(test: &mut SelfTest, app: &mut App, first: bool) -> Po
                 ));
             }
             check.detail = format!(
-                "the page's tab known to the extension: {} (window {}); the browser's window told as {}; the extension's window {} at ({}, {}) {} x {}, its page called back and knew it, found among the tabs, closed and heard of",
+                "the engine's own chrome.windows: {}; the page's tab known to the extension: {} (window {}); the browser's window told as {}; the extension's window {} at ({}, {}) {} x {}, its page called back and knew it, found among the tabs, closed and heard of",
+                result["engine"],
                 result["senderTab"],
                 result["senderWindow"],
                 result["parent"],

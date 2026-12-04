@@ -158,13 +158,51 @@ function bridge(ext, host) {
   return page;
 }
 
-test("an engine that has windows of its own keeps them", async () => {
+/** The engine's own chrome.windows, as WebView2 has it: create() opens no
+ * window and answers nothing; what it says of its own window it says. */
+function engineWindows() {
+  const focus = event();
+  return {
+    create: (options, callback) => setTimeout(() => callback(undefined)),
+    getCurrent: (options, callback) => setTimeout(() => callback({ id: 7, left: 0, top: 0, width: 800, height: 600 })),
+    update: (id, info, callback) => setTimeout(() => callback({ id, focused: !!info.focused })),
+    onFocusChanged: focus,
+    focus,
+  };
+}
+
+test("the engine's windows, which open nothing, are replaced by Velocity's", async () => {
   const ext = extension();
-  const own = { create() {} };
-  const background = ext.part(ORIGIN + "background.js", { chrome: { windows: own } });
+  const own = engineWindows();
+  const host = bridge(ext, (call, answer) => answer(call.id, { value: { id: 1000000001, type: "popup" } }));
+  const background = ext.part(ORIGIN + "velocity/background.js", { chrome: { windows: own } });
   background.run(SHIM);
-  expect(background.chrome.windows).toBe(own);
-  expect(background.chrome[KEY]).toBeUndefined();
+  expect(background.chrome.windows).not.toBe(own);
+  expect(background.chrome[KEY]).toBe(true);
+  expect(background.chrome.__velocityWindowsEngine).toBe("create,focus,getCurrent,onFocusChanged,update");
+  expect(await background.chrome.windows.create({ url: "popup.html", type: "popup" })).toEqual({
+    id: 1000000001,
+    type: "popup",
+  });
+  expect(host.calls.map((call) => call.method)).toEqual(["create"]);
+  // The engine's news of its own windows is heard as well, once listened to.
+  const heard = [];
+  expect(own.focus.listeners.length).toBe(0);
+  background.chrome.windows.onFocusChanged.addListener((id) => heard.push(id));
+  own.focus.listeners.forEach((listener) => listener(7));
+  expect(heard).toEqual([7]);
+});
+
+test("without a bridge, the engine answers what it can, at once", async () => {
+  const ext = extension();
+  const background = ext.part(ORIGIN + "velocity/background.js", { chrome: { windows: engineWindows() } });
+  background.run(SHIM);
+  const started = Date.now();
+  expect(await background.chrome.windows.getCurrent({})).toEqual({ id: 7, left: 0, top: 0, width: 800, height: 600 });
+  // The engine's window brought forward, as a password manager does after
+  // its own window closed: the engine's to answer.
+  expect(await background.chrome.windows.update(7, { focused: true })).toEqual({ id: 7, focused: true });
+  expect(Date.now() - started).toBeLessThan(500);
 });
 
 test("a call goes to Velocity through the bridge and its answer comes back", async () => {
