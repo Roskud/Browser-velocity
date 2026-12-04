@@ -2092,6 +2092,110 @@ pub enum DownloadAction {
     Review,
 }
 
+// ---------------------------------------------------------------------------
+// The engine's interface (`super::engine`), as the views of this host offer it
+// ---------------------------------------------------------------------------
+
+macro_rules! engine_view {
+    ($view:ty) => {
+        impl super::engine::EngineView for $view {
+            fn eval(&self, script: &str) {
+                <$view>::eval(self, script);
+            }
+            fn eval_with_result(&self, script: &str, done: impl Fn(String) + Send + 'static) {
+                // An extension's window says whether the script was sent;
+                // when it was not, `done` is never called - as for the others.
+                let _ = <$view>::eval_with_result(self, script, done);
+            }
+            fn set_bounds(&self, bounds: Rect) {
+                <$view>::set_bounds(self, bounds);
+            }
+            fn set_visible(&self, visible: bool) {
+                <$view>::set_visible(self, visible);
+            }
+            fn focus(&self) {
+                <$view>::focus(self);
+            }
+            fn raise(&self) {
+                <$view>::raise(self);
+            }
+            fn url(&self) -> String {
+                <$view>::url(self)
+            }
+            fn open_devtools(&self) {
+                <$view>::open_devtools(self);
+            }
+        }
+    };
+}
+
+engine_view!(UiView);
+engine_view!(ExtensionPopupView);
+engine_view!(ContentView);
+
+impl super::engine::PageView for ContentView {
+    fn navigate(&self, platform_url: &str) {
+        ContentView::navigate(self, platform_url);
+    }
+    fn navigate_replacing(&self, platform_url: &str) {
+        ContentView::navigate_replacing(self, platform_url);
+    }
+    fn reload(&self, bypass_cache: bool) {
+        ContentView::reload(self, bypass_cache);
+    }
+    fn stop(&self) {
+        ContentView::stop(self);
+    }
+    fn go_back(&self) {
+        ContentView::go_back(self);
+    }
+    fn go_forward(&self) {
+        ContentView::go_forward(self);
+    }
+    fn can_go_back(&self) -> bool {
+        ContentView::can_go_back(self)
+    }
+    fn can_go_forward(&self) -> bool {
+        ContentView::can_go_forward(self)
+    }
+    fn zoom(&self, factor: f64) {
+        ContentView::zoom(self, factor);
+    }
+    fn print(&self) {
+        ContentView::print(self);
+    }
+    fn find(&self, text: &str, backwards: bool) {
+        ContentView::find(self, text, backwards);
+    }
+    fn find_stop(&self) {
+        ContentView::find_stop(self);
+    }
+    fn set_muted(&self, muted: bool) -> bool {
+        ContentView::set_muted(self, muted)
+    }
+    fn suspend(&self, answered: impl FnOnce(bool) + 'static) -> bool {
+        ContentView::suspend(self, answered)
+    }
+    fn resume(&self) {
+        ContentView::resume(self);
+    }
+    fn capture_png(&self, done: impl FnOnce(std::result::Result<Vec<u8>, String>) + 'static) {
+        ContentView::capture_png(self, done);
+    }
+    fn set_download_dir(&self, dir: PathBuf) {
+        ContentView::set_download_dir(self, dir);
+    }
+    fn set_ask_download_location(&self, ask: bool) {
+        ContentView::set_ask_download_location(self, ask);
+    }
+    fn resolve_permission(&self, request: u64, allow: Option<bool>) {
+        ContentView::resolve_permission(self, request, allow);
+    }
+    fn select_context_menu_item(&self, request: u64, item: Option<i32>) {
+        ContentView::select_context_menu_item(self, request, item);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
