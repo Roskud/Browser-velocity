@@ -132,6 +132,8 @@ export default {
   "menu.fullscreen": "Во весь экран",
   "menu.find": "Найти на странице…",
   "menu.translate": "Перевести страницу",
+  "toast.capture_saved": "Снимок сохранён в «Загрузки»: {name}",
+  "toast.capture_failed": "Не удалось сохранить снимок страницы",
   "menu.print": "Печать…",
   "menu.devtools": "Инструменты разработчика",
   "menu.clear_data": "Очистить данные браузера…",

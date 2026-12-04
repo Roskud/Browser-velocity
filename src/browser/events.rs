@@ -1645,6 +1645,7 @@ impl BrowserWindow {
                     view.print();
                 }
             }
+            Command::CapturePage => self.capture_page(core),
             Command::ViewSource => {
                 if let Some(tab) = self.strip.active() {
                     if tab.url.starts_with("http") {
@@ -2534,6 +2535,77 @@ impl BrowserWindow {
         if asked && self.overlay_kind() == Some("downloads") {
             self.close_overlay(core, "the engine's window for a held download opens");
         }
+    }
+}
+
+impl BrowserWindow {
+    /// A picture of the page as it is shown, saved as PNG in the downloads
+    /// folder under a name of its own; a notice says where.
+    pub fn capture_page(&mut self, core: &mut Core) {
+        let Some(view) = self.active_view() else {
+            return;
+        };
+        let site = self
+            .strip
+            .active()
+            .and_then(|tab| url::Url::parse(&tab.url).ok())
+            .and_then(|address| {
+                address
+                    .host_str()
+                    .map(|host| host.trim_start_matches("www.").to_string())
+            })
+            .filter(|host| !host.is_empty())
+            .unwrap_or_else(|| "page".to_string());
+        // Only letters, digits, dots and dashes of the site go into the name.
+        let site: String = site
+            .chars()
+            .map(|c| {
+                if c.is_alphanumeric() || c == '.' || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .take(60)
+            .collect();
+        let dir = core.download_dir();
+        let events = core.events.clone();
+        let window = self.id();
+        view.capture_png(move |picture| {
+            let saved = picture.and_then(|bytes| {
+                if bytes.is_empty() {
+                    return Err("the engine gave an empty picture".to_string());
+                }
+                std::fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
+                let path =
+                    crate::downloads::reserve_unique_path(&dir, &format!("Screenshot {site}.png"));
+                let written = std::fs::write(&path, &bytes).map_err(|err| err.to_string());
+                crate::downloads::release_path(&path);
+                written.map(|()| path)
+            });
+            let _ = events.send_event(crate::app::shell::UserEvent::Task(Box::new(move |app| {
+                let Some(win) = app.windows.get(&window) else {
+                    return;
+                };
+                match saved {
+                    Ok(path) => {
+                        let name = path
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        win.toast(
+                            "info",
+                            "toast.capture_saved",
+                            serde_json::json!({ "name": name }),
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(%err, "the page's picture could not be saved");
+                        win.toast("danger", "toast.capture_failed", serde_json::json!({}));
+                    }
+                }
+            })));
+        });
     }
 }
 

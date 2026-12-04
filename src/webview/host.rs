@@ -1978,6 +1978,14 @@ impl ContentView {
         }
     }
 
+    /// A picture of what this view shows, as PNG (see `win::capture_png`).
+    pub fn capture_png(&self, done: impl FnOnce(std::result::Result<Vec<u8>, String>) + 'static) {
+        #[cfg(windows)]
+        super::win::capture_png(&self.webview, done);
+        #[cfg(not(windows))]
+        done(Err("pictures of a page are taken by WebView2 only".into()));
+    }
+
     /// Closes the engine's own downloads window over this view (the
     /// self-test, once it has looked at it).
     pub fn close_download_dialog(&self) {

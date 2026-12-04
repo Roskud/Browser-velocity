@@ -130,6 +130,8 @@ export default {
   "menu.fullscreen": "На весь екран",
   "menu.find": "Знайти на сторінці…",
   "menu.translate": "Перекласти сторінку",
+  "toast.capture_saved": "Знімок збережено в «Завантаження»: {name}",
+  "toast.capture_failed": "Не вдалося зберегти знімок сторінки",
   "menu.print": "Друк…",
   "menu.devtools": "Інструменти розробника",
   "menu.clear_data": "Очистити дані браузера…",

@@ -152,6 +152,7 @@ pub fn resolve(stroke: KeyStroke) -> Option<Command> {
             _ if letter(b'M') => C::ToggleMuteTab,
             _ if letter(b'K') => C::DuplicateTab,
             _ if letter(b'A') => C::SearchTabs,
+            _ if letter(b'S') => C::CapturePage,
             Key::Delete => C::ClearBrowsingData,
             Key::Tab => C::PrevTab,
             Key::PageUp => C::MoveTabLeft,

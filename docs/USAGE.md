@@ -8,6 +8,7 @@
 | Ctrl+Tab, Ctrl+Shift+Tab, Ctrl+1…9 | Переключение вкладок |
 | Ctrl+Shift+K | Дублировать вкладку |
 | Ctrl+Shift+A | Поиск по открытым вкладкам окна |
+| Ctrl+Shift+S | Снимок страницы (PNG в папку загрузок) |
 | Ctrl+Shift+PageUp / PageDown | Переместить вкладку |
 | Ctrl+N / Ctrl+Shift+N | Новое окно / приватное окно |
 | Ctrl+L, F6, Alt+D | Адресная строка |

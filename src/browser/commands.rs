@@ -44,6 +44,8 @@ pub enum Command {
     ZoomOut,
     ZoomReset,
     Print,
+    /// A picture of the page as it is shown, saved as PNG.
+    CapturePage,
     ViewSource,
     DevTools,
     // Browser UI
@@ -102,6 +104,7 @@ const NAMED: &[(Command, &str)] = &[
     (Command::ZoomOut, "zoom_out"),
     (Command::ZoomReset, "zoom_reset"),
     (Command::Print, "print"),
+    (Command::CapturePage, "capture_page"),
     (Command::ViewSource, "view_source"),
     (Command::DevTools, "devtools"),
     (Command::MainMenu, "main_menu"),

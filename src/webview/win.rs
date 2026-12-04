@@ -1137,6 +1137,57 @@ fn keep_download_dialog_to_asked(webview: &ICoreWebView2) {
     }
 }
 
+/// A picture of what `webview` shows, as PNG: `done` gets its bytes, or why
+/// there are none. Only what the engine has drawn of the page - in the
+/// view's size - and nothing is sent anywhere.
+pub fn capture_png(
+    webview: &WebView,
+    done: impl FnOnce(std::result::Result<Vec<u8>, String>) + 'static,
+) {
+    use windows::Win32::System::Com::{IStream, STATFLAG_NONAME, STREAM_SEEK_SET};
+    use windows::Win32::UI::Shell::SHCreateMemStream;
+    // SAFETY: COM calls on a live WebView and on a stream made here, which
+    // the completion handler keeps until it has read it.
+    unsafe {
+        let Some(stream): Option<IStream> = SHCreateMemStream(None) else {
+            done(Err("no stream for the picture".into()));
+            return;
+        };
+        let done = RefCell::new(Some(done));
+        let kept = stream.clone();
+        let handler = CapturePreviewCompletedHandler::create(Box::new(move |result| {
+            let Some(done) = done.borrow_mut().take() else {
+                return Ok(());
+            };
+            if let Err(err) = result {
+                done(Err(err.message()));
+                return Ok(());
+            }
+            let read = (|| -> windows::core::Result<Vec<u8>> {
+                let mut stat = Default::default();
+                kept.Stat(&mut stat, STATFLAG_NONAME)?;
+                kept.Seek(0, STREAM_SEEK_SET, None)?;
+                let size = usize::try_from(stat.cbSize).unwrap_or(0);
+                let mut bytes = vec![0u8; size];
+                let mut got = 0u32;
+                kept.Read(bytes.as_mut_ptr().cast(), size as u32, Some(&mut got))
+                    .ok()?;
+                bytes.truncate(got as usize);
+                Ok(bytes)
+            })();
+            done(read.map_err(|err| err.message()));
+            Ok(())
+        }));
+        if let Err(err) = webview.webview().CapturePreview(
+            COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
+            &stream,
+            &handler,
+        ) {
+            tracing::warn!(error = %err.message(), "the page's picture could not be asked for");
+        }
+    }
+}
+
 /// Opens the engine's own downloads window over `webview` (see
 /// `DownloadAction::Review`). False if this engine has none.
 pub fn open_download_dialog(webview: &WebView) -> bool {
