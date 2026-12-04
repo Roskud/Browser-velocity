@@ -8,6 +8,7 @@
 //! own; the Servo build wires it to the engine (docs/SERVO-EXTENSIONS.md).
 //! The browser on WebView2 does not use it.
 
+pub mod access;
 pub mod content_scripts;
 pub mod i18n;
 pub mod messaging;
