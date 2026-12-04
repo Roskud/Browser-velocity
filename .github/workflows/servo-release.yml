@@ -6,8 +6,8 @@
 # (src/update: a pre-release, or a tag with a suffix, is never an update).
 # Its files carry "Servo" in their names, beside SHA256SUMS.txt.
 #
-# Until the browser has its Servo build (feature `servo-engine`, program
-# `velocity-servo`), the build step fails, and nothing is published.
+# Until the program on Servo (engines/velocity-servo) builds, the build
+# step fails, and nothing is published.
 name: Servo pre-release
 
 on:
@@ -54,6 +54,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: servo-release
+          workspaces: engines/velocity-servo
       - name: LLVM 22 or newer (Windows)
         if: runner.os == 'Windows'
         shell: bash
@@ -72,7 +73,11 @@ jobs:
       - name: Build Velocity on Servo
         shell: bash
         run: |
-          cargo build --release --locked --features servo-engine --bin velocity-servo
+          # The program on Servo is a crate of its own, with its own
+          # Cargo.lock (engines/velocity-servo): the stable build's
+          # dependencies are not moved by Servo's.
+          cd engines/velocity-servo
+          cargo build --release --locked
       - name: Package
         shell: bash
         env:
@@ -81,11 +86,11 @@ jobs:
           set -eu
           dir="dist/VelocityBrowser-Servo-$VERSION-windows-x64"
           mkdir -p "$dir"
-          cp target/release/velocity-servo.exe "$dir/"
+          cp engines/velocity-servo/target/release/velocity-servo.exe "$dir/"
           # Servo's `no-wgl` build draws through ANGLE: its two DLLs go
           # next to the program.
           for dll in libEGL.dll libGLESv2.dll; do
-            found=$(find target/release/build -path '*mozangle-*/out/*' -name "$dll" | head -n 1)
+            found=$(find engines/velocity-servo/target/release/build -path '*mozangle-*/out/*' -name "$dll" | head -n 1)
             test -n "$found" || { echo "::error::$dll was not built"; exit 1; }
             cp "$found" "$dir/"
           done
