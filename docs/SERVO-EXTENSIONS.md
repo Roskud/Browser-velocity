@@ -60,10 +60,41 @@ WebView2 запускает расширения Chrome сам (`src/extensions/
 
 ## JS-часть API
 
-Объект `chrome` (и `browser`) для страниц расширения и content scripts —
-отдельный файл, который внедряется через `UserContentManager`. Вызовы идут в
-Rust через мост страницы (этап 3 агента A, `velocity://` и JS→Rust), ответы
-приходят обратно. Пишется после того, как в main появится этот мост.
+`src/extensions/runtime/api.js` — объект `chrome` (и `browser`) для страниц
+расширения и content scripts: `runtime` (`id`, `getURL`, `getManifest`,
+`sendMessage`, `connect`, `lastError`, `onMessage`, `onConnect`, `onInstalled`,
+`onStartup`), `storage.local/sync/session` с `onChanged`, `tabs` (`query`,
+`get`, `create`, `update`, `remove`, `reload`, `sendMessage`, `connect`,
+события), `i18n.getMessage`. Решений в нём нет: каждый вызов уходит в браузер,
+отвечает Rust-часть runtime.
+
+Внедряется до скриптов расширения, после того как слой движка положил в
+страницу:
+- `__velocityExtensionTransport` — мост: `send(message)` в браузер и
+  `onMessage(fn)` для сообщений из него (этап 3 агента A, с номером кадра);
+- `__velocityExtensionId`, `__velocityExtensionManifest`,
+  `__velocityExtensionMessages` (сообщения i18n уже на языке браузера, с
+  разобранными `$NAME$`), `__velocityUiLanguage`.
+
+Сообщения моста:
+
+| Куда | Сообщение |
+|---|---|
+| в браузер | `{type:"call", id, method, args}` — вызов API (`storage.local.get`, `tabs.query`…) |
+| из браузера | `{type:"result", id, value}`, `{type:"error", id, message}` |
+| из браузера | `{type:"event", name, args}` — `storage.onChanged`, `tabs.onUpdated`… |
+| из браузера | `{type:"message", call, message, sender}` — сообщение этой части расширения |
+| в браузер | `{type:"answer", call, value}` или `{type:"no-answer", call}` |
+| в браузер | `{type:"port.post", port, message}`, `{type:"port.disconnect", port}` |
+| из браузера | `{type:"port.open", port, name, sender}`, `{type:"port.message", port, message}`, `{type:"port.closed", port}` |
+
+`runtime.connect`/`tabs.connect` — вызов, ответ на который — номер порта;
+отправленное до ответа ждёт его. Сообщения другим расширениям не
+поддерживаются (ответ — «Receiving end does not exist»).
+
+Проверено в Chromium поверх заменителя моста:
+`ui-tests/tests/extension-api.spec.js` (7 тестов). В Servo не проверено —
+моста там ещё нет.
 
 ## Чего нет и что не заявляется
 

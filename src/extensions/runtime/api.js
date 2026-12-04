@@ -1,0 +1,314 @@
+// Velocity Browser - the `chrome` object of extensions run by the browser's
+// own runtime (engines that run no extensions themselves: Servo).
+//
+// Put into an extension's pages and its content scripts before their own
+// scripts. Every call goes to the browser through `transport`, the bridge of
+// the engine's layer:
+//   transport.send(message)    - a JSON-able object to the browser;
+//   transport.onMessage(fn)    - fn(message) for each message from it.
+// A call is {type: "call", id, method, args}; the browser answers
+// {type: "result", id, value} or {type: "error", id, message}, and sends
+// {type: "event", name, args} for an event (storage.onChanged...) and
+// {type: "message", call, message, sender} for a message to this part.
+//
+// What the browser does with a call is Rust's (src/extensions/runtime):
+// this file only shapes Chrome's API over it - promises and callbacks,
+// lastError, events - and holds no decision of its own.
+(function install(global, transport) {
+  "use strict";
+  if (!transport || global.__velocityChrome) return;
+
+  let nextId = 1;
+  const pending = new Map();
+  let lastError = null;
+
+  /** A call to the browser: a promise of its answer. */
+  function call(method, args) {
+    const id = nextId++;
+    return new Promise((resolve, reject) => {
+      pending.set(id, { resolve, reject });
+      transport.send({ type: "call", id, method, args: args === undefined ? [] : args });
+    });
+  }
+
+  /**
+   * Chrome's two ways of answering: a promise, or a callback (with
+   * runtime.lastError set while it runs when the call failed). A function
+   * is never an argument the browser takes, so a last one is the callback.
+   */
+  function answer(promise, callback) {
+    if (!callback) return promise;
+    promise.then(
+      (value) => callback(value),
+      (error) => {
+        lastError = { message: String((error && error.message) || error) };
+        try {
+          callback();
+        } finally {
+          lastError = null;
+        }
+      }
+    );
+    return undefined;
+  }
+
+  function takeCallback(args) {
+    return typeof args[args.length - 1] === "function" ? args.pop() : null;
+  }
+
+  function api(method) {
+    return function (...args) {
+      const callback = takeCallback(args);
+      return answer(call(method, args), callback);
+    };
+  }
+
+  /** An event: addListener, removeListener, hasListener(s). */
+  function event() {
+    const listeners = new Set();
+    return {
+      addListener(listener) {
+        if (typeof listener === "function") listeners.add(listener);
+      },
+      removeListener(listener) {
+        listeners.delete(listener);
+      },
+      hasListener(listener) {
+        return listeners.has(listener);
+      },
+      hasListeners() {
+        return listeners.size > 0;
+      },
+      dispatch(...args) {
+        const results = [];
+        for (const listener of [...listeners]) {
+          try {
+            results.push(listener(...args));
+          } catch (error) {
+            console.error(error);
+          }
+        }
+        return results;
+      },
+    };
+  }
+
+  const events = {
+    "storage.onChanged": event(),
+    "runtime.onMessage": event(),
+    "runtime.onConnect": event(),
+    "runtime.onInstalled": event(),
+    "runtime.onStartup": event(),
+    "tabs.onUpdated": event(),
+    "tabs.onActivated": event(),
+    "tabs.onRemoved": event(),
+    "tabs.onCreated": event(),
+  };
+
+  function storageArea(area) {
+    const changed = event();
+    return {
+      get: api(`storage.${area}.get`),
+      set: api(`storage.${area}.set`),
+      remove: api(`storage.${area}.remove`),
+      clear: api(`storage.${area}.clear`),
+      getBytesInUse: api(`storage.${area}.getBytesInUse`),
+      onChanged: changed,
+    };
+  }
+
+  const storage = {
+    local: storageArea("local"),
+    sync: storageArea("sync"),
+    session: storageArea("session"),
+    onChanged: events["storage.onChanged"],
+  };
+
+  // Ports. One object for the extension's code from its creation on; the
+  // browser's number for it comes with the answer to `connect` (what is
+  // posted before that waits), or with `port.open` for one opened to us.
+  const ports = new Map();
+  function makePort(name, sender) {
+    let id = null;
+    let open = true;
+    const queued = [];
+    const port = {
+      name: name || "",
+      sender,
+      onMessage: event(),
+      onDisconnect: event(),
+      postMessage(message) {
+        if (!open) throw new Error("Attempting to use a disconnected port object");
+        if (id === null) queued.push(message);
+        else transport.send({ type: "port.post", port: id, message });
+      },
+      disconnect() {
+        if (!open) return;
+        open = false;
+        queued.length = 0;
+        if (id !== null) {
+          ports.delete(id);
+          transport.send({ type: "port.disconnect", port: id });
+        }
+      },
+    };
+    const control = {
+      port,
+      opened(number) {
+        id = number;
+        if (!open) {
+          transport.send({ type: "port.disconnect", port: id });
+          return;
+        }
+        ports.set(id, control);
+        for (const message of queued.splice(0)) transport.send({ type: "port.post", port: id, message });
+      },
+      closed() {
+        if (!open) return;
+        open = false;
+        queued.length = 0;
+        if (id !== null) ports.delete(id);
+        port.onDisconnect.dispatch(port);
+      },
+    };
+    return control;
+  }
+
+  function connect(method, args, name) {
+    const control = makePort(name);
+    call(method, args).then(
+      (number) => control.opened(number),
+      () => control.closed()
+    );
+    return control.port;
+  }
+
+  const runtime = {
+    get lastError() {
+      return lastError || undefined;
+    },
+    get id() {
+      return global.__velocityExtensionId || "";
+    },
+    getURL(path) {
+      return `chrome-extension://${runtime.id}/${String(path).replace(/^\/+/, "")}`;
+    },
+    getManifest() {
+      return global.__velocityExtensionManifest || {};
+    },
+    sendMessage(...args) {
+      // (extensionId?, message, options?, callback?), as Chrome reads it:
+      // a string first, with more after it, is an extension's id. Only its
+      // own is served: messages to other extensions are not supported.
+      const callback = takeCallback(args);
+      let message = args[0];
+      if (args.length >= 2 && (typeof args[0] === "string" || args[0] === null || args[0] === undefined)) {
+        if (args[0] && args[0] !== runtime.id) {
+          return answer(Promise.reject(new Error("Could not establish connection. Receiving end does not exist.")), callback);
+        }
+        message = args[1];
+      }
+      return answer(call("runtime.sendMessage", [message]), callback);
+    },
+    connect(...args) {
+      const info = args.find((arg) => arg && typeof arg === "object") || {};
+      return connect("runtime.connect", [info.name || ""], info.name);
+    },
+    openOptionsPage: api("runtime.openOptionsPage"),
+    onMessage: events["runtime.onMessage"],
+    onConnect: events["runtime.onConnect"],
+    onInstalled: events["runtime.onInstalled"],
+    onStartup: events["runtime.onStartup"],
+  };
+
+  const tabs = {
+    query: api("tabs.query"),
+    get: api("tabs.get"),
+    create: api("tabs.create"),
+    update: api("tabs.update"),
+    remove: api("tabs.remove"),
+    reload: api("tabs.reload"),
+    sendMessage(tabId, message, ...rest) {
+      const callback = takeCallback(rest);
+      const options = rest[0] || {};
+      return answer(call("tabs.sendMessage", [tabId, message, options.frameId ?? null]), callback);
+    },
+    connect(tabId, info) {
+      return connect("tabs.connect", [tabId, (info && info.name) || "", (info && info.frameId) ?? null], info && info.name);
+    },
+    onUpdated: events["tabs.onUpdated"],
+    onActivated: events["tabs.onActivated"],
+    onRemoved: events["tabs.onRemoved"],
+    onCreated: events["tabs.onCreated"],
+  };
+
+  const messages = global.__velocityExtensionMessages || {};
+  const i18n = {
+    getMessage(name, substitutions) {
+      // The browser gives the page its messages, already in its language
+      // and with placeholders resolved to $1..$9; only those are left.
+      const text = messages[String(name).toLowerCase()];
+      if (text === undefined) return "";
+      const values = substitutions === undefined ? [] : [].concat(substitutions).map(String);
+      return text.replace(/\$(\$|[1-9])/g, (_, which) => (which === "$" ? "$" : values[Number(which) - 1] ?? ""));
+    },
+    getUILanguage() {
+      return global.__velocityUiLanguage || "en";
+    },
+  };
+
+  transport.onMessage((message) => {
+    if (!message || typeof message !== "object") return;
+    if (message.type === "result" || message.type === "error") {
+      const waiting = pending.get(message.id);
+      if (!waiting) return;
+      pending.delete(message.id);
+      if (message.type === "result") waiting.resolve(message.value);
+      else waiting.reject(new Error(message.message || "Unknown error"));
+    } else if (message.type === "event") {
+      const target = events[message.name];
+      if (target) target.dispatch(...(message.args || []));
+      if (message.name === "storage.onChanged") {
+        const [changes, area] = message.args || [];
+        if (storage[area]) storage[area].onChanged.dispatch(changes);
+      }
+    } else if (message.type === "message") {
+      // onMessage: the first listener that answers (sendResponse, or a
+      // promise it returns) answers; one that returns true keeps the
+      // channel open for an answer later.
+      let answered = false;
+      const respond = (value) => {
+        if (answered) return;
+        answered = true;
+        transport.send({ type: "answer", call: message.call, value });
+      };
+      const results = events["runtime.onMessage"].dispatch(message.message, message.sender || {}, respond);
+      let waiting = false;
+      for (const result of results) {
+        if (result === true) waiting = true;
+        else if (result && typeof result.then === "function") {
+          waiting = true;
+          result.then(respond, () => respond(undefined));
+        }
+      }
+      if (!answered && !waiting) transport.send({ type: "no-answer", call: message.call });
+    } else if (message.type === "port.open") {
+      const control = makePort(message.name, message.sender || {});
+      control.opened(message.port);
+      events["runtime.onConnect"].dispatch(control.port);
+    } else if (message.type === "port.message") {
+      const control = ports.get(message.port);
+      if (control) control.port.onMessage.dispatch(message.message, control.port);
+    } else if (message.type === "port.closed") {
+      const control = ports.get(message.port);
+      if (control) control.closed();
+    }
+  });
+
+  const chrome = Object.freeze({ runtime, storage, tabs, i18n });
+  Object.defineProperty(global, "__velocityChrome", { value: chrome });
+  if (!global.chrome || !global.chrome.runtime || !global.chrome.runtime.id) {
+    Object.defineProperty(global, "chrome", { value: chrome, configurable: true });
+  }
+  if (!global.browser) Object.defineProperty(global, "browser", { value: chrome, configurable: true });
+})(globalThis, globalThis.__velocityExtensionTransport);
