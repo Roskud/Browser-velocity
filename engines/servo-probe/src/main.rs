@@ -24,9 +24,53 @@ use servo::{
 const PAGE_TITLE: &str = "Velocity Servo probe";
 /// The page's background: looked for in the middle of the picture.
 const PAGE_COLOUR: [u8; 3] = [0x6a, 0x4c, 0xff];
+/// The page: its background, a white square at 40,40 (120 px) and a line of
+/// black text in the band from y = 400 to y = 480. Where each lands is
+/// checked on the picture: layout, painting and fonts.
 const PAGE: &str = "<!doctype html><html><head><meta charset=utf-8><title>pending</title>\
-<style>html,body{margin:0;height:100%;background:#6a4cff}</style></head><body>\
+<style>html,body{margin:0;height:100%;background:#6a4cff}\
+#square{position:absolute;left:40px;top:40px;width:120px;height:120px;background:#fff}\
+#text{position:absolute;left:40px;top:400px;height:80px;font:64px sans-serif;color:#000;\
+white-space:nowrap;overflow:hidden}</style></head><body>\
+<div id=square></div><div id=text>Velocity Servo</div>\
 <script>document.title = 'Velocity Servo ' + 'probe';</script></body></html>";
+
+/// What the picture of the page shows, and whether it is what was asked.
+fn picture_matches(image: &servo::RgbaImage) -> (bool, String) {
+    let (width, height) = image.dimensions();
+    if width < 600 || height < 500 {
+        return (false, format!("{width}x{height}: smaller than the page"));
+    }
+    let pixel = |x: u32, y: u32| {
+        let [r, g, b, _] = image.get_pixel(x, y).0;
+        [r, g, b]
+    };
+    let close = |a: [u8; 3], b: [u8; 3]| a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 6);
+    let middle = pixel(width / 2, height / 2);
+    let square = pixel(100, 100);
+    let beside = pixel(200, 100);
+    // Glyphs: dark pixels in the text's band, none in the same band above it.
+    let dark = |y0: u32, y1: u32| {
+        (y0..y1)
+            .flat_map(|y| (40..width - 40).map(move |x| (x, y)))
+            .filter(|&(x, y)| pixel(x, y).iter().all(|&c| c < 60))
+            .count()
+    };
+    let text = dark(400, 480);
+    let above = dark(300, 380);
+    let passed = close(middle, PAGE_COLOUR)
+        && close(square, [255, 255, 255])
+        && close(beside, PAGE_COLOUR)
+        && text > 500
+        && above == 0;
+    (
+        passed,
+        format!(
+            "{width}x{height}; background {middle:?} (asked {PAGE_COLOUR:?}), square {square:?}, \
+             beside it {beside:?}, dark pixels of the text {text} (above it {above})"
+        ),
+    )
+}
 
 /// What the stand-in proxy was asked, in order: each connection's first
 /// line and, inside a CONNECT tunnel, the first line of what came through it.
@@ -278,21 +322,14 @@ fn main() {
     let frames = delegate.frames.get();
     match picture.borrow_mut().take() {
         Some(Ok(image)) => {
-            let (width, height) = image.dimensions();
-            let middle = image.get_pixel(width / 2, height / 2).0;
-            let close = |a: u8, b: u8| a.abs_diff(b) <= 6;
-            let drawn = close(middle[0], PAGE_COLOUR[0])
-                && close(middle[1], PAGE_COLOUR[1])
-                && close(middle[2], PAGE_COLOUR[2]);
+            let (drawn, detail) = picture_matches(&image);
             if let Some(path) = &picture_path {
                 let _ = image.save(path);
             }
             report.check(
                 "page_is_drawn",
                 drawn,
-                format!(
-                    "{width}x{height}, the middle is {middle:?}, the page's colour {PAGE_COLOUR:?}; frames painted: {frames}"
-                ),
+                format!("{detail}; frames painted: {frames}"),
             );
         }
         Some(Err(err)) => report.check(

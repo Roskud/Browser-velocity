@@ -2,6 +2,7 @@
 //!
 //! 1. Decides whether the GUI shell is compiled (`cfg(shell)`): always on
 //!    Windows, and on other platforms only with the `linux-dev-shell` feature.
+//!    `cfg(servo)` marks a build on the Servo engine (`servo-engine`).
 //! 2. Embeds every file under `ui/` into the binary as a sorted static table so
 //!    the internal pages are served from memory (no file-system access and
 //!    therefore no path traversal surface at runtime).
@@ -16,6 +17,7 @@ use std::{
 
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(shell)");
+    println!("cargo:rustc-check-cfg=cfg(servo)");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=ui");
     println!("cargo:rerun-if-changed=assets");
@@ -24,6 +26,9 @@ fn main() {
     let dev_shell = env::var("CARGO_FEATURE_LINUX_DEV_SHELL").is_ok();
     if target_os == "windows" || dev_shell {
         println!("cargo:rustc-cfg=shell");
+    }
+    if env::var("CARGO_FEATURE_SERVO_ENGINE").is_ok() {
+        println!("cargo:rustc-cfg=servo");
     }
 
     embed_ui_assets();
