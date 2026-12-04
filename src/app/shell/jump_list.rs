@@ -9,6 +9,9 @@
 //! browser's program; it is written again when the browser's language
 //! changes.
 
+// Only Windows has the tasks; the rest is used by its part and the tests.
+#![cfg_attr(not(windows), allow(dead_code))]
+
 /// The tasks' titles in the browser's language ("ru", "uk", anything else
 /// English): new window, new private window.
 pub fn labels(language: &str) -> (&'static str, &'static str) {
