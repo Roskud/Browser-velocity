@@ -232,7 +232,7 @@ version = "1.12"
 version = "0.48.1"
 
 [dependencies.rusqlite]
-version = "0.38"
+version = "0.43"
 features = ["bundled"]
 
 [dependencies.rustc-hash]

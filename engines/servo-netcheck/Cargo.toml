@@ -23,6 +23,9 @@ servo = { version = "=0.8.0", features = ["no-wgl"] }
 # a proxy tunnel to the address's own port, and WebSocket through the proxy.
 [patch.crates-io]
 servo-net = { path = "../patches/servo-net" }
+# One SQLite for the whole program (engines/patches/SQLITE.md).
+servo-storage = { path = "../patches/servo-storage" }
+sea-query-rusqlite = { path = "../patches/sea-query-rusqlite" }
 
 # Not a member of the browser's workspace.
 [workspace]
