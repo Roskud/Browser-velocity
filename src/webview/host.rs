@@ -1960,6 +1960,24 @@ impl ContentView {
         }
     }
 
+    /// Calls a method of the engine's DevTools protocol in this view,
+    /// inside the process (no debugging port): the self-test's virtual
+    /// authenticator. `Err` where the engine has no such protocol.
+    pub fn devtools_call(
+        &self,
+        method: &str,
+        params: &str,
+        done: impl FnOnce(std::result::Result<String, String>) + 'static,
+    ) {
+        #[cfg(windows)]
+        super::win::devtools_call(&self.webview, method, params, done);
+        #[cfg(not(windows))]
+        {
+            let _ = (method, params);
+            done(Err("only WebView2 is asked".into()));
+        }
+    }
+
     /// Is the engine's own downloads window open over this view (the
     /// self-test)? `None` where the engine has none.
     pub fn download_dialog_open(&self) -> Option<bool> {

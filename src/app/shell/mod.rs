@@ -1845,6 +1845,7 @@ impl App {
     /// may create or destroy a WebView belongs here.
     fn pump(&mut self, target: &EventLoopWindowTarget<UserEvent>) {
         self.process_actions(target);
+        self.refocus_after_extension_window();
         let now = Instant::now();
 
         if self.warmup_due.map(|due| now >= due).unwrap_or(false) {

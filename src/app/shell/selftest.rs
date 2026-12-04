@@ -501,6 +501,12 @@ fn serve(
             "",
             hostile_page(internal_url).into_bytes(),
         ),
+        "/webauthn" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            "",
+            WEBAUTHN_PAGE.as_bytes().to_vec(),
+        ),
         "/move-page" => (
             "200 OK",
             "text/html; charset=utf-8",
@@ -575,6 +581,8 @@ pub struct SelfTest {
     /// Progress of `step_tab_move`: phase, the tab, its first window, its
     /// view, the page's answer.
     tab_move: Option<TabMoveCheck>,
+    /// Progress of `step_webauthn`.
+    webauthn: Option<WebAuthnCheck>,
     /// Where the engine writes its record of its network activity for the
     /// network contexts created during the test (see `webview::net_log`).
     net_log_dir: PathBuf,
@@ -1108,6 +1116,11 @@ impl SelfTest {
                     run: step_extension,
                 },
                 Step {
+                    name: "webauthn_signs_in_with_a_passkey_in_a_tab",
+                    timeout: second(60),
+                    run: step_webauthn,
+                },
+                Step {
                     name: "tab_moves_to_another_window_as_it_is",
                     timeout: second(40),
                     run: step_tab_move,
@@ -1161,6 +1174,7 @@ impl SelfTest {
             memory_short: None,
             extension_windows: None,
             tab_move: None,
+            webauthn: None,
             net_log_dir,
             names: None,
             webrtc: None,
@@ -3229,6 +3243,214 @@ fn step_import(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     }
 }
 
+/// The page of `step_webauthn`: on `http://localhost` (a secure context,
+/// and a name WebAuthn takes as a relying party), it registers a passkey
+/// and signs in with it the ways sites do - naming the credential (a
+/// security key for a second factor, as GitHub asks) and not naming it (a
+/// passkey) - and asks for a credential the authenticator does not have,
+/// which has to fail as WebAuthn says, not hang. What came of each goes
+/// into an attribute of the page.
+const WEBAUTHN_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>WebAuthn test</title></head><body><p>WebAuthn</p><script>
+window.__run = async () => {
+  const out = { secure: window.isSecureContext, api: typeof PublicKeyCredential === "function" };
+  const random = (n) => crypto.getRandomValues(new Uint8Array(n));
+  try {
+    const cred = await navigator.credentials.create({ publicKey: {
+      rp: { id: "localhost", name: "Velocity self-test" },
+      user: { id: random(16), name: "selftest", displayName: "Self-test" },
+      challenge: random(32),
+      pubKeyCredParams: [{ type: "public-key", alg: -7 }, { type: "public-key", alg: -257 }],
+      authenticatorSelection: { residentKey: "required", userVerification: "required" },
+      timeout: 20000,
+    } });
+    out.created = cred.type;
+    const named = await navigator.credentials.get({ publicKey: {
+      challenge: random(32), rpId: "localhost",
+      allowCredentials: [{ type: "public-key", id: cred.rawId }],
+      userVerification: "required", timeout: 20000,
+    } });
+    out.named = named.id === cred.id;
+    // User present and verified (flags of the authenticator data).
+    out.flags = new Uint8Array(named.response.authenticatorData)[32];
+    const passkey = await navigator.credentials.get({ publicKey: { challenge: random(32), rpId: "localhost", userVerification: "required", timeout: 20000 } });
+    out.passkey = passkey.id === cred.id && !!passkey.response.userHandle;
+    try {
+      await navigator.credentials.get({ publicKey: {
+        challenge: random(32), rpId: "localhost",
+        allowCredentials: [{ type: "public-key", id: random(32) }], timeout: 3000,
+      } });
+      out.unknown = "signed in with a credential it does not have";
+    } catch (error) {
+      out.unknown = error.name;
+    }
+  } catch (error) {
+    out.error = error.name + ": " + error.message;
+  }
+  document.documentElement.setAttribute("data-webauthn", JSON.stringify(out));
+};
+</script></body></html>"#;
+
+/// Progress of `step_webauthn`.
+struct WebAuthnCheck {
+    phase: u8,
+    tab: TabId,
+    /// What the engine answered to the setting up of the authenticator.
+    setup: Arc<std::sync::Mutex<Option<Result<String, String>>>>,
+    answer: Arc<std::sync::Mutex<Option<String>>>,
+    asked: Option<Instant>,
+}
+
+/// WebAuthn works in a tab of Velocity as sites use it: a passkey is
+/// registered, then used to sign in both by name (a security key as a
+/// second factor) and without one (a passkey), user verification and all;
+/// a credential the authenticator does not have is refused with the error
+/// WebAuthn names (NotAllowedError), not left hanging. The origin and the
+/// relying party are the page's own (`localhost`), and it is a secure
+/// context. The authenticator is the engine's virtual one, set up through
+/// its DevTools protocol inside the process (no debugging port) - the
+/// hardware (a security key, Windows Hello) is not there to test with; the
+/// browser's part, the engine's WebAuthn in a tab, is what is tested.
+fn step_webauthn(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    if !cfg!(windows) {
+        return Poll::Skip("the engine's virtual authenticator is WebView2's".into());
+    }
+    let url = format!("http://localhost:{}/webauthn", test.server.port);
+    let core = &mut app.core;
+    let Some(win) = app.windows.values_mut().find(|win| !win.private) else {
+        return Poll::Fail("no window".into());
+    };
+    if first {
+        let tab = win.open_tab(
+            core,
+            &url,
+            crate::tabs::InsertAt::End,
+            true,
+            None,
+            crate::tabs::DEFAULT_CONTEXT,
+        );
+        test.webauthn = Some(WebAuthnCheck {
+            phase: 0,
+            tab,
+            setup: Arc::new(std::sync::Mutex::new(None)),
+            answer: Arc::new(std::sync::Mutex::new(None)),
+            asked: None,
+        });
+        return Poll::Pending;
+    }
+    let Some(check) = test.webauthn.as_mut() else {
+        return Poll::Fail("the step was not started".into());
+    };
+    let Some(state) = win.strip.get(check.tab) else {
+        return Poll::Fail("the tab is gone".into());
+    };
+    let (loading, tab_url) = (state.loading, state.url.clone());
+    let Some(view) = win.view(check.tab) else {
+        return Poll::Pending;
+    };
+    let setup = check.setup.lock().ok().and_then(|mut slot| slot.take());
+    match check.phase {
+        // The page is there: the engine's virtual authenticator, with a
+        // user who is present and verified.
+        0 => {
+            if loading || !tab_url.ends_with("/webauthn") {
+                return Poll::Pending;
+            }
+            let slot = check.setup.clone();
+            view.devtools_call("WebAuthn.enable", r#"{"enableUI":false}"#, move |answer| {
+                if let Ok(mut slot) = slot.lock() {
+                    *slot = Some(answer);
+                }
+            });
+            check.phase = 1;
+            Poll::Pending
+        }
+        1 => {
+            let Some(answer) = setup else {
+                return Poll::Pending;
+            };
+            if let Err(err) = answer {
+                return Poll::Fail(format!(
+                    "the engine's WebAuthn could not be set up for the test: {err}"
+                ));
+            }
+            let slot = check.setup.clone();
+            view.devtools_call(
+                "WebAuthn.addVirtualAuthenticator",
+                r#"{"options":{"protocol":"ctap2","transport":"usb","hasResidentKey":true,"hasUserVerification":true,"isUserVerified":true,"automaticPresenceSimulation":true}}"#,
+                move |answer| {
+                    if let Ok(mut slot) = slot.lock() {
+                        *slot = Some(answer);
+                    }
+                },
+            );
+            check.phase = 2;
+            Poll::Pending
+        }
+        2 => {
+            let Some(answer) = setup else {
+                return Poll::Pending;
+            };
+            if let Err(err) = answer {
+                return Poll::Fail(format!("no virtual authenticator: {err}"));
+            }
+            view.eval("window.__run()");
+            check.phase = 3;
+            Poll::Pending
+        }
+        _ => {
+            let answer = check.answer.lock().ok().and_then(|mut slot| slot.take());
+            let result = answer
+                .as_deref()
+                .and_then(|answer| serde_json::from_str::<Value>(answer).ok())
+                .and_then(|answer| answer.as_str().map(str::to_string))
+                .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+            let Some(result) = result else {
+                if check
+                    .asked
+                    .is_none_or(|asked| asked.elapsed() >= Duration::from_millis(400))
+                {
+                    let slot = check.answer.clone();
+                    view.eval_with_result(
+                        "document.documentElement.getAttribute('data-webauthn')",
+                        move |answer| {
+                            if let Ok(mut slot) = slot.lock() {
+                                *slot = Some(answer);
+                            }
+                        },
+                    );
+                    check.asked = Some(Instant::now());
+                }
+                return Poll::Pending;
+            };
+            let flags = result["flags"].as_u64().unwrap_or(0);
+            let ok = result["secure"] == true
+                && result["api"] == true
+                && result["created"] == "public-key"
+                && result["named"] == true
+                && result["passkey"] == true
+                && flags & 0b101 == 0b101
+                && result["unknown"] == "NotAllowedError"
+                && result.get("error").is_none();
+            let tab = check.tab;
+            let core = &mut app.core;
+            if let Some(win) = app
+                .windows
+                .values_mut()
+                .find(|win| win.strip.get(tab).is_some())
+            {
+                win.close_tab(core, tab);
+            }
+            if ok {
+                Poll::Pass(format!(
+                    "on http://localhost, a secure context: a passkey was registered and used to sign in by name (a second factor) and without a name (a passkey), the user present and verified (flags {flags:#04x}); an unknown credential was refused with NotAllowedError"
+                ))
+            } else {
+                Poll::Fail(format!("WebAuthn in a tab: {result}"))
+            }
+        }
+    }
+}
+
 /// Progress of `step_tab_move`.
 struct TabMoveCheck {
     phase: u8,
@@ -3574,6 +3796,7 @@ struct WindowsCheck {
     asked: Option<Instant>,
     opened_before: u64,
     detail: String,
+    since: Option<Instant>,
 }
 
 /// An extension that opens a window of its own - the way a password manager
@@ -3833,6 +4056,47 @@ fn step_extension_windows(test: &mut SelfTest, app: &mut App, first: bool) -> Po
                 created["height"],
                 second,
             );
+            // Its windows closed, the page that asked has the focus back.
+            check.phase = 4;
+            check.asked = None;
+            check.since = Some(Instant::now());
+            Poll::Pending
+        }
+        // The page in the tab has the focus again: a password manager's page
+        // waits for it before it hands a passkey request on to the system's
+        // own once its window is closed.
+        4 => {
+            let answer = check.answer.lock().ok().and_then(|mut slot| slot.take());
+            let focused = answer.as_deref().map(str::trim) == Some("true");
+            if !focused {
+                if check
+                    .since
+                    .is_some_and(|since| since.elapsed() > Duration::from_secs(5))
+                {
+                    return Poll::Fail(format!(
+                        "{}; but the page in the tab did not get the focus back once the extension's window closed ({answer:?})",
+                        check.detail
+                    ));
+                }
+                if check
+                    .asked
+                    .is_none_or(|asked| asked.elapsed() >= Duration::from_millis(300))
+                {
+                    if let Some(view) = app.windows.values().find_map(|win| win.view(tab)) {
+                        let slot = check.answer.clone();
+                        view.eval_with_result("document.hasFocus()", move |answer| {
+                            if let Ok(mut slot) = slot.lock() {
+                                *slot = Some(answer);
+                            }
+                        });
+                        check.asked = Some(Instant::now());
+                    }
+                }
+                return Poll::Pending;
+            }
+            check
+                .detail
+                .push_str("; the page in the tab had the focus back");
             // Removed, the bridge goes.
             check.phase = 3;
             let slot = check.report.clone();

@@ -1043,6 +1043,41 @@ pub enum DownloadControl {
     Check,
 }
 
+/// Calls `method` of the engine's DevTools protocol on `webview`, inside
+/// the process - no debugging port is opened, nothing outside the browser
+/// can reach it. Only the self-test uses it (a virtual authenticator to
+/// test WebAuthn with); `done` gets the answer's JSON or the error.
+pub fn devtools_call(
+    webview: &WebView,
+    method: &str,
+    params: &str,
+    done: impl FnOnce(std::result::Result<String, String>) + 'static,
+) {
+    let done = Rc::new(RefCell::new(Some(done)));
+    let answered = done.clone();
+    let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
+        move |result: windows::core::Result<()>, json: String| {
+            if let Some(done) = answered.borrow_mut().take() {
+                done(result.map(|()| json).map_err(|err| err.message()));
+            }
+            Ok(())
+        },
+    ));
+    // SAFETY: a call on a live WebView; the strings live for the call.
+    let asked = unsafe {
+        webview.webview().CallDevToolsProtocolMethod(
+            &HSTRING::from(method),
+            &HSTRING::from(params),
+            &handler,
+        )
+    };
+    if let Err(err) = asked {
+        if let Some(done) = done.borrow_mut().take() {
+            done(Err(err.message()));
+        }
+    }
+}
+
 /// Is the engine's own downloads window open over `webview`? `None` if this
 /// engine has none.
 pub fn download_dialog_open(webview: &WebView) -> Option<bool> {

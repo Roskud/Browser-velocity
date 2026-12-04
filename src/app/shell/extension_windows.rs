@@ -62,6 +62,9 @@ pub struct ExtensionWindows {
     /// Windows opened and calls answered since the start (the self-test).
     pub opened: u64,
     pub calls: u64,
+    /// A window closed: the page it was opened over gets the focus back
+    /// (`App::refocus_after_extension_window`).
+    refocus: bool,
 }
 
 impl Default for ExtensionWindows {
@@ -76,6 +79,7 @@ impl Default for ExtensionWindows {
             next_tab: rules::FIRST_TAB_ID,
             opened: 0,
             calls: 0,
+            refocus: false,
         }
     }
 }
@@ -282,7 +286,13 @@ impl ExtensionWindows {
         self.tell(&own.context, &own.extension, "onRemoved", json!([id]));
         own.view.set_visible(false);
         drop(own);
+        self.refocus = true;
         true
+    }
+
+    /// Was a window closed since this was last asked?
+    pub fn take_refocus(&mut self) -> bool {
+        std::mem::take(&mut self.refocus)
     }
 
     /// The bridges and windows of `context` go: its engine is gone, and
@@ -599,6 +609,35 @@ impl App {
             loading: true,
         });
         Ok(id)
+    }
+
+    /// An extension's window closed: the browser's window and the page in
+    /// its active tab get the focus back, as in Chrome when such a window
+    /// closes. A password manager's page waits for that focus before it
+    /// hands a passkey request on to the system's own (Windows Hello, a
+    /// security key) once its window, offering it, is closed: without it
+    /// the request waited minutes and then failed.
+    pub(crate) fn refocus_after_extension_window(&mut self) {
+        if !self.extension_windows.take_refocus() {
+            return;
+        }
+        // Another of its windows still open keeps the focus where it is.
+        if !self.extension_windows.windows.is_empty() {
+            return;
+        }
+        let Some(id) = self
+            .browser_window_for_extensions()
+            .map(|win| win.window.id())
+        else {
+            return;
+        };
+        if let Some(win) = self.windows.get(&id) {
+            win.window.set_focus();
+            if let Some(view) = win.active_view() {
+                view.focus();
+            }
+        }
+        self.touch_focus(id);
     }
 
     /// The browser's window an extension is told about: the one used last,
