@@ -6,7 +6,7 @@
 встроенные прокси и VPN-подписки, защита приватности, перенос данных из других
 браузеров и гибкая настройка внешнего вида — в одном окне.
 
-Версия 0.1.57. [Скачать последнюю сборку](https://github.com/Roskud/Browser-velocity/releases/latest) ·
+Версия 0.1.58. [Скачать последнюю сборку](https://github.com/Roskud/Browser-velocity/releases/latest) ·
 [Сайт браузера](https://roskud.github.io/Browser-velocity/).
 
 ![Вкладки и адресная строка Velocity Browser, тёмная тема](docs/screenshot-chrome.png)
