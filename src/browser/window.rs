@@ -40,6 +40,8 @@ use crate::{
 pub(crate) mod extension_popup;
 mod passwords;
 pub mod recovery;
+mod tab_move;
+pub use tab_move::MovingTab;
 
 /// The least time between two states sent to the toolbar.
 const STATE_GAP: std::time::Duration = std::time::Duration::from_millis(33);
@@ -95,6 +97,8 @@ pub enum InitialTabs {
     Urls(Vec<String>),
     /// A saved window; tabs other than the active one stay unloaded.
     Restore(SessionWindow),
+    /// A tab moved from another window (`tab_move`), as it is.
+    Moved(Box<MovingTab>),
 }
 
 pub struct WindowOptions {
@@ -540,6 +544,20 @@ impl BrowserWindow {
                     first = false;
                 }
                 if this.strip.is_empty() {
+                    this.open_tab(
+                        core,
+                        "velocity://newtab",
+                        InsertAt::End,
+                        true,
+                        None,
+                        DEFAULT_CONTEXT,
+                    );
+                }
+            }
+            InitialTabs::Moved(moving) => {
+                if let Err(moving) = this.adopt_tab(core, moving, InsertAt::End) {
+                    // Never the case: the window is made of the tab's kind.
+                    tracing::warn!(private = moving.private, "a moved tab was not taken in");
                     this.open_tab(
                         core,
                         "velocity://newtab",

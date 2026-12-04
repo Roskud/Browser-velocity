@@ -226,6 +226,150 @@ impl App {
         }
     }
 
+    /// Moves tab `tab` of window `from` to `to` (see `browser::window::
+    /// tab_move`). A point on the screen where a dragged tab was dropped
+    /// that is over the tabs of another window of the same kind puts it
+    /// there; elsewhere it gets a new window there - or, if it was its
+    /// window's only tab, that window goes there instead.
+    fn move_tab(
+        &mut self,
+        target: &EventLoopWindowTarget<UserEvent>,
+        from: WindowId,
+        tab: TabId,
+        to: state::TabDestination,
+    ) {
+        use state::TabDestination;
+        let Some(source) = self.windows.get(&from) else {
+            return;
+        };
+        let private = source.private;
+        let to = match to {
+            TabDestination::NewWindow { at: Some(point) } => self
+                .window_with_tabs_at(point, from, private)
+                .unwrap_or(TabDestination::NewWindow { at: Some(point) }),
+            other => other,
+        };
+        let only_tab = source.strip.len() <= 1;
+        let placement = {
+            let size = source.window.outer_size();
+            let position = source
+                .window
+                .outer_position()
+                .unwrap_or(tao::dpi::PhysicalPosition::new(0, 0));
+            let (x, y) = match &to {
+                TabDestination::NewWindow { at: Some((x, y)) } => (*x - 120, *y - 16),
+                _ => (position.x + 40, position.y + 40),
+            };
+            crate::tabs::session::WindowPlacement {
+                x,
+                y,
+                width: size.width,
+                height: size.height,
+                maximized: false,
+            }
+        };
+        match &to {
+            TabDestination::NewWindow { at } if only_tab => {
+                // Its only tab dragged out: the window itself moves there.
+                if let (Some(_), Some(win)) = (at, self.windows.get(&from)) {
+                    win.window.set_maximized(false);
+                    win.window
+                        .set_outer_position(tao::dpi::PhysicalPosition::new(
+                            placement.x,
+                            placement.y,
+                        ));
+                }
+                return;
+            }
+            TabDestination::Window { id, .. } if *id == from || !self.windows.contains_key(id) => {
+                return;
+            }
+            _ => {}
+        }
+        let core = &mut self.core;
+        let Some(moving) = self
+            .windows
+            .get_mut(&from)
+            .and_then(|win| win.take_tab_for_move(core, tab))
+        else {
+            return;
+        };
+        match to {
+            TabDestination::NewWindow { .. } => {
+                tracing::debug!(tab, "a tab moves to a new window");
+                let opened = self.open_window(
+                    target,
+                    WindowOptions {
+                        private,
+                        placement: Some(placement).filter(|p| p.is_sane()),
+                        tabs: InitialTabs::Moved(moving),
+                    },
+                );
+                if opened.is_none() {
+                    tracing::error!("the window for a moved tab could not be made");
+                }
+            }
+            TabDestination::Window { id, index } => {
+                let core = &mut self.core;
+                let Some(win) = self.windows.get_mut(&id) else {
+                    return;
+                };
+                match win.adopt_tab(core, moving, crate::tabs::InsertAt::Index(index)) {
+                    Ok(_) => {
+                        win.window.set_focus();
+                        self.touch_focus(id);
+                        tracing::debug!(tab, "a tab moved to another window");
+                    }
+                    Err(moving) => {
+                        // Not a window it may go to: it goes back.
+                        if let Some(source) = self.windows.get_mut(&from) {
+                            source.closing = false;
+                            let _ = source.adopt_tab(
+                                &mut self.core,
+                                moving,
+                                crate::tabs::InsertAt::End,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The window of the same kind (private or not) whose tabs are at
+    /// `point` (physical pixels of the screen), other than `except`, and
+    /// where among its tabs.
+    fn window_with_tabs_at(
+        &self,
+        (x, y): (i32, i32),
+        except: WindowId,
+        private: bool,
+    ) -> Option<state::TabDestination> {
+        // The top of a window, where its tabs are, in logical pixels.
+        const TAB_BAND: f64 = 48.0;
+        self.focus_order
+            .iter()
+            .rev()
+            .filter(|id| **id != except)
+            .filter_map(|id| self.windows.get(id).map(|win| (*id, win)))
+            .filter(|(_, win)| win.private == private && !win.window.is_minimized())
+            .find_map(|(id, win)| {
+                let position = win.window.inner_position().ok()?;
+                let size = win.window.inner_size();
+                let scale = win.window.scale_factor();
+                let (left, top) = (position.x, position.y);
+                let band = (TAB_BAND * scale) as i32;
+                let inside = x >= left
+                    && x < left + size.width as i32
+                    && y >= top - band / 2
+                    && y < top + band;
+                inside.then(|| state::TabDestination::Window {
+                    id,
+                    index: win.tab_index_at(f64::from(x - left) / scale),
+                })
+            })
+    }
+
     /// Opens the windows the browser starts with.
     fn open_startup_windows(&mut self, target: &EventLoopWindowTarget<UserEvent>) {
         let args = self.core.args.clone();
@@ -383,6 +527,46 @@ impl App {
 
     fn on_user_event(&mut self, event: UserEvent) {
         match event {
+            // A tab moved to another window posts its events under the
+            // window it was made in: they go where the tab is now.
+            UserEvent::View {
+                window,
+                view,
+                event,
+            } if self
+                .core
+                .view_windows
+                .get(&view)
+                .is_some_and(|now| *now != window) =>
+            {
+                let window = self.core.view_windows[&view];
+                self.on_user_event(UserEvent::View {
+                    window,
+                    view,
+                    event,
+                });
+            }
+            UserEvent::Reply {
+                window,
+                view,
+                token,
+                id,
+                result,
+            } if self
+                .core
+                .view_windows
+                .get(&view)
+                .is_some_and(|now| *now != window) =>
+            {
+                let window = self.core.view_windows[&view];
+                self.on_user_event(UserEvent::Reply {
+                    window,
+                    view,
+                    token,
+                    id,
+                    result,
+                });
+            }
             UserEvent::View {
                 window,
                 view,
@@ -629,6 +813,7 @@ impl App {
                 }
             }
             AppAction::ExtensionWindows => self.extension_windows_work(target),
+            AppAction::MoveTab { from, tab, to } => self.move_tab(target, from, tab, to),
             AppAction::RestorePreviousSession(id) => self.restore_previous_session(target, id),
             AppAction::HistoryCleared => self.on_history_cleared(),
         }

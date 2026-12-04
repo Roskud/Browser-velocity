@@ -194,6 +194,17 @@ body.chrome {
   box-shadow: var(--shadow-2);
   transition: none;
 }
+/* Taken off the strip: it will go to a window of its own (or onto another
+   window's tabs) where it is let go. */
+.tab.dragging.detaching {
+  opacity: 0.55;
+  outline: 1px dashed var(--accent);
+  outline-offset: -2px;
+}
+:root.tab-detaching,
+:root.tab-detaching * {
+  cursor: copy !important;
+}
 .tab.shifting {
   transition: transform var(--medium) var(--ease);
 }

@@ -1937,6 +1937,29 @@ impl ContentView {
         let _ = (request, item);
     }
 
+    /// Gives the view to another window of the browser (a tab moved
+    /// there). The page goes on as it was.
+    pub fn reparent(&self, parent: &Parent<'_>) -> bool {
+        #[cfg(windows)]
+        let moved = {
+            use tao::platform::windows::WindowExtWindows;
+            use wry::WebViewExtWindows;
+            self.webview.reparent(parent.window.hwnd())
+        };
+        #[cfg(not(windows))]
+        let moved = {
+            use wry::WebViewExtUnix;
+            self.webview.reparent(parent.fixed)
+        };
+        match moved {
+            Ok(()) => true,
+            Err(err) => {
+                tracing::warn!(%err, "a view could not be moved to another window");
+                false
+            }
+        }
+    }
+
     /// Is the engine's own downloads window open over this view (the
     /// self-test)? `None` where the engine has none.
     pub fn download_dialog_open(&self) -> Option<bool> {

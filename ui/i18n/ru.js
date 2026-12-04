@@ -148,6 +148,7 @@ export default {
   "zoom.reset": "Сбросить",
   "tab.reload": "Обновить",
   "tab.duplicate": "Дублировать",
+  "tab.move_to_new_window": "Переместить в новое окно",
   "tab.pin": "Закрепить",
   "tab.unpin": "Открепить",
   "tab.mute": "Отключить звук на вкладке",

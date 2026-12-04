@@ -10,6 +10,8 @@ use std::{
 use serde_json::{json, Value};
 use tao::{event_loop::EventLoopProxy, window::WindowId};
 
+use crate::tabs::TabId;
+
 use super::UserEvent;
 use crate::{
     app::{
@@ -85,6 +87,12 @@ pub enum AppAction {
     /// Windows of extensions' own (`extension_windows`): bridge pages to
     /// open or windows asked for, which need the event loop.
     ExtensionWindows,
+    /// Move a tab to another window, or to a new one.
+    MoveTab {
+        from: WindowId,
+        tab: TabId,
+        to: TabDestination,
+    },
     /// Pause, resume or cancel a running download (by database row).
     ControlDownload {
         row: i64,
@@ -97,6 +105,16 @@ pub enum AppAction {
     Quit,
     /// Quit even though a window has running downloads.
     ForceQuit,
+}
+
+/// Where a moved tab goes.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TabDestination {
+    /// A new window, its top left corner near this point of the screen
+    /// (physical pixels), or where Windows puts it.
+    NewWindow { at: Option<(i32, i32)> },
+    /// Another window, at this place among its tabs.
+    Window { id: WindowId, index: usize },
 }
 
 /// A download under way, as the toolbar's indicator counts it.
@@ -204,6 +222,10 @@ pub struct Core {
     /// page for windows of their own (`crate::extensions::windows`): their
     /// pages in Velocity's views get `chrome.windows`.
     pub windowed_extensions: std::collections::HashSet<String>,
+    /// Views of tabs moved to another window than the one they were made
+    /// in, and that window: their events, still posted under the old one,
+    /// are taken there.
+    pub view_windows: HashMap<ViewId, WindowId>,
     /// Sites tried over HTTPS first that had none, reached over HTTP in
     /// this run (from ordinary windows): asked for again, they go straight
     /// to HTTP. Kept in memory only, and forgotten with the history.
@@ -362,6 +384,7 @@ impl Core {
             extensions_allowed: false,
             extension_problems: HashMap::new(),
             windowed_extensions: std::collections::HashSet::new(),
+            view_windows: HashMap::new(),
             http_only_hosts: std::collections::HashSet::new(),
             extensions_wanted: Vec::new(),
             extensions_installed: Vec::new(),

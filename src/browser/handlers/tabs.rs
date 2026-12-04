@@ -145,6 +145,45 @@ pub fn handle(
             win.set_tab_volume(core, volume.id, volume.percent);
             done()
         }
+        // A tab dragged out of the window and dropped at a point of the
+        // screen (logical pixels): onto another window's tabs, or a new
+        // window there (`App::move_tab`).
+        "tabs.detach" => {
+            #[derive(Deserialize)]
+            struct Detach {
+                id: TabId,
+                x: f64,
+                y: f64,
+            }
+            let detach: Detach = parse!(raw);
+            if !detach.x.is_finite() || !detach.y.is_finite() {
+                return Some(Err(CmdError::invalid("not a point")));
+            }
+            if win.strip.get(detach.id).is_none() {
+                return Some(Err(CmdError::invalid("no such tab")));
+            }
+            let scale = win.window.scale_factor();
+            core.queue(crate::app::shell::state::AppAction::MoveTab {
+                from: win.id(),
+                tab: detach.id,
+                to: crate::app::shell::state::TabDestination::NewWindow {
+                    at: Some(((detach.x * scale) as i32, (detach.y * scale) as i32)),
+                },
+            });
+            done()
+        }
+        "tabs.move_to_new_window" => {
+            let tab: TabArg = parse!(raw);
+            if win.strip.get(tab.id).is_none() {
+                return Some(Err(CmdError::invalid("no such tab")));
+            }
+            core.queue(crate::app::shell::state::AppAction::MoveTab {
+                from: win.id(),
+                tab: tab.id,
+                to: crate::app::shell::state::TabDestination::NewWindow { at: None },
+            });
+            done()
+        }
         "tabs.duplicate" => {
             let tab: TabArg = parse!(raw);
             win.duplicate_tab(core, tab.id);

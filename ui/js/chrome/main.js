@@ -309,6 +309,7 @@ function beginTabPointer(event, node, id) {
     from: siblings.indexOf(node),
     to: siblings.indexOf(node),
     pointerId: event.pointerId,
+    detached: false,
   };
   node.setPointerCapture(event.pointerId);
   node.addEventListener("pointermove", moveTabPointer);
@@ -316,9 +317,25 @@ function beginTabPointer(event, node, id) {
   node.addEventListener("pointercancel", endTabPointer);
 }
 
+// How far above or below the tab strip a dragged tab has to be taken to
+// come off it - into a window of its own, or onto another window's tabs.
+const DETACH_DISTANCE = 32;
+
 function moveTabPointer(event) {
   if (!drag) return;
   drag.lastX = event.clientX;
+  const strip = els.tabs.getBoundingClientRect();
+  const away =
+    event.clientY > strip.bottom + DETACH_DISTANCE ||
+    event.clientY < strip.top - DETACH_DISTANCE ||
+    event.clientX < -DETACH_DISTANCE ||
+    event.clientX > window.innerWidth + DETACH_DISTANCE;
+  if (away !== drag.detached && (drag.moved || away)) {
+    drag.detached = away;
+    drag.moved = true;
+    drag.node.classList.toggle("detaching", away);
+    document.documentElement.classList.toggle("tab-detaching", away);
+  }
   dragTabTo(event.clientX);
   scrollWhileDragging();
 }
@@ -379,9 +396,11 @@ function dragTabTo(clientX) {
   });
 }
 
-function endTabPointer() {
+function endTabPointer(event) {
   if (!drag) return;
-  const { node, id, moved, from, to, siblings, pointerId, frame } = drag;
+  const { node, id, moved, from, to, siblings, pointerId, frame, detached } = drag;
+  node.classList.remove("detaching");
+  document.documentElement.classList.remove("tab-detaching");
   if (frame) cancelAnimationFrame(frame);
   node.removeEventListener("pointermove", moveTabPointer);
   node.removeEventListener("pointerup", endTabPointer);
@@ -392,6 +411,12 @@ function endTabPointer() {
     other.style.transform = "";
   }
   drag = null;
+  if (detached && event && event.type === "pointerup") {
+    // Dropped off the strip: the host puts it where it was dropped - onto
+    // another window's tabs, or into a new window there.
+    send("tabs.detach", { id, x: event.screenX, y: event.screenY });
+    return;
+  }
   if (moved && from !== to && state) {
     const pinnedCount = state.tabs.filter((tab) => tab.pinned).length;
     const base = node.classList.contains("pinned") ? 0 : pinnedCount;

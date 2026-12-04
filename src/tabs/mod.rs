@@ -181,9 +181,15 @@ impl TabStrip {
         }
     }
 
-    /// Allocates a tab id unique within this strip.
+    /// Allocates a tab id unique within the process: a tab keeps its id
+    /// when it moves to another window, and no tab of that window has it.
     pub fn allocate_id(&mut self) -> TabId {
-        let id = self.next_id.max(1);
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT
+            .fetch_max(self.next_id.max(1), Ordering::Relaxed)
+            .max(self.next_id.max(1));
+        NEXT.store(id + 1, Ordering::Relaxed);
         self.next_id = id + 1;
         id
     }
@@ -336,6 +342,19 @@ impl TabStrip {
         })
     }
 
+    /// Takes a tab out to move it to another window: as [`close`], but it
+    /// is not remembered among the closed tabs.
+    ///
+    /// [`close`]: TabStrip::close
+    pub fn take(&mut self, id: TabId) -> Option<CloseOutcome> {
+        let closed_before = self.closed.len();
+        let outcome = self.close(id, 0)?;
+        while self.closed.len() > closed_before {
+            self.closed.pop_back();
+        }
+        Some(outcome)
+    }
+
     pub fn push_closed(&mut self, tab: ClosedTab) {
         self.closed.push_back(tab);
         while self.closed.len() > CLOSED_TABS_LIMIT {
@@ -436,6 +455,25 @@ pub fn is_restorable(url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tab_taken_to_another_window_keeps_its_id_and_is_not_a_closed_tab() {
+        let mut first = TabStrip::new();
+        let mut second = TabStrip::new();
+        let a = first.allocate_id();
+        let b = second.allocate_id();
+        assert_ne!(a, b, "ids are unique across windows");
+        first.insert(Tab::new(a, "https://example.com/"), InsertAt::End, true);
+        let c = first.allocate_id();
+        first.insert(Tab::new(c, "https://example.org/"), InsertAt::End, true);
+        let taken = first.take(c).unwrap();
+        assert_eq!(taken.closed.id, c);
+        assert_eq!(first.active_id(), Some(a));
+        assert_eq!(first.closed().count(), 0);
+        second.insert(taken.closed, InsertAt::End, true);
+        assert_eq!(second.active_id(), Some(c));
+        assert_ne!(second.allocate_id(), c);
+    }
 
     fn strip_with(n: usize) -> (TabStrip, Vec<TabId>) {
         let mut strip = TabStrip::new();

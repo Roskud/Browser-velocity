@@ -501,6 +501,12 @@ fn serve(
             "",
             hostile_page(internal_url).into_bytes(),
         ),
+        "/move-page" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            "",
+            b"<!doctype html><html><head><meta charset=\"utf-8\"><title>Moving tab</title></head><body><p>A tab that moves.</p><script>window.__loadedAt = Date.now();</script></body></html>".to_vec(),
+        ),
         "/tool.exe" => (
             "200 OK",
             "application/octet-stream",
@@ -566,6 +572,9 @@ pub struct SelfTest {
     memory_short: Option<MemoryShortCheck>,
     /// Progress of `step_extension_windows`.
     extension_windows: Option<WindowsCheck>,
+    /// Progress of `step_tab_move`: phase, the tab, its first window, its
+    /// view, the page's answer.
+    tab_move: Option<TabMoveCheck>,
     /// Where the engine writes its record of its network activity for the
     /// network contexts created during the test (see `webview::net_log`).
     net_log_dir: PathBuf,
@@ -1099,6 +1108,11 @@ impl SelfTest {
                     run: step_extension,
                 },
                 Step {
+                    name: "tab_moves_to_another_window_as_it_is",
+                    timeout: second(40),
+                    run: step_tab_move,
+                },
+                Step {
                     name: "extension_opens_a_window_of_its_own",
                     timeout: second(60),
                     run: step_extension_windows,
@@ -1146,6 +1160,7 @@ impl SelfTest {
             many: None,
             memory_short: None,
             extension_windows: None,
+            tab_move: None,
             net_log_dir,
             names: None,
             webrtc: None,
@@ -3211,6 +3226,190 @@ fn step_import(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                 Poll::Pending
             }
         }
+    }
+}
+
+/// Progress of `step_tab_move`.
+struct TabMoveCheck {
+    phase: u8,
+    tab: TabId,
+    home: tao::window::WindowId,
+    view: crate::webview::events::ViewId,
+    loaded_at: Arc<std::sync::Mutex<Option<String>>>,
+    first_answer: String,
+    since: Instant,
+}
+
+/// A tab moves to a new window and back - as when it is dragged out of its
+/// window and then onto the first window's tabs - as it is: the same view
+/// (the page is not loaded again, and still answers), the new window made
+/// for it and, emptied, closed again.
+fn step_tab_move(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    use super::state::{AppAction, TabDestination};
+    let url = test.server.url("/move-page");
+    let requests = |test: &SelfTest| {
+        test.server
+            .paths
+            .lock()
+            .map(|paths| {
+                paths
+                    .iter()
+                    .filter(|path| path.as_str() == "/move-page")
+                    .count()
+            })
+            .unwrap_or(0)
+    };
+    if first {
+        let core = &mut app.core;
+        let Some((home, win)) = app.windows.iter_mut().find(|(_, win)| !win.private) else {
+            return Poll::Fail("no window".into());
+        };
+        let home = *home;
+        let tab = win.open_tab(
+            core,
+            &url,
+            crate::tabs::InsertAt::End,
+            true,
+            None,
+            crate::tabs::DEFAULT_CONTEXT,
+        );
+        test.tab_move = Some(TabMoveCheck {
+            phase: 0,
+            tab,
+            home,
+            view: 0,
+            loaded_at: Arc::new(std::sync::Mutex::new(None)),
+            first_answer: String::new(),
+            since: Instant::now(),
+        });
+        return Poll::Pending;
+    }
+    let hits = requests(test);
+    let Some(check) = test.tab_move.as_mut() else {
+        return Poll::Fail("the step was not started".into());
+    };
+    let answer = check.loaded_at.lock().ok().and_then(|mut slot| slot.take());
+    // Where the tab is, and its view.
+    let place = app.windows.iter().find_map(|(id, win)| {
+        win.strip.get(check.tab).map(|tab| {
+            (
+                *id,
+                tab.loading,
+                win.view(check.tab).map(|view| view.id),
+                win.strip.len(),
+            )
+        })
+    });
+    let ask = |app: &App, check: &TabMoveCheck| {
+        let view = app.windows.values().find_map(|win| win.view(check.tab));
+        if let Some(view) = view {
+            let slot = check.loaded_at.clone();
+            view.eval_with_result("String(window.__loadedAt)", move |answer| {
+                if let Ok(mut slot) = slot.lock() {
+                    *slot = Some(answer);
+                }
+            });
+        }
+    };
+    match check.phase {
+        // Loaded in its first window: the page says when it loaded.
+        0 => {
+            let Some((window, loading, Some(view), _)) = place else {
+                return Poll::Pending;
+            };
+            if loading || window != check.home {
+                return Poll::Pending;
+            }
+            match answer {
+                Some(answer) if answer.trim_matches('"').parse::<f64>().is_ok() => {
+                    check.first_answer = answer;
+                    check.view = view;
+                    app.core.queue(AppAction::MoveTab {
+                        from: check.home,
+                        tab: check.tab,
+                        to: TabDestination::NewWindow { at: None },
+                    });
+                    check.phase = 1;
+                    check.since = Instant::now();
+                }
+                _ => ask(app, check),
+            }
+            Poll::Pending
+        }
+        // In a new window, its own view, the page not loaded again and
+        // still answering.
+        1 => {
+            let Some((window, _, view, count)) = place else {
+                return Poll::Pending;
+            };
+            if window == check.home {
+                return Poll::Pending;
+            }
+            if view != Some(check.view) || count != 1 || app.windows.len() < 2 {
+                return Poll::Fail(format!(
+                    "moved to a new window, the tab has view {view:?} (was {}), the window {count} tab(s), the browser {} window(s)",
+                    check.view,
+                    app.windows.len()
+                ));
+            }
+            match answer {
+                Some(answer) => {
+                    if answer != check.first_answer || hits != 1 {
+                        return Poll::Fail(format!(
+                            "the page was loaded again: it says {answer} (was {}), {hits} request(s) for it",
+                            check.first_answer
+                        ));
+                    }
+                    app.core.queue(AppAction::MoveTab {
+                        from: window,
+                        tab: check.tab,
+                        to: TabDestination::Window {
+                            id: check.home,
+                            index: usize::MAX,
+                        },
+                    });
+                    check.phase = 2;
+                }
+                None => ask(app, check),
+            }
+            Poll::Pending
+        }
+        // Back among the first window's tabs; the window made for it gone.
+        2 => {
+            let Some((window, _, view, _)) = place else {
+                return Poll::Pending;
+            };
+            if window != check.home || app.windows.len() != 1 {
+                return Poll::Pending;
+            }
+            if view != Some(check.view) {
+                return Poll::Fail(format!(
+                    "back home, the tab has view {view:?}, not {}",
+                    check.view
+                ));
+            }
+            match answer {
+                Some(answer) if answer == check.first_answer && hits == 1 => {
+                    let core = &mut app.core;
+                    if let Some(win) = app.windows.get_mut(&check.home) {
+                        win.close_tab(core, check.tab);
+                    }
+                    Poll::Pass(format!(
+                        "moved to a new window and back onto the first window's tabs with its view {} - the page loaded once and answered in both windows; the window made for it closed when it was emptied",
+                        check.view
+                    ))
+                }
+                Some(answer) => Poll::Fail(format!(
+                    "back home, the page says {answer} (was {}), {hits} request(s)",
+                    check.first_answer
+                )),
+                None => {
+                    ask(app, check);
+                    Poll::Pending
+                }
+            }
+        }
+        _ => Poll::Fail("lost track of the step".into()),
     }
 }
 

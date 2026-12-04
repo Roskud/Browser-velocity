@@ -148,6 +148,7 @@ export default {
   "zoom.reset": "Reset",
   "tab.reload": "Reload",
   "tab.duplicate": "Duplicate",
+  "tab.move_to_new_window": "Move to new window",
   "tab.pin": "Pin",
   "tab.unpin": "Unpin",
   "tab.mute": "Mute tab",
