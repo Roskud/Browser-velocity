@@ -1,0 +1,208 @@
+# Velocity Browser - the platforms beside Windows x64: Linux (WebKitGTK) on
+# x86_64 and ARM64, and Windows on ARM64. Each is built and its self-test is
+# run on a machine of that kind, as the Windows x64 build is in ci.yml; what
+# each job makes is kept as an artifact. Their packages join the releases
+# once these jobs pass (docs/LINUX.md).
+
+name: Platforms
+
+on:
+  push:
+    branches: ["**"]
+    paths-ignore:
+      - "docs/**"
+      - "**.md"
+      - "site/**"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: platforms-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  linux:
+    name: Linux ${{ matrix.arch }} - build, WebKitGTK self-test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-22.04
+          - arch: aarch64
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # The engine (WebKitGTK) and what the browser's window needs; a
+      # virtual display and a window manager for the self-test.
+      - name: System libraries
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev \
+            xvfb xauth openbox dbus-x11 at-spi2-core
+          pkg-config --modversion webkit2gtk-4.1 gtk+-3.0
+
+      - name: Toolchain
+        run: |
+          if ! command -v rustup >/dev/null; then
+            curl -fsSL --proto '=https' --tlsv1.2 https://sh.rustup.rs | sh -s -- -y --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-${{ matrix.arch }}
+
+      - name: Release build
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup show
+          cargo build --release --features linux-dev-shell
+        env:
+          VELOCITY_REPORT_URL: ${{ vars.VELOCITY_REPORT_URL }}
+
+      - name: Unit and integration tests
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo test --release --features linux-dev-shell --lib
+
+      - name: End-to-end self-test (real WebKitGTK)
+        run: |
+          mkdir -p dist
+          export DISPLAY=:99
+          Xvfb :99 -screen 0 1400x900x24 >/dev/null 2>&1 &
+          sleep 2
+          # Minimizing a window needs a window manager.
+          openbox >/dev/null 2>&1 &
+          sleep 1
+          data="$RUNNER_TEMP/velocity-selftest"
+          report="$RUNNER_TEMP/selftest.json"
+          set +e
+          timeout 300 dbus-run-session -- target/release/velocity \
+            --user-data-dir "$data" --self-test "$report" --log-level debug
+          code=$?
+          set -e
+          echo "===== self-test: exit code $code ====="
+          if [ -f "$report" ]; then
+            cp "$report" "dist/selftest-report-linux-${{ matrix.arch }}.json"
+            python3 - "$report" <<'EOF'
+          import collections, json, sys
+          steps = json.load(open(sys.argv[1])).get("steps", [])
+          print(dict(collections.Counter(step["status"] for step in steps)))
+          for step in steps:
+              print(f'{step["status"]:5} {step["name"]}: {step["detail"][:300]}')
+          EOF
+          fi
+          if [ -f "$data/logs/velocity.log" ]; then
+            tail -n 120 "$data/logs/velocity.log"
+            cp "$data/logs/velocity.log" "dist/selftest-browser-linux-${{ matrix.arch }}.log"
+          fi
+          cp target/release/velocity "dist/velocity-linux-${{ matrix.arch }}"
+          exit $code
+
+      - name: Upload build
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: velocity-browser-linux-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: ignore
+
+  windows-arm64:
+    name: Windows ARM64 - build, WebView2 self-test
+    runs-on: windows-11-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        shell: pwsh
+        run: |
+          if (-not (Get-Command rustup -ErrorAction SilentlyContinue)) {
+            $init = Join-Path $env:RUNNER_TEMP 'rustup-init.exe'
+            Invoke-WebRequest -UseBasicParsing -Uri 'https://static.rust-lang.org/rustup/dist/aarch64-pc-windows-msvc/rustup-init.exe' -OutFile $init
+            & $init -y --profile minimal --default-host aarch64-pc-windows-msvc
+            "$env:USERPROFILE\.cargo\bin" >> $env:GITHUB_PATH
+          }
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-arm64
+
+      - name: Release build
+        shell: pwsh
+        run: |
+          $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
+          rustup show
+          cargo build --release
+          Get-Item target\release\velocity.exe | Format-List Name, Length
+        env:
+          VELOCITY_REPORT_URL: ${{ vars.VELOCITY_REPORT_URL }}
+
+      - name: WebView2 Runtime
+        shell: pwsh
+        run: |
+          $client = '{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+          $keys = @(
+            "HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\$client",
+            "HKLM:\SOFTWARE\Microsoft\EdgeUpdate\Clients\$client",
+            "HKCU:\Software\Microsoft\EdgeUpdate\Clients\$client"
+          )
+          $version = $null
+          foreach ($key in $keys) {
+            $pv = (Get-ItemProperty -Path $key -Name pv -ErrorAction SilentlyContinue).pv
+            if ($pv -and $pv -ne '0.0.0.0') { $version = $pv; break }
+          }
+          if (-not $version) {
+            $setup = Join-Path $env:RUNNER_TEMP 'MicrosoftEdgeWebview2Setup.exe'
+            Invoke-WebRequest -UseBasicParsing -Uri 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile $setup
+            Start-Process -FilePath $setup -ArgumentList '/silent','/install' -Wait
+            foreach ($key in $keys) {
+              $pv = (Get-ItemProperty -Path $key -Name pv -ErrorAction SilentlyContinue).pv
+              if ($pv -and $pv -ne '0.0.0.0') { $version = $pv; break }
+            }
+          }
+          if (-not $version) { throw "WebView2 Runtime is not available on this runner" }
+          Write-Host "WebView2 Runtime $version on $env:PROCESSOR_ARCHITECTURE"
+
+      - name: End-to-end self-test (real WebView2)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          $data = Join-Path $env:RUNNER_TEMP 'velocity-selftest'
+          $report = Join-Path $env:RUNNER_TEMP 'selftest.json'
+          $process = Start-Process -FilePath .\target\release\velocity.exe `
+            -ArgumentList '--user-data-dir', $data, '--self-test', $report, '--log-level', 'debug', '--allow-extensions' `
+            -PassThru
+          $null = $process.Handle
+          $finished = $process.WaitForExit(240000)
+          if (-not $finished) { $process.Kill(); $process.WaitForExit() }
+          Write-Host "===== self-test: finished=$finished exit=$($process.ExitCode) ====="
+          if (Test-Path $report) {
+            Copy-Item $report 'dist\selftest-report-windows-arm64.json'
+            $steps = (Get-Content $report -Raw | ConvertFrom-Json).steps
+            $steps | Group-Object status | ForEach-Object { Write-Host "$($_.Name): $($_.Count)" }
+            foreach ($step in $steps) { Write-Host ("{0,-5} {1}: {2}" -f $step.status, $step.name, $step.detail) }
+          }
+          $log = Join-Path $data 'logs\velocity.log'
+          if (Test-Path $log) {
+            Get-Content $log -Tail 80 | Out-Host
+            Copy-Item $log 'dist\selftest-browser-windows-arm64.log'
+          }
+          Copy-Item target\release\velocity.exe 'dist\velocity-arm64.exe'
+          Get-Process msedgewebview2 -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          if (-not $finished -or $process.ExitCode -ne 0) { exit 1 }
+
+      - name: Upload build
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: velocity-browser-windows-arm64
+          path: dist/
+          if-no-files-found: ignore

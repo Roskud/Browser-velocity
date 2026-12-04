@@ -18,9 +18,11 @@ on:
     paths-ignore:
       - "docs/**"
       - "**.md"
-      # The site has its own workflow (pages.yml).
+      # The site has its own workflow (pages.yml), and so do the platforms
+      # beside Windows x64 while they are brought up (platforms.yml).
       - "site/**"
       - ".github/workflows/pages.yml"
+      - ".github/workflows/platforms.yml"
   pull_request:
   workflow_dispatch:
     inputs:
