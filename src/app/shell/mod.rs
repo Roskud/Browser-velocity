@@ -1425,6 +1425,7 @@ impl App {
         // recorded as interrupted before its views go.
         win.abandon_downloads(&mut self.core);
         let was_private = win.private;
+        self.extension_windows.close_owned_by(id);
         self.windows.remove(&id);
         self.focus_order.retain(|other| *other != id);
         if was_private && !self.windows.values().any(|win| win.private) {

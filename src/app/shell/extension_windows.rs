@@ -127,6 +127,10 @@ struct OwnWindow {
     /// The system last said it had the focus (its focus events): asked
     /// when it closes, the window may already have handed the focus on.
     focused: bool,
+    /// The browser's window it was opened over, which owns it: the system
+    /// keeps it above that window, and makes that window active again when
+    /// it closes (not whichever program's window is next).
+    owner: Option<WindowId>,
 }
 
 /// A window asked for, to be made with the event loop at hand.
@@ -311,6 +315,20 @@ impl ExtensionWindows {
         drop(own);
         self.refocus |= had_focus;
         true
+    }
+
+    /// Closes the windows the browser's window `owner` owns, before it goes:
+    /// the system would take them with it, unasked.
+    pub(crate) fn close_owned_by(&mut self, owner: WindowId) {
+        let owned: Vec<i64> = self
+            .windows
+            .iter()
+            .filter(|own| own.owner == Some(owner))
+            .map(|own| own.id)
+            .collect();
+        for id in owned {
+            self.close(id, "the browser's window it was opened over closed");
+        }
     }
 
     /// Was a window closed since this was last asked?
@@ -557,6 +575,9 @@ impl App {
             .map(|extension| extension.name.clone())
             .unwrap_or_else(|| crate::PRODUCT_NAME.to_string());
         let appearance = self.core.appearance();
+        let owner = self
+            .browser_window_for_extensions()
+            .map(|win| win.window.id());
         let builder = WindowBuilder::new()
             .with_title(&title)
             .with_inner_size(LogicalSize::new(bounds.width, bounds.height))
@@ -567,7 +588,13 @@ impl App {
             .with_visible(false);
         #[cfg(windows)]
         let builder = {
-            use tao::platform::windows::IconExtWindows;
+            use tao::platform::windows::{
+                IconExtWindows, WindowBuilderExtWindows, WindowExtWindows,
+            };
+            let builder = match owner.and_then(|id| self.windows.get(&id)) {
+                Some(win) => builder.with_owner_window(win.window.hwnd() as _),
+                None => builder,
+            };
             let builder = builder.with_theme(match appearance.theme {
                 crate::settings::Theme::Dark => Some(tao::window::Theme::Dark),
                 crate::settings::Theme::Light => Some(tao::window::Theme::Light),
@@ -631,6 +658,7 @@ impl App {
             title,
             loading: true,
             focused: false,
+            owner,
         });
         Ok(id)
     }
