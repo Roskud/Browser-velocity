@@ -9,19 +9,19 @@ const api = fs.readFileSync(path.join(__dirname, "..", "..", "src", "extensions"
 
 /** A page with the API over a bridge that keeps what is sent in
  * `window.sent` and lets a test answer with `window.deliver(message)`. */
-async function open(page) {
-  await page.addInitScript(() => {
+async function open(page, manifest = { name: "Test", version: "1" }) {
+  await page.addInitScript((manifest) => {
     window.sent = [];
     let listener = null;
     window.deliver = (message) => listener(message);
     window.__velocityExtensionId = "abcdefghijklmnopabcdefghijklmnop";
-    window.__velocityExtensionManifest = { name: "Test", version: "1" };
+    window.__velocityExtensionManifest = manifest;
     window.__velocityExtensionMessages = { greeting: "Hello, $1 and $2 ($$)" };
     window.__velocityExtensionTransport = {
       send: (message) => window.sent.push(JSON.parse(JSON.stringify(message))),
       onMessage: (fn) => (listener = fn),
     };
-  });
+  }, manifest);
   await page.addInitScript(api);
   await page.route("http://ext.test/", (route) => route.fulfill({ contentType: "text/html", body: "<p>ext</p>" }));
   await page.goto("http://ext.test/");
@@ -202,4 +202,35 @@ test("events, i18n and the extension's own facts", async ({ page }) => {
   expect(seen.manifest).toBe("Test");
   expect(seen.same).toBe(true);
   expect(seen.frozen).toBe(true);
+});
+
+test("the toolbar button is the manifest's own, and its calls go to the browser", async ({ page }) => {
+  await open(page, { manifest_version: 3, name: "S", version: "1", action: { default_popup: "popup.html" } });
+  const seen = await page.evaluate(async () => {
+    const clicked = [];
+    chrome.action.onClicked.addListener((tab) => clicked.push(tab.id));
+    chrome.action.setBadgeText({ text: "3", tabId: 5 });
+    window.deliver({ type: "event", name: "action.onClicked", args: [{ id: 5 }] });
+    return {
+      sent: window.sent,
+      clicked,
+      others: [typeof chrome.browserAction, typeof chrome.pageAction],
+      textColor: typeof chrome.action.setBadgeTextColor,
+    };
+  });
+  expect(seen.sent).toEqual([{ type: "call", id: 1, method: "action.setBadgeText", args: [{ text: "3", tabId: 5 }] }]);
+  expect(seen.clicked).toEqual([5]);
+  expect(seen.others).toEqual(["undefined", "undefined"]);
+  expect(seen.textColor).toBe("function");
+});
+
+test("a version 2 page action shows in a tab through the same calls", async ({ page }) => {
+  await open(page, { manifest_version: 2, name: "P", version: "1", page_action: {} });
+  const seen = await page.evaluate(() => {
+    chrome.pageAction.show(4);
+    return { sent: window.sent, action: typeof chrome.action, badge: typeof chrome.pageAction.setBadgeText };
+  });
+  expect(seen.sent).toEqual([{ type: "call", id: 1, method: "action.show", args: [4] }]);
+  expect(seen.action).toBe("undefined");
+  expect(seen.badge).toBe("undefined");
 });

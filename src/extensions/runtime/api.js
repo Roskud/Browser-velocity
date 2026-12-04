@@ -103,6 +103,7 @@
     "tabs.onActivated": event(),
     "tabs.onRemoved": event(),
     "tabs.onCreated": event(),
+    "action.onClicked": event(),
   };
 
   function storageArea(area) {
@@ -242,6 +243,45 @@
     onCreated: events["tabs.onCreated"],
   };
 
+  // The toolbar button: `action` (V3), `browserAction` or `pageAction`
+  // (V2), as the manifest has it. The browser keeps its state; every
+  // namespace's call goes to it as `action.<name>`.
+  const manifest = global.__velocityExtensionManifest || {};
+  function button(names) {
+    const out = { onClicked: events["action.onClicked"] };
+    for (const [name, method] of names) out[name] = api(`action.${method}`);
+    return out;
+  }
+  const common = [
+    ["setTitle", "setTitle"],
+    ["getTitle", "getTitle"],
+    ["setIcon", "setIcon"],
+    ["setPopup", "setPopup"],
+    ["getPopup", "getPopup"],
+  ];
+  const badge = [
+    ["setBadgeText", "setBadgeText"],
+    ["getBadgeText", "getBadgeText"],
+    ["setBadgeBackgroundColor", "setBadgeBackgroundColor"],
+    ["getBadgeBackgroundColor", "getBadgeBackgroundColor"],
+    ["enable", "enable"],
+    ["disable", "disable"],
+  ];
+  const buttons = {};
+  if (manifest.action) {
+    buttons.action = button([
+      ...common,
+      ...badge,
+      ["setBadgeTextColor", "setBadgeTextColor"],
+      ["getBadgeTextColor", "getBadgeTextColor"],
+      ["isEnabled", "isEnabled"],
+    ]);
+  } else if (manifest.browser_action) {
+    buttons.browserAction = button([...common, ...badge]);
+  } else if (manifest.page_action) {
+    buttons.pageAction = button([...common, ["show", "show"], ["hide", "hide"]]);
+  }
+
   const messages = global.__velocityExtensionMessages || {};
   const i18n = {
     getMessage(name, substitutions) {
@@ -305,7 +345,7 @@
     }
   });
 
-  const chrome = Object.freeze({ runtime, storage, tabs, i18n });
+  const chrome = Object.freeze({ runtime, storage, tabs, i18n, ...buttons });
   Object.defineProperty(global, "__velocityChrome", { value: chrome });
   if (!global.chrome || !global.chrome.runtime || !global.chrome.runtime.id) {
     Object.defineProperty(global, "chrome", { value: chrome, configurable: true });

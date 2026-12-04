@@ -17,6 +17,7 @@ WebView2 запускает расширения Chrome сам (`src/extensions/
 | `messaging` | `runtime.sendMessage`, `tabs.sendMessage` (вкладка или кадр), первый ответ — отправителю, «никто не ответит», порты `connect`/`postMessage`/`disconnect`, закрытие портов со вкладкой |
 | `tabs` | `tabs.query` (активная, текущее и последнее окно вызывающего, `windowId: -2`, шаблоны адресов, заголовок, состояние), `tabs.Tab` без адреса для расширения без права, проверка `create`/`update` (только веб-страницы и свои страницы расширения) |
 | `i18n` | `chrome.i18n.getMessage`: цепочка локалей, плейсхолдеры, `$1..$9`, `@@extension_id`, `@@ui_locale`, bidi |
+| `action` | кнопка расширения: `action` (V3), `browserAction`, `pageAction` (V2) — заголовок, значок (пути по размерам или пиксели), бейдж и его цвета, popup (с запросом в адресе), вкл./выкл.; значения для вкладки поверх общих, сбрасываются, когда вкладка уходит на другую страницу или закрывается; что делает клик (popup, `onClicked`, ничего) |
 | `access` | права расширения: API из `permissions`, сайты из оставленных пользователем host-шаблонов, `activeTab`, видимость адреса вкладки, приватные окна |
 
 ## Что Servo 0.8.0 даёт для расширений (по исходникам)
@@ -65,7 +66,8 @@ WebView2 запускает расширения Chrome сам (`src/extensions/
 `sendMessage`, `connect`, `lastError`, `onMessage`, `onConnect`, `onInstalled`,
 `onStartup`), `storage.local/sync/session` с `onChanged`, `tabs` (`query`,
 `get`, `create`, `update`, `remove`, `reload`, `sendMessage`, `connect`,
-события), `i18n.getMessage`. Решений в нём нет: каждый вызов уходит в браузер,
+события), `i18n.getMessage`, кнопка — `action`, `browserAction` или
+`pageAction`, как в манифесте (все вызовы идут как `action.<имя>`). Решений в нём нет: каждый вызов уходит в браузер,
 отвечает Rust-часть runtime.
 
 Внедряется до скриптов расширения, после того как слой движка положил в
@@ -93,7 +95,7 @@ WebView2 запускает расширения Chrome сам (`src/extensions/
 поддерживаются (ответ — «Receiving end does not exist»).
 
 Проверено в Chromium поверх заменителя моста:
-`ui-tests/tests/extension-api.spec.js` (7 тестов). В Servo не проверено —
+`ui-tests/tests/extension-api.spec.js` (9 тестов). В Servo не проверено —
 моста там ещё нет.
 
 ## Чего нет и что не заявляется
