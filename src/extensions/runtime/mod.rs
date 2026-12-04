@@ -12,3 +12,4 @@ pub mod content_scripts;
 pub mod messaging;
 pub mod patterns;
 pub mod storage;
+pub mod tabs;
