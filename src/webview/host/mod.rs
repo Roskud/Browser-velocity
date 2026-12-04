@@ -164,6 +164,26 @@ pub trait Backend {
     fn process_kinds(&self, context: &NetContext) -> Vec<(u32, String)>;
     /// Has a view been created in `context` yet (is its engine started)?
     fn is_started(&self, context: &NetContext) -> bool;
+
+    /// The program's event loop runs: `wake`, callable from any thread,
+    /// has it call [`Backend::spin`] soon. An engine whose work arrives on
+    /// threads of its own asks for its turn on the UI thread with it.
+    fn start(&self, wake: std::sync::Arc<dyn Fn() + Send + Sync>) {
+        let _ = wake;
+    }
+    /// The engine's turn on the UI thread: it does what has become due.
+    fn spin(&self) {}
+    /// A window of the browser got an event: the input of an engine that
+    /// draws into the window itself.
+    fn window_event(&self, window: tao::window::WindowId, event: &tao::event::WindowEvent<'_>) {
+        let _ = (window, event);
+    }
+    /// The system asks for a window of the browser to be drawn again.
+    fn redraw(&self, window: tao::window::WindowId) {
+        let _ = window;
+    }
+    /// The program is ending: the engine stops, its views gone.
+    fn shut_down(&self) {}
 }
 
 thread_local! {

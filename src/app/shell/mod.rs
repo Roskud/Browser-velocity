@@ -75,6 +75,9 @@ pub enum UserEvent {
     Tray(tray::TrayCommand),
     /// A deadline of the application has been reached (see `waker`).
     Wake,
+    /// The web engine asks for its turn on the UI thread
+    /// (`webview::host::Backend::spin`).
+    Engine,
 }
 
 /// How long tab changes are batched before the session file is rewritten.
@@ -143,6 +146,8 @@ pub struct App {
     focus_due: Option<Instant>,
     /// Wakes the event loop at the nearest deadline.
     waker: Option<waker::Waker>,
+    /// A turn of the web engine is asked for and not taken yet.
+    engine_wake_pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Session of the previous run, offered for restore after a crash.
     previous_session: Option<Session>,
     /// The previous run did not end as it should: an error report is
@@ -189,6 +194,7 @@ impl App {
             redraw_due: None,
             focus_due: None,
             waker: None,
+            engine_wake_pending: Default::default(),
             previous_run_unclean: previous_session.as_ref().is_some_and(|s| !s.clean_exit),
             previous_session,
             self_test: None,
@@ -697,6 +703,11 @@ impl App {
                 if let Some(waker) = &self.waker {
                     waker.fired();
                 }
+            }
+            UserEvent::Engine => {
+                self.engine_wake_pending
+                    .store(false, std::sync::atomic::Ordering::Release);
+                crate::webview::host::backend().spin();
             }
             UserEvent::Instance(request) => self.on_instance_request(request),
             UserEvent::Tray(tray::TrayCommand::Show) => self.show_from_tray(),
@@ -2324,6 +2335,18 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
 
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
+    // The web engine's own threads ask for its turn on this one: one
+    // request in the queue at a time, however often they ask.
+    let engine_wake_pending = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let proxy = proxy.clone();
+        let pending = engine_wake_pending.clone();
+        crate::webview::host::backend().start(std::sync::Arc::new(move || {
+            if !pending.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                let _ = proxy.send_event(UserEvent::Engine);
+            }
+        }));
+    }
 
     let instance = {
         let instance_proxy = proxy.clone();
@@ -2436,6 +2459,7 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
     core.start_services();
     core.sweep_proxy_stores();
     let mut app = App::new(core, instance, last_session);
+    app.engine_wake_pending = engine_wake_pending;
     let wake = app.core.events.clone();
     app.waker = Some(waker::Waker::start(move || {
         let _ = wake.send_event(UserEvent::Wake);
@@ -2477,6 +2501,7 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
                 window_id, event, ..
             } => {
                 watchdog::note("a window event");
+                crate::webview::host::backend().window_event(window_id, &event);
                 app.on_window_event(window_id, event);
                 app.pump(target);
             }
@@ -2488,6 +2513,10 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
             Event::MainEventsCleared => {
                 watchdog::note("sending the toolbar its state");
                 app.flush_windows()
+            }
+            Event::RedrawRequested(window_id) => {
+                watchdog::note("drawing a window");
+                crate::webview::host::backend().redraw(window_id);
             }
             Event::LoopDestroyed => {
                 // Not asked for by the browser: Windows ends the session
@@ -2504,6 +2533,7 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
                     tracing::info!("the Windows session is ending: the browser closes in order");
                     app.begin_exit(0);
                 }
+                crate::webview::host::backend().shut_down();
                 tracing::info!("exiting");
             }
             _ => {}
