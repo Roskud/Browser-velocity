@@ -416,6 +416,20 @@ test("tab menu acts on the tab it was opened for", async ({ page }) => {
   expect(await page.evaluate(() => window.__mock.last("tabs.duplicate"))).toEqual({ id: 2 });
 });
 
+test("tab menu moves a tab to a new window, when the window has another tab", async ({ page }) => {
+  await openPopup(page, "tab_menu", { id: 2 });
+  await page.getByText("Move to new window").click();
+  expect(await page.evaluate(() => window.__mock.last("tabs.move_to_new_window"))).toEqual({ id: 2 });
+  // The only tab of a window: nothing to move it away from.
+  const tabs = (await page.evaluate(() => window.__mock.fixtures["tabs.list"])).tabs;
+  await installMockHost(page, { "tabs.list": { tabs: tabs.filter((tab) => tab.id === 2), active: 2, closed_count: 0, views: 1 } });
+  await page.goto("/overlay.html?theme=dark&lang=en");
+  await expect.poll(() => page.evaluate(() => window.__mock.count("overlay.ready"))).toBe(1);
+  await page.evaluate(() => window.__mock.emit("overlay.show", { kind: "tab_menu", data: { id: 2 }, generation: 3, max_width: 900, max_height: 600, anchor_width: 0 }));
+  await expect(page.getByText("Duplicate")).toBeVisible();
+  await expect(page.getByText("Move to new window")).toHaveCount(0);
+});
+
 test("tab menu can move a tab into a proxy container", async ({ page }) => {
   await openPopup(page, "tab_menu", { id: 2 });
   await page.locator(".menu-item", { hasText: "Amsterdam SOCKS" }).click();

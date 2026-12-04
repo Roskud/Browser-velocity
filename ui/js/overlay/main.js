@@ -429,7 +429,8 @@ const views = {
     return menu([
       { icon: "reload", label: t("tab.reload"), hint: mod + "R", action: act("tabs.reload") },
       { icon: "copy", label: t("tab.duplicate"), action: act("tabs.duplicate") },
-      { icon: "external", label: t("tab.move_to_new_window"), action: act("tabs.move_to_new_window") },
+      // The only tab of a window would only move the window.
+      tabs.length > 1 ? { icon: "external", label: t("tab.move_to_new_window"), action: act("tabs.move_to_new_window") } : null,
       {
         icon: "pin",
         label: t(tab.pinned ? "tab.unpin" : "tab.pin"),
