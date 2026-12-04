@@ -159,6 +159,10 @@ pub struct App {
     pub extension_windows: extension_windows::ExtensionWindows,
     /// The language the taskbar's tasks were last written in.
     jump_list_language: Option<String>,
+    /// The browser's window given the focus back from an extension's
+    /// window, until when: its page takes the focus once the system has
+    /// made the window active (`refocus_after_extension_window`).
+    pub(crate) page_focus_pending: Option<(WindowId, std::time::Instant, u8)>,
 }
 
 impl App {
@@ -188,6 +192,7 @@ impl App {
             in_tray: None,
             extension_windows: extension_windows::ExtensionWindows::default(),
             jump_list_language: None,
+            page_focus_pending: None,
         }
     }
 
@@ -489,6 +494,17 @@ impl App {
         match event {
             WindowEvent::CloseRequested => self.close_window(id, false),
             WindowEvent::Focused(true) => {
+                // Made active again after an extension's window closed: the
+                // system gives the focus to the window itself, so the page
+                // is given it now, as before that window opened.
+                if let Some((pending, until, _)) = self.page_focus_pending.take() {
+                    if pending == id && std::time::Instant::now() < until {
+                        if let Some(view) = self.windows.get(&id).and_then(|win| win.active_view())
+                        {
+                            view.focus();
+                        }
+                    }
+                }
                 if self.current_window_id() != Some(id) {
                     // The spare view follows the window in use.
                     self.core.spare_wanted = true;

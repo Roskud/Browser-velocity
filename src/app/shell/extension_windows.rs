@@ -629,6 +629,24 @@ impl App {
     /// security key) once its window, offering it, is closed: without it
     /// the request waited minutes and then failed.
     pub(crate) fn refocus_after_extension_window(&mut self) {
+        // The window may have been made active before it was asked to be
+        // (no news of it then follows): while it is active, its page is
+        // given the focus again on the next few turns, past the system's
+        // own handling of the activation.
+        if let Some((id, until, tries)) = self.page_focus_pending {
+            let now = std::time::Instant::now();
+            let active = self.windows.get(&id).filter(|win| win.window.is_focused());
+            self.page_focus_pending = match active {
+                _ if now >= until || tries == 0 => None,
+                Some(win) => {
+                    if let Some(view) = win.active_view() {
+                        view.focus();
+                    }
+                    (tries > 1).then_some((id, until, tries - 1))
+                }
+                None => Some((id, until, tries)),
+            };
+        }
         if !self.extension_windows.take_refocus() {
             return;
         }
@@ -648,6 +666,14 @@ impl App {
                 view.focus();
             }
         }
+        // The system makes the window active after this, and gives the
+        // focus to the window itself then: the page takes it again when
+        // that is told (`App::on_window_event`).
+        self.page_focus_pending = Some((
+            id,
+            std::time::Instant::now() + std::time::Duration::from_secs(2),
+            3,
+        ));
         self.touch_focus(id);
     }
 
