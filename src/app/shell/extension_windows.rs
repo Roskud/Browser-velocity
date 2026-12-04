@@ -62,8 +62,8 @@ pub struct ExtensionWindows {
     /// Windows opened and calls answered since the start (the self-test).
     pub opened: u64,
     pub calls: u64,
-    /// A window closed: the page it was opened over gets the focus back
-    /// (`App::refocus_after_extension_window`).
+    /// A window that had the focus closed: the page it was opened over gets
+    /// the focus back (`App::refocus_after_extension_window`).
     refocus: bool,
 }
 
@@ -282,11 +282,14 @@ impl ExtensionWindows {
             return false;
         };
         let own = self.windows.remove(index);
-        tracing::debug!(extension = %own.extension, id, why, "an extension's window closes");
+        // The focus goes back to the page only from a window that had it:
+        // one closed while the user is in another program takes nothing.
+        let had_focus = own.window.is_focused();
+        tracing::debug!(extension = %own.extension, id, why, had_focus, "an extension's window closes");
         self.tell(&own.context, &own.extension, "onRemoved", json!([id]));
         own.view.set_visible(false);
         drop(own);
-        self.refocus = true;
+        self.refocus |= had_focus;
         true
     }
 
