@@ -1,0 +1,18 @@
+# Velocity on Servo, stage 0: does the engine build here, load a page through
+# a proxy, run its script and draw it? A crate of its own, outside the
+# browser's build: the stable browser (WebView2) is not touched by it.
+[package]
+name = "velocity-servo-probe"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MPL-2.0"
+
+[dependencies]
+servo = "=0.8.0"
+dpi = "0.1"
+url = "2.5"
+rustls = { version = "0.23", default-features = false, features = ["logging", "std", "tls12"] }
+
+# Not a member of the browser's workspace.
+[workspace]

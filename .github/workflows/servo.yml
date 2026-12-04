@@ -1,0 +1,65 @@
+# Velocity on Servo, stage 0 (docs/SERVO.md): builds the probe in
+# engines/servo-probe with the Servo engine and runs it with no screen - a
+# page loaded through a proxy, its script run, the page drawn. Apart from
+# the stable browser's CI: nothing here gates or publishes a stable release.
+name: Servo
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "engines/servo-probe/**"
+      - ".github/workflows/servo.yml"
+
+concurrency:
+  group: servo-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: Servo probe (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: engines/servo-probe
+      - name: System libraries (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang libfontconfig1-dev libfreetype-dev libx11-dev libxcb1-dev \
+            libgl1-mesa-dev libegl1-mesa-dev libdbus-1-dev libudev-dev \
+            libssl-dev pkg-config cmake python3
+      - name: Build the probe
+        working-directory: engines/servo-probe
+        shell: bash
+        run: |
+          rustc --version
+          cargo build --release 2>&1 | tail -n 60
+          test "${PIPESTATUS[0]}" -eq 0
+      - name: Run the probe
+        working-directory: engines/servo-probe
+        shell: bash
+        run: |
+          exe=target/release/velocity-servo-probe
+          if [ "$RUNNER_OS" = "Windows" ]; then exe="$exe.exe"; fi
+          ls -la "$exe"
+          timeout 300 "$exe" "$RUNNER_TEMP/servo-probe.png"
+      - name: Keep the picture
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: servo-probe-${{ matrix.os }}
+          path: ${{ runner.temp }}/servo-probe.png
+          if-no-files-found: ignore

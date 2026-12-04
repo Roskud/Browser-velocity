@@ -11,3 +11,4 @@ Thumbs.db
 /.vscode/
 /.idea/
 /target-*/
+/engines/servo-probe/target
