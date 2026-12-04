@@ -923,6 +923,8 @@ export default {
   "set.newtab_background.plain": "Без фону",
   "set.newtab_background.glow": "Сяйво",
   "set.newtab_background.aurora": "Північне сяйво",
+  "set.newtab_widgets": "Віджети нової вкладки",
+  "set.newtab_widgets.desc": "Картки під сайтами на новій вкладці. Місце для погоди та валюта вибираються там само, кнопкою «Віджети».",
   "set.newtab_clock": "Годинник і привітання на новій вкладці",
   "set.newtab_clock.desc": "Час і «Доброго ранку», «Добрий день» або «Добрий вечір» над рядком пошуку.",
   "newtab.greeting.morning": "Доброго ранку",

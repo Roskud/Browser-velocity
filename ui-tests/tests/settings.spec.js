@@ -802,7 +802,9 @@ test("each animation has a switch of its own, held off while all animations are"
 test("appearance customization toggles update settings and document dataset", async ({ page }) => {
   await open(page, { ui_animations: true, floating_tabs: true, translucent_surfaces: true }, { section: "appearance" });
   const toggles = page.locator("input[type='checkbox']");
-  await expect(toggles).toHaveCount(14);
+  // 14 of the look, and one for each of the new tab's 4 widgets.
+  await expect(toggles).toHaveCount(18);
+  await expect(page.locator(".widget-toggle input[type='checkbox']")).toHaveCount(4);
 
   await page.evaluate(() =>
     window.__mock.emit("ui.config", {
@@ -833,5 +835,16 @@ test("saved passwords: offering and saving have switches, and a site never offer
   await expect(chip).toBeVisible();
   await chip.getByRole("button", { name: "Offer again for http://old.example" }).click();
   await expect.poll(() => page.evaluate(() => window.__mock.last("settings.set"))).toEqual({ key: "password_never_save", value: [] });
+  expect(errors).toEqual([]);
+});
+
+test("the new tab's widgets are switched on and off in the appearance settings, in their order", async ({ page }) => {
+  const errors = await open(page, {}, { section: "appearance" });
+  const toggles = page.locator(".widget-toggle");
+  await expect(toggles).toHaveCount(4);
+  await expect(toggles.locator("input")).toHaveCount(4);
+  for (const input of await toggles.locator("input").all()) await expect(input).not.toBeChecked();
+  await page.locator('[data-widget-setting="note"] .switch').click();
+  await expect.poll(() => last(page, "settings.set")).toEqual({ key: "newtab_widgets", value: ["note"] });
   expect(errors).toEqual([]);
 });

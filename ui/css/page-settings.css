@@ -473,3 +473,18 @@ mark.found {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
+
+/* The new tab's widgets: a switch each, side by side. */
+.widget-toggles {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px 16px;
+}
+.widget-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--text-2);
+}

@@ -2493,6 +2493,32 @@ const views = {
           )
         ),
         row(t("set.newtab_clock"), t("set.newtab_clock.desc"), bool("newtab_clock")),
+        // The new tab page's widgets: none at first; the weather's place and
+        // the currency are chosen on the page itself ("Widgets").
+        row(
+          t("set.newtab_widgets"),
+          t("set.newtab_widgets.desc"),
+          h(
+            "div.widget-toggles",
+            ["weather", "rates", "system", "note"].map((id) =>
+              h(
+                "label.widget-toggle",
+                { attrs: { "data-widget-setting": id } },
+                h("span", { text: t(`widgets.${id}`) }),
+                toggle((value("newtab_widgets") || []).includes(id), (checked) => {
+                  const order = ["weather", "rates", "system", "note"];
+                  const chosen = new Set(value("newtab_widgets") || []);
+                  if (checked) chosen.add(id);
+                  else chosen.delete(id);
+                  set(
+                    "newtab_widgets",
+                    order.filter((other) => chosen.has(other))
+                  );
+                })
+              )
+            )
+          )
+        ),
         row(
           t("set.look_reset"),
           t("set.look_reset.desc"),

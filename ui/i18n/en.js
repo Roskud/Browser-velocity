@@ -925,6 +925,8 @@ export default {
   "set.newtab_background.plain": "None",
   "set.newtab_background.glow": "Glow",
   "set.newtab_background.aurora": "Aurora",
+  "set.newtab_widgets": "New tab widgets",
+  "set.newtab_widgets.desc": "Cards under the sites on the new tab page. The weather's place and the currency are chosen there, with «Widgets».",
   "set.newtab_clock": "Clock and greeting on the new tab",
   "set.newtab_clock.desc": "The time and “Good morning”, “Good afternoon” or “Good evening” above the search box.",
   "newtab.greeting.morning": "Good morning",
