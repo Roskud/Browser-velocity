@@ -111,7 +111,9 @@ impl BrowserWindow {
             private: _,
         } = *moving;
         let id = tab.id;
-        self.strip.insert(tab, at, true);
+        // Not made active here: `activate_tab` below switches to it from
+        // the tab that was active, and hides that one's view.
+        self.strip.insert(tab, at, false);
         if let Some(view) = view {
             if !view.reparent(&self.parent()) {
                 tracing::warn!("a moved tab's view could not be given to its new window");

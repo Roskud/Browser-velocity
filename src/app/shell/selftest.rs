@@ -3612,14 +3612,9 @@ fn step_tab_move(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             }
             match answer {
                 Some(answer) if answer == check.first_answer && hits == 1 => {
-                    let core = &mut app.core;
-                    if let Some(win) = app.windows.get_mut(&check.home) {
-                        win.close_tab(core, check.tab);
-                    }
-                    Poll::Pass(format!(
-                        "moved to a new window and back onto the first window's tabs with its view {} - the page loaded once and answered in both windows; the window made for it closed when it was emptied",
-                        check.view
-                    ))
+                    check.phase = 3;
+                    check.since = Instant::now();
+                    Poll::Pending
                 }
                 Some(answer) => Poll::Fail(format!(
                     "back home, the page says {answer} (was {}), {hits} request(s)",
@@ -3631,8 +3626,46 @@ fn step_tab_move(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                 }
             }
         }
+        // The tab that was active in the first window before is not left
+        // shown under the one that came back (a moment for the switch to
+        // hide it).
+        3 => {
+            let Some(win) = app.windows.get(&check.home) else {
+                return Poll::Fail("the first window is gone".into());
+            };
+            let shown = shown_views_besides(win, check.tab);
+            if shown > 0 {
+                if check.since.elapsed() < Duration::from_secs(3) {
+                    return Poll::Pending;
+                }
+                return Poll::Fail(format!(
+                    "back in the first window, {shown} other tab(s) of it are still shown under the one that came back"
+                ));
+            }
+            let core = &mut app.core;
+            if let Some(win) = app.windows.get_mut(&check.home) {
+                win.close_tab(core, check.tab);
+            }
+            Poll::Pass(format!(
+                "moved to a new window and back onto the first window's tabs with its view {} - the page loaded once and answered in both windows; the window made for it closed when it was emptied, and no other tab of the first window was left shown under it",
+                check.view
+            ))
+        }
         _ => Poll::Fail("lost track of the step".into()),
     }
+}
+
+/// How many views of `win` other than tab `tab`'s are shown.
+#[cfg(windows)]
+fn shown_views_besides(win: &BrowserWindow, tab: TabId) -> usize {
+    win.views()
+        .filter(|(id, view)| **id != tab && view.is_shown())
+        .count()
+}
+
+#[cfg(not(windows))]
+fn shown_views_besides(_win: &BrowserWindow, _tab: TabId) -> usize {
+    0
 }
 
 /// The extension of `step_extension_windows`: a password manager's way of
