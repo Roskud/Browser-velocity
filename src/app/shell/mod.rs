@@ -2130,6 +2130,20 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
                 app.flush_windows()
             }
             Event::LoopDestroyed => {
+                // Not asked for by the browser: Windows ends the session
+                // (shut down, restart, sign out) or Restart Manager closes
+                // the browser for an update. The windowing library reports
+                // `WM_ENDSESSION` so and ends the process as soon as this
+                // returns. The browser closes in order first, as on any
+                // exit: the session is saved as ended cleanly - the next
+                // start then neither offers an error report nor treats the
+                // run as a crash - and whatever is queued for the databases
+                // is written. (A panic ends the process at once: it never
+                // gets here.)
+                if app.exit_code.is_none() {
+                    tracing::info!("the Windows session is ending: the browser closes in order");
+                    app.begin_exit(0);
+                }
                 tracing::info!("exiting");
             }
             _ => {}
