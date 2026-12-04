@@ -51,12 +51,37 @@ Servo без экрана, с подставным прокси; рядом — 
 
 Результаты CI — в логе workflow «Servo network».
 
-## Дальше
+## Приватность: что подключается к src/privacy (по исходникам Servo 0.8.0)
 
-- Блокировка рекламы через `WebResourceLoad::intercept`, cookies и очистка
-  данных (`SiteDataManager`), настройки приватности — разбор и подключение
-  к src/privacy после этапа 1.
-- Для агента A: когда `servo` войдёт в корневой Cargo.toml, туда же нужен
+- **Блокировка рекламы и трекеров.** Делегат `load_web_resource` получает каждый
+  HTTP-запрос (`WebResourceLoad`), и браузер может ответить сам
+  (`intercept`) или отменить запрос (`InterceptedWebResourceLoad::cancel` —
+  сетевая ошибка, как при блокировке в WebView2). В запросе есть всё, что нужно
+  нашему фильтру (`src/privacy/filter.rs`, `should_block(request_host,
+  page_host, kind)`): адрес; `is_for_main_frame` → `RequestKind::MainFrame`,
+  иначе `Subresource`; хост страницы — из адреса вкладки (запасной —
+  `referrer_url`). Заглушки для заблокированных менеджеров тегов
+  (`src/privacy/surrogate.rs`) отдаются через `intercept` с телом заглушки.
+  `destination` (script, image, document…) позволит точнее разбирать правила,
+  если фильтр начнёт различать типы.
+- **Cookies и данные сайтов.** `SiteDataManager`: список сайтов с данными по
+  типу хранилища (`site_data`), очистка по сайтам (`clear_site_data`), всех
+  cookies и cookies сессии (`clear_cookies`, `clear_session_cookies`),
+  чтение и запись cookies для адреса (`cookies_for_url`, `set_cookie_for_url`).
+  Этого хватает для «Очистить данные» и «очищать при выходе» из
+  src/privacy, а также для переноса cookies из других браузеров
+  (src/migration).
+- **Кэш.** `NetworkManager::clear_cache`.
+- **Разрешения сайтов.** Делегат получает `PermissionRequest` с типом
+  (`feature()`) и отвечает `allow`/`deny` — это наш `src/privacy/permissions.rs`.
+- **WebRTC** выключен (см. выше).
+
+Подключать это к реализации на Servo — после этапа 1 агента A (общий
+интерфейс движка), в его реализации для Servo.
+
+## Для агента A
+
+- Когда `servo` войдёт в корневой Cargo.toml, туда же нужен
   `[patch.crates-io] servo-net = { path = "engines/patches/servo-net" }`
   (секцию добавлю я), а в THIRD-PARTY-NOTICES.md — запись об изменённом
   servo-net (MPL-2.0).
