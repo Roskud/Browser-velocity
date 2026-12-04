@@ -501,6 +501,12 @@ fn serve(
             "",
             hostile_page(internal_url).into_bytes(),
         ),
+        "/switch-page" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            "",
+            b"<!doctype html><html><head><meta charset=\"utf-8\"><title>Site switch</title></head><body><p>A page an extension's switch is for.</p></body></html>".to_vec(),
+        ),
         "/webauthn" => (
             "200 OK",
             "text/html; charset=utf-8",
@@ -583,6 +589,8 @@ pub struct SelfTest {
     tab_move: Option<TabMoveCheck>,
     /// Progress of `step_webauthn`.
     webauthn: Option<WebAuthnCheck>,
+    /// Progress of `step_site_switch`.
+    site_switch: Option<SwitchCheck>,
     /// Where the engine writes its record of its network activity for the
     /// network contexts created during the test (see `webview::net_log`).
     net_log_dir: PathBuf,
@@ -1131,6 +1139,11 @@ impl SelfTest {
                     run: step_extension_windows,
                 },
                 Step {
+                    name: "extension_site_switch_reaches_open_tabs",
+                    timeout: second(60),
+                    run: step_site_switch,
+                },
+                Step {
                     name: "private_window_leaves_no_history",
                     timeout: second(40),
                     run: step_private,
@@ -1175,6 +1188,7 @@ impl SelfTest {
             extension_windows: None,
             tab_move: None,
             webauthn: None,
+            site_switch: None,
             net_log_dir,
             names: None,
             webrtc: None,
@@ -3239,6 +3253,410 @@ fn step_import(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             } else {
                 Poll::Pending
             }
+        }
+    }
+}
+
+/// The extension of `step_site_switch`: a switch for a site in its window,
+/// as extensions that do something on video sites have one per site. Its
+/// window flips the setting in `chrome.storage`, and tells the open tabs of
+/// the site by message; its content script follows the setting and the
+/// messages; its background hears of the page changing its address without
+/// loading (`history.pushState`, as a video site does between videos) and
+/// notes it. Each part leaves what it saw where the host can read it.
+const SWITCH_MANIFEST: &str = r#"{
+  "manifest_version": 3,
+  "name": "Velocity self-test site switch",
+  "version": "1.0",
+  "description": "A per-site switch, the way extensions for video sites have them.",
+  "permissions": ["storage", "tabs", "webNavigation"],
+  "host_permissions": ["<all_urls>"],
+  "content_scripts": [{ "matches": ["<all_urls>"], "js": ["content.js"], "run_at": "document_end" }],
+  "background": { "service_worker": "background.js" },
+  "action": { "default_popup": "popup.html" }
+}"#;
+const SWITCH_CONTENT: &str = r#"if (location.pathname.startsWith("/switch-page")) {
+  const root = document.documentElement;
+  const set = (name, value) => root.setAttribute("data-switch-" + name, String(value));
+  chrome.storage.local.get({ site: false }).then((stored) => set("stored", stored.site));
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area !== "local") return;
+    if (changes.site) set("changed", changes.site.newValue);
+    if (changes.spaNav) set("spa-nav", changes.spaNav.newValue);
+    if (changes.spaTabs) set("spa-tabs", changes.spaTabs.newValue);
+  });
+  chrome.runtime.onMessage.addListener((message) => {
+    if (message && "site" in message) set("message", message.site);
+  });
+  set("ready", 1);
+}
+"#;
+const SWITCH_BACKGROUND: &str = r#"// It looks at chrome.windows, as many extensions do: it is given Velocity's
+// windows, and its tabs.query goes through them.
+const windowsThere = typeof chrome.windows === "object";
+const moved = (url) => typeof url === "string" && url.includes("/switch-page") && url.includes("v=2");
+chrome.webNavigation.onHistoryStateUpdated.addListener((details) => {
+  if (moved(details.url)) chrome.storage.local.set({ spaNav: details.url.split("?")[1] });
+});
+chrome.tabs.onUpdated.addListener((id, info) => {
+  if (moved(info.url)) chrome.storage.local.set({ spaTabs: info.url.split("?")[1] });
+});
+"#;
+const SWITCH_POPUP: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Switch</title><script src="popup.js"></script></head><body style="margin:0"><div style="width:240px;height:120px">Site switch</div></body></html>"#;
+const SWITCH_POPUP_SCRIPT: &str = r#"(async () => {
+  const out = {};
+  try {
+    const active = await chrome.tabs.query({ active: true, currentWindow: true });
+    out.active = active.map((tab) => tab.url || "");
+    const tabs = await chrome.tabs.query({ url: "*://*/switch-page*" });
+    out.found = tabs.length;
+    const { site } = await chrome.storage.local.get({ site: false });
+    await chrome.storage.local.set({ site: !site });
+    out.sent = 0;
+    for (const tab of tabs) {
+      try {
+        await chrome.tabs.sendMessage(tab.id, { site: !site });
+        out.sent += 1;
+      } catch (error) {
+        out.sendError = String((error && error.message) || error);
+      }
+    }
+  } catch (error) {
+    out.error = String((error && error.message) || error);
+  }
+  document.documentElement.setAttribute("data-switch-popup", JSON.stringify(out));
+})();
+"#;
+/// What the host asks the page: what the extension's parts left on it.
+const SWITCH_PROBE: &str = "JSON.stringify(Object.fromEntries([...document.documentElement.attributes].filter((a) => a.name.startsWith('data-switch-')).map((a) => [a.name.slice(12), a.value])))";
+
+/// Progress of `step_site_switch`.
+#[derive(Default)]
+struct SwitchCheck {
+    phase: u8,
+    id: String,
+    report: Arc<std::sync::Mutex<Option<Result<crate::extensions::EngineReport, String>>>>,
+    answer: Arc<std::sync::Mutex<Option<String>>>,
+    asked: Option<Instant>,
+    since: Option<Instant>,
+    popup: String,
+    seen: Value,
+    notes: Vec<String>,
+}
+
+/// An extension's switch for a site - the kind an extension for video sites
+/// has for each site - reaches the open tabs of the site: flipped in its
+/// window, the setting is kept (it is there after the page is loaded
+/// again), the page's content script hears of the change, and of the
+/// message the window sends to the site's tabs. The page changing its
+/// address without loading (`history.pushState`, as a video site does
+/// between videos) is heard by the background, through
+/// `webNavigation.onHistoryStateUpdated` and `tabs.onUpdated`. What the
+/// window's `tabs.query({active, currentWindow})` finds is reported: in the
+/// browser's own window of an extension, the engine has no window of its own
+/// to call current.
+fn step_site_switch(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    use crate::extensions::{
+        package::Package,
+        store,
+        zip::testkit::{archive, File},
+    };
+    if !cfg!(windows) {
+        return Poll::Skip("extensions run in WebView2 only".into());
+    }
+    if !app.core.extensions_allowed {
+        return Poll::Skip("the engine of this run runs no extensions".into());
+    }
+    let Some(tab) = test.first_tab else {
+        return Poll::Fail("no tab".into());
+    };
+    let root = store::root_of(app.core.profile_paths.dir());
+    type Slot = Arc<std::sync::Mutex<Option<Result<crate::extensions::EngineReport, String>>>>;
+    fn sync(app: &mut App, slot: Slot) {
+        app.sync_extensions(Box::new(move |_, report| {
+            if let Ok(mut slot) = slot.lock() {
+                *slot = Some(Ok(report.clone()));
+            }
+        }));
+    }
+    if first {
+        let package = archive(&[
+            File::new("manifest.json", SWITCH_MANIFEST.as_bytes()),
+            File::new("content.js", SWITCH_CONTENT.as_bytes()),
+            File::new("background.js", SWITCH_BACKGROUND.as_bytes()),
+            File::new("popup.html", SWITCH_POPUP.as_bytes()),
+            File::new("popup.js", SWITCH_POPUP_SCRIPT.as_bytes()),
+        ]);
+        let package = match Package::from_bytes(&package, &["en"]) {
+            Ok(package) => package,
+            Err(err) => return Poll::Fail(format!("the package of the test is not one: {err}")),
+        };
+        let check = SwitchCheck {
+            id: package.id.clone(),
+            ..Default::default()
+        };
+        let slot = check.report.clone();
+        test.site_switch = Some(check);
+        app.core.db_then(
+            move |conn| Ok(store::install(conn, &root, &package, "").map_err(|err| err.to_string())),
+            move |app, installed| match installed {
+                Ok(Ok(_)) => sync(app, slot),
+                other => {
+                    let err = match other {
+                        Ok(Err(err)) => err,
+                        Err(err) => err.to_string(),
+                        Ok(Ok(_)) => unreachable!(),
+                    };
+                    if let Ok(mut slot) = slot.lock() {
+                        *slot = Some(Err(format!("it could not be installed: {err}")));
+                    }
+                }
+            },
+        );
+        return Poll::Pending;
+    }
+    let page = test.server.url("/switch-page");
+    let Some(check) = test.site_switch.as_mut() else {
+        return Poll::Fail("the step was not started".into());
+    };
+    let id = check.id.clone();
+    let report = check.report.lock().ok().and_then(|mut slot| slot.take());
+    let answer = check.answer.lock().ok().and_then(|mut slot| slot.take());
+    // What the page's attributes say (the answer is the JSON of a string of
+    // JSON).
+    let seen = answer
+        .as_deref()
+        .and_then(|answer| serde_json::from_str::<Value>(answer).ok())
+        .and_then(|answer| answer.as_str().map(str::to_string))
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+    let ask_page = |app: &App, check: &mut SwitchCheck| {
+        if check
+            .asked
+            .is_some_and(|asked| asked.elapsed() < Duration::from_millis(300))
+        {
+            return;
+        }
+        if let Some(view) = app.windows.values().find_map(|win| win.view(tab)) {
+            let slot = check.answer.clone();
+            view.eval_with_result(SWITCH_PROBE, move |answer| {
+                if let Ok(mut slot) = slot.lock() {
+                    *slot = Some(answer);
+                }
+            });
+            check.asked = Some(Instant::now());
+        }
+    };
+    let waited = |check: &SwitchCheck, ms: u64| {
+        check
+            .since
+            .is_some_and(|since| since.elapsed() >= Duration::from_millis(ms))
+    };
+    match check.phase {
+        // Installed and running: the page of the site opens.
+        0 => {
+            let Some(report) = report else {
+                return Poll::Pending;
+            };
+            let report = match report {
+                Ok(report) => report,
+                Err(err) => return Poll::Fail(err),
+            };
+            if !report
+                .present
+                .iter()
+                .any(|(present, running)| *present == id && *running)
+            {
+                return Poll::Fail(format!(
+                    "the engine does not run the extension: {:?}",
+                    report.present
+                ));
+            }
+            let core = &mut app.core;
+            if let Some(win) = app
+                .windows
+                .values_mut()
+                .find(|win| win.strip.get(tab).is_some())
+            {
+                win.navigate_display(core, tab, &page, true, false);
+            }
+            check.phase = 1;
+            check.since = Some(Instant::now());
+            Poll::Pending
+        }
+        // Its content script is there, and the switch is off.
+        1 => {
+            match seen {
+                Some(seen) if seen["ready"] == "1" && seen["stored"] == "false" => {
+                    let core = &mut app.core;
+                    let Some(win) = app
+                        .windows
+                        .values_mut()
+                        .find(|win| win.strip.get(tab).is_some())
+                    else {
+                        return Poll::Fail("no window".into());
+                    };
+                    let anchor = crate::browser::layout::Rect::new(0.0, 0.0, 32.0, 32.0);
+                    if let Err(err) = win.open_extension_popup(core, &id, anchor) {
+                        return Poll::Fail(format!(
+                            "the extension's window could not be opened: {err:?}"
+                        ));
+                    }
+                    check.phase = 2;
+                    check.since = Some(Instant::now());
+                    check.asked = None;
+                }
+                Some(seen) if waited(check, 15_000) => {
+                    return Poll::Fail(format!("the page's content script did not start: {seen}"));
+                }
+                _ => ask_page(app, check),
+            }
+            Poll::Pending
+        }
+        // The switch flipped in the extension's window: what the window
+        // found, and what reached the page.
+        2 => {
+            if check.popup.is_empty() {
+                let Some(win) = app
+                    .windows
+                    .values()
+                    .find(|win| win.strip.get(tab).is_some())
+                else {
+                    return Poll::Fail("no window".into());
+                };
+                if let Some(seen) = &seen {
+                    if let Some(popup) = seen["popup"].as_str() {
+                        check.popup = popup.to_string();
+                    }
+                }
+                if check.popup.is_empty() {
+                    // The window's own page is asked, not the tab's.
+                    if let Some(view) = win.extension_popup_view() {
+                        if check
+                            .asked
+                            .is_none_or(|asked| asked.elapsed() >= Duration::from_millis(300))
+                        {
+                            let slot = check.answer.clone();
+                            view.eval_with_result(SWITCH_PROBE, move |answer| {
+                                if let Ok(mut slot) = slot.lock() {
+                                    *slot = Some(answer);
+                                }
+                            });
+                            check.asked = Some(Instant::now());
+                        }
+                    }
+                    if waited(check, 15_000) {
+                        return Poll::Fail("the extension's window did not say what it did".into());
+                    }
+                    return Poll::Pending;
+                }
+                check.asked = None;
+                return Poll::Pending;
+            }
+            match seen {
+                Some(seen)
+                    if seen["changed"] == "true"
+                        && (seen["message"] == "true" || waited(check, 6_000)) =>
+                {
+                    check.seen = seen;
+                    let core = &mut app.core;
+                    if let Some(win) = app
+                        .windows
+                        .values_mut()
+                        .find(|win| win.strip.get(tab).is_some())
+                    {
+                        win.close_extension_popup("self-test", false);
+                        if let Some(view) = win.view(tab) {
+                            view.eval("history.pushState({}, '', location.pathname + '?v=2')");
+                        }
+                        let _ = core;
+                    }
+                    check.phase = 3;
+                    check.since = Some(Instant::now());
+                }
+                Some(seen) if waited(check, 15_000) => {
+                    return Poll::Fail(format!(
+                        "flipped in the extension's window ({}), the switch did not reach the open page: {seen}",
+                        check.popup
+                    ));
+                }
+                _ => ask_page(app, check),
+            }
+            Poll::Pending
+        }
+        // The page moved on without loading: did the background hear of it?
+        3 => {
+            match seen {
+                Some(seen)
+                    if (seen["spa-nav"] == "v=2" && seen["spa-tabs"] == "v=2")
+                        || waited(check, 5_000) =>
+                {
+                    for (key, what) in [
+                        ("spa-nav", "webNavigation.onHistoryStateUpdated"),
+                        ("spa-tabs", "tabs.onUpdated with the new address"),
+                    ] {
+                        let heard = seen[key] == "v=2";
+                        check.notes.push(format!(
+                            "{what} {} a page changing its address without loading",
+                            if heard { "told of" } else { "did NOT tell of" }
+                        ));
+                    }
+                    let core = &mut app.core;
+                    if let Some(win) = app
+                        .windows
+                        .values_mut()
+                        .find(|win| win.strip.get(tab).is_some())
+                    {
+                        win.reload_tab(core, tab, false);
+                    }
+                    check.phase = 4;
+                    check.since = Some(Instant::now());
+                    check.asked = None;
+                }
+                _ => ask_page(app, check),
+            }
+            Poll::Pending
+        }
+        // Loaded again: the switch is still on.
+        4 => {
+            match seen {
+                Some(seen) if seen["ready"] == "1" && seen.get("stored").is_some() => {
+                    if seen["stored"] != "true" {
+                        return Poll::Fail(format!(
+                            "the switch flipped on was not kept: the page loaded again found {seen}"
+                        ));
+                    }
+                    let message = if check.seen["message"] == "true" {
+                        "the message the window sent to the site's tabs reached the page"
+                            .to_string()
+                    } else {
+                        format!("the message the window sent to the site's tabs did NOT reach the page ({})", check.popup)
+                    };
+                    let detail = format!(
+                        "flipped in the extension's window, the switch was kept (there after loading again) and its change reached the open page (storage.onChanged); {message}; {}; the window's tabs.query found {}",
+                        check.notes.join("; "),
+                        check.popup
+                    );
+                    check.notes = vec![detail];
+                    check.phase = 5;
+                    let slot = check.report.clone();
+                    let removed = id.clone();
+                    app.core.db_then(
+                        move |conn| store::remove(conn, &root, &removed),
+                        move |app, _| sync(app, slot),
+                    );
+                }
+                Some(seen) if waited(check, 15_000) => {
+                    return Poll::Fail(format!("loaded again, the page says {seen}"));
+                }
+                _ => ask_page(app, check),
+            }
+            Poll::Pending
+        }
+        _ => {
+            if report.is_none() {
+                return Poll::Pending;
+            }
+            Poll::Pass(check.notes.join("; "))
         }
     }
 }
