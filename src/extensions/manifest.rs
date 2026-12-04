@@ -83,6 +83,14 @@ pub enum Kind {
     Theme,
 }
 
+impl Manifest {
+    /// The whole manifest as written (the engine-independent runtime reads
+    /// what it needs of it, such as `content_scripts`).
+    pub fn document(&self) -> &Map<String, Value> {
+        &self.document
+    }
+}
+
 /// One-line text from somebody else's file, fit to be shown.
 fn shown(text: &str) -> String {
     let spaced: String = text
