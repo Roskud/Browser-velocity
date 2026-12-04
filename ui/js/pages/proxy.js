@@ -791,7 +791,6 @@ function proxiesView() {
   const groups = [["", t("pm.all_groups")], ...state.groups.map((group) => [group, group])];
   // Only the main actions sit beside the title; the rest are in a menu.
   const more = menuButton(t("common.more"), () => [
-    ...(state.proxies.length ? [{ label: t("pm.test_all"), icon: "activity", action: "test-all", onclick: () => test([]) }] : []),
     { label: t("pm.import.open"), icon: "upload", action: "import", onclick: () => importDialog() },
     ...(state.proxies.length
       ? [{ label: t("pm.export.open"), icon: "download", action: "export", onclick: () => exportDialog([]) }]
@@ -803,11 +802,27 @@ function proxiesView() {
       h("h1", { text: t("pm.nav.proxies") }),
       h(
         "div.actions",
+        state.proxies.length
+          ? h(
+              "button.btn",
+              {
+                // In a narrow window only its icon shows; its name stays
+                // its accessible name and its tooltip.
+                title: t("pm.test_all"),
+                attrs: { "data-action": "test-all", "aria-label": t("pm.test_all") },
+                disabled: !!(batch && !batchDone()),
+                onclick: () => testAll(),
+              },
+              icon("activity"),
+              h("span.btn-label", { text: t("pm.test_all") })
+            )
+          : null,
         h("button.btn", { onclick: () => keyDialog() }, icon("link"), t("pm.key.add")),
         h("button.btn.primary", { onclick: () => editProxy(null) }, icon("plus"), t("pm.add")),
         more
       )
     ),
+    batchPanel(),
     modeControl(),
     subscriptionsSection(),
     h(
@@ -862,6 +877,74 @@ async function activate(proxy) {
     showError(error);
   }
   await reload();
+}
+
+// ------------------------------------------------------- check all at once --
+
+/**
+ * The check of every proxy started with "Check all proxies": which proxies
+ * it covers, and what each one's check came to. The host checks a few at a
+ * time (the rest wait), each with a time limit, through the proxy itself;
+ * the page stays usable meanwhile and follows the results as they come.
+ * Nothing of the proxies' settings changes.
+ */
+let batch = null;
+
+/** Failures that mean the proxy could not be reached at all. */
+const UNREACHABLE = new Set(["dns_failure", "refused", "unreachable", "timeout"]);
+
+function batchDone() {
+  return !!batch && batch.results.size >= batch.ids.length;
+}
+
+function batchCounts() {
+  const counts = { ok: 0, unreachable: 0, failed: 0 };
+  for (const result of batch.results.values()) {
+    if (result.ok) counts.ok += 1;
+    else if (UNREACHABLE.has(result.status)) counts.unreachable += 1;
+    else counts.failed += 1;
+  }
+  return counts;
+}
+
+async function testAll() {
+  try {
+    const result = await call("proxy.test", { ids: [] });
+    if (!result.started.length) {
+      toast(t("pm.nothing_to_test"));
+      return;
+    }
+    batch = { ids: result.started, results: new Map(), started: Date.now() };
+  } catch (error) {
+    showError(error);
+  }
+  await reload();
+}
+
+function batchPanel() {
+  if (!batch) return null;
+  const total = batch.ids.length;
+  const done = Math.min(batch.results.size, total);
+  const finished = done >= total;
+  const counts = batchCounts();
+  return h(
+    "div.pm-batch",
+    { class: finished ? "done" : "", attrs: { role: "status", "aria-live": "polite" } },
+    h(
+      "div.pm-batch-head",
+      h("strong", { text: finished ? t("pm.batch.done") : t("pm.batch.progress", { done, total }) }),
+      finished
+        ? h("button.icon-btn", { title: t("common.close"), attrs: { "data-action": "batch-close" }, onclick: () => { batch = null; render(); } }, icon("close"))
+        : null
+    ),
+    h("div.bar", h("span", { style: { width: `${total ? Math.round((done / total) * 100) : 0}%` } })),
+    h(
+      "div.pm-batch-counts",
+      h("span.ok", { text: t("pm.batch.ok", { count: counts.ok }) }),
+      h("span.unreachable", { text: t("pm.batch.unreachable", { count: counts.unreachable }) }),
+      h("span.failed", { text: t("pm.batch.failed", { count: counts.failed }) })
+    )
+  );
 }
 
 async function test(ids) {
@@ -2757,6 +2840,7 @@ on("proxy.changed", () => {
   reload();
 });
 on("proxy.checked", ({ id, result }) => {
+  if (batch && batch.ids.includes(id) && result) batch.results.set(id, result);
   const proxy = state && proxyById(id);
   if (proxy) {
     proxy.checking = false;

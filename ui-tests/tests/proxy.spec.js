@@ -934,10 +934,32 @@ test("the header keeps the main actions; the rest are in a menu", async ({ page 
   await expect(header.getByRole("button", { name: "Add proxy" })).toBeVisible();
   await expect(header.getByRole("button", { name: "VPN key" })).toBeVisible();
   await expect(header.getByRole("button", { name: "Import" })).toHaveCount(0);
+  await expect(header.getByRole("button", { name: "Check all proxies" })).toBeVisible();
   await page.locator('.page-header [data-action="more"]').click();
-  await expect(page.locator(".page-menu-item")).toHaveText(["Check all", "Import…", "Export…"]);
-  await page.locator('.page-menu [data-action="test-all"]').click();
+  await expect(page.locator(".page-menu-item")).toHaveText(["Import…", "Export…"]);
+});
+
+test("checking all proxies shows its progress and what came of it, while the page stays usable", async ({ page }) => {
+  await open(page, { "proxy.test": { started: [7, 8, 9] } });
+  await page.locator('.page-header [data-action="test-all"]').click();
   expect(await last(page, "proxy.test")).toEqual({ ids: [] });
+  const panel = page.locator(".pm-batch");
+  await expect(panel).toContainText("Checking proxies: 0 of 3");
+  // Not started twice while it runs.
+  await expect(page.locator('.page-header [data-action="test-all"]')).toBeDisabled();
+  const checked = (id, result) => page.evaluate(([id, result]) => window.__mock.emit("proxy.checked", { id, result }), [id, result]);
+  await checked(7, { ok: true, status: "ok", latency_ms: 120, checked_at: Date.now(), error: null });
+  await expect(panel).toContainText("Checking proxies: 1 of 3");
+  // Meanwhile the page is usable.
+  await page.locator(".search-box input").fill("Frankfurt");
+  await page.locator(".search-box input").fill("");
+  await checked(8, { ok: false, status: "timeout", latency_ms: null, checked_at: Date.now(), error: "timed out" });
+  await checked(9, { ok: false, status: "auth_failed", latency_ms: null, checked_at: Date.now(), error: "rejected" });
+  await expect(panel).toContainText("All proxies checked");
+  await expect(panel.locator(".pm-batch-counts")).toHaveText(["Working: 1Unreachable: 1Failed: 1"]);
+  await expect(page.locator('.page-header [data-action="test-all"]')).toBeEnabled();
+  await panel.locator('[data-action="batch-close"]').click();
+  await expect(panel).toHaveCount(0);
 });
 
 test("the selected proxy offers no Use button, and a failing one says so", async ({ page }) => {

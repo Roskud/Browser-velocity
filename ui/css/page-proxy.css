@@ -954,3 +954,50 @@ pre.pac {
 .key-sub-line.danger {
   color: var(--danger);
 }
+
+/* "Check all proxies": how far it is, and what came of it. */
+.pm-batch {
+  display: grid;
+  gap: 8px;
+  margin: 0 0 16px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-m);
+  background: var(--bg-1);
+}
+.pm-batch-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.pm-batch .bar {
+  height: 4px;
+  border-radius: 2px;
+  background: var(--bg-3);
+  overflow: hidden;
+}
+.pm-batch .bar > span {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+  transition: width var(--medium) var(--ease);
+}
+.pm-batch-counts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 18px;
+  font-size: 12px;
+}
+.pm-batch-counts .ok {
+  color: var(--ok);
+}
+.pm-batch-counts .unreachable,
+.pm-batch-counts .failed {
+  color: var(--danger);
+}
+@media (max-width: 980px) {
+  .page-header [data-action="test-all"] .btn-label {
+    display: none;
+  }
+}
