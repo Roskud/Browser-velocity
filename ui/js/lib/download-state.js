@@ -50,14 +50,41 @@ export function failureReason(error) {
  * it can be resumed), "Failed: network error"… A running download that has
  * received nothing yet is "Starting…".
  */
-/**
- * Every byte is there and the download has not ended: the engine holds it
- * for the user's decision (a program, by SmartScreen or by its type), which
- * is made in its own downloads window. A download that just ends passes
- * through this for an instant only.
- */
-export function awaitingDecision(item) {
+/** How long every byte has to be there, the download not ended, for it to
+ * be shown as waiting for the user's decision: a download that just ends
+ * passes through that state for an instant, and must not flash it. */
+const AWAITING_AFTER_MS = 1500;
+/** When each download was first seen with every byte there and not ended. */
+const fullSince = new Map();
+
+function hasAllBytes(item) {
   return item.state === "in_progress" && item.total_bytes > 0 && item.received_bytes >= item.total_bytes;
+}
+
+/**
+ * Every byte is there and the download has not ended, for a while now: the
+ * engine holds it for the user's decision (a program, by SmartScreen or by
+ * its type), which is made in its own downloads window.
+ */
+export function awaitingDecision(item, now = Date.now()) {
+  if (!hasAllBytes(item)) {
+    fullSince.delete(item.id);
+    return false;
+  }
+  if (!fullSince.has(item.id)) fullSince.set(item.id, now);
+  return now - fullSince.get(item.id) >= AWAITING_AFTER_MS;
+}
+
+/** In how many ms one of `items` comes to be shown as waiting for a
+ * decision (to draw it again then), or null if none will. */
+export function awaitingIn(items, now = Date.now()) {
+  let soonest = null;
+  for (const item of items) {
+    if (!hasAllBytes(item) || awaitingDecision(item, now)) continue;
+    const left = Math.max(0, fullSince.get(item.id) + AWAITING_AFTER_MS - now);
+    soonest = soonest === null ? left : Math.min(soonest, left);
+  }
+  return soonest;
 }
 
 export function stateLine(item) {

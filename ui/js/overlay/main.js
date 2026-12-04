@@ -10,7 +10,7 @@ import { t, tn, has, localize, lang } from "../lib/i18n.js";
 import { formatBytes, formatMs, relativeTime } from "../lib/format.js";
 import { applyUi } from "../lib/appearance.js";
 import { routeName, routeText } from "../lib/route.js";
-import { awaitingDecision, stateLine } from "../lib/download-state.js";
+import { awaitingDecision, awaitingIn, stateLine } from "../lib/download-state.js";
 import { profileName, profileInitial } from "../lib/profile.js";
 
 const popup = document.getElementById("popup");
@@ -1089,7 +1089,13 @@ const views = {
       }
     };
     let shown = "";
+    // A download that keeps every byte and does not end is shown as waiting
+    // for a decision only after a moment: drawn again then.
+    let awaitingTimer = 0;
     const draw = () => {
+      clearTimeout(awaitingTimer);
+      const wait = awaitingIn(items);
+      if (wait !== null) awaitingTimer = setTimeout(redraw, wait + 20);
       if (!items.length) {
         rows.clear();
         shown = "";

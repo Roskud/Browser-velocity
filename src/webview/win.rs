@@ -1949,9 +1949,8 @@ impl DownloadTracker {
         let _ = operation.TotalBytesToReceive(&mut total);
         args.SetResultFilePath(&HSTRING::from(path.as_os_str()))?;
         // The browser has its own downloads UI - but see above.
-        let executable = crate::downloads::classify_danger(&path.to_string_lossy())
-            == crate::downloads::Danger::Executable;
-        args.SetHandled(!executable)?;
+        let held = crate::downloads::engine_may_hold(&path.to_string_lossy());
+        args.SetHandled(!held)?;
 
         let key = self.next_key.get();
         self.next_key.set(key + 1);

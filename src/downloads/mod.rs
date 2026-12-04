@@ -133,6 +133,69 @@ pub fn classify_danger(path: &str) -> Danger {
     }
 }
 
+/// File types the engine may hold, all their bytes received, until the user
+/// keeps them in its own downloads window: programs, installers, scripts,
+/// shortcuts and the like - the types its check of the file's type and
+/// Windows' SmartScreen ask about. Narrower than what is not
+/// [`Danger::Safe`] (an unknown type, a web page saved, a disk image are
+/// opened only after a confirmation, but the engine lets them end).
+const HELD_FOR_DECISION: &[&str] = &[
+    // Programs and installers.
+    "exe",
+    "com",
+    "scr",
+    "pif",
+    "msi",
+    "msp",
+    "mst",
+    "msix",
+    "msixbundle",
+    "appx",
+    "appxbundle",
+    "appinstaller",
+    "application",
+    "appref-ms",
+    "xbap",
+    "cpl",
+    "msc",
+    "dll",
+    "sys",
+    "ocx",
+    "drv",
+    // Scripts.
+    "bat",
+    "cmd",
+    "ps1",
+    "psm1",
+    "psd1",
+    "vbs",
+    "vbe",
+    "js",
+    "jse",
+    "wsf",
+    "wsh",
+    "hta",
+    "jar",
+    "jnlp",
+    // Settings and shortcuts that run something.
+    "reg",
+    "inf",
+    "lnk",
+    "url",
+    "scf",
+    "gadget",
+];
+
+/// May the engine hold a download of `path` until the user keeps it in its
+/// own downloads window (see [`HELD_FOR_DECISION`])?
+pub fn engine_may_hold(path: &str) -> bool {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let name = name.trim_end_matches(['.', ' ']);
+    name.rsplit_once('.')
+        .filter(|(stem, _)| !stem.is_empty())
+        .is_some_and(|(_, ext)| HELD_FOR_DECISION.contains(&ext.to_ascii_lowercase().as_str()))
+}
+
 const RESERVED_NAMES: &[&str] = &[
     "con",
     "prn",
@@ -968,6 +1031,33 @@ mod tests {
             unique_path(dir, "../../a.txt", exists),
             dir.join("a (2).txt")
         );
+    }
+
+    #[test]
+    fn only_programs_and_their_like_are_left_to_the_engine_s_decision() {
+        for held in [
+            "C:\\d\\velocity.exe",
+            "setup.MSI",
+            "run.ps1",
+            "evil.exe.",
+            "a.lnk",
+            "x.jar",
+        ] {
+            assert!(engine_may_hold(held), "{held}");
+        }
+        // Not safe to open without a yes, but the engine lets them end.
+        for ended in [
+            "page.html",
+            "image.svg",
+            "disk.iso",
+            "data.bin",
+            "noext",
+            ".exe",
+            "a.zip",
+            "b.pdf",
+        ] {
+            assert!(!engine_may_hold(ended), "{ended}");
+        }
     }
 
     #[test]

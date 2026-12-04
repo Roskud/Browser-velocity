@@ -754,6 +754,10 @@ test("a download held for the user's decision says so and opens the engine's win
     ],
   });
   const row = page.locator(".dl-item").first();
+  // At first it is a download that is about to end: no flash of "waiting".
+  await expect(row.locator(".sub")).toHaveText("11.3\u00a0MB of 11.3\u00a0MB");
+  await expect(row.getByRole("button", { name: "Review and keep" })).toHaveCount(0);
+  // Not ended a moment later: it is waiting for the user.
   await expect(row.locator(".sub")).toHaveText("Waiting for your decision · 11.3\u00a0MB · keep the file in the downloads window");
   // Not a pause: there is nothing left to download.
   await expect(row.getByRole("button", { name: "Pause" })).toHaveCount(0);
