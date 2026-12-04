@@ -2167,6 +2167,16 @@ impl BrowserWindow {
         }
         self.close_overlay(core, "another popup takes its place");
         self.close_extension_popup("a popup opens", false);
+        if kind == "downloads" {
+            // The browser's list of downloads and the engine's own window
+            // are never over each other: the engine's goes, and a program
+            // held for a decision keeps its "Review" in the list to bring
+            // it back.
+            for view in self.views.values() {
+                view.close_download_dialog();
+            }
+            self.held_downloads.clear();
+        }
         self.ensure_overlay(core);
         self.overlay_generation += 1;
         tracing::debug!(

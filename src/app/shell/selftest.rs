@@ -6326,6 +6326,7 @@ fn step_program_download(test: &mut SelfTest, app: &mut App, first: bool) -> Pol
     };
     if first {
         test.extension_since = None;
+        test.extension_phase = 0;
         win.navigate_input(core, id, &url, false);
         return Poll::Pending;
     }
@@ -6399,20 +6400,45 @@ fn step_program_download(test: &mut SelfTest, app: &mut App, first: bool) -> Pol
             // for it by the browser once the moment has passed - not left
             // for the user to look for, and with the browser's own list
             // of downloads not open under it.
-            if open != Some(true) {
-                if since.elapsed() < Duration::from_secs(4) {
+            if test.extension_phase == 0 {
+                if open != Some(true) {
+                    if since.elapsed() < Duration::from_secs(4) {
+                        return Poll::Pending;
+                    }
+                    return Poll::Fail(format!(
+                        "the engine holds the download for a decision, but its downloads window, where that is decided, was not opened ({open:?})"
+                    ));
+                }
+                if win.overlay_kind() == Some("downloads") {
+                    return Poll::Fail(
+                        "the browser's list of downloads was left open under the engine's window"
+                            .into(),
+                    );
+                }
+                // The other way round: the browser's list opened (its
+                // button pressed) closes the engine's window.
+                win.open_overlay(
+                    core,
+                    "downloads",
+                    crate::browser::layout::Rect::new(900.0, 40.0, 32.0, 32.0),
+                    crate::browser::layout::PopupAlign::End,
+                    json!({}),
+                    None,
+                );
+                test.extension_phase = 1;
+                test.extension_since = Some(Instant::now());
+                return Poll::Pending;
+            }
+            if open == Some(true) {
+                if since.elapsed() < Duration::from_secs(3) {
                     return Poll::Pending;
                 }
-                return Poll::Fail(format!(
-                    "the engine holds the download for a decision, but its downloads window, where that is decided, was not opened ({open:?})"
-                ));
-            }
-            if win.overlay_kind() == Some("downloads") {
                 return Poll::Fail(
-                    "the browser's list of downloads was left open under the engine's window"
+                    "the browser's list of downloads opened over the engine's window, which stayed open"
                         .into(),
                 );
             }
+            win.close_overlay(core, "the self-test has seen it");
             let files = leftovers();
             if files.iter().any(|file| file.contains("(1)")) {
                 return Poll::Fail(format!("a second name was made for it: {files:?}"));
@@ -6425,7 +6451,7 @@ fn step_program_download(test: &mut SelfTest, app: &mut App, first: bool) -> Pol
                 view.close_download_dialog();
             }
             Poll::Pass(format!(
-                "the engine held it for the user's decision with all {} bytes there; its downloads window, where that is decided, was opened for it with no list of the browser's under it; the files of it in the folder: {files:?}; cancelled",
+                "the engine held it for the user's decision with all {} bytes there; its downloads window, where that is decided, was opened for it with no list of the browser's under it, and closed when that list was opened; the files of it in the folder: {files:?}; cancelled",
                 row.total_bytes
             ))
         }

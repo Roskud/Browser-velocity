@@ -1986,8 +1986,8 @@ impl ContentView {
         done(Err("pictures of a page are taken by WebView2 only".into()));
     }
 
-    /// Closes the engine's own downloads window over this view (the
-    /// self-test, once it has looked at it).
+    /// Closes the engine's own downloads window over this view: the
+    /// browser's list of downloads opens in its place.
     pub fn close_download_dialog(&self) {
         #[cfg(windows)]
         super::win::close_download_dialog(&self.webview);
