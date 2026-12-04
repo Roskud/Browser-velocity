@@ -1,0 +1,76 @@
+# Velocity on Servo, the network (docs/SERVO-NETWORK.md): builds
+# engines/servo-netcheck - Servo with Velocity's patch of its network layer
+# (engines/patches/servo-net) - and runs it twice, with the proxy working
+# and with the proxy gone. Apart from the stable browser's CI.
+name: Servo network
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "engines/servo-netcheck/**"
+      - "engines/patches/servo-net/**"
+      - ".github/workflows/servo-netcheck.yml"
+
+concurrency:
+  group: servo-netcheck-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  netcheck:
+    name: Servo network (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: engines/servo-netcheck
+      - name: System libraries (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang libfontconfig1-dev libfreetype-dev libx11-dev libxcb1-dev \
+            libgl1-mesa-dev libegl1-mesa-dev libdbus-1-dev libudev-dev \
+            libssl-dev pkg-config cmake python3
+      - name: Build
+        working-directory: engines/servo-netcheck
+        shell: bash
+        run: |
+          rustc --version
+          cargo build --release --locked 2>&1 | tail -n 60
+          test "${PIPESTATUS[0]}" -eq 0
+      - name: ANGLE next to the program (Windows)
+        if: runner.os == 'Windows'
+        working-directory: engines/servo-netcheck
+        shell: bash
+        run: |
+          for dll in libEGL.dll libGLESv2.dll; do
+            found=$(find target/release/build -path '*mozangle-*/out/*' -name "$dll" | head -n 1)
+            test -n "$found" || { echo "$dll was not built"; exit 1; }
+            cp "$found" target/release/
+          done
+      - name: With the proxy working
+        working-directory: engines/servo-netcheck
+        shell: bash
+        run: |
+          exe=target/release/velocity-servo-netcheck
+          if [ "$RUNNER_OS" = "Windows" ]; then exe="$exe.exe"; fi
+          timeout 300 "$exe" online
+      - name: With the proxy gone (kill switch)
+        if: always()
+        working-directory: engines/servo-netcheck
+        shell: bash
+        run: |
+          exe=target/release/velocity-servo-netcheck
+          if [ "$RUNNER_OS" = "Windows" ]; then exe="$exe.exe"; fi
+          timeout 300 "$exe" killswitch

@@ -1,0 +1,414 @@
+//! Velocity on Servo: the network (docs/SERVO-NETWORK.md).
+//!
+//! Servo, embedded with no screen and given a proxy in its preferences, is
+//! made to reach out every way a page can, and what reaches the proxy - and
+//! what reaches a listener *beside* it, on this machine's own address - is
+//! counted. Two runs, a process each (Servo reads its preferences once):
+//!
+//! - `online`: the proxy works. An `http:` page arrives through a tunnel to
+//!   port 80 (not 443); `fetch`, `WebSocket` and an `https:` address go to
+//!   the proxy as well; nothing reaches the listener beside it; there is no
+//!   WebRTC to go around it.
+//! - `killswitch`: the proxy cannot be reached. A page and its requests do
+//!   not load, and still nothing reaches the listener beside it.
+//!
+//! Each check is printed as "pass/FAIL name: detail"; the exit code says
+//! whether all passed.
+
+use std::cell::{Cell, RefCell};
+use std::io::{BufRead, BufReader, Write};
+use std::net::{IpAddr, TcpListener, TcpStream, UdpSocket};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use dpi::PhysicalSize;
+use servo::{
+    EventLoopWaker, JSValue, LoadStatus, Preferences, RenderingContext, Servo, ServoBuilder,
+    SoftwareRenderingContext, WebView, WebViewBuilder, WebViewDelegate,
+};
+
+/// The site only the proxy answers (it does not exist).
+const PLAIN_HOST: &str = "plain.velocity.invalid";
+const PAGE_TITLE: &str = "Velocity netcheck page";
+
+/// What the stand-in proxy was asked: the first line of each connection.
+type Seen = Arc<Mutex<Vec<String>>>;
+
+/// The page the proxy gives for `PLAIN_HOST`: once loaded, it reaches out
+/// every other way (`targets` is a JSON object of addresses).
+fn page(targets: &str) -> String {
+    format!(
+        "<!doctype html><html><head><meta charset=utf-8><title>{PAGE_TITLE}</title></head><body>\
+<script>\
+const t = {targets};\
+window.__results = {{ rtc: typeof RTCPeerConnection, ws: [], fetch: [] }};\
+for (const address of t.ws) {{ try {{ const s = new WebSocket(address); s.onerror = () => window.__results.ws.push(address + ' error'); }} catch (e) {{ window.__results.ws.push(address + ' threw ' + e); }} }}\
+for (const address of t.fetch) {{ fetch(address).then(r => window.__results.fetch.push(address + ' ' + r.status), e => window.__results.fetch.push(address + ' failed')); }}\
+</script></body></html>"
+    )
+}
+
+/// A stand-in HTTP proxy. A tunnel to `PLAIN_HOST:80` is opened and the page
+/// is given through it; any other tunnel or request is refused (403), after
+/// its first line is noted.
+fn start_proxy(seen: Seen, page: String) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a port for the proxy");
+    let port = listener.local_addr().expect("its address").port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let seen = seen.clone();
+            let page = page.clone();
+            std::thread::spawn(move || serve_proxy(stream, &seen, &page));
+        }
+    });
+    port
+}
+
+fn read_head(reader: &mut BufReader<TcpStream>) -> Option<String> {
+    let mut first = String::new();
+    if reader.read_line(&mut first).ok()? == 0 {
+        return None;
+    }
+    let mut line = String::new();
+    while reader.read_line(&mut line).is_ok_and(|read| read > 2) {
+        line.clear();
+    }
+    Some(first.trim().to_string())
+}
+
+fn serve_proxy(stream: TcpStream, seen: &Seen, page: &str) {
+    let Ok(clone) = stream.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::new(clone);
+    let Some(first) = read_head(&mut reader) else {
+        return;
+    };
+    if let Ok(mut seen) = seen.lock() {
+        seen.push(first.clone());
+    }
+    let mut stream = stream;
+    if first.starts_with(&format!("CONNECT {PLAIN_HOST}:80 ")) {
+        let _ = stream.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n");
+        // The request through the tunnel: plain HTTP for an http: page.
+        while let Some(inner) = read_head(&mut reader) {
+            if let Ok(mut seen) = seen.lock() {
+                seen.push(format!("tunnel: {inner}"));
+            }
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n\r\n{page}",
+                page.len()
+            );
+        }
+    } else {
+        let _ = stream
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    }
+}
+
+/// This machine's own address on its network (not loopback): where a
+/// connection around the proxy would be seen. None if it has none.
+fn own_address() -> Option<IpAddr> {
+    let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
+    // Connecting a UDP socket sends nothing; it only picks the route.
+    socket.connect("192.0.2.1:9").ok()?;
+    let ip = socket.local_addr().ok()?.ip();
+    (!ip.is_loopback() && !ip.is_unspecified()).then_some(ip)
+}
+
+/// A listener on this machine's own address that counts every connection
+/// that reaches it: none should, all going through the proxy.
+fn start_beside(ip: IpAddr) -> Option<(u16, Arc<AtomicUsize>)> {
+    let listener = TcpListener::bind((ip, 0)).ok()?;
+    let port = listener.local_addr().ok()?.port();
+    let reached = Arc::new(AtomicUsize::new(0));
+    let counter = reached.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            counter.fetch_add(1, Ordering::SeqCst);
+            drop(stream);
+        }
+    });
+    Some((port, reached))
+}
+
+#[derive(Clone)]
+struct Waker(Arc<AtomicBool>);
+
+impl EventLoopWaker for Waker {
+    fn clone_box(&self) -> Box<dyn EventLoopWaker> {
+        Box::new(self.clone())
+    }
+    fn wake(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+#[derive(Default)]
+struct Delegate {
+    complete: Cell<bool>,
+    title: RefCell<Option<String>>,
+}
+
+impl WebViewDelegate for Delegate {
+    fn notify_new_frame_ready(&self, webview: WebView) {
+        webview.paint();
+    }
+    fn notify_load_status_changed(&self, _webview: WebView, status: LoadStatus) {
+        if status == LoadStatus::Complete {
+            self.complete.set(true);
+        }
+    }
+    fn notify_page_title_changed(&self, _webview: WebView, title: Option<String>) {
+        *self.title.borrow_mut() = title;
+    }
+}
+
+#[derive(Default)]
+struct Report {
+    failed: usize,
+    count: usize,
+}
+
+impl Report {
+    fn check(&mut self, name: &str, passed: bool, detail: impl AsRef<str>) {
+        self.count += 1;
+        if !passed {
+            self.failed += 1;
+        }
+        println!(
+            "{} {name}: {}",
+            if passed { "pass" } else { "FAIL" },
+            detail.as_ref()
+        );
+    }
+}
+
+fn spin(servo: &Servo, done: &dyn Fn() -> bool, limit: Duration) -> bool {
+    let start = Instant::now();
+    while !done() {
+        if start.elapsed() > limit {
+            return false;
+        }
+        servo.spin_event_loop();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    true
+}
+
+/// Spins for `time`, whatever happens.
+fn spin_for(servo: &Servo, time: Duration) {
+    let _ = spin(servo, &|| false, time);
+}
+
+fn evaluate(servo: &Servo, webview: &WebView, script: &str) -> String {
+    let answer: Rc<RefCell<Option<String>>> = Rc::default();
+    let slot = answer.clone();
+    webview.evaluate_javascript(script, move |result| {
+        *slot.borrow_mut() = Some(match result {
+            Ok(JSValue::String(text)) => text,
+            Ok(other) => format!("{other:?}"),
+            Err(err) => format!("error: {err:?}"),
+        });
+    });
+    spin(
+        servo,
+        &|| answer.borrow().is_some(),
+        Duration::from_secs(20),
+    );
+    answer
+        .borrow()
+        .clone()
+        .unwrap_or_else(|| "no answer".into())
+}
+
+fn start_servo(proxy_port: u16) -> (Servo, Rc<dyn RenderingContext>) {
+    let rendering: Rc<dyn RenderingContext> = Rc::new(
+        SoftwareRenderingContext::new(PhysicalSize {
+            width: 640,
+            height: 480,
+        })
+        .expect("a software rendering context"),
+    );
+    rendering
+        .make_current()
+        .expect("the rendering context made current");
+    let mut preferences = Preferences::default();
+    preferences.network_http_proxy_uri = format!("http://127.0.0.1:{proxy_port}");
+    preferences.network_https_proxy_uri = format!("http://127.0.0.1:{proxy_port}");
+    let servo = ServoBuilder::default()
+        .preferences(preferences)
+        .event_loop_waker(Box::new(Waker(Arc::new(AtomicBool::new(false)))))
+        .build();
+    (servo, rendering)
+}
+
+fn online(report: &mut Report) {
+    let beside =
+        own_address().and_then(|ip| start_beside(ip).map(|(port, reached)| (ip, port, reached)));
+    let around = beside.as_ref().map(|(ip, port, _)| {
+        let host = match ip {
+            IpAddr::V6(v6) => format!("[{v6}]"),
+            IpAddr::V4(v4) => v4.to_string(),
+        };
+        format!("{host}:{port}")
+    });
+    let mut ws = vec!["ws://ws.velocity.invalid/socket".to_string()];
+    let mut fetch = vec!["https://secure.velocity.invalid/data".to_string()];
+    if let Some(around) = &around {
+        ws.push(format!("ws://{around}/socket"));
+        fetch.push(format!("http://{around}/data"));
+    }
+    let targets = format!(
+        "{{\"ws\":[{}],\"fetch\":[{}]}}",
+        ws.iter()
+            .map(|a| format!("{a:?}"))
+            .collect::<Vec<_>>()
+            .join(","),
+        fetch
+            .iter()
+            .map(|a| format!("{a:?}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    let seen: Seen = Seen::default();
+    let proxy = start_proxy(seen.clone(), page(&targets));
+    let (servo, rendering) = start_servo(proxy);
+    let delegate = Rc::new(Delegate::default());
+    let webview = WebViewBuilder::new(&servo, rendering)
+        .delegate(delegate.clone())
+        .url(url::Url::parse(&format!("http://{PLAIN_HOST}/")).expect("an address"))
+        .build();
+
+    let loaded = spin(&servo, &|| delegate.complete.get(), Duration::from_secs(90));
+    let lines = || seen.lock().map(|seen| seen.clone()).unwrap_or_default();
+    let first = lines().first().cloned().unwrap_or_default();
+    report.check(
+        "http_page_through_a_tunnel_to_port_80",
+        loaded && first == format!("CONNECT {PLAIN_HOST}:80 HTTP/1.1"),
+        format!(
+            "loaded: {loaded}; the proxy was first asked {first:?}; title {:?}",
+            delegate.title.borrow()
+        ),
+    );
+
+    // What the page started: given time to reach out.
+    spin_for(&servo, Duration::from_secs(8));
+    let results = evaluate(&servo, &webview, "JSON.stringify(window.__results || null)");
+    let asked = lines();
+    let asked_for = |authority: &str| {
+        asked
+            .iter()
+            .any(|line| line.starts_with(&format!("CONNECT {authority} ")))
+    };
+    report.check(
+        "websocket_through_the_proxy",
+        asked_for("ws.velocity.invalid:80"),
+        format!("the proxy was asked: {asked:?}; the page: {results}"),
+    );
+    report.check(
+        "https_through_a_tunnel_to_port_443",
+        asked_for("secure.velocity.invalid:443"),
+        format!("the proxy was asked: {asked:?}"),
+    );
+    match (&around, &beside) {
+        (Some(around), Some((_, _, reached))) => {
+            let around_ws = asked_for(around);
+            report.check(
+                "nothing_around_the_proxy",
+                reached.load(Ordering::SeqCst) == 0 && around_ws,
+                format!(
+                    "connections that reached this machine's own address {around} directly: {}; the proxy was asked for it: {around_ws}",
+                    reached.load(Ordering::SeqCst)
+                ),
+            );
+        }
+        _ => report.check(
+            "nothing_around_the_proxy",
+            false,
+            "this machine has no address but loopback: a connection around the proxy could not be told apart",
+        ),
+    }
+    let rtc = evaluate(&servo, &webview, "typeof RTCPeerConnection");
+    report.check(
+        "no_webrtc_to_go_around_the_proxy",
+        rtc == "undefined",
+        format!("typeof RTCPeerConnection is {rtc:?} (dom_webrtc_enabled is off by default)"),
+    );
+    drop(webview);
+    drop(servo);
+}
+
+fn killswitch(report: &mut Report) {
+    // A port nothing listens on: the proxy is gone.
+    let dead = {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
+        listener.local_addr().expect("its address").port()
+    };
+    let Some((ip, port, reached)) =
+        own_address().and_then(|ip| start_beside(ip).map(|(port, reached)| (ip, port, reached)))
+    else {
+        report.check(
+            "killswitch_nothing_around_the_proxy",
+            false,
+            "this machine has no address but loopback: a connection around the proxy could not be told apart",
+        );
+        return;
+    };
+    let host = match ip {
+        IpAddr::V6(v6) => format!("[{v6}]"),
+        IpAddr::V4(v4) => v4.to_string(),
+    };
+    let (servo, rendering) = start_servo(dead);
+    let delegate = Rc::new(Delegate::default());
+    let webview = WebViewBuilder::new(&servo, rendering)
+        .delegate(delegate.clone())
+        .url(url::Url::parse(&format!("http://{host}:{port}/")).expect("an address"))
+        .build();
+    let _ = spin(&servo, &|| delegate.complete.get(), Duration::from_secs(30));
+    // A WebSocket and a fetch to the same address, from whatever is shown.
+    let tried = evaluate(
+        &servo,
+        &webview,
+        &format!(
+            "try {{ new WebSocket('ws://{host}:{port}/socket'); fetch('http://{host}:{port}/data').catch(() => {{}}); 'asked' }} catch (e) {{ 'threw ' + e }}"
+        ),
+    );
+    spin_for(&servo, Duration::from_secs(8));
+    let direct = reached.load(Ordering::SeqCst);
+    report.check(
+        "killswitch_nothing_around_the_proxy",
+        direct == 0,
+        format!(
+            "with the proxy unreachable, connections that reached {host}:{port} directly: {direct}; the page's title {:?}; WebSocket and fetch: {tried}",
+            delegate.title.borrow()
+        ),
+    );
+    drop(webview);
+    drop(servo);
+}
+
+fn main() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let mode = std::env::args().nth(1).unwrap_or_default();
+    let started = Instant::now();
+    let mut report = Report::default();
+    match mode.as_str() {
+        "online" => online(&mut report),
+        "killswitch" => killswitch(&mut report),
+        other => {
+            eprintln!("usage: velocity-servo-netcheck online|killswitch (not {other:?})");
+            std::process::exit(2);
+        }
+    }
+    println!(
+        "== {mode}: {} checks, {} failed, {} ms ==",
+        report.count,
+        report.failed,
+        started.elapsed().as_millis()
+    );
+    std::process::exit(if report.failed == 0 { 0 } else { 1 });
+}
