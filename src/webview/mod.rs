@@ -6,6 +6,11 @@
 //! for the self-test. The rest of this module is the GUI shell's glue around wry /
 //! WebView2 and only exists with `cfg(shell)`.
 
+/// Whether the engine can suspend a page and give it back as it was: WebView2
+/// can (`TrySuspend`); WebKitGTK has no such thing, so there a background
+/// tab is only ever unloaded (see `tabs::lifecycle`).
+pub const CAN_SUSPEND: bool = cfg!(windows);
+
 pub mod args;
 pub mod events;
 #[cfg(shell)]

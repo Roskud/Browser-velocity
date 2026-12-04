@@ -95,9 +95,11 @@ fn engine_theme(theme: crate::settings::Theme) -> wry::Theme {
     }
 }
 
-/// Gives a view its background and, on Windows, tells the engine which color
-/// scheme pages are to be offered. The scheme belongs to the engine profile,
-/// so telling it through any view of a profile reaches all of them.
+/// Gives a view its background and tells the engine which color scheme
+/// pages are to be offered. On Windows the scheme belongs to the engine
+/// profile, so telling it through any view of a profile reaches all of them;
+/// WebKitGTK takes it from GTK's preference of a dark theme, which is the
+/// whole process's - and which the browser's own documents see as well.
 fn apply_appearance(webview: &WebView, appearance: Appearance) {
     let _ = webview.set_background_color(appearance.background());
     #[cfg(windows)]
@@ -105,6 +107,15 @@ fn apply_appearance(webview: &WebView, appearance: Appearance) {
         use wry::WebViewExtWindows;
         if let Err(err) = webview.set_theme(engine_theme(appearance.theme)) {
             tracing::debug!(%err, "the engine did not take the color scheme");
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        use gtk::prelude::*;
+        if let Some(settings) = gtk::Settings::default() {
+            if settings.is_gtk_application_prefer_dark_theme() != appearance.dark {
+                settings.set_gtk_application_prefer_dark_theme(appearance.dark);
+            }
         }
     }
 }

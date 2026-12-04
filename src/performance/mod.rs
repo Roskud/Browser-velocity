@@ -333,11 +333,17 @@ pub fn process_usage(pid: u32) -> Option<ProcessUsage> {
     }
 }
 
+/// Linux: the resident memory (what Windows calls the working set: shared
+/// libraries included), the memory that is the process's alone - resident
+/// pages no other process shares, the nearest to Windows' private bytes -
+/// and the processor time, from `/proc`.
 #[cfg(not(windows))]
 pub fn process_usage(pid: u32) -> Option<ProcessUsage> {
-    // Linux development builds: /proc gives resident pages and CPU ticks.
     let statm = std::fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
     let resident_pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
+    let private_bytes = std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup"))
+        .map(|text| private_of_smaps(&text))
+        .unwrap_or(0);
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     // Fields after the parenthesized command name; utime and stime are the
     // 12th and 13th of those.
@@ -350,14 +356,34 @@ pub fn process_usage(pid: u32) -> Option<ProcessUsage> {
     Some(ProcessUsage {
         pid,
         working_set: resident_pages * 4096,
-        private_bytes: 0,
+        private_bytes,
         cpu_ms: (utime + stime) * 10,
     })
+}
+
+/// Bytes of the clean and dirty pages of a process no other one shares, from
+/// its `smaps_rollup` (kB).
+#[cfg(any(not(windows), test))]
+fn private_of_smaps(text: &str) -> u64 {
+    text.lines()
+        .filter(|line| line.starts_with("Private_Clean:") || line.starts_with("Private_Dirty:"))
+        .filter_map(|line| line.split_whitespace().nth(1)?.parse::<u64>().ok())
+        .sum::<u64>()
+        * 1024
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_process_s_own_memory_is_its_unshared_pages() {
+        let rollup = "00400000-7ffd0000 ---p 00000000 00:00 0 [rollup]\nRss: 184320 kB\n\
+                      Pss: 90112 kB\nShared_Clean: 101376 kB\nShared_Dirty: 2048 kB\n\
+                      Private_Clean: 4096 kB\nPrivate_Dirty: 76800 kB\nSwap: 0 kB\n";
+        assert_eq!(private_of_smaps(rollup), (4096 + 76800) * 1024);
+        assert_eq!(private_of_smaps(""), 0);
+    }
 
     #[test]
     fn marks_are_monotonic_and_first_wins() {

@@ -1444,6 +1444,7 @@ impl App {
         LifecyclePolicy {
             sleep_minutes: self.core.settings.tab_sleep_minutes,
             discard_minutes: self.core.settings.tab_discard_minutes,
+            can_suspend: crate::webview::CAN_SUSPEND,
         }
     }
 

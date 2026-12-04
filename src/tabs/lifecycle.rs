@@ -47,6 +47,10 @@ pub struct LifecyclePolicy {
     pub sleep_minutes: u32,
     /// Minutes of inactivity before discarding (0 = never).
     pub discard_minutes: u32,
+    /// Whether the engine can suspend a page (WebView2's `TrySuspend`).
+    /// WebKitGTK cannot: there a page does not sleep at all, and a web page
+    /// is unloaded straight from running, at the unloading mark.
+    pub can_suspend: bool,
 }
 
 /// Facts about a tab the model itself does not know.
@@ -110,6 +114,19 @@ pub fn decide(
     } else {
         policy.discard_minutes
     };
+    // An engine that cannot suspend a page: a web page is unloaded straight
+    // from running, at the unloading mark, the page asked about typed input
+    // first as always. (Below, sleeping first is what stops its scripts.)
+    if !policy.can_suspend && !internal {
+        return if tab.state == TabState::Live
+            && policy.discard_minutes > 0
+            && idle_ms >= minutes(policy.discard_minutes)
+        {
+            mind_typed_input(LifecycleAction::Discard, tab, now_ms)
+        } else {
+            LifecycleAction::Keep
+        };
+    }
     // A web page is never discarded straight from Live. Nothing here can
     // see whether a page's own script is still mid-upload or otherwise
     // depends on staying put (is_capturing covers calls, not uploads),
@@ -185,6 +202,8 @@ pub fn under_pressure(
     let wanted = match tab.state {
         // An internal page goes straight away, as on the timers' way.
         _ if internal => may_unload.then_some(LifecycleAction::Discard),
+        // So does a web page where the engine cannot suspend it.
+        TabState::Live if !policy.can_suspend => may_unload.then_some(LifecycleAction::Discard),
         TabState::Live => may_sleep.then_some(LifecycleAction::Sleep),
         TabState::Sleeping => (may_unload
             && now_ms.saturating_sub(tab.sleep_asked_ms) >= PRESSURE_SLEEP_MS)
@@ -236,6 +255,7 @@ mod tests {
     const POLICY: LifecyclePolicy = LifecyclePolicy {
         sleep_minutes: 15,
         discard_minutes: 120,
+        can_suspend: true,
     };
     const MIN: i64 = 60_000;
 
@@ -321,6 +341,7 @@ mod tests {
         let discard_only = LifecyclePolicy {
             sleep_minutes: 0,
             discard_minutes: 120,
+            can_suspend: true,
         };
         assert_eq!(
             decide(discard_only, &live_tab(), idle(), 119 * MIN),
@@ -342,6 +363,7 @@ mod tests {
         let backwards = LifecyclePolicy {
             sleep_minutes: 120,
             discard_minutes: 15,
+            can_suspend: true,
         };
         assert_eq!(
             decide(backwards, &live_tab(), idle(), 15 * MIN),
@@ -373,6 +395,7 @@ mod tests {
         let discard_only = LifecyclePolicy {
             sleep_minutes: 0,
             discard_minutes: 30,
+            can_suspend: true,
         };
         assert_eq!(
             decide(discard_only, &tab, idle(), 29 * MIN),
@@ -461,6 +484,7 @@ mod tests {
         let never = LifecyclePolicy {
             sleep_minutes: 0,
             discard_minutes: 0,
+            can_suspend: true,
         };
         assert_eq!(
             decide(never, &live_tab(), idle(), 10_000 * MIN),
@@ -469,6 +493,7 @@ mod tests {
         let sleep_only = LifecyclePolicy {
             sleep_minutes: 5,
             discard_minutes: 0,
+            can_suspend: true,
         };
         assert_eq!(
             decide(sleep_only, &live_tab(), idle(), 10_000 * MIN),
@@ -477,6 +502,7 @@ mod tests {
         let discard_only = LifecyclePolicy {
             sleep_minutes: 0,
             discard_minutes: 30,
+            can_suspend: true,
         };
         assert_eq!(
             decide(discard_only, &live_tab(), idle(), 29 * MIN),
@@ -593,6 +619,7 @@ mod tests {
         let sleep_only = LifecyclePolicy {
             sleep_minutes: 5,
             discard_minutes: 0,
+            can_suspend: true,
         };
         let mut live = live_tab();
         live.input_check = InputCheck::Unsaved;
@@ -813,6 +840,7 @@ mod tests {
         let off = LifecyclePolicy {
             sleep_minutes: 0,
             discard_minutes: 0,
+            can_suspend: true,
         };
         for tab in [&live_tab(), &asleep, &internal] {
             assert_eq!(under_pressure(off, tab, idle(), now), LifecycleAction::Keep);
@@ -820,6 +848,7 @@ mod tests {
         let sleep_only = LifecyclePolicy {
             sleep_minutes: 15,
             discard_minutes: 0,
+            can_suspend: true,
         };
         assert_eq!(
             under_pressure(sleep_only, &live_tab(), idle(), now),
@@ -837,6 +866,7 @@ mod tests {
         let unload_only = LifecyclePolicy {
             sleep_minutes: 0,
             discard_minutes: 120,
+            can_suspend: true,
         };
         assert_eq!(
             under_pressure(unload_only, &live_tab(), idle(), now),
@@ -845,6 +875,63 @@ mod tests {
         assert_eq!(
             under_pressure(unload_only, &asleep, idle(), now),
             LifecycleAction::Discard
+        );
+    }
+
+    /// Where the engine cannot suspend a page (WebKitGTK), a web page is
+    /// unloaded straight from running at the unloading mark - with the same
+    /// care for typed input - and sleeping is nothing; a shortage of memory
+    /// unloads it without the sleep first.
+    #[test]
+    fn without_suspension_a_web_page_is_unloaded_straight_from_running() {
+        let policy = LifecyclePolicy {
+            can_suspend: false,
+            ..POLICY
+        };
+        assert_eq!(
+            decide(policy, &live_tab(), idle(), 15 * MIN),
+            LifecycleAction::Keep,
+            "nothing at the sleep mark"
+        );
+        assert_eq!(
+            decide(policy, &live_tab(), idle(), 120 * MIN),
+            LifecycleAction::Discard
+        );
+        let mut asked = live_tab();
+        asked.input_check = InputCheck::Unchecked;
+        assert_eq!(
+            decide(policy, &asked, idle(), 120 * MIN),
+            LifecycleAction::CheckInput
+        );
+        asked.input_check = InputCheck::Unsaved;
+        assert_eq!(
+            decide(policy, &asked, idle(), 600 * MIN),
+            LifecycleAction::Keep
+        );
+        let no_unloading = LifecyclePolicy {
+            discard_minutes: 0,
+            ..policy
+        };
+        assert_eq!(
+            decide(no_unloading, &live_tab(), idle(), 6000 * MIN),
+            LifecycleAction::Keep
+        );
+        // Internal pages are unloaded at the sleep mark, as everywhere.
+        let mut page = live_tab();
+        page.url = "velocity://history".into();
+        assert_eq!(
+            decide(policy, &page, idle(), 15 * MIN),
+            LifecycleAction::Discard
+        );
+        // Short of memory: unloaded, not put to sleep.
+        let now = 600 * MIN;
+        assert_eq!(
+            under_pressure(policy, &live_tab(), idle(), now),
+            LifecycleAction::Discard
+        );
+        assert_eq!(
+            under_pressure(no_unloading, &live_tab(), idle(), now),
+            LifecycleAction::Keep
         );
     }
 }

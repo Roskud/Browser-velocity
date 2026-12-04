@@ -68,31 +68,32 @@ jobs:
         env:
           VELOCITY_REPORT_URL: ${{ vars.VELOCITY_REPORT_URL }}
 
+      - name: Clippy (the Linux shell, warnings are errors)
+        if: matrix.arch == 'x86_64'
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo clippy --release --features linux-dev-shell --all-targets -- -D warnings
+
       - name: Unit and integration tests
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
           cargo test --release --features linux-dev-shell --lib
 
+      # On a virtual display with a window manager, and with the browser's
+      # resolver pointed at a recording DNS server (only for the browser:
+      # scripts/linux-selftest.sh), which the check that a tab bound to a
+      # proxy looks up no names on this computer reads.
       - name: End-to-end self-test (real WebKitGTK)
         run: |
           mkdir -p dist
-          export DISPLAY=:99
-          Xvfb :99 -screen 0 1400x900x24 >/dev/null 2>&1 &
-          sleep 2
-          # Minimizing a window needs a window manager.
-          openbox >/dev/null 2>&1 &
-          sleep 1
-          data="$RUNNER_TEMP/velocity-selftest"
-          report="$RUNNER_TEMP/selftest.json"
+          out="$RUNNER_TEMP/selftest"
           set +e
-          timeout 300 dbus-run-session -- target/release/velocity \
-            --user-data-dir "$data" --self-test "$report" --log-level debug
+          sudo scripts/linux-selftest.sh target/release/velocity "$out"
           code=$?
           set -e
-          echo "===== self-test: exit code $code ====="
-          if [ -f "$report" ]; then
-            cp "$report" "dist/selftest-report-linux-${{ matrix.arch }}.json"
-            python3 - "$report" <<'EOF'
+          if [ -f "$out/report.json" ]; then
+            cp "$out/report.json" "dist/selftest-report-linux-${{ matrix.arch }}.json"
+            python3 - "$out/report.json" <<'EOF'
           import collections, json, sys
           steps = json.load(open(sys.argv[1])).get("steps", [])
           print(dict(collections.Counter(step["status"] for step in steps)))
@@ -100,9 +101,11 @@ jobs:
               print(f'{step["status"]:5} {step["name"]}: {step["detail"][:300]}')
           EOF
           fi
-          if [ -f "$data/logs/velocity.log" ]; then
-            tail -n 120 "$data/logs/velocity.log"
-            cp "$data/logs/velocity.log" "dist/selftest-browser-linux-${{ matrix.arch }}.log"
+          echo "===== names looked up on this computer ====="
+          sort "$out/dns-queries.log" | uniq -c || true
+          if [ -f "$out/data/logs/velocity.log" ]; then
+            tail -n 120 "$out/data/logs/velocity.log"
+            cp "$out/data/logs/velocity.log" "dist/selftest-browser-linux-${{ matrix.arch }}.log"
           fi
           cp target/release/velocity "dist/velocity-linux-${{ matrix.arch }}"
           exit $code

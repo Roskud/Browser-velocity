@@ -114,9 +114,114 @@ fn read_adapters() -> Vec<Adapter> {
     found
 }
 
+/// The adapters the kernel's DRM lists (Linux), named from the PCI id
+/// database when the system has one.
 #[cfg(not(windows))]
 fn read_adapters() -> Vec<Adapter> {
-    Vec::new()
+    let ids = ["/usr/share/hwdata/pci.ids", "/usr/share/misc/pci.ids"]
+        .iter()
+        .find_map(|path| std::fs::read_to_string(path).ok())
+        .unwrap_or_default();
+    drm_adapters(std::path::Path::new("/sys/class/drm"), &ids)
+}
+
+/// Drivers of display devices that draw nothing themselves: a firmware
+/// frame buffer, a virtual machine's plain display, the kernel's own test
+/// device. With them the engine draws on the processor.
+const NO_3D_DRIVERS: &[&str] = &[
+    "simpledrm",
+    "efifb",
+    "vkms",
+    "bochs-drm",
+    "cirrus",
+    "hyperv_drm",
+    "qxl",
+];
+
+/// One adapter per DRM card under `root` (`card0`, not its connectors such
+/// as `card0-HDMI-A-1`): its PCI ids, its driver, the memory amdgpu tells,
+/// and whether the firmware started on it (`boot_vga`).
+#[cfg_attr(windows, allow(dead_code))]
+fn drm_adapters(root: &std::path::Path, pci_ids: &str) -> Vec<Adapter> {
+    let read = |path: std::path::PathBuf| std::fs::read_to_string(path).ok();
+    let hex = |text: Option<String>| {
+        text.and_then(|text| u32::from_str_radix(text.trim().trim_start_matches("0x"), 16).ok())
+    };
+    let mut cards: Vec<_> = std::fs::read_dir(root)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| {
+                    name.strip_prefix("card")
+                        .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    cards.sort();
+    let mut adapters = Vec::new();
+    for card in cards {
+        let device = root.join(&card).join("device");
+        let (Some(vendor_id), Some(device_id)) = (
+            hex(read(device.join("vendor"))),
+            hex(read(device.join("device"))),
+        ) else {
+            continue;
+        };
+        let driver = std::fs::read_link(device.join("driver"))
+            .ok()
+            .and_then(|link| link.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .unwrap_or_default();
+        let name = pci_name(pci_ids, vendor_id, device_id)
+            .unwrap_or_else(|| format!("{vendor_id:04x}:{device_id:04x}"));
+        let name = if driver.is_empty() {
+            name
+        } else {
+            format!("{name} ({driver})")
+        };
+        let dedicated_memory = read(device.join("mem_info_vram_total"))
+            .and_then(|text| text.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        adapters.push(Adapter {
+            name,
+            vendor: vendor_of(vendor_id),
+            vendor_id,
+            device_id,
+            dedicated_memory,
+            shared_memory: 0,
+            software: NO_3D_DRIVERS.contains(&driver.as_str()),
+            primary: read(device.join("boot_vga")).is_some_and(|text| text.trim() == "1"),
+        });
+    }
+    // The adapter the firmware started on comes first, as Windows lists
+    // the one programs get by default first.
+    adapters.sort_by_key(|adapter| !adapter.primary);
+    for adapter in &mut adapters {
+        adapter.primary = false;
+    }
+    adapters
+}
+
+/// The name the PCI id database gives a device ("Intel Corporation
+/// CoffeeLake-S GT2 [UHD Graphics 630]"), if it lists it.
+#[cfg_attr(windows, allow(dead_code))]
+fn pci_name(pci_ids: &str, vendor_id: u32, device_id: u32) -> Option<String> {
+    let vendor_key = format!("{vendor_id:04x}  ");
+    let device_key = format!("\t{device_id:04x}  ");
+    let mut lines = pci_ids
+        .lines()
+        .skip_while(|line| !line.starts_with(&vendor_key));
+    let vendor = lines.next()?.get(6..)?.trim().to_string();
+    for line in lines {
+        if !line.starts_with('\t') && !line.starts_with('#') && !line.trim().is_empty() {
+            break;
+        }
+        if let Some(device) = line.strip_prefix(&device_key) {
+            return Some(format!("{vendor} {}", device.trim()));
+        }
+    }
+    Some(vendor)
 }
 
 #[cfg(test)]
@@ -189,5 +294,48 @@ mod tests {
         // Whatever the machine has (none here, outside Windows), the call
         // answers, and the same twice.
         assert_eq!(adapters(), adapters());
+    }
+
+    #[test]
+    fn linux_lists_its_drm_cards_with_their_names() {
+        let root = std::env::temp_dir().join(format!("velocity-drm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let card = |name: &str, vendor: &str, device: &str, boot: &str| {
+            let dir = root.join(name).join("device");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("vendor"), format!("{vendor}\n")).unwrap();
+            std::fs::write(dir.join("device"), format!("{device}\n")).unwrap();
+            std::fs::write(dir.join("boot_vga"), format!("{boot}\n")).unwrap();
+        };
+        card("card0", "0x10de", "0x2882", "0");
+        card("card1", "0x8086", "0x3e92", "1");
+        // A connector of a card is no card.
+        std::fs::create_dir_all(root.join("card1-HDMI-A-1")).unwrap();
+        let ids = "# comment\n10de  NVIDIA Corporation\n\t2882  AD107 [GeForce RTX 4060]\n\t\t1043 8873  subsystem\n\
+                   8086  Intel Corporation\n\t3e92  CoffeeLake-S GT2 [UHD Graphics 630]\n";
+        let adapters = drm_adapters(&root, ids);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(adapters.len(), 2);
+        // The one the firmware started on first.
+        assert_eq!(
+            adapters[0].name,
+            "Intel Corporation CoffeeLake-S GT2 [UHD Graphics 630]"
+        );
+        assert_eq!(adapters[0].vendor, "intel");
+        assert_eq!(
+            adapters[1].name,
+            "NVIDIA Corporation AD107 [GeForce RTX 4060]"
+        );
+        assert_eq!(
+            (adapters[1].vendor_id, adapters[1].device_id),
+            (0x10de, 0x2882)
+        );
+        assert!(adapters.iter().all(|adapter| !adapter.software));
+        // Unknown to the database: the ids stand in.
+        assert_eq!(pci_name(ids, 0x1af4, 0x1050), None);
+        assert_eq!(
+            pci_name(ids, 0x10de, 0x1234).as_deref(),
+            Some("NVIDIA Corporation")
+        );
     }
 }

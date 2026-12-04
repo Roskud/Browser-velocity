@@ -527,9 +527,59 @@ pub fn system_prefers_dark() -> bool {
     status.is_ok() && light == 0
 }
 
+/// Does the desktop ask applications for a dark look?
+///
+/// The desktop's own choice, as the XDG desktop portal gives it (the
+/// `color-scheme` setting GNOME, KDE and others keep); without a portal
+/// that answers, a GTK theme that is dark. Neither saying so means light.
 #[cfg(not(windows))]
 pub fn system_prefers_dark() -> bool {
-    true
+    portal_prefers_dark().unwrap_or_else(gtk_theme_is_dark)
+}
+
+/// `Some(true)` for "prefer dark", `Some(false)` for "prefer light", `None`
+/// when the portal is not there or has no preference.
+#[cfg(not(windows))]
+fn portal_prefers_dark() -> Option<bool> {
+    use gtk::{
+        gio,
+        glib::{self, prelude::*},
+    };
+    let bus = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE).ok()?;
+    let reply = bus
+        .call_sync(
+            Some("org.freedesktop.portal.Desktop"),
+            "/org/freedesktop/portal/desktop",
+            "org.freedesktop.portal.Settings",
+            "Read",
+            Some(&("org.freedesktop.appearance", "color-scheme").to_variant()),
+            None,
+            gio::DBusCallFlags::NONE,
+            500,
+            gio::Cancellable::NONE,
+        )
+        .ok()?;
+    // The value comes wrapped in a variant, and older portals wrap it twice.
+    let mut value: glib::Variant = reply.child_value(0);
+    while let Some(inner) = value.as_variant() {
+        value = inner;
+    }
+    match value.get::<u32>()? {
+        1 => Some(true),
+        2 => Some(false),
+        _ => None,
+    }
+}
+
+#[cfg(not(windows))]
+fn gtk_theme_is_dark() -> bool {
+    use gtk::prelude::*;
+    gtk::Settings::default().is_some_and(|settings| {
+        settings.is_gtk_application_prefer_dark_theme()
+            || settings
+                .gtk_theme_name()
+                .is_some_and(|name| name.to_lowercase().contains("dark"))
+    })
 }
 
 /// Which marketing name a build number is shown under. The application

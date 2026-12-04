@@ -454,6 +454,12 @@ fn serve(
             "",
             NAME_HINTS_PAGE.as_bytes().to_vec(),
         ),
+        "/name-control" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            "",
+            NAME_CONTROL_PAGE.as_bytes().to_vec(),
+        ),
         many if many.starts_with("/many-") => (
             "200 OK",
             "text/html; charset=utf-8",
@@ -738,10 +744,22 @@ async function call(Connection) {
   const frame = document.createElement("iframe");
   document.body.appendChild(frame);
   const fromFrame = await call(frame.contentWindow.RTCPeerConnection);
-  window.__webrtc = { state: page.state, candidates: page.candidates, frame: fromFrame };
+  // An engine built without WebRTC has no RTCPeerConnection at all.
+  const available = typeof window.RTCPeerConnection === "function" || typeof frame.contentWindow.RTCPeerConnection === "function";
+  window.__webrtc = { available, state: page.state, candidates: page.candidates, frame: fromFrame };
   document.title = "Velocity WebRTC done";
 })();
 </script></body></html>"#;
+
+/// A page of an ordinary tab with a picture of a name of its own: that the
+/// name is looked up on this computer shows the recording of lookups sees
+/// what the engine asks (see `step_names_recorded`).
+const NAME_CONTROL_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Velocity Name Control</title></head>
+<body><p>control</p><img src="http://control.velocity-hints.invalid/pixel" alt=""></body></html>"#;
+
+/// The name `NAME_CONTROL_PAGE` makes the engine look up.
+#[cfg_attr(windows, allow(dead_code))]
+const NAME_CONTROL_HOST: &str = "control.velocity-hints.invalid";
 
 const NAME_HINTS_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Velocity Name Hints</title>
 <link rel="dns-prefetch" href="//dns-prefetch.velocity-hints.invalid">
@@ -1797,16 +1815,20 @@ fn step_typed_input(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             Poll::Pending
         }
         (Some(InputCheck::Unsaved), Some(InputCheck::Clean)) => {
-            // As the timers will see the two tabs once they sleep: a day
-            // after they were last used, with the default timers.
+            // As the timers will see the two tabs a day after they were
+            // last used, with the default timers: asleep by then where the
+            // engine can suspend a page, still running where it cannot.
             let policy = LifecyclePolicy {
                 sleep_minutes: 15,
                 discard_minutes: 120,
+                can_suspend: crate::webview::CAN_SUSPEND,
             };
             let later = crate::storage::now_ms() + 24 * 3_600_000;
             let decision = |id: TabId| {
                 let mut tab = win.strip.get(id)?.clone();
-                tab.state = TabState::Sleeping;
+                if crate::webview::CAN_SUSPEND {
+                    tab.state = TabState::Sleeping;
+                }
                 Some(lifecycle::decide(
                     policy,
                     &tab,
@@ -3105,6 +3127,7 @@ fn step_import(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                 "# Netscape HTTP Cookie File\n#HttpOnly_{COOKIE_DOMAIN}\tTRUE\t/\tTRUE\t{future}\tfile_netscape\t{}\n",
                 test.import_cookie_value
             );
+            #[cfg_attr(not(windows), allow(unused_mut))]
             let mut file_cookies = match (
                 crate::migration::parse_cookie_import_file(json_cookies.as_bytes(), now_s),
                 crate::migration::parse_cookie_import_file(netscape_cookies.as_bytes(), now_s),
@@ -4445,9 +4468,7 @@ fn step_theme(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         "phase {}; theme setting: {:?}; the toolbar shows: {toolbar:?}; the page is offered: {scheme:?}",
         test.theme_phase, core.settings.theme
     ));
-    // The engine is told the color scheme on WebView2 only.
-    let follows =
-        |want: &str| toolbar == want && (!cfg!(windows) || scheme.as_deref() == Some(want));
+    let follows = |want: &str| toolbar == want && scheme.as_deref() == Some(want);
     let set = |win: &mut BrowserWindow, core: &mut super::Core, theme: &str| {
         crate::browser::handlers::set_setting(win, core, "theme", json!(theme))
             .map(|_| ())
@@ -4461,11 +4482,9 @@ fn step_theme(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         2 if follows(flipped_theme) => set(win, core, system_theme),
         3 if follows(system_theme) => set(win, core, "system"),
         4 if follows(system_theme) => {
-            return Poll::Pass(if cfg!(windows) {
-                "the toolbar and the color scheme offered to pages followed the theme across system, light and dark, with no restart".into()
-            } else {
-                "the toolbar followed the theme across system, light and dark, with no restart (the engine is told the color scheme on WebView2 only)".into()
-            });
+            return Poll::Pass(
+                "the toolbar and the color scheme offered to pages followed the theme across system, light and dark, with no restart".into(),
+            );
         }
         _ => return Poll::Pending,
     };
@@ -5042,7 +5061,11 @@ fn step_tab_proxy(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
 struct NameCheck {
     phase: u8,
     since: Instant,
+    #[cfg_attr(not(windows), allow(dead_code))]
     last_read: Option<Instant>,
+    /// The ordinary tab of the check made with a recording DNS server.
+    #[cfg_attr(windows, allow(dead_code))]
+    control: Option<TabId>,
 }
 
 /// How long the engine gets to act on the names before its record is read,
@@ -5060,6 +5083,129 @@ const NAME_RECORD_WAIT: Duration = Duration::from_secs(15);
 /// own host. The record has to show the page's own request: a record that
 /// does not cannot tell anything.
 fn step_names_through_proxy(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    #[cfg(not(windows))]
+    {
+        step_names_recorded(test, app, first)
+    }
+    #[cfg(windows)]
+    step_names_in_net_log(test, app, first)
+}
+
+/// The check of `step_names_through_proxy` where the engine keeps no record
+/// of its own network activity (WebKitGTK): which names were looked up on
+/// this computer, as a recording DNS server that the browser's resolver is
+/// pointed at wrote them down (scripts/linux-selftest.sh sets one up and
+/// names its file in `VELOCITY_SELFTEST_DNS_LOG`). An ordinary tab loads a
+/// page with a picture of a name of its own as well: that name must be in
+/// the file, or the recording sees nothing and the check proves nothing.
+#[cfg(not(windows))]
+fn step_names_recorded(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    let Some(log) = std::env::var_os("VELOCITY_SELFTEST_DNS_LOG").map(PathBuf::from) else {
+        return Poll::Skip(
+            "no recording DNS server to tell which names were looked up here \
+             (scripts/linux-selftest.sh sets one up)"
+                .into(),
+        );
+    };
+    let Some(fixture) = &test.proxy else {
+        return Poll::Fail("no proxy fixture".into());
+    };
+    let core = &mut app.core;
+    let Some(win) = app.windows.values_mut().next() else {
+        return Poll::Fail("no window".into());
+    };
+    if first {
+        let control = win.open_tab(
+            core,
+            &test.server.url("/name-control"),
+            InsertAt::End,
+            false,
+            None,
+            DEFAULT_CONTEXT,
+        );
+        win.navigate_display(
+            core,
+            fixture.tab,
+            &format!("http://{PROXY_ONLY_HOST}/name-hints"),
+            true,
+            false,
+        );
+        test.names = Some(NameCheck {
+            phase: 0,
+            since: Instant::now(),
+            last_read: None,
+            control: Some(control),
+        });
+        return Poll::Pending;
+    }
+    let Some(check) = &mut test.names else {
+        return Poll::Fail("the check was not started".into());
+    };
+    let loaded = |id: Option<TabId>, title: &str| {
+        id.and_then(|id| win.strip.get(id))
+            .is_some_and(|tab| !tab.loading && tab.title == title)
+    };
+    if let Some(error) = win.strip.get(fixture.tab).and_then(|tab| tab.error.clone()) {
+        return Poll::Fail(format!("a page failed to load through the proxy: {error}"));
+    }
+    if check.phase == 0 {
+        if loaded(Some(fixture.tab), "Velocity Name Hints")
+            && loaded(check.control, "Velocity Name Control")
+        {
+            check.phase = 1;
+            check.since = Instant::now();
+        }
+        return Poll::Pending;
+    }
+    // The engine has had its time with the names.
+    if check.since.elapsed() < NAME_HINTS_SETTLE {
+        return Poll::Pending;
+    }
+    let text = std::fs::read_to_string(&log).unwrap_or_default();
+    let looked_up: std::collections::BTreeSet<&str> = text.lines().map(str::trim).collect();
+    if !looked_up.contains(NAME_CONTROL_HOST) {
+        if check.since.elapsed() < NAME_RECORD_WAIT {
+            return Poll::Pending;
+        }
+        return Poll::Fail(format!(
+            "the recording DNS server ({}) did not see the name of the ordinary tab's picture \
+             ({NAME_CONTROL_HOST}), so it cannot tell whether names were looked up; it saw: {:?}",
+            log.display(),
+            looked_up
+        ));
+    }
+    if let Some(control) = check.control.take() {
+        win.close_tab(core, control);
+    }
+    let mut ours: Vec<&str> = NAME_HINTS.iter().map(|(_, host)| *host).collect();
+    ours.push(PROXY_ONLY_HOST);
+    let leaked: Vec<&str> = ours
+        .iter()
+        .copied()
+        .filter(|name| looked_up.contains(name))
+        .collect();
+    let detail = format!(
+        "the ordinary tab's own name ({NAME_CONTROL_HOST}) reached the recording DNS server; \
+         of the tab bound to the proxy - the page's host, dns-prefetch, preconnect, image, \
+         websocket, stun and turn - {} did; {} name(s) were looked up on this computer in all",
+        if leaked.is_empty() {
+            "none".to_string()
+        } else {
+            format!("{leaked:?}")
+        },
+        looked_up.len()
+    );
+    if leaked.is_empty() {
+        Poll::Pass(detail)
+    } else {
+        Poll::Fail(format!("names went around the proxy - {detail}"))
+    }
+}
+
+/// The check of `step_names_through_proxy` with the engine's own record of
+/// its network activity (Chromium's net-log, WebView2).
+#[cfg(windows)]
+fn step_names_in_net_log(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     let Some(fixture) = &test.proxy else {
         return Poll::Fail("no proxy fixture".into());
     };
@@ -5082,6 +5228,7 @@ fn step_names_through_proxy(test: &mut SelfTest, app: &mut App, first: bool) -> 
             phase: 0,
             since: Instant::now(),
             last_read: None,
+            control: None,
         });
         return Poll::Pending;
     }
@@ -5252,6 +5399,7 @@ fn step_names_through_proxy(test: &mut SelfTest, app: &mut App, first: bool) -> 
     ))
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn second_of(n: u64) -> Duration {
     Duration::from_secs(n)
 }
@@ -5416,6 +5564,25 @@ fn step_webrtc_through_proxy(test: &mut SelfTest, app: &mut App, first: bool) ->
         frame_candidates.len()
     );
     let packets = check.packets();
+    // WebKitGTK is often built without WebRTC: then no page can make a
+    // call, around the proxy or otherwise, and there is nothing to compare.
+    if check.phase == 0 && result["available"] == false {
+        if let Some(control_tab) = check.control_tab.take() {
+            win.close_tab(core, control_tab);
+        }
+        if packets > 0 || !candidates.is_empty() {
+            return Poll::Fail(format!(
+                "the engine has no RTCPeerConnection, yet {packets} packet(s) reached the stand-in \
+                 STUN server and {} candidate(s) were gathered",
+                candidates.len()
+            ));
+        }
+        return Poll::Pass(
+            "this engine is built without WebRTC (no RTCPeerConnection in a page or a frame): \
+             no call can be made, so none can go around the proxy"
+                .into(),
+        );
+    }
     if check.phase == 0 {
         if packets == 0 {
             return Poll::Fail(format!(
@@ -5907,6 +6074,14 @@ fn step_graphics(_test: &mut SelfTest, app: &mut App, _first: bool) -> Poll {
         state["failures"],
     );
     if adapters.is_empty() {
+        // DXGI always lists one, the software renderer at least; the Linux
+        // kernel lists none where the machine shows no display device to
+        // it (a container, a virtual machine without one).
+        if !cfg!(windows) {
+            return Poll::Pass(format!(
+                "{detail} - the kernel lists no display device (DRM): the engine draws on the processor"
+            ));
+        }
         return Poll::Fail(format!("{detail} - DXGI listed no adapter"));
     }
     if adapters
@@ -6059,6 +6234,29 @@ fn step_memory_short(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                     tab.last_active_ms = now - left;
                 }
             }
+            // Each page is asked about typed input before memory is short,
+            // so that the order of the unloading does not depend on which
+            // page happens to answer first.
+            for id in [check.draft, check.older, check.old] {
+                win.check_input(&app.core, id);
+            }
+            check.phase = 3;
+            Poll::Pending
+        }
+        // The answers are in: the page being written in holds input, the
+        // plain pages do not. Then memory is short.
+        3 => {
+            let answers = [check.draft, check.older, check.old].map(|id| state(app, id));
+            test.progress = Some(format!("the pages' answers: {answers:?}"));
+            let answered = |at: usize, wanted: InputCheck| {
+                answers[at].is_some_and(|(_, answer)| answer == wanted)
+            };
+            if !(answered(0, InputCheck::Unsaved)
+                && answered(1, InputCheck::Clean)
+                && answered(2, InputCheck::Clean))
+            {
+                return Poll::Pending;
+            }
             let counters = app.core.metrics.counters();
             check.before = (
                 counters.tabs_slept,
@@ -6066,7 +6264,9 @@ fn step_memory_short(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                 counters.tabs_unloaded_for_memory,
             );
             app.core.memory_stand_in = Some(MEMORY_SHORT);
-            check.phase = 1;
+            // Where the engine cannot suspend a page, nothing sleeps first:
+            // the pages go straight to being unloaded.
+            check.phase = if crate::webview::CAN_SUSPEND { 1 } else { 2 };
             Poll::Pending
         }
         // Passes until the three old pages are asleep: each is asked about
@@ -6162,12 +6362,17 @@ fn step_memory_short(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                 }
             }
             ended(app, &tabs);
+            let slept = if crate::webview::CAN_SUSPEND {
+                "slept (the engine suspended 3 of 3)"
+            } else {
+                "went without sleeping (this engine cannot suspend a page)"
+            };
             let detail = format!(
                 "short of memory (a stand-in reading: {} MB available of {}): the pages left \
-                 20 and 10 minutes ago were asked about typed input, slept (the engine \
-                 suspended 3 of 3) and were unloaded {:?} in {passes} passes, one per pass; \
-                 the page being written in ended {draft:?}, the page left 30 seconds ago \
-                 {recent:?}; with memory again the pass {} ({unloaded_for_memory} counted)",
+                 20 and 10 minutes ago were asked about typed input, {slept} and were unloaded \
+                 {:?} in {passes} passes, one per pass; the page being written in ended \
+                 {draft:?}, the page left 30 seconds ago {recent:?}; with memory again the pass \
+                 {} ({unloaded_for_memory} counted)",
                 MEMORY_SHORT.available_mb,
                 MEMORY_SHORT.total_mb,
                 order,
@@ -6178,9 +6383,14 @@ fn step_memory_short(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                     "{detail} - expected the page left 20 minutes ago first ({expected:?})"
                 ));
             }
-            if draft.map(|(state, _)| state) != Some(TabState::Sleeping) {
+            let kept_as = if crate::webview::CAN_SUSPEND {
+                TabState::Sleeping
+            } else {
+                TabState::Live
+            };
+            if draft.map(|(state, _)| state) != Some(kept_as) {
                 return Poll::Fail(format!(
-                    "{detail} - the page being written in must sleep and stay loaded"
+                    "{detail} - the page being written in must stay loaded ({kept_as:?})"
                 ));
             }
             if recent != Some((TabState::Live, InputCheck::Unchecked)) {
