@@ -1145,9 +1145,22 @@ impl BrowserWindow {
                 paused,
                 interrupted,
             } => {
-                let Some(row) = self.downloads.get(&(view, key)).map(|(row, _)| *row) else {
+                let Some((row, name)) = self.downloads.get(&(view, key)).cloned() else {
                     return;
                 };
+                // Every byte there, not ended: a program the engine may be
+                // holding for the user's decision (SmartScreen). Looked at
+                // again in a moment (a download that just ends passes
+                // through this).
+                if !paused
+                    && total_bytes > 0
+                    && received_bytes >= total_bytes
+                    && downloads::engine_may_hold(&name)
+                    && !self.held_downloads.iter().any(|(held, _)| *held == row)
+                {
+                    self.held_downloads
+                        .push((row, Instant::now() + HELD_DOWNLOAD_PATIENCE));
+                }
                 core.downloads_live.insert(
                     row,
                     LiveDownload {
@@ -1185,6 +1198,7 @@ impl BrowserWindow {
                 let Some((row, name)) = self.downloads.remove(&(view, key)) else {
                     return;
                 };
+                self.held_downloads.retain(|(held, _)| *held != row);
                 core.downloads_live.remove(&row);
                 let state = if success {
                     DownloadState::Completed
@@ -2480,6 +2494,47 @@ fn unique_download_path(suggested: &std::path::Path) -> std::path::PathBuf {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "download".to_string());
     crate::downloads::reserve_unique_path(dir, &name)
+}
+
+/// How long a program's download is let be with every byte there and not
+/// ended before the engine's window for the user's decision is opened.
+const HELD_DOWNLOAD_PATIENCE: std::time::Duration = std::time::Duration::from_millis(1500);
+
+impl BrowserWindow {
+    /// When a held program is next to be looked at.
+    pub fn held_download_due(&self) -> Option<Instant> {
+        self.held_downloads.iter().map(|(_, due)| *due).min()
+    }
+
+    /// The programs the engine still holds once their moment has passed:
+    /// the engine's own window, where the user decides (keep or delete),
+    /// is opened for them, and the browser's list of downloads closes so
+    /// that the two are never over each other. Without it the download
+    /// waited for a decision nobody was asked for.
+    pub fn decide_held_downloads(&mut self, core: &mut Core) {
+        let now = Instant::now();
+        let (due, waiting): (Vec<_>, Vec<_>) = self
+            .held_downloads
+            .drain(..)
+            .partition(|(_, at)| now >= *at);
+        self.held_downloads = waiting;
+        let mut asked = false;
+        for (row, _) in due {
+            if !core.downloads_live.contains_key(&row) {
+                continue;
+            }
+            if !asked {
+                asked = true;
+                core.queue(AppAction::ControlDownload {
+                    row,
+                    action: crate::webview::host::DownloadAction::Review,
+                });
+            }
+        }
+        if asked && self.overlay_kind() == Some("downloads") {
+            self.close_overlay(core, "the engine's window for a held download opens");
+        }
+    }
 }
 
 #[cfg(test)]

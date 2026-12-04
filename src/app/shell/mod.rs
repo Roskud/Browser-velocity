@@ -1924,6 +1924,15 @@ impl App {
     fn pump(&mut self, target: &EventLoopWindowTarget<UserEvent>) {
         self.process_actions(target);
         self.refocus_after_extension_window();
+        {
+            let now = Instant::now();
+            let core = &mut self.core;
+            for win in self.windows.values_mut() {
+                if win.held_download_due().is_some_and(|due| now >= due) {
+                    win.decide_held_downloads(core);
+                }
+            }
+        }
         self.list_windows();
         let now = Instant::now();
 
@@ -2155,6 +2164,10 @@ impl App {
             self.redraw_due,
             self.focus_due,
             self.page_focus_due(),
+            self.windows
+                .values()
+                .filter_map(|win| win.held_download_due())
+                .min(),
             self.core.next_deadline(),
             test_due,
         ]

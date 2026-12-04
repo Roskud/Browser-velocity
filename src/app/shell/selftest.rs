@@ -6305,7 +6305,6 @@ fn step_program_download(test: &mut SelfTest, app: &mut App, first: bool) -> Pol
     };
     if first {
         test.extension_since = None;
-        test.extension_phase = 0;
         win.navigate_input(core, id, &url, false);
         return Poll::Pending;
     }
@@ -6375,31 +6374,23 @@ fn step_program_download(test: &mut SelfTest, app: &mut App, first: bool) -> Pol
                 return Poll::Pending;
             }
             let open = win.view(id).and_then(|view| view.download_dialog_open());
-            // The engine's own window does not stay open by itself over the
-            // browser's list of downloads; asked for ("Review"), it opens
-            // and stays.
-            if test.extension_phase == 0 {
-                if open == Some(true) {
-                    return Poll::Fail(
-                        "the engine's own downloads window stayed open by itself, over the browser's list"
-                            .into(),
-                    );
-                }
-                core.queue(super::state::AppAction::ControlDownload {
-                    row: row.id,
-                    action: crate::webview::host::DownloadAction::Review,
-                });
-                test.extension_phase = 1;
-                test.extension_since = Some(Instant::now());
-                return Poll::Pending;
-            }
+            // The engine's own window, where the user decides, is opened
+            // for it by the browser once the moment has passed - not left
+            // for the user to look for, and with the browser's own list
+            // of downloads not open under it.
             if open != Some(true) {
-                if since.elapsed() < Duration::from_secs(3) {
+                if since.elapsed() < Duration::from_secs(4) {
                     return Poll::Pending;
                 }
                 return Poll::Fail(format!(
-                    "the engine holds the download for a decision, but its downloads window did not open when asked for ({open:?})"
+                    "the engine holds the download for a decision, but its downloads window, where that is decided, was not opened ({open:?})"
                 ));
+            }
+            if win.overlay_kind() == Some("downloads") {
+                return Poll::Fail(
+                    "the browser's list of downloads was left open under the engine's window"
+                        .into(),
+                );
             }
             let files = leftovers();
             if files.iter().any(|file| file.contains("(1)")) {
@@ -6413,7 +6404,7 @@ fn step_program_download(test: &mut SelfTest, app: &mut App, first: bool) -> Pol
                 view.close_download_dialog();
             }
             Poll::Pass(format!(
-                "the engine held it for the user's decision with all {} bytes there; its downloads window, where that is decided, did not open by itself over the browser's list, and opened when asked for; the files of it in the folder: {files:?}; cancelled",
+                "the engine held it for the user's decision with all {} bytes there; its downloads window, where that is decided, was opened for it with no list of the browser's under it; the files of it in the folder: {files:?}; cancelled",
                 row.total_bytes
             ))
         }
