@@ -1927,12 +1927,12 @@ fn step_typed_input(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             let policy = LifecyclePolicy {
                 sleep_minutes: 15,
                 discard_minutes: 120,
-                can_suspend: crate::webview::CAN_SUSPEND,
+                can_suspend: crate::webview::can_suspend(),
             };
             let later = crate::storage::now_ms() + 24 * 3_600_000;
             let decision = |id: TabId| {
                 let mut tab = win.strip.get(id)?.clone();
-                if crate::webview::CAN_SUSPEND {
+                if crate::webview::can_suspend() {
                     tab.state = TabState::Sleeping;
                 }
                 Some(lifecycle::decide(
@@ -8050,7 +8050,7 @@ fn step_memory_short(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             app.core.memory_stand_in = Some(MEMORY_SHORT);
             // Where the engine cannot suspend a page, nothing sleeps first:
             // the pages go straight to being unloaded.
-            check.phase = if crate::webview::CAN_SUSPEND { 1 } else { 2 };
+            check.phase = if crate::webview::can_suspend() { 1 } else { 2 };
             Poll::Pending
         }
         // Passes until the three old pages are asleep: each is asked about
@@ -8150,7 +8150,7 @@ fn step_memory_short(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                 }
             }
             ended(app, &tabs);
-            let slept = if crate::webview::CAN_SUSPEND {
+            let slept = if crate::webview::can_suspend() {
                 "slept (the engine suspended 3 of 3)"
             } else {
                 "went without sleeping (this engine cannot suspend a page)"
@@ -8171,7 +8171,7 @@ fn step_memory_short(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                     "{detail} - expected the page left 20 minutes ago first ({expected:?})"
                 ));
             }
-            let kept_as = if crate::webview::CAN_SUSPEND {
+            let kept_as = if crate::webview::can_suspend() {
                 TabState::Sleeping
             } else {
                 TabState::Live

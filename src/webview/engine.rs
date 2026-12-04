@@ -1,10 +1,11 @@
 //! The web engine behind the browser, as the rest of the browser sees it.
 //!
-//! Velocity shows pages with one engine per build: WebView2 (the Windows
+//! Velocity shows pages with one engine per program: WebView2 (the Windows
 //! browser), WebKitGTK (the Linux development shell) and, being built,
-//! Servo (`docs/SERVO.md`). [`Engine`] says which one a build has and what
-//! it can do; the traits below are what each engine's views must offer the
-//! browser. An engine that cannot do something says so - in
+//! Servo (`docs/SERVO.md`, the program of `engines/velocity-servo`).
+//! [`Engine`] says which one runs and what it can do; the traits below are
+//! what each engine's views offer the browser (`super::host` holds the
+//! traits an engine implements to make them). An engine that cannot do something says so - in
 //! [`Capabilities`] or through the method's own answer (`false`, `None`, an
 //! error) - and never pretends.
 //!
@@ -35,11 +36,22 @@ pub struct Capabilities {
 }
 
 impl Engine {
-    /// The engine of this build.
-    pub const fn current() -> Engine {
-        if cfg!(servo) {
-            Engine::Servo
-        } else if cfg!(windows) {
+    /// The engine of this program: the one its views are made with.
+    pub fn current() -> Engine {
+        #[cfg(shell)]
+        {
+            super::host::backend().engine()
+        }
+        #[cfg(not(shell))]
+        {
+            Engine::built_in()
+        }
+    }
+
+    /// The engine a program has unless another is installed
+    /// (`host::set_backend`): wry's.
+    pub const fn built_in() -> Engine {
+        if cfg!(windows) {
             Engine::WebView2
         } else {
             Engine::WebKitGtk
@@ -147,11 +159,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn this_build_names_its_engine() {
+    fn without_another_engine_it_is_wrys() {
         let engine = Engine::current();
-        if cfg!(servo) {
-            assert_eq!(engine, Engine::Servo);
-        } else if cfg!(windows) {
+        assert_eq!(engine, Engine::built_in());
+        if cfg!(windows) {
             assert_eq!(engine, Engine::WebView2);
         } else {
             assert_eq!(engine, Engine::WebKitGtk);
