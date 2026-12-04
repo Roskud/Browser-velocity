@@ -107,6 +107,9 @@ struct OwnWindow {
     window: Window,
     title: String,
     loading: bool,
+    /// The system last said it had the focus (its focus events): asked
+    /// when it closes, the window may already have handed the focus on.
+    focused: bool,
 }
 
 /// A window asked for, to be made with the event loop at hand.
@@ -284,7 +287,7 @@ impl ExtensionWindows {
         let own = self.windows.remove(index);
         // The focus goes back to the page only from a window that had it:
         // one closed while the user is in another program takes nothing.
-        let had_focus = own.window.is_focused();
+        let had_focus = own.focused || own.window.is_focused();
         tracing::debug!(extension = %own.extension, id, why, had_focus, "an extension's window closes");
         self.tell(&own.context, &own.extension, "onRemoved", json!([id]));
         own.view.set_visible(false);
@@ -610,6 +613,7 @@ impl App {
             window,
             title,
             loading: true,
+            focused: false,
         });
         Ok(id)
     }
@@ -1093,6 +1097,11 @@ impl App {
     /// Routes an event of the system's window `id`, one of this module's.
     pub(crate) fn on_extension_window_event(&mut self, id: WindowId, event: WindowEvent<'_>) {
         let windows = &mut self.extension_windows;
+        if let WindowEvent::Focused(focused) = event {
+            if let Some(own) = windows.windows.iter_mut().find(|own| own.window.id() == id) {
+                own.focused = focused;
+            }
+        }
         let Some(own) = windows.windows.iter().find(|own| own.window.id() == id) else {
             // The bridges' window is never shown: nothing happens to it.
             return;

@@ -4861,7 +4861,11 @@ fn step_extension(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         test.extension_package = base64::engine::general_purpose::STANDARD.encode(&package);
         test.extension_phase = 0;
         let core = &mut app.core;
-        let Some(win) = app.windows.values_mut().next() else {
+        let Some(win) = app
+            .windows
+            .values_mut()
+            .find(|win| win.strip.get(id).is_some())
+        else {
             return Poll::Fail("no window".into());
         };
         test.extension_tab = Some(win.open_tab(
@@ -4880,11 +4884,12 @@ fn step_extension(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         .lock()
         .ok()
         .and_then(|mut slot| slot.take());
+    // The window holding a tab: once this step has opened a private
+    // window, which window the map gives first is not fixed.
     let tab_state = |app: &App, tab: TabId| {
         app.windows
             .values()
-            .next()
-            .and_then(|win| win.strip.get(tab))
+            .find_map(|win| win.strip.get(tab))
             .map(|tab| (tab.url.clone(), tab.title.clone(), tab.loading))
     };
     let Some((url, title, loading)) = tab_state(app, id) else {
@@ -4976,13 +4981,23 @@ fn step_extension(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     };
     let navigate = |app: &mut App, to: &str| {
         let core = &mut app.core;
-        if let Some(win) = app.windows.values_mut().next() {
+        if let Some(win) = app
+            .windows
+            .values_mut()
+            .find(|win| win.strip.get(id).is_some())
+        {
             win.navigate_display(core, id, to, true, false);
         }
     };
     let close_extensions_tab = |test: &mut SelfTest, app: &mut App| {
         let core = &mut app.core;
-        if let (Some(tab), Some(win)) = (test.extension_tab.take(), app.windows.values_mut().next())
+        let Some(tab) = test.extension_tab.take() else {
+            return;
+        };
+        if let Some(win) = app
+            .windows
+            .values_mut()
+            .find(|win| win.strip.get(tab).is_some())
         {
             win.close_tab(core, tab);
         }
@@ -4994,7 +5009,7 @@ fn step_extension(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             let Some(tab) = test.extension_tab else {
                 return Poll::Fail("the extensions page was not opened".into());
             };
-            let Some(win) = app.windows.values().next() else {
+            let Some(win) = app.windows.values().find(|win| win.strip.get(id).is_some()) else {
                 return Poll::Fail("no window".into());
             };
             let ready = win.strip.get(tab).is_some_and(|tab| {
@@ -5064,7 +5079,7 @@ fn step_extension(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                 test.extension_since.get_or_insert_with(Instant::now);
                 return Poll::Pending;
             }
-            let Some(view) = app.windows.values().next().and_then(|win| win.view(id)) else {
+            let Some(view) = app.windows.values().find(|win| win.strip.get(id).is_some()).and_then(|win| win.view(id)) else {
                 return Poll::Fail("the tab has no view".into());
             };
             view.eval_with_result(EXTENSION_PROBE, ask("the web page"));
@@ -5094,7 +5109,7 @@ fn step_extension(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             // document are loaded again, and the tab goes to an internal
             // page.
             let core = &mut app.core;
-            let Some(win) = app.windows.values_mut().next() else {
+            let Some(win) = app.windows.values_mut().find(|win| win.strip.get(id).is_some()) else {
                 return Poll::Fail("no window".into());
             };
             win.reload_ui_documents(core);
@@ -5106,7 +5121,7 @@ fn step_extension(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         // while the extension runs, talking to the host - and unmarked.
         3 => {
             use crate::browser::window::ViewRole;
-            let Some(win) = app.windows.values().next() else {
+            let Some(win) = app.windows.values().find(|win| win.strip.get(id).is_some()) else {
                 return Poll::Fail("no window".into());
             };
             let popup_there =
@@ -5180,7 +5195,7 @@ fn step_extension(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                 return Poll::Pending;
             };
             let core = &mut app.core;
-            let Some(win) = app.windows.values_mut().next() else {
+            let Some(win) = app.windows.values_mut().find(|win| win.strip.get(id).is_some()) else {
                 return Poll::Fail("no window".into());
             };
             for (key, value) in [
@@ -5227,7 +5242,7 @@ fn step_extension(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                     ));
                 }
                 let core = &mut app.core;
-                let Some(win) = app.windows.values_mut().next() else {
+                let Some(win) = app.windows.values_mut().find(|win| win.strip.get(id).is_some()) else {
                     return Poll::Fail("no window".into());
                 };
                 if let Err(err) =
@@ -5269,7 +5284,7 @@ fn step_extension(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         // The extension runs: the toolbar shows its button, pinned there
         // when it was installed.
         40 => {
-            let Some(win) = app.windows.values().next() else {
+            let Some(win) = app.windows.values().find(|win| win.strip.get(id).is_some()) else {
                 return Poll::Fail("no window".into());
             };
             if take_ui(test).as_deref() == Some("true") {
@@ -5290,7 +5305,7 @@ fn step_extension(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         // The extensions menu lists it.
         41 => {
             let core = &mut app.core;
-            let Some(win) = app.windows.values_mut().next() else {
+            let Some(win) = app.windows.values_mut().find(|win| win.strip.get(id).is_some()) else {
                 return Poll::Fail("no window".into());
             };
             if win.overlay_kind() != Some("extensions_menu") || !win.overlay_is_shown() {
@@ -5326,7 +5341,7 @@ fn step_extension(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         // each phase - always after the time in which a loss of focus is
         // the focus being handed to the window.
         42 | 44 | 46 => {
-            let Some(win) = app.windows.values().next() else {
+            let Some(win) = app.windows.values().find(|win| win.strip.get(id).is_some()) else {
                 return Poll::Fail("no window".into());
             };
             if !win.extension_popup_shown() {
@@ -5363,7 +5378,7 @@ fn step_extension(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                     return Poll::Pending;
                 }
                 let core = &mut app.core;
-                let Some(win) = app.windows.values_mut().next() else {
+                let Some(win) = app.windows.values_mut().find(|win| win.strip.get(id).is_some()) else {
                     return Poll::Fail("no window".into());
                 };
                 let Some(view) = win.extension_popup_view().map(|view| view.id) else {
@@ -5383,7 +5398,7 @@ fn step_extension(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             if test.extension_phase == 46 {
                 // A click into the page closes it.
                 let core = &mut app.core;
-                let Some(win) = app.windows.values_mut().next() else {
+                let Some(win) = app.windows.values_mut().find(|win| win.strip.get(id).is_some()) else {
                     return Poll::Fail("no window".into());
                 };
                 let Some(page) = win.active_view().map(|view| view.id) else {
@@ -5453,7 +5468,7 @@ fn step_extension(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             );
             // Escape closes it (the key the window's own handler takes).
             let core = &mut app.core;
-            let Some(win) = app.windows.values_mut().next() else {
+            let Some(win) = app.windows.values_mut().find(|win| win.strip.get(id).is_some()) else {
                 return Poll::Fail("no window".into());
             };
             let Some(view) = win.extension_popup_view().map(|view| view.id) else {
@@ -6165,6 +6180,17 @@ fn step_program_download(test: &mut SelfTest, app: &mut App, first: bool) -> Pol
         .db
         .call(|conn| crate::downloads::list(conn, "velocity-selftest-tool", 5, 0, false))
         .unwrap_or_default();
+    let open = win.view(id).and_then(|view| view.download_dialog_open());
+    test.progress = Some(format!(
+        "the tab shows {:?}; the engine's downloads window open: {open:?}; rows: {:?}",
+        win.strip.get(id).map(|tab| tab.url.clone()),
+        rows.iter()
+            .map(|row| format!(
+                "{} -> {} {:?} {}/{}",
+                row.url, row.path, row.state, row.received_bytes, row.total_bytes
+            ))
+            .collect::<Vec<_>>()
+    ));
     let Some(row) = rows.into_iter().find(|row| row.url == url) else {
         return Poll::Pending;
     };
