@@ -3,6 +3,7 @@
 pub mod data;
 mod diagnose;
 mod extension_windows;
+mod jump_list;
 pub mod platform;
 mod selftest;
 pub mod services;
@@ -156,6 +157,8 @@ pub struct App {
     in_tray: Option<WindowId>,
     /// The windows extensions open of their own, and their bridge pages.
     pub extension_windows: extension_windows::ExtensionWindows,
+    /// The language the taskbar's tasks were last written in.
+    jump_list_language: Option<String>,
 }
 
 impl App {
@@ -184,6 +187,7 @@ impl App {
             tray: None,
             in_tray: None,
             extension_windows: extension_windows::ExtensionWindows::default(),
+            jump_list_language: None,
         }
     }
 
@@ -788,6 +792,7 @@ impl App {
             .any(|k| k == "minimize_to_tray" || k == "language")
         {
             self.sync_tray();
+            self.sync_jump_list();
         }
     }
 
@@ -1203,6 +1208,24 @@ impl App {
     /// Shows or removes the tray icon as "Keep running in the tray" says,
     /// in the browser's language. Turned off while a window waits in the
     /// tray, that window comes back: nothing else would reach it.
+    /// Writes the taskbar's tasks (`jump_list`) when the browser starts and
+    /// when its language changes. Not in the self-test: its profile is a
+    /// folder of the moment, which the tasks would name.
+    fn sync_jump_list(&mut self) {
+        if self.self_test.is_some()
+            || self.core.args.self_test.is_some()
+            || self.jump_list_language.as_deref() == Some(self.core.language.as_str())
+        {
+            return;
+        }
+        self.jump_list_language = Some(self.core.language.clone());
+        jump_list::write(
+            &self.core.language,
+            self.core.args.profile.as_deref(),
+            self.core.args.user_data_dir.as_deref(),
+        );
+    }
+
     fn sync_tray(&mut self) {
         let wanted = self.core.settings.minimize_to_tray
             && self.exit_code.is_none()
@@ -2160,6 +2183,7 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
         }
     }
     app.sync_tray();
+    app.sync_jump_list();
 
     watchdog::stage("event_loop");
     watchdog::watch_stalls(Duration::from_secs(2));
