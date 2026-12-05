@@ -228,6 +228,12 @@ impl Access {
     /// May it read and script a page at `address` (in tab `tab`)? Its host
     /// permissions, or the tab the user gave it with `activeTab`.
     pub fn may_access(&self, address: &str, tab: Option<u64>) -> bool {
+        // The browser's own pages (settings, its error page, a new tab) are
+        // never an extension's, whatever it was given: they speak to the
+        // browser, and as Chrome's own pages are closed to extensions.
+        if crate::navigation::internal::targets_reserved_origin(address) {
+            return false;
+        }
         if tab.is_some_and(|tab| self.has("activeTab") && self.active_tabs.contains(&tab)) {
             return true;
         }
@@ -289,6 +295,24 @@ mod tests {
         let access = Access::of(&tabs, None, false);
         assert!(access.may_see_url("https://example.com/", None));
         assert!(!access.may_access("https://example.com/", None));
+    }
+
+    #[test]
+    fn the_browser_s_own_pages_are_never_an_extension_s() {
+        let all = manifest(
+            r#"{"manifest_version":3,"name":"All","version":"1","permissions":["activeTab"],
+                "host_permissions":["<all_urls>"]}"#,
+        );
+        let mut access = Access::of(&all, None, false);
+        for page in [
+            "https://velocity-internal.localhost/pages/error.html?code=x",
+            "velocity-internal://localhost/pages/settings.html",
+        ] {
+            assert!(!access.may_access(page, Some(1)), "{page}");
+            access.grant_active_tab(1);
+            assert!(!access.may_access(page, Some(1)), "{page}");
+        }
+        assert!(access.may_access("https://example.com/", None));
     }
 
     #[test]
