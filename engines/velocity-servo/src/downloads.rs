@@ -109,6 +109,28 @@ impl Downloads {
     }
 }
 
+/// A page asks (`download_links.js`, through the bridge) that its next
+/// navigation to `link` be saved as `name`: only a link to the page's own
+/// site (http or https), as in Chrome - the bridge's recorded `page_url`
+/// decides, not the page. False if refused.
+pub fn expect_link(webview: WebViewId, page_url: &str, link: &str, name: Option<&str>) -> bool {
+    let (Ok(page), Ok(link_url)) = (url::Url::parse(page_url), url::Url::parse(link)) else {
+        return false;
+    };
+    let web = |url: &url::Url| matches!(url.scheme(), "http" | "https");
+    if !web(&page) || !web(&link_url) || page.origin() != link_url.origin() {
+        return false;
+    }
+    let Ok(address) = servo_url::ServoUrl::parse(link) else {
+        return false;
+    };
+    let name = name
+        .map(|name| name.chars().take(260).collect::<String>())
+        .filter(|name| !name.trim().is_empty());
+    net::velocity_downloads::expect_download(address, webview, name);
+    true
+}
+
 enum Piece {
     Bytes(Vec<u8>),
     End(Result<(), String>),
