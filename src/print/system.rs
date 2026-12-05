@@ -238,7 +238,9 @@ pub fn print(printer: &Printer, title: &str, picture: &Picture) -> Result<usize,
 fn bgra_rows(picture: &Picture, top: u32, rows: u32) -> Vec<u8> {
     picture
         .rgb_rows(top, rows)
-        .chunks_exact(3)
+        .as_chunks::<3>()
+        .0
+        .iter()
         .flat_map(|rgb| [rgb[2], rgb[1], rgb[0], 0])
         .collect()
 }
@@ -275,7 +277,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("page.pdf");
         let mut picture = Picture::new(200, 900);
-        for pixel in picture.rgba.chunks_exact_mut(4).step_by(7) {
+        for pixel in picture.rgba.as_chunks_mut::<4>().0.iter_mut().step_by(7) {
             pixel.copy_from_slice(&[0, 0, 0, 255]);
         }
         let pages = print(&Printer::named(PDF, &out), "Velocity test", &picture).unwrap();

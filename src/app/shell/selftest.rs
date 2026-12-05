@@ -7330,7 +7330,12 @@ fn step_print(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     let rows_of = |rgb: &[u8], width: u32, test: fn(&[u8]) -> bool| {
         rgb.chunks_exact(width as usize * 3)
             .filter(|row| {
-                let hits = row.chunks_exact(3).filter(|pixel| test(pixel)).count();
+                let hits = row
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .filter(|pixel| test(&pixel[..]))
+                    .count();
                 hits * 2 > width as usize
             })
             .count()

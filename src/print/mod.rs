@@ -191,8 +191,8 @@ impl Picture {
         let row = self.width as usize * 4;
         let start = y as usize * row;
         let pixels = &self.rgba[start..start + row];
-        let first = &pixels[..4];
-        pixels.chunks_exact(4).all(|pixel| pixel == first)
+        let (pixels, _) = pixels.as_chunks::<4>();
+        pixels.iter().all(|pixel| *pixel == pixels[0])
     }
 
     /// Rows `y..y + height` as RGB on white (alpha put over white).
@@ -201,7 +201,7 @@ impl Picture {
         let start = y as usize * row;
         let end = (y + height) as usize * row;
         let mut out = Vec::with_capacity((end - start) / 4 * 3);
-        for pixel in self.rgba[start..end].chunks_exact(4) {
+        for pixel in self.rgba[start..end].as_chunks::<4>().0 {
             let alpha = u16::from(pixel[3]);
             for &channel in &pixel[..3] {
                 out.push(((u16::from(channel) * alpha + 255 * (255 - alpha)) / 255) as u8);
