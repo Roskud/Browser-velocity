@@ -92,7 +92,8 @@ bundle() {
     # Only the libraries the program and these plugins need: not the rest of
     # the installation (GPL plugins' libraries among it).
     local libraries
-    libraries="$("$(command -v python3 || command -v python)" "$here/dll-closure.py" "$dir/bin" "${roots[@]}")"
+    # Python on Windows ends its lines with CR LF: the CR is no part of a name.
+    libraries="$("$(command -v python3 || command -v python)" "$here/dll-closure.py" "$dir/bin" "${roots[@]}" | tr -d '\r')"
     for library in $libraries; do
         cp "$dir/bin/$library" "$into/"
     done
