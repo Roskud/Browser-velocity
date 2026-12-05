@@ -1452,7 +1452,19 @@ impl PopupBackend for ServoPopup {
 
     #[cfg(windows)]
     fn engine_settings(&self) -> Option<velocity_browser::webview::win::PopupSettings> {
-        None
+        // Servo has no form filling or password saving of its own: the
+        // browser's (page scripts that offer it in a tab's bar) are not given
+        // to an extension's window, which has no bar. Nor drag regions.
+        // Behind a page that paints none: what Servo clears each view's
+        // picture with.
+        let clear = servo::prefs::get().shell_background_color_rgba;
+        let [r, g, b, a] = clear.map(|part| (part.clamp(0.0, 1.0) * 255.0).round() as u8);
+        Some(velocity_browser::webview::win::PopupSettings {
+            background: (r, g, b, a),
+            drag_regions: false,
+            general_autofill: false,
+            password_autosave: false,
+        })
     }
 
     #[cfg(windows)]
