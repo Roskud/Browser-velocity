@@ -1,0 +1,544 @@
+//! Servo as the engine of the browser's views (`webview::host::Backend`).
+//!
+//! One Servo for the program, made with the first view. Its threads ask for
+//! a turn on the UI thread through the waker the browser's event loop gives
+//! (`Backend::start`); the turn is `spin`. Servo draws into the browser's
+//! windows itself (`surface`), so the windows' input comes here and goes to
+//! the view under the pointer, or the view with the keyboard focus.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::{Rc, Weak};
+use std::sync::Arc;
+
+use euclid::Scale;
+use servo::{
+    EventLoopWaker, ImeEvent, InputEvent, Preferences, RenderingContext, Servo, ServoBuilder,
+    UserContentManager, UserScript, WebViewBuilder,
+};
+use tao::event::{ElementState, WindowEvent};
+use tao::keyboard::ModifiersState;
+use tao::window::WindowId;
+use url::Url;
+use velocity_browser::{
+    browser::layout::Rect,
+    navigation::internal::{UI_PROTOCOL, UrlFlavor},
+    webview::{
+        engine::Engine,
+        events::ViewEvent,
+        host::{
+            Backend, ContentBackend, ContentShared, ContentSpec, ExtensionPopupSpec, HostError,
+            NetContext, Parent, PopupBackend, Result, UiBackend, UiSpec, ViewSink,
+        },
+    },
+};
+
+use crate::bridge;
+use crate::input;
+use crate::surface::{Layer, Surface};
+use crate::views::{Kind, ServoContent, ServoPopup, ServoUi, ViewCore};
+
+/// The version of Servo this program is built with.
+pub const SERVO_VERSION: &str = "0.8.0";
+
+/// Where the pointer and the keyboard are in a window.
+#[derive(Default)]
+struct WindowInput {
+    /// The pointer, in the window's physical pixels.
+    x: f64,
+    y: f64,
+    modifiers: ModifiersState,
+    /// The view a held button went down in: it gets the moves and the
+    /// release, wherever the pointer goes.
+    captured: Option<Weak<Layer>>,
+    /// The view with the keyboard focus.
+    focused: Option<Weak<Layer>>,
+}
+
+pub struct EngineState {
+    servo: RefCell<Option<Servo>>,
+    wake: RefCell<Option<Arc<dyn Fn() + Send + Sync>>>,
+    surfaces: RefCell<HashMap<WindowId, Rc<Surface>>>,
+    views: RefCell<Vec<Weak<ViewCore>>>,
+    input: RefCell<HashMap<WindowId, WindowInput>>,
+    /// The gateway Servo's network was set to, when it was made.
+    gateway_port: RefCell<Option<Option<u16>>>,
+}
+
+/// Wakes the browser's event loop for Servo's turn.
+#[derive(Clone)]
+struct Waker(Option<Arc<dyn Fn() + Send + Sync>>);
+
+impl EventLoopWaker for Waker {
+    fn clone_box(&self) -> Box<dyn EventLoopWaker> {
+        Box::new(self.clone())
+    }
+
+    fn wake(&self) {
+        if let Some(wake) = &self.0 {
+            wake();
+        }
+    }
+}
+
+impl EngineState {
+    /// Servo, made the first time a view needs it, with the network of
+    /// `context`: everything through its gateway when it has one.
+    fn servo(&self, context: &NetContext) -> std::cell::Ref<'_, Servo> {
+        if self.servo.borrow().is_none() {
+            let mut preferences = Preferences::default();
+            if let Some(port) = context.gateway_port {
+                let proxy = format!("http://127.0.0.1:{port}");
+                preferences.network_http_proxy_uri = proxy.clone();
+                preferences.network_https_proxy_uri = proxy;
+                preferences.network_http_no_proxy = String::new();
+            }
+            *self.gateway_port.borrow_mut() = Some(context.gateway_port);
+            let servo = ServoBuilder::default()
+                .preferences(preferences)
+                .event_loop_waker(Box::new(Waker(self.wake.borrow().clone())))
+                .build();
+            // Servo's own log, to the console, for whoever looks into the
+            // engine (RUST_LOG says how much).
+            if std::env::var_os("VELOCITY_SERVO_LOG").is_some() {
+                servo.setup_logging();
+            }
+            *self.servo.borrow_mut() = Some(servo);
+        } else if self
+            .gateway_port
+            .borrow()
+            .is_some_and(|port| port != context.gateway_port)
+        {
+            // Servo has one network for the program: a context with another
+            // gateway cannot get its own (docs/SERVO-NETWORK.md).
+            tracing::warn!(
+                context = %context.name,
+                "Servo's network is the first context's; this one's gateway is not used"
+            );
+        }
+        std::cell::Ref::map(self.servo.borrow(), |servo| {
+            servo.as_ref().expect("made above")
+        })
+    }
+
+    fn surface(&self, parent: &Parent<'_>) -> Result<Rc<Surface>> {
+        let id = parent.window.id();
+        if let Some(surface) = self.surfaces.borrow().get(&id) {
+            return Ok(surface.clone());
+        }
+        #[cfg(not(windows))]
+        {
+            // The development shell's GTK window must not paint over what
+            // Servo draws into it; its container of wry's views stays empty.
+            use gtk::prelude::WidgetExt;
+            use tao::platform::unix::WindowExtUnix;
+            let window = parent.window.gtk_window();
+            window.set_app_paintable(true);
+            // Servo draws into the window's own X11 window, which GTK makes
+            // only when the window is realized.
+            window.realize();
+            parent.fixed.set_visible(false);
+        }
+        let surface = Rc::new(Surface::new(parent.window).map_err(HostError::Platform)?);
+        self.surfaces.borrow_mut().insert(id, surface.clone());
+        Ok(surface)
+    }
+
+    fn core_of(&self, layer: &Rc<Layer>) -> Option<Rc<ViewCore>> {
+        self.views
+            .borrow()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .find(|core| Rc::ptr_eq(&core.layer, layer))
+    }
+
+    /// Gives the keyboard focus of the window to the view of `layer`.
+    pub fn focus_layer(&self, surface: &Surface, layer: &Rc<Layer>) {
+        let mut input = self.input.borrow_mut();
+        let window = input.entry(surface.window).or_default();
+        let previous = window.focused.as_ref().and_then(Weak::upgrade);
+        if previous
+            .as_ref()
+            .is_some_and(|previous| Rc::ptr_eq(previous, layer))
+        {
+            return;
+        }
+        if let Some(webview) = previous.and_then(|previous| previous.webview.borrow().clone()) {
+            webview.set_focused(false);
+        }
+        if let Some(webview) = layer.webview.borrow().clone() {
+            webview.set_focused(true);
+        }
+        window.focused = Some(Rc::downgrade(layer));
+    }
+
+    /// Makes a view: its picture in the window of `parent`, its bridge,
+    /// and its WebView.
+    #[allow(clippy::too_many_arguments)]
+    fn make_view(
+        self: &Rc<Self>,
+        parent: &Parent<'_>,
+        context: &NetContext,
+        kind: Kind,
+        bounds: Rect,
+        visible: bool,
+        first_url: Option<Url>,
+        sink: ViewSink,
+    ) -> Result<Rc<ViewCore>> {
+        let surface = self.surface(parent)?;
+        let servo = self.servo(context);
+        let layer = surface.add_layer(bounds, visible);
+        let secret = bridge::new_secret();
+        let user_content = Rc::new(UserContentManager::new(&servo));
+        user_content.add_script(Rc::new(UserScript::new(bridge::script(&secret), None)));
+        let core = Rc::new(ViewCore::new(
+            kind,
+            layer.clone(),
+            surface.clone(),
+            sink,
+            secret,
+            Rc::downgrade(self),
+        ));
+        let picture: Rc<dyn RenderingContext> = layer.picture.clone();
+        let mut builder = WebViewBuilder::new(&servo, picture)
+            .delegate(core.clone())
+            .user_content_manager(user_content)
+            .hidpi_scale_factor(Scale::new(surface.scale.get() as f32));
+        if let Some(url) = first_url {
+            builder = builder.url(url);
+        }
+        let webview = builder.build();
+        // Every WebView starts with the focus: only the one given it keeps it.
+        webview.set_focused(false);
+        if !visible {
+            webview.hide();
+        }
+        *layer.webview.borrow_mut() = Some(webview);
+        self.views.borrow_mut().push(Rc::downgrade(&core));
+        Ok(core)
+    }
+
+    fn window_event(&self, id: WindowId, event: &WindowEvent<'_>) {
+        let Some(surface) = self.surfaces.borrow().get(&id).cloned() else {
+            return;
+        };
+        match event {
+            WindowEvent::Resized(size) => {
+                surface.resize(*size, surface.scale.get());
+                surface.compose();
+            }
+            WindowEvent::ScaleFactorChanged {
+                scale_factor,
+                new_inner_size,
+            } => {
+                surface.resize(**new_inner_size, *scale_factor);
+                for layer in surface.layers() {
+                    if let Some(webview) = layer.webview.borrow().as_ref() {
+                        webview.set_hidpi_scale_factor(Scale::new(*scale_factor as f32));
+                    }
+                }
+                surface.compose();
+            }
+            WindowEvent::Destroyed => {
+                self.surfaces.borrow_mut().remove(&id);
+                self.input.borrow_mut().remove(&id);
+            }
+            WindowEvent::ModifiersChanged(modifiers) => {
+                self.input.borrow_mut().entry(id).or_default().modifiers = *modifiers;
+            }
+            WindowEvent::Focused(focused) => {
+                let layer = self
+                    .input
+                    .borrow()
+                    .get(&id)
+                    .and_then(|input| input.focused.as_ref().and_then(Weak::upgrade));
+                if let Some(webview) = layer.and_then(|layer| layer.webview.borrow().clone()) {
+                    webview.set_focused(*focused);
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                let target = {
+                    let mut input = self.input.borrow_mut();
+                    let window = input.entry(id).or_default();
+                    window.x = position.x;
+                    window.y = position.y;
+                    window.captured.as_ref().and_then(Weak::upgrade)
+                }
+                .or_else(|| surface.layer_at(position.x, position.y));
+                if let Some(layer) = target {
+                    let (x, y) = local(&surface, &layer, position.x, position.y);
+                    send(&layer, input::mouse_move(x, y));
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                let (x, y, captured) = {
+                    let input = self.input.borrow();
+                    let window = input.get(&id);
+                    (
+                        window.map_or(0.0, |w| w.x),
+                        window.map_or(0.0, |w| w.y),
+                        window.and_then(|w| w.captured.as_ref().and_then(Weak::upgrade)),
+                    )
+                };
+                let target = match state {
+                    ElementState::Pressed => surface.layer_at(x, y),
+                    _ => captured.or_else(|| surface.layer_at(x, y)),
+                };
+                let Some(layer) = target else {
+                    return;
+                };
+                if *state == ElementState::Pressed {
+                    self.input.borrow_mut().entry(id).or_default().captured =
+                        Some(Rc::downgrade(&layer));
+                    let had_focus = self.input.borrow().get(&id).is_some_and(|w| {
+                        w.focused
+                            .as_ref()
+                            .and_then(Weak::upgrade)
+                            .is_some_and(|focused| Rc::ptr_eq(&focused, &layer))
+                    });
+                    self.focus_layer(&surface, &layer);
+                    if !had_focus {
+                        if let Some(core) = self.core_of(&layer) {
+                            if let Kind::Content { .. } = core.kind {
+                                core.sink.send(ViewEvent::Focused { by_browser: false });
+                            }
+                        }
+                    }
+                } else {
+                    self.input.borrow_mut().entry(id).or_default().captured = None;
+                }
+                let (lx, ly) = local(&surface, &layer, x, y);
+                if let Some(event) = input::mouse_button(*state, *button, lx, ly) {
+                    send(&layer, event);
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let (x, y) = {
+                    let input = self.input.borrow();
+                    input.get(&id).map_or((0.0, 0.0), |w| (w.x, w.y))
+                };
+                if let Some(layer) = surface.layer_at(x, y) {
+                    let (lx, ly) = local(&surface, &layer, x, y);
+                    if let Some(event) = input::wheel(*delta, lx, ly) {
+                        send(&layer, event);
+                    }
+                }
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                let (focused, modifiers) = {
+                    let input = self.input.borrow();
+                    let window = input.get(&id);
+                    (
+                        window.and_then(|w| w.focused.as_ref().and_then(Weak::upgrade)),
+                        window.map(|w| w.modifiers).unwrap_or_default(),
+                    )
+                };
+                let Some(layer) = focused else {
+                    return;
+                };
+                // A tab's key that is a shortcut of the browser goes to the
+                // browser, not to the page - as WebView2 hands it over. The
+                // interface's documents report their own (`shortcuts`).
+                if event.state == ElementState::Pressed {
+                    if let Some(core) = self.core_of(&layer) {
+                        if let Kind::Content { .. } = core.kind {
+                            if let Some(command) = input::stroke(event, modifiers)
+                                .and_then(velocity_browser::browser::shortcuts::resolve)
+                            {
+                                core.sink.send(ViewEvent::Command(command));
+                                return;
+                            }
+                        }
+                    }
+                }
+                send(&layer, input::keyboard(event, modifiers));
+            }
+            WindowEvent::ReceivedImeText(text) => {
+                let focused = self
+                    .input
+                    .borrow()
+                    .get(&id)
+                    .and_then(|w| w.focused.as_ref().and_then(Weak::upgrade));
+                if let Some(layer) = focused {
+                    send(
+                        &layer,
+                        InputEvent::Ime(ImeEvent::Composition(servo::CompositionEvent {
+                            state: servo::CompositionState::End,
+                            data: text.clone(),
+                        })),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A point of the window as a point of a view.
+fn local(surface: &Surface, layer: &Layer, x: f64, y: f64) -> (f64, f64) {
+    let rect = layer.physical_rect(surface.scale.get());
+    (x - rect.origin.x as f64, y - rect.origin.y as f64)
+}
+
+fn send(layer: &Layer, event: InputEvent) {
+    if let Some(webview) = layer.webview.borrow().as_ref() {
+        webview.notify_input_event(event);
+    }
+}
+
+/// The engine of an extension plan: Servo runs no Chrome extensions itself
+/// (the browser's own runtime does, `extensions::runtime`).
+pub fn no_engine_extensions(context: &mut NetContext) {
+    if let Some(plan) = context.take_extension_plan() {
+        (plan.done)(velocity_browser::extensions::EngineReport {
+            unavailable: Some("Servo runs no Chrome extensions of its own".into()),
+            ..Default::default()
+        });
+    }
+}
+
+/// Servo as the browser's engine.
+pub struct ServoBackend(Rc<EngineState>);
+
+impl ServoBackend {
+    pub fn new() -> ServoBackend {
+        ServoBackend(Rc::new(EngineState {
+            servo: RefCell::new(None),
+            wake: RefCell::new(None),
+            surfaces: RefCell::new(HashMap::new()),
+            views: RefCell::new(Vec::new()),
+            input: RefCell::new(HashMap::new()),
+            gateway_port: RefCell::new(None),
+        }))
+    }
+}
+
+impl Backend for ServoBackend {
+    fn engine(&self) -> Engine {
+        Engine::Servo
+    }
+
+    fn version(&self) -> Option<String> {
+        Some(SERVO_VERSION.to_string())
+    }
+
+    fn create_ui_view(
+        &self,
+        parent: &Parent<'_>,
+        context: &mut NetContext,
+        spec: &UiSpec,
+        sink: ViewSink,
+    ) -> Result<Box<dyn UiBackend>> {
+        let url = format!("{}/{}", spec.flavor.origin(UI_PROTOCOL), spec.document);
+        let url = Url::parse(&url).map_err(|err| HostError::Platform(err.to_string()))?;
+        let core = self.0.make_view(
+            parent,
+            context,
+            Kind::Ui {
+                flavor: spec.flavor,
+            },
+            spec.bounds,
+            spec.visible,
+            Some(url),
+            sink,
+        )?;
+        let view = ServoUi(core);
+        view.set_appearance(spec.appearance);
+        Ok(Box::new(view))
+    }
+
+    fn create_extension_popup_view(
+        &self,
+        parent: &Parent<'_>,
+        context: &mut NetContext,
+        spec: &ExtensionPopupSpec,
+        extension: &str,
+        sink: ViewSink,
+    ) -> Result<Box<dyn PopupBackend>> {
+        let url = Url::parse(&spec.url).map_err(|err| HostError::Platform(err.to_string()))?;
+        let core = self.0.make_view(
+            parent,
+            context,
+            Kind::Popup {
+                extension: extension.to_string(),
+            },
+            spec.bounds,
+            false,
+            Some(url),
+            sink,
+        )?;
+        Ok(Box::new(ServoPopup(core)))
+    }
+
+    fn create_content_view(
+        &self,
+        parent: &Parent<'_>,
+        context: &mut NetContext,
+        spec: &ContentSpec,
+        shared: Rc<ContentShared>,
+        sink: ViewSink,
+    ) -> Result<Box<dyn ContentBackend>> {
+        let core = self.0.make_view(
+            parent,
+            context,
+            Kind::Content { shared },
+            spec.bounds,
+            spec.visible,
+            None,
+            sink,
+        )?;
+        let view = ServoContent(core);
+        view.set_appearance(spec.settings.appearance);
+        // The first address is the browser's navigation, through its policy
+        // like every other it makes.
+        if let Some(url) = &spec.url {
+            view.load_url(url);
+        }
+        Ok(Box::new(view))
+    }
+
+    fn process_kinds(&self, _context: &NetContext) -> Vec<(u32, String)> {
+        Vec::new()
+    }
+
+    fn url_flavor(&self) -> UrlFlavor {
+        UrlFlavor::HttpsLocalhost
+    }
+
+    fn is_started(&self, _context: &NetContext) -> bool {
+        self.0.servo.borrow().is_some()
+    }
+
+    fn start(&self, wake: Arc<dyn Fn() + Send + Sync>) {
+        *self.0.wake.borrow_mut() = Some(wake);
+    }
+
+    fn spin(&self) {
+        // Servo calls back into the views while it spins; they only read it.
+        if let Some(servo) = self.0.servo.borrow().as_ref() {
+            servo.spin_event_loop();
+        }
+    }
+
+    fn window_event(&self, window: WindowId, event: &WindowEvent<'_>) {
+        self.0.window_event(window, event);
+    }
+
+    fn redraw(&self, window: WindowId) {
+        let surface = self.0.surfaces.borrow().get(&window).cloned();
+        if let Some(surface) = surface {
+            surface.compose();
+        }
+    }
+
+    fn shut_down(&self) {
+        // The views go first, then Servo: dropping it stops its threads and
+        // waits for them.
+        for core in self.0.views.borrow().iter().filter_map(Weak::upgrade) {
+            core.layer.webview.borrow_mut().take();
+        }
+        self.0.surfaces.borrow_mut().clear();
+        let servo = self.0.servo.borrow_mut().take();
+        drop(servo);
+    }
+}

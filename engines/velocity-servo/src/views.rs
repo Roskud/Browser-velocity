@@ -1,0 +1,813 @@
+//! The browser's views, made by Servo.
+//!
+//! Each view is a Servo WebView drawing into its own picture of the window
+//! (`surface::Layer`); what Servo reports of it becomes the browser's
+//! `ViewEvent`s, its navigations go through the browser's policy, and its
+//! documents talk to the browser through the bridge (`bridge`). What Servo
+//! cannot do yet is answered so - `false`, `None`, an error - as the
+//! interface (`velocity_browser::webview::host`) asks.
+
+use std::cell::Cell;
+use std::path::PathBuf;
+use std::rc::{Rc, Weak};
+
+use servo::{
+    EmbedderControl, InputEvent, LoadStatus, MouseButton, MouseButtonAction, MouseButtonEvent,
+    NavigationRequest, SimpleDialog, Theme, WebView, WebViewDelegate, WebViewPoint,
+};
+use url::Url;
+use velocity_browser::{
+    browser::layout::Rect,
+    navigation::internal::{OriginKind, UrlFlavor, classify_origin},
+    webview::{
+        events::ViewEvent,
+        host::{
+            Appearance, ContentBackend, ContentShared, Cookie, DataKinds, Done, DownloadAction,
+            NetContext, Parent, PopupBackend, StoredCookie, UiBackend, ViewSink,
+        },
+    },
+};
+
+use crate::backend::EngineState;
+use crate::bridge;
+use crate::surface::{Layer, Surface};
+
+/// What a view is, for what it lets through.
+pub enum Kind {
+    /// The browser's interface: only its own documents.
+    Ui { flavor: UrlFlavor },
+    /// A tab: the navigation policy and the tab's shared state.
+    Content { shared: Rc<ContentShared> },
+    /// An extension's window: pages of that extension only.
+    Popup { extension: String },
+}
+
+/// One view: what Servo's callbacks and the browser's calls share.
+pub struct ViewCore {
+    pub kind: Kind,
+    pub layer: Rc<Layer>,
+    pub surface: Rc<Surface>,
+    pub sink: ViewSink,
+    /// The bridge's secret of this view (`bridge`).
+    pub secret: String,
+    /// What Servo last said of the view's history.
+    history: Cell<(bool, bool)>,
+    pub engine: Weak<EngineState>,
+}
+
+impl ViewCore {
+    pub fn new(
+        kind: Kind,
+        layer: Rc<Layer>,
+        surface: Rc<Surface>,
+        sink: ViewSink,
+        secret: String,
+        engine: Weak<EngineState>,
+    ) -> ViewCore {
+        ViewCore {
+            kind,
+            layer,
+            surface,
+            sink,
+            secret,
+            history: Cell::new((false, false)),
+            engine,
+        }
+    }
+
+    pub fn webview(&self) -> Option<WebView> {
+        self.layer.webview.borrow().clone()
+    }
+
+    fn url(&self) -> String {
+        self.webview()
+            .and_then(|webview| webview.url())
+            .map(String::from)
+            .unwrap_or_default()
+    }
+
+    fn load_url(&self, url: &str) {
+        let Some(webview) = self.webview() else {
+            return;
+        };
+        match Url::parse(url) {
+            Ok(url) => webview.load(url),
+            Err(err) => tracing::warn!(%err, "an address Servo cannot load"),
+        }
+    }
+
+    fn eval(&self, script: &str) {
+        if let Some(webview) = self.webview() {
+            webview.evaluate_javascript(script, |result| {
+                if let Err(err) = result {
+                    tracing::debug!(?err, "a script in a view failed");
+                }
+            });
+        }
+    }
+
+    fn eval_with_result(&self, script: &str, done: Box<dyn Fn(String) + Send>) -> bool {
+        let Some(webview) = self.webview() else {
+            return false;
+        };
+        webview.evaluate_javascript(script, move |result| {
+            done(match result {
+                Ok(value) => bridge::to_json(&value).to_string(),
+                Err(err) => {
+                    tracing::debug!(?err, "a script in a view failed");
+                    "null".into()
+                }
+            })
+        });
+        true
+    }
+
+    fn set_bounds(&self, bounds: Rect) {
+        self.layer.bounds.set(bounds);
+        let size = self.layer.picture_size(self.surface.scale.get());
+        servo::RenderingContext::resize(&*self.layer.picture, size);
+        if let Some(webview) = self.webview() {
+            webview.resize(size);
+        }
+        self.surface.compose();
+    }
+
+    fn set_visible(&self, visible: bool) {
+        self.layer.visible.set(visible);
+        if let Some(webview) = self.webview() {
+            if visible {
+                webview.show();
+            } else {
+                webview.hide();
+                webview.set_focused(false);
+            }
+        }
+        self.surface.compose();
+    }
+
+    fn focus(&self) {
+        if let Some(engine) = self.engine.upgrade() {
+            engine.focus_layer(&self.surface, &self.layer);
+        }
+    }
+
+    fn raise(&self) {
+        self.surface.raise(&self.layer);
+        self.surface.compose();
+    }
+
+    fn set_appearance(&self, appearance: Appearance) {
+        if let Some(webview) = self.webview() {
+            webview.notify_theme_change(if appearance.dark {
+                Theme::Dark
+            } else {
+                Theme::Light
+            });
+        }
+    }
+
+    /// A click of `button` at a point of the page, in CSS pixels.
+    fn click(&self, x: f64, y: f64, button: MouseButton) -> bool {
+        let Some(webview) = self.webview() else {
+            return false;
+        };
+        let point = WebViewPoint::Page(euclid::Point2D::new(x as f32, y as f32));
+        for action in [MouseButtonAction::Down, MouseButtonAction::Up] {
+            webview.notify_input_event(InputEvent::MouseButton(MouseButtonEvent::new(
+                action, button, point,
+            )));
+        }
+        true
+    }
+
+    fn take_picture(&self, done: Done<Vec<u8>>) {
+        let Some(webview) = self.webview() else {
+            return done(Err("the view is gone".into()));
+        };
+        webview.take_screenshot(None, move |result| {
+            done(result.map_err(|err| format!("{err:?}")).and_then(|image| {
+                let mut png = std::io::Cursor::new(Vec::new());
+                image
+                    .write_to(&mut png, image::ImageFormat::Png)
+                    .map_err(|err| err.to_string())?;
+                Ok(png.into_inner())
+            }))
+        });
+    }
+
+    #[cfg(windows)]
+    fn geometry(&self) -> Option<velocity_browser::webview::win::Geometry> {
+        let rect = self.layer.physical_rect(self.surface.scale.get());
+        let size = servo::RenderingContext::size(&*self.surface.context);
+        Some((
+            (
+                rect.origin.x,
+                rect.origin.y,
+                rect.size.width,
+                rect.size.height,
+            ),
+            (size.width as i32, size.height as i32),
+        ))
+    }
+
+    /// Whether the navigation of the view's top document to `url` may go on.
+    fn may_navigate(&self, url: &str) -> bool {
+        match &self.kind {
+            Kind::Ui { flavor } => classify_origin(*flavor, url) == OriginKind::Ui,
+            Kind::Content { shared } => shared.on_navigation(&self.sink, url.to_string()),
+            Kind::Popup { extension } => {
+                velocity_browser::extensions::id::extension_of_url(url) == Some(extension.as_str())
+            }
+        }
+    }
+
+    /// A message from the view's document, through the bridge.
+    fn message(&self, message: bridge::Message) {
+        // The sender must still be the document shown: the same origin as
+        // the view's address now.
+        let same_origin = match (Url::parse(&message.source_url), Url::parse(&self.url())) {
+            (Ok(source), Ok(shown)) => source.origin() == shown.origin(),
+            _ => false,
+        };
+        if !same_origin {
+            if let Kind::Content { shared } = &self.kind {
+                shared
+                    .rejected_messages
+                    .set(shared.rejected_messages.get() + 1);
+            }
+            return;
+        }
+        match &self.kind {
+            Kind::Content { shared } => {
+                shared.deliver_message(&self.sink, message.source_url, message.body)
+            }
+            Kind::Ui { flavor } => {
+                if classify_origin(*flavor, &message.source_url) == OriginKind::Ui
+                    && message.body.len() <= velocity_browser::security::ipc::MAX_MESSAGE_BYTES
+                {
+                    self.sink.send(ViewEvent::Ipc {
+                        source_url: message.source_url,
+                        body: message.body,
+                    });
+                }
+            }
+            Kind::Popup { extension } => {
+                if message.body.len() <= velocity_browser::security::ipc::MAX_MESSAGE_BYTES
+                    && velocity_browser::extensions::id::extension_of_url(&message.source_url)
+                        == Some(extension.as_str())
+                {
+                    self.sink.send(ViewEvent::Ipc {
+                        source_url: message.source_url,
+                        body: message.body,
+                    });
+                }
+            }
+        }
+    }
+}
+
+impl WebViewDelegate for ViewCore {
+    fn notify_new_frame_ready(&self, webview: WebView) {
+        webview.paint();
+        self.surface.compose();
+    }
+
+    fn notify_url_changed(&self, _webview: WebView, url: Url) {
+        if let Kind::Content { shared } = &self.kind {
+            let url = String::from(url);
+            *shared.current_url.borrow_mut() = url.clone();
+            self.sink.send(ViewEvent::UrlChanged { url });
+        }
+    }
+
+    fn notify_page_title_changed(&self, _webview: WebView, title: Option<String>) {
+        if !matches!(self.kind, Kind::Ui { .. }) {
+            self.sink
+                .send(ViewEvent::TitleChanged(title.unwrap_or_default()));
+        }
+    }
+
+    fn notify_load_status_changed(&self, webview: WebView, status: LoadStatus) {
+        let Kind::Content { shared } = &self.kind else {
+            return;
+        };
+        let url = webview.url().map(String::from).unwrap_or_default();
+        match status {
+            LoadStatus::Started => {
+                *shared.current_url.borrow_mut() = url.clone();
+                self.sink.send(ViewEvent::LoadStarted { url });
+            }
+            LoadStatus::HeadParsed => {}
+            LoadStatus::Complete => {
+                self.sink.send(ViewEvent::LoadFinished { url: url.clone() });
+                self.sink.send(ViewEvent::NavResult {
+                    url,
+                    success: true,
+                    error_status: 0,
+                    http_status: 0,
+                    superseded: false,
+                    engine_error_page: false,
+                });
+            }
+            LoadStatus::Stopped => self.sink.send(ViewEvent::NavResult {
+                url,
+                success: false,
+                error_status:
+                    velocity_browser::navigation::errors::web_error_status::OPERATION_CANCELED,
+                http_status: 0,
+                superseded: false,
+                engine_error_page: false,
+            }),
+        }
+    }
+
+    fn notify_history_changed(&self, _webview: WebView, entries: Vec<Url>, current: usize) {
+        let history = (current > 0, current + 1 < entries.len());
+        if self.history.replace(history) != history {
+            if let Kind::Content { .. } = self.kind {
+                self.sink.send(ViewEvent::HistoryChanged {
+                    can_go_back: history.0,
+                    can_go_forward: history.1,
+                });
+            }
+        }
+    }
+
+    fn show_console_message(
+        &self,
+        webview: WebView,
+        level: servo::ConsoleLogLevel,
+        message: String,
+    ) {
+        let url = webview.url().map(String::from).unwrap_or_default();
+        tracing::debug!(?level, %url, %message, "console");
+    }
+
+    fn notify_crashed(&self, _webview: WebView, reason: String, _backtrace: Option<String>) {
+        tracing::error!(%reason, "a page of Servo's crashed");
+        self.sink.send(ViewEvent::ProcessFailed {
+            kind: "renderer".into(),
+        });
+    }
+
+    fn notify_closed(&self, _webview: WebView) {
+        self.sink.send(ViewEvent::CloseRequested);
+    }
+
+    fn load_web_resource(&self, _webview: WebView, load: servo::WebResourceLoad) {
+        // The browser's own documents are answered here; the rest goes on
+        // to the network.
+        let _ = crate::protocols::serve(load);
+    }
+
+    fn request_navigation(&self, _webview: WebView, request: NavigationRequest) {
+        if self.may_navigate(request.url.as_str()) {
+            request.allow();
+        } else {
+            request.deny();
+        }
+    }
+
+    fn show_embedder_control(&self, _webview: WebView, control: EmbedderControl) {
+        match control {
+            EmbedderControl::SimpleDialog(SimpleDialog::Prompt(prompt))
+                if bridge::is_bridge_prompt(prompt.message()) =>
+            {
+                let message = bridge::read(prompt.message(), &self.secret);
+                // Answered at once: nobody is to see it.
+                prompt.dismiss();
+                match message {
+                    Some(message) => self.message(message),
+                    None => {
+                        if let Kind::Content { shared } = &self.kind {
+                            shared
+                                .rejected_messages
+                                .set(shared.rejected_messages.get() + 1);
+                        }
+                    }
+                }
+            }
+            // Dialogs, pickers and menus of pages are not shown by this
+            // build yet (docs/SERVO.md, stage 5): a dropped control is
+            // answered as cancelled.
+            other => {
+                tracing::debug!(control = ?other.id(), "a page's dialog or menu is not shown on Servo yet");
+            }
+        }
+    }
+}
+
+/// The browser's interface in a Servo view.
+pub struct ServoUi(pub Rc<ViewCore>);
+
+impl UiBackend for ServoUi {
+    fn clear_browsing_data(&self, kinds: DataKinds, done: Done<()>) {
+        let _ = kinds;
+        done(Err("clearing browsing data is not done on Servo yet".into()));
+    }
+
+    fn clear_browsing_data_blocking(&self, kinds: DataKinds, timeout: std::time::Duration) {
+        let _ = (kinds, timeout);
+        tracing::warn!("clearing browsing data is not done on Servo yet");
+    }
+
+    fn eval(&self, script: &str) {
+        self.0.eval(script);
+    }
+
+    fn eval_with_result(&self, script: &str, done: Box<dyn Fn(String) + Send>) -> bool {
+        self.0.eval_with_result(script, done)
+    }
+
+    fn apply_extension_plan(&self, context: &mut NetContext) {
+        crate::backend::no_engine_extensions(context);
+    }
+
+    fn load_url(&self, url: &str) {
+        self.0.load_url(url);
+    }
+
+    fn set_appearance(&self, appearance: Appearance) {
+        self.0.surface.background.set(appearance.background());
+        self.0.set_appearance(appearance);
+        self.0.surface.compose();
+    }
+
+    fn set_bounds(&self, bounds: Rect) {
+        self.0.set_bounds(bounds);
+    }
+
+    fn set_visible(&self, visible: bool) {
+        self.0.set_visible(visible);
+    }
+
+    fn focus(&self) {
+        self.0.focus();
+    }
+
+    fn raise(&self) {
+        self.0.raise();
+    }
+
+    fn open_devtools(&self) {
+        tracing::info!("Servo has no developer tools here");
+    }
+
+    fn url(&self) -> String {
+        self.0.url()
+    }
+
+    #[cfg(windows)]
+    fn geometry(
+        &self,
+        _parent: windows::Win32::Foundation::HWND,
+    ) -> Option<velocity_browser::webview::win::Geometry> {
+        self.0.geometry()
+    }
+
+    #[cfg(windows)]
+    fn is_shown(&self) -> bool {
+        self.0.layer.visible.get()
+    }
+}
+
+/// An extension's window in a Servo view.
+pub struct ServoPopup(pub Rc<ViewCore>);
+
+impl PopupBackend for ServoPopup {
+    fn eval(&self, script: &str) {
+        self.0.eval(script);
+    }
+
+    fn eval_with_result(&self, script: &str, done: Box<dyn Fn(String) + Send>) -> bool {
+        self.0.eval_with_result(script, done)
+    }
+
+    fn open_devtools(&self) {
+        tracing::info!("Servo has no developer tools here");
+    }
+
+    #[cfg(windows)]
+    fn engine_settings(&self) -> Option<velocity_browser::webview::win::PopupSettings> {
+        None
+    }
+
+    #[cfg(windows)]
+    fn placement(
+        &self,
+        _parent: windows::Win32::Foundation::HWND,
+    ) -> Option<velocity_browser::webview::win::Placement> {
+        let (rect, _) = self.0.geometry()?;
+        let middle = (rect.0 + rect.2 / 2, rect.1 + rect.3 / 2);
+        let top = self
+            .0
+            .surface
+            .layer_at(middle.0 as f64, middle.1 as f64)
+            .is_some_and(|layer| Rc::ptr_eq(&layer, &self.0.layer));
+        Some((rect, top))
+    }
+
+    fn set_bounds(&self, bounds: Rect) {
+        self.0.set_bounds(bounds);
+    }
+
+    fn set_visible(&self, visible: bool) {
+        self.0.set_visible(visible);
+    }
+
+    fn focus(&self) {
+        self.0.focus();
+    }
+
+    fn raise(&self) {
+        self.0.raise();
+    }
+
+    fn url(&self) -> String {
+        self.0.url()
+    }
+
+    #[cfg(windows)]
+    fn geometry(
+        &self,
+        _parent: windows::Win32::Foundation::HWND,
+    ) -> Option<velocity_browser::webview::win::Geometry> {
+        self.0.geometry()
+    }
+
+    fn control_download(&self, _key: u64, _action: DownloadAction) -> bool {
+        false
+    }
+
+    fn has_active_downloads(&self) -> bool {
+        false
+    }
+}
+
+/// A tab in a Servo view.
+pub struct ServoContent(pub Rc<ViewCore>);
+
+impl ServoContent {
+    fn shared(&self) -> Option<&Rc<ContentShared>> {
+        match &self.0.kind {
+            Kind::Content { shared } => Some(shared),
+            _ => None,
+        }
+    }
+}
+
+impl ContentBackend for ServoContent {
+    fn apply_extension_plan(&self, context: &mut NetContext) {
+        crate::backend::no_engine_extensions(context);
+    }
+
+    fn load_url(&self, url: &str) {
+        // Servo asks its embedder about the navigations of pages only; one
+        // the browser makes is decided here, as WebView2 asks about it.
+        if let Some(shared) = self.shared() {
+            if !shared.on_navigation(&self.0.sink, url.to_string()) {
+                return;
+            }
+        }
+        self.0.load_url(url);
+    }
+
+    fn has_active_downloads(&self) -> bool {
+        false
+    }
+
+    fn reload(&self, _bypass_cache: bool) {
+        if let Some(webview) = self.0.webview() {
+            webview.reload();
+        }
+    }
+
+    fn stop(&self) {
+        self.0.eval("window.stop()");
+    }
+
+    fn go_back(&self) {
+        if let Some(webview) = self.0.webview() {
+            webview.go_back(1);
+        }
+    }
+
+    fn go_forward(&self) {
+        if let Some(webview) = self.0.webview() {
+            webview.go_forward(1);
+        }
+    }
+
+    fn can_go_back(&self) -> bool {
+        self.0
+            .webview()
+            .is_some_and(|webview| webview.can_go_back())
+    }
+
+    fn can_go_forward(&self) -> bool {
+        self.0
+            .webview()
+            .is_some_and(|webview| webview.can_go_forward())
+    }
+
+    fn url(&self) -> String {
+        self.0.url()
+    }
+
+    fn eval(&self, script: &str) {
+        self.0.eval(script);
+    }
+
+    fn eval_with_result(&self, script: &str, done: Box<dyn Fn(String) + Send>) {
+        self.0.eval_with_result(script, done);
+    }
+
+    fn set_appearance(&self, appearance: Appearance) {
+        self.0.set_appearance(appearance);
+    }
+
+    fn set_bounds(&self, bounds: Rect) {
+        self.0.set_bounds(bounds);
+    }
+
+    fn set_visible(&self, visible: bool) {
+        self.0.set_visible(visible);
+    }
+
+    fn raise(&self) {
+        self.0.raise();
+    }
+
+    fn focus(&self) {
+        self.0.focus();
+    }
+
+    fn zoom(&self, factor: f64) {
+        if let Some(webview) = self.0.webview() {
+            webview.set_page_zoom(factor as f32);
+        }
+    }
+
+    fn print(&self) {
+        tracing::info!("printing is not done on Servo yet");
+    }
+
+    fn open_devtools(&self) {
+        tracing::info!("Servo has no developer tools here");
+    }
+
+    fn resolve_download_path(&self, _request: u64, _path: Option<PathBuf>) {}
+
+    fn set_muted(&self, _muted: bool) -> bool {
+        false
+    }
+
+    fn suspend(&self, _answered: Box<dyn FnOnce(bool)>) -> bool {
+        false
+    }
+
+    fn resume(&self) {}
+
+    fn set_low_memory(&self, _low: bool) {}
+
+    fn watch_domains(&self, _domains: &[String]) {}
+
+    fn start_filters(&self) {}
+
+    fn pump_filters(&self, _budget: usize) -> usize {
+        0
+    }
+
+    fn filters_settled(&self) -> bool {
+        true
+    }
+
+    fn set_tracking_prevention(&self, _level: velocity_browser::settings::TrackingLevel) {}
+
+    fn cookies(&self) -> Vec<Cookie<'static>> {
+        Vec::new()
+    }
+
+    fn delete_cookie(&self, _cookie: &Cookie<'_>) {}
+
+    fn clear_browsing_data(&self, _kinds: DataKinds, done: Done<()>) {
+        done(Err("clearing browsing data is not done on Servo yet".into()));
+    }
+
+    fn clear_browsing_data_blocking(&self, _kinds: DataKinds, _timeout: std::time::Duration) {
+        tracing::warn!("clearing browsing data is not done on Servo yet");
+    }
+
+    fn synthetic_click(&self, x: f64, y: f64, button: &str) -> bool {
+        let button = match button {
+            "left" => MouseButton::Primary,
+            "right" => MouseButton::Secondary,
+            _ => return false,
+        };
+        self.0.click(x, y, button)
+    }
+
+    fn clear_origin_storage(&self, _origin: &str) -> bool {
+        false
+    }
+
+    fn clear_all_browsing_data(&self) {
+        tracing::warn!("clearing browsing data is not done on Servo yet");
+    }
+
+    #[cfg(windows)]
+    fn geometry(
+        &self,
+        _parent: windows::Win32::Foundation::HWND,
+    ) -> Option<velocity_browser::webview::win::Geometry> {
+        self.0.geometry()
+    }
+
+    #[cfg(windows)]
+    fn is_shown(&self) -> bool {
+        self.0.layer.visible.get()
+    }
+
+    fn find(&self, text: &str, backwards: bool) {
+        let Ok(literal) = serde_json::to_string(text) else {
+            return;
+        };
+        self.0.eval(&format!(
+            "(function(){{try{{window.find({literal},false,{backwards},true,false,true,false)}}catch(e){{}}}})()"
+        ));
+    }
+
+    fn find_forget(&self) {}
+
+    fn find_stop(&self) {
+        self.0
+            .eval("(function(){try{window.getSelection().removeAllRanges()}catch(e){}})()");
+    }
+
+    fn add_cookies(
+        &self,
+        _cookies: &[velocity_browser::migration::Cookie],
+    ) -> Option<(usize, usize)> {
+        None
+    }
+
+    fn read_cookies(&self, _uri: &str, done: Done<Vec<StoredCookie>>) {
+        done(Err("cookies are not read on Servo yet".into()));
+    }
+
+    fn resolve_permission(&self, _request: u64, _allow: Option<bool>) {}
+
+    fn select_context_menu_item(&self, _request: u64, _item: Option<i32>) {}
+
+    fn reparent(&self, _parent: &Parent<'_>) -> bool {
+        // A Servo view draws into the window it was made for (its rendering
+        // context cannot be changed yet).
+        false
+    }
+
+    fn devtools_call(&self, _method: &str, _params: &str, done: Done<String>) {
+        done(Err("Servo has no DevTools protocol here".into()));
+    }
+
+    fn capture_png(&self, done: Done<Vec<u8>>) {
+        self.0.take_picture(done);
+    }
+
+    fn close_download_dialog(&self) {}
+
+    fn download_dialog_open(&self) -> Option<bool> {
+        None
+    }
+
+    fn control_download(&self, _key: u64, _action: DownloadAction) -> bool {
+        false
+    }
+}
+
+/// A view the browser lets go of: its WebView is closed (it holds the
+/// view's core as its delegate, so the two would keep each other alive),
+/// and the window is put together without it.
+fn close(core: &ViewCore) {
+    let webview = core.layer.webview.borrow_mut().take();
+    drop(webview);
+    core.layer.visible.set(false);
+    core.surface.compose();
+}
+
+impl Drop for ServoUi {
+    fn drop(&mut self) {
+        close(&self.0);
+    }
+}
+
+impl Drop for ServoPopup {
+    fn drop(&mut self) {
+        close(&self.0);
+    }
+}
+
+impl Drop for ServoContent {
+    fn drop(&mut self) {
+        close(&self.0);
+    }
+}

@@ -99,6 +99,9 @@ pub enum HostError {
 
 pub type Result<T> = std::result::Result<T, HostError>;
 
+/// A cookie as the engines hand them to the browser.
+pub use ::wry::cookie::Cookie;
+
 /// Where WebViews are embedded.
 pub struct Parent<'a> {
     pub window: &'a tao::window::Window,
@@ -164,6 +167,15 @@ pub trait Backend {
     fn process_kinds(&self, context: &NetContext) -> Vec<(u32, String)>;
     /// Has a view been created in `context` yet (is its engine started)?
     fn is_started(&self, context: &NetContext) -> bool;
+
+    /// How the addresses of the browser's own documents look with this
+    /// engine: under schemes of their own where the engine gives such a
+    /// scheme an origin (WebView2), as `https://<scheme>.localhost` where
+    /// it does not (Servo: a scheme it does not know has an opaque origin,
+    /// on which a document's own files are not its own).
+    fn url_flavor(&self) -> UrlFlavor {
+        UrlFlavor::current()
+    }
 
     /// The program's event loop runs: `wake`, callable from any thread,
     /// has it call [`Backend::spin`] soon. An engine whose work arrives on
@@ -986,8 +998,8 @@ pub trait ContentBackend {
     fn filters_settled(&self) -> bool;
     fn set_tracking_prevention(&self, level: crate::settings::TrackingLevel);
     /// All cookies visible to the view's profile.
-    fn cookies(&self) -> Vec<::wry::cookie::Cookie<'static>>;
-    fn delete_cookie(&self, cookie: &::wry::cookie::Cookie<'_>);
+    fn cookies(&self) -> Vec<Cookie<'static>>;
+    fn delete_cookie(&self, cookie: &Cookie<'_>);
     fn clear_browsing_data(&self, kinds: DataKinds, done: Done<()>);
     fn clear_browsing_data_blocking(&self, kinds: DataKinds, timeout: std::time::Duration);
     /// Presses and releases a mouse button (`"left"`, `"right"`) at a point
@@ -1287,11 +1299,11 @@ impl ContentView {
     }
 
     /// All cookies visible to this view's profile.
-    pub fn cookies(&self) -> Vec<::wry::cookie::Cookie<'static>> {
+    pub fn cookies(&self) -> Vec<Cookie<'static>> {
         self.inner.cookies()
     }
 
-    pub fn delete_cookie(&self, cookie: &::wry::cookie::Cookie<'_>) {
+    pub fn delete_cookie(&self, cookie: &Cookie<'_>) {
         self.inner.delete_cookie(cookie);
     }
 

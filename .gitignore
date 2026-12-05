@@ -13,3 +13,4 @@ Thumbs.db
 /target-*/
 /engines/servo-probe/target
 /engines/servo-netcheck/target
+/engines/velocity-servo/target

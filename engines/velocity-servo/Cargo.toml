@@ -1,0 +1,62 @@
+# Velocity on the Servo engine (docs/SERVO.md): the browser of the crate at
+# the root of the repository, its views made by Servo instead of WebView2.
+# A crate of its own, with its own Cargo.lock: Servo pins dependencies (ICU,
+# SQLite) the stable WebView2 build must not be moved to
+# (engines/patches/SQLITE.md). The stable build does not see this crate.
+[package]
+name = "velocity-servo"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MPL-2.0"
+
+[[bin]]
+name = "velocity-servo"
+path = "src/main.rs"
+
+[dependencies]
+servo = "=0.8.0"
+dpi = "0.1"
+euclid = "0.22"
+glow = "0.17"
+keyboard-types = "0.8.3"
+url = "2.5"
+tao = { version = "0.38", default-features = false, features = ["rwh_06"] }
+raw-window-handle = "0.6"
+serde_json = "1"
+http = "1.4"
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+getrandom = "0.3"
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+# Windows: the browser's shell is always built; Servo draws through ANGLE
+# (Direct3D 11, and its software adapter WARP where there is no graphics
+# driver) instead of WGL. libEGL.dll and libGLESv2.dll go next to the program.
+[target.'cfg(windows)'.dependencies]
+velocity-browser = { path = "../.." }
+servo = { version = "=0.8.0", features = ["no-wgl"] }
+windows = { version = "0.62", features = ["Win32_Foundation"] }
+
+# Elsewhere the shell is the development one (GTK windows); for trying the
+# engine out and for tests, not for users.
+[target.'cfg(not(windows))'.dependencies]
+velocity-browser = { path = "../..", features = ["linux-dev-shell"] }
+gtk = "0.19"
+
+[patch.crates-io]
+# As in the root crate: WebView2's bindings from vendor/ (the shell links them).
+webview2-com = { path = "../../vendor/webview2-com" }
+# Servo's network layer with Velocity's changes, and one SQLite for the whole
+# program (engines/patches).
+servo-net = { path = "../patches/servo-net" }
+servo-storage = { path = "../patches/servo-storage" }
+sea-query-rusqlite = { path = "../patches/sea-query-rusqlite" }
+
+[profile.release]
+debug = false
+strip = true
+
+# Not a member of the browser's workspace.
+[workspace]

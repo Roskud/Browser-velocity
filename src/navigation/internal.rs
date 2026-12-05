@@ -25,9 +25,11 @@ pub const UI_PROTOCOL: &str = "velocity-ui";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UrlFlavor {
     /// `https://<protocol>.localhost/...`: how wry serves a custom protocol
-    /// on WebView2. Not used by the browser any more - a document on an
-    /// `https` origin is a website to everything that is given access to
-    /// "all websites", an extension included.
+    /// on WebView2. Not used with WebView2 any more - there a document on
+    /// an `https` origin is a website to everything that is given access to
+    /// "all websites", an extension included. Used with Servo, which gives
+    /// a scheme it does not know an opaque origin (and which runs no Chrome
+    /// extensions of its own).
     HttpsLocalhost,
     /// `<protocol>://localhost/...`.
     CustomScheme,

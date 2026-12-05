@@ -363,7 +363,7 @@ impl Core {
             db,
             global_db,
             settings,
-            flavor: UrlFlavor::current(),
+            flavor: crate::webview::host::backend().url_flavor(),
             vault: crate::security::platform_vault(),
             metrics,
             contexts: HashMap::new(),
