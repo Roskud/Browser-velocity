@@ -4640,7 +4640,8 @@ struct TabMoveCheck {
     tab: TabId,
     home: tao::window::WindowId,
     view: crate::webview::events::ViewId,
-    loaded_at: Arc<std::sync::Mutex<Option<String>>>,
+    /// The last answer of the page, with the view that gave it.
+    loaded_at: Arc<std::sync::Mutex<Option<(crate::webview::events::ViewId, String)>>>,
     first_answer: String,
     since: Instant,
 }
@@ -4698,7 +4699,6 @@ fn step_tab_move(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     let Some(check) = test.tab_move.as_mut() else {
         return Poll::Fail("the step was not started".into());
     };
-    let answer = check.loaded_at.lock().ok().and_then(|mut slot| slot.take());
     // Where the tab is, and its view.
     let place = app.windows.iter().find_map(|(id, win)| {
         win.strip.get(check.tab).map(|tab| {
@@ -4710,13 +4710,24 @@ fn step_tab_move(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             )
         })
     });
+    // An answer is the tab's view's of now: one a view the tab has left
+    // gave late (asked before the move) says nothing of the page now.
+    let current_view = place.and_then(|(_, _, view, _)| view);
+    let answer = check
+        .loaded_at
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take())
+        .filter(|(view, _)| Some(*view) == current_view)
+        .map(|(_, answer)| answer);
     let ask = |app: &App, check: &TabMoveCheck| {
         let view = app.windows.values().find_map(|win| win.view(check.tab));
         if let Some(view) = view {
             let slot = check.loaded_at.clone();
+            let id = view.id;
             view.eval_with_result("String(window.__loadedAt)", move |answer| {
                 if let Ok(mut slot) = slot.lock() {
-                    *slot = Some(answer);
+                    *slot = Some((id, answer));
                 }
             });
         }

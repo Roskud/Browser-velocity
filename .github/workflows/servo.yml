@@ -168,6 +168,16 @@ jobs:
       # what the Servo build does not have yet (docs/SERVO.md, stage 8): the
       # report is printed as it is, and this step fails only when the
       # browser did not run through to a report.
+      - name: Crash dumps of the browser (Windows)
+        # Windows Error Reporting keeps a small dump of a crash of the
+        # browser; the step after the self-test reads its stack.
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $key = 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\velocity-servo.exe'
+          New-Item -Path $key -Force | Out-Null
+          New-ItemProperty -Path $key -Name DumpFolder -PropertyType ExpandString -Value "$env:RUNNER_TEMP\dumps" -Force | Out-Null
+          New-ItemProperty -Path $key -Name DumpType -PropertyType DWord -Value 1 -Force | Out-Null
       - name: Self-test
         working-directory: engines/velocity-servo
         shell: bash
@@ -189,7 +199,16 @@ jobs:
           else
             data="$RUNNER_TEMP/velocity-servo-data"
             report="$RUNNER_TEMP/velocity-servo-selftest.json"
-            timeout 300 "$exe" --user-data-dir "$data" --self-test "$report" --log-level debug
+            # The whole exit code: git's bash shows a process ended by an
+            # exception (an NTSTATUS such as 0xC0000005) as 127.
+            EXE="$(cygpath -w "$exe")" DATA="$(cygpath -w "$data")" REPORT="$(cygpath -w "$report")" \
+              pwsh -NoProfile -Command '
+                $p = Start-Process -FilePath $env:EXE -PassThru -ArgumentList @(
+                  "--user-data-dir", "`"$env:DATA`"", "--self-test", "`"$env:REPORT`"", "--log-level", "debug")
+                $null = $p.Handle
+                if (-not $p.WaitForExit(300000)) { $p.Kill(); "timed out"; exit 124 }
+                "process exit code: 0x{0:X8} ({0})" -f $p.ExitCode
+                if ($p.ExitCode -eq 0 -or $p.ExitCode -eq 1) { exit $p.ExitCode } else { exit 3 }'
           fi
           code=$?
           set -e
@@ -235,5 +254,13 @@ jobs:
         run: |
           $events = Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'Application Error'; StartTime = (Get-Date).AddHours(-3) } -ErrorAction SilentlyContinue |
             Where-Object { $_.Message -match 'velocity' }
-          if (-not $events) { "no crash of the browser recorded"; exit 0 }
+          if (-not $events) { "no crash of the browser recorded in the event log" }
           $events | ForEach-Object { "---- $($_.TimeCreated)"; $_.Message }
+          $dumps = Get-ChildItem "$env:RUNNER_TEMP\dumps" -Filter *.dmp -ErrorAction SilentlyContinue
+          if (-not $dumps) { "no crash dump"; exit 0 }
+          $cdb = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe' -ErrorAction SilentlyContinue
+          foreach ($dump in $dumps) {
+            "---- $($dump.Name), $($dump.Length) bytes"
+            if ($cdb) { & $cdb.FullName -z $dump.FullName -c '.ecxr; kn 40; lm; q' | Select-Object -Last 120 }
+            else { "no cdb.exe on the runner to read it" }
+          }
