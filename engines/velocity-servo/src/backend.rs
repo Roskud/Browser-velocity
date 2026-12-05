@@ -478,22 +478,28 @@ impl Backend for ServoBackend {
         shared: Rc<ContentShared>,
         sink: ViewSink,
     ) -> Result<Box<dyn ContentBackend>> {
+        // The first address is the browser's navigation, through its policy
+        // like every other it makes; Servo takes it with the view (a load
+        // asked for before the view's page exists is lost).
+        let first_url = spec.url.as_deref().and_then(|url| {
+            if !shared.on_navigation(&sink, url.to_string()) {
+                return None;
+            }
+            Url::parse(url)
+                .map_err(|err| tracing::warn!(%err, "an address Servo cannot load"))
+                .ok()
+        });
         let core = self.0.make_view(
             parent,
             context,
             Kind::Content { shared },
             spec.bounds,
             spec.visible,
-            None,
+            first_url,
             sink,
         )?;
         let view = ServoContent(core);
         view.set_appearance(spec.settings.appearance);
-        // The first address is the browser's navigation, through its policy
-        // like every other it makes.
-        if let Some(url) = &spec.url {
-            view.load_url(url);
-        }
         Ok(Box::new(view))
     }
 
