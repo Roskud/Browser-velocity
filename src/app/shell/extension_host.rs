@@ -125,7 +125,7 @@ impl App {
 
     /// Tells the host the browser's windows, tabs and focus, when they
     /// changed.
-    fn tell_extensions_the_browser(&mut self) {
+    pub(super) fn tell_extensions_the_browser(&mut self) {
         let ids: Vec<WindowId> = self.windows.keys().copied().collect();
         let mut windows = Vec::new();
         let mut tabs = Vec::new();
@@ -177,6 +177,11 @@ impl App {
         self.extension_host
             .window_numbers
             .retain(|id, _| self.windows.contains_key(id));
+        // The windows of extensions' own, as windows with one tab each.
+        for (window, tab) in self.extension_windows.for_host() {
+            windows.push(window);
+            tabs.push(tab);
+        }
         let focus = self
             .current_window_id()
             .and_then(|id| self.extension_host.window_numbers.get(&id).copied());
@@ -193,6 +198,11 @@ impl App {
             host.told_focus = Some(focus);
             shared::with(|h| h.window_focused(focus));
         }
+    }
+
+    /// The number window `id` has for extensions.
+    pub(crate) fn window_number_of(&self, id: WindowId) -> Option<u64> {
+        self.extension_host.window_numbers.get(&id).copied()
     }
 
     /// The window an extension's request is for: its number, or the one the
@@ -369,10 +379,8 @@ impl App {
                 ASKED.with(|asked| asked.borrow_mut().insert(number, pending.clone()));
                 return None;
             }
-            // Windows of extensions' own are not opened on this engine yet.
-            Request::Window(_) => {
-                Err("Windows of extensions are not supported in Velocity on Servo yet.".into())
-            }
+            // Windows of extensions' own, and what asks for them.
+            Request::Window(window) => return self.extension_window_for_host(pending, window),
         };
         Some(result)
     }

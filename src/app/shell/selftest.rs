@@ -3971,6 +3971,12 @@ const HOST_MANIFEST: &str = r#"{
   "action": { "default_popup": "popup.html" }
 }"#;
 const HOST_BACKGROUND: &str = r#"chrome.runtime.onMessage.addListener((message, sender, respond) => {
+  if (message && message.window) {
+    chrome.windows
+      .create({ url: "popup.html", type: "popup", width: 320, height: 240 })
+      .then((made) => respond({ type: made.type, tabs: made.tabs ? made.tabs.length : 0 }), (error) => respond({ error: String(error && error.message || error) }));
+    return true;
+  }
   if (!message || message.hello === undefined) return;
   chrome.storage.local
     .set({ hello: message.hello })
@@ -3985,6 +3991,10 @@ const HOST_CONTENT: &str = r#"if (location.pathname.startsWith("/host-page")) {
   set("ready", 1);
   chrome.runtime.sendMessage({ hello: 7 }).then(
     (answer) => set("answer", JSON.stringify(answer)),
+    (error) => set("error", (error && error.message) || error)
+  );
+  chrome.runtime.sendMessage({ window: 1 }).then(
+    (answer) => set("window", JSON.stringify(answer)),
     (error) => set("error", (error && error.message) || error)
   );
 }
@@ -4134,7 +4144,20 @@ fn step_extension_host(test: &mut SelfTest, app: &mut App, first: bool) -> Poll 
         // The content script's message went to the background and back.
         1 => {
             match seen {
-                Some(seen) if seen.get("answer").is_some() => {
+                Some(seen) if seen.get("answer").is_some() && seen.get("window").is_some() => {
+                    let window: Value = seen["window"]
+                        .as_str()
+                        .and_then(|text| serde_json::from_str(text).ok())
+                        .unwrap_or_default();
+                    if window["type"] != "popup" || window["tabs"] != 1 {
+                        return Poll::Fail(format!("chrome.windows.create answered {window}"));
+                    }
+                    if app.extension_windows.open_windows().is_empty() {
+                        return Poll::Fail("the extension's window was not opened".into());
+                    }
+                    check
+                        .notes
+                        .push("it opened a window of its own with one tab".into());
                     let answer: Value = seen["answer"]
                         .as_str()
                         .and_then(|text| serde_json::from_str(text).ok())
@@ -4254,8 +4277,13 @@ fn step_extension_host(test: &mut SelfTest, app: &mut App, first: bool) -> Poll 
             if running {
                 return Poll::Fail("the extension still runs once turned off".into());
             }
+            if !app.extension_windows.open_windows().is_empty() {
+                return Poll::Fail(
+                    "a window of the extension stayed open once it was turned off".into(),
+                );
+            }
             Poll::Pass(format!(
-                "its background started; {}; turned off, it runs no more",
+                "its background started; {}; turned off, it runs no more, and its window closed",
                 check.notes.join("; ")
             ))
         }
