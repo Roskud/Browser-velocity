@@ -30,6 +30,98 @@ pub fn latest_release_url() -> url::Url {
     .expect("a fixed address")
 }
 
+/// The address of the newest releases, pre-releases among them, through
+/// GitHub's API: the build on Servo looks for its own line there
+/// ([`servo_status`]), as "latest" is never a pre-release.
+pub fn releases_url() -> url::Url {
+    url::Url::parse(&format!(
+        "https://api.github.com/repos/{REPO}/releases?per_page=30"
+    ))
+    .expect("a fixed address")
+}
+
+/// The number N of this build's pre-release on Servo (`v<version>-servo.N`),
+/// set by the workflow that makes it (`VELOCITY_SERVO_NUMBER`); 0 for a
+/// build made elsewhere, older than any published one.
+pub fn servo_number() -> u64 {
+    option_env!("VELOCITY_SERVO_NUMBER")
+        .and_then(|number| number.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// The version and number of a Servo pre-release's tag: `v0.1.60-servo.3`
+/// is `("0.1.60", 3)`. Any other tag is not of that line.
+pub fn servo_tag(tag: &str) -> Option<(String, u64)> {
+    let (base, number) = version_of(tag).split_once("-servo.")?;
+    let plain = |part: &str| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit());
+    if !base.split('.').all(plain) || !plain(number) {
+        return None;
+    }
+    Some((base.to_string(), number.parse().ok()?))
+}
+
+/// What the build on Servo (version `current`, pre-release `number`) is
+/// told, from GitHub's list of releases: the newest pre-release of its own
+/// line, newer when its version is higher, or the same with a higher
+/// number. A stable release (the browser on WebView2) is never offered to
+/// it, and nothing is installed from here: its pre-releases are archives,
+/// downloaded from their page.
+pub fn servo_status(json: &[u8], current: &str, number: u64) -> Result<UpdateStatus, UpdateError> {
+    let value: serde_json::Value =
+        serde_json::from_slice(json).map_err(|_| UpdateError::BadAnswer)?;
+    let list = value.as_array().ok_or(UpdateError::BadAnswer)?;
+    let mut newest: Option<(String, u64, &serde_json::Value)> = None;
+    for release in list {
+        let draft = release
+            .get("draft")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let Some((base, n)) = release
+            .get("tag_name")
+            .and_then(serde_json::Value::as_str)
+            .and_then(servo_tag)
+        else {
+            continue;
+        };
+        if draft {
+            continue;
+        }
+        let later = match &newest {
+            None => true,
+            Some((best, best_n, _)) => {
+                is_newer(best, &base) || (!is_newer(&base, best) && n > *best_n)
+            }
+        };
+        if later {
+            newest = Some((base, n, release));
+        }
+    }
+    let own = format!("{current}-servo.{number}");
+    let Some((base, n, release)) = newest else {
+        return Ok(UpdateStatus {
+            current: own,
+            ..UpdateStatus::unknown()
+        });
+    };
+    let newer = is_newer(current, &base) || (!is_newer(&base, current) && n > number);
+    let string = |key: &str| {
+        release
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+    Ok(UpdateStatus {
+        current: own,
+        latest: Some(format!("{base}-servo.{n}")),
+        newer,
+        notes: if newer { string("body") } else { String::new() },
+        url: string("html_url"),
+        installable: false,
+        error: None,
+    })
+}
+
 /// The file that lists the checksums of a release's files.
 pub const SUMS_FILE: &str = "SHA256SUMS.txt";
 
@@ -446,6 +538,74 @@ mod tests {
         ));
         assert!(!is_installer("VelocityBrowser-0.2.0-servo.1-setup.exe"));
         assert!(!is_installer("VelocityBrowser--setup.exe"));
+    }
+
+    #[test]
+    fn servo_tags_are_read() {
+        assert_eq!(servo_tag("v0.1.60-servo.3"), Some(("0.1.60".into(), 3)));
+        assert_eq!(servo_tag("0.2.0-servo.12"), Some(("0.2.0".into(), 12)));
+        for tag in [
+            "v0.1.60",
+            "v0.1.60-servo.",
+            "v0.1.60-servo.x",
+            "v0.1-beta-servo.1",
+            "v-servo.1",
+        ] {
+            assert_eq!(servo_tag(tag), None, "{tag}");
+        }
+    }
+
+    fn list_json(releases: &[(&str, bool, bool)]) -> Vec<u8> {
+        let list: Vec<_> = releases
+            .iter()
+            .map(|(tag, prerelease, draft)| {
+                serde_json::json!({
+                    "tag_name": tag,
+                    "prerelease": prerelease,
+                    "draft": draft,
+                    "body": format!("notes of {tag}"),
+                    "html_url": format!("https://github.com/{REPO}/releases/tag/{tag}"),
+                })
+            })
+            .collect();
+        serde_json::to_vec(&list).unwrap()
+    }
+
+    #[test]
+    fn the_servo_build_is_offered_only_a_newer_servo_prerelease() {
+        let json = list_json(&[
+            ("v0.1.99", false, false),
+            ("v0.1.60-servo.2", true, false),
+            ("v0.1.60-servo.9", true, true),
+            ("v0.1.60-servo.1", true, false),
+        ]);
+        let status = servo_status(&json, "0.1.60", 1).unwrap();
+        assert_eq!(status.current, "0.1.60-servo.1");
+        assert_eq!(status.latest.as_deref(), Some("0.1.60-servo.2"));
+        assert!(status.newer);
+        assert!(!status.installable);
+        assert_eq!(status.notes, "notes of v0.1.60-servo.2");
+        assert!(status.url.ends_with("/v0.1.60-servo.2"));
+        // The same number, or an older one: nothing new.
+        assert!(!servo_status(&json, "0.1.60", 2).unwrap().newer);
+        assert!(!servo_status(&json, "0.1.61", 1).unwrap().newer);
+        // A higher version wins over a higher number.
+        let json = list_json(&[
+            ("v0.1.60-servo.7", true, false),
+            ("v0.1.61-servo.1", true, false),
+        ]);
+        let status = servo_status(&json, "0.1.60", 7).unwrap();
+        assert_eq!(status.latest.as_deref(), Some("0.1.61-servo.1"));
+        assert!(status.newer);
+    }
+
+    #[test]
+    fn the_servo_build_is_never_offered_a_stable_release() {
+        let json = list_json(&[("v9.0.0", false, false)]);
+        let status = servo_status(&json, "0.1.60", 1).unwrap();
+        assert_eq!(status.latest, None);
+        assert!(!status.newer);
+        assert!(servo_status(b"{}", "0.1.60", 1).is_err());
     }
 
     fn release_json(tag: &str, prerelease: Option<bool>) -> Vec<u8> {

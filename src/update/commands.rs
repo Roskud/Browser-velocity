@@ -18,17 +18,29 @@ fn error(code: &str, message: impl std::fmt::Display) -> CmdError {
 /// result, after it has been stored on the core.
 pub fn begin_check(core: &mut Core, then: impl FnOnce(&mut App, UpdateStatus) + Send + 'static) {
     let events = core.events.clone();
+    // The build on Servo follows its own line of pre-releases, never the
+    // stable browser's releases.
+    let servo = on_servo();
+    let url = if servo {
+        super::releases_url()
+    } else {
+        super::latest_release_url()
+    };
     core.proxy.download(
-        super::latest_release_url(),
+        url,
         "Velocity-Browser",
         super::MAX_METADATA_BYTES,
         super::CHECK_TIMEOUT,
         move |fetched| {
+            let read = |bytes: &[u8]| {
+                if servo {
+                    super::servo_status(bytes, crate::VERSION, super::servo_number())
+                } else {
+                    super::parse_latest(bytes).map(|release| UpdateStatus::from_release(&release))
+                }
+            };
             let status = match fetched {
-                Ok(bytes) => match super::parse_latest(&bytes) {
-                    Ok(release) => UpdateStatus::from_release(&release),
-                    Err(err) => UpdateStatus::failed(err.code()),
-                },
+                Ok(bytes) => read(&bytes).unwrap_or_else(|err| UpdateStatus::failed(err.code())),
                 Err(_) => UpdateStatus::failed(UpdateError::Network.code()),
             };
             let _ = events.send_event(UserEvent::Task(Box::new(move |app| {
@@ -51,10 +63,13 @@ pub fn handle(
         // The last check's result, or - before any check - just the current
         // version.
         "update.state" => {
-            let status = core
-                .update_last
-                .clone()
-                .unwrap_or_else(UpdateStatus::unknown);
+            let status = core.update_last.clone().unwrap_or_else(|| {
+                let mut status = UpdateStatus::unknown();
+                if on_servo() {
+                    status.current = format!("{}-servo.{}", status.current, super::servo_number());
+                }
+                status
+            });
             Some(Ok(serde_json::to_value(status).unwrap_or(Value::Null)))
         }
         // Ask GitHub now; the answer goes back when it arrives.
@@ -67,6 +82,14 @@ pub fn handle(
         // Fetch the installer of the latest release, check it against the
         // published checksum, run it, and quit so it can replace the files.
         "update.install" => {
+            // What the check found for the build on Servo is a page to
+            // download from: the installer here is the stable browser's.
+            if on_servo() {
+                return Some(Err(error(
+                    "update_from_release_page",
+                    "the build on Servo is updated from its release page",
+                )));
+            }
             if !cfg!(windows) {
                 return Some(Err(error(
                     UpdateError::NotWindows.code(),
@@ -96,6 +119,11 @@ pub fn handle(
             format!("no handler for '{command}'"),
         ))),
     }
+}
+
+/// Is this the build on Servo?
+fn on_servo() -> bool {
+    crate::webview::engine::Engine::current() == crate::webview::engine::Engine::Servo
 }
 
 /// A safe-to-use file name for the installer, derived from the release
