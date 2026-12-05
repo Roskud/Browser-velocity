@@ -588,9 +588,17 @@ fn ubol(crx: &Path, report: &mut Report) {
         third_party: true,
         tab: Some(1),
     });
+    // Blocked, or sent to a harmless stand-in of the extension's own (what
+    // uBOL does with the ad server's library, so that pages using it do not
+    // break).
+    let surrogate = format!("chrome-extension://{UBOL}/web_accessible_resources/");
     report.check(
-        "its_rules_block_an_ad_server",
-        decided == Some(NetAction::Block),
+        "its_rules_stop_an_ad_server",
+        match &decided {
+            Some(NetAction::Block) => true,
+            Some(NetAction::Redirect(to)) => to.starts_with(&surrogate),
+            None => false,
+        },
         format!("{probe} from www.example.com: {decided:?}"),
     );
     let tab = Endpoint {
@@ -609,6 +617,8 @@ fn ubol(crx: &Path, report: &mut Report) {
         ran == r#"["app"]"#,
         format!("scripts that ran on https://www.example.com/: {ran} (the ad server's and the tracker's must not)"),
     );
+    let stand_in = browser.evaluate(&tab, "typeof window.googletag");
+    println!("  the stand-in for the ad server's library on the page: googletag is {stand_in}");
     println!("  put into the tab: {:?}", browser.injected.get(&1));
     let refused = browser.calls.refused(None);
     report.check(

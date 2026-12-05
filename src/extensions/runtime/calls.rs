@@ -41,6 +41,10 @@ pub struct Extension {
     pub alarms: super::alarms::Alarms,
     /// Its network rules (`chrome.declarativeNetRequest`).
     pub net_rules: super::dnr::ExtensionRules,
+    /// `storage.session.setAccessLevel`: its content scripts may use its
+    /// session storage too (in Chrome, for as long as that storage lives:
+    /// here, this run of the browser).
+    pub session_for_content_scripts: bool,
 }
 
 /// The files where an extension's network rules it changed are kept.
@@ -103,6 +107,7 @@ impl Extension {
             storage: HashMap::new(),
             alarms: Default::default(),
             net_rules,
+            session_for_content_scripts: false,
         }
     }
 
@@ -1439,10 +1444,33 @@ impl Runtime {
         if !ext.access.has("storage") {
             return fail("The \"storage\" permission is required.");
         }
-        if area == Area::Session && matches!(caller.endpoint.place, Place::ContentScript { .. }) {
+        let from_content = matches!(caller.endpoint.place, Place::ContentScript { .. });
+        let arg = args.first().unwrap_or(&Value::Null);
+        if name == "setAccessLevel" {
+            // As in Chrome: only the extension's own pages say, and only
+            // of its session storage.
+            if from_content {
+                return fail("Access to storage is not allowed from this context.");
+            }
+            if area != Area::Session {
+                return fail(format!(
+                    "storage.{}.setAccessLevel is not supported: only session storage has access levels",
+                    area.name()
+                ));
+            }
+            ext.session_for_content_scripts =
+                match arg.get("accessLevel").and_then(Value::as_str) {
+                    Some("TRUSTED_CONTEXTS") => false,
+                    Some("TRUSTED_AND_UNTRUSTED_CONTEXTS") => true,
+                    _ => return fail(
+                        "accessLevel must be TRUSTED_CONTEXTS or TRUSTED_AND_UNTRUSTED_CONTEXTS",
+                    ),
+                };
+            return ok(Value::Null);
+        }
+        if area == Area::Session && from_content && !ext.session_for_content_scripts {
             return fail("Access to storage is not allowed from this context.");
         }
-        let arg = args.first().unwrap_or(&Value::Null);
         let changes = match name {
             "get" => {
                 return match ext.area(area).get(arg) {
@@ -1475,9 +1503,10 @@ impl Runtime {
                 "name": "storage.onChanged",
                 "args": [changes_json(&changes), area.name()],
             });
+            let session_open = ext.session_for_content_scripts;
             for part in self.router.running_of(&extension) {
                 let content = matches!(part.place, Place::ContentScript { .. });
-                if content && (area == Area::Session || !self.trusted(&part)) {
+                if content && ((area == Area::Session && !session_open) || !self.trusted(&part)) {
                     continue;
                 }
                 effects.to(&part, event.clone());
@@ -1694,6 +1723,87 @@ mod tests {
             .send
             .iter()
             .all(|(_, out)| out.get("value") != Some(&json!({"user": "a"}))));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_storage_opens_to_content_scripts_when_the_extension_says() {
+        let dir = temp("session-level");
+        let mut runtime = runtime(SKIP, &dir);
+        let background = caller(Place::Background, &format!("chrome-extension://{ID}/bg.js"));
+        let content_part = part(Place::ContentScript { tab: 3, frame: 0 });
+        runtime.part_started(part(Place::Background));
+        runtime.part_started(content_part.clone());
+        let content = caller(
+            Place::ContentScript { tab: 3, frame: 0 },
+            "https://www.youtube.com/",
+        );
+        let error = |effects: &Effects| effects.send[0].1["type"] == "error";
+        // Closed by default.
+        let effects = runtime.from_part(
+            &content,
+            &call(1, "storage.session.get", json!([null])),
+            &[],
+        );
+        assert!(error(&effects));
+        // A content script cannot open it.
+        let level = json!([{"accessLevel": "TRUSTED_AND_UNTRUSTED_CONTEXTS"}]);
+        let effects = runtime.from_part(
+            &content,
+            &call(2, "storage.session.setAccessLevel", level.clone()),
+            &[],
+        );
+        assert!(error(&effects));
+        // Only session has levels, and only the two of Chrome.
+        let effects = runtime.from_part(
+            &background,
+            &call(3, "storage.local.setAccessLevel", level.clone()),
+            &[],
+        );
+        assert!(error(&effects));
+        let effects = runtime.from_part(
+            &background,
+            &call(
+                4,
+                "storage.session.setAccessLevel",
+                json!([{"accessLevel": "ALL"}]),
+            ),
+            &[],
+        );
+        assert!(error(&effects));
+        // The background opens it: the content script reads, writes and
+        // hears of its changes.
+        let effects = runtime.from_part(
+            &background,
+            &call(5, "storage.session.setAccessLevel", level),
+            &[],
+        );
+        assert!(!error(&effects));
+        let effects = runtime.from_part(
+            &background,
+            &call(6, "storage.session.set", json!([{"k": 1}])),
+            &[],
+        );
+        assert!(effects
+            .send
+            .iter()
+            .any(|(to, out)| *to == content_part && out["name"] == "storage.onChanged"));
+        let effects =
+            runtime.from_part(&content, &call(7, "storage.session.get", json!(["k"])), &[]);
+        assert_eq!(effects.send[0].1["value"], json!({"k": 1}));
+        // And closes it again.
+        runtime.from_part(
+            &background,
+            &call(
+                8,
+                "storage.session.setAccessLevel",
+                json!([{"accessLevel": "TRUSTED_CONTEXTS"}]),
+            ),
+            &[],
+        );
+        let effects =
+            runtime.from_part(&content, &call(9, "storage.session.get", json!(["k"])), &[]);
+        assert!(error(&effects));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
