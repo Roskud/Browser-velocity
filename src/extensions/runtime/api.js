@@ -142,6 +142,7 @@
       remove: api(`storage.${area}.remove`),
       clear: api(`storage.${area}.clear`),
       getBytesInUse: api(`storage.${area}.getBytesInUse`),
+      setAccessLevel: api(`storage.${area}.setAccessLevel`),
       onChanged: changed,
     };
   }
