@@ -7935,7 +7935,16 @@ const MANY_TABS: usize = 20;
 /// How long memory is left to settle after each change before it is read.
 const MANY_SETTLE: Duration = Duration::from_secs(3);
 
-/// The engine's processes at one moment, summed.
+/// Whether the engine runs pages in processes of its own (WebView2), or in
+/// the browser's process (Servo).
+fn engine_has_own_processes() -> bool {
+    crate::webview::engine::Engine::current()
+        .capabilities()
+        .own_processes
+}
+
+/// The engine's processes at one moment, summed; for an engine in the
+/// browser's process, that process.
 #[derive(Clone, Copy, Debug, Default)]
 struct EngineSnapshot {
     working_set: u64,
@@ -7946,6 +7955,17 @@ struct EngineSnapshot {
 
 impl EngineSnapshot {
     fn of(app: &App) -> EngineSnapshot {
+        // An engine in the browser's own process (Servo) costs what that
+        // process costs: it is read there, with no processes of its own.
+        if !engine_has_own_processes() {
+            let usage = crate::performance::current_process_usage();
+            return EngineSnapshot {
+                working_set: usage.as_ref().map_or(0, |usage| usage.working_set),
+                private_bytes: usage.as_ref().map_or(0, |usage| usage.private_bytes),
+                processes: 0,
+                renderers: 0,
+            };
+        }
         let processes = app.core.engine_processes();
         EngineSnapshot {
             working_set: processes.iter().map(|p| p.usage.working_set).sum(),
@@ -8134,10 +8154,21 @@ fn step_many_tabs(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             let (loaded_ws, loaded_private) = many.loaded.above(&many.base);
             let (asleep_ws, asleep_private) = many.asleep.above(&many.base);
             let (unloaded_ws, unloaded_private) = many.unloaded.above(&many.base);
+            let measured = if engine_has_own_processes() {
+                format!(
+                    "engine processes {} -> {}, of them renderers {} -> {}",
+                    many.base.processes,
+                    many.loaded.processes,
+                    many.base.renderers,
+                    many.loaded.renderers,
+                )
+            } else {
+                "the browser's process, where the engine runs".to_string()
+            };
             let detail = format!(
                 "{MANY_TABS} background tabs opened in {:.0} ms of the window's thread ({:.1} ms each); \
                  engine memory above the start (working set / private, MB): loaded {:.0} / {:.0} \
-                 ({:.1} / {:.1} per tab; engine processes {} -> {}, of them renderers {} -> {}), \
+                 ({:.1} / {:.1} per tab; {measured}), \
                  asleep ({} of {MANY_TABS} asked to sleep; the engine suspended {}, refused {}) \
                  {:.0} / {:.0}, unloaded {:.0} / {:.0} (renderer processes {}); an unloaded tab \
                  was back with its page in {:.0} ms",
@@ -8147,10 +8178,6 @@ fn step_many_tabs(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                 loaded_private,
                 loaded_ws / tabs,
                 loaded_private / tabs,
-                many.base.processes,
-                many.loaded.processes,
-                many.base.renderers,
-                many.loaded.renderers,
                 many.slept,
                 many.answers.0,
                 many.answers.1,
@@ -8217,11 +8244,18 @@ fn step_idle(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     let own_used = own().unwrap_or(own_before).saturating_sub(own_before);
     let engine_used = engine_cpu_ms(app).saturating_sub(engine_before);
     let wall_ms = elapsed.as_millis() as u64;
+    let engine = if engine_has_own_processes() {
+        format!(
+            "the web engine {engine_used} ms ({:.1} %)",
+            engine_used as f64 * 100.0 / wall_ms as f64
+        )
+    } else {
+        "the web engine's share included (it runs in that process)".to_string()
+    };
     let detail = format!(
-        "over {:.1} s of idling the browser process used {own_used} ms of processor time ({:.1} % of one core), the web engine {engine_used} ms ({:.1} %)",
+        "over {:.1} s of idling the browser process used {own_used} ms of processor time ({:.1} % of one core), {engine}",
         elapsed.as_secs_f64(),
         own_used as f64 * 100.0 / wall_ms as f64,
-        engine_used as f64 * 100.0 / wall_ms as f64,
     );
     // A tenth of a core for an idle window is far more than the event loop
     // and the self-test's own polling can account for.

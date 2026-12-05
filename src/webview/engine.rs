@@ -36,6 +36,9 @@ pub struct Capabilities {
     /// Gives a page's view to another window as it is; otherwise a tab
     /// moved to another window has its page loaded again there.
     pub move_views: bool,
+    /// Runs pages in processes of its own; otherwise (Servo) the engine
+    /// lives in the browser's process, and what it costs is read there.
+    pub own_processes: bool,
 }
 
 impl Engine {
@@ -76,11 +79,13 @@ impl Engine {
                 suspend: true,
                 chrome_extensions: true,
                 move_views: true,
+                own_processes: true,
             },
             Engine::WebKitGtk => Capabilities {
                 suspend: false,
                 chrome_extensions: false,
                 move_views: true,
+                own_processes: true,
             },
             // Servo has no page freezing and no extensions of its own, and
             // a view of Servo's draws into the window it was made for.
@@ -88,6 +93,7 @@ impl Engine {
                 suspend: false,
                 chrome_extensions: false,
                 move_views: false,
+                own_processes: false,
             },
         }
     }
