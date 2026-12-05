@@ -1,0 +1,619 @@
+//! The runtime's host: what keeps the extensions of a browser running on an
+//! engine without extensions of its own (Servo), whatever the engine.
+//!
+//! The host holds the [`Runtime`], what it knows of the browser's tabs and
+//! windows, and which extensions run. It does the engine's side through
+//! [`PartIo`] - the engine's layer carries messages to the parts (a
+//! background, a page of the extension, the content scripts of a frame),
+//! starts and stops backgrounds and puts content scripts into frames - and
+//! gives the browser what only the browser can do ([`ForBrowser`]): open,
+//! change, reload or close a tab, show an extension's options, ask the user
+//! for a permission. The browser answers each of those with
+//! [`Host::done`] or [`Host::permission_decision`].
+//!
+//! Who sent a message is never taken from the message: the engine's layer
+//! says which part it came through ([`Host::message`]).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use serde_json::Value;
+
+use super::access::Access;
+use super::action::{Click, Shown};
+use super::calls::{self, Caller, Effects, Extension, Pending, Request, Runtime};
+use super::content_scripts::Injection;
+use super::messaging::{Endpoint, Place};
+use super::resources;
+use super::tabs::{tab_json, TabInfo, WindowsOfCaller};
+use crate::extensions::manifest::Manifest;
+use crate::extensions::store;
+
+/// What the engine's layer does for the host.
+pub trait PartIo {
+    /// Sends a bridge message to a running part.
+    fn deliver(&self, to: &Endpoint, message: &Value);
+    /// Starts the extension's background: a page of its own at `url`,
+    /// shown nowhere, that lives until [`PartIo::stop_background`].
+    fn start_background(&self, extension: &str, url: &str);
+    fn stop_background(&self, extension: &str);
+    /// Puts these extensions' content scripts into frame `frame` of tab
+    /// `tab` (0: its top frame), each at its `run_at`.
+    fn inject(&self, tab: u64, frame: u64, injections: &[(String, Injection)]);
+}
+
+/// What the browser has to do after something the host was told.
+#[derive(Debug, Default, PartialEq)]
+pub struct ForBrowser {
+    /// Each done by the browser, then answered with [`Host::done`] (or,
+    /// for [`Request::AskPermissions`], [`Host::permission_decision`]).
+    pub requests: Vec<Pending>,
+    /// Extensions whose toolbar button may look different now
+    /// ([`Host::button`]).
+    pub buttons_changed: Vec<String>,
+}
+
+/// An extension the host could not run, and why.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NotLoaded {
+    pub extension: String,
+    pub reason: String,
+}
+
+/// The host of the browser's extension runtime.
+pub struct Host {
+    runtime: Runtime,
+    io: Box<dyn PartIo>,
+    /// Where each extension's own data (storage, permissions given later,
+    /// registered scripts) is kept: `<data_root>/<id>`.
+    data_root: PathBuf,
+    /// The files each running extension was loaded from.
+    loaded: BTreeMap<String, PathBuf>,
+    /// Extensions whose background was started.
+    backgrounds: BTreeSet<String>,
+    tabs: BTreeMap<u64, TabInfo>,
+    focused_window: Option<u64>,
+}
+
+impl Host {
+    pub fn new(io: Box<dyn PartIo>, data_root: PathBuf) -> Host {
+        Host {
+            runtime: Runtime::default(),
+            io,
+            data_root,
+            loaded: BTreeMap::new(),
+            backgrounds: BTreeSet::new(),
+            tabs: BTreeMap::new(),
+            focused_window: None,
+        }
+    }
+
+    /// The runtime, to read (an extension's button, its permissions).
+    pub fn runtime(&self) -> &Runtime {
+        &self.runtime
+    }
+
+    /// Runs the enabled extensions of `wanted` (the browser's plan) and
+    /// stops the others; one whose files changed (an update) starts again.
+    /// `private_allowed`: whether the user lets it into private windows.
+    /// Returns the ones that could not be run.
+    pub fn sync(
+        &mut self,
+        wanted: &[store::Wanted],
+        private_allowed: &dyn Fn(&str) -> bool,
+    ) -> Vec<NotLoaded> {
+        let keep: BTreeMap<&str, &store::Wanted> = wanted
+            .iter()
+            .filter(|each| each.enabled)
+            .map(|each| (each.id.as_str(), each))
+            .collect();
+        let stale: Vec<String> = self
+            .loaded
+            .iter()
+            .filter(|(id, path)| keep.get(id.as_str()).map(|each| &each.path) != Some(*path))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in stale {
+            self.unload(&id);
+        }
+        let mut failed = Vec::new();
+        for (id, each) in keep {
+            if self.loaded.contains_key(id) {
+                continue;
+            }
+            if let Err(reason) = self.load(id, &each.path, private_allowed(id)) {
+                failed.push(NotLoaded {
+                    extension: id.to_string(),
+                    reason,
+                });
+            }
+        }
+        failed
+    }
+
+    fn load(&mut self, id: &str, files: &Path, private_allowed: bool) -> Result<(), String> {
+        if !crate::extensions::id::is_valid_id(id) {
+            return Err("not an extension id".into());
+        }
+        let bytes = std::fs::read(files.join("manifest.json"))
+            .map_err(|error| format!("its manifest could not be read: {error}"))?;
+        let manifest = Manifest::parse(&bytes).map_err(|error| error.to_string())?;
+        let background = resources::background_path(manifest.document());
+        let access = Access::of(&manifest, None, private_allowed);
+        self.runtime.add(Extension::new(
+            id.to_string(),
+            files.to_path_buf(),
+            self.data_root.join(id),
+            manifest,
+            access,
+        ));
+        self.loaded.insert(id.to_string(), files.to_path_buf());
+        if let Some(path) = background {
+            self.backgrounds.insert(id.to_string());
+            self.io
+                .start_background(id, &format!("chrome-extension://{id}/{path}"));
+        }
+        Ok(())
+    }
+
+    fn unload(&mut self, id: &str) {
+        if self.backgrounds.remove(id) {
+            self.io.stop_background(id);
+        }
+        let effects = self.runtime.remove(id);
+        self.loaded.remove(id);
+        self.send(effects);
+    }
+
+    /// The extensions running, by id.
+    pub fn running(&self) -> impl Iterator<Item = &str> {
+        self.loaded.keys().map(String::as_str)
+    }
+
+    /// What the browser shows for an extension's button in tab `tab` (None:
+    /// it has none, or it is not running).
+    pub fn button(&self, extension: &str, tab: Option<u64>) -> Option<Shown> {
+        let ext = self.runtime.extensions.get(extension)?;
+        Some(ext.action.as_ref()?.shown(tab))
+    }
+
+    /// The browser's tabs as they are now (all of them, private ones
+    /// included: the runtime hides those from extensions not allowed in
+    /// private windows). A tab missing from the list closed.
+    pub fn set_tabs(&mut self, tabs: Vec<TabInfo>) {
+        let now: BTreeSet<u64> = tabs.iter().map(|tab| tab.id).collect();
+        let closed: Vec<u64> = self
+            .tabs
+            .keys()
+            .filter(|id| !now.contains(id))
+            .copied()
+            .collect();
+        self.tabs = tabs.into_iter().map(|tab| (tab.id, tab)).collect();
+        for tab in closed {
+            let effects = self.runtime.tab_closed(tab);
+            self.send(effects);
+        }
+    }
+
+    /// The window the user is in now.
+    pub fn window_focused(&mut self, window: Option<u64>) {
+        self.focused_window = window;
+    }
+
+    /// A frame of tab `tab` (0: its top frame) starts showing the document
+    /// at `address`: a new page in the top frame ends what was given for
+    /// the tab's last one (`activeTab`, the button's values for it); the
+    /// content scripts for it are put in.
+    pub fn document_started(&mut self, tab: u64, frame: u64, address: &str) -> ForBrowser {
+        let mut out = ForBrowser::default();
+        if frame == 0 {
+            self.runtime.tab_navigated(tab);
+            out.buttons_changed = self.runtime.extensions.keys().cloned().collect();
+            if let Some(info) = self.tabs.get_mut(&tab) {
+                info.url = address.to_string();
+            }
+        }
+        let private = self.tabs.get(&tab).is_some_and(|info| info.private);
+        let injections = self.runtime.injections(tab, address, frame == 0, private);
+        if !injections.is_empty() {
+            self.io.inject(tab, frame, &injections);
+        }
+        out
+    }
+
+    /// A part has the API and listens (its page loaded the bridge).
+    pub fn part_started(&mut self, endpoint: Endpoint) {
+        if self.loaded.contains_key(&endpoint.extension) {
+            self.runtime.part_started(endpoint);
+        }
+    }
+
+    /// The engine's layer vouches that this content script's channel is
+    /// its own (see [`Runtime::part_sealed`]).
+    pub fn part_sealed(&mut self, endpoint: &Endpoint) {
+        self.runtime.part_sealed(endpoint);
+    }
+
+    /// A part's page or frame went away.
+    pub fn part_stopped(&mut self, endpoint: &Endpoint) {
+        let effects = self.runtime.part_stopped(endpoint);
+        self.send(effects);
+    }
+
+    /// A bridge message from a running part, through its own channel;
+    /// `url`: the address of the page or frame it came from, as the engine
+    /// has it.
+    pub fn message(&mut self, from: &Endpoint, url: &str, message: &Value) -> ForBrowser {
+        if !self.runtime.is_running(from) {
+            return ForBrowser::default();
+        }
+        let caller = Caller {
+            endpoint: from.clone(),
+            url: url.to_string(),
+            windows: self.windows_of(from),
+        };
+        let before = self.button_state(&from.extension);
+        let tabs: Vec<TabInfo> = self.tabs.values().cloned().collect();
+        let effects = self.runtime.from_part(&caller, message, &tabs);
+        let mut out = self.send(effects);
+        if self.button_state(&from.extension) != before {
+            out.buttons_changed.push(from.extension.clone());
+        }
+        out
+    }
+
+    fn button_state(&self, extension: &str) -> Option<super::action::ActionState> {
+        self.runtime.extensions.get(extension)?.action.clone()
+    }
+
+    /// The windows `currentWindow` and `lastFocusedWindow` name for a
+    /// part: a content script's is its tab's; the others have none of
+    /// their own and get the one the user is in.
+    fn windows_of(&self, part: &Endpoint) -> WindowsOfCaller {
+        let current = match part.place {
+            Place::ContentScript { tab, .. } => self.tabs.get(&tab).map(|info| info.window_id),
+            Place::Background | Place::Page(_) => self.focused_window,
+        };
+        WindowsOfCaller {
+            current,
+            last_focused: self.focused_window,
+        }
+    }
+
+    /// The user clicked an extension's button in tab `tab`: what the
+    /// browser shows (its popup, a page of the extension) - or nothing,
+    /// when the extension is told instead.
+    pub fn button_clicked(&mut self, extension: &str, tab: u64) -> Click {
+        let Some(info) = self.tabs.get(&tab).cloned() else {
+            return Click::Nothing;
+        };
+        let (click, effects) = self.runtime.button_clicked(extension, &info);
+        self.send(effects);
+        click
+    }
+
+    /// The browser did `pending` (not a permission request): `Ok(Some(tab))`
+    /// with the tab it made or changed (a tab opened or updated: the
+    /// extension gets it as `tabs.Tab`, with its address if it may see it),
+    /// `Ok(None)` when there is nothing to give back, `Err` with why it
+    /// could not be done. Call [`Host::set_tabs`] first, so the tab is known.
+    pub fn done(&mut self, pending: &Pending, result: Result<Option<u64>, String>) {
+        let value = match result {
+            Err(error) => Err(error),
+            Ok(None) => Ok(None),
+            Ok(Some(tab)) => match (
+                self.tabs.get(&tab),
+                self.runtime.extensions.get(&pending.to.extension),
+            ) {
+                (Some(info), Some(ext)) => Ok(Some(tab_json(
+                    info,
+                    ext.access.may_see_url(&info.url, Some(tab)),
+                ))),
+                _ => Ok(None),
+            },
+        };
+        let value = match (&pending.request, value) {
+            // What these give back in Chrome: nothing.
+            (Request::RemoveTabs(_) | Request::ReloadTab { .. }, Ok(_)) => Ok(None),
+            (_, value) => value,
+        };
+        if self.runtime.is_running(&pending.to) {
+            self.io
+                .deliver(&pending.to, &calls::answer(pending.id, value));
+        }
+    }
+
+    /// The user answered a [`Request::AskPermissions`].
+    pub fn permission_decision(&mut self, pending: &Pending, allowed: bool) -> ForBrowser {
+        let effects = self.runtime.permission_decision(pending, allowed);
+        let mut out = self.send(effects);
+        out.buttons_changed.push(pending.to.extension.clone());
+        out
+    }
+
+    /// Carries out `effects`: the messages go to their parts (those still
+    /// running), the rest is the browser's.
+    fn send(&mut self, effects: Effects) -> ForBrowser {
+        for (to, message) in &effects.send {
+            if self.runtime.is_running(to) {
+                self.io.deliver(to, message);
+            }
+        }
+        ForBrowser {
+            requests: effects.requests,
+            buttons_changed: Vec::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    const ID: &str = "abcdefghijklmnopabcdefghijklmnop";
+
+    /// What the host asked of the engine, in order.
+    #[derive(Default)]
+    struct Log(RefCell<Vec<String>>);
+
+    struct Io(Rc<Log>);
+
+    impl PartIo for Io {
+        fn deliver(&self, to: &Endpoint, message: &Value) {
+            self.0
+                 .0
+                .borrow_mut()
+                .push(format!("deliver {:?} {message}", to.place));
+        }
+        fn start_background(&self, extension: &str, url: &str) {
+            self.0
+                 .0
+                .borrow_mut()
+                .push(format!("start {extension} {url}"));
+        }
+        fn stop_background(&self, extension: &str) {
+            self.0 .0.borrow_mut().push(format!("stop {extension}"));
+        }
+        fn inject(&self, tab: u64, frame: u64, injections: &[(String, Injection)]) {
+            let js: Vec<&str> = injections
+                .iter()
+                .flat_map(|(_, each)| each.js.iter().map(String::as_str))
+                .collect();
+            self.0
+                 .0
+                .borrow_mut()
+                .push(format!("inject {tab}/{frame} {js:?}"));
+        }
+    }
+
+    fn extension(dir: &Path, manifest: Value) -> store::Wanted {
+        let files = dir.join("files");
+        std::fs::create_dir_all(&files).unwrap();
+        std::fs::write(files.join("manifest.json"), manifest.to_string()).unwrap();
+        store::Wanted {
+            id: ID.into(),
+            directory: "1.0_0".into(),
+            path: files,
+            enabled: true,
+            options_page: None,
+            popup_page: None,
+        }
+    }
+
+    fn manifest() -> Value {
+        json!({
+            "manifest_version": 3,
+            "name": "Test",
+            "version": "1.0",
+            "permissions": ["storage", "tabs"],
+            "host_permissions": ["https://example.com/*"],
+            "background": {"service_worker": "worker.js"},
+            "action": {"default_title": "Test"},
+            "content_scripts": [{"matches": ["https://example.com/*"], "js": ["content.js"]}]
+        })
+    }
+
+    fn host(dir: &Path) -> (Host, Rc<Log>) {
+        let log = Rc::new(Log::default());
+        (Host::new(Box::new(Io(log.clone())), dir.join("data")), log)
+    }
+
+    fn tab(id: u64, url: &str) -> TabInfo {
+        TabInfo {
+            id,
+            window_id: 1,
+            url: url.into(),
+            active: true,
+            ..TabInfo::default()
+        }
+    }
+
+    fn background() -> Endpoint {
+        Endpoint {
+            extension: ID.into(),
+            place: Place::Background,
+        }
+    }
+
+    fn taken(log: &Log) -> Vec<String> {
+        std::mem::take(&mut *log.0.borrow_mut())
+    }
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("velocity-host-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn an_enabled_extension_runs_with_its_background_and_stops_when_disabled() {
+        let dir = temp("sync");
+        let mut wanted = extension(&dir, manifest());
+        let (mut host, log) = host(&dir);
+        assert_eq!(host.sync(&[wanted.clone()], &|_| false), vec![]);
+        assert_eq!(
+            taken(&log),
+            vec![format!(
+                "start {ID} chrome-extension://{ID}/_velocity/background.html"
+            )]
+        );
+        assert_eq!(host.running().collect::<Vec<_>>(), vec![ID]);
+        // Synced again unchanged: nothing restarts.
+        host.sync(&[wanted.clone()], &|_| false);
+        assert_eq!(taken(&log), Vec::<String>::new());
+        wanted.enabled = false;
+        host.sync(&[wanted], &|_| false);
+        assert_eq!(taken(&log), vec![format!("stop {ID}")]);
+        assert_eq!(host.running().count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_extension_with_a_bad_manifest_is_reported_not_run() {
+        let dir = temp("bad");
+        let mut wanted = extension(&dir, manifest());
+        std::fs::write(wanted.path.join("manifest.json"), "{").unwrap();
+        let (mut host, log) = host(&dir);
+        let failed = host.sync(&[wanted.clone()], &|_| false);
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].extension, ID);
+        assert!(taken(&log).is_empty());
+        wanted.id = "../../elsewhere".into();
+        let failed = host.sync(&[wanted], &|_| false);
+        assert_eq!(failed[0].reason, "not an extension id");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn content_scripts_go_into_the_pages_they_are_for() {
+        let dir = temp("inject");
+        let wanted = extension(&dir, manifest());
+        let (mut host, log) = host(&dir);
+        host.sync(&[wanted], &|_| false);
+        host.set_tabs(vec![tab(7, "about:blank"), tab(8, "about:blank")]);
+        taken(&log);
+        host.document_started(7, 0, "https://example.com/page");
+        host.document_started(8, 0, "https://other.example/page");
+        assert_eq!(taken(&log), vec!["inject 7/0 [\"content.js\"]".to_string()]);
+        // Not in a private tab: the user did not allow it there.
+        let mut private = tab(9, "about:blank");
+        private.private = true;
+        host.set_tabs(vec![tab(7, "https://example.com/page"), private]);
+        host.document_started(9, 0, "https://example.com/page");
+        assert!(taken(&log).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_call_is_answered_to_the_part_that_made_it() {
+        let dir = temp("call");
+        let wanted = extension(&dir, manifest());
+        let (mut host, log) = host(&dir);
+        host.sync(&[wanted], &|_| false);
+        host.set_tabs(vec![tab(7, "https://example.com/page")]);
+        host.window_focused(Some(1));
+        taken(&log);
+        // Not started yet: not heard.
+        let out = host.message(
+            &background(),
+            "",
+            &json!({"type": "call", "id": 1, "method": "tabs.query", "args": [{}]}),
+        );
+        assert_eq!(out, ForBrowser::default());
+        assert!(taken(&log).is_empty());
+        host.part_started(background());
+        host.message(
+            &background(),
+            &format!("chrome-extension://{ID}/_velocity/background.html"),
+            &json!({"type": "call", "id": 2, "method": "tabs.query", "args": [{"currentWindow": true}]}),
+        );
+        let sent = taken(&log);
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].starts_with("deliver Background "), "{sent:?}");
+        assert!(sent[0].contains("\"id\":2"), "{sent:?}");
+        assert!(sent[0].contains("https://example.com/page"), "{sent:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_tab_the_browser_opened_is_given_back_as_a_tab() {
+        let dir = temp("create");
+        let wanted = extension(&dir, manifest());
+        let (mut host, log) = host(&dir);
+        host.sync(&[wanted], &|_| false);
+        host.part_started(background());
+        taken(&log);
+        let out = host.message(
+            &background(),
+            "",
+            &json!({"type": "call", "id": 3, "method": "tabs.create", "args": [{"url": "https://example.com/new"}]}),
+        );
+        assert_eq!(out.requests.len(), 1);
+        assert!(matches!(out.requests[0].request, Request::CreateTab(_)));
+        host.set_tabs(vec![tab(11, "https://example.com/new")]);
+        host.done(&out.requests[0], Ok(Some(11)));
+        let sent = taken(&log);
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].contains("\"id\":3"), "{sent:?}");
+        assert!(sent[0].contains("\"id\":11"), "{sent:?}");
+        // Refused by the browser: the call fails with its words.
+        host.done(&out.requests[0], Err("No window.".into()));
+        assert!(taken(&log)[0].contains("No window."));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_button_change_is_reported_and_a_click_reaches_the_background() {
+        let dir = temp("button");
+        let wanted = extension(&dir, manifest());
+        let (mut host, log) = host(&dir);
+        host.sync(&[wanted], &|_| false);
+        host.set_tabs(vec![tab(7, "https://example.com/page")]);
+        host.part_started(background());
+        taken(&log);
+        let out = host.message(
+            &background(),
+            "",
+            &json!({"type": "call", "id": 4, "method": "action.setBadgeText", "args": [{"text": "5"}]}),
+        );
+        assert_eq!(out.buttons_changed, vec![ID.to_string()]);
+        assert_eq!(host.button(ID, Some(7)).unwrap().badge_text, "5");
+        taken(&log);
+        assert_eq!(host.button_clicked(ID, 7), Click::Clicked);
+        let sent = taken(&log);
+        assert!(sent[0].contains("action.onClicked"), "{sent:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_closed_tab_ends_its_content_scripts_ports() {
+        let dir = temp("closed");
+        let wanted = extension(&dir, manifest());
+        let (mut host, log) = host(&dir);
+        host.sync(&[wanted], &|_| false);
+        host.set_tabs(vec![tab(7, "https://example.com/page")]);
+        let content = Endpoint {
+            extension: ID.into(),
+            place: Place::ContentScript { tab: 7, frame: 0 },
+        };
+        host.part_started(background());
+        host.part_started(content.clone());
+        host.message(
+            &content,
+            "https://example.com/page",
+            &json!({"type": "call", "id": 1, "method": "runtime.connect", "args": [null, "chan"]}),
+        );
+        taken(&log);
+        host.set_tabs(Vec::new());
+        let sent = taken(&log);
+        assert!(
+            sent.iter()
+                .any(|line| line.starts_with("deliver Background") && line.contains("port.closed")),
+            "{sent:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

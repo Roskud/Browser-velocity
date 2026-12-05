@@ -22,6 +22,38 @@ WebView2 запускает расширения Chrome сам (`src/extensions/
 | `resources` | что отдавать по `chrome-extension://<id>/<путь>` (для обработчика схемы, `ProtocolHandler` агента A): своим страницам — любые файлы расширения, веб-страницам и другим расширениям — только из `web_accessible_resources` (V2 — список, V3 — `matches`/`extension_ids`) с `Access-Control-Allow-Origin: *`; путь не выходит из папки (в том числе по ссылкам), `_metadata` не отдаётся; тип по расширению файла; CSP страниц: V3 — только свои скрипты и WebAssembly, расширение с более слабой политикой не обслуживается (как Chrome отказывается его загружать); V2 — политика из манифеста; страница фона `_velocity/background.html` |
 | `access` | права расширения: API из `permissions`, сайты из оставленных пользователем host-шаблонов, `activeTab`, видимость адреса вкладки, приватные окна; `chrome.permissions` — запрос только того, что названо в манифесте (`optional_*`), выдача, отзыв (обязательные не отзываются), проверка покрытия шаблонов |
 | `scripting` | `registerContentScripts`, `getRegisteredContentScripts`, `updateContentScripts`, `unregisterContentScripts`: проверка id, шаблонов и файлов (всё или ничего), сохранение между запусками (`persistAcrossSessions`) |
+| `host` | «хозяин» runtime, не зависящий от движка: держит `Runtime`, вкладки и окна браузера, запускает включённые расширения из плана браузера (`sync`: фон стартует, выключенное или удалённое останавливается, обновлённое перезапускается; расширение с плохим манифестом не запускается, а возвращается с причиной), ставит content scripts в кадр при начале документа (`document_started`), принимает сообщения частей (`message`: кто прислал — со слов слоя движка, не из сообщения; часть, которая не стартовала, не слышна), доставляет ответы и события, отдаёт браузеру то, что делает только он (`ForBrowser`: запросы и какие кнопки изменились), ответ браузера — `done` (созданная или изменённая вкладка уходит расширению как `tabs.Tab`) или `permission_decision`; клик по кнопке — `button_clicked` |
+
+## Хозяин runtime и слой движка (`runtime/host.rs`)
+
+Граница с агентом A (issue #16): движок — `PartIo`, всё остальное —
+`Host`.
+
+```rust
+pub trait PartIo {
+    fn deliver(&self, to: &Endpoint, message: &Value);          // в часть, через её мост
+    fn start_background(&self, extension: &str, url: &str);     // скрытый вид фона
+    fn stop_background(&self, extension: &str);
+    fn inject(&self, tab: u64, frame: u64, injections: &[(String, Injection)]); // по run_at
+}
+
+let mut host = Host::new(Box::new(io), profile_dir.join("extension-data"));
+host.sync(&plan.wanted, &|id| private_allowed(id));      // при каждом плане браузера
+host.set_tabs(all_tabs); host.window_focused(Some(window)); // при изменениях вкладок и окон
+host.document_started(tab, 0, &url);                      // документ вкладки начался
+host.part_started(endpoint); host.part_stopped(&endpoint); // мост части ожил / исчез
+let out = host.message(&endpoint, &url, &json);           // сообщение моста
+for pending in out.requests { /* окно делает */ host.done(&pending, Ok(Some(tab_id))); }
+// AskPermissions → вопрос пользователю → host.permission_decision(&pending, allowed)
+// out.buttons_changed → перерисовать кнопки: host.button(id, Some(tab))
+// клик по кнопке: host.button_clicked(id, tab) → Click::Popup(path) | Clicked | Nothing
+```
+
+Проверено: 7 юнит-тестов `host` (запуск и остановка по плану, плохой
+манифест и id, content scripts только на своих страницах и не в приватных
+вкладках без разрешения, ответ вызвавшей части, вкладка из `tabs.create`,
+кнопка и `onClicked`, закрытие портов со вкладкой). В Servo — когда агент A
+подключит `PartIo`.
 
 ## Что Servo 0.8.0 даёт для расширений (по исходникам)
 

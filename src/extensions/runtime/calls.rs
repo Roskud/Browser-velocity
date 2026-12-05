@@ -202,6 +202,26 @@ impl Runtime {
         self.extensions.insert(extension.id.clone(), extension);
     }
 
+    /// Takes an extension away (disabled, removed, or to be loaded again
+    /// with new files): each of its running parts is stopped, and the
+    /// ports other parts had with them close.
+    pub fn remove(&mut self, extension: &str) -> Effects {
+        let mut effects = Effects::default();
+        for part in self.router.running_of(extension) {
+            let stopped = self.part_stopped(&part);
+            effects.send.extend(stopped.send);
+        }
+        self.extensions.remove(extension);
+        // Messages to its parts have nowhere to go now.
+        effects.send.retain(|(to, _)| to.extension != extension);
+        effects
+    }
+
+    /// Is this part running (started and not stopped)?
+    pub fn is_running(&self, endpoint: &Endpoint) -> bool {
+        self.router.is_running(endpoint)
+    }
+
     /// A part started: its page or frame has the API and listens.
     pub fn part_started(&mut self, endpoint: Endpoint) {
         self.router.started(endpoint);

@@ -12,6 +12,7 @@ pub mod access;
 pub mod action;
 pub mod calls;
 pub mod content_scripts;
+pub mod host;
 pub mod i18n;
 pub mod messaging;
 pub mod patterns;
