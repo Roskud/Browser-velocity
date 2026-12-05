@@ -2107,8 +2107,8 @@ fn step_prepared_view(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
 /// browser's entries; an engine command ("refresh") and a browser entry
 /// ("open link in new tab") both do what they say.
 fn step_page_menu(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
-    if !cfg!(windows) {
-        return Poll::Skip("the page context menu is wired for WebView2 only".into());
+    if development_shell() {
+        return Poll::Skip("the page context menu is not wired for the development shell".into());
     }
     let url = test.server.url("/menu-page");
     let link = test.server.url("/page2");
@@ -2340,9 +2340,10 @@ fn step_page_menu(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
 /// A window a page opens by itself is not opened: the user is told and
 /// offered it. A window opened by the user's click becomes a tab.
 fn step_popups(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
-    if !cfg!(windows) {
+    if development_shell() {
         return Poll::Skip(
-            "whether a user gesture is behind a new window is reported by WebView2 only".into(),
+            "the development shell does not report whether a user gesture is behind a new window"
+                .into(),
         );
     }
     let url = test.server.url("/popup-page");

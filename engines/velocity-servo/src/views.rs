@@ -55,7 +55,8 @@ pub struct ViewCore {
     pub secret: String,
     /// What Servo last said of the view's history.
     history: Cell<(bool, bool)>,
-    /// When the user last clicked or typed in the view.
+    /// When the user last clicked or typed in the view's document, until
+    /// a window it opens uses that up or another document is loaded.
     pub last_input: Cell<Option<std::time::Instant>>,
     /// The load in progress failed: Servo shows the browser's failure page
     /// (`neterror`), and the load is not to be reported as a success.
@@ -195,11 +196,20 @@ impl ViewCore {
     }
 
     /// A click of `button` at a point of the page, in CSS pixels.
+    /// The browser takes the view to another document: the user's click or
+    /// key in this one lets the next one open no window. (Servo says that a
+    /// load started only after the new document's scripts may have run.)
+    fn leave_document(&self) {
+        self.last_input.set(None);
+    }
+
     fn click(&self, x: f64, y: f64, button: MouseButton) -> bool {
         let Some(webview) = self.webview() else {
             return false;
         };
         let point = WebViewPoint::Page(euclid::Point2D::new(x as f32, y as f32));
+        // As the user's click.
+        self.last_input.set(Some(std::time::Instant::now()));
         for action in [MouseButtonAction::Down, MouseButtonAction::Up] {
             webview.notify_input_event(InputEvent::MouseButton(MouseButtonEvent::new(
                 action, button, point,
@@ -558,6 +568,8 @@ impl WebViewDelegate for ViewCore {
         match status {
             LoadStatus::Started => {
                 self.failed.set(false);
+                // The user's click is the document's they clicked in.
+                self.last_input.set(None);
                 *shared.current_url.borrow_mut() = url.clone();
                 self.sink.send(ViewEvent::LoadStarted { url });
             }
@@ -688,11 +700,12 @@ impl WebViewDelegate for ViewCore {
         };
         // A window opened within a moment of the user's click or key is
         // theirs; one opened by a page on its own is a popup the browser
-        // may block.
+        // may block. As a page's user activation, the click or key is used
+        // up by the window it opens.
         let user_gesture = self
             .last_input
-            .get()
-            .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(1500));
+            .take()
+            .is_some_and(|at| at.elapsed() < USER_ACTIVATION);
         let catcher = Rc::new(NewWindowCatcher {
             sink: self.sink.clone(),
             user_gesture,
@@ -758,6 +771,10 @@ impl WebViewDelegate for ViewCore {
         }
     }
 }
+
+/// How long the user's click or key lets a page open a window, as the
+/// transient activation of other browsers lasts.
+const USER_ACTIVATION: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The browser's interface in a Servo view.
 pub struct ServoUi(pub Rc<ViewCore>);
@@ -929,6 +946,7 @@ impl ContentBackend for ServoContent {
                 return;
             }
         }
+        self.0.leave_document();
         self.0.load_url(url);
     }
 
@@ -937,6 +955,7 @@ impl ContentBackend for ServoContent {
     }
 
     fn reload(&self, _bypass_cache: bool) {
+        self.0.leave_document();
         if let Some(webview) = self.0.webview() {
             webview.reload();
         }
@@ -947,12 +966,14 @@ impl ContentBackend for ServoContent {
     }
 
     fn go_back(&self) {
+        self.0.leave_document();
         if let Some(webview) = self.0.webview() {
             webview.go_back(1);
         }
     }
 
     fn go_forward(&self) {
+        self.0.leave_document();
         if let Some(webview) = self.0.webview() {
             webview.go_forward(1);
         }
