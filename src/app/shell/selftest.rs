@@ -1041,14 +1041,30 @@ async function call(Connection) {
   }
   return { state, candidates };
 }
-(async () => {
-  const page = await call(window.RTCPeerConnection);
+// A fresh frame's window: an engine may give it only once the frame's
+// first document is there.
+async function frameWindow() {
   const frame = document.createElement("iframe");
   document.body.appendChild(frame);
-  const fromFrame = await call(frame.contentWindow.RTCPeerConnection);
-  // An engine built without WebRTC has no RTCPeerConnection at all.
-  const available = typeof window.RTCPeerConnection === "function" || typeof frame.contentWindow.RTCPeerConnection === "function";
-  window.__webrtc = { available, state: page.state, candidates: page.candidates, frame: fromFrame };
+  for (let waited = 0; !frame.contentWindow && waited < 5000; waited += 50) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  return frame.contentWindow;
+}
+(async () => {
+  try {
+    const page = await call(window.RTCPeerConnection);
+    const inFrame = await frameWindow();
+    const fromFrame = inFrame
+      ? await call(inFrame.RTCPeerConnection)
+      : { state: "error: the frame has no window", candidates: [] };
+    // An engine built without WebRTC has no RTCPeerConnection at all.
+    const available = typeof window.RTCPeerConnection === "function"
+      || (inFrame ? typeof inFrame.RTCPeerConnection === "function" : null);
+    window.__webrtc = { available, state: page.state, candidates: page.candidates, frame: fromFrame };
+  } catch (error) {
+    window.__webrtc = { error: String(error) };
+  }
   document.title = "Velocity WebRTC done";
 })();
 </script></body></html>"#;
@@ -9716,7 +9732,8 @@ struct WebRtcCheck {
     /// and the packets that reached the stand-in.
     control: Option<(Vec<String>, usize)>,
     answer: Arc<std::sync::Mutex<Option<String>>>,
-    asked: bool,
+    /// When the page was last asked for the call's result.
+    asked: Option<Instant>,
 }
 
 impl WebRtcCheck {
@@ -9801,7 +9818,7 @@ fn step_webrtc_through_proxy(test: &mut SelfTest, app: &mut App, first: bool) ->
             control_tab: Some(control_tab),
             control: None,
             answer: Arc::new(std::sync::Mutex::new(None)),
-            asked: false,
+            asked: None,
         });
         return Poll::Pending;
     }
@@ -9812,17 +9829,32 @@ fn step_webrtc_through_proxy(test: &mut SelfTest, app: &mut App, first: bool) ->
         0 => check.control_tab.unwrap_or(fixture.tab),
         _ => fixture.tab,
     };
-    let done = win
+    let seen = win
         .strip
         .get(tab)
-        .is_some_and(|tab| !tab.loading && tab.title == "Velocity WebRTC done");
+        .map(|tab| (tab.loading, tab.title.clone()));
+    // What a timeout reports.
+    test.progress = Some(format!(
+        "phase {}; the tab of the call: {seen:?}; its result asked for {}",
+        check.phase,
+        match check.asked {
+            Some(at) => format!("{} ms ago", at.elapsed().as_millis()),
+            None => "not yet".into(),
+        }
+    ));
+    let done = seen.is_some_and(|(loading, title)| !loading && title == "Velocity WebRTC done");
     if !done {
         return Poll::Pending;
     }
     // The call has finished gathering: what did the page see?
     let answer = check.answer.lock().ok().and_then(|mut slot| slot.take());
     let Some(answer) = answer else {
-        if !check.asked {
+        // Asked again when no answer came: an evaluation the engine
+        // dropped (the document was still settling) is not waited for.
+        if check
+            .asked
+            .is_none_or(|at| at.elapsed() >= Duration::from_secs(3))
+        {
             let Some(view) = win.view(tab) else {
                 return Poll::Fail("the tab of the call has no view".into());
             };
@@ -9832,11 +9864,11 @@ fn step_webrtc_through_proxy(test: &mut SelfTest, app: &mut App, first: bool) ->
                     *slot = Some(answer);
                 }
             });
-            check.asked = true;
+            check.asked = Some(Instant::now());
         }
         return Poll::Pending;
     };
-    check.asked = false;
+    check.asked = None;
     // The engine answers with a JSON string holding the JSON of the result.
     let result = serde_json::from_str::<String>(&answer)
         .ok()
@@ -9844,6 +9876,11 @@ fn step_webrtc_through_proxy(test: &mut SelfTest, app: &mut App, first: bool) ->
     let Some(result) = result else {
         return Poll::Fail(format!("the call's result could not be read: {answer:?}"));
     };
+    if let Some(error) = result["error"].as_str() {
+        return Poll::Fail(format!(
+            "the page's call failed before it finished: {error}"
+        ));
+    }
     let listed = |value: &Value| -> Vec<String> {
         value
             .as_array()
