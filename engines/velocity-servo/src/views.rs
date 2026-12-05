@@ -53,6 +53,8 @@ pub struct ViewCore {
     pub secret: String,
     /// What Servo last said of the view's history.
     history: Cell<(bool, bool)>,
+    /// When the user last clicked or typed in the view.
+    pub last_input: Cell<Option<std::time::Instant>>,
     /// The load in progress failed: Servo shows the browser's failure page
     /// (`neterror`), and the load is not to be reported as a success.
     failed: Cell<bool>,
@@ -79,6 +81,7 @@ impl ViewCore {
             secret,
             history: Cell::new((false, false)),
             failed: Cell::new(false),
+            last_input: Cell::new(None),
             menus: RefCell::new(HashMap::new()),
             next_request: Cell::new(0),
             engine,
@@ -527,6 +530,45 @@ impl WebViewDelegate for ViewCore {
         // The browser's own documents are answered here; the rest goes on
         // to the network.
         let _ = crate::protocols::serve(load);
+    }
+
+    fn request_create_new(&self, _parent: WebView, request: servo::CreateNewWebViewRequest) {
+        // A page never gets a window of the engine's: what it opens becomes
+        // a tab, as with WebView2. The address is known only once the new
+        // WebView loads it, so a hidden one catches it.
+        if !matches!(self.kind, Kind::Content { .. }) {
+            return;
+        }
+        let Some(engine) = self.engine.upgrade() else {
+            return;
+        };
+        // A window opened within a moment of the user's click or key is
+        // theirs; one opened by a page on its own is a popup the browser
+        // may block.
+        let user_gesture = self
+            .last_input
+            .get()
+            .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(1500));
+        let catcher = Rc::new(NewWindowCatcher {
+            sink: self.sink.clone(),
+            user_gesture,
+            webview: RefCell::new(None),
+            done: Cell::new(false),
+            engine: self.engine.clone(),
+        });
+        let picture: Rc<dyn servo::RenderingContext> = Rc::new(
+            self.surface
+                .context
+                .offscreen_context(dpi::PhysicalSize::new(1, 1)),
+        );
+        let webview = request.builder(picture).delegate(catcher.clone()).build();
+        webview.hide();
+        webview.set_focused(false);
+        *catcher.webview.borrow_mut() = Some(webview);
+        engine
+            .catchers
+            .borrow_mut()
+            .push((std::time::Instant::now(), catcher));
     }
 
     fn request_navigation(&self, _webview: WebView, request: NavigationRequest) {
@@ -1066,6 +1108,59 @@ fn favicon_data_url(icon: &servo::Image) -> Option<String> {
         "data:image/png;base64,{}",
         base64::engine::general_purpose::STANDARD.encode(png.into_inner())
     ))
+}
+
+/// A window a page opened (`window.open`, a link to `_blank`), hidden,
+/// until the address it loads is known: that becomes a tab of the browser
+/// (`ViewEvent::NewWindow`), and the window is closed.
+pub struct NewWindowCatcher {
+    sink: ViewSink,
+    user_gesture: bool,
+    webview: RefCell<Option<WebView>>,
+    done: Cell<bool>,
+    engine: Weak<EngineState>,
+}
+
+impl NewWindowCatcher {
+    pub fn is_done(&self) -> bool {
+        self.done.get()
+    }
+
+    /// Lets the window go (on Servo's next turn).
+    pub fn close(&self) {
+        self.done.set(true);
+        if let (Some(webview), Some(engine)) =
+            (self.webview.borrow_mut().take(), self.engine.upgrade())
+        {
+            engine.finish(webview);
+        }
+    }
+}
+
+impl WebViewDelegate for NewWindowCatcher {
+    fn load_web_resource(&self, _webview: WebView, load: servo::WebResourceLoad) {
+        let request = load.request();
+        if !request.is_for_main_frame || self.done.get() {
+            return;
+        }
+        let url = request.url.as_str().to_string();
+        let address = request.url.clone().into_url();
+        // Nothing is loaded here: the browser opens the address in a tab.
+        let answer = load.intercept(
+            servo::WebResourceResponse::new(address).status_code(http::StatusCode::NO_CONTENT),
+        );
+        answer.finish();
+        self.sink.send(ViewEvent::NewWindow {
+            url,
+            user_gesture: self.user_gesture,
+        });
+        self.close();
+    }
+
+    fn request_navigation(&self, _webview: WebView, request: NavigationRequest) {
+        // Its own first page decides nothing: what it loads is caught above.
+        request.allow();
+    }
 }
 
 /// A view the browser lets go of: its WebView is closed (it holds the

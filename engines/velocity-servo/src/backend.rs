@@ -67,6 +67,12 @@ pub struct EngineState {
     input: RefCell<HashMap<WindowId, WindowInput>>,
     /// The gateway Servo's network was set to, when it was made.
     gateway_port: RefCell<Option<Option<u16>>>,
+    /// WebViews done with, closed on Servo's next turn (not from inside
+    /// one of their own callbacks).
+    finished: RefCell<Vec<servo::WebView>>,
+    /// The views a page asked to open, until their address is known
+    /// (`views::NewWindowCatcher`).
+    pub(crate) catchers: RefCell<Vec<(std::time::Instant, Rc<crate::views::NewWindowCatcher>)>>,
 }
 
 /// Wakes the browser's event loop for Servo's turn.
@@ -203,6 +209,22 @@ impl EngineState {
     /// The same, without waiting (the browser is closing).
     pub fn clear_data_now(&self, kinds: DataKinds) {
         self.clear_data(kinds, Box::new(|_| {}));
+    }
+
+    /// Closes a WebView on Servo's next turn.
+    pub fn finish(&self, webview: servo::WebView) {
+        self.finished.borrow_mut().push(webview);
+        if let Some(wake) = self.wake.borrow().as_ref() {
+            wake();
+        }
+    }
+
+    /// Notes that the user just used the view of `layer` (a click, a key):
+    /// a window its page opens right after is the user's doing.
+    fn note_input(&self, layer: &Rc<Layer>) {
+        if let Some(core) = self.core_of(layer) {
+            core.last_input.set(Some(std::time::Instant::now()));
+        }
     }
 
     /// Where the pointer is over the view of `layer`, in the view's logical
@@ -354,6 +376,7 @@ impl EngineState {
                     return;
                 };
                 if *state == ElementState::Pressed {
+                    self.note_input(&layer);
                     self.input.borrow_mut().entry(id).or_default().captured =
                         Some(Rc::downgrade(&layer));
                     let had_focus = self.input.borrow().get(&id).is_some_and(|w| {
@@ -418,6 +441,9 @@ impl EngineState {
                         }
                     }
                 }
+                if event.state == ElementState::Pressed {
+                    self.note_input(&layer);
+                }
                 send(&layer, input::keyboard(event, modifiers));
             }
             WindowEvent::ReceivedImeText(text) => {
@@ -476,6 +502,8 @@ impl ServoBackend {
             views: RefCell::new(Vec::new()),
             input: RefCell::new(HashMap::new()),
             gateway_port: RefCell::new(None),
+            finished: RefCell::new(Vec::new()),
+            catchers: RefCell::new(Vec::new()),
         }))
     }
 }
@@ -593,6 +621,23 @@ impl Backend for ServoBackend {
         // Servo calls back into the views while it spins; they only read it.
         if let Some(servo) = self.0.servo.borrow().as_ref() {
             servo.spin_event_loop();
+        }
+        // What callbacks were done with is let go of here, outside them.
+        let finished = std::mem::take(&mut *self.0.finished.borrow_mut());
+        drop(finished);
+        // A window a page opened that never loaded an address of its own
+        // (written into by its opener, say) goes after a while.
+        const CATCH_FOR: std::time::Duration = std::time::Duration::from_secs(30);
+        let stale: Vec<_> = {
+            let mut catchers = self.0.catchers.borrow_mut();
+            let (stale, kept) = std::mem::take(&mut *catchers)
+                .into_iter()
+                .partition(|(made, catcher)| made.elapsed() > CATCH_FOR || catcher.is_done());
+            *catchers = kept;
+            stale
+        };
+        for (_, catcher) in stale {
+            catcher.close();
         }
     }
 
