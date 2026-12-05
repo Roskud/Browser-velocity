@@ -21,6 +21,7 @@ use tao::keyboard::ModifiersState;
 use tao::window::WindowId;
 use url::Url;
 use velocity_browser::extensions::runtime::{host::Host, shared};
+use velocity_browser::webview::args::EngineRoute;
 use velocity_browser::webview::events::DownloadEvent;
 use velocity_browser::{
     browser::layout::Rect,
@@ -85,7 +86,7 @@ pub struct EngineState {
     pub(crate) backgrounds: RefCell<HashMap<String, Rc<ViewCore>>>,
     /// The route of the default context's views, for views in no context
     /// of the browser's (an extension's background).
-    default_route: RefCell<Option<Option<String>>>,
+    default_route: RefCell<Option<EngineRoute>>,
     /// The extensions whose files chrome-extension:// serves.
     pub(crate) extensions: crate::extension_scheme::Installed,
     /// What the downloads tell, for the views they are of.
@@ -122,7 +123,13 @@ impl EngineState {
         if self.servo.borrow().is_none() {
             // No proxy of Servo's own: each view is given its route
             // (`route`), and a request of none is refused.
-            let preferences = Preferences::default();
+            let preferences = Preferences {
+                // WebRTC would send UDP from the computer's own address,
+                // around the proxy: off, whatever Servo's defaults become.
+                dom_webrtc_enabled: false,
+                dom_webrtc_transceiver_enabled: false,
+                ..Preferences::default()
+            };
             // What sites keep - cookies, storage, caches - lives in the
             // profile's folder for the engine, as WebView2's does.
             let config_dir = context.data_dir.join("servo");
@@ -350,7 +357,7 @@ impl EngineState {
         self: &Rc<Self>,
         surface: &Rc<Surface>,
         servo: &Servo,
-        (way, network): (Option<String>, Option<String>),
+        (way, network): (EngineRoute, Option<String>),
         kind: Kind,
         bounds: Rect,
         visible: bool,
@@ -429,7 +436,7 @@ impl EngineState {
         let webview = builder.build();
         // Its way to the network, before its first request is sent (one
         // sent before would be refused, never sent around the proxy).
-        net::velocity_routes::set_route(webview.id(), way);
+        apply_route(webview.id(), &way);
         core.private.set(private);
         if let Kind::Content { shared } = &core.kind {
             self.download_target(&core, &webview, shared);
@@ -1167,11 +1174,27 @@ impl Backend for ServoBackend {
 
 /// The way a view of `context` reaches the network: through the context's
 /// gateway (Velocity's proxy, which takes it where the user's settings
-/// say), or directly when it has none.
-fn route(context: &NetContext) -> Option<String> {
-    context
-        .gateway_port
-        .map(|port| format!("http://127.0.0.1:{port}"))
+/// say), directly when it has none, and not at all where the settings name
+/// the system's proxy or a PAC script, which Servo cannot apply (connecting
+/// directly would go around the proxy the user chose).
+fn route(context: &NetContext) -> EngineRoute {
+    let way = context.network.engine_route();
+    if way == EngineRoute::Refused {
+        tracing::error!(
+            context = %context.name,
+            "the system's proxy and PAC scripts are not applied on Servo: its pages get no connection"
+        );
+    }
+    way
+}
+
+/// Gives the view `webview` its way to the network.
+pub(crate) fn apply_route(webview: servo::WebViewId, way: &EngineRoute) {
+    match way {
+        EngineRoute::Direct => net::velocity_routes::set_route(webview, None),
+        EngineRoute::Proxy(proxy) => net::velocity_routes::set_route(webview, Some(proxy.clone())),
+        EngineRoute::Refused => net::velocity_routes::refuse_route(webview),
+    }
 }
 
 /// The network partition of a view of `context`: none for the default
