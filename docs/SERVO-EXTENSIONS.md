@@ -335,8 +335,13 @@ content scripts), это работа в движке. Это относится
 - Совместимость с Chrome не заявляется без проверки на конкретных расширениях.
   Пакеты расширений для проверки берутся с сервера обновлений Chrome и в
   репозиторий не входят.
-- `webRequest` с блокировкой, `nativeMessaging`, `debugger`, `identity` — пока
-  нет. В `declarativeNetRequest` нет `modifyHeaders`.
+- `webRequest`: есть только `onBeforeRequest` для наблюдения (с фильтром
+  `urls`/`types`/`tabId`; расширение должно иметь разрешение `webRequest` и
+  доступ к адресу; запросы, остановленные правилом declarativeNetRequest, не
+  показываются; `frameId` всегда 0). Слушатель с `blocking` отклоняется, как в
+  Chrome для расширения не по политике. Остальные события `webRequest`
+  (`onHeadersReceived`, `onCompleted`…) не определены: движок не отдаёт
+  ответы. `nativeMessaging`, `debugger`, `identity` — пока нет. В `declarativeNetRequest` нет `modifyHeaders`.
 - `chrome.windows.create/update/remove` выполняет браузер: страница самого
   расширения открывается в окне системы с одной вкладкой (как у WebView2:
   `src/app/shell/extension_windows.rs`, не больше 8 окон на расширение), сайт —

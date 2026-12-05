@@ -3964,13 +3964,19 @@ const HOST_MANIFEST: &str = r#"{
   "manifest_version": 3,
   "name": "Velocity self-test runtime",
   "version": "1.0",
-  "permissions": ["storage", "tabs"],
+  "permissions": ["storage", "tabs", "webRequest"],
   "host_permissions": ["<all_urls>"],
   "content_scripts": [{ "matches": ["<all_urls>"], "js": ["content.js"] }],
   "background": { "service_worker": "background.js" },
   "action": { "default_popup": "popup.html" }
 }"#;
-const HOST_BACKGROUND: &str = r#"chrome.runtime.onMessage.addListener((message, sender, respond) => {
+const HOST_BACKGROUND: &str = r#"const seen = [];
+chrome.webRequest.onBeforeRequest.addListener((details) => { seen.push(details); }, { urls: ["<all_urls>"] });
+chrome.runtime.onMessage.addListener((message, sender, respond) => {
+  if (message && message.seen) {
+    respond({ page: seen.filter((d) => d.url.includes("/host-page")).length, other: seen.filter((d) => !d.url.includes("/host-page")).length, type: (seen.find((d) => d.url.includes("/host-page")) || {}).type });
+    return;
+  }
   if (message && message.window) {
     chrome.windows
       .create({ url: "popup.html", type: "popup", width: 320, height: 240 })
@@ -3990,7 +3996,14 @@ const HOST_CONTENT: &str = r#"if (location.pathname.startsWith("/host-page")) {
   const set = (name, value) => document.documentElement.setAttribute("data-host-" + name, String(value));
   set("ready", 1);
   chrome.runtime.sendMessage({ hello: 7 }).then(
-    (answer) => set("answer", JSON.stringify(answer)),
+    (answer) => {
+      set("answer", JSON.stringify(answer));
+      // Its background listens now: a request of the page's own is seen.
+      return fetch("/host-page?second")
+        .catch(() => {})
+        .then(() => chrome.runtime.sendMessage({ seen: 1 }))
+        .then((seen) => set("seen", JSON.stringify(seen)));
+    },
     (error) => set("error", (error && error.message) || error)
   );
   chrome.runtime.sendMessage({ window: 1 }).then(
@@ -4144,7 +4157,23 @@ fn step_extension_host(test: &mut SelfTest, app: &mut App, first: bool) -> Poll 
         // The content script's message went to the background and back.
         1 => {
             match seen {
-                Some(seen) if seen.get("answer").is_some() && seen.get("window").is_some() => {
+                Some(seen)
+                    if seen.get("answer").is_some()
+                        && seen.get("window").is_some()
+                        && seen.get("seen").is_some() =>
+                {
+                    let told: Value = seen["seen"]
+                        .as_str()
+                        .and_then(|text| serde_json::from_str(text).ok())
+                        .unwrap_or_default();
+                    if told["page"].as_u64().unwrap_or(0) < 1 || told["type"] != "xmlhttprequest" {
+                        return Poll::Fail(format!(
+                            "chrome.webRequest.onBeforeRequest did not see the page: {told}"
+                        ));
+                    }
+                    check
+                        .notes
+                        .push("webRequest.onBeforeRequest saw its page's request".into());
                     let window: Value = seen["window"]
                         .as_str()
                         .and_then(|text| serde_json::from_str(text).ok())

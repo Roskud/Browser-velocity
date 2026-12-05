@@ -1381,6 +1381,48 @@ impl Runtime {
 
     /// What the extensions' network rules do with a request (`private`: it
     /// is a private tab's): block it, send it elsewhere, or nothing.
+    /// The extensions with the `webRequest` permission that may see the
+    /// request hear of it (`webRequest.onBeforeRequest`, to observe: a
+    /// listener cannot block or change it).
+    pub fn web_request_seen(
+        &self,
+        request: &super::dnr::RequestInfo,
+        id: u64,
+        private: bool,
+    ) -> Effects {
+        let mut effects = Effects::default();
+        if !matches!(request.url.scheme(), "http" | "https" | "ws" | "wss") {
+            return effects;
+        }
+        let details = json!({
+            "requestId": id.to_string(),
+            "url": request.url.as_str(),
+            "method": request.method,
+            "frameId": 0,
+            "parentFrameId": -1,
+            "tabId": request.tab.map_or(json!(-1), |tab| json!(tab)),
+            "type": request.resource_type.as_str(),
+            "timeStamp": self.now(),
+            "documentLifecycle": "active",
+        });
+        let message =
+            json!({"type": "event", "name": "webRequest.onBeforeRequest", "args": [details]});
+        for ext in self.extensions.values() {
+            if !ext.access.has("webRequest")
+                || (private && !ext.access.private_allowed)
+                || !ext.access.may_access(request.url.as_str(), request.tab)
+            {
+                continue;
+            }
+            for part in self.router.running_of(&ext.id) {
+                if !matches!(part.place, Place::ContentScript { .. }) {
+                    effects.to(&part, message.clone());
+                }
+            }
+        }
+        effects
+    }
+
     pub fn net_request(
         &mut self,
         request: &super::dnr::RequestInfo,

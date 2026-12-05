@@ -85,6 +85,8 @@ pub struct Host {
     /// Messages to an extension's background held while it starts, as a
     /// service worker is woken for them: by extension, in order.
     held: BTreeMap<String, Vec<Held>>,
+    /// The number of the last request `webRequest` listeners were told of.
+    next_request: u64,
 }
 
 /// A message held until its extension's background listens.
@@ -111,6 +113,7 @@ impl Host {
             tabs: BTreeMap::new(),
             focused_window: None,
             held: BTreeMap::new(),
+            next_request: 0,
         }
     }
 
@@ -291,7 +294,19 @@ impl Host {
             .tab
             .and_then(|tab| self.tabs.get(&tab))
             .is_some_and(|info| info.private);
-        self.runtime.net_request(request, private)
+        let action = self.runtime.net_request(request, private);
+        // What goes out is seen by `webRequest` listeners (not what a rule
+        // stopped).
+        if action.is_none() {
+            self.next_request += 1;
+            let effects = self
+                .runtime
+                .web_request_seen(request, self.next_request, private);
+            if !effects.send.is_empty() {
+                self.send(effects);
+            }
+        }
+        action
     }
 
     /// The window the user is in now (None: none of the browser's).
@@ -1296,6 +1311,43 @@ mod tests {
             "https://example.com/page",
         );
         assert!(taken(&log)[0].contains("webNavigation.onCompleted"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn web_request_listeners_see_what_goes_out_and_only_with_the_permission() {
+        use super::super::dnr::ResourceType::Script;
+        let dir = temp("webrequest");
+        let mut watching = manifest();
+        watching["permissions"] = json!(["webRequest"]);
+        let wanted = extension(&dir, watching);
+        let (mut seeing, log) = host(&dir);
+        seeing.sync(&[wanted], &|_| false);
+        seeing.set_tabs(vec![tab(7, "https://example.com/page")]);
+        seeing.part_started(background());
+        taken(&log);
+        assert_eq!(net(&mut seeing, "https://example.com/app.js", Script), None);
+        let sent = taken(&log);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(sent[0].contains("webRequest.onBeforeRequest"), "{sent:?}");
+        assert!(
+            sent[0].contains("\"type\":\"script\"") && sent[0].contains("\"tabId\":7"),
+            "{sent:?}"
+        );
+        // A site it has no host permission for: not told.
+        net(&mut seeing, "https://other.example/app.js", Script);
+        assert!(taken(&log).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+        // Without the permission: nothing.
+        let dir = temp("webrequest-none");
+        let wanted = extension(&dir, manifest());
+        let (mut quiet, log) = host(&dir);
+        quiet.sync(&[wanted], &|_| false);
+        quiet.set_tabs(vec![tab(7, "https://example.com/page")]);
+        quiet.part_started(background());
+        taken(&log);
+        net(&mut quiet, "https://example.com/app.js", Script);
+        assert!(taken(&log).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
