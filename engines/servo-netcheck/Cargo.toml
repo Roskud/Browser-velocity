@@ -17,6 +17,7 @@ rustls = { version = "0.23", default-features = false, features = ["logging", "s
 # The patched network layer itself: its download handler (velocity_downloads).
 net = { package = "servo-net", version = "=0.8.0" }
 http = "1"
+servo-url = "=0.8.0"
 
 # Windows: ANGLE (WARP) instead of WGL, as in engines/servo-probe.
 [target.'cfg(windows)'.dependencies]

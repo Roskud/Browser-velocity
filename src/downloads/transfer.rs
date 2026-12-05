@@ -133,9 +133,15 @@ fn extension_for(content_type: &str) -> Option<&'static str> {
 
 /// The name to save a download under, made safe for a single file name:
 /// the server's `Content-Disposition` (`filename*` over `filename`), else
-/// the last part of the address, else "download"; with an extension from
-/// its type when it has none.
-pub fn suggested_name(disposition: Option<&str>, url: &str, content_type: Option<&str>) -> String {
+/// `fallback` (a link's `download` attribute), else the last part of the
+/// address, else "download"; with an extension from its type when it has
+/// none.
+pub fn suggested_name(
+    disposition: Option<&str>,
+    fallback: Option<&str>,
+    url: &str,
+    content_type: Option<&str>,
+) -> String {
     let parameters = disposition.map(parameters).unwrap_or_default();
     let find = |key: &str| {
         parameters
@@ -146,7 +152,12 @@ pub fn suggested_name(disposition: Option<&str>, url: &str, content_type: Option
     let from_header = find("filename*")
         .and_then(extended_value)
         .or_else(|| find("filename").map(plain_value))
-        .filter(|name| !name.trim().is_empty());
+        .filter(|name| !name.trim().is_empty())
+        .or_else(|| {
+            fallback
+                .map(str::to_string)
+                .filter(|name| !name.trim().is_empty())
+        });
     let name = from_header.or_else(|| {
         let parsed = url::Url::parse(url).ok()?;
         let last = parsed.path_segments()?.next_back()?.to_string();
@@ -257,13 +268,30 @@ impl Transfer {
         &self.path
     }
 
+    /// Where it is to end up after all: the place the user chose while it
+    /// was being written ("Ask where to save"). It is still written beside
+    /// the first name, and moved there when whole.
+    pub fn set_destination(&mut self, path: PathBuf) {
+        self.path = path;
+    }
+
     /// The body is whole: on disk, marked, under its name.
     pub fn finish(mut self, origin: &Origin) -> io::Result<PathBuf> {
         if let Some(file) = self.file.take() {
             file.sync_all()?;
         }
         mark_of_the_web(&self.part, origin)?;
-        std::fs::rename(&self.part, &self.path)?;
+        if std::fs::rename(&self.part, &self.path).is_err() {
+            // Another disk: copied, marked again (a copy may not carry the
+            // mark), and the part removed only once the copy is whole.
+            let copied = std::fs::copy(&self.part, &self.path)
+                .and_then(|_| mark_of_the_web(&self.path, origin));
+            if let Err(error) = copied {
+                let _ = std::fs::remove_file(&self.path);
+                return Err(error);
+            }
+            let _ = std::fs::remove_file(&self.part);
+        }
         Ok(self.path.clone())
     }
 }
@@ -305,7 +333,7 @@ mod tests {
 
     #[test]
     fn the_name_comes_from_the_header_then_the_address() {
-        let name = |d: Option<&str>, url: &str, t: Option<&str>| suggested_name(d, url, t);
+        let name = |d: Option<&str>, url: &str, t: Option<&str>| suggested_name(d, None, url, t);
         assert_eq!(
             name(
                 Some("attachment; filename=\"report.pdf\""),
@@ -355,6 +383,19 @@ mod tests {
             "setup v2.exe"
         );
         assert_eq!(name(None, "https://x.test/", None), "download");
+        // A link's `download` name: after the server's, before the address.
+        let linked = |d: Option<&str>| {
+            suggested_name(d, Some("my report.pdf"), "https://x.test/r?id=1", None)
+        };
+        assert_eq!(linked(None), "my report.pdf");
+        assert_eq!(
+            linked(Some("attachment; filename=server.pdf")),
+            "server.pdf"
+        );
+        assert_eq!(
+            suggested_name(None, Some("../../evil.exe"), "https://x.test/", None),
+            "evil.exe"
+        );
         assert_eq!(
             name(None, "https://x.test/export", Some("application/zip")),
             "export.zip"
@@ -367,7 +408,7 @@ mod tests {
 
     #[test]
     fn a_name_from_a_server_cannot_lead_out_or_mislead() {
-        let name = |d: &str| suggested_name(Some(d), "https://x.test/", None);
+        let name = |d: &str| suggested_name(Some(d), None, "https://x.test/", None);
         assert_eq!(name("attachment; filename=\"../../evil.exe\""), "evil.exe");
         assert_eq!(
             name("attachment; filename=\"C:\\\\Windows\\\\evil.dll\""),
@@ -429,6 +470,17 @@ mod tests {
         drop(transfer);
         assert!(!other.exists());
         assert!(!dir.join("other.zip.velocity-part").exists());
+        // A place chosen while it was written: moved there when whole.
+        let elsewhere = dir.join("chosen");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let mut transfer = Transfer::begin(dir.join("asked.zip")).unwrap();
+        transfer.write(b"chosen").unwrap();
+        transfer.set_destination(elsewhere.join("mine.zip"));
+        let done = transfer.finish(&Origin::default()).unwrap();
+        assert_eq!(done, elsewhere.join("mine.zip"));
+        assert_eq!(std::fs::read(&done).unwrap(), b"chosen");
+        assert!(!dir.join("asked.zip").exists());
+        assert!(!dir.join("asked.zip.velocity-part").exists());
         // A part that is there already is not overwritten.
         std::fs::write(dir.join("taken.zip.velocity-part"), b"x").unwrap();
         assert!(Transfer::begin(dir.join("taken.zip")).is_err());

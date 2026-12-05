@@ -11,7 +11,8 @@
 //! the browser's handler gets its headers and then its body, and the
 //! navigation gets an empty 204, after which the page stays as it was.
 
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use http::HeaderMap;
 use http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
@@ -26,6 +27,10 @@ pub struct DownloadStart {
     pub headers: HeaderMap,
     /// The view whose navigation it was.
     pub webview: Option<WebViewId>,
+    /// The name a link's `download` attribute gave, when the browser said
+    /// this navigation is one ([`expect_download`]). The server's
+    /// `Content-Disposition` name, if it gives one, comes first.
+    pub suggested_name: Option<String>,
 }
 
 /// Where the browser takes a download's body.
@@ -51,6 +56,49 @@ pub fn set_handler(
 
 pub(crate) fn handler() -> Option<&'static Handler> {
     HANDLER.get()
+}
+
+/// A navigation the browser said is a download, whatever its response.
+struct Expected {
+    url: ServoUrl,
+    webview: WebViewId,
+    name: Option<String>,
+    until: Instant,
+}
+
+static EXPECTED: Mutex<Vec<Expected>> = Mutex::new(Vec::new());
+
+/// How long the browser's word holds: the navigation follows at once.
+const EXPECTED_FOR: Duration = Duration::from_secs(30);
+
+/// The browser says the next navigation of `webview` to `url` is a
+/// download (a link with `download`, which Servo does not mark), to be
+/// saved as `name` unless the server names it.
+pub fn expect_download(url: ServoUrl, webview: WebViewId, name: Option<String>) {
+    let Ok(mut expected) = EXPECTED.lock() else {
+        return;
+    };
+    let now = Instant::now();
+    expected.retain(|entry| entry.until > now);
+    expected.push(Expected {
+        url,
+        webview,
+        name,
+        until: now + EXPECTED_FOR,
+    });
+}
+
+/// Is this navigation one the browser said is a download? Then the
+/// browser's word is used up, and the name it gave is returned.
+pub(crate) fn take_expected(url: &ServoUrl, webview: Option<WebViewId>) -> Option<Option<String>> {
+    let webview = webview?;
+    let mut expected = EXPECTED.lock().ok()?;
+    let now = Instant::now();
+    expected.retain(|entry| entry.until > now);
+    let at = expected
+        .iter()
+        .position(|entry| entry.webview == webview && entry.url == *url)?;
+    Some(expected.remove(at).name)
 }
 
 /// Is a navigation's response one to save rather than show? An attachment,

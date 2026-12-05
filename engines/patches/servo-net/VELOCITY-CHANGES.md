@@ -33,6 +33,11 @@
    (`DownloadSink`) по тому же соединению: тот же прокси, те же cookies.
    Cookies и HSTS из ответа сохраняются как обычно. Переход получает пустой
    204 с `Cache-Control: no-store`, и Servo оставляет текущую страницу.
+   Ссылки с `download` Servo не отмечает, поэтому браузер заранее говорит
+   `velocity_downloads::expect_download(url, webview, name)`: следующий
+   переход этого вида по этому адресу (в течение 30 с) — загрузка, каким бы
+   ни был ответ. Имя из атрибута приходит в `DownloadStart::suggested_name`;
+   имя от сервера (`Content-Disposition`) важнее.
 
 5. `request_interceptor.rs`, `intercept_request`: встраивающему коду
    передаётся адрес, который загружается сейчас (`current_url`), а не первый

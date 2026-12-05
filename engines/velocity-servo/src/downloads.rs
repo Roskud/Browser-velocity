@@ -8,14 +8,15 @@
 //! happens is told as the same `DownloadEvent`s WebView2's downloads give,
 //! through a channel to the event loop, which hands each to its view.
 //!
-//! Not yet: "Ask where to save" (it saves to the folder), pause and resume
-//! (only cancel), `<a download>` (Servo does not mark it; see the docs).
+//! "Ask where to save": the user is asked while it is written, and it
+//! takes the place chosen once whole. Not yet: pause and resume (only
+//! cancel).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, sync_channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use net::velocity_downloads::{DownloadSink, DownloadStart, set_handler};
@@ -30,6 +31,24 @@ pub struct Target {
     pub dir: PathBuf,
     /// A private window's tab: the file's mark keeps no address.
     pub private: bool,
+    /// "Ask where to save": the user is asked (`DownloadEvent::ChoosePath`)
+    /// while it is written; it takes the place chosen ([`Downloads::choose`])
+    /// once whole, and waits for the answer if it is whole first.
+    pub ask: bool,
+}
+
+/// The user's answer to "where to save", for one download.
+#[derive(Default)]
+struct Choice {
+    chosen: Mutex<Option<PathBuf>>,
+    ready: Condvar,
+}
+
+/// A running download.
+struct Run {
+    webview: WebViewId,
+    cancelled: Arc<AtomicBool>,
+    choice: Option<Arc<Choice>>,
 }
 
 type Events = Sender<(WebViewId, DownloadEvent)>;
@@ -37,7 +56,7 @@ type Events = Sender<(WebViewId, DownloadEvent)>;
 struct Shared {
     targets: Mutex<HashMap<WebViewId, Target>>,
     /// Running downloads: whom they are for, and their "cancel" flag.
-    running: Mutex<HashMap<u64, (WebViewId, Arc<AtomicBool>)>>,
+    running: Mutex<HashMap<u64, Run>>,
     next_key: AtomicU64,
     events: Mutex<Events>,
     wake: Box<dyn Fn() + Send + Sync>,
@@ -92,12 +111,34 @@ impl Downloads {
             return false;
         };
         match running.get(&key) {
-            Some((_, cancelled)) => {
-                cancelled.store(true, Ordering::SeqCst);
+            Some(run) => {
+                run.cancelled.store(true, Ordering::SeqCst);
+                if let Some(choice) = &run.choice {
+                    choice.ready.notify_all();
+                }
                 true
             }
             None => false,
         }
+    }
+
+    /// The user's answer to `ChoosePath` for download `key`: the place, or
+    /// None to cancel it. False if it is not running or was not asked.
+    pub fn choose(&self, key: u64, place: Option<PathBuf>) -> bool {
+        let Some(place) = place else {
+            return self.cancel(key);
+        };
+        let Ok(running) = self.0.running.lock() else {
+            return false;
+        };
+        let Some(choice) = running.get(&key).and_then(|run| run.choice.clone()) else {
+            return false;
+        };
+        if let Ok(mut chosen) = choice.chosen.lock() {
+            *chosen = Some(place);
+        }
+        choice.ready.notify_all();
+        true
     }
 
     /// Does `webview` have a download still running?
@@ -105,8 +146,30 @@ impl Downloads {
         self.0
             .running
             .lock()
-            .is_ok_and(|running| running.values().any(|(owner, _)| *owner == webview))
+            .is_ok_and(|running| running.values().any(|run| run.webview == webview))
     }
+}
+
+/// A page asks (`download_links.js`, through the bridge) that its next
+/// navigation to `link` be saved as `name`: only a link to the page's own
+/// site (http or https), as in Chrome - the bridge's recorded `page_url`
+/// decides, not the page. False if refused.
+pub fn expect_link(webview: WebViewId, page_url: &str, link: &str, name: Option<&str>) -> bool {
+    let (Ok(page), Ok(link_url)) = (url::Url::parse(page_url), url::Url::parse(link)) else {
+        return false;
+    };
+    let web = |url: &url::Url| matches!(url.scheme(), "http" | "https");
+    if !web(&page) || !web(&link_url) || page.origin() != link_url.origin() {
+        return false;
+    }
+    let Ok(address) = servo_url::ServoUrl::parse(link) else {
+        return false;
+    };
+    let name = name
+        .map(|name| name.chars().take(260).collect::<String>())
+        .filter(|name| !name.trim().is_empty());
+    net::velocity_downloads::expect_download(address, webview, name);
+    true
 }
 
 enum Piece {
@@ -144,6 +207,27 @@ fn begin(shared: &Arc<Shared>, start: DownloadStart) -> Option<Box<dyn DownloadS
     let webview = start.webview?;
     let target = shared.targets.lock().ok()?.get(&webview).cloned()?;
     let key = shared.next_key.fetch_add(1, Ordering::SeqCst);
+    // A link's download the server refused (an error page): failed, as in
+    // Chrome, and nothing is written.
+    if !(200..300).contains(&start.status) {
+        shared.tell(
+            webview,
+            DownloadEvent::Finished {
+                key,
+                path: None,
+                success: false,
+                cancelled: false,
+                error: Some(format!("server_error_{}", start.status)),
+                received_bytes: 0,
+                total_bytes: 0,
+            },
+        );
+        let (pieces, _) = sync_channel(1);
+        return Some(Box::new(Sink {
+            pieces,
+            cancelled: Arc::new(AtomicBool::new(true)),
+        }));
+    }
     let url = start.url.as_str().to_string();
     let mime = header(&start, "content-type")
         .map(|value| value.split(';').next().unwrap_or("").trim().to_string())
@@ -153,6 +237,7 @@ fn begin(shared: &Arc<Shared>, start: DownloadStart) -> Option<Box<dyn DownloadS
         .unwrap_or(0);
     let name = suggested_name(
         header(&start, "content-disposition").as_deref(),
+        start.suggested_name.as_deref(),
         &url,
         Some(&mime)
             .filter(|mime| !mime.is_empty())
@@ -183,8 +268,16 @@ fn begin(shared: &Arc<Shared>, start: DownloadStart) -> Option<Box<dyn DownloadS
             return Some(Box::new(Sink { pieces, cancelled }));
         }
     };
+    let choice = target.ask.then(|| Arc::new(Choice::default()));
     if let Ok(mut running) = shared.running.lock() {
-        running.insert(key, (webview, cancelled.clone()));
+        running.insert(
+            key,
+            Run {
+                webview,
+                cancelled: cancelled.clone(),
+                choice: choice.clone(),
+            },
+        );
     }
     shared.tell(
         webview,
@@ -196,6 +289,15 @@ fn begin(shared: &Arc<Shared>, start: DownloadStart) -> Option<Box<dyn DownloadS
             total_bytes: total,
         },
     );
+    if target.ask {
+        shared.tell(
+            webview,
+            DownloadEvent::ChoosePath {
+                request: key,
+                suggested: path.clone(),
+            },
+        );
+    }
     let (pieces, received) = sync_channel(64);
     let writer = shared.clone();
     let origin = Origin {
@@ -208,11 +310,26 @@ fn begin(shared: &Arc<Shared>, start: DownloadStart) -> Option<Box<dyn DownloadS
         .name("velocity-download".into())
         .spawn(move || {
             write(
-                &writer, webview, key, total, transfer, origin, flag, received,
+                &writer, webview, key, total, transfer, origin, flag, choice, received,
             )
         })
         .ok()?;
     Some(Box::new(Sink { pieces, cancelled }))
+}
+
+/// The place the user chose, once they have; None if the download was
+/// cancelled first.
+fn wait_for_choice(choice: &Choice, cancelled: &AtomicBool) -> Option<PathBuf> {
+    let mut chosen = choice.chosen.lock().ok()?;
+    loop {
+        if cancelled.load(Ordering::SeqCst) {
+            return None;
+        }
+        if let Some(place) = chosen.take() {
+            return Some(place);
+        }
+        chosen = choice.ready.wait_timeout(chosen, PROGRESS_EVERY).ok()?.0;
+    }
 }
 
 /// The writer of one download.
@@ -225,8 +342,11 @@ fn write(
     mut transfer: Transfer,
     origin: Origin,
     cancelled: Arc<AtomicBool>,
+    choice: Option<Arc<Choice>>,
     pieces: Receiver<Piece>,
 ) {
+    // The name kept for it, given back at the end whatever place it took.
+    let reserved = transfer.path().to_path_buf();
     let mut reported = Instant::now();
     let result = loop {
         if cancelled.load(Ordering::SeqCst) {
@@ -263,8 +383,19 @@ fn write(
             Err(RecvTimeoutError::Disconnected) => break Err(Some("the connection ended".into())),
         }
     };
+    // Whole, but the user has not said where yet: it waits for the answer
+    // (or a cancel).
+    let result = match (result, &choice) {
+        (Ok(()), Some(choice)) => match wait_for_choice(choice, &cancelled) {
+            Some(place) => {
+                transfer.set_destination(place);
+                Ok(())
+            }
+            None => Err(None),
+        },
+        (result, _) => result,
+    };
     let received = transfer.received() as i64;
-    let reserved = transfer.path().to_path_buf();
     let event = match result {
         Ok(()) => match transfer.finish(&origin) {
             Ok(path) => DownloadEvent::Finished {
