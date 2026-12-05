@@ -442,7 +442,12 @@ impl EngineState {
             webview.hide();
         }
         *layer.webview.borrow_mut() = Some(webview);
-        self.views.borrow_mut().push(Rc::downgrade(&core));
+        // Closed views' entries go as new ones come: the list holds the
+        // views that are, not every view the run made.
+        let mut views = self.views.borrow_mut();
+        views.retain(|view| view.strong_count() > 0);
+        views.push(Rc::downgrade(&core));
+        drop(views);
         Ok(core)
     }
 

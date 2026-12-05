@@ -1792,9 +1792,13 @@ pub(crate) fn close(core: &ViewCore) {
     if let Some(webview) = &webview {
         net::velocity_routes::clear_route(webview.id());
     }
+    let closed = webview.is_some();
     drop(webview);
     core.layer.visible.set(false);
     core.surface.compose();
+    if closed {
+        crate::memory::view_closed();
+    }
 }
 
 impl Drop for ServoUi {

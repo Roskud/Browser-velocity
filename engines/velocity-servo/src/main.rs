@@ -13,6 +13,7 @@ mod ext;
 mod extension_scheme;
 mod filter;
 mod input;
+mod memory;
 mod neterror;
 mod permissions;
 mod protocols;
