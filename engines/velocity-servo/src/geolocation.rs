@@ -37,6 +37,12 @@ fn locate(high_accuracy: bool) -> Fix {
     use windows::Devices::Geolocation::{Geolocator, PositionAccuracy};
     // Access denied (the user's setting for location is off).
     const DENIED: i32 = 0x8007_0005_u32 as i32;
+    // The system's service is asked from a thread of ours: COM first
+    // (already so, or S_FALSE, is fine).
+    {
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    }
     let failed = |error: windows::core::Error| {
         if error.code().0 == DENIED {
             GeolocationError::permission_denied("Location access is turned off in Windows.")
