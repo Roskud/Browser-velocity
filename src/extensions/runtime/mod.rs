@@ -10,6 +10,7 @@
 
 pub mod access;
 pub mod action;
+pub mod button_image;
 pub mod calls;
 pub mod content_scripts;
 pub mod host;

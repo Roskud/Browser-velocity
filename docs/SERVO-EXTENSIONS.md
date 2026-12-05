@@ -47,7 +47,17 @@ for pending in out.requests { /* окно делает */ host.done(&pending, Ok
 // AskPermissions → вопрос пользователю → host.permission_decision(&pending, allowed)
 // out.buttons_changed → перерисовать кнопки: host.button(id, Some(tab))
 // клик по кнопке: host.button_clicked(id, tab) → Click::Popup(path) | Clicked | Nothing
+// панель: toolbar::with_buttons(&mut bar, &|id| host.button(id, active_tab)) — заголовок,
+//   бейдж и его цвета, «выключена во вкладке»; картинка — host.button_icon(id, active_tab, 32)
+//   в карту extension_icons (data:-PNG из setIcon({imageData}) или файл расширения, не SVG)
 ```
+
+Кнопка на панели (`ui/js/chrome/main.js`): заголовок — тот, что задало
+расширение; бейдж (до 4 знаков, как в Chrome) — в правом нижнем углу, с его
+цветами или цветом темы; выключенная во вкладке кнопка — приглушена. Пиксели
+`setIcon({imageData})` `api.js` шлёт как `{width, height, rgba: base64}`
+(`ImageData` не переживает JSON — раньше доходил `{}`), браузер делает из них
+PNG (`runtime/button_image.rs`).
 
 Проверено: 7 юнит-тестов `host` (запуск и остановка по плану, плохой
 манифест и id, content scripts только на своих страницах и не в приватных

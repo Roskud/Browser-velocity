@@ -263,3 +263,25 @@ test("permissions and scripting go to the browser, and their events come back", 
     ["scripting.registerContentScripts", [[{ id: "a", matches: ["*://www.youtube.com/*"], js: ["c.js"] }]]],
   ]);
 });
+
+test("setIcon's drawn pixels reach the browser as bytes, one image or one per size", async ({ page }) => {
+  await open(page, { name: "Test", version: "1", action: {} });
+  const sent = await page.evaluate(() => {
+    const canvas = new OffscreenCanvas(2, 1);
+    const context = canvas.getContext("2d");
+    context.fillStyle = "rgb(255, 0, 0)";
+    context.fillRect(0, 0, 1, 1);
+    const image = context.getImageData(0, 0, 2, 1);
+    chrome.action.setIcon({ imageData: image, tabId: 3 });
+    chrome.action.setIcon({ imageData: { 16: image, 32: image } }, () => {});
+    chrome.action.setIcon({ path: "icon.png" });
+    return window.sent;
+  });
+  const bytes = Buffer.from([255, 0, 0, 255, 0, 0, 0, 0]).toString("base64");
+  const one = { width: 2, height: 1, rgba: bytes };
+  expect(sent.map((m) => [m.method, m.args])).toEqual([
+    ["action.setIcon", [{ imageData: one, tabId: 3 }]],
+    ["action.setIcon", [{ imageData: { 16: one, 32: one } }]],
+    ["action.setIcon", [{ path: "icon.png" }]],
+  ]);
+});

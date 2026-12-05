@@ -177,6 +177,14 @@ impl Host {
         Some(ext.action.as_ref()?.shown(tab))
     }
 
+    /// The picture of an extension's button in tab `tab`, `size` pixels a
+    /// side, as a `data:` image (None: it set none and its manifest names
+    /// none - the browser shows the extension's own icon).
+    pub fn button_icon(&self, extension: &str, tab: Option<u64>, size: u32) -> Option<String> {
+        let icon = self.button(extension, tab)?.icon?;
+        super::button_image::data_url(&icon, self.loaded.get(extension)?, size)
+    }
+
     /// The browser's tabs as they are now (all of them, private ones
     /// included: the runtime hides those from extensions not allowed in
     /// private windows). A tab missing from the list closed.
@@ -585,6 +593,33 @@ mod tests {
         assert_eq!(host.button_clicked(ID, 7), Click::Clicked);
         let sent = taken(&log);
         assert!(sent[0].contains("action.onClicked"), "{sent:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_button_s_picture_is_the_extension_s_file_until_it_draws_one() {
+        let dir = temp("icon");
+        let mut document = manifest();
+        document["action"]["default_icon"] = json!({"16": "icon16.png"});
+        let wanted = extension(&dir, document);
+        std::fs::write(wanted.path.join("icon16.png"), b"sixteen").unwrap();
+        let (mut host, _log) = host(&dir);
+        host.sync(&[wanted], &|_| false);
+        host.set_tabs(vec![tab(7, "https://example.com/page")]);
+        host.part_started(background());
+        let icon = host.button_icon(ID, Some(7), 16).unwrap();
+        assert!(icon.starts_with("data:image/png;base64,"), "{icon}");
+        let rgba = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [9u8; 4]);
+        host.message(
+            &background(),
+            "",
+            &json!({"type": "call", "id": 5, "method": "action.setIcon",
+                    "args": [{"tabId": 7, "imageData": {"width": 1, "height": 1, "rgba": rgba}}]}),
+        );
+        let drawn = host.button_icon(ID, Some(7), 16).unwrap();
+        assert_ne!(drawn, icon);
+        // In another tab, the extension's file still.
+        assert_eq!(host.button_icon(ID, Some(8), 16).unwrap(), icon);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -249,9 +249,34 @@
   // (V2), as the manifest has it. The browser keeps its state; every
   // namespace's call goes to it as `action.<name>`.
   const manifest = global.__velocityExtensionManifest || {};
+  // An `ImageData` does not survive JSON (its fields are the prototype's):
+  // setIcon's pixels go as {width, height, rgba: base64}, one per size.
+  function pixels(image) {
+    if (!image || typeof image.width !== "number" || !image.data) return image;
+    const bytes = image.data;
+    let binary = "";
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+      binary += String.fromCharCode.apply(null, Array.prototype.slice.call(bytes, i, i + 0x8000));
+    }
+    return { width: image.width, height: image.height, rgba: btoa(binary) };
+  }
+  function iconDetails(details) {
+    if (!details || !details.imageData) return details;
+    const image = details.imageData;
+    const out = Object.assign({}, details);
+    if (typeof image.width === "number") {
+      out.imageData = pixels(image);
+    } else {
+      out.imageData = {};
+      for (const size of Object.keys(image)) out.imageData[size] = pixels(image[size]);
+    }
+    return out;
+  }
   function button(names) {
     const out = { onClicked: events["action.onClicked"] };
     for (const [name, method] of names) out[name] = api(`action.${method}`);
+    const setIcon = out.setIcon;
+    if (setIcon) out.setIcon = (details, ...rest) => setIcon(iconDetails(details), ...rest);
     return out;
   }
   const common = [
