@@ -110,7 +110,8 @@ WebViewBuilder::new(&servo, rendering)
 виден другому виду того же раздела и не виден `beta` и общему; вид с id
 `../escape` получает приватные cookies и не создаёт папку вне `partitions`;
 после остановки в `partitions/alpha/cookie_jar.json` только cookie `alpha`, в
-общем — только общая. Прогон здесь (Linux): 4 из 4; режимы `online`,
+общем — только общая. Прогон здесь (Linux): 4 из 4; CI (e728e78): Windows и
+Linux — 4 из 4; режимы `online`,
 `killswitch`, `routes` с теми же патчами — 8, 1, 4 из 8, 1, 4.
 
 ## Загрузки
