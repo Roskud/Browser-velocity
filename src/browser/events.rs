@@ -706,6 +706,10 @@ impl BrowserWindow {
                     .unwrap_or_default();
                 self.show_site_notification(&site, &title, &body);
             }
+            ViewEvent::Autofill {
+                source_url,
+                message,
+            } => self.on_autofill_message(core, id, &source_url, message),
             ViewEvent::Ipc { .. }
             | ViewEvent::Command(_)
             | ViewEvent::Download(_)

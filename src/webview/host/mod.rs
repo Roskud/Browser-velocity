@@ -831,6 +831,8 @@ pub enum Message {
     Browser(String),
     /// The password page script's, as [`ViewEvent::Login`].
     Login(crate::passwords::assist::LoginMessage),
+    /// The form-filling page script's, as [`ViewEvent::Autofill`].
+    Autofill(crate::autofill::AutofillMessage),
     /// Dropped (and counted).
     Dropped,
 }
@@ -938,6 +940,11 @@ impl ContentShared {
             zeroize::Zeroize::zeroize(&mut body);
             return message.map_or(Message::Dropped, Message::Login);
         }
+        // The form-filling page script's (an engine without form filling
+        // of its own): its two messages, only from a web page.
+        if !trusted && crate::autofill::is_autofill_message(&body) && is_web_url(source_url) {
+            return crate::autofill::parse(&body).map_or(Message::Dropped, Message::Autofill);
+        }
         if !trusted || body.len() > crate::security::ipc::MAX_MESSAGE_BYTES {
             self.rejected_messages.set(self.rejected_messages.get() + 1);
             return Message::Dropped;
@@ -951,6 +958,10 @@ impl ContentShared {
         match self.accept_message(&source_url, body) {
             Message::Browser(body) => sink.send(ViewEvent::Ipc { source_url, body }),
             Message::Login(message) => sink.send(ViewEvent::Login {
+                source_url,
+                message,
+            }),
+            Message::Autofill(message) => sink.send(ViewEvent::Autofill {
                 source_url,
                 message,
             }),
