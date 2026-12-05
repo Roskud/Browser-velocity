@@ -1095,7 +1095,7 @@ impl WebViewDelegate for ViewCore {
         self.sink.send(ViewEvent::CloseRequested);
     }
 
-    fn load_web_resource(&self, _webview: WebView, load: servo::WebResourceLoad) {
+    fn load_web_resource(&self, webview: WebView, load: servo::WebResourceLoad) {
         // A redirect of the tab's document is a navigation the policy
         // decides, as WebView2 announces it: Servo does not ask about it.
         if let Kind::Content { shared } = &self.kind {
@@ -1133,7 +1133,7 @@ impl WebViewDelegate for ViewCore {
             return;
         };
         // A PDF's viewer (`pdf`): never the network's.
-        let Some(load) = crate::pdf::serve(load) else {
+        let Some(load) = crate::pdf::serve(load, webview.id()) else {
             return;
         };
         if let Kind::Content { shared } = &self.kind {
@@ -1452,7 +1452,19 @@ impl PopupBackend for ServoPopup {
 
     #[cfg(windows)]
     fn engine_settings(&self) -> Option<velocity_browser::webview::win::PopupSettings> {
-        None
+        // Servo has no form filling or password saving of its own: the
+        // browser's (page scripts that offer it in a tab's bar) are not given
+        // to an extension's window, which has no bar. Nor drag regions.
+        // Behind a page that paints none: what Servo clears each view's
+        // picture with.
+        let clear = servo::prefs::get().shell_background_color_rgba;
+        let [r, g, b, a] = clear.map(|part| (part.clamp(0.0, 1.0) * 255.0).round() as u8);
+        Some(velocity_browser::webview::win::PopupSettings {
+            background: (r, g, b, a),
+            drag_regions: false,
+            general_autofill: false,
+            password_autosave: false,
+        })
     }
 
     #[cfg(windows)]
@@ -1736,6 +1748,19 @@ impl ContentBackend for ServoContent {
         match self.0.webview() {
             Some(webview) => {
                 webview.set_audio_muted(muted);
+                true
+            }
+            None => false,
+        }
+    }
+
+    // The engine's media players play at the page's volume times this, in
+    // every frame and on the pages after (engines/patches/servo-constellation
+    // VELOCITY-CHANGES.md). Web Audio is not changed.
+    fn set_volume(&self, percent: u16) -> bool {
+        match self.0.webview() {
+            Some(webview) => {
+                webview.set_audio_volume(f64::from(percent.min(300)) / 100.0);
                 true
             }
             None => false,

@@ -1060,6 +1060,12 @@ pub trait ContentBackend {
     /// Takes the page out of its own (HTML) fullscreen: the browser left it
     /// (Escape, another tab). Nothing where the engine leaves it by itself.
     fn leave_fullscreen(&self) {}
+    /// Plays the page's sound at `percent` (100 as the page plays it, up to
+    /// 300), on this page and the ones after it; false where the engine
+    /// cannot, and the browser does it in the page (`browser::volume`).
+    fn set_volume(&self, _percent: u16) -> bool {
+        false
+    }
     /// Asks the engine to suspend the page; false when it cannot be asked
     /// (`answered` never runs).
     fn suspend(&self, answered: Box<dyn FnOnce(bool)>) -> bool;
@@ -1348,6 +1354,12 @@ impl ContentView {
     /// needs telling that the browser left it.
     pub fn leave_fullscreen(&self) {
         self.inner.leave_fullscreen();
+    }
+
+    /// Plays the page's sound at `percent` (100 as the page plays it);
+    /// false where the engine cannot and the page must be asked to.
+    pub fn set_volume(&self, percent: u16) -> bool {
+        self.inner.set_volume(percent)
     }
 
     /// Asks the engine to suspend the page (scripts paused). The view must

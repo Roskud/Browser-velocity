@@ -138,6 +138,8 @@ use rand::{RngExt, SeedableRng, make_rng};
 use rustc_hash::{FxHashMap, FxHashSet};
 // Velocity: muting a WebView (`velocity_set_audio_muted`).
 use servo_media::{ClientContextId, ServoMedia};
+// Velocity: a WebView's volume (`velocity_set_audio_volume`).
+use servo_media_gstreamer::velocity_volume;
 use script_traits::{
     ConstellationInputEvent, DiscardBrowsingContext, DocumentActivity, MouseButtons,
     NewPipelineInfo, ScriptThreadMessage, UpdatePipelineIdReason,
@@ -405,6 +407,10 @@ pub struct Constellation<STF, SWF> {
     /// Velocity: the WebViews whose sound the embedder muted
     /// (`velocity_set_audio_muted`).
     velocity_muted: FxHashSet<WebViewId>,
+
+    /// Velocity: the WebViews whose volume the embedder set, other than 1
+    /// (`velocity_set_audio_volume`).
+    velocity_volume: FxHashMap<WebViewId, f64>,
 
     /// A channel for the constellation to send messages to the font
     /// cache thread.
@@ -736,6 +742,7 @@ where
                     velocity_partitions: state.velocity_partitions,
                     velocity_partition_of: Default::default(),
                     velocity_muted: Default::default(),
+                    velocity_volume: Default::default(),
                     system_font_service: state.system_font_service,
                     sw_managers: Default::default(),
                     message_ports: Default::default(),
@@ -1425,6 +1432,9 @@ where
             },
             EmbedderToConstellationMessage::VelocitySetAudioMuted(webview_id, muted) => {
                 self.velocity_set_audio_muted(webview_id, muted);
+            },
+            EmbedderToConstellationMessage::VelocitySetAudioVolume(webview_id, level) => {
+                self.velocity_set_audio_volume(webview_id, level);
             },
             EmbedderToConstellationMessage::MediaSessionAction(action) => {
                 self.handle_media_session_action_msg(action);
@@ -3021,7 +3031,19 @@ where
         let Some(pipeline) = self.pipelines.remove(&pipeline_id) else {
             return;
         };
-        // Velocity: the media backend forgets the document's muting.
+        // Velocity: the media backend forgets the document's muting and
+        // volume.
+        if self.velocity_volume.contains_key(&pipeline.webview_id) {
+            velocity_volume::velocity_set_tab_level(velocity_media_context(pipeline_id), 1.0);
+            if !self.webviews.contains_key(&pipeline.webview_id) &&
+                !self
+                    .pipelines
+                    .values()
+                    .any(|other| other.webview_id == pipeline.webview_id)
+            {
+                self.velocity_volume.remove(&pipeline.webview_id);
+            }
+        }
         if self.velocity_muted.contains(&pipeline.webview_id) {
             ServoMedia::get().mute(&velocity_media_context(pipeline_id), false);
             if !self.webviews.contains_key(&pipeline.webview_id) &&
@@ -5914,10 +5936,33 @@ where
         }
     }
 
-    /// Velocity: a new document of a muted WebView starts muted.
+    /// Velocity: sets the volume of every document of the WebView, in all
+    /// its frames; a document it loads later starts at it
+    /// (`velocity_mute_new_pipeline`). The media backend multiplies the
+    /// page's own volume by it.
+    fn velocity_set_audio_volume(&mut self, webview_id: WebViewId, level: f64) {
+        if level == 1.0 {
+            if self.velocity_volume.remove(&webview_id).is_none() {
+                return;
+            }
+        } else {
+            self.velocity_volume.insert(webview_id, level);
+        }
+        for pipeline in self.pipelines.values() {
+            if pipeline.webview_id == webview_id {
+                velocity_volume::velocity_set_tab_level(velocity_media_context(pipeline.id), level);
+            }
+        }
+    }
+
+    /// Velocity: a new document of a muted WebView starts muted, and one of
+    /// a WebView made louder or quieter at its volume.
     fn velocity_mute_new_pipeline(&self, pipeline: &Pipeline) {
         if self.velocity_muted.contains(&pipeline.webview_id) {
             ServoMedia::get().mute(&velocity_media_context(pipeline.id), true);
+        }
+        if let Some(level) = self.velocity_volume.get(&pipeline.webview_id) {
+            velocity_volume::velocity_set_tab_level(velocity_media_context(pipeline.id), *level);
         }
     }
 

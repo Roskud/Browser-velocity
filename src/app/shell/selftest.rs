@@ -202,6 +202,24 @@ function out(text) { document.title = "Velocity Media: " + text; }
 })();
 </script></body></html>"#;
 
+/// A page that asks for full screen when clicked; its title says what
+/// came of it.
+const FULLSCREEN_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Velocity Fullscreen Page</title></head>
+<body style="margin:0"><button id="go" style="position:fixed;left:0;top:0;width:100%;height:40%">full screen</button>
+<script>
+document.getElementById("go").addEventListener("click", function () {
+  document.documentElement.requestFullscreen().then(function () {}, function (e) { document.title = "Velocity Fullscreen: refused " + e; });
+});
+document.addEventListener("fullscreenchange", function () {
+  document.title = "Velocity Fullscreen: " + (document.fullscreenElement ? "in" : "out");
+});
+requestAnimationFrame(function () { requestAnimationFrame(function () { setTimeout(function () { document.title += " (painted)"; }, 50); }); });
+</script></body></html>"#;
+
+/// A page that plays the tone once, by itself (muted, so that it may).
+const PLAYING_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Velocity Playing Page</title></head>
+<body><audio src="/tone.wav" autoplay muted></audio></body></html>"#;
+
 /// One second of a 440 Hz tone at half the full scale: 8 kHz, mono,
 /// 16-bit PCM in a WAV file.
 fn tone_wav() -> Vec<u8> {
@@ -587,6 +605,18 @@ fn serve(
             MEDIA_PAGE.as_bytes().to_vec(),
         ),
         "/tone.wav" => ("200 OK", "audio/wav", "", tone_wav()),
+        "/fullscreen-page" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            "",
+            FULLSCREEN_PAGE.as_bytes().to_vec(),
+        ),
+        "/playing-page" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            "",
+            PLAYING_PAGE.as_bytes().to_vec(),
+        ),
         "/shown-in-its-tab.pdf" => ("200 OK", "application/pdf", "", square_pdf()),
         "/find-page" => (
             "200 OK",
@@ -919,6 +949,9 @@ pub struct SelfTest {
     extension_closed: Option<Instant>,
     /// What was seen of the extension's window, for the report.
     extension_window: String,
+    /// What the engine had of the extension's window's forms: (filled,
+    /// passwords saved), once `step_extension` read it.
+    extension_window_forms: Option<(bool, bool)>,
     /// Progress of the content-filter step.
     blocking_phase: u8,
     /// Whether the first check of that step ran before the per-host
@@ -1339,6 +1372,11 @@ impl SelfTest {
                     run: step_pdf_text,
                 },
                 Step {
+                    name: "pdf_is_saved_from_its_viewer",
+                    timeout: second(20),
+                    run: step_pdf_save,
+                },
+                Step {
                     name: "site_notification_is_shown_by_windows",
                     timeout: second(20),
                     run: step_site_toast,
@@ -1347,6 +1385,16 @@ impl SelfTest {
                     name: "sound_is_decoded_and_played_by_the_engine",
                     timeout: second(30),
                     run: step_media,
+                },
+                Step {
+                    name: "page_fullscreen_is_entered_and_left",
+                    timeout: second(20),
+                    run: step_page_fullscreen,
+                },
+                Step {
+                    name: "tab_shows_that_it_plays",
+                    timeout: second(20),
+                    run: step_playing,
                 },
                 Step {
                     name: "password_is_saved_and_filled",
@@ -1467,6 +1515,11 @@ impl SelfTest {
                     name: "extension_installed_and_kept_to_websites",
                     timeout: second(60),
                     run: step_extension,
+                },
+                Step {
+                    name: "extension_window_fills_forms_as_chosen",
+                    timeout: second(5),
+                    run: step_extension_window_forms,
                 },
                 Step {
                     name: "webauthn_signs_in_with_a_passkey_in_a_tab",
@@ -1625,6 +1678,7 @@ impl SelfTest {
             extension_ui_asked: None,
             extension_closed: None,
             extension_window: String::new(),
+            extension_window_forms: None,
             blocking_phase: 0,
             blocking_under_catch_all: false,
             clear_phase: 0,
@@ -6335,37 +6389,66 @@ fn extension_window_on_screen(
 }
 
 /// What the engine has of the extension window's settings, against what the
-/// browser gives it: white behind a page that paints no background, no drag
-/// regions of the window declared by its page, and forms as the user chose.
+/// browser gives it: white behind a page that paints no background and no
+/// drag regions of the window declared by its page. Its forms (filled and
+/// saved as the user chose) are kept in `forms` for
+/// `step_extension_window_forms`.
 #[cfg(windows)]
-fn extension_window_settings(win: &BrowserWindow, core: &super::Core) -> Result<String, String> {
+fn extension_window_settings(
+    win: &BrowserWindow,
+    forms: &mut Option<(bool, bool)>,
+) -> Result<String, String> {
     let Some(seen) = win
         .extension_popup_view()
         .and_then(|view| view.engine_settings())
     else {
         return Err("the engine did not say how the extension's window is set up".into());
     };
-    let wanted = crate::webview::win::PopupSettings {
-        background: crate::webview::host::EXTENSION_BACKGROUND,
-        drag_regions: false,
-        general_autofill: core.settings.general_autofill,
-        password_autosave: core.settings.password_autosave,
-    };
-    if seen != wanted {
+    *forms = Some((seen.general_autofill, seen.password_autosave));
+    let wanted = (crate::webview::host::EXTENSION_BACKGROUND, false);
+    if (seen.background, seen.drag_regions) != wanted {
         return Err(format!(
-            "the engine has the extension's window set up as {seen:?}, expected {wanted:?}"
+            "the engine has the extension's window set up as {seen:?}, expected background {:?} and no drag regions",
+            wanted.0
         ));
     }
-    Ok(format!(
-        "the engine has white behind its page, no drag regions of the window for it, and form filling {} and password saving {} as chosen",
-        if seen.general_autofill { "on" } else { "off" },
-        if seen.password_autosave { "on" } else { "off" }
-    ))
+    Ok("the engine has white behind its page and no drag regions of the window for it".into())
 }
 
 #[cfg(not(windows))]
-fn extension_window_settings(_win: &BrowserWindow, _core: &super::Core) -> Result<String, String> {
+fn extension_window_settings(
+    _win: &BrowserWindow,
+    _forms: &mut Option<(bool, bool)>,
+) -> Result<String, String> {
     Err("extension windows are WebView2's".into())
+}
+
+/// The extension's window opened by `step_extension` fills forms and saves
+/// passwords as the user chose.
+fn step_extension_window_forms(test: &mut SelfTest, app: &mut App, _first: bool) -> Poll {
+    if crate::webview::engine::Engine::current() == crate::webview::engine::Engine::Servo {
+        return Poll::Skip(
+            "not done on Servo: Servo fills no forms and saves no passwords of its own, and the browser's own form filling is offered in a tab's bar, which an extension's window has not (docs/SERVO-PARITY.md)".into(),
+        );
+    }
+    let Some((general_autofill, password_autosave)) = test.extension_window_forms else {
+        return Poll::Skip(
+            "the extension's window was not opened in this run (extension_installed_and_kept_to_websites)".into(),
+        );
+    };
+    let settings = &app.core.settings;
+    let wanted = (settings.general_autofill, settings.password_autosave);
+    if (general_autofill, password_autosave) != wanted {
+        return Poll::Fail(format!(
+            "the engine has form filling {general_autofill} and password saving {password_autosave} in the extension's window, expected {} and {}",
+            wanted.0, wanted.1
+        ));
+    }
+    Poll::Pass(format!(
+        "the engine has form filling {} and password saving {} in the extension's window, as chosen",
+        if general_autofill { "on" } else { "off" },
+        if password_autosave { "on" } else { "off" }
+    ))
 }
 
 /// What a document answered to `EXTENSION_PROBE`.
@@ -7072,7 +7155,7 @@ fn step_extension(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                 Ok(seen) => seen,
                 Err(why) => return Poll::Fail(why),
             };
-            let set_up = match extension_window_settings(win, &app.core) {
+            let set_up = match extension_window_settings(win, &mut test.extension_window_forms) {
                 Ok(seen) => seen,
                 Err(why) => return Poll::Fail(why),
             };
@@ -7608,6 +7691,82 @@ fn step_pdf_text(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     }
 }
 
+/// The PDF viewer's save button hands the document to the browser's
+/// downloads: the same bytes are saved, and the viewer stays in the tab.
+/// Runs on the PDF `pdf_is_shown_in_its_tab` left in the tab.
+fn step_pdf_save(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    if crate::webview::engine::Engine::current() != crate::webview::engine::Engine::Servo {
+        return Poll::Skip("this engine shows PDFs with a viewer of its own".into());
+    }
+    let Some(id) = test.first_tab else {
+        return Poll::Fail("no tab".into());
+    };
+    let core = &mut app.core;
+    let Some(win) =
+        main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
+    else {
+        return Poll::Fail("no window".into());
+    };
+    let on_viewer = |win: &BrowserWindow| {
+        win.strip.get(id).is_some_and(|tab| {
+            tab.url.starts_with("https://velocity-pdf.localhost/")
+                && tab.title == "shown-in-its-tab.pdf"
+        })
+    };
+    if !on_viewer(win) {
+        return Poll::Fail("the PDF's viewer is not in the tab".into());
+    }
+    let dir = test.download_dir.clone();
+    if first {
+        if let Err(err) = crate::browser::handlers::set_setting(
+            win,
+            core,
+            "download_dir",
+            json!(dir.to_string_lossy()),
+        ) {
+            return Poll::Fail(err.to_string());
+        }
+        for (_, view) in win.views() {
+            view.set_download_dir(dir.clone());
+        }
+        let Some(view) = win.view(id) else {
+            return Poll::Fail("no view".into());
+        };
+        view.eval("document.getElementById('save').click()");
+        return Poll::Pending;
+    }
+    let rows = core
+        .db
+        .call(|conn| crate::downloads::list(conn, "shown-in-its-tab", 5, 0, false))
+        .unwrap_or_default();
+    let Some(row) = rows.first() else {
+        return Poll::Pending;
+    };
+    match row.state {
+        crate::downloads::DownloadState::Completed
+            if !PathBuf::from(&row.path).starts_with(&dir) =>
+        {
+            Poll::Fail(format!("saved outside the download folder: {}", row.path))
+        }
+        crate::downloads::DownloadState::Completed => match std::fs::read(&row.path) {
+            Ok(bytes) if bytes == square_pdf() => Poll::Pass(format!(
+                "saved as {} ({} bytes, the document's own), the viewer still shown",
+                PathBuf::from(&row.path)
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                bytes.len()
+            )),
+            Ok(bytes) => Poll::Fail(format!("saved {} bytes, not the document's", bytes.len())),
+            Err(err) => Poll::Fail(format!("cannot read the saved file: {err}")),
+        },
+        crate::downloads::DownloadState::InProgress | crate::downloads::DownloadState::Paused => {
+            Poll::Pending
+        }
+        other => Poll::Fail(format!("the save ended as {other:?}: {:?}", row.error)),
+    }
+}
+
 /// A site's notification goes to Windows, as WebView2's do: the toast is
 /// handed over and turns up in the notification centre, and is taken out
 /// of it again.
@@ -7686,6 +7845,114 @@ fn step_media(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         return Poll::Pending;
     };
     media_verdict(&said)
+}
+
+/// A page's own full screen (a video's button): a click on the page asks
+/// for it, the window goes full screen with it, and when the browser leaves
+/// it (Escape), the page is told and leaves it too.
+fn step_page_fullscreen(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    if crate::webview::engine::Engine::current() != crate::webview::engine::Engine::Servo {
+        return Poll::Skip("checked on Servo, whose full screen the browser wires itself".into());
+    }
+    let url = test.server.url("/fullscreen-page");
+    let Some(id) = test.first_tab else {
+        return Poll::Fail("no tab".into());
+    };
+    let core = &mut app.core;
+    let Some(win) =
+        main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
+    else {
+        return Poll::Fail("no window".into());
+    };
+    if first {
+        test.find_phase = 0;
+        test.upload_clicks = 0;
+        test.upload_clicked = None;
+        win.activate_tab(core, id);
+        win.navigate_display(core, id, &url, true, false);
+        return Poll::Pending;
+    }
+    let Some(title) = win
+        .strip
+        .get(id)
+        .filter(|tab| !tab.loading && tab.url == url)
+        .map(|tab| tab.title.clone())
+    else {
+        return Poll::Pending;
+    };
+    let window_full = win.window.fullscreen().is_some();
+    test.progress = Some(format!(
+        "phase {}; clicks sent: {}; title: {title:?}; window full screen: {window_full}",
+        test.find_phase, test.upload_clicks
+    ));
+    match test.find_phase {
+        0 if title.starts_with("Velocity Fullscreen: refused") => Poll::Fail(title),
+        0 if win.page_fullscreen && window_full && title == "Velocity Fullscreen: in" => {
+            // Escape, as the browser handles it.
+            win.set_page_fullscreen(false);
+            test.find_phase = 1;
+            Poll::Pending
+        }
+        0 => {
+            if title.ends_with(PAINTED)
+                && test
+                    .upload_clicked
+                    .is_none_or(|at| at.elapsed() > CLICK_PATIENCE)
+            {
+                let page_height = (win.logical_size().1 - win.chrome_height()).max(100.0);
+                let clicked = win
+                    .view(id)
+                    .is_some_and(|view| view.synthetic_left_click(80.0, page_height * 0.2));
+                if !clicked {
+                    return Poll::Fail("the click could not be sent".into());
+                }
+                test.upload_clicks += 1;
+                test.upload_clicked = Some(Instant::now());
+            }
+            Poll::Pending
+        }
+        1 if title == "Velocity Fullscreen: out" && !window_full && !win.page_fullscreen => {
+            Poll::Pass(format!(
+                "a click took the page and the window full screen ({} click(s)); Escape took both out",
+                test.upload_clicks
+            ))
+        }
+        _ => Poll::Pending,
+    }
+}
+
+/// A tab whose page plays sound says so (its sound icon), from the
+/// engine: on Servo, the page's media session playing.
+fn step_playing(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    if development_shell() {
+        return Poll::Skip("the development shell plays what the machine's own plugins can".into());
+    }
+    let url = test.server.url("/playing-page");
+    let Some(id) = test.first_tab else {
+        return Poll::Fail("no tab".into());
+    };
+    let core = &mut app.core;
+    let Some(win) =
+        main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
+    else {
+        return Poll::Fail("no window".into());
+    };
+    if first {
+        if let Some(tab) = win.strip.get_mut(id) {
+            tab.audible = false;
+        }
+        win.activate_tab(core, id);
+        win.navigate_display(core, id, &url, true, false);
+        return Poll::Pending;
+    }
+    let Some(tab) = win.strip.get(id).filter(|tab| tab.url == url) else {
+        return Poll::Pending;
+    };
+    if tab.audible {
+        Poll::Pass("the tab said it plays".into())
+    } else {
+        Poll::Pending
+    }
 }
 
 /// What the media page's title says, judged: a second of tone decoded, a

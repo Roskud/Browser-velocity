@@ -361,3 +361,7 @@ content scripts), это работа в движке. Это относится
   `windows.onBoundsChanged`, `proxy`, `privacy`, `browsingData`,
   `readingList`, `devtools.*`. Chromium (WebView2) даёт расширениям все
   `chrome.*`; runtime браузера — только перечисленное в этом файле.
+- В окне расширения (popup под кнопкой на панели) нет автозаполнения форм и
+  сохранения паролей: у Servo их нет своих, а браузерные предлагаются в
+  панели вкладки, которой у этого окна нет. Не сделано: самотест
+  `extension_window_fills_forms_as_chosen` на Servo — skip с этой причиной.

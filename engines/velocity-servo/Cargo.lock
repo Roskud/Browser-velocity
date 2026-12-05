@@ -7366,6 +7366,7 @@ dependencies = [
  "servo-fonts",
  "servo-layout-api",
  "servo-media",
+ "servo-media-gstreamer",
  "servo-media-thread",
  "servo-net",
  "servo-net-traits",

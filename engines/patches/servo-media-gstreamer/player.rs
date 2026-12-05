@@ -4,7 +4,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, Once};
 use std::time;
@@ -138,6 +138,8 @@ struct PlayerInner {
     // which the page sets (`el.muted`): a page cannot unmute a muted tab.
     tab_muted: Cell<bool>,
     volume: Cell<f64>,
+    // Velocity: the tab's volume (`velocity_volume`), times the page's.
+    tab_level: Cell<f64>,
     stream_type: StreamType,
     last_metadata: Option<Metadata>,
     cat: gstreamer::DebugCategory,
@@ -291,8 +293,14 @@ impl PlayerInner {
         }
 
         self.volume.set(volume);
-        self.player.set_volume(volume);
+        self.player.set_volume(volume * self.tab_level.get());
         Ok(())
+    }
+
+    // Velocity: see `tab_level`.
+    fn set_tab_level(&mut self, level: f64) {
+        self.tab_level.set(level);
+        self.player.set_volume(self.volume.get() * level);
     }
 
     pub fn volume(&self) -> f64 {
@@ -459,6 +467,9 @@ pub struct GStreamerPlayer {
     /// Velocity: the tab is muted by the browser (`PlayerInner::tab_muted`),
     /// kept here too for a player that is not set up yet.
     tab_muted: AtomicBool,
+    /// Velocity: the tab's volume (`velocity_volume`), kept here too for a
+    /// player that is not set up yet: the bits of an `f64`.
+    tab_level: AtomicU64,
     /// Indicates whether the type of media stream to be played is a live stream.
     stream_type: StreamType,
     /// Decorator used to setup the video sink and process the produced frames.
@@ -496,6 +507,7 @@ impl GStreamerPlayer {
             video_renderer,
             is_ready: Arc::new(Once::new()),
             tab_muted: AtomicBool::new(false),
+            tab_level: AtomicU64::new(1.0f64.to_bits()),
             stream_type,
             render: Arc::new(Mutex::new(GStreamerRender::new(gl_context))),
             download_buffering_enabled: AtomicBool::new(false),
@@ -662,6 +674,7 @@ impl GStreamerPlayer {
             muted: Cell::new(DEFAULT_MUTED),
             tab_muted: Cell::new(false),
             volume: Cell::new(DEFAULT_VOLUME),
+            tab_level: Cell::new(1.0),
             stream_type: self.stream_type,
             last_metadata: None,
             cat: gstreamer::DebugCategory::get("servoplayer").unwrap(),
@@ -673,6 +686,10 @@ impl GStreamerPlayer {
         // Velocity: a player made in a muted tab starts muted.
         if self.tab_muted.load(Ordering::Relaxed) {
             inner.lock().unwrap().set_tab_muted(true);
+        }
+        let level = f64::from_bits(self.tab_level.load(Ordering::Relaxed));
+        if level != 1.0 {
+            inner.lock().unwrap().set_tab_level(level);
         }
         let observer = self.observer.clone();
         // Handle `end-of-stream` signal.
@@ -1075,6 +1092,25 @@ impl GStreamerPlayer {
             .borrow()
             .as_ref()
             .map(|inner| inner.lock().unwrap().player.is_muted())
+    }
+
+    /// Velocity: the tab's volume (`velocity_volume`): the player plays at
+    /// the page's volume times `level`; one not set up yet takes it on when
+    /// it is.
+    pub fn velocity_set_tab_level(&self, level: f64) {
+        self.tab_level.store(level.to_bits(), Ordering::Relaxed);
+        if let Some(inner) = self.inner.borrow().as_ref() {
+            inner.lock().unwrap().set_tab_level(level);
+        }
+    }
+
+    /// Velocity: the volume the player plays at; `None` before it is set
+    /// up.
+    pub fn velocity_output_volume(&self) -> Option<f64> {
+        self.inner
+            .borrow()
+            .as_ref()
+            .map(|inner| inner.lock().unwrap().player.volume())
     }
 }
 

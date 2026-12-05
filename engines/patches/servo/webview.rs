@@ -713,6 +713,18 @@ impl WebView {
             .send(EmbedderToConstellationMessage::ExitFullScreen(self.id()));
     }
 
+    /// Velocity: the volume of all media elements of this [`WebView`], in
+    /// every frame and on the pages it loads later: 1 as the pages play it,
+    /// 0 to 3. Multiplies a page's own volume.
+    pub fn set_audio_volume(&self, level: f64) {
+        self.servo()
+            .constellation_proxy()
+            .send(EmbedderToConstellationMessage::VelocitySetAudioVolume(
+                self.id(),
+                level,
+            ));
+    }
+
     /// Velocity: mute or unmute all sound of this [`WebView`]: media
     /// elements and audio contexts in every frame, including those made
     /// later. Kept apart from a page's own `muted`, which cannot undo it.
