@@ -281,6 +281,17 @@ impl Host {
     /// (a redirect or an upgrade to https), or nothing (None). Asked for
     /// every request of a tab's pages, the tab's own page first.
     pub fn net_request(&mut self, request: &super::dnr::RequestInfo) -> Option<calls::NetAction> {
+        // The browser's own documents, and what its pages ask for, are not
+        // the extensions' to block or send elsewhere.
+        let reserved = |url: &str| crate::navigation::internal::targets_reserved_origin(url);
+        if reserved(request.url.as_str())
+            || request
+                .tab
+                .and_then(|tab| self.tabs.get(&tab))
+                .is_some_and(|info| reserved(&info.url))
+        {
+            return None;
+        }
         let private = request
             .tab
             .and_then(|tab| self.tabs.get(&tab))

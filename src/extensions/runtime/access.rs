@@ -228,6 +228,16 @@ impl Access {
     /// May it read and script a page at `address` (in tab `tab`)? Its host
     /// permissions, or the tab the user gave it with `activeTab`.
     pub fn may_access(&self, address: &str, tab: Option<u64>) -> bool {
+        // The browser's own pages are no extension's, whatever it was
+        // given: on Servo they are at https addresses of their own
+        // (`navigation::internal`), which `<all_urls>` would match.
+        if crate::navigation::internal::targets_reserved_origin(address)
+            || address
+                .get(..9)
+                .is_some_and(|scheme| scheme.eq_ignore_ascii_case("velocity:"))
+        {
+            return false;
+        }
         if tab.is_some_and(|tab| self.has("activeTab") && self.active_tabs.contains(&tab)) {
             return true;
         }
@@ -265,6 +275,25 @@ mod tests {
 
     fn manifest(json: &str) -> Manifest {
         Manifest::parse(json.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn the_browser_s_own_pages_are_no_extension_s() {
+        let all = manifest(
+            r#"{"manifest_version":3,"name":"All","version":"1","permissions":["activeTab"],
+                "host_permissions":["<all_urls>"]}"#,
+        );
+        let mut access = Access::of(&all, None, false);
+        access.grant_active_tab(1);
+        assert!(access.may_access("https://example.com/", None));
+        for page in [
+            "https://velocity-internal.localhost/settings",
+            "https://velocity-ui.localhost/chrome.html",
+            "velocity://settings",
+        ] {
+            assert!(!access.may_access(page, None), "{page}");
+            assert!(!access.may_access(page, Some(1)), "{page} with activeTab");
+        }
     }
 
     #[test]
