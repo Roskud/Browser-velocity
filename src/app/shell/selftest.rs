@@ -5034,6 +5034,23 @@ fn step_tab_move(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         return Poll::Pending;
     }
     let hits = requests(test);
+    // What a time-out reports: where the step was waiting.
+    if let Some(check) = test.tab_move.as_ref() {
+        let tab = app.windows.iter().find_map(|(id, win)| {
+            win.strip.get(check.tab).map(|tab| {
+                (
+                    *id == check.home,
+                    tab.loading,
+                    win.view(check.tab).map(|view| view.id),
+                )
+            })
+        });
+        test.progress = Some(format!(
+            "phase {}; the tab (in its first window, loading, view): {tab:?}; {} window(s); {hits} request(s) for the page",
+            check.phase,
+            app.windows.len(),
+        ));
+    }
     let Some(check) = test.tab_move.as_mut() else {
         return Poll::Fail("the step was not started".into());
     };
