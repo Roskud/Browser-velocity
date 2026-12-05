@@ -156,6 +156,18 @@ script, `storage`):
 
 Прогон здесь (Linux, debug): 5 из 5.
 
+**Signal Skip 3.0.3 на Servo** (`velocity-servo-extcheck <папка
+распакованного расширения>` — разведка, а не проверка; пакет в репозиторий не
+входит). Его настоящие фон и popup запущены через runtime браузера:
+- фон (`background.js`, MV3 worker на странице браузера): `storage.local.get`,
+  дважды `permissions.contains`, бейдж — без отказов, как в Chromium;
+- popup (Vue, модули с `crossorigin`) отрисовался и показывает свои настройки
+  («Signal Skip Enabled Version: 3.0.3 Sites: VK YouTube RuTube …»), его
+  вызовы `storage.local.get/set`, `permissions.contains`, `tabs.query`,
+  `action.setBadgeText` выполнены без отказов.
+Не проверено: переключение сайта в popup (нужен щелчок и окно разрешения
+браузера) и `content.js` на настоящем сайте.
+
 **Найдено при проверке: `'self'` в CSP.** Servo проверяет `'self'` через
 origin, который для незнакомой схемы непрозрачный, поэтому
 `script-src 'self'` запрещал странице расширения её же скрипты (страница

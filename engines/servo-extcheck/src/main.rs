@@ -299,8 +299,203 @@ fn write_extension(dir: &Path) {
     }
 }
 
+/// `velocity-servo-extcheck <folder>`: not a check - the background of the
+/// extension in `<folder>` (an unpacked package), then its popup, are run on
+/// Servo for a while, and what they ask of the browser, and what they get
+/// refused, is printed. For trying real extensions out.
+fn explore(folder: &Path) {
+    let manifest_text =
+        std::fs::read_to_string(folder.join("manifest.json")).expect("its manifest.json");
+    let manifest = Manifest::parse(manifest_text.as_bytes()).expect("a manifest");
+    let mut document = manifest.document().clone();
+    document.remove("key");
+    let manifest_json = Value::Object(document.clone()).to_string();
+    let data = std::env::temp_dir().join(format!("velocity-extexplore-{}", std::process::id()));
+    let access = Access::of(&manifest, None, false);
+    let mut runtime = Runtime::default();
+    runtime.add(Extension::new(
+        ID.into(),
+        folder.to_path_buf(),
+        data.clone(),
+        manifest,
+        access,
+    ));
+    let rendering: Rc<dyn RenderingContext> = Rc::new(
+        SoftwareRenderingContext::new(PhysicalSize {
+            width: 640,
+            height: 480,
+        })
+        .expect("a software rendering context"),
+    );
+    rendering
+        .make_current()
+        .expect("the rendering context made current");
+    let mut protocols = servo::protocol_handler::ProtocolRegistry::default();
+    protocols
+        .register(
+            "chrome-extension",
+            ExtensionFiles {
+                manifest: document.clone(),
+                files: folder.to_path_buf(),
+            },
+        )
+        .expect("chrome-extension is not a scheme Servo keeps");
+    let servo = ServoBuilder::default()
+        .protocol_registry(protocols)
+        .event_loop_waker(Box::new(Waker(Arc::new(AtomicBool::new(false)))))
+        .build();
+    let messages: Rc<RefCell<Vec<(WebViewId, String)>>> = Rc::default();
+    let open = |path: &str| {
+        let address = format!("chrome-extension://{ID}/{path}");
+        let scripts = Rc::new(UserContentManager::new(&servo));
+        scripts.add_script(Rc::new(UserScript::new(
+            part_script(&manifest_json, None),
+            None,
+        )));
+        let events = Rc::new(Delegate {
+            messages: messages.clone(),
+            ..Delegate::default()
+        });
+        let view = WebViewBuilder::new(&servo, rendering.clone())
+            .delegate(events.clone())
+            .user_content_manager(scripts)
+            .url(url::Url::parse(&address).expect("an address"))
+            .build();
+        (view, events, address)
+    };
+    let windows = WindowsOfCaller {
+        current: Some(1),
+        last_focused: Some(1),
+    };
+    // Each part: its view, its events, who it is to the runtime, its name.
+    let mut parts: Vec<(WebView, Rc<Delegate>, Caller, &str)> = Vec::new();
+    if let Some(path) = velocity_browser::extensions::runtime::resources::background_path(&document)
+    {
+        let (view, events, address) = open(&path);
+        let endpoint = Endpoint {
+            extension: ID.into(),
+            place: Place::Background,
+        };
+        runtime.part_started(endpoint.clone());
+        parts.push((
+            view,
+            events,
+            Caller {
+                endpoint,
+                url: address,
+                windows,
+            },
+            "background",
+        ));
+    }
+    // Its popup, once the background had a moment, as a click on its
+    // button would open it.
+    let popup_path = document
+        .get("action")
+        .or_else(|| document.get("browser_action"))
+        .and_then(|action| action.get("default_popup"))
+        .and_then(Value::as_str)
+        .map(|path| path.trim_start_matches('/').to_string());
+    let tabs = vec![TabInfo {
+        id: 1,
+        window_id: 1,
+        url: "https://www.youtube.com/watch?v=1".into(),
+        title: "YouTube".into(),
+        active: true,
+        ..TabInfo::default()
+    }];
+    let mut asked: std::collections::BTreeMap<String, (usize, Vec<String>)> = Default::default();
+    let start = Instant::now();
+    let mut popup_opened = false;
+    while start.elapsed() < Duration::from_secs(20) {
+        servo.spin_event_loop();
+        if !popup_opened && start.elapsed() > Duration::from_secs(5) {
+            popup_opened = true;
+            if let Some(path) = &popup_path {
+                let (view, events, address) = open(path);
+                let endpoint = Endpoint {
+                    extension: ID.into(),
+                    place: Place::Page(2),
+                };
+                runtime.part_started(endpoint.clone());
+                parts.push((
+                    view,
+                    events,
+                    Caller {
+                        endpoint,
+                        url: address,
+                        windows,
+                    },
+                    "popup",
+                ));
+            }
+        }
+        let pending: Vec<_> = messages.borrow_mut().drain(..).collect();
+        for (from, text) in pending {
+            let Ok(message) = serde_json::from_str::<Value>(&text) else {
+                continue;
+            };
+            let Some((_, _, caller, name)) = parts.iter().find(|(view, ..)| view.id() == from)
+            else {
+                continue;
+            };
+            let method = message["method"]
+                .as_str()
+                .or_else(|| message["type"].as_str())
+                .unwrap_or("?");
+            let entry = asked.entry(format!("{name} {method}")).or_default();
+            entry.0 += 1;
+            let effects = runtime.from_part(caller, &message, &tabs);
+            for (to, out) in &effects.send {
+                if out["type"] == "error" {
+                    entry
+                        .1
+                        .push(out["message"].as_str().unwrap_or_default().to_string());
+                }
+                if let Some((view, ..)) = parts
+                    .iter()
+                    .find(|(_, _, caller, _)| caller.endpoint == *to)
+                {
+                    view.evaluate_javascript(format!("window.__velocityExtDeliver({out})"), |_| {});
+                }
+            }
+            for request in effects.requests {
+                println!("the browser would be asked to: {:?}", request.request);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    for (view, events, caller, name) in &parts {
+        let shown = evaluate(
+            &servo,
+            view,
+            "(document.body ? document.body.innerText : '').replace(/\\s+/g, ' ').slice(0, 300)",
+        );
+        println!(
+            "{name} {}: title {:?}; it shows: {shown}",
+            caller.url,
+            events.title.borrow()
+        );
+    }
+    for (method, (count, errors)) in &asked {
+        let refused = if errors.is_empty() {
+            String::new()
+        } else {
+            format!(" - refused: {errors:?}")
+        };
+        println!("asked {method} x{count}{refused}");
+    }
+    drop(parts);
+    drop(servo);
+    let _ = std::fs::remove_dir_all(&data);
+}
+
 fn main() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    if let Some(folder) = std::env::args().nth(1) {
+        explore(Path::new(&folder));
+        return;
+    }
     let started = Instant::now();
     let mut report = Report::default();
     let root = std::env::temp_dir().join(format!("velocity-extcheck-{}", std::process::id()));
