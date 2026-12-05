@@ -183,12 +183,36 @@ jobs:
             esac
           done
           cat > notes.md <<EOF
-          **Экспериментальная сборка Velocity на движке Servo.** Не замена стабильной версии:
-          многие сайты работают не полностью, расширений Chrome, passkey и видео с DRM нет.
-          Стабильная версия — на странице Latest. Что работает и что нет: docs/SERVO.md.
+          **Экспериментальная сборка Velocity на движке Servo (pre-release).** Не замена
+          стабильной версии на WebView2: она остаётся на странице Latest. Архив zip без
+          установщика: распакуйте и запустите velocity-servo.exe. Обновления этой линии браузер
+          проверяет сам и показывает страницу новой сборки; стабильную версию он не предлагает.
 
-          *An experimental build of Velocity on the Servo engine — not a replacement for the
-          stable version.*
+          Проверено самотестом этой сборки на Windows перед публикацией: вкладки, навигация,
+          история, окна и приватные окна, сессия, закладки, импорт из другого браузера, масштаб,
+          поиск и перевод страницы, загрузки (пауза и продолжение), печать, пароли, выбор файла
+          и цвета, меню страницы, прокси для вкладок и kill switch (ни одного прямого соединения
+          при сбое прокси), блокировка рекламы и трекеров, очистка данных.
+          Расширения запускает собственный runtime браузера: uBlock Origin Lite и Signal Skip
+          из Chrome Web Store проверены в CI.
+
+          Не работает или ограничено:
+          - видео и звук (<video>, <audio>, Web Audio) и громкость вкладки;
+          - DRM (Netflix, Spotify Web) — никогда;
+          - инструменты разработчика, проверка орфографии, просмотр PDF во вкладке;
+          - печать: страница печатается картинкой, стиль печати сайта не применяется;
+          - расширения: нет chrome.windows.create, content scripts только в верхнем кадре;
+            content scripts работают в мире страницы, поэтому сайт может читать и менять
+            storage расширения, чей скрипт на нём работает;
+          - WebRTC выключен; системный прокси и PAC не применяются (соединения не будет);
+          - падение страницы роняет весь браузер (Servo работает в его процессе);
+          - перенос вкладки в другое окно загружает страницу заново;
+          - многие сайты отображаются не полностью: Servo ещё молод.
+          Подробно: docs/SERVO.md и docs/SERVO-PARITY.md.
+
+          *An experimental build of Velocity on the Servo engine, not a replacement for the
+          stable version. No video or audio, no DRM, no developer tools; extensions run on the
+          browser's own runtime. Details: docs/SERVO-PARITY.md.*
 
           Commit: $GITHUB_SHA. Checksums: SHA256SUMS.txt.
           EOF
