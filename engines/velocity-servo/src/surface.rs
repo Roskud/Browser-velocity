@@ -133,9 +133,11 @@ impl Surface {
         self.context
             .resize(PhysicalSize::new(size.width.max(1), size.height.max(1)));
         for layer in self.layers() {
-            layer.picture.resize(layer.picture_size(scale));
-            if let Some(webview) = layer.webview.borrow().as_ref() {
-                webview.resize(layer.picture_size(scale));
+            // Servo resizes the picture itself, and lays the page out again
+            // only when it is not that size already.
+            match layer.webview.borrow().as_ref() {
+                Some(webview) => webview.resize(layer.picture_size(scale)),
+                None => layer.picture.resize(layer.picture_size(scale)),
             }
         }
     }

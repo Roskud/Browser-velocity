@@ -102,6 +102,9 @@ impl BrowserWindow {
         let Some(role) = self.role_of(view) else {
             return;
         };
+        if let ViewEvent::Cursor { name } = &event {
+            return self.set_pointer(name);
+        }
         if role == ViewRole::ExtensionPopup {
             // It has no bridge, and its keys, focus and links mean what they
             // mean for it alone.
@@ -649,6 +652,12 @@ impl BrowserWindow {
                     self.open_page_menu(core, id, request, (x, y), menu);
                 }
             }
+            ViewEvent::Dialog {
+                request,
+                kind,
+                message,
+                default_value,
+            } => self.open_page_dialog(core, id, request, &kind, &message, &default_value),
             ViewEvent::FindResult { active, matches } => {
                 // Only the tab whose page the find bar searches.
                 if is_active && self.find.open {
@@ -688,6 +697,7 @@ impl BrowserWindow {
             | ViewEvent::Command(_)
             | ViewEvent::Download(_)
             | ViewEvent::RuntimeUpdated
+            | ViewEvent::Cursor { .. }
             | ViewEvent::FileDialogOpening => {}
         }
     }
@@ -2616,5 +2626,77 @@ mod tests {
             "https://example.com/get",
             "https://example.com.attacker.test/get",
         ));
+    }
+}
+
+/// The window's mouse pointer for a CSS `cursor` keyword; `None` for one
+/// the system has no pointer for.
+fn cursor_icon(name: &str) -> Option<tao::window::CursorIcon> {
+    use tao::window::CursorIcon as C;
+    Some(match name {
+        "default" | "auto" => C::Default,
+        "pointer" => C::Hand,
+        "context-menu" => C::ContextMenu,
+        "help" => C::Help,
+        "progress" => C::Progress,
+        "wait" => C::Wait,
+        "cell" => C::Cell,
+        "crosshair" => C::Crosshair,
+        "text" => C::Text,
+        "vertical-text" => C::VerticalText,
+        "alias" => C::Alias,
+        "copy" => C::Copy,
+        "move" => C::Move,
+        "no-drop" => C::NoDrop,
+        "not-allowed" => C::NotAllowed,
+        "grab" => C::Grab,
+        "grabbing" => C::Grabbing,
+        "e-resize" => C::EResize,
+        "n-resize" => C::NResize,
+        "ne-resize" => C::NeResize,
+        "nw-resize" => C::NwResize,
+        "s-resize" => C::SResize,
+        "se-resize" => C::SeResize,
+        "sw-resize" => C::SwResize,
+        "w-resize" => C::WResize,
+        "ew-resize" => C::EwResize,
+        "ns-resize" => C::NsResize,
+        "nesw-resize" => C::NeswResize,
+        "nwse-resize" => C::NwseResize,
+        "col-resize" => C::ColResize,
+        "row-resize" => C::RowResize,
+        "all-scroll" => C::AllScroll,
+        "zoom-in" => C::ZoomIn,
+        "zoom-out" => C::ZoomOut,
+        _ => return None,
+    })
+}
+
+impl BrowserWindow {
+    /// Shows the mouse pointer a view asked for (`ViewEvent::Cursor`).
+    fn set_pointer(&self, name: &str) {
+        if name == "none" {
+            self.window.set_cursor_visible(false);
+            return;
+        }
+        self.window.set_cursor_visible(true);
+        self.window
+            .set_cursor_icon(cursor_icon(name).unwrap_or(tao::window::CursorIcon::Default));
+    }
+}
+
+#[cfg(test)]
+mod pointer_tests {
+    use super::cursor_icon;
+
+    #[test]
+    fn css_cursor_keywords_have_pointers() {
+        assert_eq!(cursor_icon("pointer"), Some(tao::window::CursorIcon::Hand));
+        assert_eq!(cursor_icon("text"), Some(tao::window::CursorIcon::Text));
+        assert_eq!(
+            cursor_icon("nesw-resize"),
+            Some(tao::window::CursorIcon::NeswResize)
+        );
+        assert_eq!(cursor_icon("something-else"), None);
     }
 }

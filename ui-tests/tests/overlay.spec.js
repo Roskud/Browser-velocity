@@ -2223,3 +2223,42 @@ test.describe("popup animations", () => {
   });
 });
 
+
+test("a page's prompt names its site, shows its words as text and answers with what was typed", async ({ page }) => {
+  const errors = await openPopup(page, "page_dialog", {
+    request_id: 4,
+    kind: "prompt",
+    message: "<b>Your name?</b>",
+    default: "Anna",
+    origin: "example.com",
+  });
+  await expect(page.locator(".page-dialog .bubble-title")).toHaveText("example.com says");
+  // The page's words are never markup.
+  await expect(page.locator(".page-dialog-message")).toHaveText("<b>Your name?</b>");
+  await expect(page.locator(".page-dialog b")).toHaveCount(0);
+  const field = page.locator(".page-dialog input");
+  await expect(field).toBeFocused();
+  await field.fill("Kim");
+  await field.press("Enter");
+  expect(await page.evaluate(() => window.__mock.last("page_dialog.answer"))).toEqual({ request_id: 4, ok: true, value: "Kim" });
+  // A second press does not answer twice.
+  await page.getByRole("button", { name: "OK" }).click();
+  expect(await page.evaluate(() => window.__mock.count("page_dialog.answer"))).toBe(1);
+  expect(errors).toEqual([]);
+});
+
+test("a page's confirm can be refused, and an alert has only its OK", async ({ page }) => {
+  let errors = await openPopup(page, "page_dialog", { request_id: 1, kind: "confirm", message: "Leave?", origin: "" });
+  await expect(page.locator(".page-dialog .bubble-title")).toHaveText("The page says");
+  await expect(page.locator(".page-dialog input")).toHaveCount(0);
+  await page.getByRole("button", { name: "Cancel" }).click();
+  expect(await page.evaluate(() => window.__mock.last("page_dialog.answer"))).toEqual({ request_id: 1, ok: false, value: null });
+  expect(errors).toEqual([]);
+
+  errors = await openPopup(page, "page_dialog", { request_id: 2, kind: "alert", message: "Saved", origin: "example.com" });
+  await expect(page.locator(".page-dialog button")).toHaveCount(1);
+  await expect(page.locator(".page-dialog[role=alertdialog]")).toHaveCount(1);
+  await page.keyboard.press("Enter");
+  expect(await page.evaluate(() => window.__mock.last("page_dialog.answer"))).toEqual({ request_id: 2, ok: true, value: null });
+  expect(errors).toEqual([]);
+});

@@ -15,7 +15,18 @@ name = "velocity-servo"
 path = "src/main.rs"
 
 [dependencies]
-servo = "=0.8.0"
+# Servo's features, chosen: its fonts and clipboard, the JavaScript JIT,
+# WebCrypto, WebGL and brotli streams, which sites use. Not its baked-in
+# resources (the browser gives its own reader, src/resources.rs), and not
+# its developer tools server.
+servo = { version = "=0.8.0", default-features = false, features = [
+    "bundled_freetype",
+    "clipboard",
+    "js_jit",
+    "subtlecrypto",
+    "webgl",
+    "brotli-compression-stream",
+] }
 dpi = "0.1"
 euclid = "0.22"
 glow = "0.17"
@@ -36,7 +47,7 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 # driver) instead of WGL. libEGL.dll and libGLESv2.dll go next to the program.
 [target.'cfg(windows)'.dependencies]
 velocity-browser = { path = "../.." }
-servo = { version = "=0.8.0", features = ["no-wgl"] }
+servo = { version = "=0.8.0", default-features = false, features = ["no-wgl"] }
 windows = { version = "0.62", features = ["Win32_Foundation"] }
 
 # Elsewhere the shell is the development one (GTK windows); for trying the
@@ -58,6 +69,8 @@ sea-query-rusqlite = { path = "../patches/sea-query-rusqlite" }
 servo = { path = "../patches/servo" }
 servo-constellation = { path = "../patches/servo-constellation" }
 servo-embedder-traits = { path = "../patches/servo-embedder-traits" }
+# The whole cause of a network error, for the browser's error page.
+servo-net-traits = { path = "../patches/servo-net-traits" }
 
 [profile.release]
 debug = false

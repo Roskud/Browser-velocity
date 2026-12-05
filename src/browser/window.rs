@@ -259,6 +259,9 @@ pub struct BrowserWindow {
     /// The browser's own actions offered by the page menu that is open, and
     /// the request and tab they belong to.
     pub(super) page_menu: Option<PageMenuState>,
+    /// A page's dialog on screen (`ViewEvent::Dialog`): the tab and its
+    /// request, until answered.
+    pub(super) page_dialog: Option<(TabId, u64)>,
     pub strip: TabStrip,
     pub(crate) views: HashMap<TabId, ContentView>,
     pub(super) view_tabs: HashMap<ViewId, TabId>,
@@ -491,6 +494,7 @@ impl BrowserWindow {
             extension_popup_closed: None,
             detached_extension_popup: None,
             page_menu: None,
+            page_dialog: None,
             strip: TabStrip::new(),
             views: HashMap::new(),
             view_tabs: HashMap::new(),
@@ -2342,6 +2346,78 @@ impl BrowserWindow {
         }
     }
 
+    /// Shows a page's dialog, over the top of its tab. Only the tab on
+    /// screen shows one; a dialog of another is answered with Cancel, as is
+    /// one that a newer one replaces.
+    pub(super) fn open_page_dialog(
+        &mut self,
+        core: &mut Core,
+        tab: TabId,
+        request: u64,
+        kind: &str,
+        message: &str,
+        default_value: &str,
+    ) {
+        if self.strip.active_id() != Some(tab) || !matches!(kind, "alert" | "confirm" | "prompt") {
+            if let Some(view) = self.views.get(&tab) {
+                view.answer_dialog(request, false, None);
+            }
+            return;
+        }
+        let origin = self
+            .strip
+            .get(tab)
+            .map(|tab| navigation::host_of(&tab.url))
+            .unwrap_or_default();
+        // The page's own words, limited so that a page cannot fill the
+        // window with them.
+        let message: String = message.chars().take(4000).collect();
+        let default_value: String = default_value.chars().take(1000).collect();
+        let (width, _) = self.logical_size();
+        let top = self.chrome_height() + 12.0;
+        self.close_overlay(core, "a page's dialog takes its place");
+        self.page_dialog = Some((tab, request));
+        self.open_overlay(
+            core,
+            "page_dialog",
+            Rect::new(width / 2.0, top, 0.0, 0.0),
+            PopupAlign::Center,
+            json!({
+                "request_id": request,
+                "kind": kind,
+                "message": message,
+                "default": default_value,
+                "origin": origin,
+            }),
+            Some(request),
+        );
+    }
+
+    /// The answer to the page's dialog on screen.
+    pub fn answer_page_dialog(
+        &mut self,
+        core: &mut Core,
+        request: u64,
+        ok: bool,
+        value: Option<String>,
+    ) {
+        let Some((tab, pending)) = self.page_dialog else {
+            return;
+        };
+        if pending != request || self.overlay_request() != Some(request) {
+            return;
+        }
+        self.page_dialog = None;
+        if let Some(view) = self.views.get(&tab) {
+            view.answer_dialog(
+                request,
+                ok,
+                value.map(|value| value.chars().take(10_000).collect()),
+            );
+        }
+        self.close_overlay(core, "the page's dialog was answered");
+    }
+
     /// Runs one of the browser's own page-menu actions. The action is looked
     /// up by index in what the host itself put into the menu, so the popup
     /// can only choose among what it was offered.
@@ -2419,6 +2495,15 @@ impl BrowserWindow {
     ) -> Option<(String, Option<u64>)> {
         let open = self.overlay_open.take()?;
         tracing::debug!(kind = %open.kind, shown = open.shown, why, "popup closed");
+        if open.kind == "page_dialog" {
+            // Closed without an answer (Escape, a click elsewhere, another
+            // popup): the dialog was cancelled.
+            if let Some((tab, request)) = self.page_dialog.take() {
+                if let Some(view) = self.views.get(&tab) {
+                    view.answer_dialog(request, false, None);
+                }
+            }
+        }
         if open.kind == "page_menu" {
             // The engine is waiting for the menu's outcome. If it was already
             // answered this does nothing; otherwise the menu was dismissed.

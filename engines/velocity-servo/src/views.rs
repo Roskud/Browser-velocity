@@ -7,7 +7,8 @@
 //! cannot do yet is answered so - `false`, `None`, an error - as the
 //! interface (`velocity_browser::webview::host`) asks.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::{Rc, Weak};
 
@@ -34,8 +35,10 @@ use crate::surface::{Layer, Surface};
 
 /// What a view is, for what it lets through.
 pub enum Kind {
-    /// The browser's interface: only its own documents.
-    Ui { flavor: UrlFlavor },
+    /// The browser's interface: only its own documents. `popup`: a popup
+    /// over the window (a menu, a list), which takes the keys but leaves the
+    /// view it was opened for its focus, as a system popup does.
+    Ui { flavor: UrlFlavor, popup: bool },
     /// A tab: the navigation policy and the tab's shared state.
     Content { shared: Rc<ContentShared> },
     /// An extension's window: pages of that extension only.
@@ -52,6 +55,18 @@ pub struct ViewCore {
     pub secret: String,
     /// What Servo last said of the view's history.
     history: Cell<(bool, bool)>,
+    /// When the user last clicked or typed in the view.
+    pub last_input: Cell<Option<std::time::Instant>>,
+    /// The load in progress failed: Servo shows the browser's failure page
+    /// (`neterror`), and the load is not to be reported as a success.
+    failed: Cell<bool>,
+    /// Page menus waiting for the browser's answer, by request.
+    menus: RefCell<HashMap<u64, servo::ContextMenu>>,
+    /// `<select>` pickers waiting for the browser's answer, by request.
+    selects: RefCell<HashMap<u64, servo::SelectElement>>,
+    /// Pages' dialogs waiting for the user's answer, by request.
+    dialogs: RefCell<HashMap<u64, SimpleDialog>>,
+    next_request: Cell<u64>,
     pub engine: Weak<EngineState>,
 }
 
@@ -71,6 +86,12 @@ impl ViewCore {
             sink,
             secret,
             history: Cell::new((false, false)),
+            failed: Cell::new(false),
+            last_input: Cell::new(None),
+            menus: RefCell::new(HashMap::new()),
+            selects: RefCell::new(HashMap::new()),
+            dialogs: RefCell::new(HashMap::new()),
+            next_request: Cell::new(0),
             engine,
         }
     }
@@ -124,10 +145,12 @@ impl ViewCore {
 
     fn set_bounds(&self, bounds: Rect) {
         self.layer.bounds.set(bounds);
+        // Servo resizes the view's picture itself, and lays the page out
+        // again for it - only when the picture is not that size already.
         let size = self.layer.picture_size(self.surface.scale.get());
-        servo::RenderingContext::resize(&*self.layer.picture, size);
-        if let Some(webview) = self.webview() {
-            webview.resize(size);
+        match self.webview() {
+            Some(webview) => webview.resize(size),
+            None => servo::RenderingContext::resize(&*self.layer.picture, size),
         }
         self.surface.compose();
     }
@@ -139,7 +162,12 @@ impl ViewCore {
                 webview.show();
             } else {
                 webview.hide();
-                webview.set_focused(false);
+                // A popup of the browser's keeps its focus when hidden: its
+                // document would take the loss for a click elsewhere and
+                // close the popup the browser shows next.
+                if !matches!(self.kind, Kind::Ui { popup: true, .. }) {
+                    webview.set_focused(false);
+                }
             }
         }
         self.surface.compose();
@@ -180,6 +208,19 @@ impl ViewCore {
         true
     }
 
+    fn clear_data(&self, kinds: DataKinds, done: Done<()>) {
+        match self.engine.upgrade() {
+            Some(engine) => engine.clear_data(kinds, done),
+            None => done(Err("the engine is gone".into())),
+        }
+    }
+
+    fn clear_data_now(&self, kinds: DataKinds) {
+        if let Some(engine) = self.engine.upgrade() {
+            engine.clear_data_now(kinds);
+        }
+    }
+
     fn take_picture(&self, done: Done<Vec<u8>>) {
         let Some(webview) = self.webview() else {
             return done(Err("the view is gone".into()));
@@ -210,10 +251,211 @@ impl ViewCore {
         ))
     }
 
+    /// A page's context menu: the browser shows its own menu, with Servo's
+    /// entries in it, and answers through `select_context_menu_item`.
+    fn context_menu(&self, webview: WebView, menu: servo::ContextMenu) {
+        if !matches!(self.kind, Kind::Content { .. }) {
+            return menu.dismiss();
+        }
+        let request = self.next_request.get() + 1;
+        self.next_request.set(request);
+        let items: Vec<velocity_browser::webview::events::ContextMenuItem> = menu
+            .items()
+            .iter()
+            .enumerate()
+            .filter_map(|(index, item)| engine_menu_item(index, item))
+            .collect();
+        let info = menu.element_info().clone();
+        let flags = format!("{:?}", info.flags);
+        let (x, y) = self
+            .engine
+            .upgrade()
+            .and_then(|engine| engine.pointer_in(&self.surface, &self.layer))
+            .unwrap_or_else(|| {
+                let at = menu.position();
+                let scale = self.surface.scale.get();
+                (at.min.x as f64 / scale, at.min.y as f64 / scale)
+            });
+        let target = velocity_browser::browser::context_menu::ContextTarget {
+            link_url: info.link_url.map(String::from),
+            link_text: None,
+            source_url: info.image_url.map(String::from),
+            is_image: flags.contains("Image"),
+            selection: None,
+            choice_list: false,
+        };
+        self.menus.borrow_mut().insert(request, menu);
+        let sink = self.sink.clone();
+        let send = move |target| {
+            sink.send(ViewEvent::ContextMenu {
+                request,
+                x,
+                y,
+                items,
+                target,
+            })
+        };
+        if flags.contains("Selection") {
+            // What is selected, for the browser's "Search for ..." entry.
+            webview.evaluate_javascript("String(getSelection())", move |result| {
+                let mut target = target;
+                if let Ok(servo::JSValue::String(text)) = result {
+                    target.selection = Some(text).filter(|text| !text.trim().is_empty());
+                }
+                send(target);
+            });
+        } else {
+            send(target);
+        }
+    }
+
+    /// A `<select>`'s list: shown as the browser's page menu under the
+    /// element, its options to choose from, the chosen ones checked.
+    fn select_element(&self, select: servo::SelectElement) {
+        if !matches!(self.kind, Kind::Content { .. }) {
+            return select.submit();
+        }
+        let request = self.next_request.get() + 1;
+        self.next_request.set(request);
+        let chosen = select.selected_options();
+        let option = |option: &servo::SelectElementOption| {
+            Some(velocity_browser::webview::events::ContextMenuItem {
+                id: i32::try_from(option.id).ok()?,
+                name: "selectOption".into(),
+                label: option.label.clone(),
+                kind: "radio".into(),
+                enabled: !option.is_disabled,
+                checked: chosen.contains(&option.id),
+                shortcut: String::new(),
+            })
+        };
+        let separator = || velocity_browser::webview::events::ContextMenuItem {
+            id: -1,
+            name: String::new(),
+            label: String::new(),
+            kind: "separator".into(),
+            enabled: true,
+            checked: false,
+            shortcut: String::new(),
+        };
+        let mut items = Vec::new();
+        for entry in select.options() {
+            match entry {
+                servo::SelectElementOptionOrOptgroup::Option(one) => items.extend(option(one)),
+                servo::SelectElementOptionOrOptgroup::Optgroup { options, .. } => {
+                    items.push(separator());
+                    items.extend(options.iter().filter_map(option));
+                    items.push(separator());
+                }
+            }
+        }
+        let at = select.position();
+        let scale = self.surface.scale.get();
+        let (x, y) = (at.min.x as f64 / scale, at.max.y as f64 / scale);
+        self.selects.borrow_mut().insert(request, select);
+        self.sink.send(ViewEvent::ContextMenu {
+            request,
+            x,
+            y,
+            items,
+            target: velocity_browser::browser::context_menu::ContextTarget {
+                choice_list: true,
+                ..Default::default()
+            },
+        });
+    }
+
+    /// A page's alert, confirm or prompt: the browser shows it over the tab
+    /// and answers through `answer_dialog`. Only a tab's pages get one.
+    fn page_dialog(&self, dialog: SimpleDialog) {
+        if !matches!(self.kind, Kind::Content { .. }) {
+            return match dialog {
+                SimpleDialog::Alert(alert) => alert.confirm(),
+                SimpleDialog::Confirm(confirm) => confirm.dismiss(),
+                SimpleDialog::Prompt(prompt) => prompt.dismiss(),
+            };
+        }
+        let request = self.next_request.get() + 1;
+        self.next_request.set(request);
+        let (kind, message, default_value) = match &dialog {
+            SimpleDialog::Alert(alert) => ("alert", alert.message().to_string(), String::new()),
+            SimpleDialog::Confirm(confirm) => {
+                ("confirm", confirm.message().to_string(), String::new())
+            }
+            SimpleDialog::Prompt(prompt) => (
+                "prompt",
+                prompt.message().to_string(),
+                prompt.current_value().to_string(),
+            ),
+        };
+        self.dialogs.borrow_mut().insert(request, dialog);
+        self.sink.send(ViewEvent::Dialog {
+            request,
+            kind: kind.into(),
+            message,
+            default_value,
+        });
+    }
+
+    /// The user's answer to a page's dialog.
+    fn answer_dialog(&self, request: u64, ok: bool, value: Option<String>) {
+        let Some(dialog) = self.dialogs.borrow_mut().remove(&request) else {
+            return;
+        };
+        match dialog {
+            SimpleDialog::Alert(alert) => alert.confirm(),
+            SimpleDialog::Confirm(confirm) if ok => confirm.confirm(),
+            SimpleDialog::Confirm(confirm) => confirm.dismiss(),
+            SimpleDialog::Prompt(mut prompt) if ok => {
+                prompt.set_current_value(value.as_deref().unwrap_or_default());
+                prompt.confirm();
+            }
+            SimpleDialog::Prompt(prompt) => prompt.dismiss(),
+        }
+    }
+
+    /// Answers a page menu: the entry of Servo's chosen, or none.
+    fn answer_menu(&self, request: u64, item: Option<i32>) {
+        tracing::debug!(request, ?item, "page menu answered");
+        if let Some(mut select) = self.selects.borrow_mut().remove(&request) {
+            if let Some(id) = item.and_then(|id| usize::try_from(id).ok()) {
+                let chosen = if select.allow_select_multiple() {
+                    let mut chosen = select.selected_options();
+                    match chosen.iter().position(|one| *one == id) {
+                        Some(at) => {
+                            chosen.remove(at);
+                        }
+                        None => chosen.push(id),
+                    }
+                    chosen
+                } else {
+                    vec![id]
+                };
+                select.select(chosen);
+            }
+            return select.submit();
+        }
+        let Some(menu) = self.menus.borrow_mut().remove(&request) else {
+            return;
+        };
+        let action = item
+            .and_then(|index| menu.items().get(usize::try_from(index).ok()?))
+            .and_then(|item| match item {
+                servo::ContextMenuItem::Item {
+                    action, enabled, ..
+                } if *enabled => Some(*action),
+                _ => None,
+            });
+        match action {
+            Some(action) => menu.select(action),
+            None => menu.dismiss(),
+        }
+    }
+
     /// Whether the navigation of the view's top document to `url` may go on.
     fn may_navigate(&self, url: &str) -> bool {
         match &self.kind {
-            Kind::Ui { flavor } => classify_origin(*flavor, url) == OriginKind::Ui,
+            Kind::Ui { flavor, .. } => classify_origin(*flavor, url) == OriginKind::Ui,
             Kind::Content { shared } => shared.on_navigation(&self.sink, url.to_string()),
             Kind::Popup { extension } => {
                 velocity_browser::extensions::id::extension_of_url(url) == Some(extension.as_str())
@@ -241,7 +483,7 @@ impl ViewCore {
             Kind::Content { shared } => {
                 shared.deliver_message(&self.sink, message.source_url, message.body)
             }
-            Kind::Ui { flavor } => {
+            Kind::Ui { flavor, .. } => {
                 if classify_origin(*flavor, &message.source_url) == OriginKind::Ui
                     && message.body.len() <= velocity_browser::security::ipc::MAX_MESSAGE_BYTES
                 {
@@ -280,7 +522,28 @@ impl WebViewDelegate for ViewCore {
         }
     }
 
-    fn notify_page_title_changed(&self, _webview: WebView, title: Option<String>) {
+    fn notify_page_title_changed(&self, webview: WebView, title: Option<String>) {
+        if let (Kind::Content { .. }, Some(failure)) =
+            (&self.kind, title.as_deref().and_then(crate::neterror::read))
+        {
+            // The load failed: reported as WebView2 reports it, and the
+            // browser shows its own error page.
+            self.failed.set(true);
+            let url = webview.url().map(String::from).unwrap_or_default();
+            if failure.certificate {
+                self.sink
+                    .send(ViewEvent::CertificateError { url: url.clone() });
+            }
+            self.sink.send(ViewEvent::NavResult {
+                url,
+                success: false,
+                error_status: failure.error_status,
+                http_status: 0,
+                superseded: false,
+                engine_error_page: true,
+            });
+            return;
+        }
         if !matches!(self.kind, Kind::Ui { .. }) {
             self.sink
                 .send(ViewEvent::TitleChanged(title.unwrap_or_default()));
@@ -294,10 +557,14 @@ impl WebViewDelegate for ViewCore {
         let url = webview.url().map(String::from).unwrap_or_default();
         match status {
             LoadStatus::Started => {
+                self.failed.set(false);
                 *shared.current_url.borrow_mut() = url.clone();
                 self.sink.send(ViewEvent::LoadStarted { url });
             }
             LoadStatus::HeadParsed => {}
+            LoadStatus::Complete if self.failed.get() => {
+                // Reported when the failure page said so.
+            }
             LoadStatus::Complete => {
                 self.sink.send(ViewEvent::LoadFinished { url: url.clone() });
                 self.sink.send(ViewEvent::NavResult {
@@ -343,6 +610,20 @@ impl WebViewDelegate for ViewCore {
         tracing::debug!(?level, %url, %message, "console");
     }
 
+    fn notify_cursor_changed(&self, _webview: WebView, cursor: servo::Cursor) {
+        self.sink.send(ViewEvent::Cursor {
+            name: css_cursor(&format!("{cursor:?}")),
+        });
+    }
+
+    fn notify_favicon_changed(&self, webview: WebView) {
+        if !matches!(self.kind, Kind::Content { .. }) {
+            return;
+        }
+        let data_url = webview.favicon().and_then(|image| favicon_data_url(&image));
+        self.sink.send(ViewEvent::Favicon { data_url });
+    }
+
     fn notify_crashed(&self, _webview: WebView, reason: String, _backtrace: Option<String>) {
         tracing::error!(%reason, "a page of Servo's crashed");
         self.sink.send(ViewEvent::ProcessFailed {
@@ -355,9 +636,77 @@ impl WebViewDelegate for ViewCore {
     }
 
     fn load_web_resource(&self, _webview: WebView, load: servo::WebResourceLoad) {
+        // A redirect of the tab's document is a navigation the policy
+        // decides, as WebView2 announces it: Servo does not ask about it.
+        if let Kind::Content { shared } = &self.kind {
+            let request = load.request();
+            if request.is_for_main_frame && request.is_redirect {
+                let url = request.url.as_str().to_string();
+                if !shared.on_navigation(&self.sink, url) {
+                    // Refused: "204 No Content" ends a navigation where it
+                    // is, so the tab keeps the page it shows.
+                    let address = request.url.clone().into_url();
+                    let refused = load.intercept(
+                        servo::WebResourceResponse::new(address)
+                            .status_code(http::StatusCode::NO_CONTENT),
+                    );
+                    refused.finish();
+                    // The navigation ends there, as a cancelled one does
+                    // with WebView2: the tab stops loading.
+                    self.sink.send(ViewEvent::NavResult {
+                        url: shared.current_url.borrow().clone(),
+                        success: false,
+                        error_status: velocity_browser::navigation::errors::web_error_status::OPERATION_CANCELED,
+                        http_status: 0,
+                        superseded: false,
+                        engine_error_page: false,
+                    });
+                    return;
+                }
+            }
+        }
         // The browser's own documents are answered here; the rest goes on
         // to the network.
         let _ = crate::protocols::serve(load);
+    }
+
+    fn request_create_new(&self, _parent: WebView, request: servo::CreateNewWebViewRequest) {
+        // A page never gets a window of the engine's: what it opens becomes
+        // a tab, as with WebView2. The address is known only once the new
+        // WebView loads it, so a hidden one catches it.
+        if !matches!(self.kind, Kind::Content { .. }) {
+            return;
+        }
+        let Some(engine) = self.engine.upgrade() else {
+            return;
+        };
+        // A window opened within a moment of the user's click or key is
+        // theirs; one opened by a page on its own is a popup the browser
+        // may block.
+        let user_gesture = self
+            .last_input
+            .get()
+            .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(1500));
+        let catcher = Rc::new(NewWindowCatcher {
+            sink: self.sink.clone(),
+            user_gesture,
+            webview: RefCell::new(None),
+            done: Cell::new(false),
+            engine: self.engine.clone(),
+        });
+        let picture: Rc<dyn servo::RenderingContext> = Rc::new(
+            self.surface
+                .context
+                .offscreen_context(dpi::PhysicalSize::new(1, 1)),
+        );
+        let webview = request.builder(picture).delegate(catcher.clone()).build();
+        webview.hide();
+        webview.set_focused(false);
+        *catcher.webview.borrow_mut() = Some(webview);
+        engine
+            .catchers
+            .borrow_mut()
+            .push((std::time::Instant::now(), catcher));
     }
 
     fn request_navigation(&self, _webview: WebView, request: NavigationRequest) {
@@ -387,6 +736,13 @@ impl WebViewDelegate for ViewCore {
                     }
                 }
             }
+            EmbedderControl::SelectElement(select) => self.select_element(select),
+            EmbedderControl::SimpleDialog(dialog) => self.page_dialog(dialog),
+            EmbedderControl::ContextMenu(menu) => {
+                if let Some(webview) = self.webview() {
+                    self.context_menu(webview, menu);
+                }
+            }
             // Dialogs, pickers and menus of pages are not shown by this
             // build yet (docs/SERVO.md, stage 5): a dropped control is
             // answered as cancelled.
@@ -402,13 +758,11 @@ pub struct ServoUi(pub Rc<ViewCore>);
 
 impl UiBackend for ServoUi {
     fn clear_browsing_data(&self, kinds: DataKinds, done: Done<()>) {
-        let _ = kinds;
-        done(Err("clearing browsing data is not done on Servo yet".into()));
+        self.0.clear_data(kinds, done);
     }
 
-    fn clear_browsing_data_blocking(&self, kinds: DataKinds, timeout: std::time::Duration) {
-        let _ = (kinds, timeout);
-        tracing::warn!("clearing browsing data is not done on Servo yet");
+    fn clear_browsing_data_blocking(&self, kinds: DataKinds, _timeout: std::time::Duration) {
+        self.0.clear_data_now(kinds);
     }
 
     fn eval(&self, script: &str) {
@@ -690,12 +1044,12 @@ impl ContentBackend for ServoContent {
 
     fn delete_cookie(&self, _cookie: &Cookie<'_>) {}
 
-    fn clear_browsing_data(&self, _kinds: DataKinds, done: Done<()>) {
-        done(Err("clearing browsing data is not done on Servo yet".into()));
+    fn clear_browsing_data(&self, kinds: DataKinds, done: Done<()>) {
+        self.0.clear_data(kinds, done);
     }
 
-    fn clear_browsing_data_blocking(&self, _kinds: DataKinds, _timeout: std::time::Duration) {
-        tracing::warn!("clearing browsing data is not done on Servo yet");
+    fn clear_browsing_data_blocking(&self, kinds: DataKinds, _timeout: std::time::Duration) {
+        self.0.clear_data_now(kinds);
     }
 
     fn synthetic_click(&self, x: f64, y: f64, button: &str) -> bool {
@@ -712,7 +1066,12 @@ impl ContentBackend for ServoContent {
     }
 
     fn clear_all_browsing_data(&self) {
-        tracing::warn!("clearing browsing data is not done on Servo yet");
+        self.0.clear_data_now(DataKinds {
+            cookies: true,
+            cache: true,
+            site_storage: true,
+            ..Default::default()
+        });
     }
 
     #[cfg(windows)]
@@ -757,7 +1116,9 @@ impl ContentBackend for ServoContent {
 
     fn resolve_permission(&self, _request: u64, _allow: Option<bool>) {}
 
-    fn select_context_menu_item(&self, _request: u64, _item: Option<i32>) {}
+    fn select_context_menu_item(&self, request: u64, item: Option<i32>) {
+        self.0.answer_menu(request, item);
+    }
 
     fn reparent(&self, _parent: &Parent<'_>) -> bool {
         // A Servo view draws into the window it was made for (its rendering
@@ -781,6 +1142,168 @@ impl ContentBackend for ServoContent {
 
     fn control_download(&self, _key: u64, _action: DownloadAction) -> bool {
         false
+    }
+
+    fn answer_dialog(&self, request: u64, ok: bool, value: Option<String>) {
+        self.0.answer_dialog(request, ok, value);
+    }
+}
+
+/// An entry of Servo's page menu as the browser's menu takes it: its label
+/// is the browser's translation key (Servo's own labels are English only).
+/// Opening a link or an image in another view is the browser's own entry.
+fn engine_menu_item(
+    index: usize,
+    item: &servo::ContextMenuItem,
+) -> Option<velocity_browser::webview::events::ContextMenuItem> {
+    use servo::ContextMenuAction as A;
+    let id = i32::try_from(index).ok()?;
+    let (name, key, enabled) = match item {
+        servo::ContextMenuItem::Separator => ("", "", true),
+        servo::ContextMenuItem::Item {
+            action, enabled, ..
+        } => {
+            let (name, key) = match action {
+                A::GoBack => ("back", "back"),
+                A::GoForward => ("forward", "forward"),
+                A::Reload => ("reload", "reload"),
+                A::CopyLink => ("copyLinkLocation", "copy_link"),
+                A::CopyImageLink => ("copyImageLocation", "copy_image_link"),
+                A::Cut => ("cut", "cut"),
+                A::Copy => ("copy", "copy"),
+                A::Paste => ("paste", "paste"),
+                A::SelectAll => ("selectAll", "select_all"),
+                A::OpenLinkInNewWebView | A::OpenImageInNewView => return None,
+            };
+            (name, key, *enabled)
+        }
+    };
+    let separator = name.is_empty();
+    Some(velocity_browser::webview::events::ContextMenuItem {
+        id,
+        name: name.to_string(),
+        label: if separator {
+            String::new()
+        } else {
+            format!("page_menu.engine.{key}")
+        },
+        kind: if separator { "separator" } else { "command" }.to_string(),
+        enabled,
+        checked: false,
+        shortcut: String::new(),
+    })
+}
+
+/// A cursor of Servo's (`Pointer`, `NeswResize`...) as its CSS keyword
+/// (`pointer`, `nesw-resize`).
+fn css_cursor(name: &str) -> String {
+    let mut css = String::with_capacity(name.len() + 4);
+    for (index, character) in name.chars().enumerate() {
+        if character.is_ascii_uppercase() {
+            if index > 0 {
+                css.push('-');
+            }
+            css.push(character.to_ascii_lowercase());
+        } else {
+            css.push(character);
+        }
+    }
+    css
+}
+
+/// A site's icon as Servo decoded it, as a PNG `data:` address (what the
+/// browser keeps for tabs and history).
+fn favicon_data_url(icon: &servo::Image) -> Option<String> {
+    use base64::Engine as _;
+    let pixels = icon.data();
+    let count = (icon.width as usize).checked_mul(icon.height as usize)?;
+    if count == 0 || count > 1024 * 1024 {
+        return None;
+    }
+    let format = format!("{:?}", icon.format);
+    let rgba: Vec<u8> = match format.as_str() {
+        "RGBA8" => pixels.get(..count * 4)?.to_vec(),
+        "BGRA8" => pixels
+            .get(..count * 4)?
+            .chunks_exact(4)
+            .flat_map(|p| [p[2], p[1], p[0], p[3]])
+            .collect(),
+        "RGB8" => pixels
+            .get(..count * 3)?
+            .chunks_exact(3)
+            .flat_map(|p| [p[0], p[1], p[2], 255])
+            .collect(),
+        "K8" => pixels
+            .get(..count)?
+            .iter()
+            .flat_map(|&k| [k, k, k, 255])
+            .collect(),
+        "KA8" => pixels
+            .get(..count * 2)?
+            .chunks_exact(2)
+            .flat_map(|p| [p[0], p[0], p[0], p[1]])
+            .collect(),
+        _ => return None,
+    };
+    let image = image::RgbaImage::from_raw(icon.width, icon.height, rgba)?;
+    let mut png = std::io::Cursor::new(Vec::new());
+    image.write_to(&mut png, image::ImageFormat::Png).ok()?;
+    Some(format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(png.into_inner())
+    ))
+}
+
+/// A window a page opened (`window.open`, a link to `_blank`), hidden,
+/// until the address it loads is known: that becomes a tab of the browser
+/// (`ViewEvent::NewWindow`), and the window is closed.
+pub struct NewWindowCatcher {
+    sink: ViewSink,
+    user_gesture: bool,
+    webview: RefCell<Option<WebView>>,
+    done: Cell<bool>,
+    engine: Weak<EngineState>,
+}
+
+impl NewWindowCatcher {
+    pub fn is_done(&self) -> bool {
+        self.done.get()
+    }
+
+    /// Lets the window go (on Servo's next turn).
+    pub fn close(&self) {
+        self.done.set(true);
+        if let (Some(webview), Some(engine)) =
+            (self.webview.borrow_mut().take(), self.engine.upgrade())
+        {
+            engine.finish(webview);
+        }
+    }
+}
+
+impl WebViewDelegate for NewWindowCatcher {
+    fn load_web_resource(&self, _webview: WebView, load: servo::WebResourceLoad) {
+        let request = load.request();
+        if !request.is_for_main_frame || self.done.get() {
+            return;
+        }
+        let url = request.url.as_str().to_string();
+        let address = request.url.clone().into_url();
+        // Nothing is loaded here: the browser opens the address in a tab.
+        let answer = load.intercept(
+            servo::WebResourceResponse::new(address).status_code(http::StatusCode::NO_CONTENT),
+        );
+        answer.finish();
+        self.sink.send(ViewEvent::NewWindow {
+            url,
+            user_gesture: self.user_gesture,
+        });
+        self.close();
+    }
+
+    fn request_navigation(&self, _webview: WebView, request: NavigationRequest) {
+        // Its own first page decides nothing: what it loads is caught above.
+        request.allow();
     }
 }
 
@@ -809,5 +1332,19 @@ impl Drop for ServoPopup {
 impl Drop for ServoContent {
     fn drop(&mut self) {
         close(&self.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::css_cursor;
+
+    #[test]
+    fn servo_cursors_are_css_keywords() {
+        assert_eq!(css_cursor("Pointer"), "pointer");
+        assert_eq!(css_cursor("NeswResize"), "nesw-resize");
+        assert_eq!(css_cursor("ContextMenu"), "context-menu");
+        assert_eq!(css_cursor("EResize"), "e-resize");
+        assert_eq!(css_cursor("None"), "none");
     }
 }

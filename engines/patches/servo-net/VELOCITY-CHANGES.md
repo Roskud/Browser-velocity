@@ -39,4 +39,10 @@
    ни был ответ. Имя из атрибута приходит в `DownloadStart::suggested_name`;
    имя от сервера (`Content-Disposition`) важнее.
 
+5. `request_interceptor.rs`, `intercept_request`: встраивающему коду
+   передаётся адрес, который загружается сейчас (`current_url`), а не первый
+   адрес запроса. После редиректа перехват получал исходный адрес: браузер
+   не мог ни проверить, куда ведёт редирект верхнего документа, ни ответить
+   на него сам.
+
 Проверка: `engines/servo-netcheck`, workflow `.github/workflows/servo-netcheck.yml`.

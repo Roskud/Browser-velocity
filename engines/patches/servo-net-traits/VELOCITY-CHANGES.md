@@ -1,0 +1,10 @@
+# servo-net-traits 0.8.0 — изменения Velocity
+
+Crate `servo-net-traits` 0.8.0 из crates.io (проект Servo), MPL-2.0;
+изменения помечены комментариями «Velocity:».
+
+1. `lib.rs`, `NetworkError::from_hyper_error`: причина ошибки сети пишется
+   со всей цепочкой источников («client error (Connect): dns error: …»), а не
+   только верхним сообщением. По нему браузер отличает ненайденное имя от
+   отказа в соединении и таймаута и показывает свою страницу ошибки с
+   верной причиной (`engines/velocity-servo/src/neterror.rs`).

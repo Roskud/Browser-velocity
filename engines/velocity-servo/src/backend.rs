@@ -14,7 +14,7 @@ use std::sync::Arc;
 use euclid::Scale;
 use servo::{
     EventLoopWaker, ImeEvent, InputEvent, Preferences, RenderingContext, Servo, ServoBuilder,
-    UserContentManager, UserScript, WebViewBuilder,
+    StorageType, UserContentManager, UserScript, WebViewBuilder,
 };
 use tao::event::{ElementState, WindowEvent};
 use tao::keyboard::ModifiersState;
@@ -27,8 +27,9 @@ use velocity_browser::{
         engine::Engine,
         events::ViewEvent,
         host::{
-            Backend, ContentBackend, ContentShared, ContentSpec, ExtensionPopupSpec, HostError,
-            NetContext, Parent, PopupBackend, Result, UiBackend, UiSpec, ViewSink,
+            Backend, ContentBackend, ContentShared, ContentSpec, DataKinds, Done,
+            ExtensionPopupSpec, HostError, NetContext, Parent, PopupBackend, Result, UiBackend,
+            UiSpec, ViewSink,
         },
     },
 };
@@ -37,6 +38,9 @@ use crate::bridge;
 use crate::input;
 use crate::surface::{Layer, Surface};
 use crate::views::{Kind, ServoContent, ServoPopup, ServoUi, ViewCore};
+
+/// The browser's own icons drawn as its CSS asks (`icons.js`).
+const ICONS_SCRIPT: &str = include_str!("icons.js");
 
 /// The version of Servo this program is built with.
 pub const SERVO_VERSION: &str = "0.8.0";
@@ -63,6 +67,12 @@ pub struct EngineState {
     input: RefCell<HashMap<WindowId, WindowInput>>,
     /// The gateway Servo's network was set to, when it was made.
     gateway_port: RefCell<Option<Option<u16>>>,
+    /// WebViews done with, closed on Servo's next turn (not from inside
+    /// one of their own callbacks).
+    finished: RefCell<Vec<servo::WebView>>,
+    /// The views a page asked to open, until their address is known
+    /// (`views::NewWindowCatcher`).
+    pub(crate) catchers: RefCell<Vec<(std::time::Instant, Rc<crate::views::NewWindowCatcher>)>>,
 }
 
 /// Wakes the browser's event loop for Servo's turn.
@@ -166,6 +176,67 @@ impl EngineState {
             .find(|core| Rc::ptr_eq(&core.layer, layer))
     }
 
+    /// Clears what sites keep in Servo: `kinds` of the browser's choice
+    /// (saved passwords and form data are the browser's own, not Servo's).
+    /// `done` runs once Servo has answered for the cookies.
+    pub fn clear_data(&self, kinds: DataKinds, done: Done<()>) {
+        let servo = self.servo.borrow();
+        let Some(servo) = servo.as_ref() else {
+            // No engine yet: nothing it keeps.
+            return done(Ok(()));
+        };
+        let sites = servo.site_data_manager();
+        if kinds.site_storage {
+            let storage = StorageType::Local | StorageType::Session;
+            let names: Vec<String> = sites
+                .site_data(storage)
+                .into_iter()
+                .map(|site| site.name())
+                .collect();
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            sites.clear_site_data(&names, storage);
+        }
+        if kinds.cache {
+            servo.network_manager().clear_cache();
+        }
+        if kinds.cookies {
+            sites.clear_cookies(Some(Box::new(move || done(Ok(())))));
+        } else {
+            done(Ok(()));
+        }
+    }
+
+    /// The same, without waiting (the browser is closing).
+    pub fn clear_data_now(&self, kinds: DataKinds) {
+        self.clear_data(kinds, Box::new(|_| {}));
+    }
+
+    /// Closes a WebView on Servo's next turn.
+    pub fn finish(&self, webview: servo::WebView) {
+        self.finished.borrow_mut().push(webview);
+        if let Some(wake) = self.wake.borrow().as_ref() {
+            wake();
+        }
+    }
+
+    /// Notes that the user just used the view of `layer` (a click, a key):
+    /// a window its page opens right after is the user's doing.
+    fn note_input(&self, layer: &Rc<Layer>) {
+        if let Some(core) = self.core_of(layer) {
+            core.last_input.set(Some(std::time::Instant::now()));
+        }
+    }
+
+    /// Where the pointer is over the view of `layer`, in the view's logical
+    /// pixels.
+    pub fn pointer_in(&self, surface: &Surface, layer: &Layer) -> Option<(f64, f64)> {
+        let input = self.input.borrow();
+        let window = input.get(&surface.window)?;
+        let (x, y) = local(surface, layer, window.x, window.y);
+        let scale = surface.scale.get();
+        Some((x / scale, y / scale))
+    }
+
     /// Gives the keyboard focus of the window to the view of `layer`.
     pub fn focus_layer(&self, surface: &Surface, layer: &Rc<Layer>) {
         let mut input = self.input.borrow_mut();
@@ -177,8 +248,25 @@ impl EngineState {
         {
             return;
         }
-        if let Some(webview) = previous.and_then(|previous| previous.webview.borrow().clone()) {
-            webview.set_focused(false);
+        // A popup of the browser's takes the keys and leaves the view it
+        // was opened for its focus: a page's list or menu stays open for
+        // the choice made in it.
+        let popup = self
+            .core_of(layer)
+            .is_some_and(|core| matches!(core.kind, Kind::Ui { popup: true, .. }));
+        // A popup already hidden keeps its focus: its document would take
+        // the loss for the user clicking elsewhere and close the popup that
+        // has just replaced it. A popup on screen loses it, and closes.
+        let hidden_popup = previous.as_ref().is_some_and(|previous| {
+            !previous.visible.get()
+                && self
+                    .core_of(previous)
+                    .is_some_and(|core| matches!(core.kind, Kind::Ui { popup: true, .. }))
+        });
+        if !popup && !hidden_popup {
+            if let Some(webview) = previous.and_then(|previous| previous.webview.borrow().clone()) {
+                webview.set_focused(false);
+            }
         }
         if let Some(webview) = layer.webview.borrow().clone() {
             webview.set_focused(true);
@@ -206,6 +294,7 @@ impl EngineState {
         let secret = bridge::new_secret();
         let user_content = Rc::new(UserContentManager::new(&servo));
         user_content.add_script(Rc::new(UserScript::new(bridge::script(&secret), None)));
+        user_content.add_script(Rc::new(UserScript::new(ICONS_SCRIPT.to_string(), None)));
         let core = Rc::new(ViewCore::new(
             kind,
             layer.clone(),
@@ -304,6 +393,7 @@ impl EngineState {
                     return;
                 };
                 if *state == ElementState::Pressed {
+                    self.note_input(&layer);
                     self.input.borrow_mut().entry(id).or_default().captured =
                         Some(Rc::downgrade(&layer));
                     let had_focus = self.input.borrow().get(&id).is_some_and(|w| {
@@ -368,6 +458,9 @@ impl EngineState {
                         }
                     }
                 }
+                if event.state == ElementState::Pressed {
+                    self.note_input(&layer);
+                }
                 send(&layer, input::keyboard(event, modifiers));
             }
             WindowEvent::ReceivedImeText(text) => {
@@ -426,6 +519,8 @@ impl ServoBackend {
             views: RefCell::new(Vec::new()),
             input: RefCell::new(HashMap::new()),
             gateway_port: RefCell::new(None),
+            finished: RefCell::new(Vec::new()),
+            catchers: RefCell::new(Vec::new()),
         }))
     }
 }
@@ -453,6 +548,7 @@ impl Backend for ServoBackend {
             context,
             Kind::Ui {
                 flavor: spec.flavor,
+                popup: spec.rounded,
             },
             spec.bounds,
             spec.visible,
@@ -544,6 +640,23 @@ impl Backend for ServoBackend {
         if let Some(servo) = self.0.servo.borrow().as_ref() {
             servo.spin_event_loop();
         }
+        // What callbacks were done with is let go of here, outside them.
+        let finished = std::mem::take(&mut *self.0.finished.borrow_mut());
+        drop(finished);
+        // A window a page opened that never loaded an address of its own
+        // (written into by its opener, say) goes after a while.
+        const CATCH_FOR: std::time::Duration = std::time::Duration::from_secs(30);
+        let stale: Vec<_> = {
+            let mut catchers = self.0.catchers.borrow_mut();
+            let (stale, kept) = std::mem::take(&mut *catchers)
+                .into_iter()
+                .partition(|(made, catcher)| made.elapsed() > CATCH_FOR || catcher.is_done());
+            *catchers = kept;
+            stale
+        };
+        for (_, catcher) in stale {
+            catcher.close();
+        }
     }
 
     fn window_event(&self, window: WindowId, event: &WindowEvent<'_>) {
@@ -565,6 +678,8 @@ impl Backend for ServoBackend {
         }
         self.0.surfaces.borrow_mut().clear();
         let servo = self.0.servo.borrow_mut().take();
+        let stopping = std::time::Instant::now();
         drop(servo);
+        tracing::info!(ms = stopping.elapsed().as_millis() as u64, "Servo stopped");
     }
 }

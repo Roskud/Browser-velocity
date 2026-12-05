@@ -878,3 +878,21 @@ html[data-animations="on"][data-popup-motion="on"] .popup.entering > * {
   order: 9;
   margin-left: 4px;
 }
+
+/* ---- A page's dialog (alert, confirm, prompt) ---------------------------- */
+.page-dialog {
+  width: 420px;
+  max-width: 100%;
+}
+.page-dialog-message {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 40vh;
+  overflow-y: auto;
+  margin: 4px 0 12px;
+  line-height: 1.45;
+}
+.page-dialog .input {
+  width: 100%;
+  margin-bottom: 12px;
+}
