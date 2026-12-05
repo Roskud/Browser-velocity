@@ -8551,8 +8551,12 @@ fn step_program_download(test: &mut SelfTest, app: &mut App, first: bool) -> Pol
                 if since.elapsed() < Duration::from_secs(3) {
                     return Poll::Pending;
                 }
+                #[cfg(windows)]
+                let trace = crate::webview::win::download_dialog_trace();
+                #[cfg(not(windows))]
+                let trace: Vec<String> = Vec::new();
                 return Poll::Fail(format!(
-                    "the browser's list of downloads opened over the engine's window, which stayed open (the browser's popup now: {:?})",
+                    "the browser's list of downloads opened over the engine's window, which stayed open (the browser's popup now: {:?}; that window lately: {trace:?})",
                     win.overlay_kind()
                 ));
             }
