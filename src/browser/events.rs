@@ -758,7 +758,7 @@ impl BrowserWindow {
 
     /// Shows a site's notification in the window's notice, with the site's
     /// name first: the page cannot pass it off as the browser's own.
-    fn show_site_notification(&self, site: &str, title: &str, body: &str) {
+    pub(crate) fn show_site_notification(&self, site: &str, title: &str, body: &str) {
         let (title, body) = site_notification_text(title, body);
         if title.is_empty() && body.is_empty() {
             return;

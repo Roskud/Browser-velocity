@@ -142,6 +142,9 @@
     "alarms.onAlarm": event(),
     "commands.onCommand": event(),
     "contextMenus.onClicked": event(),
+    "notifications.onClosed": event(),
+    "notifications.onClicked": event(),
+    "notifications.onButtonClicked": event(),
     "windows.onCreated": event(),
     "windows.onRemoved": event(),
     "windows.onFocusChanged": event(),
@@ -660,6 +663,29 @@
     onClicked: events["contextMenus.onClicked"],
   };
 
+  // Shown in the browser's window under the extension's name. The user
+  // cannot click one: the events exist and are not fired.
+  let notificationCounter = 0;
+  const notifications = {
+    create(...args) {
+      const callback = takeCallback(args);
+      let [notificationId, options] = args;
+      if (typeof notificationId === "object" && notificationId !== null) {
+        options = notificationId;
+        notificationId = "";
+      }
+      if (!notificationId) notificationId = `velocity-${++notificationCounter}`;
+      return answer(call("notifications.create", [notificationId, options]).then(() => notificationId), callback);
+    },
+    update: api("notifications.update"),
+    clear: api("notifications.clear"),
+    getAll: api("notifications.getAll"),
+    getPermissionLevel: api("notifications.getPermissionLevel"),
+    onClosed: events["notifications.onClosed"],
+    onClicked: events["notifications.onClicked"],
+    onButtonClicked: events["notifications.onButtonClicked"],
+  };
+
   // Only the extension's own description, as Chrome gives it to every
   // extension without a permission.
   const management = {
@@ -671,6 +697,9 @@
     management,
     extension,
     commands,
+    get notifications() {
+      return has.has("notifications") ? notifications : undefined;
+    },
     get contextMenus() {
       return has.has("contextMenus") ? contextMenus : undefined;
     },

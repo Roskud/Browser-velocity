@@ -306,6 +306,30 @@ impl App {
                 }
                 Ok(None)
             }
+            Request::Notify { title, message } => {
+                let name = shared::with(|host| {
+                    host.runtime()
+                        .extensions
+                        .get(&pending.to.extension)
+                        .map(|ext| ext.manifest.name.clone())
+                })
+                .flatten()
+                .unwrap_or_else(|| pending.to.extension.clone());
+                let name = self
+                    .core
+                    .extensions_installed
+                    .iter()
+                    .find(|each| each.id == pending.to.extension)
+                    .map(|each| each.name.clone())
+                    .unwrap_or(name);
+                if let Some(win) = self
+                    .current_window_id()
+                    .and_then(|id| self.windows.get(&id))
+                {
+                    win.show_site_notification(&name, title, message);
+                }
+                Ok(None)
+            }
             Request::SetZoom { tab, factor } => {
                 let Some(id) = self.window_of_tab(*tab) else {
                     return Some(Err(format!("No tab with id: {tab}.")));

@@ -43,6 +43,8 @@ pub struct Extension {
     pub net_rules: super::dnr::ExtensionRules,
     /// Its entries in the page menu (`chrome.contextMenus`).
     pub menus: super::context_menus::Menus,
+    /// Its notifications shown and not cleared, by id (`chrome.notifications`).
+    notifications: BTreeMap<String, (String, String)>,
     /// `storage.session.setAccessLevel`: its content scripts may use its
     /// session storage too (in Chrome, for as long as that storage lives:
     /// here, this run of the browser).
@@ -110,6 +112,7 @@ impl Extension {
             alarms: Default::default(),
             net_rules,
             menus: Default::default(),
+            notifications: BTreeMap::new(),
             session_for_content_scripts: false,
         }
     }
@@ -182,6 +185,12 @@ pub enum Request {
     SetZoom {
         tab: u64,
         factor: f64,
+    },
+    /// `notifications.create`: show this in the browser's window, under the
+    /// extension's name.
+    Notify {
+        title: String,
+        message: String,
     },
     /// `tabs.duplicate`: answered with the new tab.
     DuplicateTab(u64),
@@ -1365,6 +1374,77 @@ impl Runtime {
                     )),
                     "clear" => ok(json!(alarms.clear(arg(0)))),
                     "clearAll" => ok(json!(alarms.clear_all())),
+                    _ => fail(format!("{method} is not supported in Velocity yet")),
+                }
+            }
+            _ if namespace == "notifications" => {
+                let ext = self
+                    .extensions
+                    .get_mut(extension)
+                    .expect("checked in from_part");
+                if !ext.access.has("notifications") {
+                    return fail("The \"notifications\" permission is required.");
+                }
+                // The most an extension has shown at once.
+                const MOST: usize = 50;
+                match name {
+                    "create" | "update" => {
+                        let (Some(notification_id), options) = (arg(0).as_str(), arg(1)) else {
+                            return fail("The id of a notification is needed.");
+                        };
+                        let words = |key: &str| options.get(key).and_then(Value::as_str);
+                        if name == "create" {
+                            let kind = words("type");
+                            let (Some(title), Some(message)) = (words("title"), words("message"))
+                            else {
+                                return fail("Some of the required properties are missing: type, iconUrl, title and message.");
+                            };
+                            if !matches!(kind, Some("basic" | "image" | "list" | "progress")) {
+                                return fail("Some of the required properties are missing: type, iconUrl, title and message.");
+                            }
+                            if !ext.notifications.contains_key(notification_id)
+                                && ext.notifications.len() >= MOST
+                            {
+                                return fail("Too many notifications are shown at once.");
+                            }
+                            ext.notifications.insert(
+                                notification_id.to_string(),
+                                (title.to_string(), message.to_string()),
+                            );
+                            return self.request(
+                                caller,
+                                id,
+                                Request::Notify {
+                                    title: title.to_string(),
+                                    message: message.to_string(),
+                                },
+                                effects,
+                            );
+                        }
+                        // update: what changed is kept; whether there was one.
+                        match ext.notifications.get_mut(notification_id) {
+                            Some(kept) => {
+                                if let Some(title) = words("title") {
+                                    kept.0 = title.to_string();
+                                }
+                                if let Some(message) = words("message") {
+                                    kept.1 = message.to_string();
+                                }
+                                ok(json!(true))
+                            }
+                            None => ok(json!(false)),
+                        }
+                    }
+                    "clear" => ok(json!(arg(0)
+                        .as_str()
+                        .is_some_and(|id| ext.notifications.remove(id).is_some()))),
+                    "getAll" => ok(Value::Object(
+                        ext.notifications
+                            .keys()
+                            .map(|id| (id.clone(), json!(true)))
+                            .collect(),
+                    )),
+                    "getPermissionLevel" => ok(json!("granted")),
                     _ => fail(format!("{method} is not supported in Velocity yet")),
                 }
             }
@@ -2754,6 +2834,57 @@ mod tests {
             .as_str()
             .unwrap()
             .ends_with("/options.html"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn notifications_are_shown_listed_updated_and_cleared() {
+        let dir = temp("notifications");
+        let manifest = r#"{"manifest_version":3,"name":"N","version":"1","permissions":["notifications"],
+            "background":{"service_worker":"bg.js"}}"#;
+        let mut runtime = runtime(manifest, &dir);
+        runtime.part_started(part(Place::Background));
+        let bg = caller(Place::Background, &format!("chrome-extension://{ID}/bg.js"));
+        let mut ask =
+            |method: &str, args: Value| runtime.from_part(&bg, &call(1, method, args), &[]);
+        let made = ask(
+            "notifications.create",
+            json!(["a", {"type": "basic", "title": "Hi", "message": "there", "iconUrl": "i.png"}]),
+        );
+        assert_eq!(
+            made.requests[0].request,
+            Request::Notify {
+                title: "Hi".into(),
+                message: "there".into()
+            }
+        );
+        // The properties it needs.
+        assert!(
+            ask("notifications.create", json!(["b", {"type": "basic"}])).send[0].1["message"]
+                .as_str()
+                .unwrap()
+                .contains("required properties")
+        );
+        assert_eq!(
+            ask("notifications.getAll", json!([])).send[0].1["value"],
+            json!({"a": true})
+        );
+        assert_eq!(
+            ask("notifications.update", json!(["a", {"message": "again"}])).send[0].1["value"],
+            true
+        );
+        assert_eq!(
+            ask("notifications.update", json!(["zz", {}])).send[0].1["value"],
+            false
+        );
+        assert_eq!(
+            ask("notifications.clear", json!(["a"])).send[0].1["value"],
+            true
+        );
+        assert_eq!(
+            ask("notifications.clear", json!(["a"])).send[0].1["value"],
+            false
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

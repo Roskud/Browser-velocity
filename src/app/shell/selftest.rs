@@ -4020,7 +4020,7 @@ const HOST_MANIFEST: &str = r#"{
   "manifest_version": 3,
   "name": "Velocity self-test runtime",
   "version": "1.0",
-  "permissions": ["storage", "tabs", "webRequest", "contextMenus"],
+  "permissions": ["storage", "tabs", "webRequest", "contextMenus", "notifications"],
   "host_permissions": ["<all_urls>"],
   "content_scripts": [{ "matches": ["<all_urls>"], "js": ["content.js"] }],
   "background": { "service_worker": "background.js" },
@@ -4031,6 +4031,12 @@ let lastMenuClick = null;
 chrome.contextMenus.onClicked.addListener((info, tab) => { lastMenuClick = { id: info.menuItemId, page: info.pageUrl, tab: tab && tab.id }; });
 chrome.webRequest.onBeforeRequest.addListener((details) => { seen.push(details); }, { urls: ["<all_urls>"] });
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
+  if (message && message.notify) {
+    chrome.notifications
+      .create({ type: "basic", title: "Self-test", message: "hello", iconUrl: "icon.png" })
+      .then((id) => chrome.notifications.getAll().then((all) => chrome.notifications.clear(id).then((cleared) => respond({ id, listed: !!all[id], cleared }))));
+    return true;
+  }
   if (message && message.menu) {
     chrome.contextMenus.create({ id: "selftest-entry", title: "Self-test entry", contexts: ["all"] }, () => respond({ created: !chrome.runtime.lastError }));
     return true;
@@ -4076,6 +4082,10 @@ const HOST_CONTENT: &str = r#"if (location.pathname.startsWith("/host-page")) {
         .then(() => chrome.runtime.sendMessage({ seen: 1 }))
         .then((seen) => set("seen", JSON.stringify(seen)));
     },
+    (error) => set("error", (error && error.message) || error)
+  );
+  chrome.runtime.sendMessage({ notify: 1 }).then(
+    (answer) => set("notify", JSON.stringify(answer)),
     (error) => set("error", (error && error.message) || error)
   );
   chrome.runtime.sendMessage({ menu: 1 }).then(
@@ -4246,8 +4256,22 @@ fn step_extension_host(test: &mut SelfTest, app: &mut App, first: bool) -> Poll 
                         && seen.get("window").is_some()
                         && seen.get("seen").is_some()
                         && seen.get("zoom").is_some()
-                        && seen.get("menu").is_some() =>
+                        && seen.get("menu").is_some()
+                        && seen.get("notify").is_some() =>
                 {
+                    let notified: Value = seen["notify"]
+                        .as_str()
+                        .and_then(|text| serde_json::from_str(text).ok())
+                        .unwrap_or_default();
+                    if notified["listed"] != true
+                        || notified["cleared"] != true
+                        || !notified["id"].is_string()
+                    {
+                        return Poll::Fail(format!("chrome.notifications answered {notified}"));
+                    }
+                    check
+                        .notes
+                        .push("a notification was shown, listed and cleared".into());
                     // The page menu offers the extension's entry, and a
                     // choice of it reaches the extension.
                     let page_url = app
