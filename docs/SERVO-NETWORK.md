@@ -102,7 +102,7 @@ cookies, `localStorage`, логины HTTP-аутентификации, HSTS, �
 `partitions` servo-netcheck: приватный вид ставит cookie и `localStorage`,
 после закрытия приватных видов и `velocity_forget_private` новый приватный
 вид не получает ни cookie, ни хранилища, а общий — свою cookie получает.
-Без вызова проверка падает (проверено). Логины HTTP, HSTS и TLS-сессии этой
+Без вызова проверка падает (проверено). CI (b4a236c, run 47547237283): Windows и Linux — online 8/8, killswitch 1/1, routes 4/4, partitions 5/5. Логины HTTP, HSTS и TLS-сессии этой
 проверкой не покрыты — только кодом.
 
 ## Свои cookies и хранилища у каждого контекста (сетевые разделы)
