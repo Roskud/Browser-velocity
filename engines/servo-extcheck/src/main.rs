@@ -48,6 +48,8 @@ use velocity_browser::extensions::runtime::resources::{Body, Initiator, serve_as
 use velocity_browser::extensions::runtime::tabs::{TabInfo, WindowsOfCaller};
 use velocity_browser::extensions::store::Wanted;
 
+mod real;
+
 const ID: &str = "abcdefghijklmnopabcdefghijklmnop";
 /// What a bridge prompt of the extension's parts starts with.
 const MARK: &str = "\u{1}velocity-ext\n";
@@ -114,6 +116,10 @@ impl EventLoopWaker for Waker {
 /// What the extensions' network rules do with a request.
 type NetRules = Rc<dyn Fn(&RequestInfo) -> Option<NetAction>>;
 
+/// A web of the check's own: the answer (status, type, body) for an
+/// address, so that no request leaves the machine.
+type Web = Rc<dyn Fn(&url::Url) -> Option<(u16, &'static str, String)>>;
+
 /// A view's events, and the bridge messages of its parts.
 #[derive(Default)]
 struct Delegate {
@@ -122,6 +128,21 @@ struct Delegate {
     messages: Rc<RefCell<Vec<(WebViewId, String)>>>,
     /// The tab the view is, and the extensions' rules for its requests.
     net_rules: Option<(u64, NetRules)>,
+    /// What answers the requests the rules let through, if not the network.
+    web: Option<Web>,
+}
+
+/// Is `url` on another site than `page`: their hosts' last two labels
+/// differ (enough for the check's own addresses).
+fn third_party(url: &url::Url, page: Option<&str>) -> bool {
+    let site = |host: &str| {
+        let labels: Vec<&str> = host.rsplit('.').take(2).collect();
+        labels.join(".")
+    };
+    match (url.host_str(), page) {
+        (Some(host), Some(page)) => site(host) != site(page),
+        _ => false,
+    }
 }
 
 /// The rules' type of a request, from what Servo says of it.
@@ -152,11 +173,29 @@ fn resource_type(request: &servo::WebResourceRequest) -> ResourceType {
 
 impl WebViewDelegate for Delegate {
     fn load_web_resource(&self, _webview: WebView, load: servo::WebResourceLoad) {
-        let Some((tab, rules)) = &self.net_rules else {
-            return;
-        };
         let request = &load.request;
         let url = request.url.clone().into_url();
+        let answer_from_web = |load: servo::WebResourceLoad| {
+            let Some((status, kind, body)) = self.web.as_ref().and_then(|web| web(&url)) else {
+                return;
+            };
+            let mut headers = http::HeaderMap::new();
+            headers.insert(
+                http::header::CONTENT_TYPE,
+                http::HeaderValue::from_static(kind),
+            );
+            let mut response = load.intercept(
+                servo::WebResourceResponse::new(url.clone())
+                    .status_code(http::StatusCode::from_u16(status).unwrap_or_default())
+                    .headers(headers),
+            );
+            response.send_body_data(body.into_bytes());
+            response.finish();
+        };
+        let Some((tab, rules)) = &self.net_rules else {
+            answer_from_web(load);
+            return;
+        };
         let initiator = request
             .referrer_url
             .as_ref()
@@ -166,13 +205,15 @@ impl WebViewDelegate for Delegate {
             method: request.method.as_str(),
             resource_type: resource_type(request),
             initiator: initiator.as_deref(),
-            // This check's requests are all the site's own.
-            third_party: false,
+            third_party: !request.is_for_main_frame && third_party(&url, initiator.as_deref()),
             tab: Some(*tab),
         };
         let action = rules(&info);
         let (status, headers) = match action {
-            None => return,
+            None => {
+                answer_from_web(load);
+                return;
+            }
             Some(NetAction::Block) => (http::StatusCode::FORBIDDEN, http::HeaderMap::new()),
             Some(NetAction::Redirect(to)) => {
                 let mut headers = http::HeaderMap::new();
@@ -187,7 +228,7 @@ impl WebViewDelegate for Delegate {
                 (http::StatusCode::TEMPORARY_REDIRECT, headers)
             }
         };
-        let mut response = load.intercept(
+        let response = load.intercept(
             servo::WebResourceResponse::new(url)
                 .status_code(status)
                 .headers(headers),
@@ -229,6 +270,7 @@ impl WebViewDelegate for Delegate {
 
 /// `chrome-extension://`: the runtime's answer for the extension's files.
 struct ExtensionFiles {
+    id: String,
     manifest: serde_json::Map<String, Value>,
     files: PathBuf,
 }
@@ -248,7 +290,13 @@ impl servo::protocol_handler::ProtocolHandler for ExtensionFiles {
         let url = request.current_url();
         let path = url.path().trim_start_matches('/').to_string();
         // Only the extension itself loads its files in this check.
-        let answer = match serve_as(ID, &self.manifest, &self.files, &path, &Initiator::Itself) {
+        let answer = match serve_as(
+            &self.id,
+            &self.manifest,
+            &self.files,
+            &path,
+            &Initiator::Itself,
+        ) {
             Ok(served) => served,
             Err(refused) => {
                 return Box::pin(std::future::ready(Response::network_error(
@@ -431,6 +479,7 @@ fn explore(folder: &Path) {
         .register(
             "chrome-extension",
             ExtensionFiles {
+                id: ID.into(),
                 manifest: document.clone(),
                 files: folder.to_path_buf(),
             },
@@ -686,6 +735,7 @@ fn host_check(report: &mut Report) {
         .register(
             "chrome-extension",
             ExtensionFiles {
+                id: ID.into(),
                 manifest: manifest.document().clone(),
                 files: files.clone(),
             },
@@ -1031,6 +1081,26 @@ fn main() {
         );
         std::process::exit(if report.failed == 0 { 0 } else { 1 });
     }
+    if std::env::args().nth(1).as_deref() == Some("--real") {
+        let args: Vec<String> = std::env::args().collect();
+        let (Some(kind), Some(crx)) = (args.get(2), args.get(3)) else {
+            eprintln!("velocity-servo-extcheck --real <ubol|signal-skip> <package.crx>");
+            std::process::exit(2);
+        };
+        let started = Instant::now();
+        let report = real::run(kind, Path::new(crx));
+        println!(
+            "== {kind} on Servo: {} checks, {} failed, {} ms ==",
+            report.count,
+            report.failed,
+            started.elapsed().as_millis()
+        );
+        std::process::exit(if report.failed == 0 && report.count > 0 {
+            0
+        } else {
+            1
+        });
+    }
     if let Some(folder) = std::env::args().nth(1) {
         explore(Path::new(&folder));
         return;
@@ -1069,6 +1139,7 @@ fn main() {
         .register(
             "chrome-extension",
             ExtensionFiles {
+                id: ID.into(),
                 manifest: document,
                 files: files.clone(),
             },
