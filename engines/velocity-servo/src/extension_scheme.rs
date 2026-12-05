@@ -22,7 +22,7 @@ use servo::protocol_handler::{
     ResourceFetchTiming, Response, ResponseBody,
 };
 use servo_url::ImmutableOrigin;
-use velocity_browser::extensions::runtime::resources::{Body, Initiator, Refused, serve};
+use velocity_browser::extensions::runtime::resources::{Body, Initiator, Refused, serve_as};
 
 pub const SCHEME: &str = "chrome-extension";
 
@@ -99,7 +99,7 @@ impl ProtocolHandler for ExtensionScheme {
             return Box::pin(ready(refused(Refused::NotFound)));
         };
         let path = url.path().trim_start_matches('/').to_string();
-        let served = match serve(&manifest, &files, &path, &initiator(request, &id)) {
+        let served = match serve_as(&id, &manifest, &files, &path, &initiator(request, &id)) {
             Ok(served) => served,
             Err(how) => return Box::pin(ready(refused(how))),
         };

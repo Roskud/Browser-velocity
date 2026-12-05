@@ -379,10 +379,23 @@ pub(crate) async fn start_websocket(
     // looked the site's name up itself).
     let secure = matches!(net_url.scheme(), "wss" | "https");
     let target = format!("{}://{domain}:{port}/", if secure { "https" } else { "http" });
-    let proxy = target
-        .parse::<http::Uri>()
-        .ok()
-        .and_then(|dest| crate::connector::proxy_for(&dest));
+    // Velocity: the view's own route (velocity_routes.rs), as for HTTP; a
+    // WebSocket without one, once routes are set, is not opened.
+    let way = crate::velocity_routes::way_for(client.target_webview_id);
+    let proxy = match target.parse::<http::Uri>() {
+        Ok(dest) => crate::connector::proxy_for_way(&dest, &way).map_err(|()| {
+            Error::Url(UrlError::UnableToConnect(
+                "no network route for this view".into(),
+            ))
+        })?,
+        // Never a connection that skips the proxy because the address
+        // could not be read.
+        Err(_) => {
+            return Err(Error::Url(UrlError::UnableToConnect(
+                "an address WebSocket cannot read".into(),
+            )));
+        },
+    };
     let socket = match proxy {
         Some((proxy, authorization)) => {
             connect_through_proxy(&proxy, &format!("{domain}:{port}"), authorization).await?

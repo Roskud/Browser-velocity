@@ -135,6 +135,53 @@ WebView2 запускает расширения Chrome сам (`src/extensions/
 `ui-tests/tests/extension-api.spec.js` (10 тестов). В Servo не проверено —
 моста там ещё нет.
 
+## Проверено на Servo: engines/servo-extcheck
+
+Сквозная проверка runtime на живом Servo 0.8 (workflow «Servo extensions»,
+Windows и Linux). Маленькое расширение MV3 (фон — service worker, content
+script, `storage`):
+- фон работает на странице, которую собирает браузер
+  (`chrome-extension://<id>/_velocity/background.html`, `resources::serve_as`),
+  заменители окружения worker'а подключаются первыми;
+- `api.js` ставится в страницу фона и в страницу сайта через
+  `UserContentManager` до скриптов страницы;
+- мост — `prompt()` с меткой, который встраивающий код сразу закрывает (как
+  `bridge.rs` агента A), ответы браузера выполняются в странице частью
+  (`window.__velocityExtDeliver(...)`);
+- content script отправляет сообщение, фон сохраняет его в
+  `chrome.storage.local` и отвечает; файл `storage-local.json` на диске;
+- content script (мир страницы, канал не закрыт) получает отказ в storage;
+- страница расширения не выполняет чужой скрипт (`data:`), CSP действует.
+  Без CSP эта проверка падает — значит, она что-то проверяет.
+
+Прогон здесь (Linux, debug): 5 из 5.
+
+**Signal Skip 3.0.3 на Servo** (`velocity-servo-extcheck <папка
+распакованного расширения>` — разведка, а не проверка; пакет в репозиторий не
+входит). Его настоящие фон и popup запущены через runtime браузера:
+- фон (`background.js`, MV3 worker на странице браузера): `storage.local.get`,
+  дважды `permissions.contains`, бейдж — без отказов, как в Chromium;
+- popup (Vue, модули с `crossorigin`) отрисовался и показывает свои настройки
+  («Signal Skip Enabled Version: 3.0.3 Sites: VK YouTube RuTube …»), его
+  вызовы `storage.local.get/set`, `permissions.contains`, `tabs.query`,
+  `action.setBadgeText` выполнены без отказов.
+- **переключатель YouTube** (`EXPLORE_POPUP_SCRIPT` — щелчок по нему в popup;
+  на вопрос о правах разведка отвечает «да»): popup просит
+  `permissions.request({permissions: ["scripting"], origins:
+  ["*://www.youtube.com/*"]})`, браузер спрашивает пользователя
+  (`Request::AskPermissions`), фон получает `permissions.onAdded`, проверяет
+  `permissions.contains`, `scripting.getRegisteredContentScripts` и регистрирует
+  `opt-in-youtube` для `*://www.youtube.com/*` — весь путь на Servo.
+Не проверено: окно разрешения в самом браузере (его делает агент A) и
+`content.js` на настоящем YouTube.
+
+**Найдено при проверке: `'self'` в CSP.** Servo проверяет `'self'` через
+origin, который для незнакомой схемы непрозрачный, поэтому
+`script-src 'self'` запрещал странице расширения её же скрипты (страница
+фона загружалась, но ни один скрипт не выполнялся). `resources::serve_as`
+дописывает рядом с `'self'` явный источник `chrome-extension://<id>` — это тот
+же origin, политика не разрешает ничего лишнего.
+
 ## Content scripts без изолированного мира
 
 В Servo нет изолированных миров: content script выполняется в мире страницы,
@@ -154,13 +201,21 @@ WebView2 запускает расширения Chrome сам (`src/extensions/
 глобального имени у него нет, есть секрет кадра. Тогда content script
 получает storage, как в Chrome. Сообщение само себя так пометить не может.
 
-**Остаётся и после пометки.** Страница, загруженная раньше content script'а
-(`document_end`/`idle`), может подменить встроенные объекты (например,
-`Promise.prototype.then`) и видеть значения, которые content script получает
-и отправляет. Вызвать API за него она не может, но прочитать его данные —
-может. Решение, давать ли storage помеченным кадрам с таким остатком, — за
-пользователем; пока помечать нечем (моста нет), storage у content scripts в
-Servo нет.
+**Остаётся и после пометки — и это больше, чем «подсмотреть».** Скрипты
+страницы выполняются раньше content script'а (`document_end`/`idle`) и могут
+изменить общие для мира встроенные объекты. Даже если обёртка заранее
+сохранила оригинальные `prompt` и `JSON.stringify`, их поведение зависит от
+прототипов, которые страница может дополнить: например,
+`Object.prototype.toJSON` или геттеры на `Array.prototype` меняют то, что
+`JSON.stringify` выдаёт для сообщения content script'а. Так страница может не
+только читать, но и **подменять** то, что content script отправляет
+расширению (в том числе свои данные в его storage), не зная секрета канала.
+Поэтому пометка закрытого канала защищает только от вызовов «от имени
+content script'а» без него, но не от страницы, в мире которой он работает.
+Надёжное решение — изолированный мир в самом Servo (отдельный global для
+content scripts), это работа в движке. Решение, давать ли storage помеченным
+кадрам с таким остатком, — за пользователем; пока помечать нечем (моста нет),
+storage у content scripts в Servo нет.
 
 Это задевает Signal Skip: его `content.js` читает настройки из
 `chrome.storage.local` (среди них id пользователя для телеметрии) и без

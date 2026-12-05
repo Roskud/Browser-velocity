@@ -93,3 +93,12 @@ jobs:
           exe=target/release/velocity-servo-netcheck
           if [ "$RUNNER_OS" = "Windows" ]; then exe="$exe.exe"; fi
           timeout 300 "$exe" killswitch
+
+      - name: Each view's own route (the kill switch per tab)
+        if: always()
+        working-directory: engines/servo-netcheck
+        shell: bash
+        run: |
+          exe=target/release/velocity-servo-netcheck
+          if [ "$RUNNER_OS" = "Windows" ]; then exe="$exe.exe"; fi
+          timeout 300 "$exe" routes

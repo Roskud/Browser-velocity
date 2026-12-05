@@ -127,8 +127,37 @@ pub struct HttpState {
     pub cors_cache: RwLock<CorsCache>,
     pub history_states: RwLock<FxHashMap<HistoryStateId, Vec<u8>>>,
     pub client: ServoClient,
+    /// Velocity: a client per view's route (velocity_routes.rs), made on
+    /// first use with this state's TLS settings.
+    pub route_clients: RouteClients,
     pub override_manager: CertificateErrorOverrideManager,
     pub embedder_proxy: GenericEmbedderProxy<NetToEmbedderMsg>,
+}
+
+/// Velocity: the clients of the views' routes, one per route, so that
+/// connections of different routes never share a pool.
+pub struct RouteClients {
+    tls_config: crate::connector::TlsConfig,
+    clients: Mutex<FxHashMap<crate::velocity_routes::Route, ServoClient>>,
+}
+
+impl RouteClients {
+    pub fn new(tls_config: crate::connector::TlsConfig) -> Self {
+        RouteClients {
+            tls_config,
+            clients: Mutex::new(FxHashMap::default()),
+        }
+    }
+
+    pub fn client_for(&self, route: &crate::velocity_routes::Route) -> ServoClient {
+        self.clients
+            .lock()
+            .entry(route.clone())
+            .or_insert_with(|| {
+                crate::connector::create_route_client(self.tls_config.clone(), route)
+            })
+            .clone()
+    }
 }
 
 impl HttpState {
@@ -2257,9 +2286,22 @@ async fn http_network_fetch(
         // Let connection be the result of obtaining a connection, given networkPartitionKey,
         // request’s current URL, includeCredentials, and newConnection.
         _ => {
+            // Velocity: the view's own route (velocity_routes.rs); a request
+            // without one, once routes are set, is not sent at all.
+            let client = match crate::velocity_routes::way_for(request.target_webview_id) {
+                crate::velocity_routes::Way::Default => context.state.client.clone(),
+                crate::velocity_routes::Way::Route(route) => {
+                    context.state.route_clients.client_for(&route)
+                },
+                crate::velocity_routes::Way::Refused => {
+                    return Response::network_error(NetworkError::ResourceLoadError(
+                        "no network route for this view".into(),
+                    ));
+                },
+            };
             let response_future = obtain_response(
                 fetch_params,
-                &context.state.client,
+                &client,
                 &url,
                 body,
                 Some(&request_id),
