@@ -97,7 +97,7 @@ fn cbor(data: &[u8], at: &mut usize, depth: u8) -> Option<Cbor> {
     })
 }
 
-fn field<'a>(map: &'a [(Cbor, Cbor)], key: i64) -> Option<&'a Cbor> {
+fn field(map: &[(Cbor, Cbor)], key: i64) -> Option<&Cbor> {
     map.iter()
         .find(|(k, _)| *k == Cbor::Int(key))
         .map(|(_, value)| value)
