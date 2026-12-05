@@ -4881,7 +4881,7 @@ fn step_site_switch(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         store,
         zip::testkit::{archive, File},
     };
-    if !cfg!(windows) {
+    if !cfg!(windows) && !crate::extensions::runtime::shared::installed() {
         return Poll::Skip("extensions run in WebView2 only".into());
     }
     if !app.core.extensions_allowed {
