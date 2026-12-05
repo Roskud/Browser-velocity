@@ -1048,6 +1048,61 @@ pub const POLL_INTERVAL: Duration = Duration::from_millis(40);
 /// scenario's own step timeouts add up to less.
 pub const WATCHDOG_LIMIT: Duration = Duration::from_secs(150);
 
+/// A small dump of the stuck process beside the report (`<report>.dmp`):
+/// every thread's stack, so the place the UI thread waits in can be read
+/// (CI prints it with cdb). Windows only; elsewhere nothing is written.
+pub fn write_stuck_dump(report_path: &std::path::Path) {
+    #[cfg(windows)]
+    {
+        use windows::core::HSTRING;
+        use windows::Win32::{
+            Foundation::{CloseHandle, GENERIC_WRITE},
+            Storage::FileSystem::{
+                CreateFileW, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_NONE,
+            },
+            System::{
+                Diagnostics::Debug::{MiniDumpNormal, MiniDumpWriteDump},
+                Threading::{GetCurrentProcess, GetCurrentProcessId},
+            },
+        };
+        let mut path = report_path.as_os_str().to_owned();
+        path.push(".dmp");
+        // SAFETY: the file is created, written by MiniDumpWriteDump with
+        // this process's pseudo-handle, and closed here.
+        unsafe {
+            let file = match CreateFileW(
+                &HSTRING::from(path.as_os_str()),
+                GENERIC_WRITE.0,
+                FILE_SHARE_NONE,
+                None,
+                CREATE_ALWAYS,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            ) {
+                Ok(file) => file,
+                Err(err) => {
+                    tracing::error!(%err, "cannot create the dump of the stuck run");
+                    return;
+                }
+            };
+            if let Err(err) = MiniDumpWriteDump(
+                GetCurrentProcess(),
+                GetCurrentProcessId(),
+                file,
+                MiniDumpNormal,
+                None,
+                None,
+                None,
+            ) {
+                tracing::error!(%err, "cannot write the dump of the stuck run");
+            }
+            let _ = CloseHandle(file);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = report_path;
+}
+
 /// Written by the watchdog when the run did not finish: the scenario could
 /// not report for itself because the UI thread is stuck.
 pub fn write_stuck_report(
@@ -1055,6 +1110,7 @@ pub fn write_stuck_report(
     stage: &str,
     running: Duration,
     metrics: &crate::performance::Metrics,
+    engine: &(&str, Option<String>),
 ) {
     let report = json!({
         "ok": false,
@@ -1069,8 +1125,8 @@ pub fn write_stuck_report(
             "version": crate::VERSION,
             "os": super::platform::os_description(),
             "session": super::platform::session_facts(),
-            "engine": crate::webview::engine_description(),
-            "engine_version": crate::webview::engine_version(),
+            "engine": engine.0,
+            "engine_version": engine.1,
         },
     });
     let text = serde_json::to_string_pretty(&report).unwrap_or_default();
