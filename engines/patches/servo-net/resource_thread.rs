@@ -123,6 +123,49 @@ pub fn new_resource_threads(
     )
 }
 
+/// Velocity: the resource threads of one network partition of the browser
+/// (a context of its own: cookies, HTTP cache, HSTS and HTTP authentication
+/// kept apart from the other partitions, in `config_dir` when it is given).
+/// The first `ResourceThreads` are the partition's; the second must be kept
+/// alive as long as the first (it is the unused private side of the same
+/// thread, whose loop would otherwise spin on a closed channel).
+#[expect(clippy::too_many_arguments)]
+pub fn velocity_partition_resource_threads(
+    devtools_sender: Option<crossbeam_channel::Sender<DevtoolsMessage>>,
+    time_profiler_chan: ProfilerChan,
+    mem_profiler_chan: MemProfilerChan,
+    embedder_proxy: GenericEmbedderProxy<NetToEmbedderMsg>,
+    config_dir: Option<PathBuf>,
+    certificate_path: Option<String>,
+    ignore_certificate_errors: bool,
+    protocols: Arc<ProtocolRegistry>,
+    label: &str,
+) -> (ResourceThreads, ResourceThreads) {
+    let ca_certificates = certificate_path
+        .and_then(|path| {
+            Some(CACertificates::Override(
+                load_root_cert_store_from_file(path).ok()?,
+            ))
+        })
+        .unwrap_or_default();
+    let (partition, unused_private) = core_resource_thread(
+        devtools_sender,
+        time_profiler_chan,
+        mem_profiler_chan,
+        embedder_proxy,
+        config_dir,
+        ca_certificates,
+        ignore_certificate_errors,
+        protocols,
+        // A memory reporter's name is taken once in a program.
+        format!("network-cache-reporter-partition-{label}"),
+    );
+    (
+        ResourceThreads::new(partition),
+        ResourceThreads::new(unused_private),
+    )
+}
+
 /// Create a CoreResourceThread
 #[expect(clippy::too_many_arguments)]
 pub fn new_core_resource_thread(
@@ -134,6 +177,32 @@ pub fn new_core_resource_thread(
     ca_certificates: CACertificates<'static>,
     ignore_certificate_errors: bool,
     protocols: Arc<ProtocolRegistry>,
+) -> (CoreResourceThread, CoreResourceThread) {
+    core_resource_thread(
+        devtools_sender,
+        time_profiler_chan,
+        mem_profiler_chan,
+        embedder_proxy,
+        config_dir,
+        ca_certificates,
+        ignore_certificate_errors,
+        protocols,
+        String::from("network-cache-reporter"),
+    )
+}
+
+/// Velocity: `new_core_resource_thread` with the name of its memory reporter.
+#[expect(clippy::too_many_arguments)]
+fn core_resource_thread(
+    devtools_sender: Option<crossbeam_channel::Sender<DevtoolsMessage>>,
+    time_profiler_chan: ProfilerChan,
+    mem_profiler_chan: MemProfilerChan,
+    embedder_proxy: GenericEmbedderProxy<NetToEmbedderMsg>,
+    config_dir: Option<PathBuf>,
+    ca_certificates: CACertificates<'static>,
+    ignore_certificate_errors: bool,
+    protocols: Arc<ProtocolRegistry>,
+    reporter_name: String,
 ) -> (CoreResourceThread, CoreResourceThread) {
     let (public_setup_chan, public_setup_port) = generic_channel::channel().unwrap();
     let (private_setup_chan, private_setup_port) = generic_channel::channel().unwrap();
@@ -178,7 +247,7 @@ pub fn new_core_resource_thread(
                         embedder_proxy,
                     )
                 },
-                String::from("network-cache-reporter"),
+                reporter_name,
                 report_chan,
                 CoreResourceMsg::CollectMemoryReport,
             );

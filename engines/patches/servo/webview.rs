@@ -216,6 +216,8 @@ impl WebView {
             user_content_manager_id,
             // Velocity: see `WebViewBuilder::private`.
             is_private: builder.is_private,
+            // Velocity: see `WebViewBuilder::network_partition`.
+            velocity_partition: builder.velocity_partition.clone(),
         };
 
         // There are two possibilities here. Either the WebView is a new toplevel
@@ -1116,6 +1118,8 @@ pub struct WebViewBuilder {
     geolocation_delegate: Option<Rc<dyn GeolocationDelegate>>,
     /// Velocity: see [`WebViewBuilder::private`].
     is_private: bool,
+    /// Velocity: see [`WebViewBuilder::network_partition`].
+    velocity_partition: Option<String>,
 }
 
 impl WebViewBuilder {
@@ -1137,6 +1141,7 @@ impl WebViewBuilder {
             gamepad_delegate: None,
             geolocation_delegate: None,
             is_private: false,
+            velocity_partition: None,
         }
     }
 
@@ -1146,6 +1151,19 @@ impl WebViewBuilder {
     /// in memory only).
     pub fn private(mut self, is_private: bool) -> Self {
         self.is_private = is_private;
+        self
+    }
+
+    /// Velocity: puts the [`WebView`] being created in a network partition:
+    /// its pages get cookies, HTTP cache, HSTS, web storage, IndexedDB and
+    /// Cache API of their own, shared only with the other WebViews of the
+    /// same partition, and kept in `<config_dir>/partitions/<id>`. The id is
+    /// ASCII letters, digits, `-` and `_` (at most 64); with another id the
+    /// pages are private. `None` (the default): the shared network and
+    /// storage. A private WebView ignores it; a WebView that a page opens is
+    /// in its opener's partition.
+    pub fn network_partition(mut self, partition: Option<String>) -> Self {
+        self.velocity_partition = partition;
         self
     }
 

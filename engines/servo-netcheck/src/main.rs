@@ -15,6 +15,13 @@
 //!   scripts, its `fetch` of its files and its `localStorage` work.
 //! - `killswitch`: the proxy cannot be reached. A page and its requests do
 //!   not load, and still nothing reaches the listener beside it.
+//! - `routes`: each view's own route (`velocity_routes`).
+//! - `partitions`: views in different network partitions
+//!   (`WebViewBuilder::network_partition`) do not see each other's cookies
+//!   or `localStorage`, nor those of the shared and the private views; views
+//!   of one partition share them; a partition id that is not a plain folder
+//!   name makes the pages private, never shared; each partition's cookies
+//!   are written to its own folder when Servo stops.
 //!
 //! Each check is printed as "pass/FAIL name: detail"; the exit code says
 //! whether all passed.
@@ -782,6 +789,179 @@ fn killswitch(report: &mut Report) {
     drop(servo);
 }
 
+/// A site for the partitions check, on this machine: `/set?v=X` sets the
+/// cookie `who=X`; any other page has the cookies it was sent as its title.
+fn start_cookie_site() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
+    let port = listener.local_addr().expect("its address").port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            std::thread::spawn(move || {
+                let Ok(writer) = stream.try_clone() else {
+                    return;
+                };
+                let mut reader = BufReader::new(stream);
+                let mut head = String::new();
+                loop {
+                    let mut line = String::new();
+                    match reader.read_line(&mut line) {
+                        Ok(read) if read > 2 => head.push_str(&line),
+                        _ => break,
+                    }
+                }
+                let target = head
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split(' ').nth(1))
+                    .unwrap_or("/")
+                    .to_string();
+                let cookies = head
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("cookie")
+                            .then(|| value.trim().to_string())
+                    })
+                    .unwrap_or_else(|| "none".into());
+                let (set, title) = match target.strip_prefix("/set?v=") {
+                    Some(value) => (
+                        format!("Set-Cookie: who={value}; Path=/; Max-Age=3600\r\n"),
+                        format!("set {value}"),
+                    ),
+                    None => (String::new(), cookies),
+                };
+                let body = format!("<!doctype html><title>{title}</title><p>{title}</p>");
+                let mut writer = writer;
+                let _ = write!(
+                    writer,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: no-store\r\n{set}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            });
+        }
+    });
+    port
+}
+
+fn partitions(report: &mut Report) {
+    let profile = std::env::temp_dir().join(format!(
+        "velocity-netcheck-partitions-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&profile);
+    std::fs::create_dir_all(&profile).expect("a profile folder");
+    let site = start_cookie_site();
+    let rendering: Rc<dyn RenderingContext> = Rc::new(
+        SoftwareRenderingContext::new(PhysicalSize {
+            width: 640,
+            height: 480,
+        })
+        .expect("a software rendering context"),
+    );
+    rendering
+        .make_current()
+        .expect("the rendering context made current");
+    let servo = ServoBuilder::default()
+        .opts(servo::Opts {
+            config_dir: Some(profile.clone()),
+            ..Default::default()
+        })
+        .event_loop_waker(Box::new(Waker(Arc::new(AtomicBool::new(false)))))
+        .build();
+    // A view of the site, in `partition` (`Some("")`: none), or private.
+    let view = |partition: Option<&str>, private: bool, path: &str| {
+        let delegate = Rc::new(Delegate::default());
+        let webview = WebViewBuilder::new(&servo, rendering.clone())
+            .delegate(delegate.clone())
+            .private(private)
+            .network_partition(partition.map(str::to_string))
+            .url(url::Url::parse(&format!("http://127.0.0.1:{site}{path}")).expect("an address"))
+            .build();
+        spin(&servo, &|| delegate.complete.get(), Duration::from_secs(30));
+        let title = delegate.title.borrow().clone().unwrap_or_default();
+        (webview, title)
+    };
+    // Each sets its cookie...
+    let setters: Vec<_> = [
+        (Some("alpha"), false, "alpha"),
+        (Some("beta"), false, "beta"),
+        (None, false, "shared"),
+        (None, true, "private"),
+    ]
+    .into_iter()
+    .map(|(partition, private, value)| view(partition, private, &format!("/set?v={value}")))
+    .collect();
+    let set: Vec<_> = setters.iter().map(|(_, title)| title.clone()).collect();
+    // ...and a new view of each kind is sent only its own.
+    let (alpha, alpha_sent) = view(Some("alpha"), false, "/echo");
+    let (beta, beta_sent) = view(Some("beta"), false, "/echo");
+    let (shared, shared_sent) = view(None, false, "/echo");
+    let (private, private_sent) = view(None, true, "/echo");
+    report.check(
+        "partitions_keep_their_cookies_apart",
+        alpha_sent == "who=alpha"
+            && beta_sent == "who=beta"
+            && shared_sent == "who=shared"
+            && private_sent == "who=private",
+        format!(
+            "set: {set:?}; then sent - alpha: {alpha_sent:?}, beta: {beta_sent:?}, shared: {shared_sent:?}, private: {private_sent:?}"
+        ),
+    );
+    let (bad, bad_sent) = view(Some("../escape"), false, "/echo");
+    report.check(
+        "a_bad_partition_id_is_private_not_shared",
+        bad_sent == "who=private" && !profile.join("escape").exists(),
+        format!(
+            "a view in partition \"../escape\" was sent {bad_sent:?}; a folder beside the partitions: {}",
+            profile.join("escape").exists()
+        ),
+    );
+    let stored = evaluate(
+        &servo,
+        &alpha,
+        "localStorage.setItem('who', 'alpha'); localStorage.getItem('who')",
+    );
+    let (alpha_again, _) = view(Some("alpha"), false, "/echo");
+    let read = |webview: &WebView| evaluate(&servo, webview, "String(localStorage.getItem('who'))");
+    let (in_alpha, in_beta, in_shared) = (read(&alpha_again), read(&beta), read(&shared));
+    report.check(
+        "partitions_keep_their_local_storage_apart",
+        stored == "alpha" && in_alpha == "alpha" && in_beta == "null" && in_shared == "null",
+        format!(
+            "stored in alpha: {stored:?}; read in another alpha view: {in_alpha:?}, in beta: {in_beta:?}, shared: {in_shared:?}"
+        ),
+    );
+    drop((setters, alpha, beta, shared, private, bad, alpha_again));
+    // Servo stops when dropped, after its threads have written the profile.
+    drop(servo);
+    let jar = |folder: &std::path::Path| {
+        std::fs::read_to_string(folder.join("cookie_jar.json")).unwrap_or_default()
+    };
+    let alpha_jar = jar(&profile.join("partitions").join("alpha"));
+    let beta_jar = jar(&profile.join("partitions").join("beta"));
+    let shared_jar = jar(&profile);
+    // The jar keeps each cookie as its `name=value; ...` line.
+    let has = |jar: &str, value: &str| jar.contains(&format!("who={value};"));
+    report.check(
+        "each_partition_keeps_its_cookies_in_its_folder",
+        has(&alpha_jar, "alpha")
+            && !has(&alpha_jar, "beta")
+            && has(&beta_jar, "beta")
+            && !has(&beta_jar, "alpha")
+            && has(&shared_jar, "shared")
+            && ["alpha", "beta", "private"]
+                .iter()
+                .all(|value| !has(&shared_jar, value)),
+        format!(
+            "cookie_jar.json - alpha: {} bytes, beta: {} bytes, shared: {} bytes; alpha's: {alpha_jar}",
+            alpha_jar.len(),
+            beta_jar.len(),
+            shared_jar.len(),
+        ),
+    );
+    let _ = std::fs::remove_dir_all(&profile);
+}
+
 fn main() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let mode = std::env::args().nth(1).unwrap_or_default();
@@ -791,8 +971,11 @@ fn main() {
         "online" => online(&mut report),
         "killswitch" => killswitch(&mut report),
         "routes" => routes(&mut report),
+        "partitions" => partitions(&mut report),
         other => {
-            eprintln!("usage: velocity-servo-netcheck online|killswitch|routes (not {other:?})");
+            eprintln!(
+                "usage: velocity-servo-netcheck online|killswitch|routes|partitions (not {other:?})"
+            );
             std::process::exit(2);
         }
     }

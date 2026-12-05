@@ -66,6 +66,7 @@ impl EventLoop {
     pub(crate) fn spawn<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory>(
         constellation: &mut Constellation<STF, SWF>,
         is_private: bool,
+        velocity_partition: Option<&str>,
     ) -> Result<Rc<Self>, SendError> {
         let (script_chan, script_port) =
             servo_base::generic_channel::channel().expect("Pipeline script chan");
@@ -74,15 +75,29 @@ impl EventLoop {
         let eventloop_waker = constellation.embedder_proxy.event_loop_waker.clone();
         let script_to_embedder_sender = ScriptToEmbedderChan::new(embedder_chan, eventloop_waker);
 
-        let resource_threads = if is_private {
-            constellation.private_resource_threads.clone()
-        } else {
-            constellation.public_resource_threads.clone()
+        // Velocity: private wins over a network partition. A partition that
+        // cannot be opened gets the private threads - never the public ones,
+        // which would share its cookies and storage with the other pages.
+        let partition = match velocity_partition {
+            Some(id) if !is_private => {
+                let threads = constellation.velocity_partitions.threads(id);
+                if threads.is_none() {
+                    log::error!("Network partition {id:?} could not be opened; its pages are private");
+                }
+                threads
+            },
+            _ => None,
         };
-        let storage_threads = if is_private {
-            constellation.private_storage_threads.clone()
-        } else {
-            constellation.public_storage_threads.clone()
+        let (resource_threads, storage_threads) = match partition {
+            Some(partition) => (partition.resource_threads, partition.storage_threads),
+            None if is_private || velocity_partition.is_some() => (
+                constellation.private_resource_threads.clone(),
+                constellation.private_storage_threads.clone(),
+            ),
+            None => (
+                constellation.public_resource_threads.clone(),
+                constellation.public_storage_threads.clone(),
+            ),
         };
 
         let event_loop_id = ScriptEventLoopId::new();

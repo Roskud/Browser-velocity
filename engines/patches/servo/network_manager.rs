@@ -3,8 +3,10 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use net_traits::ResourceThreads;
+use servo_constellation::NetworkPartitions;
 use servo_constellation_traits::EmbedderToConstellationMessage;
 
 use crate::proxies::ConstellationProxy;
@@ -33,6 +35,8 @@ pub struct NetworkManager {
     public_resource_threads: ResourceThreads,
     private_resource_threads: ResourceThreads,
     constellation_proxy: ConstellationProxy,
+    /// Velocity: the network partitions' caches are the browser's too.
+    velocity_partitions: Arc<NetworkPartitions>,
 }
 
 impl NetworkManager {
@@ -40,11 +44,13 @@ impl NetworkManager {
         public_resource_threads: ResourceThreads,
         private_resource_threads: ResourceThreads,
         constellation_proxy: ConstellationProxy,
+        velocity_partitions: Arc<NetworkPartitions>,
     ) -> Self {
         Self {
             public_resource_threads,
             private_resource_threads,
             constellation_proxy,
+            velocity_partitions,
         }
     }
 
@@ -61,10 +67,17 @@ impl NetworkManager {
     pub fn cache_entries(&self) -> Vec<CacheEntry> {
         let public_entries = self.public_resource_threads.cache_entries();
         let private_entries = self.private_resource_threads.cache_entries();
+        // Velocity: the HTTP cache is in memory, so only open partitions have one.
+        let partition_entries = self
+            .velocity_partitions
+            .open_threads()
+            .into_iter()
+            .flat_map(|partition| partition.resource_threads.cache_entries());
 
         let unique_keys: HashSet<String> = public_entries
             .into_iter()
             .chain(private_entries)
+            .chain(partition_entries)
             .map(|entry| entry.key)
             .collect();
 
@@ -81,6 +94,9 @@ impl NetworkManager {
     pub fn clear_cache(&self) {
         self.public_resource_threads.clear_cache();
         self.private_resource_threads.clear_cache();
+        for partition in self.velocity_partitions.open_threads() {
+            partition.resource_threads.clear_cache();
+        }
     }
 
     /// Set the network online state. This controls the value of [`navigator.onLine`]

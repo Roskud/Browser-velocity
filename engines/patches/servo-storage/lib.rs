@@ -13,4 +13,6 @@ pub use cache_storage::CacheStorageThreadFactory;
 pub use client_storage::ClientStorageThreadFactory;
 pub(crate) use indexeddb::IndexedDBThreadFactory;
 pub use storage_thread::new_storage_threads;
+// Velocity: network partitions (VELOCITY-CHANGES.md, item 3).
+pub use storage_thread::velocity_partition_storage_threads;
 pub(crate) use webstorage::WebStorageThreadFactory;

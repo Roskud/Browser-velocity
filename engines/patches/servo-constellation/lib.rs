@@ -24,6 +24,7 @@ mod sandboxing;
 mod screenshot_readiness_request;
 mod serviceworker;
 mod session_history;
+mod velocity_partitions;
 
 pub use crate::constellation::{Constellation, InitialConstellationState};
 pub use crate::embedder::ConstellationToEmbedderMsg;
@@ -31,5 +32,9 @@ pub use crate::event_loop::EventLoop;
 #[cfg(feature = "multiprocess")]
 pub use crate::event_loop::NewScriptEventLoopProcessInfo;
 pub use crate::logging::{FromEmbedderLogger, FromScriptLogger};
+// Velocity: network partitions (VELOCITY-CHANGES.md, item 3).
+pub use crate::velocity_partitions::{
+    NetworkPartitions, PartitionFactory, PartitionThreads, valid_partition_id,
+};
 #[cfg(feature = "multiprocess")]
 pub use crate::sandboxing::{UnprivilegedContent, content_process_sandbox_profile};

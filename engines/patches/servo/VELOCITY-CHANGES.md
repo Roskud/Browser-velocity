@@ -11,9 +11,22 @@
    (`engines/patches/servo-embedder-traits`), а constellation создаёт с ним
    контекст просмотра (`engines/patches/servo-constellation`). Раньше каждый
    новый WebView был обычным: в Servo не было способа сделать приватное окно.
+2. Сетевые разделы (`engines/patches/servo-constellation/VELOCITY-CHANGES.md`,
+   пункт 3):
+   - `webview.rs`: `WebViewBuilder::network_partition(Option<String>)` —
+     раздел WebView, передаётся в `NewWebViewDetails::velocity_partition`;
+   - `servo.rs`: `NetworkPartitions` с фабрикой потоков раздела (как общие:
+     те же devtools, профилировщики, сертификаты, протоколы) — для
+     constellation, `SiteDataManager` и `NetworkManager`;
+   - `site_data_manager.rs`: список сайтов с данными и их удаление (cookies,
+     `localStorage`, `sessionStorage`) охватывают все разделы, и те, что
+     есть только на диске (они открываются); счётчик ответов —
+     `usize` вместо `u8`. `cookies_for_url` и `set_cookie_for_url` — как
+     раньше, только общие cookies;
+   - `network_manager.rs`: HTTP-кеш (он в памяти) — и открытых разделов.
 
-2. `site_data_manager.rs`, `SiteDataManager::velocity_all_cookies`: все
-   cookies обычного (не приватного) хранилища, у каждого признак «только
+3. `site_data_manager.rs`, `SiteDataManager::velocity_all_cookies`: все
+   общие cookies (не приватные и не разделов), у каждого признак «только
    хост» (патчи servo-net-traits и servo-net). Браузеру это нужно, чтобы
    читать cookies профиля целиком (импорт из другого браузера узнаёт уже
    имеющиеся).

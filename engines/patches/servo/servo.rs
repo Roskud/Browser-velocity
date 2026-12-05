@@ -1069,6 +1069,48 @@ impl Servo {
         });
 
         let protocols = Arc::new(protocols);
+        // Velocity: the network partitions get resource and storage threads
+        // made the same way as the public ones, each in a folder of its own.
+        let velocity_partitions = {
+            let devtools_sender = devtools_sender.clone();
+            let time_profiler_chan = time_profiler_chan.clone();
+            let mem_profiler_chan = mem_profiler_chan.clone();
+            let net_embedder_proxy = net_embedder_proxy.clone();
+            let certificate_path = opts.certificate_path.clone();
+            let ignore_certificate_errors = opts.ignore_certificate_errors;
+            let temporary_storage = opts.temporary_storage;
+            let protocols = protocols.clone();
+            let factory: servo_constellation::PartitionFactory =
+                Box::new(move |id: &str, folder: Option<std::path::PathBuf>| {
+                    let (resource_threads, keep_alive) =
+                        net::resource_thread::velocity_partition_resource_threads(
+                            devtools_sender.clone(),
+                            time_profiler_chan.clone(),
+                            mem_profiler_chan.clone(),
+                            net_embedder_proxy.clone(),
+                            folder.clone(),
+                            certificate_path.clone(),
+                            ignore_certificate_errors,
+                            protocols.clone(),
+                            id,
+                        );
+                    let storage_threads = storage::velocity_partition_storage_threads(
+                        mem_profiler_chan.clone(),
+                        folder,
+                        temporary_storage,
+                        id,
+                    );
+                    Some(servo_constellation::PartitionThreads {
+                        resource_threads,
+                        storage_threads,
+                        keep_alive,
+                    })
+                });
+            Arc::new(servo_constellation::NetworkPartitions::new(
+                opts.config_dir.clone(),
+                factory,
+            ))
+        };
         let (public_resource_threads, private_resource_threads, async_runtime) =
             new_resource_threads(
                 devtools_sender.clone(),
@@ -1103,6 +1145,7 @@ impl Servo {
             async_runtime,
             public_storage_threads.clone(),
             private_storage_threads.clone(),
+            velocity_partitions.clone(),
         );
 
         net::connector::prewarm_tls();
@@ -1119,12 +1162,14 @@ impl Servo {
                 public_resource_threads.clone(),
                 private_resource_threads.clone(),
                 constellation_proxy.clone(),
+                velocity_partitions.clone(),
             ))),
             site_data_manager: SiteDataManager::new(
                 public_resource_threads,
                 private_resource_threads,
                 public_storage_threads,
                 private_storage_threads,
+                velocity_partitions,
             ),
             javascript_evaluator: Rc::new(RefCell::new(JavaScriptEvaluator::new(
                 constellation_proxy.clone(),
@@ -1328,6 +1373,7 @@ fn create_constellation(
     async_runtime: Box<dyn net_traits::AsyncRuntime>,
     public_storage_threads: StorageThreads,
     private_storage_threads: StorageThreads,
+    velocity_partitions: Arc<servo_constellation::NetworkPartitions>,
 ) {
     // Global configuration options, parsed from the command line.
     let opts = opts::get();
@@ -1359,6 +1405,7 @@ fn create_constellation(
         private_resource_threads,
         public_storage_threads,
         private_storage_threads,
+        velocity_partitions,
         time_profiler_chan,
         mem_profiler_chan,
         #[cfg(feature = "webxr")]

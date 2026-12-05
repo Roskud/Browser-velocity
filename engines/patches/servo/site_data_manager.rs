@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::{Cell, RefCell};
+use std::sync::Arc;
 
 use bitflags::bitflags;
 use cookie::Cookie;
@@ -10,6 +11,7 @@ use log::warn;
 use net_traits::pub_domains::registered_domain_name;
 use net_traits::{CookieOperationId, ResourceThreads, SiteDescriptor};
 use rustc_hash::FxHashMap;
+use servo_constellation::NetworkPartitions;
 use servo_url::ServoUrl;
 use storage_traits::StorageThreads;
 use storage_traits::webstorage_thread::{OriginDescriptor, WebStorageType};
@@ -78,7 +80,8 @@ enum CookieOperationCallback {
     Cookies(Box<dyn FnOnce(Vec<Cookie<'static>>)>),
     Done(Box<dyn FnOnce()>),
     DoneAfterResponses {
-        remaining_responses: u8,
+        // Velocity: `usize` (was `u8`): one response per network partition too.
+        remaining_responses: usize,
         callback: Box<dyn FnOnce()>,
     },
 }
@@ -100,6 +103,8 @@ pub struct SiteDataManager {
     private_resource_threads: ResourceThreads,
     public_storage_threads: StorageThreads,
     private_storage_threads: StorageThreads,
+    /// Velocity: the network partitions' data is the browser's data too.
+    velocity_partitions: Arc<NetworkPartitions>,
     next_cookie_op_id: Cell<u64>,
     pending_cookie_callbacks: RefCell<FxHashMap<CookieOperationId, CookieOperationCallback>>,
 }
@@ -110,12 +115,14 @@ impl SiteDataManager {
         private_resource_threads: ResourceThreads,
         public_storage_threads: StorageThreads,
         private_storage_threads: StorageThreads,
+        velocity_partitions: Arc<NetworkPartitions>,
     ) -> Self {
         Self {
             public_resource_threads,
             private_resource_threads,
             public_storage_threads,
             private_storage_threads,
+            velocity_partitions,
             next_cookie_op_id: Cell::new(0),
             pending_cookie_callbacks: RefCell::new(FxHashMap::default()),
         }
@@ -150,6 +157,13 @@ impl SiteDataManager {
             let private_cookies = self.private_resource_threads.cookies();
             add_sites(private_cookies, StorageType::Cookies);
         }
+        // Velocity: and every network partition's.
+        let partitions = self.velocity_partitions.all_threads();
+        if storage_types.contains(StorageType::Cookies) {
+            for partition in &partitions {
+                add_sites(partition.resource_threads.cookies(), StorageType::Cookies);
+            }
+        }
 
         let mut add_origins = |origins: Vec<OriginDescriptor>, storage_type: StorageType| {
             for origin in origins {
@@ -179,6 +193,13 @@ impl SiteDataManager {
                 .private_storage_threads
                 .webstorage_origins(WebStorageType::Local);
             add_origins(private_origins, StorageType::Local);
+
+            for partition in &partitions {
+                let origins = partition
+                    .storage_threads
+                    .webstorage_origins(WebStorageType::Local);
+                add_origins(origins, StorageType::Local);
+            }
         }
 
         if storage_types.contains(StorageType::Session) {
@@ -191,6 +212,13 @@ impl SiteDataManager {
                 .private_storage_threads
                 .webstorage_origins(WebStorageType::Session);
             add_origins(private_origins, StorageType::Session);
+
+            for partition in &partitions {
+                let origins = partition
+                    .storage_threads
+                    .webstorage_origins(WebStorageType::Session);
+                add_origins(origins, StorageType::Session);
+            }
         }
 
         let mut result: Vec<SiteData> = all_sites
@@ -208,6 +236,23 @@ impl SiteDataManager {
     /// The clearing is restricted to the provided `storage_types` bitflags.
     /// Both public and private browsing data are affected.
     pub fn clear_site_data(&self, sites: &[&str], storage_types: StorageType) {
+        // Velocity: in every network partition too.
+        for partition in self.velocity_partitions.all_threads() {
+            if storage_types.contains(StorageType::Cookies) {
+                partition.resource_threads.clear_cookies_for_sites(sites);
+            }
+            if storage_types.contains(StorageType::Local) {
+                partition
+                    .storage_threads
+                    .clear_webstorage_for_sites(WebStorageType::Local, sites);
+            }
+            if storage_types.contains(StorageType::Session) {
+                partition
+                    .storage_threads
+                    .clear_webstorage_for_sites(WebStorageType::Session, sites);
+            }
+        }
+
         if storage_types.contains(StorageType::Cookies) {
             self.public_resource_threads.clear_cookies_for_sites(sites);
             self.private_resource_threads.clear_cookies_for_sites(sites);
@@ -232,22 +277,30 @@ impl SiteDataManager {
     ///
     /// An optional callback is provided for async operation.
     pub fn clear_cookies(&self, callback: Option<Box<dyn FnOnce()>>) {
+        // Velocity: every network partition's cookies too.
+        let partitions = self.velocity_partitions.all_threads();
         match callback {
             None => {
                 self.public_resource_threads.clear_cookies();
                 self.private_resource_threads.clear_cookies();
+                for partition in &partitions {
+                    partition.resource_threads.clear_cookies();
+                }
             },
             Some(callback) => {
                 let id = self.next_operation_id();
                 self.pending_cookie_callbacks.borrow_mut().insert(
                     id,
                     CookieOperationCallback::DoneAfterResponses {
-                        remaining_responses: 2,
+                        remaining_responses: 2 + partitions.len(),
                         callback,
                     },
                 );
                 self.public_resource_threads.clear_cookies_async(id);
                 self.private_resource_threads.clear_cookies_async(id);
+                for partition in &partitions {
+                    partition.resource_threads.clear_cookies_async(id);
+                }
             },
         }
     }
@@ -257,23 +310,31 @@ impl SiteDataManager {
     /// Session cookies from both the public and private browsing session cookies are removed.
     /// An optional callback is provided for async operation.
     pub fn clear_session_cookies(&self, callback: Option<Box<dyn FnOnce()>>) {
+        // Velocity: session cookies live only in partitions open now.
+        let partitions = self.velocity_partitions.open_threads();
         match callback {
             None => {
                 self.public_resource_threads.clear_session_cookies();
                 self.private_resource_threads.clear_session_cookies();
+                for partition in &partitions {
+                    partition.resource_threads.clear_session_cookies();
+                }
             },
             Some(callback) => {
                 let id = self.next_operation_id();
                 self.pending_cookie_callbacks.borrow_mut().insert(
                     id,
                     CookieOperationCallback::DoneAfterResponses {
-                        remaining_responses: 2,
+                        remaining_responses: 2 + partitions.len(),
                         callback,
                     },
                 );
                 self.public_resource_threads.clear_session_cookies_async(id);
                 self.private_resource_threads
                     .clear_session_cookies_async(id);
+                for partition in &partitions {
+                    partition.resource_threads.clear_session_cookies_async(id);
+                }
             },
         }
     }
