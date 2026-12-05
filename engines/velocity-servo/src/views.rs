@@ -69,6 +69,9 @@ pub struct ViewCore {
     /// The browser's tab the view shows (a tab's view), for the extensions'
     /// host.
     pub ext_tab: Cell<Option<u64>>,
+    /// The address the tab's last document gave when it started (its
+    /// bridge's word), without the fragment.
+    ext_document: RefCell<String>,
     /// The extension whose background the view is.
     pub ext_background: RefCell<Option<String>>,
     /// The parts of extensions running in the view's document.
@@ -123,6 +126,7 @@ impl ViewCore {
             secret,
             transport_secret: bridge::new_secret(),
             ext_tab: Cell::new(None),
+            ext_document: RefCell::new(String::new()),
             ext_background: RefCell::new(None),
             ext_parts: RefCell::new(Vec::new()),
             history: Cell::new((false, false)),
@@ -895,7 +899,13 @@ impl WebViewDelegate for ViewCore {
                 // scripts go in once the new document says it is there:
                 // until then a script run in the view may still reach the
                 // page before (and an extension a page it may not see).
-                if let Some(tab) = self.ext_tab.get() {
+                // Engine events and the document's word come in either
+                // order: once the new document has spoken, this is not the
+                // start of another page (what the new page's scripts set
+                // for the tab is kept).
+                let new_page =
+                    *self.ext_document.borrow() != url.split('#').next().unwrap_or_default();
+                if let Some(tab) = self.ext_tab.get().filter(|_| new_page) {
                     if let Some(out) = shared::with(|host| host.navigation_started(tab, &url)) {
                         shared::for_browser(out);
                     }
@@ -1165,8 +1175,14 @@ impl WebViewDelegate for ViewCore {
                         self.ext_stop_parts();
                         // Said from the new document itself, before its
                         // own scripts: what is run in the view now runs there.
+                        *self.ext_document.borrow_mut() =
+                            said.page.split('#').next().unwrap_or_default().to_string();
                         if let Some(tab) = self.ext_tab.get() {
-                            shared::with(|host| host.scripts_for_document(tab, 0, &said.page));
+                            if let Some(out) =
+                                shared::with(|host| host.document_started(tab, 0, &said.page))
+                            {
+                                shared::for_browser(out);
+                            }
                         }
                     }
                     Some(said) if crate::ext::is_setup(&said) => match self.ext_setup(&said) {

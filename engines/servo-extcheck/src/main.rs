@@ -701,7 +701,7 @@ impl PartIo for Parts {
     fn stop_background(&self, extension: &str) {
         self.0.borrow_mut().stop.push(extension.to_string());
     }
-    fn inject(&self, tab: u64, frame: u64, injections: &[(String, Injection)]) {
+    fn inject(&self, tab: u64, frame: u64, _address: &str, injections: &[(String, Injection)]) {
         self.0
             .borrow_mut()
             .inject

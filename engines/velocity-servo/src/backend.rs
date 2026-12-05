@@ -606,7 +606,7 @@ impl EngineState {
         }
         // Content scripts, into a tab's top document.
         let language = shared::ui_language();
-        for (tab, frame, injections) in work.inject.drain(..) {
+        for (tab, frame, address, injections) in work.inject.drain(..) {
             if frame != 0 {
                 continue;
             }
@@ -616,6 +616,8 @@ impl EngineState {
             let Some(webview) = core.webview() else {
                 continue;
             };
+            // The script itself runs only in the document at `address`
+            // (`ext::content_script`): the view may show another by now.
             for (extension, injection) in injections {
                 let found = shared::with(|host| {
                     host.runtime()
@@ -636,6 +638,7 @@ impl EngineState {
                 let script = crate::ext::content_script(
                     &core.transport_secret,
                     &extension,
+                    &address,
                     &data,
                     &injection,
                     &read(&injection.js),
