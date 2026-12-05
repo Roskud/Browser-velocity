@@ -578,6 +578,7 @@ fn serve(
             MEDIA_PAGE.as_bytes().to_vec(),
         ),
         "/tone.wav" => ("200 OK", "audio/wav", "", tone_wav()),
+        "/shown-in-its-tab.pdf" => ("200 OK", "application/pdf", "", square_pdf()),
         "/find-page" => (
             "200 OK",
             "text/html; charset=utf-8",
@@ -822,6 +823,9 @@ pub struct SelfTest {
     /// The print step's PDF, once written: its pages, or why not.
     printed: Rc<RefCell<Option<Result<usize, String>>>>,
     print_asked: bool,
+    /// What the PDF viewer's page said of its first page's picture.
+    pdf_answer: Arc<std::sync::Mutex<Option<String>>>,
+    pdf_asked: Option<Instant>,
     /// Progress of the find step, and the selected match it saw first.
     find_phase: u8,
     find_first: u32,
@@ -1253,6 +1257,11 @@ impl SelfTest {
                     run: step_find,
                 },
                 Step {
+                    name: "pdf_is_shown_in_its_tab",
+                    timeout: second(30),
+                    run: step_pdf,
+                },
+                Step {
                     name: "sound_is_decoded_and_played_by_the_engine",
                     timeout: second(30),
                     run: step_media,
@@ -1483,6 +1492,8 @@ impl SelfTest {
             printed: Rc::new(RefCell::new(None)),
             print_asked: false,
             surrogate_tab: None,
+            pdf_answer: Arc::default(),
+            pdf_asked: None,
             find_phase: 0,
             find_first: 0,
             language_phase: 0,
@@ -6793,6 +6804,118 @@ fn step_find(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         }
         _ => Poll::Pending,
     }
+}
+
+/// A one-page PDF (200 x 300 points) with a black square on it.
+fn square_pdf() -> Vec<u8> {
+    let content = "0 0 0 rg 50 50 100 100 re f";
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] /Contents 4 0 R >>".to_string(),
+        format!(
+            "<< /Length {} >>\nstream\n{content}\nendstream",
+            content.len()
+        ),
+    ];
+    let mut pdf = b"%PDF-1.4\n".to_vec();
+    let mut offsets = Vec::new();
+    for (index, object) in objects.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{} 0 obj\n{object}\nendobj\n", index + 1).as_bytes());
+    }
+    let xref = pdf.len();
+    pdf.extend_from_slice(
+        format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+    );
+    for offset in offsets {
+        pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .as_bytes(),
+    );
+    pdf
+}
+
+/// What the PDF viewer shows of its first page: the picture's size, once
+/// drawn and loaded.
+const PDF_PROBE: &str = "(() => { const img = document.images[0]; \
+    return img && img.complete ? img.naturalWidth + 'x' + img.naturalHeight : ''; })()";
+
+/// A PDF the tab goes to is shown in it, not saved. WebView2 has a viewer
+/// of its own; on Servo the browser's (drawn in Rust) shows it.
+fn step_pdf(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    if crate::webview::engine::Engine::current() != crate::webview::engine::Engine::Servo {
+        return Poll::Skip("this engine shows PDFs with a viewer of its own".into());
+    }
+    let url = test.server.url("/shown-in-its-tab.pdf");
+    let Some(id) = test.first_tab else {
+        return Poll::Fail("no tab".into());
+    };
+    let core = &mut app.core;
+    let Some(win) =
+        main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
+    else {
+        return Poll::Fail("no window".into());
+    };
+    if first {
+        test.pdf_asked = None;
+        if let Ok(mut slot) = test.pdf_answer.lock() {
+            *slot = None;
+        }
+        win.activate_tab(core, id);
+        win.navigate_display(core, id, &url, true, false);
+        return Poll::Pending;
+    }
+    let shown = win.strip.get(id).is_some_and(|tab| {
+        tab.url.starts_with("https://velocity-pdf.localhost/")
+            && tab.title == "shown-in-its-tab.pdf"
+            && !tab.loading
+    });
+    if !shown {
+        return Poll::Pending;
+    }
+    let answer = test.pdf_answer.lock().ok().and_then(|mut slot| slot.take());
+    match answer.as_deref().map(|answer| answer.trim_matches('"')) {
+        // Drawn at 2 pixels a point.
+        Some("400x600") => {
+            let saved = core
+                .db
+                .call(|conn| crate::downloads::list(conn, "shown-in-its-tab", 5, 0, false))
+                .unwrap_or_default();
+            return if saved.is_empty() {
+                Poll::Pass(
+                    "the PDF opened in its tab, its page drawn (400 x 600 pixels), not saved"
+                        .into(),
+                )
+            } else {
+                Poll::Fail("the PDF was shown, and saved as a download too".into())
+            };
+        }
+        Some(other) if !other.is_empty() => {
+            return Poll::Fail(format!("the page's picture is {other}, not 400x600"))
+        }
+        _ => {}
+    }
+    if test
+        .pdf_asked
+        .is_none_or(|asked| asked.elapsed() > Duration::from_millis(300))
+    {
+        if let Some(view) = win.view(id) {
+            let slot = test.pdf_answer.clone();
+            view.eval_with_result(PDF_PROBE, move |answer| {
+                if let Ok(mut slot) = slot.lock() {
+                    *slot = Some(answer);
+                }
+            });
+            test.pdf_asked = Some(Instant::now());
+        }
+    }
+    Poll::Pending
 }
 
 /// The engine's media: a page decodes a tone and renders it with Web Audio,
