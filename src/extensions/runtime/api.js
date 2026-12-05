@@ -708,6 +708,17 @@
     search: api("bookmarks.search"),
   };
 
+  // A page of the extension that lives hidden (one at most).
+  const offscreen = {
+    createDocument: api("offscreen.createDocument"),
+    closeDocument: api("offscreen.closeDocument"),
+    Reason: Object.freeze(
+      Object.fromEntries(
+        ["TESTING", "AUDIO_PLAYBACK", "IFRAME_SCRIPTING", "DOM_SCRAPING", "BLOBS", "DOM_PARSER", "USER_MEDIA", "DISPLAY_MEDIA", "WEB_RTC", "CLIPBOARD", "LOCAL_STORAGE", "WORKERS", "BATTERY_STATUS", "MATCH_MEDIA", "GEOLOCATION"].map((name) => [name, name])
+      )
+    ),
+  };
+
   // Only the extension's own description, as Chrome gives it to every
   // extension without a permission.
   const management = {
@@ -719,6 +730,9 @@
     management,
     extension,
     commands,
+    get offscreen() {
+      return has.has("offscreen") ? offscreen : undefined;
+    },
     get history() {
       return has.has("history") ? history : undefined;
     },

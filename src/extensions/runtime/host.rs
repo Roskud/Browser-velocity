@@ -38,6 +38,13 @@ pub trait PartIo {
     /// shown nowhere, that lives until [`PartIo::stop_background`].
     fn start_background(&self, extension: &str, url: &str);
     fn stop_background(&self, extension: &str);
+    /// Starts a page of the extension's at `url`, shown nowhere, for its
+    /// `chrome.offscreen` document (it lives until [`PartIo::stop_offscreen`]);
+    /// false: this engine cannot.
+    fn start_offscreen(&self, _extension: &str, _url: &str) -> bool {
+        false
+    }
+    fn stop_offscreen(&self, _extension: &str) {}
     /// Puts these extensions' content scripts into frame `frame` of tab
     /// `tab` (0: its top frame), each at its `run_at` - only into the
     /// document at `address` they are for: if the frame shows another by
@@ -187,6 +194,7 @@ impl Host {
 
     fn unload(&mut self, id: &str) {
         self.held.remove(id);
+        self.io.stop_offscreen(id);
         if self.backgrounds.remove(id) {
             self.io.stop_background(id);
         }
@@ -626,8 +634,38 @@ impl Host {
         for execution in &effects.execute {
             self.io.execute(execution);
         }
+        // The offscreen documents are the host's with the engine, not the
+        // browser's: done here and answered.
+        let (offscreen, requests): (Vec<_>, Vec<_>) = effects
+            .requests
+            .into_iter()
+            .partition(|pending| matches!(pending.request, Request::Offscreen(_)));
+        for pending in offscreen {
+            let Request::Offscreen(op) = &pending.request else {
+                continue;
+            };
+            let extension = &pending.to.extension;
+            let result = match op {
+                calls::OffscreenOp::Create(url) => {
+                    if self.io.start_offscreen(extension, url) {
+                        Ok(None)
+                    } else {
+                        self.runtime.set_offscreen(extension, false);
+                        Err("Offscreen documents are not available here.".to_string())
+                    }
+                }
+                calls::OffscreenOp::Close => {
+                    self.io.stop_offscreen(extension);
+                    Ok(None)
+                }
+            };
+            if self.runtime.is_running(&pending.to) {
+                self.io
+                    .deliver(&pending.to, &calls::answer(pending.id, result));
+            }
+        }
         ForBrowser {
-            requests: effects.requests,
+            requests,
             buttons_changed: Vec::new(),
         }
     }

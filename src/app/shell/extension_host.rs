@@ -321,6 +321,10 @@ impl App {
                 );
                 return None;
             }
+            // The host and the engine's layer keep these; they never come here.
+            Request::Offscreen(_) => {
+                Err("An offscreen document is not the browser's to make.".into())
+            }
             Request::Cookies(call) => {
                 self.extension_cookies(pending, call);
                 return None;
