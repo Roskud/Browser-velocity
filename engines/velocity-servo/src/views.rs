@@ -688,7 +688,7 @@ impl WebViewDelegate for ViewCore {
         }
     }
 
-    fn request_create_new(&self, _parent: WebView, request: servo::CreateNewWebViewRequest) {
+    fn request_create_new(&self, parent: WebView, request: servo::CreateNewWebViewRequest) {
         // A page never gets a window of the engine's: what it opens becomes
         // a tab, as with WebView2. The address is known only once the new
         // WebView loads it, so a hidden one catches it.
@@ -719,6 +719,9 @@ impl WebViewDelegate for ViewCore {
                 .offscreen_context(dpi::PhysicalSize::new(1, 1)),
         );
         let webview = request.builder(picture).delegate(catcher.clone()).build();
+        // The page it opens is caught before the network, on the opener's
+        // route all the same.
+        copy_route(&parent, &webview);
         webview.hide();
         webview.set_focused(false);
         *catcher.webview.borrow_mut() = Some(webview);
@@ -1303,6 +1306,7 @@ impl NewWindowCatcher {
         if let (Some(webview), Some(engine)) =
             (self.webview.borrow_mut().take(), self.engine.upgrade())
         {
+            net::velocity_routes::clear_route(webview.id());
             engine.finish(webview);
         }
     }
@@ -1334,11 +1338,26 @@ impl WebViewDelegate for NewWindowCatcher {
     }
 }
 
+/// Gives `webview` the route of `from`, or none (its requests refused).
+fn copy_route(from: &WebView, webview: &WebView) {
+    use net::velocity_routes::{Route, Way};
+    match net::velocity_routes::way_for(Some(from.id())) {
+        Way::Route(Route::Proxy(proxy)) => {
+            net::velocity_routes::set_route(webview.id(), Some(proxy));
+        }
+        Way::Route(Route::Direct) => net::velocity_routes::set_route(webview.id(), None),
+        Way::Default | Way::Refused => {}
+    }
+}
+
 /// A view the browser lets go of: its WebView is closed (it holds the
 /// view's core as its delegate, so the two would keep each other alive),
 /// and the window is put together without it.
 fn close(core: &ViewCore) {
     let webview = core.layer.webview.borrow_mut().take();
+    if let Some(webview) = &webview {
+        net::velocity_routes::clear_route(webview.id());
+    }
     drop(webview);
     core.layer.visible.set(false);
     core.surface.compose();

@@ -65,8 +65,6 @@ pub struct EngineState {
     surfaces: RefCell<HashMap<WindowId, Rc<Surface>>>,
     views: RefCell<Vec<Weak<ViewCore>>>,
     input: RefCell<HashMap<WindowId, WindowInput>>,
-    /// The gateway Servo's network was set to, when it was made.
-    gateway_port: RefCell<Option<Option<u16>>>,
     /// WebViews done with, closed on Servo's next turn (not from inside
     /// one of their own callbacks).
     finished: RefCell<Vec<servo::WebView>>,
@@ -92,18 +90,13 @@ impl EventLoopWaker for Waker {
 }
 
 impl EngineState {
-    /// Servo, made the first time a view needs it, with the network of
-    /// `context`: everything through its gateway when it has one.
+    /// Servo, made the first time a view needs it. Its network has no
+    /// route of its own: each view is given its context's (`route`).
     fn servo(&self, context: &NetContext) -> std::cell::Ref<'_, Servo> {
         if self.servo.borrow().is_none() {
-            let mut preferences = Preferences::default();
-            if let Some(port) = context.gateway_port {
-                let proxy = format!("http://127.0.0.1:{port}");
-                preferences.network_http_proxy_uri = proxy.clone();
-                preferences.network_https_proxy_uri = proxy;
-                preferences.network_http_no_proxy = String::new();
-            }
-            *self.gateway_port.borrow_mut() = Some(context.gateway_port);
+            // No proxy of Servo's own: each view is given its route
+            // (`route`), and a request of none is refused.
+            let preferences = Preferences::default();
             // What sites keep - cookies, storage, caches - lives in the
             // profile's folder for the engine, as WebView2's does.
             let config_dir = context.data_dir.join("servo");
@@ -128,17 +121,6 @@ impl EngineState {
                 servo.setup_logging();
             }
             *self.servo.borrow_mut() = Some(servo);
-        } else if self
-            .gateway_port
-            .borrow()
-            .is_some_and(|port| port != context.gateway_port)
-        {
-            // Servo has one network for the program: a context with another
-            // gateway cannot get its own (docs/SERVO-NETWORK.md).
-            tracing::warn!(
-                context = %context.name,
-                "Servo's network is the first context's; this one's gateway is not used"
-            );
         }
         std::cell::Ref::map(self.servo.borrow(), |servo| {
             servo.as_ref().expect("made above")
@@ -316,6 +298,9 @@ impl EngineState {
             builder = builder.url(url);
         }
         let webview = builder.build();
+        // Its way to the network, before its first request is sent (one
+        // sent before would be refused, never sent around the proxy).
+        net::velocity_routes::set_route(webview.id(), route(context));
         // Every WebView starts with the focus: only the one given it keeps it.
         webview.set_focused(false);
         if !visible {
@@ -521,7 +506,6 @@ impl ServoBackend {
             surfaces: RefCell::new(HashMap::new()),
             views: RefCell::new(Vec::new()),
             input: RefCell::new(HashMap::new()),
-            gateway_port: RefCell::new(None),
             finished: RefCell::new(Vec::new()),
             catchers: RefCell::new(Vec::new()),
         }))
@@ -685,4 +669,13 @@ impl Backend for ServoBackend {
         drop(servo);
         tracing::info!(ms = stopping.elapsed().as_millis() as u64, "Servo stopped");
     }
+}
+
+/// The way a view of `context` reaches the network: through the context's
+/// gateway (Velocity's proxy, which takes it where the user's settings
+/// say), or directly when it has none.
+fn route(context: &NetContext) -> Option<String> {
+    context
+        .gateway_port
+        .map(|port| format!("http://127.0.0.1:{port}"))
 }
