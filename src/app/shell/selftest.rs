@@ -5947,8 +5947,8 @@ fn step_zoom(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
 /// The find bar finds with the engine's own find: the number of matches
 /// and which one is selected come back, and "next" moves on.
 fn step_find(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
-    if !cfg!(windows) {
-        return Poll::Skip("the engine's find is WebView2's".into());
+    if development_shell() {
+        return Poll::Skip("the development shell's find counts nothing".into());
     }
     let url = test.server.url("/find-page");
     let Some(id) = test.first_tab else {

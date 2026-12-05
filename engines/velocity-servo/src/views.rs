@@ -846,6 +846,10 @@ impl WebViewDelegate for ViewCore {
     }
 }
 
+/// Find in page (Servo has none of its own): a function of the text and
+/// the direction, answering [active match from 1, number of matches].
+const FIND_SCRIPT: &str = include_str!("find.js");
+
 /// How long the user's click or key lets a page open a window, as the
 /// transient activation of other browsers lasts.
 const USER_ACTIVATION: std::time::Duration = std::time::Duration::from_secs(5);
@@ -1201,19 +1205,39 @@ impl ContentBackend for ServoContent {
     }
 
     fn find(&self, text: &str, backwards: bool) {
-        let Ok(literal) = serde_json::to_string(text) else {
+        let (Ok(literal), Some(webview)) = (serde_json::to_string(text), self.0.webview()) else {
             return;
         };
-        self.0.eval(&format!(
-            "(function(){{try{{window.find({literal},false,{backwards},true,false,true,false)}}catch(e){{}}}})()"
-        ));
+        let sink = self.0.sink.clone();
+        webview.evaluate_javascript(
+            format!("{FIND_SCRIPT}({literal}, {backwards})"),
+            move |result| {
+                let found = result
+                    .map(|value| bridge::to_json(&value))
+                    .unwrap_or_default();
+                let number = |at: usize| {
+                    found
+                        .get(at)
+                        .and_then(serde_json::Value::as_u64)
+                        .and_then(|n| u32::try_from(n).ok())
+                        .unwrap_or(0)
+                };
+                sink.send(ViewEvent::FindResult {
+                    active: number(0),
+                    matches: number(1),
+                });
+            },
+        );
     }
 
-    fn find_forget(&self) {}
+    fn find_forget(&self) {
+        self.0.eval("delete window.__velocityFind;");
+    }
 
     fn find_stop(&self) {
-        self.0
-            .eval("(function(){try{window.getSelection().removeAllRanges()}catch(e){}})()");
+        self.0.eval(
+            "(function(){delete window.__velocityFind;try{window.getSelection().removeAllRanges()}catch(e){}})()",
+        );
     }
 
     fn add_cookies(
