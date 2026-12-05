@@ -8,3 +8,6 @@
 1. `lib.rs`: сообщение `EmbedderToConstellationMessage::VelocitySetAudioMuted(WebViewId, bool)`
    — выключить или включить весь звук WebView (`WebView::set_audio_muted`
    в `engines/patches/servo`, обработка в `engines/patches/servo-constellation`).
+2. `lib.rs`: `EmbedderToConstellationMessage::VelocitySetAudioVolume(WebViewId, f64)`
+   — громкость медиаэлементов WebView, 1 — как играют страницы, до 3
+   (`WebView::set_audio_volume`).

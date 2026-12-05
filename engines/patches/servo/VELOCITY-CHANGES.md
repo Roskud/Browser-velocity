@@ -42,3 +42,8 @@
    весь звук WebView (сообщение `VelocitySetAudioMuted` в constellation,
    см. `engines/patches/servo-constellation/VELOCITY-CHANGES.md`). В Servo
    не было способа выключить звук вкладки.
+
+6. `webview.rs`, `WebView::set_audio_volume(f64)`: громкость медиаэлементов
+   WebView (0–3, умножает громкость страницы), на всех её страницах
+   (сообщение `VelocitySetAudioVolume`). Раньше браузер делал громкость
+   скриптом в странице через Web Audio, а на Servo это не работало.

@@ -1742,6 +1742,19 @@ impl ContentBackend for ServoContent {
         }
     }
 
+    // The engine's media players play at the page's volume times this, in
+    // every frame and on the pages after (engines/patches/servo-constellation
+    // VELOCITY-CHANGES.md). Web Audio is not changed.
+    fn set_volume(&self, percent: u16) -> bool {
+        match self.0.webview() {
+            Some(webview) => {
+                webview.set_audio_volume(f64::from(percent.min(300)) / 100.0);
+                true
+            }
+            None => false,
+        }
+    }
+
     fn leave_fullscreen(&self) {
         if self.0.fullscreen.get() {
             if let Some(webview) = self.0.webview() {

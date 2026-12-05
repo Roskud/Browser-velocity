@@ -11,6 +11,8 @@ pub mod media_capture;
 pub mod media_stream;
 mod media_stream_source;
 pub mod player;
+// Velocity: a tab's volume (VELOCITY-CHANGES.md).
+pub mod velocity_volume;
 mod registry_scanner;
 mod render;
 mod source;
@@ -226,6 +228,8 @@ impl Backend for GStreamerBackend {
         if self.muted.lock().unwrap().contains(context_id) {
             let _ = player.lock().unwrap().mute(true);
         }
+        // Velocity: the tab's volume (`velocity_volume`).
+        velocity_volume::register(context_id, &player);
         let mut instances = self.instances.lock().unwrap();
         let entry = instances.entry(*context_id).or_default();
         entry.push((id, Arc::downgrade(&player).clone()));
