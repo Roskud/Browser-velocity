@@ -19,6 +19,7 @@ WebView2 запускает расширения Chrome сам (`src/extensions/
 | `i18n` | `chrome.i18n.getMessage`: цепочка локалей, плейсхолдеры, `$1..$9`, `@@extension_id`, `@@ui_locale`, bidi |
 | `action` | кнопка расширения: `action` (V3), `browserAction`, `pageAction` (V2) — заголовок, значок (пути по размерам или пиксели), бейдж и его цвета, popup (с запросом в адресе), вкл./выкл.; значения для вкладки поверх общих, сбрасываются, когда вкладка уходит на другую страницу или закрывается; что делает клик (popup, `onClicked`, ничего) |
 | `calls` | сторона браузера у моста `api.js`: `Runtime::from_part` принимает сообщение от части расширения (фон, своя страница, content script в кадре) и возвращает, что отправить каким частям (ответы, события, сообщения, порты) и что сделать браузеру (открыть, изменить, закрыть, перезагрузить вкладку, открыть настройки расширения); права и приватные вкладки проверяются здесь; content scripts получают только `runtime.sendMessage/connect` и `storage` (без `session`), как в Chrome; `button_clicked`, `tab_navigated`, `tab_closed`, `part_started/stopped` — события браузера |
+| `resources` | что отдавать по `chrome-extension://<id>/<путь>` (для обработчика схемы, `ProtocolHandler` агента A): своим страницам — любые файлы расширения, веб-страницам и другим расширениям — только из `web_accessible_resources` (V2 — список, V3 — `matches`/`extension_ids`) с `Access-Control-Allow-Origin: *`; путь не выходит из папки (в том числе по ссылкам), `_metadata` не отдаётся; тип по расширению файла; CSP страниц: V3 — только свои скрипты и WebAssembly, расширение с более слабой политикой не обслуживается (как Chrome отказывается его загружать); V2 — политика из манифеста; страница фона `_velocity/background.html` |
 | `access` | права расширения: API из `permissions`, сайты из оставленных пользователем host-шаблонов, `activeTab`, видимость адреса вкладки, приватные окна; `chrome.permissions` — запрос только того, что названо в манифесте (`optional_*`), выдача, отзыв (обязательные не отзываются), проверка покрытия шаблонов |
 | `scripting` | `registerContentScripts`, `getRegisteredContentScripts`, `updateContentScripts`, `unregisterContentScripts`: проверка id, шаблонов и файлов (всё или ничего), сохранение между запусками (`persistAcrossSessions`) |
 
@@ -57,6 +58,15 @@ WebView2 запускает расширения Chrome сам (`src/extensions/
   `skipWaiting`, `clients` — ровно то, что нужно расширениям, без имитации
   остального. Отличие от Chrome (там нет `window` и DOM): описать в отчёте
   pre-release.
+- Сделано (`resources.rs`): `background_path` даёт адрес страницы фона.
+  Для V2 `background.page` — страница самого расширения. Для `scripts` и
+  `service_worker` браузер собирает `_velocity/background.html`: скрипты
+  подключаются по адресам, без встроенного кода (его запрещает CSP), worker —
+  классическим скриптом или модулем по `"type"`. Перед worker'ом идёт
+  `_velocity/worker-environment.js`: `skipWaiting`, `clients.claim/matchAll`,
+  а `importScripts` бросает ошибку «not supported in Velocity yet». Делать его
+  через синхронную загрузку и `eval` значило бы разрешить `eval` странице
+  фона, то есть ослабить CSP. Signal Skip `importScripts` не использует.
 - Жизненный цикл: в Chrome MV3-фон засыпает. Velocity на Servo держит его
   запущенным, пока расширение включено (проще и надёжнее), и пересматривает
   это, если это обойдётся заметной памятью.
@@ -146,6 +156,12 @@ Servo нет.
 storage работать не будет.
 
 ## Проверка на Signal Skip 3.0.3
+
+- Его страницы (`popup.html`, `settings.html`, `whatsnew.html`) подключают
+  только свои скрипты-модули с `crossorigin` — с CSP V3 это совместимо.
+  Модули грузятся с проверкой CORS. Если Servo даст `chrome-extension://`
+  непрозрачный origin (не проверено, см. выше), их загрузка в своём же
+  расширении может упасть — это первое, что смотреть на живом бинарнике.
 
 Пакет скачан с сервера обновлений Chrome, в репозиторий не входит.
 - Манифест: YouTube и RuTube — в `optional_host_permissions`, `scripting` — в
