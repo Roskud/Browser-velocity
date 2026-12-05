@@ -250,7 +250,7 @@ jobs:
                       "== threads of the browser while a step hangs =="
                       & $cdb -pv -p $p.Id -c "!runaway 7; ~* kn 12; qd" 2>&1 |
                         Select-String -NotMatch "^(Symbol search path|Executable search path|\*\*\*|Loading|\s*$)" |
-                        Select-Object -Last 800 | Out-String | Write-Output
+                        Select-Object -First 900 | Out-String | Write-Output
                     } else { "no cdb.exe on the runner to read the threads" }
                   }
                 }
