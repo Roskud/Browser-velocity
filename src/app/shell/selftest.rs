@@ -919,6 +919,9 @@ pub struct SelfTest {
     extension_closed: Option<Instant>,
     /// What was seen of the extension's window, for the report.
     extension_window: String,
+    /// What the engine had of the extension's window's forms: (filled,
+    /// passwords saved), once `step_extension` read it.
+    extension_window_forms: Option<(bool, bool)>,
     /// Progress of the content-filter step.
     blocking_phase: u8,
     /// Whether the first check of that step ran before the per-host
@@ -1469,6 +1472,11 @@ impl SelfTest {
                     run: step_extension,
                 },
                 Step {
+                    name: "extension_window_fills_forms_as_chosen",
+                    timeout: second(5),
+                    run: step_extension_window_forms,
+                },
+                Step {
                     name: "webauthn_signs_in_with_a_passkey_in_a_tab",
                     timeout: second(60),
                     run: step_webauthn,
@@ -1625,6 +1633,7 @@ impl SelfTest {
             extension_ui_asked: None,
             extension_closed: None,
             extension_window: String::new(),
+            extension_window_forms: None,
             blocking_phase: 0,
             blocking_under_catch_all: false,
             clear_phase: 0,
@@ -6334,45 +6343,66 @@ fn extension_window_on_screen(
 }
 
 /// What the engine has of the extension window's settings, against what the
-/// browser gives it: white behind a page that paints no background, no drag
-/// regions of the window declared by its page, and forms as the user chose.
+/// browser gives it: white behind a page that paints no background and no
+/// drag regions of the window declared by its page. Its forms (filled and
+/// saved as the user chose) are kept in `forms` for
+/// `step_extension_window_forms`.
 #[cfg(windows)]
-fn extension_window_settings(win: &BrowserWindow, core: &super::Core) -> Result<String, String> {
+fn extension_window_settings(
+    win: &BrowserWindow,
+    forms: &mut Option<(bool, bool)>,
+) -> Result<String, String> {
     let Some(seen) = win
         .extension_popup_view()
         .and_then(|view| view.engine_settings())
     else {
         return Err("the engine did not say how the extension's window is set up".into());
     };
-    // Servo has no form filling of its own: the browser's is offered in a
-    // tab's bar, which an extension's window has not (docs/SERVO-EXTENSIONS.md).
-    let servo = crate::webview::engine::Engine::current() == crate::webview::engine::Engine::Servo;
-    let wanted = crate::webview::win::PopupSettings {
-        background: crate::webview::host::EXTENSION_BACKGROUND,
-        drag_regions: false,
-        general_autofill: core.settings.general_autofill && !servo,
-        password_autosave: core.settings.password_autosave && !servo,
-    };
-    if seen != wanted {
+    *forms = Some((seen.general_autofill, seen.password_autosave));
+    let wanted = (crate::webview::host::EXTENSION_BACKGROUND, false);
+    if (seen.background, seen.drag_regions) != wanted {
         return Err(format!(
-            "the engine has the extension's window set up as {seen:?}, expected {wanted:?}"
+            "the engine has the extension's window set up as {seen:?}, expected background {:?} and no drag regions",
+            wanted.0
         ));
     }
-    if servo {
-        return Ok(
-            "the engine has white behind its page and no drag regions of the window for it; Servo fills no forms and saves no passwords in it (the browser's own form filling is not offered there)".into(),
-        );
-    }
-    Ok(format!(
-        "the engine has white behind its page, no drag regions of the window for it, and form filling {} and password saving {} as chosen",
-        if seen.general_autofill { "on" } else { "off" },
-        if seen.password_autosave { "on" } else { "off" }
-    ))
+    Ok("the engine has white behind its page and no drag regions of the window for it".into())
 }
 
 #[cfg(not(windows))]
-fn extension_window_settings(_win: &BrowserWindow, _core: &super::Core) -> Result<String, String> {
+fn extension_window_settings(
+    _win: &BrowserWindow,
+    _forms: &mut Option<(bool, bool)>,
+) -> Result<String, String> {
     Err("extension windows are WebView2's".into())
+}
+
+/// The extension's window opened by `step_extension` fills forms and saves
+/// passwords as the user chose.
+fn step_extension_window_forms(test: &mut SelfTest, app: &mut App, _first: bool) -> Poll {
+    if crate::webview::engine::Engine::current() == crate::webview::engine::Engine::Servo {
+        return Poll::Skip(
+            "not done on Servo: Servo fills no forms and saves no passwords of its own, and the browser's own form filling is offered in a tab's bar, which an extension's window has not (docs/SERVO-PARITY.md)".into(),
+        );
+    }
+    let Some((general_autofill, password_autosave)) = test.extension_window_forms else {
+        return Poll::Skip(
+            "the extension's window was not opened in this run (extension_installed_and_kept_to_websites)".into(),
+        );
+    };
+    let settings = &app.core.settings;
+    let wanted = (settings.general_autofill, settings.password_autosave);
+    if (general_autofill, password_autosave) != wanted {
+        return Poll::Fail(format!(
+            "the engine has form filling {general_autofill} and password saving {password_autosave} in the extension's window, expected {} and {}",
+            wanted.0, wanted.1
+        ));
+    }
+    Poll::Pass(format!(
+        "the engine has form filling {} and password saving {} in the extension's window, as chosen",
+        if general_autofill { "on" } else { "off" },
+        if password_autosave { "on" } else { "off" }
+    ))
 }
 
 /// What a document answered to `EXTENSION_PROBE`.
@@ -7079,7 +7109,7 @@ fn step_extension(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                 Ok(seen) => seen,
                 Err(why) => return Poll::Fail(why),
             };
-            let set_up = match extension_window_settings(win, &app.core) {
+            let set_up = match extension_window_settings(win, &mut test.extension_window_forms) {
                 Ok(seen) => seen,
                 Err(why) => return Poll::Fail(why),
             };
