@@ -9,7 +9,9 @@
 //!   port 80 (not 443); `fetch`, `WebSocket` and an `https:` address go to
 //!   the proxy as well; nothing reaches the listener beside it; there is no
 //!   WebRTC to go around it. A file the page goes to (an attachment) comes
-//!   whole to the browser's download handler, and the page stays.
+//!   whole to the browser's download handler, and the page stays. A page of
+//!   an extension (`chrome-extension://`) has its own origin: its module
+//!   scripts, its `fetch` of its files and its `localStorage` work.
 //! - `killswitch`: the proxy cannot be reached. A page and its requests do
 //!   not load, and still nothing reaches the listener beside it.
 //!
@@ -41,6 +43,70 @@ fn download_body() -> Vec<u8> {
     (0..300_000u32)
         .map(|i| (i.wrapping_mul(31) % 251) as u8)
         .collect()
+}
+
+/// An extension's address, as the browser numbers them (32 letters a-p).
+const EXTENSION_ID: &str = "abcdefghijklmnopabcdefghijklmnop";
+
+/// A stand-in of the browser's `chrome-extension://` handler: a page whose
+/// module script (fetched with CORS, as built extensions do) reports its
+/// origin, whether it is a secure context, `localStorage` and a `fetch` of
+/// a file of its own.
+struct ExtensionFiles;
+
+impl servo::protocol_handler::ProtocolHandler for ExtensionFiles {
+    fn load<'a>(
+        &'a self,
+        request: &'a mut servo::protocol_handler::Request,
+        _done_chan: &mut servo::protocol_handler::DoneChannel,
+        _context: &servo::protocol_handler::FetchContext,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = servo::protocol_handler::Response> + Send + 'a>,
+    > {
+        use servo::protocol_handler::{
+            HttpStatus, NetworkError, ResourceFetchTiming, Response, ResponseBody,
+        };
+        let url = request.current_url();
+        let (body, kind) = match url.path() {
+            "/page.html" => (
+                "<!doctype html><meta charset=utf-8><title>waiting</title>\
+<script type=module crossorigin src=\"/main.js\"></script>"
+                    .to_string(),
+                "text/html; charset=utf-8",
+            ),
+            "/main.js" => (
+                "let storage = 'none';\
+try { localStorage.setItem('k', 'kept'); storage = localStorage.getItem('k'); } catch (e) { storage = 'error ' + e.name; }\
+let own = 'none';\
+try { own = await (await fetch('/data.txt')).text(); } catch (e) { own = 'error ' + e; }\
+document.title = JSON.stringify({ origin: location.origin, secure: isSecureContext, storage, own });"
+                    .to_string(),
+                "text/javascript; charset=utf-8",
+            ),
+            "/data.txt" => ("own file".to_string(), "text/plain; charset=utf-8"),
+            _ => {
+                return Box::pin(std::future::ready(Response::network_error(
+                    NetworkError::ResourceLoadError("no such file".into()),
+                )));
+            }
+        };
+        let mut response = Response::new(url, ResourceFetchTiming::new(request.timing_type()));
+        *response.body.lock() = ResponseBody::Done(body.into_bytes());
+        response.headers.insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static(kind),
+        );
+        response.status = HttpStatus::default();
+        Box::pin(std::future::ready(response))
+    }
+
+    fn is_fetchable(&self) -> bool {
+        true
+    }
+
+    fn is_secure(&self) -> bool {
+        true
+    }
 }
 
 /// What reached the browser's download handler.
@@ -286,7 +352,12 @@ fn start_servo(proxy_port: u16) -> (Servo, Rc<dyn RenderingContext>) {
     let mut preferences = Preferences::default();
     preferences.network_http_proxy_uri = format!("http://127.0.0.1:{proxy_port}");
     preferences.network_https_proxy_uri = format!("http://127.0.0.1:{proxy_port}");
+    let mut protocols = servo::protocol_handler::ProtocolRegistry::default();
+    protocols
+        .register("chrome-extension", ExtensionFiles)
+        .expect("chrome-extension is not a scheme Servo keeps");
     let servo = ServoBuilder::default()
+        .protocol_registry(protocols)
         .preferences(preferences)
         .event_loop_waker(Box::new(Waker(Arc::new(AtomicBool::new(false)))))
         .build();
@@ -340,7 +411,7 @@ fn online(report: &mut Report) {
     });
     let (servo, rendering) = start_servo(proxy);
     let delegate = Rc::new(Delegate::default());
-    let webview = WebViewBuilder::new(&servo, rendering)
+    let webview = WebViewBuilder::new(&servo, rendering.clone())
         .delegate(delegate.clone())
         .url(url::Url::parse(&format!("http://{PLAIN_HOST}/")).expect("an address"))
         .build();
@@ -436,6 +507,37 @@ fn online(report: &mut Report) {
         whole && here == format!("http://{PLAIN_HOST}/ | {PAGE_TITLE}"),
         detail,
     );
+
+    // An extension's page: its own origin, like Chrome's.
+    let extension = Rc::new(Delegate::default());
+    let extension_view = WebViewBuilder::new(&servo, rendering.clone())
+        .delegate(extension.clone())
+        .url(
+            url::Url::parse(&format!("chrome-extension://{EXTENSION_ID}/page.html"))
+                .expect("an address"),
+        )
+        .build();
+    spin(
+        &servo,
+        &|| {
+            extension
+                .title
+                .borrow()
+                .as_deref()
+                .is_some_and(|title| title.starts_with('{'))
+        },
+        Duration::from_secs(30),
+    );
+    let title = extension.title.borrow().clone().unwrap_or_default();
+    let expected = format!(
+        "{{\"origin\":\"chrome-extension://{EXTENSION_ID}\",\"secure\":true,\"storage\":\"kept\",\"own\":\"own file\"}}"
+    );
+    report.check(
+        "extension_pages_have_their_own_origin",
+        title == expected,
+        format!("the page reported {title:?}; expected {expected:?}"),
+    );
+    drop(extension_view);
     drop(webview);
     drop(servo);
 }
