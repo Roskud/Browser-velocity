@@ -15,8 +15,9 @@
 //! - the runtime (`extensions::runtime::calls`) answering every message.
 //!
 //! The content script asks its background, which keeps what it was sent in
-//! `chrome.storage.local` and answers; the content script, a page's world on
-//! Servo, gets no storage of its own. Each check is printed as "pass/FAIL
+//! `chrome.storage.local` and answers; the content script reads that
+//! storage too, as in Chrome (on Servo it runs in the page's world: the
+//! user's choice, docs/SERVO-EXTENSIONS.md). Each check is printed as "pass/FAIL
 //! name: detail"; the exit code says whether all passed.
 
 use std::cell::{Cell, RefCell};
@@ -1250,8 +1251,8 @@ fn main() {
     );
     let storage = evaluate(&servo, &tab, "String(window.__storage)");
     report.check(
-        "a_content_script_in_the_page_s_world_has_no_storage",
-        storage.starts_with("refused"),
+        "a_content_script_has_its_extension_s_storage",
+        storage == "had it",
         format!("the content script's storage.local.get: {storage}"),
     );
     // The extension's own origin is named in its policy beside 'self': its
