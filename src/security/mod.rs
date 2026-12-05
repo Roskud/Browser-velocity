@@ -6,6 +6,7 @@ pub mod attribution;
 pub mod ipc;
 pub mod url_policy;
 pub mod vault;
+pub mod webauthn;
 
 pub use ipc::{is_allowed, principal_for, Principal, ViewKind};
 pub use url_policy::{
