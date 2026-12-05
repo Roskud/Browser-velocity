@@ -10,9 +10,11 @@
 //! `block` over `upgradeScheme` over `redirect`, as in Chrome - and across
 //! extensions a block wins, then a redirect, then an upgrade.
 //!
+//! A `regexFilter` is RE2's syntax, as Rust's `regex` reads it (the same:
+//! no back-references, no look-around), within a size limit as Chrome's.
+//!
 //! Not done (each such rule is counted in [`RuleSet::skipped`], not
-//! applied): `regexFilter` and `regexSubstitution` (no regular-expression
-//! engine in the browser), `modifyHeaders`.
+//! applied): `modifyHeaders`.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -110,6 +112,87 @@ pub enum Redirect {
     /// A path in the extension (`/page.html`).
     ExtensionPath(String),
     Transform(Value),
+    /// The address the rule's `regexFilter` matched, with its match put in
+    /// `regexSubstitution` (`\0` to `\9`).
+    RegexSubstitution(Pattern, String),
+}
+
+/// A rule's regular expression.
+#[derive(Debug, Clone)]
+pub struct Pattern(regex::Regex);
+
+impl PartialEq for Pattern {
+    fn eq(&self, other: &Pattern) -> bool {
+        self.0.as_str() == other.0.as_str()
+    }
+}
+
+/// The most a rule's regular expression may take, compiled, as Chrome
+/// limits its own (RE2's program memory).
+const REGEX_SIZE_LIMIT: usize = 64 * 1024;
+
+/// Why a regular expression is not taken (`isRegexSupported`'s reasons).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegexRefused {
+    SyntaxError,
+    MemoryLimitExceeded,
+}
+
+impl RegexRefused {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RegexRefused::SyntaxError => "syntaxError",
+            RegexRefused::MemoryLimitExceeded => "memoryLimitExceeded",
+        }
+    }
+}
+
+/// Compiles a rule's regular expression.
+pub fn compile_regex(text: &str, case_sensitive: bool) -> Result<Pattern, RegexRefused> {
+    regex::RegexBuilder::new(text)
+        .case_insensitive(!case_sensitive)
+        .size_limit(REGEX_SIZE_LIMIT)
+        .build()
+        .map(Pattern)
+        .map_err(|error| match error {
+            regex::Error::CompiledTooBig(_) => RegexRefused::MemoryLimitExceeded,
+            _ => RegexRefused::SyntaxError,
+        })
+}
+
+/// `regexSubstitution` with what `pattern` matched in `url`: `\0` the
+/// whole match, `\1` to `\9` its groups, `\\` a backslash. The match is
+/// put in place within the address, as Chrome does.
+fn substituted(pattern: &Pattern, substitution: &str, url: &str) -> Option<String> {
+    let captures = pattern.0.captures(url)?;
+    let whole = captures.get(0)?;
+    let mut replaced = String::new();
+    let mut chars = substitution.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            replaced.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some(digit @ '0'..='9') => {
+                let group = digit as usize - '0' as usize;
+                if let Some(text) = captures.get(group) {
+                    replaced.push_str(text.as_str());
+                }
+            }
+            Some('\\') => replaced.push('\\'),
+            Some(other) => {
+                replaced.push('\\');
+                replaced.push(other);
+            }
+            None => replaced.push('\\'),
+        }
+    }
+    Some(format!(
+        "{}{replaced}{}",
+        &url[..whole.start()],
+        &url[whole.end()..]
+    ))
 }
 
 /// One rule, read.
@@ -119,6 +202,7 @@ pub struct Rule {
     pub priority: i64,
     pub action: Action,
     filter: Option<UrlFilter>,
+    regex: Option<Pattern>,
     request_domains: Vec<String>,
     excluded_request_domains: Vec<String>,
     initiator_domains: Option<Vec<String>>,
@@ -179,6 +263,33 @@ impl Rule {
                 .filter(|priority| *priority >= 1)
                 .ok_or_else(|| invalid("A rule's priority must be a number of 1 or more."))?,
         };
+        let condition = value
+            .get("condition")
+            .ok_or_else(|| invalid("A rule needs a condition."))?;
+        let case_sensitive = condition
+            .get("isUrlFilterCaseSensitive")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let regex = match condition.get("regexFilter") {
+            None => None,
+            Some(text) => {
+                if condition.get("urlFilter").is_some() {
+                    return Err(invalid(
+                        "A rule has a urlFilter or a regexFilter, not both.",
+                    ));
+                }
+                let text = text
+                    .as_str()
+                    .filter(|text| !text.is_empty() && text.is_ascii())
+                    .ok_or_else(|| invalid("A regexFilter must be ASCII text, not empty."))?;
+                Some(compile_regex(text, case_sensitive).map_err(|refused| {
+                    NotTaken::Invalid(format!(
+                        "The regexFilter is not taken: {}.",
+                        refused.as_str()
+                    ))
+                })?)
+            }
+        };
         let action = value
             .get("action")
             .ok_or_else(|| invalid("A rule needs an action."))?;
@@ -205,8 +316,16 @@ impl Rule {
                     Action::Redirect(Redirect::ExtensionPath(path.to_string()))
                 } else if let Some(transform) = redirect.get("transform") {
                     Action::Redirect(Redirect::Transform(transform.clone()))
-                } else if redirect.get("regexSubstitution").is_some() {
-                    return Err(NotTaken::Unsupported("regexSubstitution"));
+                } else if let Some(substitution) =
+                    redirect.get("regexSubstitution").and_then(Value::as_str)
+                {
+                    let pattern = regex.clone().ok_or_else(|| {
+                        invalid("A regexSubstitution needs the rule's regexFilter.")
+                    })?;
+                    Action::Redirect(Redirect::RegexSubstitution(
+                        pattern,
+                        substitution.to_string(),
+                    ))
                 } else {
                     return Err(invalid(
                         "A redirect needs a url, an extensionPath or a transform.",
@@ -216,16 +335,6 @@ impl Rule {
             Some("modifyHeaders") => return Err(NotTaken::Unsupported("modifyHeaders")),
             _ => return Err(invalid("Unknown action type.")),
         };
-        let condition = value
-            .get("condition")
-            .ok_or_else(|| invalid("A rule needs a condition."))?;
-        if condition.get("regexFilter").is_some() {
-            return Err(NotTaken::Unsupported("regexFilter"));
-        }
-        let case_sensitive = condition
-            .get("isUrlFilterCaseSensitive")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
         let filter = match condition.get("urlFilter") {
             None => None,
             Some(text) => {
@@ -265,6 +374,7 @@ impl Rule {
             priority,
             action,
             filter,
+            regex,
             request_domains: strings(condition.get("requestDomains")).unwrap_or_default(),
             excluded_request_domains: strings(condition.get("excludedRequestDomains"))
                 .unwrap_or_default(),
@@ -348,6 +458,9 @@ impl Rule {
             if third != request.third_party {
                 return false;
             }
+        }
+        if let Some(pattern) = &self.regex {
+            return pattern.0.is_match(request.url.as_str());
         }
         match &self.filter {
             Some(filter) => filter.matches(request.url),
@@ -626,6 +739,12 @@ pub fn redirected(redirect: &Redirect, url: &url::Url, extension: &str) -> Optio
         Redirect::Url(to) => Some(to.clone()),
         Redirect::ExtensionPath(path) => Some(format!("chrome-extension://{extension}{path}")),
         Redirect::Transform(transform) => transformed(transform, url),
+        Redirect::RegexSubstitution(pattern, substitution) => {
+            let to = substituted(pattern, substitution, url.as_str())?;
+            // Only to an address, and never to a script.
+            let parsed = url::Url::parse(&to).ok()?;
+            (parsed.scheme() != "javascript").then_some(to)
+        }
     }
 }
 
@@ -1060,8 +1179,7 @@ mod tests {
             {"id": 5, "action": {"type": "modifyHeaders", "requestHeaders": []}, "condition": {}},
             {"id": 0, "action": {"type": "block"}, "condition": {}}
         ]));
-        assert_eq!(set.len(), 3);
-        assert_eq!(set.skipped.get("regexFilter"), Some(&1));
+        assert_eq!(set.len(), 4);
         assert_eq!(set.skipped.get("modifyHeaders"), Some(&1));
         assert_eq!(set.invalid, 1);
         let best_id = |url: &str| {
@@ -1073,6 +1191,7 @@ mod tests {
             .map(|rule| rule.id)
         };
         assert_eq!(best_id("https://ads.example/x.js"), Some(1));
+        assert_eq!(best_id("https://cdn.example/ADS7.js"), Some(4));
         assert_eq!(best_id("https://ads.example/ok/x.js"), Some(2));
         assert_eq!(best_id("https://ads.example/ok/strict.js"), Some(3));
         assert_eq!(best_id("https://site.example/x.js"), None);
@@ -1124,7 +1243,7 @@ mod tests {
             json!([rule(2)])
         );
         assert!(rules
-            .update(true, &json!({"addRules": [{"id": 9, "action": {"type": "block"}, "condition": {"regexFilter": "a"}}]}))
+            .update(true, &json!({"addRules": [{"id": 9, "action": {"type": "block"}, "condition": {"regexFilter": "a("}}]}))
             .unwrap_err()
             .contains("regexFilter"));
     }
@@ -1161,5 +1280,42 @@ mod tests {
         );
         assert_eq!(again.enabled_ids(), vec!["ads".to_string()]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_regex_filter_matches_and_its_substitution_redirects() {
+        let rule = Rule::parse(&json!({
+            "id": 1,
+            "action": {"type": "redirect", "redirect": {"regexSubstitution": "https://\\1.example/clean?\\2"}},
+            "condition": {"regexFilter": "^https://(www|m)\\.site\\.example/track\\?(.*)$"}
+        }))
+        .unwrap();
+        let url = url::Url::parse("https://www.site.example/track?a=1").unwrap();
+        assert!(rule.matches(&request(&url, ResourceType::Script, Some("news.example"))));
+        let Action::Redirect(redirect) = &rule.action else {
+            panic!("not a redirect");
+        };
+        assert_eq!(
+            redirected(redirect, &url, "x").as_deref(),
+            Some("https://www.example/clean?a=1")
+        );
+        let other = url::Url::parse("https://www.site.example/page").unwrap();
+        assert!(!rule.matches(&request(&other, ResourceType::Script, Some("news.example"))));
+        // Not both filters; no substitution without a regexFilter.
+        assert!(Rule::parse(&json!({"id": 2, "action": {"type": "block"}, "condition": {"regexFilter": "a", "urlFilter": "b"}})).is_err());
+        assert!(Rule::parse(&json!({"id": 3, "action": {"type": "redirect", "redirect": {"regexSubstitution": "x"}}, "condition": {"urlFilter": "b"}})).is_err());
+    }
+
+    #[test]
+    fn regexes_are_supported_within_a_size_limit() {
+        assert!(compile_regex("^https?://[a-z]+\\.example/", false).is_ok());
+        assert_eq!(
+            compile_regex("a(", false).err(),
+            Some(RegexRefused::SyntaxError)
+        );
+        assert_eq!(
+            compile_regex("(\\w{50}){50}", false).err(),
+            Some(RegexRefused::MemoryLimitExceeded)
+        );
     }
 }

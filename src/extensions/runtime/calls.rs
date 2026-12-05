@@ -1124,9 +1124,19 @@ impl Runtime {
                     .sum();
                 return ok(json!(300_000usize.saturating_sub(used)));
             }
-            // No regular-expression engine: no regexFilter is taken.
             "isRegexSupported" => {
-                return ok(json!({"isSupported": false, "reason": "syntaxError"}))
+                let options = arg(0);
+                let Some(regex) = options.get("regex").and_then(Value::as_str) else {
+                    return fail("regexOptions.regex must be text");
+                };
+                let case_sensitive = options
+                    .get("isCaseSensitive")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                return ok(match super::dnr::compile_regex(regex, case_sensitive) {
+                    Ok(_) => json!({"isSupported": true}),
+                    Err(refused) => json!({"isSupported": false, "reason": refused.as_str()}),
+                });
             }
             "updateSessionRules" => {
                 return match rules.update(true, arg(0)) {

@@ -35,6 +35,8 @@ rustls-platform-verifier = "0.6"
 tracing = { version = "0.1", default-features = false, features = ["std", "attributes"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt", "ansi", "registry"] }
 url = "2"
+# declarativeNetRequest regexFilter: its syntax is RE2's, as Chrome's rules are written.
+regex = "1"
 percent-encoding = "2"
 idna = "1"
 base64 = "0.22"
