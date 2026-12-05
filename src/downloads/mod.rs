@@ -2,9 +2,13 @@
 //! policy for opening downloaded files.
 //!
 //! The transfer itself is performed by WebView2 (which also applies
-//! SmartScreen reputation checks and the Mark of the Web). This module tracks
+//! SmartScreen reputation checks and the Mark of the Web), or, for an
+//! engine with no downloads of its own (Servo), by the browser
+//! ([`transfer`], which writes the Mark of the Web itself). This module tracks
 //! the downloads and decides what the browser is willing to do with the
 //! resulting files.
+
+pub mod transfer;
 
 use std::path::{Path, PathBuf};
 
