@@ -239,9 +239,14 @@ mod tests {
     fn a_page_gets_its_messages_by_name_with_their_placeholders_in() {
         let messages = Messages::from_files(&[EN.as_bytes().to_vec()], "en");
         let page = messages.for_page("abc");
-        assert_eq!(page.get("@@extension_id"), Some(&Value::String("abc".into())));
+        assert_eq!(
+            page.get("@@extension_id"),
+            Some(&Value::String("abc".into()))
+        );
         assert!(page.keys().all(|name| *name == name.to_lowercase()));
-        assert!(page.values().all(|text| !text.as_str().unwrap_or("").contains("$USER$")));
+        assert!(page
+            .values()
+            .all(|text| !text.as_str().unwrap_or("").contains("$USER$")));
     }
 
     #[test]
