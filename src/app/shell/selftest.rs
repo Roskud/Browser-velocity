@@ -6233,7 +6233,9 @@ fn step_extension(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             if listed != 0 {
                 return Poll::Fail(format!("{listed} extension(s) left after removing the one installed"));
             }
-            Poll::Pass(if cfg!(windows) {
+            Poll::Pass(if crate::extensions::runtime::shared::installed() {
+                "the extensions page sent a package to the host in pieces, was told what it asks for, and installed it; the browser runs extensions itself here, and what they do is checked by extension_runs_on_the_browsers_runtime; the extension was removed again".into()
+            } else if cfg!(windows) {
                 "the extensions page sent a package to the host in pieces, was told what it asks for, and installed it; the engine was started without extensions (none was installed before, and --allow-extensions was not given), so the page said a restart is needed; the extension was removed again".into()
             } else {
                 "the extensions page sent a package to the host in pieces, was told what it asks for, and installed it; extensions are run by WebView2 only, so the page said it does not run here; the extension was removed again".into()
