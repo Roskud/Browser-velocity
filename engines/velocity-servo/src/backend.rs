@@ -331,7 +331,9 @@ impl EngineState {
         }
         // Every WebView starts with the focus: only the one given it keeps it.
         webview.set_focused(false);
-        if !visible {
+        // A popup of the browser's stays shown to Servo (`ViewCore::
+        // set_visible`).
+        if !visible && !core.kind.is_browser_popup() {
             webview.hide();
         }
         *layer.webview.borrow_mut() = Some(webview);

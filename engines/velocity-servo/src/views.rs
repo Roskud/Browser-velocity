@@ -45,6 +45,13 @@ pub enum Kind {
     Popup { extension: String },
 }
 
+impl Kind {
+    /// A popup of the browser's own (menus, the address bar's list).
+    pub fn is_browser_popup(&self) -> bool {
+        matches!(self, Kind::Ui { popup: true, .. })
+    }
+}
+
 /// One view: what Servo's callbacks and the browser's calls share.
 pub struct ViewCore {
     pub kind: Kind,
@@ -184,15 +191,17 @@ impl ViewCore {
                 if self.unpainted.replace(false) {
                     webview.paint();
                 }
-            } else {
+            } else if !self.kind.is_browser_popup() {
                 webview.hide();
-                // A popup of the browser's keeps its focus when hidden: its
-                // document would take the loss for a click elsewhere and
-                // close the popup the browser shows next.
-                if !matches!(self.kind, Kind::Ui { popup: true, .. }) {
-                    webview.set_focused(false);
-                }
+                webview.set_focused(false);
             }
+            // A popup of the browser's stays shown to Servo when it is not
+            // on screen: Servo slows a hidden page's timers down to about a
+            // second, and the popup's document is told what to show while
+            // it is hidden - its field would take the focus a second late,
+            // and what is typed meanwhile would be lost. Nor does it lose
+            // its focus: its document would take the loss for a click
+            // elsewhere and close the popup the browser shows next.
         }
         self.surface.compose();
     }
