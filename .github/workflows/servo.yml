@@ -1,7 +1,9 @@
-# Velocity on Servo, stage 0 (docs/SERVO.md): builds the probe in
-# engines/servo-probe with the Servo engine and runs it with no screen - a
-# page loaded through a proxy, its script run, the page drawn. Apart from
-# the stable browser's CI: nothing here gates or publishes a stable release.
+# Velocity on Servo (docs/SERVO.md). The probe of engines/servo-probe: the
+# engine built, a page loaded through a proxy, its script run, the page
+# drawn, with no screen. And the browser on Servo (engines/velocity-servo):
+# built on Windows and Linux, started with its self-test, its report and
+# log printed. Apart from the stable browser's CI: nothing here gates or
+# publishes a stable release.
 name: Servo
 
 on:
@@ -9,12 +11,17 @@ on:
   push:
     branches: [main]
     paths:
-      - "engines/servo-probe/**"
+      - "engines/**"
+      - "src/**"
+      - "ui/**"
+      - "Cargo.lock"
       - ".github/workflows/servo.yml"
 
+# A build of Servo takes half an hour: a run in progress is finished, and
+# only the newest of those waiting runs after it.
 concurrency:
   group: servo-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -93,3 +100,90 @@ jobs:
           name: servo-probe-${{ matrix.os }}
           path: ${{ runner.temp }}/servo-probe.png
           if-no-files-found: ignore
+
+  browser:
+    name: velocity-servo (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: engines/velocity-servo
+      - name: System libraries (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang libfontconfig1-dev libfreetype-dev libx11-dev libxcb1-dev \
+            libgl1-mesa-dev libegl1-mesa-dev libdbus-1-dev libudev-dev \
+            libssl-dev pkg-config cmake python3 \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev xvfb
+      - name: LLVM 22 or newer (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          major() { clang --version | sed -n 's/.*clang version \([0-9]*\).*/\1/p' | head -n 1; }
+          echo "clang on the runner: $(clang --version | head -n 1)"
+          if [ "$(major)" -lt 22 ]; then
+            choco upgrade llvm -y --no-progress
+          fi
+          echo "clang used: $(clang --version | head -n 1)"
+          test "$(major)" -ge 22
+          echo "LIBCLANG_PATH=C:\Program Files\LLVM\bin" >> "$GITHUB_ENV"
+      - name: Build
+        working-directory: engines/velocity-servo
+        shell: bash
+        run: |
+          cargo build --release --locked 2>&1 | grep -v "^\s*Compiling " | tail -n 200
+          test "${PIPESTATUS[0]}" -eq 0
+      - name: Unit tests
+        working-directory: engines/velocity-servo
+        shell: bash
+        run: cargo test --release --locked 2>&1 | grep -v "^\s*Compiling " | tail -n 60
+      - name: ANGLE next to the program (Windows)
+        if: runner.os == 'Windows'
+        working-directory: engines/velocity-servo
+        shell: bash
+        run: |
+          for dll in libEGL.dll libGLESv2.dll; do
+            found=$(find target/release/build -path '*mozangle*/out/*' -name "$dll" | head -n 1)
+            test -n "$found" || { echo "$dll was not built"; exit 1; }
+            cp "$found" target/release/
+          done
+      # The browser's own end-to-end checks, on Servo. Many of them need
+      # what the Servo build does not have yet (docs/SERVO.md, stage 8): the
+      # report is printed as it is, and this step fails only when the
+      # browser did not run through to a report.
+      - name: Self-test
+        working-directory: engines/velocity-servo
+        shell: bash
+        run: |
+          exe=target/release/velocity-servo
+          if [ "$RUNNER_OS" = "Windows" ]; then exe="$exe.exe"; fi
+          data="$RUNNER_TEMP/velocity-servo-data"
+          report="$RUNNER_TEMP/velocity-servo-selftest.json"
+          run=(timeout 300 "$exe" --user-data-dir "$data" --self-test "$report" --log-level debug)
+          if [ "$RUNNER_OS" = "Linux" ]; then run=(xvfb-run -a -s "-screen 0 1280x800x24" "${run[@]}"); fi
+          set +e
+          "${run[@]}"
+          code=$?
+          set -e
+          echo "== exit code $code =="
+          if [ -f "$report" ]; then
+            python3 - "$report" <<'PY'
+          import json, sys
+          report = json.load(open(sys.argv[1], encoding="utf-8"))
+          print(f"passed {report['passed']}, failed {report['failed']}, skipped {report['skipped']}")
+          for step in report["steps"]:
+              detail = str(step.get("detail", ""))[:300]
+              print(f"{step['status']:>4} {step['name']}: {detail}")
+          PY
+          fi
+          echo "== browser log (tail) =="
+          tail -n 200 "$data/logs/velocity.log" || true
+          test -f "$report"
