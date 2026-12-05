@@ -26,6 +26,7 @@ SERVO_COMPONENTS = [
     "| Servo (crate `servo` 0.8.0 and its crates) | Web engine of the build on Servo, compiled in. | Mozilla Public License 2.0 (MPL-2.0); the crates are listed below. |",
     "| SpiderMonkey (crate `mozjs`, part of Servo) | JavaScript engine, compiled in. | Mozilla Public License 2.0 (MPL-2.0) |",
     "| ANGLE (crate `mozangle`) | OpenGL ES on Direct3D on Windows: `libEGL.dll` and `libGLESv2.dll` next to the program. | BSD-3-Clause (Copyright The ANGLE Project Authors) |",
+    "| GStreamer, its plugins and the libraries they use (FFmpeg's `libav*` through gst-libav, GLib, libvpx, Opus, Vorbis, Theora, Ogg, libnice and others) | Video and sound of the build on Servo on Windows: unmodified DLLs next to the program, only those the program and the plugins Servo loads need (`scripts/gstreamer-windows.sh`). Source: https://gstreamer.freedesktop.org/src/ | GStreamer and FFmpeg: GNU Lesser General Public License 2.1 or later (LGPL-2.1-or-later); the other libraries under their own licenses (BSD-style, LGPL), as listed in GStreamer's Windows packages. |",
     "| Servo's resources (`engines/velocity-servo/resources/servo`) | Pages and lists Servo reads (public suffix list, HSTS preload list, its internal pages), unchanged. | Mozilla Public License 2.0 (MPL-2.0); the public suffix list: MPL-2.0 |",
 ]
 SERVO_MODIFIED = [

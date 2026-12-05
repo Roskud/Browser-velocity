@@ -16,7 +16,8 @@ path = "src/main.rs"
 
 [dependencies]
 # Servo's features, chosen: its fonts and clipboard, the JavaScript JIT,
-# WebCrypto, WebGL and brotli streams, which sites use. Not its baked-in
+# WebCrypto, WebGL and brotli streams, which sites use, and video and sound
+# (GStreamer: its libraries go next to the program on Windows). Not its baked-in
 # resources (the browser gives its own reader, src/resources.rs), and not
 # its developer tools server.
 servo = { version = "=0.8.0", default-features = false, features = [
@@ -26,6 +27,7 @@ servo = { version = "=0.8.0", default-features = false, features = [
     "subtlecrypto",
     "webgl",
     "brotli-compression-stream",
+    "media-gstreamer",
 ] }
 dpi = "0.1"
 euclid = "0.22"
