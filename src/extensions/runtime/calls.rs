@@ -39,7 +39,13 @@ pub struct Extension {
     storage: HashMap<Area, StorageArea>,
     /// Its alarms (`chrome.alarms`), for this run of the browser.
     pub alarms: super::alarms::Alarms,
+    /// Its network rules (`chrome.declarativeNetRequest`).
+    pub net_rules: super::dnr::ExtensionRules,
 }
+
+/// The files where an extension's network rules it changed are kept.
+const DNR_ENABLED_FILE: &str = "dnr-enabled-rulesets.json";
+const DNR_DYNAMIC_FILE: &str = "dnr-dynamic-rules.json";
 
 /// The file of the permissions it was given after install.
 fn granted_file(data_dir: &std::path::Path) -> PathBuf {
@@ -67,6 +73,24 @@ impl Extension {
         }
         let declared = content_scripts::declared(manifest.document());
         let scripts = scripting::load(&data_dir);
+        let read = |name: &str| {
+            std::fs::read(data_dir.join(name))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        };
+        let enabled: Option<Vec<String>> = read(DNR_ENABLED_FILE).and_then(|list| {
+            list.as_array().map(|ids| {
+                ids.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+        });
+        let mut net_rules =
+            super::dnr::ExtensionRules::load(manifest.document(), &files_dir, enabled.as_deref());
+        if let Some(dynamic) = read(DNR_DYNAMIC_FILE) {
+            let _ = net_rules.update(false, &json!({ "addRules": dynamic }));
+        }
         Extension {
             id,
             files_dir,
@@ -78,7 +102,23 @@ impl Extension {
             scripts,
             storage: HashMap::new(),
             alarms: Default::default(),
+            net_rules,
         }
+    }
+
+    /// Keeps what the extension changed of its network rules.
+    fn save_net_rules(&self) -> std::io::Result<()> {
+        std::fs::create_dir_all(&self.data_dir)?;
+        for (name, value) in [
+            (DNR_ENABLED_FILE, json!(self.net_rules.enabled_ids())),
+            (DNR_DYNAMIC_FILE, self.net_rules.listed(false, &Value::Null)),
+        ] {
+            let path = self.data_dir.join(name);
+            let fresh = path.with_extension("json.new");
+            std::fs::write(&fresh, serde_json::to_vec(&value)?)?;
+            std::fs::rename(&fresh, &path)?;
+        }
+        Ok(())
     }
 
     fn save_granted(&self) -> std::io::Result<()> {
@@ -148,6 +188,14 @@ pub struct Pending {
     pub request: Request,
 }
 
+/// What the extensions' network rules do with a request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NetAction {
+    Block,
+    /// To this address.
+    Redirect(String),
+}
+
 /// What follows a bridge message.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Effects {
@@ -204,6 +252,9 @@ pub struct Runtime {
     sealed: BTreeSet<Endpoint>,
     /// Extensions told `onInstalled` or `onStartup` in this run.
     lifecycle_told: BTreeSet<String>,
+    /// Tabs whose page an extension's `allowAllRequests` rule let through,
+    /// with that rule's priority.
+    allowed_pages: HashMap<(String, u64), i64>,
     /// The time to take as now, in tests (else the system's clock).
     fixed_now: Option<f64>,
     /// The browser's windows, and the one the user is in.
@@ -943,6 +994,9 @@ impl Runtime {
                 }
             }
             _ if namespace == "windows" => self.windows_call(caller, id, name, args, tabs, effects),
+            _ if namespace == "declarativeNetRequest" => {
+                self.dnr_call(extension.clone(), name, args)
+            }
             _ if namespace == "alarms" => {
                 let now = self.now();
                 let ext = self
@@ -1014,6 +1068,150 @@ impl Runtime {
             }
             _ => fail(format!("{method} is not supported in Velocity yet")),
         }
+    }
+
+    fn dnr_call(&mut self, extension: String, name: &str, args: &[Value]) -> Outcome {
+        let arg = |index: usize| args.get(index).unwrap_or(&Value::Null);
+        let Some(ext) = self.extensions.get_mut(&extension) else {
+            return fail("No extension.");
+        };
+        if !ext.access.has("declarativeNetRequest")
+            && !ext.access.has("declarativeNetRequestWithHostAccess")
+        {
+            return fail("The \"declarativeNetRequest\" permission is required.");
+        }
+        let rules = &mut ext.net_rules;
+        let before = rules.clone();
+        let changed = match name {
+            "getDynamicRules" => return ok(rules.listed(false, arg(0))),
+            "getSessionRules" => return ok(rules.listed(true, arg(0))),
+            "getEnabledRulesets" => return ok(json!(rules.enabled_ids())),
+            "getAvailableStaticRuleCount" => {
+                let used: usize = rules
+                    .static_sets
+                    .values()
+                    .filter(|(on, _)| *on)
+                    .map(|(_, set)| set.len())
+                    .sum();
+                return ok(json!(300_000usize.saturating_sub(used)));
+            }
+            // No regular-expression engine: no regexFilter is taken.
+            "isRegexSupported" => {
+                return ok(json!({"isSupported": false, "reason": "syntaxError"}))
+            }
+            "updateSessionRules" => {
+                return match rules.update(true, arg(0)) {
+                    Ok(()) => Outcome::Now(Ok(None)),
+                    Err(error) => fail(error),
+                }
+            }
+            "updateDynamicRules" => rules.update(false, arg(0)),
+            "updateEnabledRulesets" => rules.set_enabled(arg(0)),
+            _ => {
+                return fail(format!(
+                    "declarativeNetRequest.{name} is not supported in Velocity yet"
+                ))
+            }
+        };
+        match changed {
+            Err(error) => fail(error),
+            Ok(()) => {
+                if let Err(error) = ext.save_net_rules() {
+                    // Not kept: not made either.
+                    ext.net_rules = before;
+                    return fail(format!("The change could not be saved: {error}"));
+                }
+                Outcome::Now(Ok(None))
+            }
+        }
+    }
+
+    /// What the extensions' network rules do with a request (`private`: it
+    /// is a private tab's): block it, send it elsewhere, or nothing.
+    pub fn net_request(
+        &mut self,
+        request: &super::dnr::RequestInfo,
+        private: bool,
+    ) -> Option<NetAction> {
+        use super::dnr::{best, redirected, Action, ResourceType};
+        if !matches!(request.url.scheme(), "http" | "https" | "ws" | "wss") {
+            return None;
+        }
+        let address = request.url.as_str();
+        // The strongest action so far: a block (3), a redirect (2), an
+        // upgrade (1).
+        let mut outcome: Option<(u8, NetAction)> = None;
+        for ext in self.extensions.values() {
+            let plain = ext.access.has("declarativeNetRequest");
+            if !plain && !ext.access.has("declarativeNetRequestWithHostAccess") {
+                continue;
+            }
+            if private && !ext.access.private_allowed {
+                continue;
+            }
+            let Some(rule) = best(ext.net_rules.applying(), request) else {
+                if request.resource_type == ResourceType::MainFrame {
+                    if let Some(tab) = request.tab {
+                        self.allowed_pages.remove(&(ext.id.clone(), tab));
+                    }
+                }
+                continue;
+            };
+            let host_access = ext.access.may_access(address, request.tab);
+            if !plain && !host_access {
+                continue;
+            }
+            // A page an allowAllRequests rule let through: only a rule of a
+            // higher priority acts on its requests.
+            if let Some(tab) = request.tab {
+                let key = (ext.id.clone(), tab);
+                if request.resource_type == ResourceType::MainFrame {
+                    self.allowed_pages.remove(&key);
+                    if rule.action == Action::AllowAllRequests {
+                        self.allowed_pages.insert(key, rule.priority);
+                        continue;
+                    }
+                } else if self
+                    .allowed_pages
+                    .get(&key)
+                    .is_some_and(|priority| rule.priority <= *priority)
+                {
+                    continue;
+                }
+            }
+            let action = match &rule.action {
+                Action::Allow | Action::AllowAllRequests => continue,
+                Action::Block => (3, NetAction::Block),
+                Action::UpgradeScheme => {
+                    let scheme = match request.url.scheme() {
+                        "http" => "https",
+                        "ws" => "wss",
+                        _ => continue,
+                    };
+                    let mut upgraded = request.url.clone();
+                    if upgraded.set_scheme(scheme).is_err() {
+                        continue;
+                    }
+                    (1, NetAction::Redirect(upgraded.to_string()))
+                }
+                Action::Redirect(redirect) => {
+                    // A redirect needs access to the address, as in Chrome.
+                    if !host_access {
+                        continue;
+                    }
+                    match redirected(redirect, request.url, &ext.id) {
+                        Some(to) if to != address => (2, NetAction::Redirect(to)),
+                        _ => continue,
+                    }
+                }
+            };
+            // Across extensions: a block, then a redirect, then an upgrade
+            // (the first extension's, of equal ones).
+            if outcome.as_ref().is_none_or(|(rank, _)| action.0 > *rank) {
+                outcome = Some(action);
+            }
+        }
+        outcome.map(|(_, action)| action)
     }
 
     fn windows_call(

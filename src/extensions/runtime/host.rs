@@ -217,6 +217,18 @@ impl Host {
         next
     }
 
+    /// What the extensions' network rules (`declarativeNetRequest`) do with
+    /// a request the engine is about to make: block it, send it elsewhere
+    /// (a redirect or an upgrade to https), or nothing (None). Asked for
+    /// every request of a tab's pages, the tab's own page first.
+    pub fn net_request(&mut self, request: &super::dnr::RequestInfo) -> Option<calls::NetAction> {
+        let private = request
+            .tab
+            .and_then(|tab| self.tabs.get(&tab))
+            .is_some_and(|info| info.private);
+        self.runtime.net_request(request, private)
+    }
+
     /// The window the user is in now (None: none of the browser's).
     pub fn window_focused(&mut self, window: Option<u64>) {
         self.focused_window = window;
@@ -874,6 +886,109 @@ mod tests {
             sent[0].contains("\"id\":4") && sent[0].contains("\"tabs\":[]"),
             "{sent:?}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn net(
+        host: &mut Host,
+        url: &str,
+        kind: super::super::dnr::ResourceType,
+    ) -> Option<calls::NetAction> {
+        let url = url::Url::parse(url).unwrap();
+        host.net_request(&super::super::dnr::RequestInfo {
+            url: &url,
+            method: "GET",
+            resource_type: kind,
+            initiator: Some("news.example"),
+            third_party: true,
+            tab: Some(7),
+        })
+    }
+
+    #[test]
+    fn network_rules_block_redirect_and_let_a_page_through() {
+        use super::super::dnr::ResourceType::{MainFrame, Script};
+        use calls::NetAction;
+        let dir = temp("dnr");
+        let mut document = manifest();
+        document["permissions"] = json!(["declarativeNetRequest"]);
+        document["declarative_net_request"] =
+            json!({"rule_resources": [{"id": "base", "enabled": true, "path": "rules.json"}]});
+        let wanted = extension(&dir, document);
+        std::fs::write(
+            wanted.path.join("rules.json"),
+            json!([
+                {"id": 1, "action": {"type": "block"}, "condition": {"urlFilter": "||ads.example^"}},
+                {"id": 2, "action": {"type": "upgradeScheme"}, "condition": {"requestDomains": ["plain.example"]}},
+                {"id": 3, "action": {"type": "redirect", "redirect": {"extensionPath": "/noop.js"}},
+                 "condition": {"urlFilter": "||example.com/track.js"}},
+                {"id": 4, "action": {"type": "allowAllRequests"},
+                 "condition": {"requestDomains": ["trusted.example"], "resourceTypes": ["main_frame"]}}
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        let (mut host, log) = host(&dir);
+        host.sync(&[wanted], &|_| false);
+        host.part_started(background());
+        host.set_tabs(vec![tab(7, "https://news.example/")]);
+        taken(&log);
+        assert_eq!(
+            net(&mut host, "https://cdn.ads.example/a.js", Script),
+            Some(NetAction::Block)
+        );
+        assert_eq!(
+            net(&mut host, "http://plain.example/x.js", Script),
+            Some(NetAction::Redirect("https://plain.example/x.js".into()))
+        );
+        // A redirect needs host access: the manifest's is example.com only.
+        assert_eq!(
+            net(&mut host, "https://example.com/track.js", Script),
+            Some(NetAction::Redirect(format!(
+                "chrome-extension://{ID}/noop.js"
+            )))
+        );
+        assert_eq!(net(&mut host, "https://news.example/a.js", Script), None);
+        // A trusted page: its requests are let through, until another page.
+        assert_eq!(net(&mut host, "https://trusted.example/", MainFrame), None);
+        assert_eq!(net(&mut host, "https://cdn.ads.example/a.js", Script), None);
+        assert_eq!(net(&mut host, "https://news.example/", MainFrame), None);
+        assert_eq!(
+            net(&mut host, "https://cdn.ads.example/a.js", Script),
+            Some(NetAction::Block)
+        );
+        // Dynamic rules: kept on disk, and the rule sets switched off.
+        host.message(
+            &background(),
+            "",
+            &json!({"type": "call", "id": 1, "method": "declarativeNetRequest.updateDynamicRules",
+                    "args": [{"addRules": [{"id": 9, "action": {"type": "block"}, "condition": {"urlFilter": "||news.example/a.js"}}]}]}),
+        );
+        host.message(
+            &background(),
+            "",
+            &json!({"type": "call", "id": 2, "method": "declarativeNetRequest.updateEnabledRulesets",
+                    "args": [{"disableRulesetIds": ["base"]}]}),
+        );
+        let sent = taken(&log);
+        assert!(
+            sent.iter().all(|line| line.contains("\"type\":\"result\"")),
+            "{sent:?}"
+        );
+        assert_eq!(
+            net(&mut host, "https://news.example/a.js", Script),
+            Some(NetAction::Block)
+        );
+        assert_eq!(net(&mut host, "https://cdn.ads.example/a.js", Script), None);
+        let kept =
+            std::fs::read_to_string(dir.join("data").join(ID).join("dnr-dynamic-rules.json"))
+                .unwrap();
+        assert!(kept.contains("news.example/a.js"), "{kept}");
+        // A private tab: not this extension's.
+        let mut private = tab(7, "https://news.example/");
+        private.private = true;
+        host.set_tabs(vec![private]);
+        assert_eq!(net(&mut host, "https://news.example/a.js", Script), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

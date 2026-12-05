@@ -351,3 +351,18 @@ test("windows: calls go to the browser, its events come back", async ({ page }) 
   ]);
   expect(seen.focus).toEqual([-1]);
 });
+
+test("declarativeNetRequest: there with its permission, its calls go to the browser", async ({ page }) => {
+  await open(page, { name: "Blocker", version: "1", permissions: ["declarativeNetRequest"] });
+  const sent = await page.evaluate(() => {
+    const dnr = chrome.declarativeNetRequest;
+    dnr.updateDynamicRules({ addRules: [{ id: 1, action: { type: "block" }, condition: { urlFilter: "||ads.example^" } }] });
+    dnr.getEnabledRulesets(() => {});
+    return { sent: window.sent.map((m) => [m.method, m.args]), max: dnr.MAX_NUMBER_OF_DYNAMIC_RULES };
+  });
+  expect(sent.sent).toEqual([
+    ["declarativeNetRequest.updateDynamicRules", [{ addRules: [{ id: 1, action: { type: "block" }, condition: { urlFilter: "||ads.example^" } }] }]],
+    ["declarativeNetRequest.getEnabledRulesets", []],
+  ]);
+  expect(sent.max).toBe(30000);
+});

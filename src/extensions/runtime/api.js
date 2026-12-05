@@ -395,6 +395,23 @@
     onFocusChanged: events["windows.onFocusChanged"],
   };
 
+  const declarativeNetRequest = {
+    MAX_NUMBER_OF_DYNAMIC_RULES: 30000,
+    MAX_NUMBER_OF_SESSION_RULES: 5000,
+    MAX_NUMBER_OF_ENABLED_STATIC_RULESETS: 50,
+    GUARANTEED_MINIMUM_STATIC_RULES: 30000,
+    DYNAMIC_RULESET_ID: "_dynamic",
+    SESSION_RULESET_ID: "_session",
+    updateDynamicRules: api("declarativeNetRequest.updateDynamicRules"),
+    getDynamicRules: api("declarativeNetRequest.getDynamicRules"),
+    updateSessionRules: api("declarativeNetRequest.updateSessionRules"),
+    getSessionRules: api("declarativeNetRequest.getSessionRules"),
+    updateEnabledRulesets: api("declarativeNetRequest.updateEnabledRulesets"),
+    getEnabledRulesets: api("declarativeNetRequest.getEnabledRulesets"),
+    getAvailableStaticRuleCount: api("declarativeNetRequest.getAvailableStaticRuleCount"),
+    isRegexSupported: api("declarativeNetRequest.isRegexSupported"),
+  };
+
   const messages = global.__velocityExtensionMessages || {};
   const i18n = {
     getMessage(name, substitutions) {
@@ -467,6 +484,11 @@
     windows,
     get scripting() {
       return has.has("scripting") ? scripting : undefined;
+    },
+    get declarativeNetRequest() {
+      return has.has("declarativeNetRequest") || has.has("declarativeNetRequestWithHostAccess")
+        ? declarativeNetRequest
+        : undefined;
     },
     get alarms() {
       return has.has("alarms") ? alarms : undefined;
