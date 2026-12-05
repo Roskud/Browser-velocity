@@ -888,10 +888,12 @@ impl WebViewDelegate for ViewCore {
         match status {
             LoadStatus::Started => {
                 self.failed.set(false);
-                // The content scripts for the new document are put in (the
-                // parts of the one before stopped as it started).
+                // What was given for the page before ends. Its content
+                // scripts go in once the new document says it is there:
+                // until then a script run in the view may still reach the
+                // page before (and an extension a page it may not see).
                 if let Some(tab) = self.ext_tab.get() {
-                    if let Some(out) = shared::with(|host| host.document_started(tab, 0, &url)) {
+                    if let Some(out) = shared::with(|host| host.navigation_started(tab, &url)) {
                         shared::for_browser(out);
                     }
                 }
@@ -1132,6 +1134,11 @@ impl WebViewDelegate for ViewCore {
                     Some(said) if crate::ext::is_new_document(&said) => {
                         prompt.dismiss();
                         self.ext_stop_parts();
+                        // Said from the new document itself, before its
+                        // own scripts: what is run in the view now runs there.
+                        if let Some(tab) = self.ext_tab.get() {
+                            shared::with(|host| host.scripts_for_document(tab, 0, &said.page));
+                        }
                     }
                     Some(said) if crate::ext::is_setup(&said) => match self.ext_setup(&said) {
                         Some(data) => {
