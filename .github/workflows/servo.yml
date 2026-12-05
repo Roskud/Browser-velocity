@@ -274,13 +274,16 @@ jobs:
             Where-Object { $_.Message -match 'velocity' }
           if (-not $events) { "no crash of the browser recorded in the event log" }
           $events | ForEach-Object { "---- $($_.TimeCreated)"; $_.Message }
-          $dumps = Get-ChildItem "$env:RUNNER_TEMP\dumps" -Filter *.dmp -ErrorAction SilentlyContinue
+          # WER's dumps of a crash, and the one the self-test's watchdog
+          # writes of a run that hung (beside the report).
+          $dumps = @(Get-ChildItem "$env:RUNNER_TEMP\dumps" -Filter *.dmp -ErrorAction SilentlyContinue) +
+            @(Get-ChildItem "$env:RUNNER_TEMP\velocity-servo-selftest.json.dmp" -ErrorAction SilentlyContinue)
           if (-not $dumps) { "no crash dump"; exit 0 }
           $cdb = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe' -ErrorAction SilentlyContinue
           foreach ($dump in $dumps) {
             "---- $($dump.Name), $($dump.Length) bytes"
             # The stack of the thread that crashed, and the other threads'
             # tops: the program has no symbols, the system's DLLs do.
-            if ($cdb) { & $cdb.FullName -z $dump.FullName -c '.ecxr; kn 60; ~* kn 6; q' | Select-String -NotMatch '^(Symbol search path|Executable search path|\*\*\*|Loading|\s*$)' | Select-Object -Last 400 }
+            if ($cdb) { & $cdb.FullName -z $dump.FullName -c '.ecxr; kn 60; ~0 kn 50; ~* kn 8; q' | Select-String -NotMatch '^(Symbol search path|Executable search path|\*\*\*|Loading|\s*$)' | Select-Object -First 900 }
             else { "no cdb.exe on the runner to read it" }
           }

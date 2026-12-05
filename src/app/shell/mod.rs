@@ -2287,6 +2287,7 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
         );
         watchdog::arm(selftest::WATCHDOG_LIMIT, move |stage, running| {
             selftest::write_stuck_report(&report, stage, running, &marks, &engine);
+            selftest::write_stuck_dump(&report);
             std::process::exit(4);
         });
     }
