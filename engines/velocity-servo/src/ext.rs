@@ -83,14 +83,19 @@ pub fn transport_script(secret: &str) -> String {
     configurable: false,
   }});
   // A new document: the parts of the one before are gone.
+  try {{
+    send(head + {page_part} + "\n" + page + "\n" + stringify({{ type: "document" }}));
+  }} catch (error) {{}}
+  // The steps of the document for `webNavigation` go by the console, which
+  // does not hold the page up as a prompt does (a page that asks for a
+  // prompt waits for the browser's answer): the DOM ready, and the address
+  // the page changes itself.
+  const log = console.debug.bind(console);
   const note = (message) => {{
     try {{
-      send(head + {page_part} + "\n" + page + "\n" + stringify(message));
+      log(head + {page_part} + "\n" + String(location.href) + "\n" + stringify(message));
     }} catch (error) {{}}
   }};
-  note({{ type: "document" }});
-  // Its steps, for `webNavigation`: the DOM ready, and the address the
-  // page changes itself.
   document.addEventListener("DOMContentLoaded", () => note({{ type: "nav", step: "dom", url: String(location.href) }}), {{ once: true }});
   for (const name of ["pushState", "replaceState"]) {{
     const original = history[name];

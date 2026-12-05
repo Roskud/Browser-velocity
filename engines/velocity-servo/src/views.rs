@@ -987,6 +987,16 @@ impl WebViewDelegate for ViewCore {
         level: servo::ConsoleLogLevel,
         message: String,
     ) {
+        // A document's step for `webNavigation` (`ext::transport_script`):
+        // read when it has the view's secret, and never written down.
+        if crate::ext::is_part_prompt(&message) {
+            if let Some((step, url)) = crate::ext::read(&message, &self.transport_secret)
+                .and_then(|said| crate::ext::navigation_step(&said))
+            {
+                self.ext_navigation(&step, &url);
+            }
+            return;
+        }
         let url = webview.url().map(String::from).unwrap_or_default();
         tracing::debug!(?level, %url, %message, "console");
     }
@@ -1204,12 +1214,6 @@ impl WebViewDelegate for ViewCore {
                             {
                                 shared::for_browser(out);
                             }
-                        }
-                    }
-                    Some(said) if crate::ext::navigation_step(&said).is_some() => {
-                        prompt.dismiss();
-                        if let Some((step, url)) = crate::ext::navigation_step(&said) {
-                            self.ext_navigation(&step, &url);
                         }
                     }
                     Some(said) if crate::ext::is_setup(&said) => match self.ext_setup(&said) {

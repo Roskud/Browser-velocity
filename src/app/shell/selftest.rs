@@ -4020,17 +4020,25 @@ const HOST_MANIFEST: &str = r#"{
   "manifest_version": 3,
   "name": "Velocity self-test runtime",
   "version": "1.0",
-  "permissions": ["storage", "tabs", "webRequest", "contextMenus", "notifications", "cookies", "history", "bookmarks"],
+  "permissions": ["storage", "tabs", "webRequest", "contextMenus", "notifications", "cookies", "history", "bookmarks", "webNavigation"],
   "host_permissions": ["<all_urls>"],
   "content_scripts": [{ "matches": ["<all_urls>"], "js": ["content.js"] }],
   "background": { "service_worker": "background.js" },
   "action": { "default_popup": "popup.html" }
 }"#;
 const HOST_BACKGROUND: &str = r#"const seen = [];
+let lastHistory = null;
+let lastDom = null;
+chrome.webNavigation.onHistoryStateUpdated.addListener((details) => { lastHistory = details.url; });
+chrome.webNavigation.onDOMContentLoaded.addListener((details) => { lastDom = details.url; });
 let lastMenuClick = null;
 chrome.contextMenus.onClicked.addListener((info, tab) => { lastMenuClick = { id: info.menuItemId, page: info.pageUrl, tab: tab && tab.id }; });
 chrome.webRequest.onBeforeRequest.addListener((details) => { seen.push(details); }, { urls: ["<all_urls>"] });
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
+  if (message && message.history) {
+    respond({ history: lastHistory, dom: lastDom });
+    return;
+  }
   if (message && message.data) {
     Promise.all([chrome.history.search({ text: "", maxResults: 3 }), chrome.bookmarks.getTree()])
       .then(([pages, tree]) => respond({ pages: Array.isArray(pages) ? pages.length : -1, root: tree[0].id, roots: tree[0].children.length }))
@@ -4093,6 +4101,20 @@ const HOST_CONTENT: &str = r#"if (location.pathname.startsWith("/host-page")) {
   chrome.runtime.sendMessage({ hello: 7 }).then(
     (answer) => {
       set("answer", JSON.stringify(answer));
+      // Its background listens now: a step of the page is heard.
+    history.pushState({}, "", "/host-page?pushed");
+    // The step of the page reaches the background a moment later: asked
+    // until it has heard.
+    const asked = Date.now();
+    const askHistory = () =>
+      chrome.runtime.sendMessage({ history: 1 }).then(
+        (answer) => {
+          if (answer && answer.history || Date.now() - asked > 8000) set("history", JSON.stringify(answer));
+          else setTimeout(askHistory, 200);
+        },
+        (error) => set("error", (error && error.message) || error)
+      );
+    setTimeout(askHistory, 200);
       // Its background listens now: a request of the page's own is seen.
       return fetch("/host-page?second")
         .catch(() => {})
@@ -4101,6 +4123,7 @@ const HOST_CONTENT: &str = r#"if (location.pathname.startsWith("/host-page")) {
     },
     (error) => set("error", (error && error.message) || error)
   );
+
   chrome.runtime.sendMessage({ data: 1 }).then(
     (answer) => set("data", JSON.stringify(answer)),
     (error) => set("error", (error && error.message) || error)
@@ -4284,8 +4307,24 @@ fn step_extension_host(test: &mut SelfTest, app: &mut App, first: bool) -> Poll 
                         && seen.get("menu").is_some()
                         && seen.get("notify").is_some()
                         && seen.get("cookies").is_some()
-                        && seen.get("data").is_some() =>
+                        && seen.get("data").is_some()
+                        && seen.get("history").is_some() =>
                 {
+                    let moved: Value = seen["history"]
+                        .as_str()
+                        .and_then(|text| serde_json::from_str(text).ok())
+                        .unwrap_or_default();
+                    if !moved["history"]
+                        .as_str()
+                        .is_some_and(|url| url.ends_with("/host-page?pushed"))
+                    {
+                        return Poll::Fail(format!(
+                            "webNavigation.onHistoryStateUpdated did not hear the page's pushState: {moved}"
+                        ));
+                    }
+                    check
+                        .notes
+                        .push("webNavigation heard the page's pushState".into());
                     let data: Value = seen["data"]
                         .as_str()
                         .and_then(|text| serde_json::from_str(text).ok())
