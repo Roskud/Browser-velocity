@@ -1025,6 +1025,19 @@ impl WebViewDelegate for ViewCore {
         self.sink.send(ViewEvent::Fullscreen { on: is_fullscreen });
     }
 
+    // The tab's sound icon: a page's media playing or not, as its media
+    // session tells (Servo says nothing of how loud).
+    fn notify_media_session_event(&self, _webview: WebView, event: servo::MediaSessionEvent) {
+        if !matches!(self.kind, Kind::Content { .. }) {
+            return;
+        }
+        if let servo::MediaSessionEvent::PlaybackStateChange(state) = event {
+            self.sink.send(ViewEvent::Audio {
+                audible: matches!(state, servo::MediaSessionPlaybackState::Playing),
+            });
+        }
+    }
+
     fn show_notification(&self, _webview: WebView, notification: servo::Notification) {
         // Shown by the browser, under the site's name. Servo has asked the
         // browser for the permission before (`request_permission`).
