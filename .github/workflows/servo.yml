@@ -178,6 +178,10 @@ jobs:
             python3 - "$report" <<'PY'
           import json, sys
           report = json.load(open(sys.argv[1], encoding="utf-8"))
+          if "steps" not in report:
+              # Written by the watchdog when a step hung: as it is.
+              print(json.dumps(report, ensure_ascii=False, indent=1)[:6000])
+              sys.exit(0)
           print(f"passed {report['passed']}, failed {report['failed']}, skipped {report['skipped']}")
           for step in report["steps"]:
               detail = str(step.get("detail", ""))[:300]
