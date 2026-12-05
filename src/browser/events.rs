@@ -698,6 +698,10 @@ impl BrowserWindow {
                 file,
                 cut_short,
             } => self.on_printed(pages, file, cut_short),
+            ViewEvent::Autofill {
+                source_url,
+                message,
+            } => self.on_autofill_message(core, id, &source_url, message),
             ViewEvent::Ipc { .. }
             | ViewEvent::Command(_)
             | ViewEvent::Download(_)

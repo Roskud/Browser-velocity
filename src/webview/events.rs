@@ -242,6 +242,12 @@ pub enum ViewEvent {
     Cursor {
         name: String,
     },
+    /// The form-filling page script of a web page reported something
+    /// (`autofill`: an engine without form filling of its own).
+    Autofill {
+        source_url: String,
+        message: crate::autofill::AutofillMessage,
+    },
     /// The browser's own printing of the page (an engine that cannot print,
     /// Servo: `print`) ended: how many pages were printed, or why none.
     /// `file`: the PDF written instead of printing (no printer dialog on

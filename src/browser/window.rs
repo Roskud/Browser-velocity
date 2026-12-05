@@ -37,6 +37,7 @@ use crate::{
     },
 };
 
+mod autofill;
 pub(crate) mod extension_popup;
 mod held_downloads;
 mod passwords;
@@ -318,6 +319,11 @@ pub struct BrowserWindow {
     /// Sites whose saved accounts the user asked not to be offered in this
     /// window.
     password_fill_declined: std::collections::HashSet<String>,
+    /// Form filling (`autofill`): what a tab's page was offered or may
+    /// have kept, and the sites where the user asked for no offers.
+    autofill_offers: HashMap<TabId, autofill::FillOffer>,
+    autofill_pending: HashMap<TabId, autofill::PendingForm>,
+    autofill_declined: std::collections::HashSet<String>,
     pub nav: HashMap<TabId, NavMeta>,
     chrome_height: ChromeHeight,
     /// Number of the last state snapshot sent to the toolbar.
@@ -522,6 +528,9 @@ impl BrowserWindow {
             fill_offers: HashMap::new(),
             new_password_offers: HashMap::new(),
             password_fill_declined: Default::default(),
+            autofill_offers: HashMap::new(),
+            autofill_pending: HashMap::new(),
+            autofill_declined: Default::default(),
             nav: HashMap::new(),
             // A guess until the toolbar reports: it does with its first
             // state.
@@ -1059,6 +1068,7 @@ impl BrowserWindow {
     pub(super) fn remove_view(&mut self, id: TabId) {
         self.forget_tab_requests(id);
         self.forget_tab_logins(id);
+        self.forget_tab_forms(id);
         if let Some(view) = self.views.remove(&id) {
             self.view_tabs.remove(&view.id);
             view.set_visible(false);
@@ -1096,6 +1106,7 @@ impl BrowserWindow {
         }
         self.blocked_popups.remove(&id);
         self.forget_fill_offer(id);
+        self.autofill_offers.remove(&id);
         if !keep_external {
             self.pending_logins.remove(&id);
         }

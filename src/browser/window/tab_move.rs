@@ -41,6 +41,7 @@ impl BrowserWindow {
         // What its page was asking in this window goes, answered "no".
         self.forget_tab_requests(id);
         self.forget_tab_logins(id);
+        self.forget_tab_forms(id);
         let outcome = self.strip.take(id)?;
         let view = self.views.remove(&id);
         if let Some(view) = &view {
