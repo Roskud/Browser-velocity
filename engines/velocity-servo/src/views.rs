@@ -983,6 +983,18 @@ impl WebViewDelegate for ViewCore {
         self.sink.send(ViewEvent::Fullscreen { on: is_fullscreen });
     }
 
+    fn show_notification(&self, _webview: WebView, notification: servo::Notification) {
+        // Shown by the browser, under the site's name. Servo has asked the
+        // browser for the permission before (`request_permission`).
+        if !matches!(self.kind, Kind::Content { .. }) || self.deny_notifications.get() {
+            return;
+        }
+        self.sink.send(ViewEvent::SiteNotification {
+            title: notification.title,
+            body: notification.body,
+        });
+    }
+
     fn notify_crashed(&self, _webview: WebView, reason: String, _backtrace: Option<String>) {
         tracing::error!(%reason, "a page of Servo's crashed");
         self.sink.send(ViewEvent::ProcessFailed {

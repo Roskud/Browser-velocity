@@ -698,6 +698,14 @@ impl BrowserWindow {
                 file,
                 cut_short,
             } => self.on_printed(pages, file, cut_short),
+            ViewEvent::SiteNotification { title, body } => {
+                let site = self
+                    .strip
+                    .get(id)
+                    .map(|tab| navigation::host_of(&tab.url))
+                    .unwrap_or_default();
+                self.show_site_notification(&site, &title, &body);
+            }
             ViewEvent::Ipc { .. }
             | ViewEvent::Command(_)
             | ViewEvent::Download(_)
@@ -705,6 +713,20 @@ impl BrowserWindow {
             | ViewEvent::Cursor { .. }
             | ViewEvent::FileDialogOpening => {}
         }
+    }
+
+    /// Shows a site's notification in the window's notice, with the site's
+    /// name first: the page cannot pass it off as the browser's own.
+    fn show_site_notification(&self, site: &str, title: &str, body: &str) {
+        let (title, body) = site_notification_text(title, body);
+        if title.is_empty() && body.is_empty() {
+            return;
+        }
+        self.toast(
+            "info",
+            "toast.site_notification",
+            json!({ "site": site, "title": title, "body": body }),
+        );
     }
 
     /// Tells the user how the browser's own printing of a page ended.
@@ -2736,5 +2758,36 @@ mod pointer_tests {
             Some(tao::window::CursorIcon::NeswResize)
         );
         assert_eq!(cursor_icon("something-else"), None);
+    }
+}
+
+/// A site notification's title and text as the notice shows them: one line
+/// each, at most [`SITE_NOTIFICATION_CHARS`] characters.
+fn site_notification_text(title: &str, body: &str) -> (String, String) {
+    fn line(text: &str) -> String {
+        let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if flat.chars().count() <= SITE_NOTIFICATION_CHARS {
+            return flat;
+        }
+        let mut cut: String = flat.chars().take(SITE_NOTIFICATION_CHARS - 1).collect();
+        cut.push('…');
+        cut
+    }
+    (line(title), line(body))
+}
+
+/// The longest title or text of a site's notification shown.
+const SITE_NOTIFICATION_CHARS: usize = 120;
+
+#[cfg(test)]
+mod site_notification_tests {
+    use super::*;
+
+    #[test]
+    fn a_site_notification_is_one_short_line_each() {
+        let (title, body) = site_notification_text("  New\nmessage ", &"x".repeat(500));
+        assert_eq!(title, "New message");
+        assert_eq!(body.chars().count(), SITE_NOTIFICATION_CHARS);
+        assert!(body.ends_with('…'));
     }
 }
