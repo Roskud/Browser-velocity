@@ -38,9 +38,12 @@ use servo::{
 use velocity_browser::extensions::manifest::Manifest;
 use velocity_browser::extensions::runtime::access::Access;
 use velocity_browser::extensions::runtime::calls::{Caller, Extension, Runtime};
+use velocity_browser::extensions::runtime::content_scripts::Injection;
+use velocity_browser::extensions::runtime::host::{ForBrowser, Host, PartIo};
 use velocity_browser::extensions::runtime::messaging::{Endpoint, Place};
 use velocity_browser::extensions::runtime::resources::{Body, Initiator, serve_as};
 use velocity_browser::extensions::runtime::tabs::{TabInfo, WindowsOfCaller};
+use velocity_browser::extensions::store::Wanted;
 
 const ID: &str = "abcdefghijklmnopabcdefghijklmnop";
 /// What a bridge prompt of the extension's parts starts with.
@@ -528,8 +531,300 @@ fn explore(folder: &Path) {
     let _ = std::fs::remove_dir_all(&data);
 }
 
+/// What the host asks of the engine, kept until the check's loop does it
+/// (as the engine's layer does it from its own event loop).
+#[derive(Default)]
+struct Asked {
+    deliver: Vec<(Endpoint, Value)>,
+    start: Vec<(String, String)>,
+    stop: Vec<String>,
+    inject: Vec<(u64, u64, Vec<(String, Injection)>)>,
+}
+
+struct Parts(Rc<RefCell<Asked>>);
+
+impl PartIo for Parts {
+    fn deliver(&self, to: &Endpoint, message: &Value) {
+        self.0
+            .borrow_mut()
+            .deliver
+            .push((to.clone(), message.clone()));
+    }
+    fn start_background(&self, extension: &str, url: &str) {
+        self.0
+            .borrow_mut()
+            .start
+            .push((extension.to_string(), url.to_string()));
+    }
+    fn stop_background(&self, extension: &str) {
+        self.0.borrow_mut().stop.push(extension.to_string());
+    }
+    fn inject(&self, tab: u64, frame: u64, injections: &[(String, Injection)]) {
+        self.0
+            .borrow_mut()
+            .inject
+            .push((tab, frame, injections.to_vec()));
+    }
+}
+
+/// `velocity-servo-extcheck --host`: the same extension, run by the
+/// browser's host of the runtime (`runtime::host`) through an engine layer
+/// as small as the browser's is to be: the host starts the background,
+/// puts the content script into the site's page, carries the messages, and
+/// stops the background when the extension is turned off.
+fn host_check(report: &mut Report) {
+    let root = std::env::temp_dir().join(format!("velocity-exthost-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let files = root.join("files");
+    write_extension(&files);
+    let manifest = Manifest::parse(MANIFEST.as_bytes()).expect("the manifest");
+    let rendering: Rc<dyn RenderingContext> = Rc::new(
+        SoftwareRenderingContext::new(PhysicalSize {
+            width: 640,
+            height: 480,
+        })
+        .expect("a software rendering context"),
+    );
+    rendering
+        .make_current()
+        .expect("the rendering context made current");
+    let mut protocols = servo::protocol_handler::ProtocolRegistry::default();
+    protocols
+        .register(
+            "chrome-extension",
+            ExtensionFiles {
+                manifest: manifest.document().clone(),
+                files: files.clone(),
+            },
+        )
+        .expect("chrome-extension is not a scheme Servo keeps");
+    let servo = ServoBuilder::default()
+        .protocol_registry(protocols)
+        .event_loop_waker(Box::new(Waker(Arc::new(AtomicBool::new(false)))))
+        .build();
+    let messages: Rc<RefCell<Vec<(WebViewId, String)>>> = Rc::default();
+    let manifest_json = MANIFEST.replace('\n', " ");
+    let view = |address: &str| {
+        let scripts = Rc::new(UserContentManager::new(&servo));
+        scripts.add_script(Rc::new(UserScript::new(
+            part_script(&manifest_json, None),
+            None,
+        )));
+        let delegate = Rc::new(Delegate {
+            messages: messages.clone(),
+            ..Delegate::default()
+        });
+        let webview = WebViewBuilder::new(&servo, rendering.clone())
+            .delegate(delegate.clone())
+            .user_content_manager(scripts)
+            .url(url::Url::parse(address).expect("an address"))
+            .build();
+        (webview, delegate)
+    };
+
+    let asked: Rc<RefCell<Asked>> = Rc::default();
+    let mut host = Host::new(Box::new(Parts(asked.clone())), root.join("data"));
+    let mut wanted = Wanted {
+        id: ID.into(),
+        directory: "1.0_0".into(),
+        path: files.clone(),
+        enabled: true,
+        options_page: None,
+        popup_page: None,
+    };
+    let not_loaded = host.sync(std::slice::from_ref(&wanted), &|_| false);
+    // The views of the parts, by who they are to the runtime.
+    let mut views: Vec<(Endpoint, WebView, Rc<Delegate>, String)> = Vec::new();
+    let site = start_site();
+    let page_url = format!("http://127.0.0.1:{site}/page");
+    let content_part = Endpoint {
+        extension: ID.into(),
+        place: Place::ContentScript { tab: 1, frame: 0 },
+    };
+    let mut tab_opened = false;
+    let mut injected: Vec<String> = Vec::new();
+    let mut stopped = Vec::new();
+    let started = Instant::now();
+    let answered = |views: &[(Endpoint, WebView, Rc<Delegate>, String)]| {
+        views
+            .iter()
+            .find(|(part, ..)| *part == content_part)
+            .and_then(|(_, _, events, _)| events.title.borrow().clone())
+            .filter(|title| title.starts_with("answered") || title.starts_with("error"))
+    };
+    let mut settle: Option<Instant> = None;
+    while settle.is_none_or(|since| since.elapsed() < Duration::from_secs(2))
+        && started.elapsed() < Duration::from_secs(60)
+    {
+        if settle.is_none() && answered(&views).is_some() {
+            settle = Some(Instant::now());
+        }
+        servo.spin_event_loop();
+        // What the host asked of the engine.
+        let mut work = std::mem::take(&mut *asked.borrow_mut());
+        for (extension, url) in work.start.drain(..) {
+            let (webview, events) = view(&url);
+            let part = Endpoint {
+                extension,
+                place: Place::Background,
+            };
+            host.part_started(part.clone());
+            views.push((part, webview, events, url));
+        }
+        for (tab, frame, injections) in work.inject.drain(..) {
+            let Some((_, webview, ..)) = views.iter().find(|(part, ..)| {
+                matches!(part.place, Place::ContentScript { tab: t, frame: f } if t == tab && f == frame)
+            }) else {
+                continue;
+            };
+            for (extension, injection) in injections {
+                host.part_started(Endpoint {
+                    extension,
+                    place: Place::ContentScript { tab, frame },
+                });
+                for path in &injection.js {
+                    injected.push(path.clone());
+                    let text = std::fs::read_to_string(files.join(path)).unwrap_or_default();
+                    webview.evaluate_javascript(text, |_| {});
+                }
+            }
+        }
+        for (to, message) in work.deliver.drain(..) {
+            if let Some((_, webview, ..)) = views.iter().find(|(part, ..)| *part == to) {
+                webview
+                    .evaluate_javascript(format!("window.__velocityExtDeliver({message})"), |_| {});
+            }
+        }
+        for extension in work.stop.drain(..) {
+            views.retain(|(part, ..)| {
+                !(part.extension == extension && part.place == Place::Background)
+            });
+            stopped.push(extension);
+        }
+        // The site's tab, once the background is up.
+        let background_ready = views.iter().any(|(part, _, events, _)| {
+            part.place == Place::Background
+                && events
+                    .title
+                    .borrow()
+                    .as_deref()
+                    .is_some_and(|title| title.starts_with("background ready"))
+        });
+        if background_ready && !tab_opened {
+            tab_opened = true;
+            host.set_tabs(vec![TabInfo {
+                id: 1,
+                window_id: 1,
+                url: page_url.clone(),
+                title: "site".into(),
+                active: true,
+                ..TabInfo::default()
+            }]);
+            host.window_focused(Some(1));
+            let (webview, events) = view(&page_url);
+            views.push((content_part.clone(), webview, events, page_url.clone()));
+        }
+        // Its document has loaded: the host is told, and puts in what goes
+        // there.
+        if let Some((_, _, events, _)) = views.iter().find(|(part, ..)| *part == content_part)
+            && events.complete.get()
+            && injected.is_empty()
+            && asked.borrow().inject.is_empty()
+        {
+            events.complete.set(false);
+            host.document_started(1, 0, &page_url);
+        }
+        // Each part's messages, as the part they came through.
+        let pending: Vec<_> = messages.borrow_mut().drain(..).collect();
+        for (from, text) in pending {
+            let Some((part, _, _, url)) =
+                views.iter().find(|(_, webview, ..)| webview.id() == from)
+            else {
+                continue;
+            };
+            let Ok(message) = serde_json::from_str::<Value>(&text) else {
+                continue;
+            };
+            let (part, url) = (part.clone(), url.clone());
+            let out = host.message(&part, &url, &message);
+            for pending in out.requests {
+                host.done(&pending, Err("not in this check".into()));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    report.check(
+        "the_host_runs_the_enabled_extension_s_background",
+        not_loaded.is_empty()
+            && views.iter().any(|(part, _, _, url)| {
+                part.place == Place::Background
+                    && *url == format!("chrome-extension://{ID}/_velocity/background.html")
+            }),
+        format!(
+            "not loaded: {not_loaded:?}; views: {:?}",
+            views
+                .iter()
+                .map(|(part, _, _, url)| (&part.place, url))
+                .collect::<Vec<_>>()
+        ),
+    );
+    let title = answered(&views).unwrap_or_default();
+    report.check(
+        "the_host_puts_in_the_content_script_and_carries_its_message",
+        injected == ["content.js"]
+            && title == r#"answered {"ok":true,"stored":{"hello":1},"tab":1}"#,
+        format!("injected {injected:?}; the site's title {title:?}"),
+    );
+    let stored = std::fs::read_to_string(root.join("data").join(ID).join("storage-local.json"))
+        .unwrap_or_default();
+    report.check(
+        "the_host_keeps_the_extension_s_storage_in_its_folder",
+        serde_json::from_str::<Value>(&stored).is_ok_and(|v| v == json!({"got": {"hello": 1}})),
+        format!("data/<id>/storage-local.json: {stored:?}"),
+    );
+    // Turned off: its background stops, its parts are no longer heard.
+    wanted.enabled = false;
+    host.sync(std::slice::from_ref(&wanted), &|_| false);
+    for extension in std::mem::take(&mut asked.borrow_mut().stop) {
+        views
+            .retain(|(part, ..)| !(part.extension == extension && part.place == Place::Background));
+        stopped.push(extension);
+    }
+    let heard = host.message(
+        &content_part,
+        &page_url,
+        &json!({"type": "call", "id": 99, "method": "runtime.sendMessage", "args": [{"again": 1}]}),
+    );
+    report.check(
+        "a_turned_off_extension_stops_and_is_not_heard",
+        stopped == [ID]
+            && host.running().count() == 0
+            && heard == ForBrowser::default()
+            && asked.borrow().deliver.is_empty(),
+        format!(
+            "stopped: {stopped:?}; running: {:?}; what a message got: {heard:?}",
+            host.running().collect::<Vec<_>>()
+        ),
+    );
+    drop(views);
+    drop(servo);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 fn main() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    if std::env::args().nth(1).as_deref() == Some("--host") {
+        let started = Instant::now();
+        let mut report = Report::default();
+        host_check(&mut report);
+        println!(
+            "== extensions through the host: {} checks, {} failed, {} ms ==",
+            report.count,
+            report.failed,
+            started.elapsed().as_millis()
+        );
+        std::process::exit(if report.failed == 0 { 0 } else { 1 });
+    }
     if let Some(folder) = std::env::args().nth(1) {
         explore(Path::new(&folder));
         return;

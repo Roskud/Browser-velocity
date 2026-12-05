@@ -86,3 +86,12 @@ jobs:
           exe=target/release/velocity-servo-extcheck
           if [ "$RUNNER_OS" = "Windows" ]; then exe="$exe.exe"; fi
           timeout 300 "$exe"
+
+      - name: The same extension, run by the browser's host of the runtime
+        if: always()
+        working-directory: engines/servo-extcheck
+        shell: bash
+        run: |
+          exe=target/release/velocity-servo-extcheck
+          if [ "$RUNNER_OS" = "Windows" ]; then exe="$exe.exe"; fi
+          timeout 300 "$exe" --host
