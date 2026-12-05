@@ -166,6 +166,16 @@ impl EngineState {
             .find(|core| Rc::ptr_eq(&core.layer, layer))
     }
 
+    /// Where the pointer is over the view of `layer`, in the view's logical
+    /// pixels.
+    pub fn pointer_in(&self, surface: &Surface, layer: &Layer) -> Option<(f64, f64)> {
+        let input = self.input.borrow();
+        let window = input.get(&surface.window)?;
+        let (x, y) = local(surface, layer, window.x, window.y);
+        let scale = surface.scale.get();
+        Some((x / scale, y / scale))
+    }
+
     /// Gives the keyboard focus of the window to the view of `layer`.
     pub fn focus_layer(&self, surface: &Surface, layer: &Rc<Layer>) {
         let mut input = self.input.borrow_mut();

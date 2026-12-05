@@ -7,7 +7,8 @@
 //! cannot do yet is answered so - `false`, `None`, an error - as the
 //! interface (`velocity_browser::webview::host`) asks.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::{Rc, Weak};
 
@@ -52,6 +53,9 @@ pub struct ViewCore {
     pub secret: String,
     /// What Servo last said of the view's history.
     history: Cell<(bool, bool)>,
+    /// Page menus waiting for the browser's answer, by request.
+    menus: RefCell<HashMap<u64, servo::ContextMenu>>,
+    next_request: Cell<u64>,
     pub engine: Weak<EngineState>,
 }
 
@@ -71,6 +75,8 @@ impl ViewCore {
             sink,
             secret,
             history: Cell::new((false, false)),
+            menus: RefCell::new(HashMap::new()),
+            next_request: Cell::new(0),
             engine,
         }
     }
@@ -208,6 +214,82 @@ impl ViewCore {
             ),
             (size.width as i32, size.height as i32),
         ))
+    }
+
+    /// A page's context menu: the browser shows its own menu, with Servo's
+    /// entries in it, and answers through `select_context_menu_item`.
+    fn context_menu(&self, webview: WebView, menu: servo::ContextMenu) {
+        if !matches!(self.kind, Kind::Content { .. }) {
+            return menu.dismiss();
+        }
+        let request = self.next_request.get() + 1;
+        self.next_request.set(request);
+        let items: Vec<velocity_browser::webview::events::ContextMenuItem> = menu
+            .items()
+            .iter()
+            .enumerate()
+            .filter_map(|(index, item)| engine_menu_item(index, item))
+            .collect();
+        let info = menu.element_info().clone();
+        let flags = format!("{:?}", info.flags);
+        let (x, y) = self
+            .engine
+            .upgrade()
+            .and_then(|engine| engine.pointer_in(&self.surface, &self.layer))
+            .unwrap_or_else(|| {
+                let at = menu.position();
+                let scale = self.surface.scale.get();
+                (at.min.x as f64 / scale, at.min.y as f64 / scale)
+            });
+        let target = velocity_browser::browser::context_menu::ContextTarget {
+            link_url: info.link_url.map(String::from),
+            link_text: None,
+            source_url: info.image_url.map(String::from),
+            is_image: flags.contains("Image"),
+            selection: None,
+        };
+        self.menus.borrow_mut().insert(request, menu);
+        let sink = self.sink.clone();
+        let send = move |target| {
+            sink.send(ViewEvent::ContextMenu {
+                request,
+                x,
+                y,
+                items,
+                target,
+            })
+        };
+        if flags.contains("Selection") {
+            // What is selected, for the browser's "Search for ..." entry.
+            webview.evaluate_javascript("String(getSelection())", move |result| {
+                let mut target = target;
+                if let Ok(servo::JSValue::String(text)) = result {
+                    target.selection = Some(text).filter(|text| !text.trim().is_empty());
+                }
+                send(target);
+            });
+        } else {
+            send(target);
+        }
+    }
+
+    /// Answers a page menu: the entry of Servo's chosen, or none.
+    fn answer_menu(&self, request: u64, item: Option<i32>) {
+        let Some(menu) = self.menus.borrow_mut().remove(&request) else {
+            return;
+        };
+        let action = item
+            .and_then(|index| menu.items().get(usize::try_from(index).ok()?))
+            .and_then(|item| match item {
+                servo::ContextMenuItem::Item {
+                    action, enabled, ..
+                } if *enabled => Some(*action),
+                _ => None,
+            });
+        match action {
+            Some(action) => menu.select(action),
+            None => menu.dismiss(),
+        }
     }
 
     /// Whether the navigation of the view's top document to `url` may go on.
@@ -399,6 +481,11 @@ impl WebViewDelegate for ViewCore {
                                 .set(shared.rejected_messages.get() + 1);
                         }
                     }
+                }
+            }
+            EmbedderControl::ContextMenu(menu) => {
+                if let Some(webview) = self.webview() {
+                    self.context_menu(webview, menu);
                 }
             }
             // Dialogs, pickers and menus of pages are not shown by this
@@ -771,7 +858,9 @@ impl ContentBackend for ServoContent {
 
     fn resolve_permission(&self, _request: u64, _allow: Option<bool>) {}
 
-    fn select_context_menu_item(&self, _request: u64, _item: Option<i32>) {}
+    fn select_context_menu_item(&self, request: u64, item: Option<i32>) {
+        self.0.answer_menu(request, item);
+    }
 
     fn reparent(&self, _parent: &Parent<'_>) -> bool {
         // A Servo view draws into the window it was made for (its rendering
@@ -796,6 +885,51 @@ impl ContentBackend for ServoContent {
     fn control_download(&self, _key: u64, _action: DownloadAction) -> bool {
         false
     }
+}
+
+/// An entry of Servo's page menu as the browser's menu takes it: its label
+/// is the browser's translation key (Servo's own labels are English only).
+/// Opening a link or an image in another view is the browser's own entry.
+fn engine_menu_item(
+    index: usize,
+    item: &servo::ContextMenuItem,
+) -> Option<velocity_browser::webview::events::ContextMenuItem> {
+    use servo::ContextMenuAction as A;
+    let id = i32::try_from(index).ok()?;
+    let (name, key, enabled) = match item {
+        servo::ContextMenuItem::Separator => ("", "", true),
+        servo::ContextMenuItem::Item {
+            action, enabled, ..
+        } => {
+            let (name, key) = match action {
+                A::GoBack => ("back", "back"),
+                A::GoForward => ("forward", "forward"),
+                A::Reload => ("reload", "reload"),
+                A::CopyLink => ("copyLinkLocation", "copy_link"),
+                A::CopyImageLink => ("copyImageLocation", "copy_image_link"),
+                A::Cut => ("cut", "cut"),
+                A::Copy => ("copy", "copy"),
+                A::Paste => ("paste", "paste"),
+                A::SelectAll => ("selectAll", "select_all"),
+                A::OpenLinkInNewWebView | A::OpenImageInNewView => return None,
+            };
+            (name, key, *enabled)
+        }
+    };
+    let separator = name.is_empty();
+    Some(velocity_browser::webview::events::ContextMenuItem {
+        id,
+        name: name.to_string(),
+        label: if separator {
+            String::new()
+        } else {
+            format!("page_menu.engine.{key}")
+        },
+        kind: if separator { "separator" } else { "command" }.to_string(),
+        enabled,
+        checked: false,
+        shortcut: String::new(),
+    })
 }
 
 /// A cursor of Servo's (`Pointer`, `NeswResize`...) as its CSS keyword
