@@ -904,10 +904,39 @@ impl WebViewDelegate for ViewCore {
     }
 
     fn notify_load_status_changed(&self, webview: WebView, status: LoadStatus) {
-        let Kind::Content { shared } = &self.kind else {
-            return;
-        };
         let url = webview.url().map(String::from).unwrap_or_default();
+        let shared = match &self.kind {
+            Kind::Content { shared } => shared,
+            // An extension's window is measured, then shown, once its page
+            // has loaded - and closed if it could not be.
+            Kind::Popup { .. } => {
+                match status {
+                    LoadStatus::Complete => {
+                        self.sink.send(ViewEvent::LoadFinished { url: url.clone() });
+                        self.sink.send(ViewEvent::NavResult {
+                            url,
+                            success: true,
+                            error_status: 0,
+                            http_status: 0,
+                            superseded: false,
+                            engine_error_page: false,
+                        });
+                    }
+                    LoadStatus::Stopped => self.sink.send(ViewEvent::NavResult {
+                        url,
+                        success: false,
+                        error_status:
+                            velocity_browser::navigation::errors::web_error_status::OPERATION_CANCELED,
+                        http_status: 0,
+                        superseded: false,
+                        engine_error_page: false,
+                    }),
+                    LoadStatus::Started | LoadStatus::HeadParsed => {}
+                }
+                return;
+            }
+            Kind::Ui { .. } => return,
+        };
         match status {
             LoadStatus::Started => {
                 self.failed.set(false);
@@ -943,6 +972,11 @@ impl WebViewDelegate for ViewCore {
             }
             LoadStatus::Complete => {
                 self.ext_navigation(&Step::Completed, &url);
+                // The title once more: one told while the tab was still
+                // being set up must not leave the tab named by its address.
+                if let Some(title) = webview.page_title().filter(|t| !t.is_empty()) {
+                    self.sink.send(ViewEvent::TitleChanged(title));
+                }
                 self.sink.send(ViewEvent::LoadFinished { url: url.clone() });
                 self.sink.send(ViewEvent::NavResult {
                     url,
@@ -1023,6 +1057,19 @@ impl WebViewDelegate for ViewCore {
         }
         self.fullscreen.set(is_fullscreen);
         self.sink.send(ViewEvent::Fullscreen { on: is_fullscreen });
+    }
+
+    // The tab's sound icon: a page's media playing or not, as its media
+    // session tells (Servo says nothing of how loud).
+    fn notify_media_session_event(&self, _webview: WebView, event: servo::MediaSessionEvent) {
+        if !matches!(self.kind, Kind::Content { .. }) {
+            return;
+        }
+        if let servo::MediaSessionEvent::PlaybackStateChange(state) = event {
+            self.sink.send(ViewEvent::Audio {
+                audible: matches!(state, servo::MediaSessionPlaybackState::Playing),
+            });
+        }
     }
 
     fn show_notification(&self, _webview: WebView, notification: servo::Notification) {

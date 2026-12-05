@@ -19,6 +19,7 @@ mod memory;
 mod mute_tests;
 mod neterror;
 mod pdf;
+mod pdf_text;
 mod permissions;
 mod print;
 mod protocols;
