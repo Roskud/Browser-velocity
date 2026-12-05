@@ -10,6 +10,10 @@
 
 pub mod transfer;
 
+/// Links marked `download` on an engine that does not mark them (Servo):
+/// the page's side, over the engine layer's `__velocityDownloadTransport`.
+pub const DOWNLOAD_LINKS_SCRIPT: &str = include_str!("download_links.js");
+
 use std::path::{Path, PathBuf};
 
 use rusqlite::{params, Connection, OptionalExtension};

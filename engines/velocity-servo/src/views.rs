@@ -64,8 +64,9 @@ pub struct ViewCore {
     history: Cell<(bool, bool)>,
     /// A view of a private window.
     pub private: Cell<bool>,
-    /// The secret of the view's WebAuthn transport (`webauthn.rs`).
-    pub webauthn_secret: String,
+    /// The secret of the transports of a tab's top document (WebAuthn,
+    /// links marked `download`): what comes without it is not theirs.
+    pub transport_secret: String,
     /// What its page asked for (camera, location...), until answered.
     permissions: crate::permissions::Pending,
     /// Requests to show notifications are refused without asking (the
@@ -109,7 +110,7 @@ impl ViewCore {
             surface,
             sink,
             secret,
-            webauthn_secret: bridge::new_secret(),
+            transport_secret: bridge::new_secret(),
             history: Cell::new((false, false)),
             failed: Cell::new(false),
             private: Cell::new(false),
@@ -247,7 +248,7 @@ impl ViewCore {
             return;
         };
         let (secret, private, window) = (
-            self.webauthn_secret.clone(),
+            self.transport_secret.clone(),
             self.private.get(),
             self.surface.native,
         );
@@ -878,12 +879,31 @@ impl WebViewDelegate for ViewCore {
             EmbedderControl::SimpleDialog(SimpleDialog::Prompt(prompt))
                 if crate::webauthn::is_webauthn_prompt(prompt.message()) =>
             {
-                let request = crate::webauthn::read(prompt.message(), &self.webauthn_secret);
+                let request = crate::webauthn::read(prompt.message(), &self.transport_secret);
                 // Answered at once: nobody is to see it.
                 prompt.dismiss();
                 if let Some(request) = request {
                     self.webauthn(request);
                 }
+            }
+            EmbedderControl::SimpleDialog(SimpleDialog::Prompt(prompt))
+                if crate::download_links::is_download_prompt(prompt.message()) =>
+            {
+                // Taken before the prompt returns: before the navigation the
+                // link makes.
+                if let (Some(link), Some(webview)) = (
+                    crate::download_links::read(prompt.message(), &self.transport_secret),
+                    self.webview(),
+                ) {
+                    let taken = crate::downloads::expect_link(
+                        webview.id(),
+                        &link.page,
+                        &link.url,
+                        link.name.as_deref(),
+                    );
+                    tracing::debug!(taken, "a link marked download was followed");
+                }
+                prompt.dismiss();
             }
             EmbedderControl::SelectElement(select) => self.select_element(select),
             EmbedderControl::SimpleDialog(dialog) => self.page_dialog(dialog),

@@ -20,6 +20,7 @@ use tao::event::{ElementState, WindowEvent};
 use tao::keyboard::ModifiersState;
 use tao::window::WindowId;
 use url::Url;
+use velocity_browser::webview::events::DownloadEvent;
 use velocity_browser::{
     browser::layout::Rect,
     navigation::internal::{UI_PROTOCOL, UrlFlavor},
@@ -323,14 +324,23 @@ impl EngineState {
         user_content.add_script(Rc::new(UserScript::new(ICONS_SCRIPT.to_string(), None)));
         // A tab's top document: WebAuthn, which Servo has none of, over a
         // transport with the view's own secret.
-        let webauthn_secret = matches!(kind, Kind::Content { .. }).then(bridge::new_secret);
-        if let Some(secret) = &webauthn_secret {
+        let transport_secret = matches!(kind, Kind::Content { .. }).then(bridge::new_secret);
+        if let Some(secret) = &transport_secret {
             user_content.add_script(Rc::new(UserScript::new(
                 crate::webauthn::transport_script(secret),
                 None,
             )));
             user_content.add_script(Rc::new(UserScript::new(
                 velocity_browser::security::webauthn::PAGE_SCRIPT.to_string(),
+                None,
+            )));
+            // Links marked `download`, which Servo does not save.
+            user_content.add_script(Rc::new(UserScript::new(
+                crate::download_links::transport_script(secret),
+                None,
+            )));
+            user_content.add_script(Rc::new(UserScript::new(
+                velocity_browser::downloads::DOWNLOAD_LINKS_SCRIPT.to_string(),
                 None,
             )));
         }
@@ -346,8 +356,8 @@ impl EngineState {
             secret,
             Rc::downgrade(self),
         );
-        if let Some(secret) = webauthn_secret {
-            core.webauthn_secret = secret;
+        if let Some(secret) = transport_secret {
+            core.transport_secret = secret;
         }
         let core = Rc::new(core);
         let picture: Rc<dyn RenderingContext> = layer.picture.clone();
@@ -439,7 +449,23 @@ impl EngineState {
                     .is_some_and(|webview| webview.id() == id)
             });
             match core {
-                Some(core) => core.sink.send(ViewEvent::Download(event)),
+                Some(core) => {
+                    let started = matches!(event, DownloadEvent::Started { .. });
+                    core.sink.send(ViewEvent::Download(event));
+                    // The navigation that became the download got an empty
+                    // answer, and Servo says nothing of its end: it ends here,
+                    // as WebView2 ends one that turned into a download.
+                    if let (true, Kind::Content { shared }) = (started, &core.kind) {
+                        core.sink.send(ViewEvent::NavResult {
+                            url: shared.current_url.borrow().clone(),
+                            success: false,
+                            error_status: velocity_browser::navigation::errors::web_error_status::OPERATION_CANCELED,
+                            http_status: 0,
+                            superseded: false,
+                            engine_error_page: false,
+                        });
+                    }
+                }
                 None => tracing::debug!("a download's view is gone"),
             }
         }

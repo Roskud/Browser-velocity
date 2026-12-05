@@ -243,6 +243,11 @@ fn begin(shared: &Arc<Shared>, start: DownloadStart) -> Option<Box<dyn DownloadS
             .filter(|mime| !mime.is_empty())
             .map(String::as_str),
     );
+    // The folder is made if it is not there (a new profile's, one removed
+    // since), as WebView2's downloads do.
+    if let Err(error) = std::fs::create_dir_all(&target.dir) {
+        tracing::warn!(%error, "the download folder could not be made");
+    }
     let path = reserve_unique_path(&target.dir, &name);
     let cancelled = Arc::new(AtomicBool::new(false));
     let transfer = match Transfer::begin(path.clone()) {
