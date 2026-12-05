@@ -37,6 +37,13 @@ pub struct DownloadStart {
 pub trait DownloadSink: Send {
     /// The next part of the body, decoded. False: stop (the user cancelled).
     fn chunk(&mut self, bytes: &[u8]) -> bool;
+    /// The user paused the download: the body is not read on until this
+    /// says false again, and the server is held back by the connection
+    /// itself (it may give up on it after a while: the download then ends
+    /// with an error, as any whose connection broke).
+    fn paused(&self) -> bool {
+        false
+    }
     /// The body ended: whole, or with what went wrong.
     fn finished(self: Box<Self>, result: Result<(), String>);
 }

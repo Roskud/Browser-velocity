@@ -1827,17 +1827,20 @@ impl ContentBackend for ServoContent {
     }
 
     fn control_download(&self, key: u64, action: DownloadAction) -> bool {
-        // Servo's downloads can be cancelled; not paused yet.
-        if action != DownloadAction::Cancel {
-            return false;
-        }
         let Some(engine) = self.0.engine.upgrade() else {
             return false;
         };
         let downloads = engine.downloads.borrow();
-        downloads
-            .as_ref()
-            .is_some_and(|downloads| downloads.cancel(key))
+        let Some(downloads) = downloads.as_ref() else {
+            return false;
+        };
+        match action {
+            DownloadAction::Cancel => downloads.cancel(key),
+            DownloadAction::Pause => downloads.set_paused(key, true),
+            DownloadAction::Resume => downloads.set_paused(key, false),
+            // There is no engine's own downloads window on Servo.
+            DownloadAction::Review => false,
+        }
     }
 
     fn answer_dialog(&self, request: u64, ok: bool, value: Option<String>) {

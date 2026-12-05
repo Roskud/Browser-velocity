@@ -220,6 +220,10 @@ setTimeout(function () {{ location.href = {}; }}, 150);
 }
 
 const DOWNLOAD_BODY: &[u8] = b"velocity download test payload\n";
+/// A download sent slowly (`/slow-download`): this many parts of 16 KiB,
+/// one every 100 ms; part n is all bytes n.
+const SLOW_PARTS: usize = 40;
+const SLOW_PART: usize = 16 * 1024;
 /// A file of a type that can run programs (it runs nothing: these bytes
 /// are no program).
 const EXE_DOWNLOAD_BODY: &[u8] = b"MZ velocity self-test: not a program\n";
@@ -397,6 +401,25 @@ fn serve(
             path.to_string()
         });
         load = seen.iter().filter(|seen| seen.as_str() == path).count();
+    }
+    if path == "/slow-download" {
+        // A file sent slowly, to pause and resume while it comes.
+        let mut stream = stream;
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"velocity-selftest-slow.bin\"\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+            SLOW_PARTS * SLOW_PART
+        );
+        if stream.write_all(head.as_bytes()).is_err() {
+            return;
+        }
+        for part in 0..SLOW_PARTS {
+            if stream.write_all(&[part as u8; SLOW_PART]).is_err() {
+                return;
+            }
+            let _ = stream.flush();
+            thread::sleep(Duration::from_millis(100));
+        }
+        return;
     }
     if path == "/redirect-internal" {
         // A server that answers with a redirect to one of the browser's own
@@ -719,6 +742,11 @@ pub struct SelfTest {
     /// of its scripts.
     password_phase: u8,
     password_answer: Arc<std::sync::Mutex<Option<String>>>,
+    /// Progress of the pause step: its phase, since when, and the size of
+    /// the file being written then.
+    held_phase: u8,
+    held_since: Option<Instant>,
+    held_size: u64,
     /// The print step's PDF, once written: its pages, or why not.
     printed: Rc<RefCell<Option<Result<usize, String>>>>,
     print_asked: bool,
@@ -1193,6 +1221,11 @@ impl SelfTest {
                     run: step_download,
                 },
                 Step {
+                    name: "download_pauses_and_resumes",
+                    timeout: second(40),
+                    run: step_download_pause,
+                },
+                Step {
                     name: "program_download_ends_or_waits_for_a_decision",
                     timeout: second(40),
                     run: step_program_download,
@@ -1367,6 +1400,9 @@ impl SelfTest {
             translate_answer: Arc::new(std::sync::Mutex::new(None)),
             password_phase: 0,
             password_answer: Arc::new(std::sync::Mutex::new(None)),
+            held_phase: 0,
+            held_since: None,
+            held_size: 0,
             printed: Rc::new(RefCell::new(None)),
             print_asked: false,
             surrogate_tab: None,
@@ -7417,6 +7453,123 @@ fn step_download(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             Poll::Pending
         }
         other => Poll::Fail(format!("download ended as {other:?}: {:?}", row.error)),
+    }
+}
+
+/// A download is paused while it comes: what is written of it stops
+/// growing, and the browser shows it as paused; resumed, it ends whole.
+/// Servo's downloads are the browser's own (WebView2 pauses its own).
+fn step_download_pause(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    use crate::downloads::DownloadState;
+    use crate::webview::host::DownloadAction;
+    if crate::webview::engine::Engine::current() != crate::webview::engine::Engine::Servo {
+        return Poll::Skip("this engine pauses its own downloads".into());
+    }
+    let url = test.server.url("/slow-download");
+    let dir = test.download_dir.clone();
+    let name = "velocity-selftest-slow.bin";
+    let part = dir.join(format!("{name}{}", crate::downloads::transfer::PART_SUFFIX));
+    let Some(id) = test.first_tab else {
+        return Poll::Fail("no tab".into());
+    };
+    let core = &mut app.core;
+    let Some(win) =
+        main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
+    else {
+        return Poll::Fail("no window".into());
+    };
+    if first {
+        test.held_phase = 0;
+        test.held_since = None;
+        win.navigate_input(core, id, &url, false);
+        return Poll::Pending;
+    }
+    let rows = core
+        .db
+        .call(|conn| crate::downloads::list(conn, "velocity-selftest-slow", 5, 0, false))
+        .unwrap_or_default();
+    let Some(row) = rows.first() else {
+        return Poll::Pending;
+    };
+    let size = std::fs::metadata(&part).map_or(0, |meta| meta.len());
+    let total = (SLOW_PARTS * SLOW_PART) as u64;
+    test.progress = Some(format!(
+        "phase {}: {:?}, {} bytes recorded, {size} written",
+        test.held_phase, row.state, row.received_bytes
+    ));
+    let control = |core: &mut super::Core, action| {
+        core.queue(super::state::AppAction::ControlDownload {
+            row: row.id,
+            action,
+        })
+    };
+    match test.held_phase {
+        // Under way: paused.
+        0 if row.state == DownloadState::InProgress && size > 0 => {
+            if size >= total {
+                return Poll::Fail("the download was whole before it could be paused".into());
+            }
+            control(core, DownloadAction::Pause);
+            test.held_phase = 1;
+            Poll::Pending
+        }
+        // Shown as paused; what was under way when it was paused is
+        // written within a moment.
+        1 if row.state == DownloadState::Paused => {
+            test.held_since = Some(Instant::now());
+            test.held_size = size;
+            test.held_phase = 2;
+            Poll::Pending
+        }
+        2 => {
+            let since = test.held_since.map_or(Duration::ZERO, |at| at.elapsed());
+            if since < Duration::from_millis(500) {
+                test.held_size = size;
+                return Poll::Pending;
+            }
+            if size != test.held_size {
+                return Poll::Fail(format!(
+                    "paused, the file still grew from {} to {size} bytes",
+                    test.held_size
+                ));
+            }
+            if since < Duration::from_millis(1500) {
+                return Poll::Pending;
+            }
+            if row.state != DownloadState::Paused || size >= total {
+                return Poll::Fail(format!("paused, it is {:?} with {size} bytes", row.state));
+            }
+            control(core, DownloadAction::Resume);
+            test.held_phase = 3;
+            Poll::Pending
+        }
+        3 => match row.state {
+            DownloadState::Completed => {
+                let bytes = match std::fs::read(&row.path) {
+                    Ok(bytes) => bytes,
+                    Err(err) => return Poll::Fail(format!("{}: {err}", row.path)),
+                };
+                let whole = bytes.len() as u64 == total
+                    && bytes
+                        .chunks(SLOW_PART)
+                        .enumerate()
+                        .all(|(n, part)| part.iter().all(|&byte| byte == n as u8));
+                if whole {
+                    Poll::Pass(format!(
+                        "paused with {} of {total} bytes written, nothing more was written for a second, and once resumed it ended whole",
+                        test.held_size
+                    ))
+                } else {
+                    Poll::Fail(format!(
+                        "resumed, it ended with {} bytes not as sent",
+                        bytes.len()
+                    ))
+                }
+            }
+            DownloadState::InProgress | DownloadState::Paused => Poll::Pending,
+            other => Poll::Fail(format!("resumed, it ended as {other:?}: {:?}", row.error)),
+        },
+        _ => Poll::Pending,
     }
 }
 

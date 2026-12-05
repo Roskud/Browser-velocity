@@ -2427,6 +2427,10 @@ async fn http_network_fetch(
         spawn_task(async move {
             let mut body = std::pin::pin!(response_stream.into_body());
             let result = loop {
+                // Velocity: paused by the user - nothing is read meanwhile.
+                while sink.paused() {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
                 match body.try_next().await {
                     Ok(Some(chunk)) => {
                         if !sink.chunk(&chunk) {
