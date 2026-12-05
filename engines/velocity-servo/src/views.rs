@@ -343,6 +343,20 @@ impl WebViewDelegate for ViewCore {
         tracing::debug!(?level, %url, %message, "console");
     }
 
+    fn notify_cursor_changed(&self, _webview: WebView, cursor: servo::Cursor) {
+        self.sink.send(ViewEvent::Cursor {
+            name: css_cursor(&format!("{cursor:?}")),
+        });
+    }
+
+    fn notify_favicon_changed(&self, webview: WebView) {
+        if !matches!(self.kind, Kind::Content { .. }) {
+            return;
+        }
+        let data_url = webview.favicon().and_then(|image| favicon_data_url(&image));
+        self.sink.send(ViewEvent::Favicon { data_url });
+    }
+
     fn notify_crashed(&self, _webview: WebView, reason: String, _backtrace: Option<String>) {
         tracing::error!(%reason, "a page of Servo's crashed");
         self.sink.send(ViewEvent::ProcessFailed {
@@ -784,6 +798,66 @@ impl ContentBackend for ServoContent {
     }
 }
 
+/// A cursor of Servo's (`Pointer`, `NeswResize`...) as its CSS keyword
+/// (`pointer`, `nesw-resize`).
+fn css_cursor(name: &str) -> String {
+    let mut css = String::with_capacity(name.len() + 4);
+    for (index, character) in name.chars().enumerate() {
+        if character.is_ascii_uppercase() {
+            if index > 0 {
+                css.push('-');
+            }
+            css.push(character.to_ascii_lowercase());
+        } else {
+            css.push(character);
+        }
+    }
+    css
+}
+
+/// A site's icon as Servo decoded it, as a PNG `data:` address (what the
+/// browser keeps for tabs and history).
+fn favicon_data_url(icon: &servo::Image) -> Option<String> {
+    use base64::Engine as _;
+    let pixels = icon.data();
+    let count = (icon.width as usize).checked_mul(icon.height as usize)?;
+    if count == 0 || count > 1024 * 1024 {
+        return None;
+    }
+    let format = format!("{:?}", icon.format);
+    let rgba: Vec<u8> = match format.as_str() {
+        "RGBA8" => pixels.get(..count * 4)?.to_vec(),
+        "BGRA8" => pixels
+            .get(..count * 4)?
+            .chunks_exact(4)
+            .flat_map(|p| [p[2], p[1], p[0], p[3]])
+            .collect(),
+        "RGB8" => pixels
+            .get(..count * 3)?
+            .chunks_exact(3)
+            .flat_map(|p| [p[0], p[1], p[2], 255])
+            .collect(),
+        "K8" => pixels
+            .get(..count)?
+            .iter()
+            .flat_map(|&k| [k, k, k, 255])
+            .collect(),
+        "KA8" => pixels
+            .get(..count * 2)?
+            .chunks_exact(2)
+            .flat_map(|p| [p[0], p[0], p[0], p[1]])
+            .collect(),
+        _ => return None,
+    };
+    let image = image::RgbaImage::from_raw(icon.width, icon.height, rgba)?;
+    let mut png = std::io::Cursor::new(Vec::new());
+    image.write_to(&mut png, image::ImageFormat::Png).ok()?;
+    Some(format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(png.into_inner())
+    ))
+}
+
 /// A view the browser lets go of: its WebView is closed (it holds the
 /// view's core as its delegate, so the two would keep each other alive),
 /// and the window is put together without it.
@@ -809,5 +883,19 @@ impl Drop for ServoPopup {
 impl Drop for ServoContent {
     fn drop(&mut self) {
         close(&self.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::css_cursor;
+
+    #[test]
+    fn servo_cursors_are_css_keywords() {
+        assert_eq!(css_cursor("Pointer"), "pointer");
+        assert_eq!(css_cursor("NeswResize"), "nesw-resize");
+        assert_eq!(css_cursor("ContextMenu"), "context-menu");
+        assert_eq!(css_cursor("EResize"), "e-resize");
+        assert_eq!(css_cursor("None"), "none");
     }
 }

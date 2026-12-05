@@ -225,4 +225,11 @@ pub enum ViewEvent {
     },
     /// A newer WebView2 Runtime is installed and will be used after restart.
     RuntimeUpdated,
+    /// The mouse pointer over the view is to look like this CSS `cursor`
+    /// keyword (`pointer`, `text`, `none`...). Reported by an engine that
+    /// draws into the browser's window itself (Servo); WebView2 sets the
+    /// pointer of its own windows.
+    Cursor {
+        name: String,
+    },
 }
