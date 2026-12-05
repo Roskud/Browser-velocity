@@ -12,6 +12,7 @@ mod downloads;
 mod ext;
 mod extension_scheme;
 mod filter;
+mod geolocation;
 mod input;
 mod memory;
 mod neterror;

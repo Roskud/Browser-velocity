@@ -98,6 +98,8 @@ pub struct EngineState {
     pub(crate) waiting: RefCell<Vec<Box<dyn FnMut() -> bool>>>,
     /// What the extensions' host asked of the engine (`ext.rs`).
     pub(crate) ext_asked: Rc<RefCell<crate::ext::Asked>>,
+    /// Answers pages that ask where the device is.
+    locator: std::cell::OnceCell<Rc<crate::geolocation::Locator>>,
     /// The extensions' backgrounds, by extension.
     pub(crate) backgrounds: RefCell<HashMap<String, Rc<ViewCore>>>,
     /// The route of the default context's views, for views in no context
@@ -144,6 +146,9 @@ impl EngineState {
                 // around the proxy: off, whatever Servo's defaults become.
                 dom_webrtc_enabled: false,
                 dom_webrtc_transceiver_enabled: false,
+                // Where the device is, when a site is allowed to ask
+                // (`geolocation`: the system's location service).
+                dom_geolocation_enabled: true,
                 ..Preferences::default()
             };
             // What sites keep - cookies, storage, caches - lives in the
@@ -472,8 +477,13 @@ impl EngineState {
             self.private_used.set(true);
         }
         let picture: Rc<dyn RenderingContext> = layer.picture.clone();
+        let locator = self
+            .locator
+            .get_or_init(|| crate::geolocation::Locator::new(Rc::downgrade(self)))
+            .clone();
         let mut builder = WebViewBuilder::new(servo, picture)
             .delegate(core.clone())
+            .geolocation_delegate(locator)
             .user_content_manager(user_content)
             .private(private)
             // A context of its own (a proxy's) keeps its cookies and storage
@@ -726,7 +736,7 @@ impl EngineState {
     }
 
     /// Wakes the browser's event loop for Servo's turn, from any thread.
-    pub fn waker(&self) -> impl Fn() + Send + 'static {
+    pub fn waker(&self) -> impl Fn() + Send + 'static + use<> {
         let wake = self.wake.borrow().clone();
         move || {
             if let Some(wake) = &wake {
@@ -1186,6 +1196,7 @@ impl ServoBackend {
             download_events: RefCell::new(None),
             extensions: Default::default(),
             ext_asked: Default::default(),
+            locator: Default::default(),
             backgrounds: RefCell::new(HashMap::new()),
             default_route: RefCell::new(None),
             later,
@@ -1352,6 +1363,9 @@ impl Backend for ServoBackend {
             servo.spin_event_loop();
         }
         self.0.pass_downloads();
+        if let Some(locator) = self.0.locator.get() {
+            locator.pass();
+        }
         self.0.pass_extension_work();
         self.0.pass_printing();
         // What other threads have for views.

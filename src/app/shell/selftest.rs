@@ -777,6 +777,8 @@ pub struct SelfTest {
     /// Progress of `step_site_switch`.
     site_switch: Option<SwitchCheck>,
     extension_host: Option<SwitchCheck>,
+    /// Progress of `step_geolocation`.
+    geolocation: Option<SwitchCheck>,
     /// Where the engine writes its record of its network activity for the
     /// network contexts created during the test (see `webview::net_log`).
     net_log_dir: PathBuf,
@@ -1417,6 +1419,11 @@ impl SelfTest {
                     run: step_site_switch,
                 },
                 Step {
+                    name: "page_asks_where_the_device_is",
+                    timeout: second(40),
+                    run: step_geolocation,
+                },
+                Step {
                     name: "extension_runs_on_the_browsers_runtime",
                     timeout: second(60),
                     run: step_extension_host,
@@ -1468,6 +1475,7 @@ impl SelfTest {
             webauthn: None,
             site_switch: None,
             extension_host: None,
+            geolocation: None,
             net_log_dir,
             names: None,
             webrtc: None,
@@ -4256,6 +4264,127 @@ fn step_extension_host(test: &mut SelfTest, app: &mut App, first: bool) -> Poll 
 
 /// What the host asks the page: what the extension's parts left on it.
 const SWITCH_PROBE: &str = "JSON.stringify(Object.fromEntries([...document.documentElement.attributes].filter((a) => a.name.startsWith('data-switch-')).map((a) => [a.name.slice(12), a.value])))";
+
+/// A page that asks where the device is (`navigator.geolocation`) is told
+/// the truth about the system's location service: a position within the
+/// globe's range, or - where the user turned location off in Windows, or the
+/// system has no service - the error that says so, never a made-up position.
+/// The site is allowed first (the browser's own prompt is not what this
+/// checks). Only the engine that answers for itself (Servo): the others have
+/// their own.
+fn step_geolocation(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    if crate::webview::engine::Engine::current() != crate::webview::engine::Engine::Servo {
+        return Poll::Skip("the engine answers geolocation itself".into());
+    }
+    let Some(tab) = test.first_tab else {
+        return Poll::Fail("no tab".into());
+    };
+    let page = test.server.url("/find-page");
+    let site = crate::navigation::origin_of(&page).unwrap_or_default();
+    if first {
+        app.core.remember_permission(&site, "geolocation", true);
+        let core = &mut app.core;
+        if let Some(win) = app
+            .windows
+            .values_mut()
+            .find(|win| win.strip.get(tab).is_some())
+        {
+            win.activate_tab(core, tab);
+            win.navigate_display(core, tab, &page, true, false);
+        }
+        test.geolocation = Some(SwitchCheck::default());
+        return Poll::Pending;
+    }
+    let Some(check) = test.geolocation.as_mut() else {
+        return Poll::Fail("the step was not started".into());
+    };
+    let view = app.windows.values().find_map(|win| win.view(tab));
+    let loaded = app.windows.values().any(|win| {
+        win.strip
+            .get(tab)
+            .is_some_and(|tab| !tab.loading && tab.url.contains("/find-page"))
+    });
+    let forget = |app: &mut App| app.core.forget_permission(&site, Some("geolocation"));
+    let answer = check.answer.lock().ok().and_then(|mut slot| slot.take());
+    let eval = |check: &mut SwitchCheck, script: &'static str| {
+        if check
+            .asked
+            .is_some_and(|asked| asked.elapsed() < Duration::from_millis(300))
+        {
+            return;
+        }
+        if let Some(view) = &view {
+            let slot = check.answer.clone();
+            view.eval_with_result(
+                script,
+                Box::new(move |answer| {
+                    if let Ok(mut slot) = slot.lock() {
+                        *slot = Some(answer);
+                    }
+                }),
+            );
+            check.asked = Some(Instant::now());
+        }
+    };
+    test.progress = Some(format!(
+        "phase {}, loaded {loaded}, answer {answer:?}",
+        check.phase
+    ));
+    match check.phase {
+        0 => {
+            if loaded {
+                eval(
+                    check,
+                    "navigator.geolocation.getCurrentPosition((p) => { window.__geo = { lat: p.coords.latitude, lon: p.coords.longitude, accuracy: p.coords.accuracy }; }, (e) => { window.__geo = { error: e.code }; }, { timeout: 25000 }); 'asked'",
+                );
+                if answer.is_some() {
+                    check.phase = 1;
+                    check.asked = None;
+                }
+            }
+            Poll::Pending
+        }
+        _ => {
+            let told = answer
+                .as_deref()
+                .and_then(|answer| serde_json::from_str::<Value>(answer).ok())
+                .and_then(|value| value.as_str().map(str::to_string))
+                .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                .filter(|value| !value.is_null());
+            let Some(told) = told else {
+                eval(check, "JSON.stringify(window.__geo || null)");
+                return Poll::Pending;
+            };
+            forget(app);
+            // The position itself is the user's: it is not written down.
+            if let (Some(lat), Some(lon), Some(accuracy)) = (
+                told["lat"].as_f64(),
+                told["lon"].as_f64(),
+                told["accuracy"].as_f64(),
+            ) {
+                return if (-90.0..=90.0).contains(&lat)
+                    && (-180.0..=180.0).contains(&lon)
+                    && accuracy >= 0.0
+                {
+                    Poll::Pass("the page was given the system's position (not logged)".into())
+                } else {
+                    Poll::Fail("the position the page was given is out of range".into())
+                };
+            }
+            match told["error"].as_u64() {
+                Some(1) => Poll::Pass(
+                    "the page was told the permission was denied (location is off in the system)"
+                        .into(),
+                ),
+                Some(2) => Poll::Pass(
+                    "the page was told the position is unavailable (no location service answered)"
+                        .into(),
+                ),
+                other => Poll::Fail(format!("the page was told {other:?} ({told})")),
+            }
+        }
+    }
+}
 
 /// Progress of `step_site_switch`.
 #[derive(Default)]
