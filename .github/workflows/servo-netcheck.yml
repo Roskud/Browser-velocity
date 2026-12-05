@@ -70,7 +70,7 @@ jobs:
         shell: bash
         run: |
           for dll in libEGL.dll libGLESv2.dll; do
-            found=$(find target/release/build -path '*mozangle-*/out/*' -name "$dll" | head -n 1)
+            found=$(find target/release/build -path '*mozangle*/out/*' -name "$dll" | head -n 1)
             test -n "$found" || { echo "$dll was not built"; exit 1; }
             cp "$found" target/release/
           done

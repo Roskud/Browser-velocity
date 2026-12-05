@@ -4,7 +4,7 @@
 `[patch.crates-io]`. Он остаётся под лицензией MPL-2.0 (заголовки файлов
 сохранены); изменения Velocity помечены в коде комментариями «Velocity:».
 
-Изменены два файла кода и `Cargo.toml`:
+Изменены два файла кода, добавлен один и изменён `Cargo.toml`:
 
 1. `connector.rs`, `ProxyConnector::call`: туннель через прокси (`CONNECT`)
    открывается на порт по умолчанию схемы адреса (http и ws — 80, https и
@@ -20,5 +20,18 @@
 3. `Cargo.toml`: rusqlite 0.43 вместо 0.38 — та же SQLite, что у браузера
    (`links = "sqlite3"` не даёт собрать в одной программе две; см.
    engines/patches/SQLITE.md). Код не менялся.
+
+4. `velocity_downloads.rs` (новый) и `http_loader.rs`, `http_network_fetch`:
+   загрузки. В Servo их нет: любой ответ на переход он показывает
+   (вложение — как страницу, архив — «Unknown content type»). Теперь ответ
+   на переход (документ или кадр), который нужно сохранить, а не показать
+   (`Content-Disposition: attachment` или тип, который Servo не показывает:
+   не `text/*`, `image/*`, `audio/*`, `video/*`, XML или JSON; только
+   2xx; без типа — нет, Servo его распознаёт сам), отдаётся обработчику
+   браузера `velocity_downloads::set_handler`. Обработчик решает, брать ли
+   его (`None` — оставить Servo), и получает тело по частям
+   (`DownloadSink`) по тому же соединению: тот же прокси, те же cookies.
+   Cookies и HSTS из ответа сохраняются как обычно. Переход получает пустой
+   204 с `Cache-Control: no-store`, и Servo оставляет текущую страницу.
 
 Проверка: `engines/servo-netcheck`, workflow `.github/workflows/servo-netcheck.yml`.

@@ -7,14 +7,16 @@
 //! with who sent it, sends what [`Effects::send`] holds, and does what
 //! [`Effects::requests`] asks, answering each with [`answer`].
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 
 use serde_json::{json, Value};
 
-use super::access::Access;
+use super::access::{Access, Wanted};
 use super::action::{ActionState, Click};
+use super::content_scripts::{self, ContentScript, Injection};
 use super::messaging::{Delivery, Endpoint, Place, Router, Sender, Sent, NO_RECEIVER};
+use super::scripting::{self, Scripts};
 use super::storage::{self, changes_json, Area, StorageArea};
 use super::tabs::{self, tab_json, Create, TabInfo, Update, WindowsOfCaller};
 use crate::extensions::manifest::Manifest;
@@ -23,25 +25,73 @@ use crate::extensions::manifest::Manifest;
 #[derive(Debug)]
 pub struct Extension {
     pub id: String,
-    /// Where its storage files are.
+    /// Where its files are (as installed).
+    pub files_dir: PathBuf,
+    /// Where the browser keeps what is its: storage, permissions given
+    /// later, registered scripts.
     pub data_dir: PathBuf,
     pub manifest: Manifest,
     pub access: Access,
     pub action: Option<ActionState>,
+    /// Its manifest's content scripts and those it registered.
+    declared: Vec<ContentScript>,
+    pub scripts: Scripts,
     storage: HashMap<Area, StorageArea>,
 }
 
+/// The file of the permissions it was given after install.
+fn granted_file(data_dir: &std::path::Path) -> PathBuf {
+    data_dir.join("granted-permissions.json")
+}
+
 impl Extension {
-    pub fn new(id: String, data_dir: PathBuf, manifest: Manifest, access: Access) -> Extension {
+    /// With what was given and registered in earlier runs of the browser
+    /// (what its manifest no longer names is not given back).
+    pub fn new(
+        id: String,
+        files_dir: PathBuf,
+        data_dir: PathBuf,
+        manifest: Manifest,
+        mut access: Access,
+    ) -> Extension {
         let action = ActionState::of(manifest.document());
+        let granted = std::fs::read(granted_file(&data_dir))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .and_then(|value| Wanted::from_json(&value).ok())
+            .unwrap_or_default();
+        if access.may_request(&granted).is_ok() {
+            access.grant(&granted);
+        }
+        let declared = content_scripts::declared(manifest.document());
+        let scripts = scripting::load(&data_dir);
         Extension {
             id,
+            files_dir,
             data_dir,
             manifest,
             access,
             action,
+            declared,
+            scripts,
             storage: HashMap::new(),
         }
+    }
+
+    fn save_granted(&self) -> std::io::Result<()> {
+        std::fs::create_dir_all(&self.data_dir)?;
+        let path = granted_file(&self.data_dir);
+        let fresh = path.with_extension("json.new");
+        std::fs::write(
+            &fresh,
+            serde_json::to_vec(&self.access.optional_granted().to_json())?,
+        )?;
+        std::fs::rename(&fresh, &path)
+    }
+
+    /// Is this path a file of the extension?
+    fn has_file(&self, path: &str) -> bool {
+        self.files_dir.join(path).is_file()
     }
 
     fn base(&self) -> url::Url {
@@ -79,6 +129,9 @@ pub enum Request {
     },
     /// Open this page of the extension (a path in it) as its options.
     OpenOptionsPage(String),
+    /// Ask the user whether it may have these (checked: its manifest names
+    /// them); the answer comes to [`Runtime::permission_decision`].
+    AskPermissions(Wanted),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -139,6 +192,9 @@ pub struct Runtime {
     router: Router,
     /// A message's call in the router, to the asker's call id.
     asked: BTreeMap<u64, u64>,
+    /// Content scripts whose channel the page's own scripts cannot reach
+    /// (see [`Runtime::part_sealed`]).
+    sealed: BTreeSet<Endpoint>,
 }
 
 impl Runtime {
@@ -151,8 +207,33 @@ impl Runtime {
         self.router.started(endpoint);
     }
 
+    /// The engine's layer vouches that this content script's channel is
+    /// its own: the page's scripts can neither send through it nor hear
+    /// what comes to it.
+    ///
+    /// Without that, a content script runs as the page does. An engine
+    /// with no isolated worlds (Servo) runs content scripts in the page's
+    /// own world, where the page's scripts can call the same bridge and
+    /// say what frame they are. Such a part is trusted as the page: it may
+    /// send its extension messages (which the extension must check, as any
+    /// web content), but it has none of the extension's storage, nor its
+    /// changes. Only an engine's layer can know the channel is sealed; a
+    /// message never can say so of itself.
+    pub fn part_sealed(&mut self, endpoint: &Endpoint) {
+        if self.router.is_running(endpoint) {
+            self.sealed.insert(endpoint.clone());
+        }
+    }
+
+    /// Is this part one of the extension's own, or a content script on a
+    /// sealed channel: trusted with the extension's data?
+    fn trusted(&self, endpoint: &Endpoint) -> bool {
+        !matches!(endpoint.place, Place::ContentScript { .. }) || self.sealed.contains(endpoint)
+    }
+
     /// A part stopped: its ports close at their other ends.
     pub fn part_stopped(&mut self, endpoint: &Endpoint) -> Effects {
+        self.sealed.remove(endpoint);
         let mut effects = Effects::default();
         for (port, other) in self.router.stopped(endpoint) {
             effects.to(&other, json!({"type": "port.closed", "port": port.id}));
@@ -176,6 +257,8 @@ impl Runtime {
     pub fn tab_closed(&mut self, tab: u64) -> Effects {
         self.tab_navigated(tab);
         let mut effects = Effects::default();
+        self.sealed
+            .retain(|part| !matches!(part.place, Place::ContentScript { tab: t, .. } if t == tab));
         for (port, other) in self.router.tab_closed(tab) {
             effects.to(&other, json!({"type": "port.closed", "port": port.id}));
         }
@@ -210,6 +293,85 @@ impl Runtime {
             }
         }
         (click, effects)
+    }
+
+    /// The user answered a [`Request::AskPermissions`].
+    pub fn permission_decision(&mut self, pending: &Pending, allowed: bool) -> Effects {
+        let mut effects = Effects::default();
+        let Request::AskPermissions(wanted) = &pending.request else {
+            return effects;
+        };
+        let extension = pending.to.extension.clone();
+        let Some(ext) = self.extensions.get_mut(&extension) else {
+            return effects;
+        };
+        if !allowed {
+            effects.to(&pending.to, answer(pending.id, Ok(Some(json!(false)))));
+            return effects;
+        }
+        let added = ext.access.grant(wanted);
+        if let Err(error) = ext.save_granted() {
+            // Not kept: it does not have it either, then.
+            ext.access.remove(&added).ok();
+            effects.to(
+                &pending.to,
+                answer(
+                    pending.id,
+                    Err(format!("The permission could not be saved: {error}")),
+                ),
+            );
+            return effects;
+        }
+        effects.to(&pending.to, answer(pending.id, Ok(Some(json!(true)))));
+        self.tell_all(&extension, "permissions.onAdded", &added, &mut effects);
+        effects
+    }
+
+    fn tell_all(&self, extension: &str, name: &str, what: &Wanted, effects: &mut Effects) {
+        if what.is_empty() {
+            return;
+        }
+        let event = json!({"type": "event", "name": name, "args": [what.to_json()]});
+        for part in self.router.running_of(extension) {
+            if !matches!(part.place, Place::ContentScript { .. }) {
+                effects.to(&part, event.clone());
+            }
+        }
+    }
+
+    /// What goes into a frame of tab `tab` showing `address` (`top`: the
+    /// tab's top frame; `private`: a private window's tab), extension by
+    /// extension: declared and registered content scripts, on the pages
+    /// each may access.
+    pub fn injections(
+        &self,
+        tab: u64,
+        address: &str,
+        top: bool,
+        private: bool,
+    ) -> Vec<(String, Injection)> {
+        let Ok(parsed) = url::Url::parse(address) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for ext in self.extensions.values() {
+            if private && !ext.access.private_allowed {
+                continue;
+            }
+            if !ext.access.may_access(address, Some(tab)) {
+                continue;
+            }
+            let all: Vec<ContentScript> = ext
+                .declared
+                .iter()
+                .chain(ext.scripts.scripts())
+                .cloned()
+                .collect();
+            for injection in content_scripts::for_frame(&all, &parsed, top) {
+                out.push((ext.id.clone(), injection));
+            }
+        }
+        out
     }
 
     /// A bridge message from a part. `tabs`: the browser's tabs as they are.
@@ -331,10 +493,11 @@ impl Runtime {
         let (namespace, name) = method.rsplit_once('.').unwrap_or(("", method));
 
         // Content scripts have runtime messaging and storage, as in Chrome;
-        // the rest is for the extension's own pages.
+        // the rest is for the extension's own pages. Storage only on a
+        // sealed channel (`part_sealed`): otherwise the page could reach it.
         if from_content
             && !matches!(method, "runtime.sendMessage" | "runtime.connect")
-            && !namespace.starts_with("storage.")
+            && !(namespace.starts_with("storage.") && self.trusted(&caller.endpoint))
         {
             return fail(format!("{method} is not available in content scripts"));
         }
@@ -499,6 +662,65 @@ impl Runtime {
                 }
                 self.request(caller, id, Request::RemoveTabs(wanted), effects)
             }
+            "permissions.getAll" => ok(self.extensions[extension].access.all().to_json()),
+            "permissions.contains" | "permissions.request" | "permissions.remove" => {
+                let wanted = match Wanted::from_json(arg(0)) {
+                    Ok(wanted) => wanted,
+                    Err(error) => return fail(error),
+                };
+                let ext = self
+                    .extensions
+                    .get_mut(extension)
+                    .expect("checked in from_part");
+                match name {
+                    "contains" => ok(json!(ext.access.contains(&wanted))),
+                    "request" => match ext.access.may_request(&wanted) {
+                        Ok(true) => ok(json!(true)),
+                        Ok(false) => {
+                            self.request(caller, id, Request::AskPermissions(wanted), effects)
+                        }
+                        Err(error) => fail(error),
+                    },
+                    _ => match ext.access.remove(&wanted) {
+                        Ok(removed) => {
+                            if let Err(error) = ext.save_granted() {
+                                ext.access.grant(&removed);
+                                return fail(format!("The change could not be saved: {error}"));
+                            }
+                            let extension = extension.clone();
+                            self.tell_all(&extension, "permissions.onRemoved", &removed, effects);
+                            ok(json!(!removed.is_empty()))
+                        }
+                        Err(error) => fail(error),
+                    },
+                }
+            }
+            _ if namespace == "scripting" => {
+                let ext = self
+                    .extensions
+                    .get_mut(extension)
+                    .expect("checked in from_part");
+                if !ext.access.has("scripting") {
+                    return fail("The \"scripting\" permission is required.");
+                }
+                let exists = |path: &str| ext.has_file(path);
+                let mut scripts = ext.scripts.clone();
+                let result = match name {
+                    "getRegisteredContentScripts" => return ok(scripts.get(arg(0))),
+                    "registerContentScripts" => scripts.register(arg(0), &exists),
+                    "updateContentScripts" => scripts.update(arg(0), &exists),
+                    "unregisterContentScripts" => scripts.unregister(arg(0)),
+                    _ => return fail(format!("{method} is not supported in Velocity yet")),
+                };
+                if let Err(error) = result {
+                    return fail(error);
+                }
+                if let Err(error) = scripting::save(&ext.data_dir, &scripts) {
+                    return fail(format!("The change could not be saved: {error}"));
+                }
+                ext.scripts = scripts;
+                Outcome::Now(Ok(None))
+            }
             _ if namespace == "action" => {
                 let ext = self
                     .extensions
@@ -635,7 +857,8 @@ impl Runtime {
                 "args": [changes_json(&changes), area.name()],
             });
             for part in self.router.running_of(&extension) {
-                if area == Area::Session && matches!(part.place, Place::ContentScript { .. }) {
+                let content = matches!(part.place, Place::ContentScript { .. });
+                if content && (area == Area::Session || !self.trusted(&part)) {
                     continue;
                 }
                 effects.to(&part, event.clone());
@@ -657,6 +880,7 @@ mod tests {
         let mut runtime = Runtime::default();
         runtime.add(Extension::new(
             ID.into(),
+            dir.join("files"),
             dir.to_path_buf(),
             manifest,
             access,
@@ -724,6 +948,26 @@ mod tests {
             "https://www.youtube.com/",
         );
 
+        // A content script whose channel the page can reach is the page:
+        // no storage, and no news of its changes.
+        let effects = runtime.from_part(&from, &call(9, "storage.local.get", json!([null])), &[]);
+        assert_eq!(effects.send[0].1["type"], "error");
+        let background_caller =
+            caller(Place::Background, &format!("chrome-extension://{ID}/bg.js"));
+        let effects = runtime.from_part(
+            &background_caller,
+            &call(10, "storage.local.set", json!([{"secret": 1}])),
+            &[],
+        );
+        assert!(effects.send.iter().all(|(to, _)| *to != content));
+        runtime.from_part(
+            &background_caller,
+            &call(11, "storage.local.remove", json!(["secret"])),
+            &[],
+        );
+        // A message never makes itself sealed: only the engine's layer does.
+        runtime.part_sealed(&content);
+
         let effects = runtime.from_part(
             &from,
             &call(1, "storage.local.set", json!([{"on": true}])),
@@ -740,6 +984,8 @@ mod tests {
 
         // Read back by a fresh runtime from the file.
         let mut again = super::tests::runtime(SKIP, &dir);
+        again.part_started(content.clone());
+        again.part_sealed(&content);
         let effects = again.from_part(&from, &call(2, "storage.local.get", json!(["on"])), &[]);
         assert_eq!(
             effects.send,
@@ -1034,5 +1280,177 @@ mod tests {
                 .badge_text,
             "1"
         );
+    }
+
+    /// Shaped as Signal Skip 3.0.3's manifest: YouTube is switched on by the
+    /// user, which asks for the site and `scripting`, then registers the
+    /// content script for it.
+    const OPT_IN: &str = r#"{"manifest_version":3,"name":"Opt in","version":"3.0.3",
+        "permissions":["storage","activeTab"],"optional_permissions":["scripting"],
+        "optional_host_permissions":["*://www.youtube.com/*","*://*.rutube.ru/*"],
+        "background":{"service_worker":"background.js"},
+        "action":{"default_popup":"popup.html"},
+        "content_scripts":[{"matches":["*://*.vk.com/*","*://*.vkvideo.ru/*"],
+            "js":["content-scripts/content.js"]}]}"#;
+
+    #[test]
+    fn a_site_switched_on_by_the_user_gets_its_content_script() {
+        let dir = temp("optin");
+        std::fs::create_dir_all(dir.join("files/content-scripts")).unwrap();
+        std::fs::write(dir.join("files/content-scripts/content.js"), b"// c").unwrap();
+        let mut runtime = runtime(OPT_IN, &dir);
+        let background = caller(
+            Place::Background,
+            &format!("chrome-extension://{ID}/background.js"),
+        );
+        let popup = caller(
+            Place::Page(2),
+            &format!("chrome-extension://{ID}/popup.html"),
+        );
+        runtime.part_started(background.endpoint.clone());
+        runtime.part_started(popup.endpoint.clone());
+        let watch = "https://www.youtube.com/watch?v=1";
+        assert!(runtime.injections(1, watch, true, false).is_empty());
+        assert_eq!(
+            runtime
+                .injections(1, "https://vk.com/video", true, false)
+                .len(),
+            1
+        );
+
+        let youtube = json!({"permissions": ["scripting"], "origins": ["*://www.youtube.com/*"]});
+        // Before the user says yes there is no scripting.
+        let effects = runtime.from_part(
+            &background,
+            &call(1, "scripting.getRegisteredContentScripts", json!([])),
+            &[],
+        );
+        assert_eq!(effects.send[0].1["type"], "error");
+
+        let effects = runtime.from_part(
+            &popup,
+            &call(2, "permissions.request", json!([youtube])),
+            &[],
+        );
+        assert!(effects.send.is_empty());
+        let pending = effects.requests[0].clone();
+        assert_eq!(
+            pending.request,
+            Request::AskPermissions(Wanted::from_json(&youtube).unwrap())
+        );
+        let effects = runtime.permission_decision(&pending, true);
+        assert!(effects.send.contains(&(
+            popup.endpoint.clone(),
+            json!({"type": "result", "id": 2, "value": true})
+        )));
+        assert!(effects
+            .send
+            .iter()
+            .any(|(to, message)| *to == background.endpoint
+                && message["name"] == "permissions.onAdded"
+                && message["args"][0]["origins"] == json!(["*://www.youtube.com/*"])));
+
+        // The background syncs: it has it now, and registers the script.
+        let effects = runtime.from_part(
+            &background,
+            &call(3, "permissions.contains", json!([youtube])),
+            &[],
+        );
+        assert_eq!(effects.send[0].1["value"], true);
+        let register = json!([[{"id": "opt-in-youtube", "matches": ["*://www.youtube.com/*"],
+            "js": ["content-scripts/content.js"], "runAt": "document_idle"}]]);
+        let effects = runtime.from_part(
+            &background,
+            &call(4, "scripting.registerContentScripts", register.clone()),
+            &[],
+        );
+        assert_eq!(effects.send[0].1, json!({"type": "result", "id": 4}));
+        let injected = runtime.injections(1, watch, true, false);
+        assert_eq!(injected.len(), 1);
+        assert_eq!(injected[0].1.js, ["content-scripts/content.js"]);
+        assert_eq!(injected[0].1.run_at, content_scripts::RunAt::DocumentIdle);
+        assert!(
+            runtime.injections(1, watch, true, true).is_empty(),
+            "not in private windows"
+        );
+        assert!(
+            runtime.injections(1, watch, false, false).is_empty(),
+            "not in frames"
+        );
+
+        // The browser starts again: both are still there.
+        let mut again = super::tests::runtime(OPT_IN, &dir);
+        assert_eq!(again.injections(1, watch, true, false).len(), 1);
+        again.part_started(background.endpoint.clone());
+        let effects = again.from_part(
+            &background,
+            &call(5, "scripting.getRegisteredContentScripts", json!([])),
+            &[],
+        );
+        assert_eq!(effects.send[0].1["value"][0]["id"], "opt-in-youtube");
+
+        // Switched off: the site goes, and with it the script's reach.
+        let effects = again.from_part(
+            &popup,
+            &call(6, "permissions.remove", json!([youtube])),
+            &[],
+        );
+        assert!(effects.send.contains(&(
+            popup.endpoint.clone(),
+            json!({"type": "result", "id": 6, "value": true})
+        )));
+        assert!(effects
+            .send
+            .iter()
+            .any(|(_, message)| message["name"] == "permissions.onRemoved"));
+        assert!(again.injections(1, watch, true, false).is_empty());
+
+        // A no is a false, and a file it does not have is refused.
+        let effects = again.from_part(
+            &popup,
+            &call(7, "permissions.request", json!([youtube])),
+            &[],
+        );
+        let effects = again.permission_decision(&effects.requests[0], false);
+        assert_eq!(
+            effects.send,
+            vec![(
+                popup.endpoint.clone(),
+                json!({"type": "result", "id": 7, "value": false})
+            )]
+        );
+        let effects = again.from_part(
+            &popup,
+            &call(
+                8,
+                "permissions.request",
+                json!([{"origins": ["*://example.com/*"]}]),
+            ),
+            &[],
+        );
+        assert_eq!(effects.send[0].1["type"], "error");
+        let pending = again
+            .from_part(
+                &popup,
+                &call(9, "permissions.request", json!([youtube])),
+                &[],
+            )
+            .requests[0]
+            .clone();
+        again.permission_decision(&pending, true);
+        let effects = again.from_part(
+            &background,
+            &call(
+                10,
+                "scripting.registerContentScripts",
+                json!([[{"id": "x", "matches": ["*://www.youtube.com/*"], "js": ["missing.js"]}]]),
+            ),
+            &[],
+        );
+        assert_eq!(
+            effects.send[0].1["message"],
+            "Could not load file: 'missing.js'."
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

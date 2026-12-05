@@ -51,6 +51,28 @@ Servo без экрана, с подставным прокси; рядом — 
 
 Результаты CI — в логе workflow «Servo network».
 
+## Загрузки
+
+В Servo 0.8 загрузок нет: встраивающий код не узнаёт о них, а ответ на
+переход Servo показывает всегда (вложение — как страницу, zip или exe —
+«Unknown content type»). Сделано в патче servo-net (см.
+`engines/patches/servo-net/VELOCITY-CHANGES.md`, п. 4): такой ответ идёт
+обработчику браузера `net::velocity_downloads::set_handler`, по тому же
+соединению через прокси; переход получает 204, страница остаётся.
+
+Проверка: `a_file_goes_to_the_browser_s_downloads` в `servo-netcheck`
+(online). Страница переходит на вложение через прокси; файл (300 000 байт)
+должен прийти обработчику целиком и без искажений, а страница — остаться
+прежней.
+
+Чего ещё нет:
+- `<a download>` и ссылки на `blob:`/`data:` с `download` — Servo их не
+  отмечает; нужен скрипт в странице (мост агента A), который перехватывает
+  такие клики и просит браузер скачать адрес;
+- запись на диск, имя файла (`filename*=` из `Content-Disposition`),
+  продолжение после обрыва (`Range`) и окно загрузок — сторона браузера, к
+  `held_downloads`/`ViewEvent` Servo-бэкенда агента A.
+
 ## Приватность: что подключается к src/privacy (по исходникам Servo 0.8.0)
 
 - **Блокировка рекламы и трекеров.** Делегат `load_web_resource` получает каждый
@@ -64,6 +86,17 @@ Servo без экрана, с подставным прокси; рядом — 
   (`src/privacy/surrogate.rs`) отдаются через `intercept` с телом заглушки.
   `destination` (script, image, document…) позволит точнее разбирать правила,
   если фильтр начнёт различать типы.
+- **Сделано: одно решение для любого движка** — `privacy::verdict::verdict(filter,
+  url, page_url, purpose)` → `Allow` / `Block` / `StandIn(скрипт)`. Логика та
+  же, что в WebView2: только http(s), страница вкладки не блокируется, свой
+  сайт не блокируется, отключение для сайта и целиком, заглушка — только для
+  скрипта. В Servo: `is_for_main_frame` → `Purpose::Page`, `destination` =
+  script → `Purpose::Script`, остальное → `Purpose::Other`. `page_url` —
+  адрес вкладки, а до первого показа — загружаемый. `Block` →
+  `intercept` с ошибкой, `StandIn` → `intercept` с телом и
+  `Content-Type: text/javascript; charset=utf-8`, `Cache-Control: no-store`.
+  Затем `ViewEvent::Blocked { url }`, как сейчас. Обёртку `decide` для
+  `engines/velocity-servo/src/filter.rs` напишу, когда там будет каркас.
 - **Cookies и данные сайтов.** `SiteDataManager`: список сайтов с данными по
   типу хранилища (`site_data`), очистка по сайтам (`clear_site_data`), всех
   cookies и cookies сессии (`clear_cookies`, `clear_session_cookies`),

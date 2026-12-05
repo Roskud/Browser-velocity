@@ -133,6 +133,48 @@ impl MatchPattern {
     }
 }
 
+impl MatchPattern {
+    /// Is every address `other` matches one this pattern matches too? How
+    /// a granted permission is found to cover one an extension asks for.
+    pub fn covers(&self, other: &MatchPattern) -> bool {
+        let (
+            PatternKind::Url {
+                scheme,
+                host,
+                port,
+                path,
+            },
+            PatternKind::Url {
+                scheme: their_scheme,
+                host: their_host,
+                port: their_port,
+                path: their_path,
+            },
+        ) = (&self.kind, &other.kind)
+        else {
+            return self.kind == PatternKind::AllUrls;
+        };
+        let scheme_ok = match (scheme, their_scheme) {
+            (None, None) => true,
+            (None, Some(theirs)) => theirs == "http" || theirs == "https",
+            (Some(mine), Some(theirs)) => mine == theirs,
+            (Some(_), None) => false,
+        };
+        let under = |name: &str, root: &str| name == root || name.ends_with(&format!(".{root}"));
+        let host_ok = match (host, their_host) {
+            (HostPattern::Any, theirs) => *theirs != HostPattern::None,
+            (HostPattern::Under(root), HostPattern::Under(name) | HostPattern::Exactly(name)) => {
+                under(name, root)
+            }
+            (HostPattern::Exactly(mine), HostPattern::Exactly(theirs)) => mine == theirs,
+            (HostPattern::None, HostPattern::None) => true,
+            _ => false,
+        };
+        let port_ok = port.is_none() || port == their_port;
+        scheme_ok && host_ok && port_ok && glob(path, their_path)
+    }
+}
+
 /// `host[:port]`: None if the port is not a number. An IPv6 address is in
 /// brackets.
 fn split_port(authority: &str) -> Option<(&str, Option<u16>)> {
@@ -279,5 +321,22 @@ mod tests {
             &["nonsense".into()],
             &url("https://example.com/")
         ));
+    }
+
+    #[test]
+    fn a_pattern_covers_the_narrower_ones() {
+        let p = |text: &str| MatchPattern::parse(text).unwrap();
+        assert!(p("<all_urls>").covers(&p("*://www.youtube.com/*")));
+        assert!(p("<all_urls>").covers(&p("<all_urls>")));
+        assert!(!p("*://*/*").covers(&p("<all_urls>")));
+        assert!(p("*://*/*").covers(&p("https://example.com/a")));
+        assert!(p("*://www.youtube.com/*").covers(&p("*://www.youtube.com/*")));
+        assert!(p("*://*.rutube.ru/*").covers(&p("https://rutube.ru/video/*")));
+        assert!(p("*://*.rutube.ru/*").covers(&p("*://*.m.rutube.ru/*")));
+        assert!(!p("*://*.rutube.ru/*").covers(&p("*://*.ru/*")));
+        assert!(!p("https://www.youtube.com/*").covers(&p("*://www.youtube.com/*")));
+        assert!(!p("*://www.youtube.com/watch*").covers(&p("*://www.youtube.com/*")));
+        assert!(!p("*://*/*").covers(&p("file:///*")));
+        assert!(!p("*://example.com:8080/*").covers(&p("*://example.com/*")));
     }
 }

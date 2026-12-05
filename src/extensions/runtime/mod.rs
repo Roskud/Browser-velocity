@@ -15,5 +15,7 @@ pub mod content_scripts;
 pub mod i18n;
 pub mod messaging;
 pub mod patterns;
+pub mod resources;
+pub mod scripting;
 pub mod storage;
 pub mod tabs;

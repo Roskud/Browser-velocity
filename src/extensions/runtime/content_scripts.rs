@@ -45,7 +45,7 @@ pub struct Injection {
     pub main_world: bool,
 }
 
-fn strings(value: Option<&Value>) -> Vec<String> {
+pub(super) fn strings(value: Option<&Value>) -> Vec<String> {
     value
         .and_then(Value::as_array)
         .map(|list| {
@@ -59,7 +59,7 @@ fn strings(value: Option<&Value>) -> Vec<String> {
 }
 
 /// A path inside the extension: relative, without `..`; None otherwise.
-fn inner_path(path: &str) -> Option<String> {
+pub(super) fn inner_path(path: &str) -> Option<String> {
     let path = path.trim_start_matches('/').replace('\\', "/");
     if path.is_empty() || path.contains(':') || path.split('/').any(|part| part == "..") {
         return None;
