@@ -698,7 +698,10 @@ fn transformed(transform: &Value, url: &url::Url) -> Option<String> {
 /// its dynamic and session rules.
 #[derive(Debug, Clone, Default)]
 pub struct ExtensionRules {
-    pub static_sets: BTreeMap<String, (bool, RuleSet)>,
+    /// Shared, not copied: a set can hold tens of thousands of rules, and
+    /// the rules are copied before every change, to be put back if it is
+    /// not kept.
+    pub static_sets: BTreeMap<String, (bool, std::sync::Arc<RuleSet>)>,
     pub dynamic: RuleSet,
     pub session: RuleSet,
 }
@@ -743,7 +746,9 @@ impl ExtensionRules {
                 .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
                 .map(|list| RuleSet::read(&list))
                 .unwrap_or_default();
-            rules.static_sets.insert(id.to_string(), (on, set));
+            rules
+                .static_sets
+                .insert(id.to_string(), (on, std::sync::Arc::new(set)));
         }
         rules
     }
@@ -753,7 +758,7 @@ impl ExtensionRules {
         self.static_sets
             .values()
             .filter(|(on, _)| *on)
-            .map(|(_, set)| set)
+            .map(|(_, set)| &**set)
             .chain([&self.dynamic, &self.session])
     }
 
