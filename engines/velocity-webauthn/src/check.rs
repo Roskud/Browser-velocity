@@ -28,8 +28,25 @@ fn main() {
         let origin = url_of("https://velocity-check.example/");
         match registration(&options, &origin, &|name| name == "example") {
             Ok(request) => {
-                let answer = velocity_webauthn::make_credential(&request, Default::default());
-                println!("a ceremony with nobody there: {answer:?}");
+                // The browser keeps to the timeout itself (15 s here): the
+                // ceremony is to end by then, answered or cancelled.
+                let started = std::time::Instant::now();
+                let (sender, receiver) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let _ = sender.send(velocity_webauthn::make_credential(
+                        &request,
+                        Default::default(),
+                    ));
+                });
+                match receiver.recv_timeout(std::time::Duration::from_secs(60)) {
+                    Ok(answer) => println!(
+                        "a ceremony with nobody there ended after {} s: {answer:?}",
+                        started.elapsed().as_secs()
+                    ),
+                    Err(_) => println!(
+                        "a ceremony with nobody there did not end in 60 s, though cancelled at its timeout"
+                    ),
+                }
             }
             Err(refusal) => println!("the request itself was refused: {refusal:?}"),
         }
