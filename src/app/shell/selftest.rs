@@ -4538,9 +4538,12 @@ fn step_extension_host(test: &mut SelfTest, app: &mut App, first: bool) -> Poll 
             let Some(report) = report else {
                 return Poll::Pending;
             };
-            let running = report
-                .ok()
-                .is_some_and(|report| report.present.iter().any(|(present, _)| *present == id));
+            let running = report.ok().is_some_and(|report| {
+                report
+                    .present
+                    .iter()
+                    .any(|(present, running)| *present == id && *running)
+            });
             if running {
                 return Poll::Fail("the extension still runs once turned off".into());
             }
