@@ -354,6 +354,14 @@ impl EngineState {
                     .core_of(previous)
                     .is_some_and(|core| matches!(core.kind, Kind::Ui { popup: true, .. }))
         });
+        // An extension's window is told when it gets the focus and loses it,
+        // as WebView2 tells it: a loss of it closes the window.
+        let extension_window = |layer: &Rc<Layer>| {
+            self.core_of(layer)
+                .filter(|core| matches!(core.kind, Kind::Popup { .. }))
+        };
+        let lost = previous.as_ref().and_then(extension_window);
+        let got = extension_window(layer);
         if !popup && !hidden_popup {
             if let Some(webview) = previous.and_then(|previous| previous.webview.borrow().clone()) {
                 webview.set_focused(false);
@@ -363,6 +371,13 @@ impl EngineState {
             webview.set_focused(true);
         }
         window.focused = Some(Rc::downgrade(layer));
+        drop(input);
+        if let Some(core) = lost {
+            core.sink.send(ViewEvent::FocusLost);
+        }
+        if let Some(core) = got {
+            core.sink.send(ViewEvent::Focused { by_browser: false });
+        }
     }
 
     /// Makes a view: its picture in the window of `parent`, its bridge,
@@ -495,6 +510,8 @@ impl EngineState {
             .hidpi_scale_factor(Scale::new(surface.scale.get() as f32));
         if let Some(url) = first_url {
             builder = builder.url(url);
+        } else {
+            core.first_blank.set(true);
         }
         let webview = builder.build();
         // Its way to the network, before its first request is sent (one

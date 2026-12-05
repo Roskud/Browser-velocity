@@ -231,7 +231,11 @@ jobs:
             # exception (an NTSTATUS such as 0xC0000005) as 127.
             EXE="$(cygpath -w "$exe")" DATA="$(cygpath -w "$data")" REPORT="$(cygpath -w "$report")" \
               pwsh -NoProfile -Command '
-                $p = Start-Process -FilePath $env:EXE -PassThru -ArgumentList @(
+                # Servo's own warnings and errors, to a file of their own:
+                # a stall of the engine may be told there and nowhere else.
+                $env:VELOCITY_SERVO_LOG = "1"
+                $env:RUST_LOG = "warn"
+                $p = Start-Process -FilePath $env:EXE -PassThru -RedirectStandardError "$env:DATA-engine.txt" -ArgumentList @(
                   "--user-data-dir", "`"$env:DATA`"", "--self-test", "`"$env:REPORT`"", "--log-level", "debug")
                 $null = $p.Handle
                 # Once a step hangs (the watchdog says a step is slow, or a
@@ -288,7 +292,11 @@ jobs:
             set -e
           fi
           echo "== browser log (tail) =="
-          tail -n 200 "$data/logs/velocity.log" || true
+          tail -n 400 "$data/logs/velocity.log" || true
+          if [ -f "$data-engine.txt" ]; then
+            echo "== the engine's own warnings (tail) =="
+            tail -n 300 "$data-engine.txt" || true
+          fi
           # A failed step, or a browser that did not end cleanly (a crash on
           # the way out included), fails the run.
           [ -f "$report" ] && [ "$verdict" -eq 0 ] && [ "$code" -eq 0 ]
