@@ -53,6 +53,9 @@ pub struct ViewCore {
     pub secret: String,
     /// What Servo last said of the view's history.
     history: Cell<(bool, bool)>,
+    /// The load in progress failed: Servo shows the browser's failure page
+    /// (`neterror`), and the load is not to be reported as a success.
+    failed: Cell<bool>,
     /// Page menus waiting for the browser's answer, by request.
     menus: RefCell<HashMap<u64, servo::ContextMenu>>,
     next_request: Cell<u64>,
@@ -75,6 +78,7 @@ impl ViewCore {
             sink,
             secret,
             history: Cell::new((false, false)),
+            failed: Cell::new(false),
             menus: RefCell::new(HashMap::new()),
             next_request: Cell::new(0),
             engine,
@@ -377,7 +381,28 @@ impl WebViewDelegate for ViewCore {
         }
     }
 
-    fn notify_page_title_changed(&self, _webview: WebView, title: Option<String>) {
+    fn notify_page_title_changed(&self, webview: WebView, title: Option<String>) {
+        if let (Kind::Content { .. }, Some(failure)) =
+            (&self.kind, title.as_deref().and_then(crate::neterror::read))
+        {
+            // The load failed: reported as WebView2 reports it, and the
+            // browser shows its own error page.
+            self.failed.set(true);
+            let url = webview.url().map(String::from).unwrap_or_default();
+            if failure.certificate {
+                self.sink
+                    .send(ViewEvent::CertificateError { url: url.clone() });
+            }
+            self.sink.send(ViewEvent::NavResult {
+                url,
+                success: false,
+                error_status: failure.error_status,
+                http_status: 0,
+                superseded: false,
+                engine_error_page: true,
+            });
+            return;
+        }
         if !matches!(self.kind, Kind::Ui { .. }) {
             self.sink
                 .send(ViewEvent::TitleChanged(title.unwrap_or_default()));
@@ -391,10 +416,14 @@ impl WebViewDelegate for ViewCore {
         let url = webview.url().map(String::from).unwrap_or_default();
         match status {
             LoadStatus::Started => {
+                self.failed.set(false);
                 *shared.current_url.borrow_mut() = url.clone();
                 self.sink.send(ViewEvent::LoadStarted { url });
             }
             LoadStatus::HeadParsed => {}
+            LoadStatus::Complete if self.failed.get() => {
+                // Reported when the failure page said so.
+            }
             LoadStatus::Complete => {
                 self.sink.send(ViewEvent::LoadFinished { url: url.clone() });
                 self.sink.send(ViewEvent::NavResult {

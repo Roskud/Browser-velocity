@@ -7,7 +7,9 @@
 mod backend;
 mod bridge;
 mod input;
+mod neterror;
 mod protocols;
+mod resources;
 mod surface;
 mod views;
 
