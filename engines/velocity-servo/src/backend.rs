@@ -1150,8 +1150,16 @@ pub fn no_engine_extensions(engine: Option<&EngineState>, context: &mut NetConte
     for not in &failed {
         tracing::warn!(extension = %not.extension, reason = %not.reason, "an extension is not run");
     }
+    // As WebView2 reports them: every extension of the plan the runtime
+    // took (turned off, or held back until a restart, as not running).
+    let present = plan
+        .wanted
+        .iter()
+        .filter(|wanted| !failed.iter().any(|not| not.extension == wanted.id))
+        .map(|wanted| (wanted.id.clone(), running.contains(&wanted.id)))
+        .collect();
     (plan.done)(velocity_browser::extensions::EngineReport {
-        present: running.into_iter().map(|id| (id, true)).collect(),
+        present,
         refused: failed
             .into_iter()
             .map(|not| (not.extension, not.reason))

@@ -4577,9 +4577,12 @@ fn step_extension_host(test: &mut SelfTest, app: &mut App, first: bool) -> Poll 
             let Some(report) = report else {
                 return Poll::Pending;
             };
-            let running = report
-                .ok()
-                .is_some_and(|report| report.present.iter().any(|(present, _)| *present == id));
+            let running = report.ok().is_some_and(|report| {
+                report
+                    .present
+                    .iter()
+                    .any(|(present, running)| *present == id && *running)
+            });
             if running {
                 return Poll::Fail("the extension still runs once turned off".into());
             }
@@ -8495,10 +8498,10 @@ fn step_program_download(test: &mut SelfTest, app: &mut App, first: bool) -> Pol
                 if since.elapsed() < Duration::from_secs(3) {
                     return Poll::Pending;
                 }
-                return Poll::Fail(
-                    "the browser's list of downloads opened over the engine's window, which stayed open"
-                        .into(),
-                );
+                return Poll::Fail(format!(
+                    "the browser's list of downloads opened over the engine's window, which stayed open (the browser's popup now: {:?})",
+                    win.overlay_kind()
+                ));
             }
             win.close_overlay(core, "the self-test has seen it");
             let files = leftovers();

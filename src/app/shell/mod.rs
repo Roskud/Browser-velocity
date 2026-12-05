@@ -1949,6 +1949,7 @@ impl App {
                 if win.held_download_due().is_some_and(|due| now >= due) {
                     win.decide_held_downloads(core);
                 }
+                win.keep_download_lists_apart();
             }
         }
         self.list_windows();
