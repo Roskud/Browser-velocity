@@ -4020,13 +4020,14 @@ const HOST_MANIFEST: &str = r#"{
   "manifest_version": 3,
   "name": "Velocity self-test runtime",
   "version": "1.0",
-  "permissions": ["storage", "tabs", "webRequest", "contextMenus", "notifications", "cookies", "history", "bookmarks", "webNavigation"],
+  "permissions": ["storage", "tabs", "webRequest", "contextMenus", "notifications", "cookies", "history", "bookmarks", "webNavigation", "offscreen"],
   "host_permissions": ["<all_urls>"],
   "content_scripts": [{ "matches": ["<all_urls>"], "js": ["content.js"] }],
   "background": { "service_worker": "background.js" },
   "action": { "default_popup": "popup.html" }
 }"#;
 const HOST_BACKGROUND: &str = r#"const seen = [];
+let offscreenReady = false;
 let lastHistory = null;
 let lastDom = null;
 chrome.webNavigation.onHistoryStateUpdated.addListener((details) => { lastHistory = details.url; });
@@ -4035,6 +4036,24 @@ let lastMenuClick = null;
 chrome.contextMenus.onClicked.addListener((info, tab) => { lastMenuClick = { id: info.menuItemId, page: info.pageUrl, tab: tab && tab.id }; });
 chrome.webRequest.onBeforeRequest.addListener((details) => { seen.push(details); }, { urls: ["<all_urls>"] });
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
+  if (message && message.offscreenReady) {
+    offscreenReady = true;
+    return;
+  }
+  if (message && message.offscreen) {
+    chrome.offscreen.createDocument({ url: "offscreen.html", reasons: ["TESTING"], justification: "self-test" })
+      .then(() => new Promise((done) => { const started = Date.now(); const poll = () => (offscreenReady || Date.now() - started > 8000 ? done() : setTimeout(poll, 100)); poll(); }))
+      .then(() => chrome.offscreen.closeDocument())
+      .then(() => respond({ ready: offscreenReady, closed: true }))
+      .catch((error) => respond({ error: String((error && error.message) || error) }));
+    return true;
+  }
+  if (message && message.capture) {
+    chrome.tabs.captureVisibleTab()
+      .then((url) => respond({ prefix: url.slice(0, 22), size: url.length }))
+      .catch((error) => respond({ error: String((error && error.message) || error) }));
+    return true;
+  }
   if (message && message.history) {
     respond({ history: lastHistory, dom: lastDom });
     return;
@@ -4124,6 +4143,14 @@ const HOST_CONTENT: &str = r#"if (location.pathname.startsWith("/host-page")) {
     (error) => set("error", (error && error.message) || error)
   );
 
+  chrome.runtime.sendMessage({ offscreen: 1 }).then(
+    (answer) => set("offscreen", JSON.stringify(answer)),
+    (error) => set("error", (error && error.message) || error)
+  );
+  chrome.runtime.sendMessage({ capture: 1 }).then(
+    (answer) => set("capture", JSON.stringify(answer)),
+    (error) => set("error", (error && error.message) || error)
+  );
   chrome.runtime.sendMessage({ data: 1 }).then(
     (answer) => set("data", JSON.stringify(answer)),
     (error) => set("error", (error && error.message) || error)
@@ -4151,6 +4178,8 @@ const HOST_CONTENT: &str = r#"if (location.pathname.startsWith("/host-page")) {
 }
 "#;
 const HOST_POPUP: &str = r#"<!doctype html><html><head><meta charset="utf-8"><script src="popup.js"></script></head><body>popup</body></html>"#;
+const HOST_OFFSCREEN: &str = r#"<!doctype html><html><head><meta charset="utf-8"><script src="offscreen.js"></script></head><body>offscreen</body></html>"#;
+const HOST_OFFSCREEN_SCRIPT: &str = "chrome.runtime.sendMessage({ offscreenReady: true });\n";
 const HOST_POPUP_SCRIPT: &str = r#"chrome.runtime.sendMessage({ menuclick: 1 }).then(
   (answer) => document.documentElement.setAttribute("data-host-click", JSON.stringify(answer)),
   (error) => document.documentElement.setAttribute("data-host-error", String((error && error.message) || error))
@@ -4201,6 +4230,8 @@ fn step_extension_host(test: &mut SelfTest, app: &mut App, first: bool) -> Poll 
             File::new("background.js", HOST_BACKGROUND.as_bytes()),
             File::new("popup.html", HOST_POPUP.as_bytes()),
             File::new("popup.js", HOST_POPUP_SCRIPT.as_bytes()),
+            File::new("offscreen.html", HOST_OFFSCREEN.as_bytes()),
+            File::new("offscreen.js", HOST_OFFSCREEN_SCRIPT.as_bytes()),
         ]);
         let package = match Package::from_bytes(&package, &["en"]) {
             Ok(package) => package,
@@ -4308,8 +4339,30 @@ fn step_extension_host(test: &mut SelfTest, app: &mut App, first: bool) -> Poll 
                         && seen.get("notify").is_some()
                         && seen.get("cookies").is_some()
                         && seen.get("data").is_some()
-                        && seen.get("history").is_some() =>
+                        && seen.get("history").is_some()
+                        && seen.get("capture").is_some()
+                        && seen.get("offscreen").is_some() =>
                 {
+                    let offscreen: Value = seen["offscreen"]
+                        .as_str()
+                        .and_then(|text| serde_json::from_str(text).ok())
+                        .unwrap_or_default();
+                    if offscreen["ready"] != true || offscreen["closed"] != true {
+                        return Poll::Fail(format!("chrome.offscreen answered {offscreen}"));
+                    }
+                    check
+                        .notes
+                        .push("its offscreen document ran, spoke and was closed".into());
+                    let capture: Value = seen["capture"]
+                        .as_str()
+                        .and_then(|text| serde_json::from_str(text).ok())
+                        .unwrap_or_default();
+                    if capture["prefix"] != "data:image/png;base64," {
+                        return Poll::Fail(format!("tabs.captureVisibleTab answered {capture}"));
+                    }
+                    check
+                        .notes
+                        .push("tabs.captureVisibleTab gave a picture of the page".into());
                     let moved: Value = seen["history"]
                         .as_str()
                         .and_then(|text| serde_json::from_str(text).ok())
@@ -8498,8 +8551,12 @@ fn step_program_download(test: &mut SelfTest, app: &mut App, first: bool) -> Pol
                 if since.elapsed() < Duration::from_secs(3) {
                     return Poll::Pending;
                 }
+                #[cfg(windows)]
+                let trace = crate::webview::win::download_dialog_trace();
+                #[cfg(not(windows))]
+                let trace: Vec<String> = Vec::new();
                 return Poll::Fail(format!(
-                    "the browser's list of downloads opened over the engine's window, which stayed open (the browser's popup now: {:?})",
+                    "the browser's list of downloads opened over the engine's window, which stayed open (the browser's popup now: {:?}; that window lately: {trace:?})",
                     win.overlay_kind()
                 ));
             }

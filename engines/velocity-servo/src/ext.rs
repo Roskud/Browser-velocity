@@ -320,6 +320,13 @@ pub struct Asked {
     pub deliver: Vec<(Endpoint, Value)>,
     pub start: Vec<(String, String)>,
     pub stop: Vec<String>,
+    /// Pages of extensions kept hidden for `chrome.offscreen`: (extension,
+    /// address), and the extensions whose page goes.
+    pub offscreen: Vec<(String, String)>,
+    pub offscreen_stop: Vec<String>,
+    /// Offscreen documents that could not be made yet (no window or no
+    /// route), asked again at the next turn.
+    pub offscreen_later: Vec<(String, String)>,
     /// (tab, frame, the address of the document they are for, injections)
     pub inject: Vec<(u64, u64, String, Vec<(String, Injection)>)>,
     pub execute: Vec<Execution>,
@@ -332,6 +339,8 @@ impl Asked {
         self.deliver.is_empty()
             && self.start.is_empty()
             && self.stop.is_empty()
+            && self.offscreen.is_empty()
+            && self.offscreen_stop.is_empty()
             && self.inject.is_empty()
             && self.execute.is_empty()
             && self.executed.is_empty()
@@ -362,6 +371,21 @@ impl PartIo for Io {
     }
     fn stop_background(&self, extension: &str) {
         self.asked.borrow_mut().stop.push(extension.to_string());
+        (self.wake)();
+    }
+    fn start_offscreen(&self, extension: &str, url: &str) -> bool {
+        self.asked
+            .borrow_mut()
+            .offscreen
+            .push((extension.to_string(), url.to_string()));
+        (self.wake)();
+        true
+    }
+    fn stop_offscreen(&self, extension: &str) {
+        self.asked
+            .borrow_mut()
+            .offscreen_stop
+            .push(extension.to_string());
         (self.wake)();
     }
     fn execute(&self, execution: &Execution) {

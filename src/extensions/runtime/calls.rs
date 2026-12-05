@@ -43,6 +43,8 @@ pub struct Extension {
     pub net_rules: super::dnr::ExtensionRules,
     /// Its entries in the page menu (`chrome.contextMenus`).
     pub menus: super::context_menus::Menus,
+    /// It has an offscreen document (one at most, as in Chrome).
+    offscreen: bool,
     /// Its notifications shown and not cleared, by id (`chrome.notifications`).
     notifications: BTreeMap<String, (String, String)>,
     /// `storage.session.setAccessLevel`: its content scripts may use its
@@ -113,6 +115,7 @@ impl Extension {
             net_rules,
             menus: Default::default(),
             notifications: BTreeMap::new(),
+            offscreen: false,
             session_for_content_scripts: false,
         }
     }
@@ -170,6 +173,14 @@ pub struct Caller {
     pub windows: WindowsOfCaller,
 }
 
+/// What an extension asks of its offscreen document.
+#[derive(Debug, Clone, PartialEq)]
+pub enum OffscreenOp {
+    /// A page of the extension (its address).
+    Create(String),
+    Close,
+}
+
 /// What the browser itself has to do for a call; when it is done (or
 /// failed), it answers call `id` of `to` with [`answer`].
 #[derive(Debug, Clone, PartialEq)]
@@ -198,6 +209,12 @@ pub enum Request {
     /// `chrome.cookies`: read or changed by the browser; answered with
     /// [`super::host::Host::done_value`].
     Cookies(super::cookies_api::Call),
+    /// `tabs.captureVisibleTab`: a picture of the tab's page as a `data:`
+    /// address, through [`super::host::Host::done_value`].
+    Capture(u64),
+    /// `chrome.offscreen`: the host and the engine's layer do it, never the
+    /// browser (`Host::send` answers).
+    Offscreen(OffscreenOp),
     /// `tabs.duplicate`: answered with the new tab.
     DuplicateTab(u64),
     /// `tabs.move` of one tab within its window to this place in the
@@ -745,6 +762,13 @@ impl Runtime {
         effects
     }
 
+    /// The engine could not make an offscreen document: there is none.
+    pub fn set_offscreen(&mut self, extension: &str, on: bool) {
+        if let Some(ext) = self.extensions.get_mut(extension) {
+            ext.offscreen = on;
+        }
+    }
+
     pub fn tab_navigated(&mut self, tab: u64) {
         for extension in self.extensions.values_mut() {
             extension.access.revoke_active_tab(tab);
@@ -1215,6 +1239,35 @@ impl Runtime {
                     Err(error) => fail(error.0),
                 }
             }
+            "tabs.captureVisibleTab" => {
+                // (windowId?, options?): the active tab of that window.
+                let (window, options) = match arg(0) {
+                    Value::Object(_) => (None, arg(0)),
+                    other => (other.as_u64(), arg(1)),
+                };
+                if options
+                    .get("format")
+                    .and_then(Value::as_str)
+                    .is_some_and(|f| f != "png")
+                {
+                    return fail("Only png pictures are made in Velocity yet.");
+                }
+                let ext = &self.extensions[extension];
+                let target = tabs.iter().find(|tab| {
+                    tab.active
+                        && window
+                            .or(caller.windows.current)
+                            .is_none_or(|w| w == tab.window_id)
+                        && (ext.access.private_allowed || !tab.private)
+                });
+                let Some(target) = target else {
+                    return fail("No active tab to take a picture of.");
+                };
+                if !ext.access.may_access(&target.url, Some(target.id)) {
+                    return fail("Either the '<all_urls>' or 'activeTab' permission is required.");
+                }
+                self.request(caller, id, Request::Capture(target.id), effects)
+            }
             "tabs.getZoom" => {
                 let tab = arg(0).as_u64().or_else(|| self.active_tab(caller, tabs));
                 let Some(found) = tab.and_then(|tab| self.visible_tab(extension, tab, tabs)) else {
@@ -1393,6 +1446,61 @@ impl Runtime {
                     .map(|tab| tab.id)
                     .collect();
                 ok(json!([{"id": super::cookies_api::STORE_ID, "tabIds": ids}]))
+            }
+            _ if namespace == "offscreen" => {
+                let ext = self
+                    .extensions
+                    .get_mut(extension)
+                    .expect("checked in from_part");
+                if !ext.access.has("offscreen") {
+                    return fail("The \"offscreen\" permission is required.");
+                }
+                match name {
+                    "createDocument" => {
+                        let parameters = arg(0);
+                        let Some(path) = parameters.get("url").and_then(Value::as_str) else {
+                            return fail("The url of the document is needed.");
+                        };
+                        let reasons = parameters.get("reasons").and_then(Value::as_array);
+                        if reasons.is_none_or(|reasons| reasons.is_empty()) {
+                            return fail("At least one reason is needed.");
+                        }
+                        if parameters
+                            .get("justification")
+                            .and_then(Value::as_str)
+                            .is_none_or(str::is_empty)
+                        {
+                            return fail("A justification is needed.");
+                        }
+                        let Some(path) = content_scripts::inner_path(path) else {
+                            return fail("The url must be a page of the extension.");
+                        };
+                        if !ext.has_file(&path) {
+                            return fail(
+                                "The page of the document is not a file of the extension.",
+                            );
+                        }
+                        if ext.offscreen {
+                            return fail("Only a single offscreen document may be created.");
+                        }
+                        ext.offscreen = true;
+                        let address = format!("chrome-extension://{extension}/{path}");
+                        self.request(
+                            caller,
+                            id,
+                            Request::Offscreen(OffscreenOp::Create(address)),
+                            effects,
+                        )
+                    }
+                    "closeDocument" => {
+                        if !ext.offscreen {
+                            return fail("No current offscreen document.");
+                        }
+                        ext.offscreen = false;
+                        self.request(caller, id, Request::Offscreen(OffscreenOp::Close), effects)
+                    }
+                    _ => fail(format!("{method} is not supported in Velocity yet")),
+                }
             }
             _ if namespace == "history" || namespace == "bookmarks" => {
                 if !self.extensions[extension].access.has(namespace) {
@@ -2989,6 +3097,93 @@ mod tests {
         assert_eq!(
             sent.send[0].1["message"],
             "The \"cookies\" permission is required."
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_picture_of_the_active_tab_needs_access_to_it() {
+        let dir = temp("capture");
+        let mut runtime = runtime(SKIP, &dir);
+        runtime.part_started(part(Place::Background));
+        let tabs = vec![
+            tab(3, "https://www.youtube.com/watch", true, false),
+            tab(4, "https://example.com/", false, false),
+        ];
+        let bg = caller(Place::Background, &format!("chrome-extension://{ID}/bg.js"));
+        let taken = runtime.from_part(&bg, &call(1, "tabs.captureVisibleTab", json!([])), &tabs);
+        assert_eq!(taken.requests[0].request, Request::Capture(3));
+        // jpeg is not made.
+        let jpeg = runtime.from_part(
+            &bg,
+            &call(
+                2,
+                "tabs.captureVisibleTab",
+                json!([null, {"format": "jpeg"}]),
+            ),
+            &tabs,
+        );
+        assert!(jpeg.send[0].1["message"].as_str().unwrap().contains("png"));
+        // The active tab is a site it has no access to.
+        let other = vec![tab(5, "https://example.com/", true, false)];
+        let refused = runtime.from_part(&bg, &call(3, "tabs.captureVisibleTab", json!([])), &other);
+        assert!(refused.send[0].1["message"]
+            .as_str()
+            .unwrap()
+            .contains("permission"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn one_offscreen_document_of_a_page_of_the_extension() {
+        let dir = temp("offscreen");
+        let files = dir.join("files");
+        std::fs::create_dir_all(&files).unwrap();
+        std::fs::write(files.join("off.html"), "<html></html>").unwrap();
+        let manifest = r#"{"manifest_version":3,"name":"O","version":"1","permissions":["offscreen"],
+            "background":{"service_worker":"bg.js"}}"#;
+        let mut runtime = runtime(manifest, &dir);
+        runtime.part_started(part(Place::Background));
+        let bg = caller(Place::Background, &format!("chrome-extension://{ID}/bg.js"));
+        let mut ask =
+            |method: &str, args: Value| runtime.from_part(&bg, &call(1, method, args), &[]);
+        let message =
+            |effects: &Effects| effects.send[0].1["message"].as_str().unwrap().to_string();
+        // What Chrome asks for, and a page that is a file of the extension.
+        assert!(message(&ask(
+            "offscreen.createDocument",
+            json!([{"url": "off.html", "justification": "x"}])
+        ))
+        .contains("reason"));
+        assert!(message(&ask(
+            "offscreen.createDocument",
+            json!([{"url": "off.html", "reasons": ["TESTING"]}])
+        ))
+        .contains("justification"));
+        assert!(message(&ask(
+            "offscreen.createDocument",
+            json!([{"url": "missing.html", "reasons": ["TESTING"], "justification": "x"}])
+        ))
+        .contains("not a file"));
+        assert!(message(&ask("offscreen.closeDocument", json!([]))).contains("No current"));
+        let made = ask(
+            "offscreen.createDocument",
+            json!([{"url": "off.html", "reasons": ["TESTING"], "justification": "x"}]),
+        );
+        assert_eq!(
+            made.requests[0].request,
+            Request::Offscreen(OffscreenOp::Create(format!(
+                "chrome-extension://{ID}/off.html"
+            )))
+        );
+        assert!(message(&ask(
+            "offscreen.createDocument",
+            json!([{"url": "off.html", "reasons": ["TESTING"], "justification": "x"}])
+        ))
+        .contains("single"));
+        assert_eq!(
+            ask("offscreen.closeDocument", json!([])).requests[0].request,
+            Request::Offscreen(OffscreenOp::Close)
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -321,8 +321,33 @@ impl App {
                 );
                 return None;
             }
+            // The host and the engine's layer keep these; they never come here.
+            Request::Offscreen(_) => {
+                Err("An offscreen document is not the browser's to make.".into())
+            }
             Request::Cookies(call) => {
                 self.extension_cookies(pending, call);
+                return None;
+            }
+            Request::Capture(tab) => {
+                use base64::Engine as _;
+                let pending = pending.clone();
+                let view = self
+                    .window_of_tab(*tab)
+                    .and_then(|id| self.windows.get(&id))
+                    .and_then(|win| win.view(*tab));
+                let Some(view) = view else {
+                    return Some(Err(format!("No tab with id: {tab}.")));
+                };
+                view.capture_png(move |picture| {
+                    let result = picture.map(|png| {
+                        serde_json::Value::String(format!(
+                            "data:image/png;base64,{}",
+                            base64::engine::general_purpose::STANDARD.encode(png)
+                        ))
+                    });
+                    shared::with(|host| host.done_value(&pending, result));
+                });
                 return None;
             }
             Request::Notify { title, message } => {

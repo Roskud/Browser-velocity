@@ -102,6 +102,9 @@ pub struct EngineState {
     locator: std::cell::OnceCell<Rc<crate::geolocation::Locator>>,
     /// The extensions' backgrounds, by extension.
     pub(crate) backgrounds: RefCell<HashMap<String, Rc<ViewCore>>>,
+    /// The extensions' offscreen documents (`chrome.offscreen`), by
+    /// extension: pages of theirs, shown nowhere.
+    pub(crate) offscreens: RefCell<HashMap<String, Rc<ViewCore>>>,
     /// The route of the default context's views, for views in no context
     /// of the browser's (an extension's background).
     default_route: RefCell<Option<EngineRoute>>,
@@ -584,6 +587,55 @@ impl EngineState {
                 crate::views::close(&core);
             }
         }
+        // Offscreen documents: a page of the extension's, as its background
+        // is, but one of its pages like any other (it asks for its data and
+        // is a part of its own).
+        for (extension, url) in work.offscreen.drain(..) {
+            if self.offscreens.borrow().contains_key(&extension) {
+                continue;
+            }
+            let (Some(surface), Some(way), Ok(address)) = (&surface, &way, Url::parse(&url)) else {
+                work.offscreen_later.push((extension, url));
+                continue;
+            };
+            let servo = self.servo.borrow();
+            let Some(servo) = servo.as_ref() else {
+                work.offscreen_later.push((extension, url));
+                continue;
+            };
+            let made = self.build_view(
+                surface,
+                servo,
+                (way.clone(), None),
+                Kind::Popup {
+                    extension: extension.clone(),
+                },
+                Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1.0,
+                    height: 1.0,
+                },
+                false,
+                Some(address),
+                false,
+                ViewSink::new(|_| {}),
+                &[],
+            );
+            match made {
+                Ok(core) => {
+                    self.offscreens.borrow_mut().insert(extension, core);
+                }
+                Err(err) => {
+                    tracing::warn!(%err, %extension, "an extension's offscreen document cannot be made")
+                }
+            }
+        }
+        for extension in work.offscreen_stop.drain(..) {
+            if let Some(core) = self.offscreens.borrow_mut().remove(&extension) {
+                crate::views::close(&core);
+            }
+        }
         // Messages, each to the view its part runs in.
         for (to, message) in work.deliver.drain(..) {
             tracing::debug!(
@@ -733,6 +785,12 @@ impl EngineState {
         // What could not be done yet, for a later turn.
         if !waiting.is_empty() {
             self.ext_asked.borrow_mut().start.extend(waiting);
+        }
+        if !work.offscreen_later.is_empty() {
+            self.ext_asked
+                .borrow_mut()
+                .offscreen
+                .extend(std::mem::take(&mut work.offscreen_later));
         }
     }
 
@@ -1207,6 +1265,7 @@ impl ServoBackend {
             ext_asked: Default::default(),
             locator: Default::default(),
             backgrounds: RefCell::new(HashMap::new()),
+            offscreens: RefCell::new(HashMap::new()),
             default_route: RefCell::new(None),
             later,
             later_received,
@@ -1443,6 +1502,10 @@ impl Backend for ServoBackend {
         // its threads, already gone, to flush - 0xC000000D in ntdll, the
         // browser ended as crashed (Windows, CI dump of the self-test).
         let backgrounds = std::mem::take(&mut *self.0.backgrounds.borrow_mut());
+        let backgrounds = (
+            backgrounds,
+            std::mem::take(&mut *self.0.offscreens.borrow_mut()),
+        );
         let catchers = std::mem::take(&mut *self.0.catchers.borrow_mut());
         let finished = std::mem::take(&mut *self.0.finished.borrow_mut());
         drop((backgrounds, catchers, finished));
