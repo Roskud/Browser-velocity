@@ -407,6 +407,7 @@ fn explore(folder: &Path) {
     let mut asked: std::collections::BTreeMap<String, (usize, Vec<String>)> = Default::default();
     let start = Instant::now();
     let mut popup_opened = false;
+    let mut popup_scripted = false;
     while start.elapsed() < Duration::from_secs(20) {
         servo.spin_event_loop();
         if !popup_opened && start.elapsed() > Duration::from_secs(5) {
@@ -428,6 +429,19 @@ fn explore(folder: &Path) {
                     },
                     "popup",
                 ));
+            }
+        }
+        // A script for the popup (EXPLORE_POPUP_SCRIPT), run once it had a
+        // moment: a click on one of its switches, say.
+        if !popup_scripted && start.elapsed() > Duration::from_secs(9) {
+            popup_scripted = true;
+            if let (Ok(script), Some((view, ..))) = (
+                std::env::var("EXPLORE_POPUP_SCRIPT"),
+                parts.iter().find(|(_, _, _, name)| *name == "popup"),
+            ) {
+                view.evaluate_javascript(script, |result| {
+                    println!("the popup's script: {result:?}");
+                });
             }
         }
         let pending: Vec<_> = messages.borrow_mut().drain(..).collect();
@@ -461,6 +475,24 @@ fn explore(folder: &Path) {
             }
             for request in effects.requests {
                 println!("the browser would be asked to: {:?}", request.request);
+                // The user says yes to what an extension asks.
+                if matches!(
+                    request.request,
+                    velocity_browser::extensions::runtime::calls::Request::AskPermissions(_)
+                ) {
+                    let answered = runtime.permission_decision(&request, true);
+                    for (to, out) in &answered.send {
+                        if let Some((view, ..)) = parts
+                            .iter()
+                            .find(|(_, _, caller, _)| caller.endpoint == *to)
+                        {
+                            view.evaluate_javascript(
+                                format!("window.__velocityExtDeliver({out})"),
+                                |_| {},
+                            );
+                        }
+                    }
+                }
             }
         }
         std::thread::sleep(Duration::from_millis(2));
@@ -475,6 +507,12 @@ fn explore(folder: &Path) {
             "{name} {}: title {:?}; it shows: {shown}",
             caller.url,
             events.title.borrow()
+        );
+    }
+    if let Some(extension) = runtime.extensions.get(ID) {
+        println!(
+            "registered content scripts: {}",
+            extension.scripts.get(&Value::Null)
         );
     }
     for (method, (count, errors)) in &asked {

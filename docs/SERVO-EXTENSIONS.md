@@ -165,8 +165,15 @@ script, `storage`):
   («Signal Skip Enabled Version: 3.0.3 Sites: VK YouTube RuTube …»), его
   вызовы `storage.local.get/set`, `permissions.contains`, `tabs.query`,
   `action.setBadgeText` выполнены без отказов.
-Не проверено: переключение сайта в popup (нужен щелчок и окно разрешения
-браузера) и `content.js` на настоящем сайте.
+- **переключатель YouTube** (`EXPLORE_POPUP_SCRIPT` — щелчок по нему в popup;
+  на вопрос о правах разведка отвечает «да»): popup просит
+  `permissions.request({permissions: ["scripting"], origins:
+  ["*://www.youtube.com/*"]})`, браузер спрашивает пользователя
+  (`Request::AskPermissions`), фон получает `permissions.onAdded`, проверяет
+  `permissions.contains`, `scripting.getRegisteredContentScripts` и регистрирует
+  `opt-in-youtube` для `*://www.youtube.com/*` — весь путь на Servo.
+Не проверено: окно разрешения в самом браузере (его делает агент A) и
+`content.js` на настоящем YouTube.
 
 **Найдено при проверке: `'self'` в CSP.** Servo проверяет `'self'` через
 origin, который для незнакомой схемы непрозрачный, поэтому
