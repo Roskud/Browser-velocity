@@ -839,6 +839,9 @@ pub struct SelfTest {
     /// What the PDF viewer's page said of its first page's picture.
     pdf_answer: Arc<std::sync::Mutex<Option<String>>>,
     pdf_asked: Option<Instant>,
+    /// The toast of `site_notification_is_shown_by_windows`, once shown.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    toast_tag: Option<String>,
     /// Progress of the find step, and the selected match it saw first.
     find_phase: u8,
     find_first: u32,
@@ -1331,6 +1334,11 @@ impl SelfTest {
                     run: step_pdf,
                 },
                 Step {
+                    name: "site_notification_is_shown_by_windows",
+                    timeout: second(20),
+                    run: step_site_toast,
+                },
+                Step {
                     name: "sound_is_decoded_and_played_by_the_engine",
                     timeout: second(30),
                     run: step_media,
@@ -1570,6 +1578,7 @@ impl SelfTest {
             surrogate_tab: None,
             pdf_answer: Arc::default(),
             pdf_asked: None,
+            toast_tag: None,
             find_phase: 0,
             find_first: 0,
             language_phase: 0,
@@ -7510,6 +7519,53 @@ fn step_pdf(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         }
     }
     Poll::Pending
+}
+
+/// A site's notification goes to Windows, as WebView2's do: the toast is
+/// handed over and turns up in the notification centre, and is taken out
+/// of it again.
+fn step_site_toast(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    #[cfg(not(windows))]
+    {
+        let _ = (test, app, first);
+        Poll::Skip("toasts are Windows'".into())
+    }
+    #[cfg(windows)]
+    {
+        use super::site_toast;
+        if crate::webview::engine::Engine::current() != crate::webview::engine::Engine::Servo {
+            return Poll::Skip("this engine shows sites' notifications itself".into());
+        }
+        if first {
+            let Some(win) =
+                main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get(&id))
+            else {
+                return Poll::Fail("no window".into());
+            };
+            test.toast_tag = win.show_site_notification(
+                &app.core,
+                test.first_tab,
+                "selftest.example",
+                "Velocity self-test",
+                "A site's notification, shown by Windows",
+            );
+            if test.toast_tag.is_none() {
+                return Poll::Fail("Windows refused the toast (see the log)".into());
+            }
+            return Poll::Pending;
+        }
+        let Some(tag) = test.toast_tag.clone() else {
+            return Poll::Fail("no toast".into());
+        };
+        match site_toast::delivered(&tag) {
+            Ok(true) => match site_toast::remove(&tag) {
+                Ok(()) => Poll::Pass("shown in the notification centre and taken out".into()),
+                Err(err) => Poll::Fail(err),
+            },
+            Ok(false) => Poll::Pending,
+            Err(err) => Poll::Fail(err),
+        }
+    }
 }
 
 /// The engine's media: a page decodes a tone and renders it with Web Audio,
