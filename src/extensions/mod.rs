@@ -21,6 +21,7 @@ pub mod data_api;
 #[cfg(shell)]
 pub mod engine;
 pub mod id;
+pub mod idle;
 pub mod manifest;
 pub mod package;
 pub mod permissions;

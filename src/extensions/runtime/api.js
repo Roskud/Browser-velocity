@@ -711,11 +711,20 @@
     search: api("history.search"),
     getVisits: api("history.getVisits"),
   };
+  const topSites = {
+    get: api("topSites.get"),
+  };
   const bookmarks = {
     getTree: api("bookmarks.getTree"),
     get: api("bookmarks.get"),
     getChildren: api("bookmarks.getChildren"),
     search: api("bookmarks.search"),
+  };
+
+  // Whether the user has used the computer lately; the system must say
+  // (Windows does). `onStateChanged` is not offered: nothing tells of changes.
+  const idle = {
+    queryState: api("idle.queryState"),
   };
 
   // A page of the extension that lives hidden (one at most).
@@ -740,11 +749,17 @@
     management,
     extension,
     commands,
+    get idle() {
+      return has.has("idle") ? idle : undefined;
+    },
     get offscreen() {
       return has.has("offscreen") ? offscreen : undefined;
     },
     get history() {
       return has.has("history") ? history : undefined;
+    },
+    get topSites() {
+      return has.has("topSites") ? topSites : undefined;
     },
     get bookmarks() {
       return has.has("bookmarks") ? bookmarks : undefined;

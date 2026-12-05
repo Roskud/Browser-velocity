@@ -619,10 +619,14 @@ impl App {
                 // expired (which deletes).
                 let (url, name) = (set.url.clone(), set.name.clone());
                 view.read_cookies(&url, move |read| {
-                    let result = read.map(|list| {
+                    let result = read.and_then(|list| {
                         let found: Vec<_> = list.iter().map(cookie_rec).collect();
-                        cookies_api::pick(&name, &found)
-                            .map_or(serde_json::Value::Null, cookies_api::Rec::to_json)
+                        match cookies_api::pick(&name, &found) {
+                            Some(cookie) => Ok(cookie.to_json()),
+                            // Refused by the engine (a domain of a public suffix,
+                            // say), or already expired.
+                            None => Err(format!("Failed to parse or set cookie named \"{name}\".")),
+                        }
                     });
                     answer(&pending, result);
                 });

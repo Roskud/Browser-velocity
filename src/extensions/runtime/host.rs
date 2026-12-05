@@ -92,6 +92,11 @@ pub struct Host {
     /// Messages to an extension's background held while it starts, as a
     /// service worker is woken for them: by extension, in order.
     held: BTreeMap<String, Vec<Held>>,
+    /// What content scripts asked of an extension's session storage before it
+    /// was open to them, by extension (see [`SESSION_GRACE`]).
+    held_session: BTreeMap<String, Vec<Held>>,
+    /// When each extension's background started.
+    background_since: BTreeMap<String, Instant>,
     /// The number of the last request `webRequest` listeners were told of.
     next_request: u64,
 }
@@ -103,6 +108,12 @@ struct Held {
     message: Value,
     since: Instant,
 }
+
+/// How long after its background starts an extension has to open its session
+/// storage to its content scripts (`storage.session.setAccessLevel`): what a
+/// content script asks of that storage before that waits, as it would find it
+/// shut for no reason of the extension's.
+const SESSION_GRACE: Duration = Duration::from_millis(1500);
 
 /// How long a message waits for a background that does not start; then
 /// it is handled as if none were there (its sender hears there is no
@@ -120,6 +131,8 @@ impl Host {
             tabs: BTreeMap::new(),
             focused_window: None,
             held: BTreeMap::new(),
+            held_session: BTreeMap::new(),
+            background_since: BTreeMap::new(),
             next_request: 0,
         }
     }
@@ -282,7 +295,60 @@ impl Host {
         for id in late {
             self.release(&id);
         }
+        // Session storage that never was opened to the content scripts: what
+        // waited goes on to be refused.
+        let due: Vec<String> = self
+            .held_session
+            .iter()
+            .filter(|(id, held)| {
+                held.first().is_some_and(|first| {
+                    let from = self
+                        .background_since
+                        .get(*id)
+                        .copied()
+                        .unwrap_or(first.since);
+                    from.elapsed() >= SESSION_GRACE && first.since.elapsed() >= SESSION_GRACE
+                })
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in due {
+            self.release_session(&id);
+        }
         next
+    }
+
+    /// Hands on what content scripts asked of `extension`'s session storage.
+    fn release_session(&mut self, extension: &str) {
+        for held in self.held_session.remove(extension).unwrap_or_default() {
+            self.handle(&held.from, &held.url, &held.message);
+        }
+    }
+
+    /// Is this a content script's call to its extension's session storage
+    /// that may find it shut only because the background has not opened it
+    /// yet?
+    fn waits_for_session_access(&self, from: &Endpoint, message: &Value) -> bool {
+        if !matches!(from.place, Place::ContentScript { .. })
+            || !message
+                .get("method")
+                .and_then(Value::as_str)
+                .is_some_and(|method| method.starts_with("storage.session."))
+        {
+            return false;
+        }
+        let opened = self
+            .runtime
+            .extensions
+            .get(&from.extension)
+            .is_none_or(|ext| ext.session_for_content_scripts);
+        if opened || !self.backgrounds.contains(&from.extension) {
+            return false;
+        }
+        match self.background_since.get(&from.extension) {
+            Some(since) => since.elapsed() < SESSION_GRACE,
+            None => true,
+        }
     }
 
     /// Hands on the messages held for `extension`'s background.
@@ -428,6 +494,8 @@ impl Host {
             // listens for it.
             let effects = self.runtime.background_started(&extension);
             self.send(effects);
+            self.background_since
+                .insert(extension.clone(), Instant::now());
             self.release(&extension);
         }
     }
@@ -451,6 +519,18 @@ impl Host {
         if !self.runtime.is_running(from) {
             return ForBrowser::default();
         }
+        if self.waits_for_session_access(from, message) {
+            self.held_session
+                .entry(from.extension.clone())
+                .or_default()
+                .push(Held {
+                    from: from.clone(),
+                    url: url.to_string(),
+                    message: message.clone(),
+                    since: Instant::now(),
+                });
+            return ForBrowser::default();
+        }
         if self.waits_for_background(from, message) {
             self.held
                 .entry(from.extension.clone())
@@ -470,6 +550,10 @@ impl Host {
         if !self.runtime.is_running(from) {
             return ForBrowser::default();
         }
+        // The extension opened its session storage to its content scripts:
+        // what they asked before goes on.
+        let opens_session =
+            message.get("method").and_then(Value::as_str) == Some("storage.session.setAccessLevel");
         let caller = Caller {
             endpoint: from.clone(),
             url: url.to_string(),
@@ -481,6 +565,9 @@ impl Host {
         let mut out = self.send(effects);
         if self.button_state(&from.extension) != before {
             out.buttons_changed.push(from.extension.clone());
+        }
+        if opens_session {
+            self.release_session(&from.extension);
         }
         out
     }
@@ -1494,6 +1581,45 @@ mod tests {
         assert!(stopped < started, "{sent:?}");
         // Still there, and its parts are to start again.
         assert_eq!(host.running().count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_content_script_asking_for_session_storage_waits_for_the_extension_to_open_it() {
+        let dir = temp("session-wait");
+        let mut with_storage = manifest();
+        with_storage["permissions"] = json!(["storage"]);
+        let wanted = extension(&dir, with_storage);
+        let (mut host, log) = host(&dir);
+        host.sync(&[wanted], &|_| false);
+        host.set_tabs(vec![tab(7, "https://example.com/page")]);
+        let content = Endpoint {
+            extension: ID.into(),
+            place: Place::ContentScript { tab: 7, frame: 0 },
+        };
+        host.part_started(content.clone());
+        host.part_started(background());
+        taken(&log);
+        let ask = json!({"type": "call", "id": 4, "method": "storage.session.get", "args": [null]});
+        host.message(&content, "https://example.com/page", &ask);
+        // Not refused at once: the background has just started.
+        assert!(taken(&log).is_empty());
+        host.message(
+            &background(),
+            "",
+            &json!({"type": "call", "id": 5, "method": "storage.session.setAccessLevel",
+                    "args": [{"accessLevel": "TRUSTED_AND_UNTRUSTED_CONTEXTS"}]}),
+        );
+        let sent = taken(&log);
+        assert!(
+            sent.iter()
+                .any(|line| line.starts_with("deliver ContentScript") && line.contains("\"id\":4")),
+            "{sent:?}"
+        );
+        assert!(
+            !sent.iter().any(|line| line.contains("not allowed")),
+            "{sent:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
