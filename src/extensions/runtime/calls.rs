@@ -2578,7 +2578,7 @@ mod tests {
         assert_eq!(effects.send[0].1["type"], "error");
         let effects = runtime.from_part(&content, &call(8, "tabs.nothing", json!([])), &tabs);
         assert_eq!(effects.send[0].1["type"], "error");
-        let effects = runtime.from_part(&popup, &call(9, "bookmarks.get", json!([])), &tabs);
+        let effects = runtime.from_part(&popup, &call(9, "downloads.search", json!([])), &tabs);
         assert!(effects.send[0].1["message"]
             .as_str()
             .unwrap()
