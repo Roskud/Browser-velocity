@@ -8,7 +8,8 @@
 //! - `online`: the proxy works. An `http:` page arrives through a tunnel to
 //!   port 80 (not 443); `fetch`, `WebSocket` and an `https:` address go to
 //!   the proxy as well; nothing reaches the listener beside it; there is no
-//!   WebRTC to go around it.
+//!   WebRTC to go around it. A file the page goes to (an attachment) comes
+//!   whole to the browser's download handler, and the page stays.
 //! - `killswitch`: the proxy cannot be reached. A page and its requests do
 //!   not load, and still nothing reaches the listener beside it.
 //!
@@ -32,6 +33,42 @@ use servo::{
 /// The site only the proxy answers (it does not exist).
 const PLAIN_HOST: &str = "plain.velocity.invalid";
 const PAGE_TITLE: &str = "Velocity netcheck page";
+
+/// The file the proxy gives as an attachment: what a download must bring.
+const DOWNLOAD_PATH: &str = "/files/report.bin";
+
+fn download_body() -> Vec<u8> {
+    (0..300_000u32)
+        .map(|i| (i.wrapping_mul(31) % 251) as u8)
+        .collect()
+}
+
+/// What reached the browser's download handler.
+#[derive(Default)]
+struct Downloaded {
+    url: String,
+    status: u16,
+    disposition: String,
+    bytes: Vec<u8>,
+    finished: Option<Result<(), String>>,
+}
+
+struct Sink(Arc<Mutex<Downloaded>>);
+
+impl net::velocity_downloads::DownloadSink for Sink {
+    fn chunk(&mut self, bytes: &[u8]) -> bool {
+        if let Ok(mut downloaded) = self.0.lock() {
+            downloaded.bytes.extend_from_slice(bytes);
+        }
+        true
+    }
+
+    fn finished(self: Box<Self>, result: Result<(), String>) {
+        if let Ok(mut downloaded) = self.0.lock() {
+            downloaded.finished = Some(result);
+        }
+    }
+}
 
 /// What the stand-in proxy was asked: the first line of each connection.
 type Seen = Arc<Mutex<Vec<String>>>;
@@ -96,6 +133,16 @@ fn serve_proxy(stream: TcpStream, seen: &Seen, page: &str) {
         while let Some(inner) = read_head(&mut reader) {
             if let Ok(mut seen) = seen.lock() {
                 seen.push(format!("tunnel: {inner}"));
+            }
+            if inner.starts_with(&format!("GET {DOWNLOAD_PATH} ")) {
+                let body = download_body();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Disposition: attachment; filename=\"report.bin\"\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(&body);
+                continue;
             }
             let _ = write!(
                 stream,
@@ -276,6 +323,21 @@ fn online(report: &mut Report) {
     );
     let seen: Seen = Seen::default();
     let proxy = start_proxy(seen.clone(), page(&targets));
+    let downloaded = Arc::new(Mutex::new(Downloaded::default()));
+    let record = downloaded.clone();
+    net::velocity_downloads::set_handler(move |start| {
+        if let Ok(mut downloaded) = record.lock() {
+            downloaded.url = start.url.to_string();
+            downloaded.status = start.status;
+            downloaded.disposition = start
+                .headers
+                .get("content-disposition")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_string();
+        }
+        Some(Box::new(Sink(record.clone())) as Box<dyn net::velocity_downloads::DownloadSink>)
+    });
     let (servo, rendering) = start_servo(proxy);
     let delegate = Rc::new(Delegate::default());
     let webview = WebViewBuilder::new(&servo, rendering)
@@ -337,6 +399,42 @@ fn online(report: &mut Report) {
         "no_webrtc_to_go_around_the_proxy",
         rtc == "undefined",
         format!("typeof RTCPeerConnection is {rtc:?} (dom_webrtc_enabled is off by default)"),
+    );
+
+    // A file the page goes to: an attachment (even one that says it is
+    // HTML) is the browser's to save, whole, and the page stays.
+    evaluate(
+        &servo,
+        &webview,
+        &format!("location.href = 'http://{PLAIN_HOST}{DOWNLOAD_PATH}'; 'went'"),
+    );
+    let finished = spin(
+        &servo,
+        &|| downloaded.lock().is_ok_and(|d| d.finished.is_some()),
+        Duration::from_secs(60),
+    );
+    spin_for(&servo, Duration::from_secs(2));
+    let here = evaluate(&servo, &webview, "location.href + ' | ' + document.title");
+    let (whole, detail) = match downloaded.lock() {
+        Ok(d) => (
+            d.finished == Some(Ok(())) && d.bytes == download_body(),
+            format!(
+                "finished: {finished} {:?}; from {} ({}, {:?}); {} of {} bytes, the same: {}; the page now: {here}",
+                d.finished,
+                d.url,
+                d.status,
+                d.disposition,
+                d.bytes.len(),
+                download_body().len(),
+                d.bytes == download_body()
+            ),
+        ),
+        Err(_) => (false, "the record of the download is poisoned".into()),
+    };
+    report.check(
+        "a_file_goes_to_the_browser_s_downloads",
+        whole && here == format!("http://{PLAIN_HOST}/ | {PAGE_TITLE}"),
+        detail,
     );
     drop(webview);
     drop(servo);

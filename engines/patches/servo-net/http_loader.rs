@@ -2335,6 +2335,59 @@ async fn http_network_fetch(
     response.referrer = request.referrer.to_url().cloned();
     response.referrer_policy = request.referrer_policy;
 
+    // Velocity: a navigation's response that is to be saved rather than
+    // shown goes to the browser's downloads (velocity_downloads.rs); the
+    // navigation ends with an empty 204, and the page stays as it was.
+    if request.mode == RequestMode::Navigate &&
+        matches!(
+            request.destination,
+            Destination::Document | Destination::Frame | Destination::IFrame
+        ) &&
+        let Some(handler) = crate::velocity_downloads::handler() &&
+        crate::velocity_downloads::is_download(
+            response_stream.status().as_u16(),
+            response_stream.headers(),
+        ) &&
+        let Some(mut sink) = handler(crate::velocity_downloads::DownloadStart {
+            url: url.clone(),
+            status: response_stream.status().as_u16(),
+            headers: response.headers.clone(),
+            webview: request.target_webview_id,
+        })
+    {
+        // What the server set goes where it would have: cookies and HSTS.
+        if credentials_flag {
+            set_cookies_from_headers(&url, &response.headers, &context.state.cookie_jar);
+        }
+        context
+            .state
+            .hsts_list
+            .write()
+            .update_hsts_list_from_response(&url, &response.headers);
+        spawn_task(async move {
+            let mut body = std::pin::pin!(response_stream.into_body());
+            let result = loop {
+                match body.try_next().await {
+                    Ok(Some(chunk)) => {
+                        if !sink.chunk(&chunk) {
+                            break Err("cancelled".to_string());
+                        }
+                    },
+                    Ok(None) => break Ok(()),
+                    Err(error) => break Err(error.to_string()),
+                }
+            };
+            sink.finished(result);
+        });
+        response.status = HttpStatus::new(StatusCode::NO_CONTENT, b"No Content".to_vec());
+        let mut headers = HeaderMap::new();
+        // Never kept by the cache: the next visit asks the server again.
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        response.headers = headers;
+        *response.body.lock() = ResponseBody::Done(vec![]);
+        return response;
+    }
+
     let response_body = response.body.clone();
 
     // We're about to spawn a future to be waited on here

@@ -14,13 +14,16 @@ servo = "=0.8.0"
 dpi = "0.1"
 url = "2.5"
 rustls = { version = "0.23", default-features = false, features = ["logging", "std", "tls12"] }
+# The patched network layer itself: its download handler (velocity_downloads).
+net = { package = "servo-net", version = "=0.8.0" }
 
 # Windows: ANGLE (WARP) instead of WGL, as in engines/servo-probe.
 [target.'cfg(windows)'.dependencies]
 servo = { version = "=0.8.0", features = ["no-wgl"] }
 
-# Servo's network layer with Velocity's two changes (engines/patches/servo-net):
-# a proxy tunnel to the address's own port, and WebSocket through the proxy.
+# Servo's network layer with Velocity's changes (engines/patches/servo-net):
+# a proxy tunnel to the address's own port, WebSocket through the proxy, and
+# downloads handed to the browser.
 [patch.crates-io]
 servo-net = { path = "../patches/servo-net" }
 # One SQLite for the whole program (engines/patches/SQLITE.md).

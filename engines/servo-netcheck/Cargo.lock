@@ -7727,6 +7727,7 @@ dependencies = [
  "dpi",
  "rustls",
  "servo",
+ "servo-net",
  "url",
 ]
 
