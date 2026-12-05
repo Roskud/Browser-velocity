@@ -202,6 +202,20 @@ function out(text) { document.title = "Velocity Media: " + text; }
 })();
 </script></body></html>"#;
 
+/// A page that asks for full screen when clicked; its title says what
+/// came of it.
+const FULLSCREEN_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Velocity Fullscreen Page</title></head>
+<body style="margin:0"><button id="go" style="position:fixed;left:0;top:0;width:100%;height:40%">full screen</button>
+<script>
+document.getElementById("go").addEventListener("click", function () {
+  document.documentElement.requestFullscreen().then(function () {}, function (e) { document.title = "Velocity Fullscreen: refused " + e; });
+});
+document.addEventListener("fullscreenchange", function () {
+  document.title = "Velocity Fullscreen: " + (document.fullscreenElement ? "in" : "out");
+});
+requestAnimationFrame(function () { requestAnimationFrame(function () { setTimeout(function () { document.title += " (painted)"; }, 50); }); });
+</script></body></html>"#;
+
 /// A page that plays the tone once, by itself (muted, so that it may).
 const PLAYING_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Velocity Playing Page</title></head>
 <body><audio src="/tone.wav" autoplay muted></audio></body></html>"#;
@@ -591,6 +605,12 @@ fn serve(
             MEDIA_PAGE.as_bytes().to_vec(),
         ),
         "/tone.wav" => ("200 OK", "audio/wav", "", tone_wav()),
+        "/fullscreen-page" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            "",
+            FULLSCREEN_PAGE.as_bytes().to_vec(),
+        ),
         "/playing-page" => (
             "200 OK",
             "text/html; charset=utf-8",
@@ -1365,6 +1385,11 @@ impl SelfTest {
                     name: "sound_is_decoded_and_played_by_the_engine",
                     timeout: second(30),
                     run: step_media,
+                },
+                Step {
+                    name: "page_fullscreen_is_entered_and_left",
+                    timeout: second(20),
+                    run: step_page_fullscreen,
                 },
                 Step {
                     name: "tab_shows_that_it_plays",
@@ -7819,6 +7844,80 @@ fn step_media(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         return Poll::Pending;
     };
     media_verdict(&said)
+}
+
+/// A page's own full screen (a video's button): a click on the page asks
+/// for it, the window goes full screen with it, and when the browser leaves
+/// it (Escape), the page is told and leaves it too.
+fn step_page_fullscreen(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    if crate::webview::engine::Engine::current() != crate::webview::engine::Engine::Servo {
+        return Poll::Skip("checked on Servo, whose full screen the browser wires itself".into());
+    }
+    let url = test.server.url("/fullscreen-page");
+    let Some(id) = test.first_tab else {
+        return Poll::Fail("no tab".into());
+    };
+    let core = &mut app.core;
+    let Some(win) =
+        main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
+    else {
+        return Poll::Fail("no window".into());
+    };
+    if first {
+        test.find_phase = 0;
+        test.upload_clicks = 0;
+        test.upload_clicked = None;
+        win.activate_tab(core, id);
+        win.navigate_display(core, id, &url, true, false);
+        return Poll::Pending;
+    }
+    let Some(title) = win
+        .strip
+        .get(id)
+        .filter(|tab| !tab.loading && tab.url == url)
+        .map(|tab| tab.title.clone())
+    else {
+        return Poll::Pending;
+    };
+    let window_full = win.window.fullscreen().is_some();
+    test.progress = Some(format!(
+        "phase {}; clicks sent: {}; title: {title:?}; window full screen: {window_full}",
+        test.find_phase, test.upload_clicks
+    ));
+    match test.find_phase {
+        0 if title.starts_with("Velocity Fullscreen: refused") => Poll::Fail(title),
+        0 if win.page_fullscreen && window_full && title == "Velocity Fullscreen: in" => {
+            // Escape, as the browser handles it.
+            win.set_page_fullscreen(false);
+            test.find_phase = 1;
+            Poll::Pending
+        }
+        0 => {
+            if title.ends_with(PAINTED)
+                && test
+                    .upload_clicked
+                    .is_none_or(|at| at.elapsed() > CLICK_PATIENCE)
+            {
+                let page_height = (win.logical_size().1 - win.chrome_height()).max(100.0);
+                let clicked = win
+                    .view(id)
+                    .is_some_and(|view| view.synthetic_left_click(80.0, page_height * 0.2));
+                if !clicked {
+                    return Poll::Fail("the click could not be sent".into());
+                }
+                test.upload_clicks += 1;
+                test.upload_clicked = Some(Instant::now());
+            }
+            Poll::Pending
+        }
+        1 if title == "Velocity Fullscreen: out" && !window_full && !win.page_fullscreen => {
+            Poll::Pass(format!(
+                "a click took the page and the window full screen ({} click(s)); Escape took both out",
+                test.upload_clicks
+            ))
+        }
+        _ => Poll::Pending,
+    }
 }
 
 /// A tab whose page plays sound says so (its sound icon), from the
