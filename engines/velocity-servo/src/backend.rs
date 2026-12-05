@@ -248,8 +248,16 @@ impl EngineState {
         {
             return;
         }
-        if let Some(webview) = previous.and_then(|previous| previous.webview.borrow().clone()) {
-            webview.set_focused(false);
+        // A popup of the browser's takes the keys and leaves the view it
+        // was opened for its focus: a page's list or menu stays open for
+        // the choice made in it.
+        let popup = self
+            .core_of(layer)
+            .is_some_and(|core| matches!(core.kind, Kind::Ui { popup: true, .. }));
+        if !popup {
+            if let Some(webview) = previous.and_then(|previous| previous.webview.borrow().clone()) {
+                webview.set_focused(false);
+            }
         }
         if let Some(webview) = layer.webview.borrow().clone() {
             webview.set_focused(true);
@@ -531,6 +539,7 @@ impl Backend for ServoBackend {
             context,
             Kind::Ui {
                 flavor: spec.flavor,
+                popup: spec.rounded,
             },
             spec.bounds,
             spec.visible,

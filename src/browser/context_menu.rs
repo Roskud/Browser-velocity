@@ -41,6 +41,9 @@ pub struct ContextTarget {
     pub source_url: Option<String>,
     pub is_image: bool,
     pub selection: Option<String>,
+    /// The menu is a page's list to choose from (a `<select>`, for an
+    /// engine that has the browser show it): its entries are all there is.
+    pub choice_list: bool,
 }
 
 /// What the menu depends on besides the target.
@@ -360,6 +363,13 @@ fn action_icon(action: &ContextAction) -> &'static str {
 /// what the engine offers (without the entries the browser replaces).
 pub fn build(target: &ContextTarget, config: &MenuConfig, engine: &[ContextMenuItem]) -> PageMenu {
     let mut menu = PageMenu::default();
+    // A page's list to choose from: its choices, nothing of the browser's.
+    let no_target = ContextTarget::default();
+    let (target, config) = if target.choice_list {
+        (&no_target, &MenuConfig::default())
+    } else {
+        (target, config)
+    };
     let add_action = |menu: &mut PageMenu,
                       label: String,
                       label_params: Option<LabelParams>,
@@ -449,7 +459,10 @@ pub fn build(target: &ContextTarget, config: &MenuConfig, engine: &[ContextMenuI
     }
     // The page itself (not a link, an image or a selection): its
     // screenshot, last, as other browsers have it.
-    let on_page = target.link_url.is_none() && !target.is_image && target.selection.is_none();
+    let on_page = target.link_url.is_none()
+        && !target.is_image
+        && target.selection.is_none()
+        && !target.choice_list;
     if on_page && config.web_page {
         if !menu.rows.is_empty() {
             menu.rows.push(MenuRow::separator());
@@ -470,6 +483,36 @@ pub fn build(target: &ContextTarget, config: &MenuConfig, engine: &[ContextMenuI
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_list_to_choose_from_shows_its_choices_only() {
+        let choice = |id: i32, label: &str, checked: bool| ContextMenuItem {
+            id,
+            name: "selectOption".into(),
+            label: label.into(),
+            kind: "radio".into(),
+            enabled: true,
+            checked,
+            shortcut: String::new(),
+        };
+        let target = ContextTarget {
+            choice_list: true,
+            ..ContextTarget::default()
+        };
+        let config = MenuConfig {
+            web_page: true,
+            ..MenuConfig::default()
+        };
+        let menu = build(
+            &target,
+            &config,
+            &[choice(0, "Apple", false), choice(1, "Banana", true)],
+        );
+        let labels: Vec<&str> = menu.rows.iter().map(|row| row.label.as_str()).collect();
+        assert_eq!(labels, ["Apple", "Banana"]);
+        assert_eq!(menu.rows[1].checked, Some(true));
+        assert!(menu.actions.is_empty());
+    }
 
     fn engine_item(name: &str, label: &str, id: i32, kind: &str) -> ContextMenuItem {
         ContextMenuItem {

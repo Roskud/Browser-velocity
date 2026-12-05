@@ -35,8 +35,10 @@ use crate::surface::{Layer, Surface};
 
 /// What a view is, for what it lets through.
 pub enum Kind {
-    /// The browser's interface: only its own documents.
-    Ui { flavor: UrlFlavor },
+    /// The browser's interface: only its own documents. `popup`: a popup
+    /// over the window (a menu, a list), which takes the keys but leaves the
+    /// view it was opened for its focus, as a system popup does.
+    Ui { flavor: UrlFlavor, popup: bool },
     /// A tab: the navigation policy and the tab's shared state.
     Content { shared: Rc<ContentShared> },
     /// An extension's window: pages of that extension only.
@@ -60,6 +62,8 @@ pub struct ViewCore {
     failed: Cell<bool>,
     /// Page menus waiting for the browser's answer, by request.
     menus: RefCell<HashMap<u64, servo::ContextMenu>>,
+    /// `<select>` pickers waiting for the browser's answer, by request.
+    selects: RefCell<HashMap<u64, servo::SelectElement>>,
     next_request: Cell<u64>,
     pub engine: Weak<EngineState>,
 }
@@ -83,6 +87,7 @@ impl ViewCore {
             failed: Cell::new(false),
             last_input: Cell::new(None),
             menus: RefCell::new(HashMap::new()),
+            selects: RefCell::new(HashMap::new()),
             next_request: Cell::new(0),
             engine,
         }
@@ -269,6 +274,7 @@ impl ViewCore {
             source_url: info.image_url.map(String::from),
             is_image: flags.contains("Image"),
             selection: None,
+            choice_list: false,
         };
         self.menus.borrow_mut().insert(request, menu);
         let sink = self.sink.clone();
@@ -295,8 +301,83 @@ impl ViewCore {
         }
     }
 
+    /// A `<select>`'s list: shown as the browser's page menu under the
+    /// element, its options to choose from, the chosen ones checked.
+    fn select_element(&self, select: servo::SelectElement) {
+        if !matches!(self.kind, Kind::Content { .. }) {
+            return select.submit();
+        }
+        let request = self.next_request.get() + 1;
+        self.next_request.set(request);
+        let chosen = select.selected_options();
+        let option = |option: &servo::SelectElementOption| {
+            Some(velocity_browser::webview::events::ContextMenuItem {
+                id: i32::try_from(option.id).ok()?,
+                name: "selectOption".into(),
+                label: option.label.clone(),
+                kind: "radio".into(),
+                enabled: !option.is_disabled,
+                checked: chosen.contains(&option.id),
+                shortcut: String::new(),
+            })
+        };
+        let separator = || velocity_browser::webview::events::ContextMenuItem {
+            id: -1,
+            name: String::new(),
+            label: String::new(),
+            kind: "separator".into(),
+            enabled: true,
+            checked: false,
+            shortcut: String::new(),
+        };
+        let mut items = Vec::new();
+        for entry in select.options() {
+            match entry {
+                servo::SelectElementOptionOrOptgroup::Option(one) => items.extend(option(one)),
+                servo::SelectElementOptionOrOptgroup::Optgroup { options, .. } => {
+                    items.push(separator());
+                    items.extend(options.iter().filter_map(option));
+                    items.push(separator());
+                }
+            }
+        }
+        let at = select.position();
+        let scale = self.surface.scale.get();
+        let (x, y) = (at.min.x as f64 / scale, at.max.y as f64 / scale);
+        self.selects.borrow_mut().insert(request, select);
+        self.sink.send(ViewEvent::ContextMenu {
+            request,
+            x,
+            y,
+            items,
+            target: velocity_browser::browser::context_menu::ContextTarget {
+                choice_list: true,
+                ..Default::default()
+            },
+        });
+    }
+
     /// Answers a page menu: the entry of Servo's chosen, or none.
     fn answer_menu(&self, request: u64, item: Option<i32>) {
+        tracing::debug!(request, ?item, "page menu answered");
+        if let Some(mut select) = self.selects.borrow_mut().remove(&request) {
+            if let Some(id) = item.and_then(|id| usize::try_from(id).ok()) {
+                let chosen = if select.allow_select_multiple() {
+                    let mut chosen = select.selected_options();
+                    match chosen.iter().position(|one| *one == id) {
+                        Some(at) => {
+                            chosen.remove(at);
+                        }
+                        None => chosen.push(id),
+                    }
+                    chosen
+                } else {
+                    vec![id]
+                };
+                select.select(chosen);
+            }
+            return select.submit();
+        }
         let Some(menu) = self.menus.borrow_mut().remove(&request) else {
             return;
         };
@@ -317,7 +398,7 @@ impl ViewCore {
     /// Whether the navigation of the view's top document to `url` may go on.
     fn may_navigate(&self, url: &str) -> bool {
         match &self.kind {
-            Kind::Ui { flavor } => classify_origin(*flavor, url) == OriginKind::Ui,
+            Kind::Ui { flavor, .. } => classify_origin(*flavor, url) == OriginKind::Ui,
             Kind::Content { shared } => shared.on_navigation(&self.sink, url.to_string()),
             Kind::Popup { extension } => {
                 velocity_browser::extensions::id::extension_of_url(url) == Some(extension.as_str())
@@ -345,7 +426,7 @@ impl ViewCore {
             Kind::Content { shared } => {
                 shared.deliver_message(&self.sink, message.source_url, message.body)
             }
-            Kind::Ui { flavor } => {
+            Kind::Ui { flavor, .. } => {
                 if classify_origin(*flavor, &message.source_url) == OriginKind::Ui
                     && message.body.len() <= velocity_browser::security::ipc::MAX_MESSAGE_BYTES
                 {
@@ -598,6 +679,7 @@ impl WebViewDelegate for ViewCore {
                     }
                 }
             }
+            EmbedderControl::SelectElement(select) => self.select_element(select),
             EmbedderControl::ContextMenu(menu) => {
                 if let Some(webview) = self.webview() {
                     self.context_menu(webview, menu);

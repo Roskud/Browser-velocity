@@ -2610,6 +2610,7 @@ fn attach_context_menu(
                         com_bool(|v| about.HasSelection(v)),
                         com_string(|v| about.SelectionText(v)),
                     ),
+                    choice_list: false,
                 };
                 // Raw pixels from the view's corner; the browser lays out in
                 // logical pixels.
