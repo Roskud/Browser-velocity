@@ -260,7 +260,7 @@ pub fn background_path(document: &Map<String, Value>) -> Option<String> {
 /// each by its own address (extension pages allow no inline script). A
 /// service worker runs here as a page script, after a few stand-ins of a
 /// worker's environment.
-fn made_background_page(document: &Map<String, Value>) -> Option<String> {
+fn made_background_page(document: &Map<String, Value>, files_dir: &Path) -> Option<String> {
     let background = document.get("background")?;
     let escape = |text: &str| {
         text.replace('&', "&amp;")
@@ -270,6 +270,12 @@ fn made_background_page(document: &Map<String, Value>) -> Option<String> {
     let mut html = String::from("<!DOCTYPE html>\n<meta charset=\"utf-8\">\n");
     if let Some(worker) = background.get("service_worker").and_then(Value::as_str) {
         let worker = inner_path(worker)?;
+        // A copy given windows for WebView2 starts its worker through
+        // Velocity's shim there; the runtime has chrome.windows itself, and
+        // starts the extension's own.
+        let worker = crate::extensions::windows::original_worker(files_dir, &worker)
+            .and_then(|original| inner_path(&original))
+            .unwrap_or(worker);
         let module = background.get("type").and_then(Value::as_str) == Some("module");
         html.push_str(&format!("<script src=\"/{WORKER_SHIM}\"></script>\n"));
         html.push_str(&format!(
@@ -333,7 +339,7 @@ pub fn serve(
         }
         let (body, mime) = match own_file {
             "background.html" if background(document) == Some(Background::Made) => (
-                made_background_page(document).ok_or(Refused::NotFound)?,
+                made_background_page(document, files_dir).ok_or(Refused::NotFound)?,
                 mime_of("x.html"),
             ),
             "worker-environment.js" => (WORKER_ENVIRONMENT.to_string(), mime_of("x.js")),

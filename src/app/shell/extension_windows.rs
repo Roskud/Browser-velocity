@@ -373,9 +373,12 @@ impl App {
     /// windows gets its bridge, and those that went lose theirs, and their
     /// windows.
     pub(crate) fn extension_bridges_wanted(&mut self, present: &[(String, bool)]) {
+        // The browser's own runtime (Servo) gives extensions windows itself:
+        // no bridge, whatever their copy has for WebView2.
+        let own_runtime = crate::extensions::runtime::shared::installed();
         let wanted: Vec<String> = present
             .iter()
-            .filter(|(_, running)| *running)
+            .filter(|(_, running)| *running && !own_runtime)
             .filter_map(|(id, _)| {
                 let extension = self
                     .core
