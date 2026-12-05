@@ -334,6 +334,11 @@ impl ViewCore {
                     .cloned()
             }
         };
+        // Content scripts the engine put into this document before it said
+        // it started (the word that its parts before it are gone can come
+        // after them): only the engine's scripts have the view's secret, so
+        // the part is the one its channel names.
+        let endpoint = endpoint.or_else(|| self.ext_late_content_part(&said.part));
         tracing::debug!(
             part = %said.part,
             kind = said.message.get("type").and_then(serde_json::Value::as_str).unwrap_or(""),
@@ -347,6 +352,29 @@ impl ViewCore {
         if let Some(out) = shared::with(|host| host.message(&endpoint, &said.page, &said.message)) {
             shared::for_browser(out);
         }
+    }
+
+    /// The content scripts of the extension `part` names, in this view's
+    /// tab, started now.
+    fn ext_late_content_part(&self, part: &str) -> Option<Endpoint> {
+        let extension = part.strip_prefix("cs:")?;
+        if !velocity_browser::extensions::id::is_valid_id(extension) {
+            return None;
+        }
+        let tab = self.ext_tab.get()?;
+        let endpoint = Endpoint {
+            extension: extension.to_string(),
+            place: Place::ContentScript { tab, frame: 0 },
+        };
+        let started = shared::with(|host| {
+            host.part_started(endpoint.clone());
+            host.runtime().is_running(&endpoint)
+        })?;
+        if !started {
+            return None;
+        }
+        self.ext_parts.borrow_mut().push(endpoint.clone());
+        Some(endpoint)
     }
 
     /// The view's document goes: its parts stop.
