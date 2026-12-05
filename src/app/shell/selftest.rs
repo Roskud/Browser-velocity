@@ -4422,10 +4422,16 @@ fn step_site_switch(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             }
             Poll::Pending
         }
-        // Loaded again: the switch is still on.
+        // Loaded again: the switch is still on. A page that still carries
+        // what reached it before is the document before the reload, not
+        // yet replaced: it is asked again.
         4 => {
             match seen {
-                Some(seen) if seen["ready"] == "1" && seen.get("stored").is_some() => {
+                Some(seen)
+                    if seen["ready"] == "1"
+                        && seen.get("stored").is_some()
+                        && seen.get("changed").is_none() =>
+                {
                     if seen["stored"] != "true" {
                         return Poll::Fail(format!(
                             "the switch flipped on was not kept: the page loaded again found {seen}"
@@ -5170,6 +5176,20 @@ fn step_extension_windows(test: &mut SelfTest, app: &mut App, first: bool) -> Po
     }
     if !app.core.extensions_allowed {
         return Poll::Skip("the engine of this run runs no extensions".into());
+    }
+    // What this step checks is WebView2's: the windows Velocity gives an
+    // extension the engine runs itself, through its bridge page. Where the
+    // browser runs extensions itself (Servo), chrome.windows is the
+    // runtime's, and opening windows is not done yet there
+    // (docs/SERVO-EXTENSIONS.md).
+    if !crate::webview::engine::Engine::current()
+        .capabilities()
+        .chrome_extensions
+    {
+        return Poll::Skip(
+            "Velocity's windows for extensions are WebView2's; on Servo chrome.windows.create is not done yet (docs/SERVO-EXTENSIONS.md)"
+                .into(),
+        );
     }
     let Some(tab) = test.first_tab else {
         return Poll::Fail("no tab".into());
