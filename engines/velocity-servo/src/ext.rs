@@ -250,12 +250,18 @@ pub fn deliver_script(secret: &str, part: &str, message: &Value) -> String {
 pub fn content_script(
     secret: &str,
     extension: &str,
+    address: &str,
     data: &Value,
     injection: &Injection,
     scripts: &[String],
     sheets: &[String],
 ) -> String {
     let key = serde_json::to_string(secret).unwrap_or_default();
+    // The document they are for: run in the view later, the script may meet
+    // the document before or the one after (another page, perhaps one the
+    // extension may not see), and then does nothing.
+    let address =
+        serde_json::to_string(address.split('#').next().unwrap_or_default()).unwrap_or_default();
     let part = serde_json::to_string(&content_part(extension)).unwrap_or_default();
     let css = serde_json::to_string(&sheets.join("\n")).unwrap_or_default();
     let code = scripts.join("\n;\n");
@@ -285,6 +291,7 @@ pub fn content_script(
     };
     format!(
         r#"(() => {{
+  if (String(location.href).split('#')[0] !== {address}) return;
   const channel = window.__velocityExtChannel && window.__velocityExtChannel({key}, {part});
   if (!channel) return;
   const scope = {{ __velocityExtensionTransport: channel }};
@@ -308,7 +315,8 @@ pub struct Asked {
     pub deliver: Vec<(Endpoint, Value)>,
     pub start: Vec<(String, String)>,
     pub stop: Vec<String>,
-    pub inject: Vec<(u64, u64, Vec<(String, Injection)>)>,
+    /// (tab, frame, the address of the document they are for, injections)
+    pub inject: Vec<(u64, u64, String, Vec<(String, Injection)>)>,
     pub execute: Vec<Execution>,
     /// Code that ran (files, style), to report: by its token.
     pub executed: Vec<(u64, Result<Value, String>)>,
@@ -355,11 +363,11 @@ impl PartIo for Io {
         self.asked.borrow_mut().execute.push(execution.clone());
         (self.wake)();
     }
-    fn inject(&self, tab: u64, frame: u64, injections: &[(String, Injection)]) {
+    fn inject(&self, tab: u64, frame: u64, address: &str, injections: &[(String, Injection)]) {
         self.asked
             .borrow_mut()
             .inject
-            .push((tab, frame, injections.to_vec()));
+            .push((tab, frame, address.to_string(), injections.to_vec()));
         (self.wake)();
     }
 }
@@ -397,6 +405,7 @@ mod tests {
         let script = content_script(
             "s",
             "abc",
+            "https://example.com/page#top",
             &json!({"id": "abc"}),
             &injection,
             &["chrome.runtime.sendMessage(1)".into()],
@@ -406,6 +415,10 @@ mod tests {
         assert!(!script.contains("})(globalThis, globalThis.__velocityExtensionTransport);"));
         assert!(script.contains("__velocityExtChannel(\"s\", \"cs:abc\")"));
         assert!(script.contains("window.addEventListener(\"load\", run"));
+        // Only in the document it is for.
+        assert!(script.contains(
+            "if (String(location.href).split('#')[0] !== \"https://example.com/page\") return;"
+        ));
     }
 
     #[test]

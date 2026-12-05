@@ -39,8 +39,10 @@ pub trait PartIo {
     fn start_background(&self, extension: &str, url: &str);
     fn stop_background(&self, extension: &str);
     /// Puts these extensions' content scripts into frame `frame` of tab
-    /// `tab` (0: its top frame), each at its `run_at`.
-    fn inject(&self, tab: u64, frame: u64, injections: &[(String, Injection)]);
+    /// `tab` (0: its top frame), each at its `run_at` - only into the
+    /// document at `address` they are for: if the frame shows another by
+    /// then, they are not run there.
+    fn inject(&self, tab: u64, frame: u64, address: &str, injections: &[(String, Injection)]);
     /// Runs code an extension asked for (`scripting.executeScript`...) in
     /// tab `execution.tab`'s top document, then reports it: a function
     /// through the extension's content-script channel in the tab (a bridge
@@ -341,7 +343,7 @@ impl Host {
         let private = self.tabs.get(&tab).is_some_and(|info| info.private);
         let injections = self.runtime.injections(tab, address, frame == 0, private);
         if !injections.is_empty() {
-            self.io.inject(tab, frame, &injections);
+            self.io.inject(tab, frame, address, &injections);
         }
     }
 
@@ -596,7 +598,7 @@ mod tests {
                 execution.token, execution.tab, execution.code
             ));
         }
-        fn inject(&self, tab: u64, frame: u64, injections: &[(String, Injection)]) {
+        fn inject(&self, tab: u64, frame: u64, _: &str, injections: &[(String, Injection)]) {
             let js: Vec<&str> = injections
                 .iter()
                 .flat_map(|(_, each)| each.js.iter().map(String::as_str))

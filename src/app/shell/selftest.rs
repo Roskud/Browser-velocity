@@ -784,6 +784,8 @@ pub struct SelfTest {
     /// Start of the idle measurement: when, and the processor time used
     /// until then by the browser process and by the engine (ms).
     idle_start: Option<(Instant, u64, u64)>,
+    /// The browser's threads when the idle measurement started.
+    idle_threads: Vec<crate::performance::ThreadCpu>,
     /// Progress of the page-menu step, what its menu looked like and which
     /// load of the page was on screen before the engine's refresh.
     menu_phase: u8,
@@ -1467,6 +1469,7 @@ impl SelfTest {
             names: None,
             webrtc: None,
             idle_start: None,
+            idle_threads: Vec::new(),
             menu_phase: 0,
             menu_shape: (0, 0),
             menu_load: 0,
@@ -9376,6 +9379,7 @@ fn step_idle(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         let Some(own) = own() else {
             return Poll::Skip("processor time of the process is not available".into());
         };
+        test.idle_threads = crate::performance::current_threads_cpu();
         test.idle_start = Some((Instant::now(), own, engine_cpu_ms(app)));
         return Poll::Pending;
     };
@@ -9394,8 +9398,20 @@ fn step_idle(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     } else {
         "the web engine's share included (it runs in that process)".to_string()
     };
+    // Which of the process's threads used the time: with the engine in the
+    // process (Servo), which part of it.
+    let busiest = crate::performance::busiest_threads(
+        &test.idle_threads,
+        &crate::performance::current_threads_cpu(),
+        5,
+    );
+    let busiest = if busiest.is_empty() {
+        String::new()
+    } else {
+        format!("; busiest threads: {}", busiest.join(", "))
+    };
     let detail = format!(
-        "over {:.1} s of idling the browser process used {own_used} ms of processor time ({:.1} % of one core), {engine}",
+        "over {:.1} s of idling the browser process used {own_used} ms of processor time ({:.1} % of one core), {engine}{busiest}",
         elapsed.as_secs_f64(),
         own_used as f64 * 100.0 / wall_ms as f64,
     );
