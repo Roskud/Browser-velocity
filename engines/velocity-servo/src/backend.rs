@@ -308,6 +308,7 @@ impl EngineState {
         first_url: Option<Url>,
         private: bool,
         sink: ViewSink,
+        scripts: &[String],
     ) -> Result<Rc<ViewCore>> {
         let surface = self.surface(parent)?;
         let servo = self.servo(context);
@@ -316,6 +317,10 @@ impl EngineState {
         let user_content = Rc::new(UserContentManager::new(&servo));
         user_content.add_script(Rc::new(UserScript::new(bridge::script(&secret), None)));
         user_content.add_script(Rc::new(UserScript::new(ICONS_SCRIPT.to_string(), None)));
+        // The view's own, after the bridge they may speak through.
+        for script in scripts {
+            user_content.add_script(Rc::new(UserScript::new(script.clone(), None)));
+        }
         let core = Rc::new(ViewCore::new(
             kind,
             layer.clone(),
@@ -329,6 +334,9 @@ impl EngineState {
             .delegate(core.clone())
             .user_content_manager(user_content)
             .private(private)
+            // A context of its own (a proxy's) keeps its cookies and storage
+            // apart, as with WebView2 (engines/patches/servo, item 2).
+            .network_partition(partition(context))
             .hidpi_scale_factor(Scale::new(surface.scale.get() as f32));
         if let Some(url) = first_url {
             builder = builder.url(url);
@@ -675,6 +683,7 @@ impl Backend for ServoBackend {
             Some(url),
             false,
             sink,
+            &[],
         )?;
         let view = ServoUi(core);
         view.set_appearance(spec.appearance);
@@ -701,6 +710,7 @@ impl Backend for ServoBackend {
             Some(url),
             false,
             sink,
+            &[],
         )?;
         Ok(Box::new(ServoPopup(core)))
     }
@@ -724,6 +734,14 @@ impl Backend for ServoBackend {
                 .map_err(|err| tracing::warn!(%err, "an address Servo cannot load"))
                 .ok()
         });
+        // Saved passwords offered to its pages, and what they sign in with
+        // saved (the page script speaks through the bridge's `window.ipc`).
+        let scripts: Vec<String> = spec
+            .settings
+            .password_assist
+            .then(|| velocity_browser::passwords::assist::page_script(!spec.private))
+            .into_iter()
+            .collect();
         let core = self.0.make_view(
             parent,
             context,
@@ -733,6 +751,7 @@ impl Backend for ServoBackend {
             first_url,
             spec.private,
             sink,
+            &scripts,
         )?;
         core.deny_notifications
             .set(spec.settings.block_notification_requests);
@@ -814,4 +833,19 @@ fn route(context: &NetContext) -> Option<String> {
     context
         .gateway_port
         .map(|port| format!("http://127.0.0.1:{port}"))
+}
+
+/// The network partition of a view of `context`: none for the default
+/// context's (the profile's own cookies and storage), and for another the
+/// name of its folder, as WebView2 keeps its data (letters, digits and
+/// dashes: a name Servo takes for a partition).
+fn partition(context: &NetContext) -> Option<String> {
+    if context.name == velocity_browser::tabs::DEFAULT_CONTEXT {
+        return None;
+    }
+    context
+        .data_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_owned)
 }
