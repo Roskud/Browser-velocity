@@ -7591,6 +7591,8 @@ fn step_clear_data(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
 
 /// How long the idle measurement lasts.
 const IDLE_WINDOW: Duration = Duration::from_secs(3);
+/// How long the window is left to settle before it is measured idling.
+const IDLE_SETTLE: Duration = Duration::from_secs(1);
 
 /// How many tabs `step_many_tabs` opens.
 const MANY_TABS: usize = 20;
@@ -7856,14 +7858,21 @@ fn engine_cpu_ms(app: &App) -> u64 {
 fn step_idle(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     let own = || crate::performance::current_process_usage().map(|usage| usage.cpu_ms);
     if first {
+        test.idle_start = None;
+        return Poll::Pending;
+    }
+    // The window settles first: what the step before left moving (a notice
+    // going, the toolbar's height easing back) is not idling. An engine
+    // drawing in software (Servo) spends a good part of a second on that.
+    if test.step_started.elapsed() < IDLE_SETTLE {
+        return Poll::Pending;
+    }
+    let Some((started, own_before, engine_before)) = test.idle_start else {
         let Some(own) = own() else {
             return Poll::Skip("processor time of the process is not available".into());
         };
         test.idle_start = Some((Instant::now(), own, engine_cpu_ms(app)));
         return Poll::Pending;
-    }
-    let Some((started, own_before, engine_before)) = test.idle_start else {
-        return Poll::Fail("the measurement was not started".into());
     };
     let elapsed = started.elapsed();
     if elapsed < IDLE_WINDOW {
