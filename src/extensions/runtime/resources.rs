@@ -374,6 +374,29 @@ pub fn serve(
     })
 }
 
+/// [`serve`] for the extension `id`, with its pages' policy naming its own
+/// origin beside `'self'`: an engine that does not match `'self'` with an
+/// address of a scheme it does not know (Servo: its policy check reads such
+/// an origin as opaque) would otherwise refuse the extension its own
+/// scripts. `chrome-extension://<id>` is that same origin - the policy
+/// allows nothing more.
+pub fn serve_as(
+    id: &str,
+    document: &Map<String, Value>,
+    files_dir: &Path,
+    path: &str,
+    initiator: &Initiator,
+) -> Result<Served, Refused> {
+    let mut served = serve(document, files_dir, path, initiator)?;
+    let own = format!("'self' chrome-extension://{id}");
+    for (name, value) in served.headers.iter_mut() {
+        if *name == "Content-Security-Policy" {
+            *value = value.replace("'self'", &own);
+        }
+    }
+    Ok(served)
+}
+
 /// `%xx` decoded; None if that is not UTF-8 or decodes to a separator.
 fn percent_decode(path: &str) -> Option<String> {
     let bytes = path.as_bytes();
@@ -471,6 +494,22 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn the_policy_names_the_extension_s_own_origin_beside_self() {
+        let manifest = document(json!({"manifest_version": 3, "name": "S", "version": "1"}));
+        let dir = folder("as", &["popup.html", "a.js"]);
+        let page = serve_as("abc", &manifest, &dir.0, "popup.html", &Initiator::Itself).unwrap();
+        assert!(page.headers.contains(&(
+            "Content-Security-Policy",
+            "script-src 'self' chrome-extension://abc 'wasm-unsafe-eval'; object-src 'self' chrome-extension://abc;".into()
+        )));
+        let script = serve_as("abc", &manifest, &dir.0, "a.js", &Initiator::Itself).unwrap();
+        assert_eq!(
+            script,
+            serve(&manifest, &dir.0, "a.js", &Initiator::Itself).unwrap()
+        );
     }
 
     #[test]

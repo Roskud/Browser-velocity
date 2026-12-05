@@ -135,6 +135,34 @@ WebView2 запускает расширения Chrome сам (`src/extensions/
 `ui-tests/tests/extension-api.spec.js` (10 тестов). В Servo не проверено —
 моста там ещё нет.
 
+## Проверено на Servo: engines/servo-extcheck
+
+Сквозная проверка runtime на живом Servo 0.8 (workflow «Servo extensions»,
+Windows и Linux). Маленькое расширение MV3 (фон — service worker, content
+script, `storage`):
+- фон работает на странице, которую собирает браузер
+  (`chrome-extension://<id>/_velocity/background.html`, `resources::serve_as`),
+  заменители окружения worker'а подключаются первыми;
+- `api.js` ставится в страницу фона и в страницу сайта через
+  `UserContentManager` до скриптов страницы;
+- мост — `prompt()` с меткой, который встраивающий код сразу закрывает (как
+  `bridge.rs` агента A), ответы браузера выполняются в странице частью
+  (`window.__velocityExtDeliver(...)`);
+- content script отправляет сообщение, фон сохраняет его в
+  `chrome.storage.local` и отвечает; файл `storage-local.json` на диске;
+- content script (мир страницы, канал не закрыт) получает отказ в storage;
+- страница расширения не выполняет чужой скрипт (`data:`), CSP действует.
+  Без CSP эта проверка падает — значит, она что-то проверяет.
+
+Прогон здесь (Linux, debug): 5 из 5.
+
+**Найдено при проверке: `'self'` в CSP.** Servo проверяет `'self'` через
+origin, который для незнакомой схемы непрозрачный, поэтому
+`script-src 'self'` запрещал странице расширения её же скрипты (страница
+фона загружалась, но ни один скрипт не выполнялся). `resources::serve_as`
+дописывает рядом с `'self'` явный источник `chrome-extension://<id>` — это тот
+же origin, политика не разрешает ничего лишнего.
+
 ## Content scripts без изолированного мира
 
 В Servo нет изолированных миров: content script выполняется в мире страницы,

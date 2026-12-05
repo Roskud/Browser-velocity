@@ -1,0 +1,538 @@
+//! Velocity on Servo: the browser's own extension runtime, end to end
+//! (docs/SERVO-EXTENSIONS.md).
+//!
+//! A small extension (written to a folder here, Manifest V3, a background
+//! service worker and a content script) is run the way the browser on Servo
+//! is to run extensions:
+//!
+//! - its background in a view of its own, at the page the browser makes
+//!   (`chrome-extension://<id>/_velocity/background.html`), served by the
+//!   runtime's `resources::serve` through a `chrome-extension` handler;
+//! - the `chrome` object (`api.js`) put into its page and into a site's
+//!   page with Servo's `UserContentManager`, before the pages' own scripts;
+//! - the bridge: a part's message is a `prompt()` the embedder answers at
+//!   once, and the browser's messages to a part are run in its page;
+//! - the runtime (`extensions::runtime::calls`) answering every message.
+//!
+//! The content script asks its background, which keeps what it was sent in
+//! `chrome.storage.local` and answers; the content script, a page's world on
+//! Servo, gets no storage of its own. Each check is printed as "pass/FAIL
+//! name: detail"; the exit code says whether all passed.
+
+use std::cell::{Cell, RefCell};
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use dpi::PhysicalSize;
+use serde_json::{Value, json};
+use servo::{
+    EmbedderControl, EventLoopWaker, JSValue, LoadStatus, RenderingContext, Servo, ServoBuilder,
+    SimpleDialog, SoftwareRenderingContext, UserContentManager, UserScript, WebView,
+    WebViewBuilder, WebViewDelegate, WebViewId,
+};
+use velocity_browser::extensions::manifest::Manifest;
+use velocity_browser::extensions::runtime::access::Access;
+use velocity_browser::extensions::runtime::calls::{Caller, Extension, Runtime};
+use velocity_browser::extensions::runtime::messaging::{Endpoint, Place};
+use velocity_browser::extensions::runtime::resources::{Body, Initiator, serve_as};
+use velocity_browser::extensions::runtime::tabs::{TabInfo, WindowsOfCaller};
+
+const ID: &str = "abcdefghijklmnopabcdefghijklmnop";
+/// What a bridge prompt of the extension's parts starts with.
+const MARK: &str = "\u{1}velocity-ext\n";
+const API: &str = include_str!("../../../src/extensions/runtime/api.js");
+
+const MANIFEST: &str = r#"{
+  "manifest_version": 3,
+  "name": "Velocity check",
+  "version": "1.0",
+  "permissions": ["storage"],
+  "background": { "service_worker": "bg.js" },
+  "content_scripts": [{ "matches": ["http://127.0.0.1/*"], "js": ["content.js"] }]
+}"#;
+
+const BACKGROUND: &str = r#"
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  chrome.storage.local
+    .set({ got: message })
+    .then(() => chrome.storage.local.get("got"))
+    .then((items) => sendResponse({ ok: true, stored: items.got, tab: sender.tab ? sender.tab.id : null }))
+    .catch((error) => sendResponse({ ok: false, error: String(error) }));
+  return true;
+});
+document.title = "background ready " + typeof self.skipWaiting;
+"#;
+
+const CONTENT: &str = r#"
+chrome.runtime.sendMessage({ hello: 1 }).then(
+  (answer) => { document.title = "answered " + JSON.stringify(answer); },
+  (error) => { document.title = "error " + error.message; }
+);
+chrome.storage.local.get("got").then(
+  () => { window.__storage = "had it"; },
+  (error) => { window.__storage = "refused: " + error.message; }
+);
+"#;
+
+#[derive(Clone)]
+struct Waker(Arc<AtomicBool>);
+
+impl EventLoopWaker for Waker {
+    fn clone_box(&self) -> Box<dyn EventLoopWaker> {
+        Box::new(self.clone())
+    }
+    fn wake(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// A view's events, and the bridge messages of its parts.
+#[derive(Default)]
+struct Delegate {
+    complete: Cell<bool>,
+    title: RefCell<Option<String>>,
+    messages: Rc<RefCell<Vec<(WebViewId, String)>>>,
+}
+
+impl WebViewDelegate for Delegate {
+    fn notify_new_frame_ready(&self, webview: WebView) {
+        webview.paint();
+    }
+    fn notify_load_status_changed(&self, _webview: WebView, status: LoadStatus) {
+        if status == LoadStatus::Complete {
+            self.complete.set(true);
+        }
+    }
+    fn notify_page_title_changed(&self, _webview: WebView, title: Option<String>) {
+        *self.title.borrow_mut() = title;
+    }
+    fn show_console_message(
+        &self,
+        webview: WebView,
+        level: servo::ConsoleLogLevel,
+        message: String,
+    ) {
+        let url = webview.url().map(String::from).unwrap_or_default();
+        eprintln!("console {level:?} {url}: {message}");
+    }
+    fn show_embedder_control(&self, webview: WebView, control: EmbedderControl) {
+        if let EmbedderControl::SimpleDialog(SimpleDialog::Prompt(prompt)) = control {
+            if let Some(message) = prompt.message().strip_prefix(MARK) {
+                self.messages
+                    .borrow_mut()
+                    .push((webview.id(), message.to_string()));
+            }
+            // Answered at once: nobody is to see it.
+            prompt.dismiss();
+        }
+    }
+}
+
+/// `chrome-extension://`: the runtime's answer for the extension's files.
+struct ExtensionFiles {
+    manifest: serde_json::Map<String, Value>,
+    files: PathBuf,
+}
+
+impl servo::protocol_handler::ProtocolHandler for ExtensionFiles {
+    fn load<'a>(
+        &'a self,
+        request: &'a mut servo::protocol_handler::Request,
+        _done_chan: &mut servo::protocol_handler::DoneChannel,
+        _context: &servo::protocol_handler::FetchContext,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = servo::protocol_handler::Response> + Send + 'a>,
+    > {
+        use servo::protocol_handler::{
+            HttpStatus, NetworkError, ResourceFetchTiming, Response, ResponseBody,
+        };
+        let url = request.current_url();
+        let path = url.path().trim_start_matches('/').to_string();
+        // Only the extension itself loads its files in this check.
+        let answer = match serve_as(ID, &self.manifest, &self.files, &path, &Initiator::Itself) {
+            Ok(served) => served,
+            Err(refused) => {
+                return Box::pin(std::future::ready(Response::network_error(
+                    NetworkError::ResourceLoadError(format!("{refused:?}")),
+                )));
+            }
+        };
+        let bytes = match answer.body {
+            Body::Generated(text) => text.into_bytes(),
+            Body::File(path) => std::fs::read(path).unwrap_or_default(),
+        };
+        let mut response = Response::new(url, ResourceFetchTiming::new(request.timing_type()));
+        *response.body.lock() = ResponseBody::Done(bytes);
+        response.headers.insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static(answer.mime),
+        );
+        for (name, value) in answer.headers {
+            if let Ok(value) = http::HeaderValue::from_str(&value) {
+                response.headers.insert(name, value);
+            }
+        }
+        response.status = HttpStatus::default();
+        Box::pin(std::future::ready(response))
+    }
+
+    fn is_fetchable(&self) -> bool {
+        true
+    }
+
+    fn is_secure(&self) -> bool {
+        true
+    }
+}
+
+/// The script put into a part's page before its own: the bridge, the
+/// extension's facts, then `api.js` (and, for a content script, the
+/// content script once the page's document is parsed).
+fn part_script(manifest: &str, content: Option<&str>) -> String {
+    let mark = serde_json::to_string(MARK).expect("a string");
+    let mut script = format!(
+        r#"(() => {{
+  const send = window.prompt.bind(window);
+  let deliver = null;
+  window.__velocityExtensionTransport = {{
+    send(message) {{ send({mark} + JSON.stringify(message)); }},
+    onMessage(fn) {{ deliver = fn; }},
+  }};
+  Object.defineProperty(window, "__velocityExtDeliver", {{ value: (message) => deliver && deliver(message) }});
+  window.__velocityExtensionId = {id};
+  window.__velocityExtensionManifest = {manifest};
+}})();
+"#,
+        id = serde_json::to_string(ID).expect("a string"),
+    );
+    script.push_str(API);
+    if let Some(content) = content {
+        script.push_str(&format!(
+            "\nif (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', () => {{ {content} }}); else {{ {content} }}\n"
+        ));
+    }
+    script
+}
+
+/// A site: any request gets a small page.
+fn start_site() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a port for the site");
+    let port = listener.local_addr().expect("its address").port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            std::thread::spawn(move || {
+                let Ok(clone) = stream.try_clone() else {
+                    return;
+                };
+                let mut reader = BufReader::new(clone);
+                let mut line = String::new();
+                while reader.read_line(&mut line).is_ok_and(|read| read > 2) {
+                    line.clear();
+                }
+                let page = "<!doctype html><meta charset=utf-8><title>site</title><p>site</p>";
+                let mut stream = stream;
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
+                    page.len()
+                );
+            });
+        }
+    });
+    port
+}
+
+#[derive(Default)]
+struct Report {
+    failed: usize,
+    count: usize,
+}
+
+impl Report {
+    fn check(&mut self, name: &str, passed: bool, detail: impl AsRef<str>) {
+        self.count += 1;
+        if !passed {
+            self.failed += 1;
+        }
+        println!(
+            "{} {name}: {}",
+            if passed { "pass" } else { "FAIL" },
+            detail.as_ref()
+        );
+    }
+}
+
+fn evaluate(servo: &Servo, webview: &WebView, script: &str) -> String {
+    let answer: Rc<RefCell<Option<String>>> = Rc::default();
+    let slot = answer.clone();
+    webview.evaluate_javascript(script, move |result| {
+        *slot.borrow_mut() = Some(match result {
+            Ok(JSValue::String(text)) => text,
+            Ok(other) => format!("{other:?}"),
+            Err(err) => format!("error: {err:?}"),
+        });
+    });
+    let start = Instant::now();
+    while answer.borrow().is_none() && start.elapsed() < Duration::from_secs(20) {
+        servo.spin_event_loop();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    answer
+        .borrow()
+        .clone()
+        .unwrap_or_else(|| "no answer".into())
+}
+
+fn write_extension(dir: &Path) {
+    std::fs::create_dir_all(dir).expect("the extension's folder");
+    for (name, text) in [
+        ("manifest.json", MANIFEST),
+        ("bg.js", BACKGROUND),
+        ("content.js", CONTENT),
+    ] {
+        std::fs::write(dir.join(name), text).expect("an extension file");
+    }
+}
+
+fn main() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let started = Instant::now();
+    let mut report = Report::default();
+    let root = std::env::temp_dir().join(format!("velocity-extcheck-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (files, data) = (root.join("files"), root.join("data"));
+    write_extension(&files);
+
+    let manifest = Manifest::parse(MANIFEST.as_bytes()).expect("the manifest");
+    let document = manifest.document().clone();
+    let access = Access::of(&manifest, None, false);
+    let mut runtime = Runtime::default();
+    runtime.add(Extension::new(
+        ID.into(),
+        files.clone(),
+        data.clone(),
+        manifest,
+        access,
+    ));
+
+    let rendering: Rc<dyn RenderingContext> = Rc::new(
+        SoftwareRenderingContext::new(PhysicalSize {
+            width: 640,
+            height: 480,
+        })
+        .expect("a software rendering context"),
+    );
+    rendering
+        .make_current()
+        .expect("the rendering context made current");
+    let mut protocols = servo::protocol_handler::ProtocolRegistry::default();
+    protocols
+        .register(
+            "chrome-extension",
+            ExtensionFiles {
+                manifest: document,
+                files: files.clone(),
+            },
+        )
+        .expect("chrome-extension is not a scheme Servo keeps");
+    let servo = ServoBuilder::default()
+        .protocol_registry(protocols)
+        .event_loop_waker(Box::new(Waker(Arc::new(AtomicBool::new(false)))))
+        .build();
+
+    let messages: Rc<RefCell<Vec<(WebViewId, String)>>> = Rc::default();
+    let manifest_json = MANIFEST.replace('\n', " ");
+    let view = |address: &str, content: Option<&str>| {
+        let scripts = Rc::new(UserContentManager::new(&servo));
+        scripts.add_script(Rc::new(UserScript::new(
+            part_script(&manifest_json, content),
+            None,
+        )));
+        let delegate = Rc::new(Delegate {
+            messages: messages.clone(),
+            ..Delegate::default()
+        });
+        let webview = WebViewBuilder::new(&servo, rendering.clone())
+            .delegate(delegate.clone())
+            .user_content_manager(scripts)
+            .url(url::Url::parse(address).expect("an address"))
+            .build();
+        (webview, delegate)
+    };
+
+    let background_url = format!("chrome-extension://{ID}/_velocity/background.html");
+    let background_part = Endpoint {
+        extension: ID.into(),
+        place: Place::Background,
+    };
+    runtime.part_started(background_part.clone());
+    let (background, background_events) = view(&background_url, None);
+
+    let site = start_site();
+    let page_url = format!("http://127.0.0.1:{site}/page");
+    let content_part = Endpoint {
+        extension: ID.into(),
+        place: Place::ContentScript { tab: 1, frame: 0 },
+    };
+    // Wait for the background, then open the site (its content script's
+    // first message needs someone to answer).
+    let ready = |events: &Delegate| {
+        events
+            .title
+            .borrow()
+            .as_deref()
+            .is_some_and(|t| t.starts_with("background ready"))
+    };
+    let mut waited = Instant::now();
+    while !ready(&background_events) && waited.elapsed() < Duration::from_secs(60) {
+        servo.spin_event_loop();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let inside = evaluate(
+        &servo,
+        &background,
+        "[document.readyState, typeof chrome, typeof self.skipWaiting, document.scripts.length, location.href, self.origin].join(' | ')",
+    );
+    eprintln!("the background page: {inside}");
+    report.check(
+        "the_background_runs_in_the_browser_s_page",
+        ready(&background_events)
+            && background_events.title.borrow().as_deref() == Some("background ready function"),
+        format!(
+            "{background_url}: title {:?} (\"function\": the worker's stand-ins came first)",
+            background_events.title.borrow()
+        ),
+    );
+    runtime.part_started(content_part.clone());
+    let (tab, tab_events) = view(&page_url, Some(CONTENT));
+    let tabs = vec![TabInfo {
+        id: 1,
+        window_id: 1,
+        url: page_url.clone(),
+        title: "site".into(),
+        active: true,
+        ..TabInfo::default()
+    }];
+
+    // The bridge: each part's message to the runtime, and what it answers
+    // back into the parts' pages.
+    let parts = [
+        (
+            background.id(),
+            Caller {
+                endpoint: background_part.clone(),
+                url: background_url.clone(),
+                windows: WindowsOfCaller {
+                    current: Some(1),
+                    last_focused: Some(1),
+                },
+            },
+        ),
+        (
+            tab.id(),
+            Caller {
+                endpoint: content_part.clone(),
+                url: page_url.clone(),
+                windows: WindowsOfCaller {
+                    current: Some(1),
+                    last_focused: Some(1),
+                },
+            },
+        ),
+    ];
+    let answered = || {
+        tab_events
+            .title
+            .borrow()
+            .as_deref()
+            .is_some_and(|t| t.starts_with("answered") || t.starts_with("error"))
+    };
+    waited = Instant::now();
+    let mut carried = 0;
+    let mut settle: Option<Instant> = None;
+    // Until the background has answered, and a little after, for what is
+    // still on its way.
+    while settle.is_none_or(|since| since.elapsed() < Duration::from_secs(2))
+        && waited.elapsed() < Duration::from_secs(60)
+    {
+        if settle.is_none() && answered() {
+            settle = Some(Instant::now());
+        }
+        servo.spin_event_loop();
+        let pending: Vec<_> = messages.borrow_mut().drain(..).collect();
+        for (from, text) in pending {
+            let Some((_, caller)) = parts.iter().find(|(id, _)| *id == from) else {
+                continue;
+            };
+            let Ok(message) = serde_json::from_str::<Value>(&text) else {
+                continue;
+            };
+            carried += 1;
+            let effects = runtime.from_part(caller, &message, &tabs);
+            for (to, out) in effects.send {
+                let target = if to == background_part {
+                    &background
+                } else if to == content_part {
+                    &tab
+                } else {
+                    continue;
+                };
+                target.evaluate_javascript(format!("window.__velocityExtDeliver({out})"), |_| {});
+            }
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let title = tab_events.title.borrow().clone().unwrap_or_default();
+    report.check(
+        "a_content_script_s_message_is_answered_by_the_background",
+        title == r#"answered {"ok":true,"stored":{"hello":1},"tab":1}"#,
+        format!("the site's title {title:?}; bridge messages carried: {carried}"),
+    );
+    let stored = std::fs::read_to_string(data.join("storage-local.json")).unwrap_or_default();
+    report.check(
+        "the_background_s_storage_is_kept_on_disk",
+        serde_json::from_str::<Value>(&stored).is_ok_and(|v| v == json!({"got": {"hello": 1}})),
+        format!("storage-local.json: {stored:?}"),
+    );
+    let storage = evaluate(&servo, &tab, "String(window.__storage)");
+    report.check(
+        "a_content_script_in_the_page_s_world_has_no_storage",
+        storage.starts_with("refused"),
+        format!("the content script's storage.local.get: {storage}"),
+    );
+    // The extension's own origin is named in its policy beside 'self': its
+    // pages still run nothing else.
+    evaluate(
+        &servo,
+        &background,
+        "const s = document.createElement('script'); s.src = 'data:text/javascript,window.__foreign = 1'; document.head.appendChild(s); 'added'",
+    );
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(2) {
+        servo.spin_event_loop();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let foreign = evaluate(&servo, &background, "String(window.__foreign)");
+    report.check(
+        "the_extension_s_pages_run_no_foreign_script",
+        foreign == "undefined",
+        format!("a data: script added to the background page ran: {foreign}"),
+    );
+    let _ = tab_events.complete.get();
+
+    drop((background, tab));
+    drop(servo);
+    let _ = std::fs::remove_dir_all(&root);
+    println!(
+        "== extensions: {} checks, {} failed, {} ms ==",
+        report.count,
+        report.failed,
+        started.elapsed().as_millis()
+    );
+    std::process::exit(if report.failed == 0 { 0 } else { 1 });
+}
