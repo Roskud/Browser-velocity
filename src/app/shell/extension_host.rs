@@ -15,6 +15,7 @@ use tao::window::WindowId;
 use super::App;
 use crate::browser::infobars::InfobarAction;
 use crate::extensions::runtime::calls::{Pending, Request};
+use crate::extensions::runtime::cookies_api;
 use crate::extensions::runtime::host::ForBrowser;
 use crate::extensions::runtime::shared;
 use crate::extensions::runtime::tabs::TabInfo;
@@ -306,6 +307,10 @@ impl App {
                 }
                 Ok(None)
             }
+            Request::Cookies(call) => {
+                self.extension_cookies(pending, call);
+                return None;
+            }
             Request::Notify { title, message } => {
                 let name = shared::with(|host| {
                     host.runtime()
@@ -442,6 +447,187 @@ impl App {
             Request::Window(window) => return self.extension_window_for_host(pending, window),
         };
         Some(result)
+    }
+}
+
+/// A cookie of the engine as an extension is told of it.
+fn cookie_rec(cookie: &crate::webview::host::StoredCookie) -> cookies_api::Rec {
+    use crate::migration::SameSite;
+    cookies_api::Rec {
+        name: cookie.name.clone(),
+        value: cookie.value.clone(),
+        domain: cookie.domain.clone(),
+        path: cookie.path.clone(),
+        secure: cookie.secure,
+        http_only: cookie.http_only,
+        same_site: match cookie.same_site {
+            SameSite::Unspecified => "unspecified",
+            SameSite::None => "no_restriction",
+            SameSite::Lax => "lax",
+            SameSite::Strict => "strict",
+        },
+        expires: cookie.expires_unix_s.map(|seconds| seconds as f64),
+    }
+}
+
+impl App {
+    /// `chrome.cookies`: reads or changes the ordinary profile's cookies
+    /// through a tab's view of it, and answers the call.
+    fn extension_cookies(&mut self, pending: &Pending, call: &cookies_api::Call) {
+        use cookies_api::Call;
+        let answer = |pending: &Pending, result: Result<serde_json::Value, String>| {
+            shared::with(|host| host.done_value(pending, result));
+        };
+        // A view of the ordinary profile: a private window's cookies are not
+        // the extension's.
+        let view = self
+            .windows
+            .values()
+            .filter(|win| !win.private)
+            .find_map(|win| {
+                win.strip
+                    .active_id()
+                    .and_then(|id| win.view(id))
+                    .or_else(|| win.strip.tabs().iter().find_map(|tab| win.view(tab.id)))
+            });
+        let Some(view) = view else {
+            return answer(
+                pending,
+                Err("There is no tab to read the cookies through.".into()),
+            );
+        };
+        let extension = pending.to.extension.clone();
+        let visible = {
+            let extension = extension.clone();
+            move |cookie: &cookies_api::Rec| {
+                shared::with(|host| host.cookie_visible(&extension, cookie)).unwrap_or(false)
+            }
+        };
+        let pending = pending.clone();
+        match call.clone() {
+            Call::Get { url, name } => view.read_cookies(&url, move |read| {
+                let result = read.map(|list| {
+                    let found: Vec<_> = list
+                        .iter()
+                        .map(cookie_rec)
+                        .filter(|cookie| visible(cookie))
+                        .collect();
+                    cookies_api::pick(&name, &found)
+                        .map_or(serde_json::Value::Null, cookies_api::Rec::to_json)
+                });
+                answer(&pending, result);
+            }),
+            Call::GetAll(filter) => {
+                let uri = filter.url.clone().unwrap_or_default();
+                view.read_cookies(&uri, move |read| {
+                    let result = read.map(|list| {
+                        serde_json::Value::Array(
+                            list.iter()
+                                .map(cookie_rec)
+                                .filter(|cookie| filter.matches(cookie) && visible(cookie))
+                                .map(|cookie| cookie.to_json())
+                                .collect(),
+                        )
+                    });
+                    answer(&pending, result);
+                });
+            }
+            Call::Set(set) => {
+                let Ok(address) = url::Url::parse(&set.url) else {
+                    return answer(&pending, Err("Invalid url.".into()));
+                };
+                let host = address.host_str().unwrap_or_default().to_string();
+                // Where the url's own page keeps its cookies when no path
+                // is given: its directory.
+                let path = set.path.clone().unwrap_or_else(|| {
+                    let path = address.path();
+                    match path.rfind('/') {
+                        Some(0) | None => "/".to_string(),
+                        Some(at) => path[..at].to_string(),
+                    }
+                });
+                let imported = crate::migration::Cookie {
+                    host: match &set.domain {
+                        Some(domain) => format!(".{}", domain.trim_start_matches('.')),
+                        None => host,
+                    },
+                    name: set.name.clone(),
+                    value: set.value.clone(),
+                    path,
+                    expires_unix_s: set.expires.map(|seconds| seconds as i64),
+                    secure: set.secure,
+                    http_only: set.http_only,
+                    same_site: match set.same_site {
+                        "no_restriction" => crate::migration::SameSite::None,
+                        "lax" => crate::migration::SameSite::Lax,
+                        "strict" => crate::migration::SameSite::Strict,
+                        _ => crate::migration::SameSite::Unspecified,
+                    },
+                };
+                match view.add_cookies(&[imported]) {
+                    Some((1, _)) => {}
+                    _ => {
+                        return answer(
+                            &pending,
+                            Err(format!(
+                                "Failed to parse or set cookie named \"{}\".",
+                                set.name
+                            )),
+                        )
+                    }
+                }
+                // What is there now: nothing if the cookie was set already
+                // expired (which deletes).
+                let (url, name) = (set.url.clone(), set.name.clone());
+                view.read_cookies(&url, move |read| {
+                    let result = read.map(|list| {
+                        let found: Vec<_> = list.iter().map(cookie_rec).collect();
+                        cookies_api::pick(&name, &found)
+                            .map_or(serde_json::Value::Null, cookies_api::Rec::to_json)
+                    });
+                    answer(&pending, result);
+                });
+            }
+            Call::Remove { url, name } => {
+                // The cookies of the name are read, and each is deleted
+                // through this view: the engine reads at once (an engine
+                // that did not could not delete here).
+                let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+                let hold = slot.clone();
+                view.read_cookies(&url, move |read| *hold.borrow_mut() = Some(read));
+                let Some(read) = slot.borrow_mut().take() else {
+                    return answer(&pending, Err("The cookies could not be read now.".into()));
+                };
+                let result = read.map(|list| {
+                    let found: Vec<_> = list
+                        .iter()
+                        .filter(|cookie| cookie.name == name)
+                        .filter(|cookie| visible(&cookie_rec(cookie)))
+                        .collect();
+                    for cookie in &found {
+                        let mut gone = crate::webview::host::Cookie::build((
+                            cookie.name.clone(),
+                            cookie.value.clone(),
+                        ))
+                        .path(cookie.path.clone())
+                        .secure(cookie.secure)
+                        .build();
+                        gone.set_domain(cookie.domain.clone());
+                        view.delete_cookie(&gone);
+                    }
+                    if found.is_empty() {
+                        serde_json::Value::Null
+                    } else {
+                        serde_json::json!({
+                            "url": url,
+                            "name": name,
+                            "storeId": cookies_api::STORE_ID,
+                        })
+                    }
+                });
+                answer(&pending, result);
+            }
+        }
     }
 }
 

@@ -4020,7 +4020,7 @@ const HOST_MANIFEST: &str = r#"{
   "manifest_version": 3,
   "name": "Velocity self-test runtime",
   "version": "1.0",
-  "permissions": ["storage", "tabs", "webRequest", "contextMenus", "notifications"],
+  "permissions": ["storage", "tabs", "webRequest", "contextMenus", "notifications", "cookies"],
   "host_permissions": ["<all_urls>"],
   "content_scripts": [{ "matches": ["<all_urls>"], "js": ["content.js"] }],
   "background": { "service_worker": "background.js" },
@@ -4031,6 +4031,17 @@ let lastMenuClick = null;
 chrome.contextMenus.onClicked.addListener((info, tab) => { lastMenuClick = { id: info.menuItemId, page: info.pageUrl, tab: tab && tab.id }; });
 chrome.webRequest.onBeforeRequest.addListener((details) => { seen.push(details); }, { urls: ["<all_urls>"] });
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
+  if (message && message.cookies) {
+    const url = sender.tab.url;
+    chrome.cookies.set({ url, name: "vt", value: "1", path: "/" })
+      .then(() => chrome.cookies.get({ url, name: "vt" }))
+      .then((got) => chrome.cookies.getAll({ url }).then((all) =>
+        chrome.cookies.remove({ url, name: "vt" }).then((removed) =>
+          chrome.cookies.get({ url, name: "vt" }).then((after) =>
+            respond({ value: got && got.value, listed: all.some((c) => c.name === "vt"), removed: !!removed, after })))))
+      .catch((error) => respond({ error: String((error && error.message) || error) }));
+    return true;
+  }
   if (message && message.notify) {
     chrome.notifications
       .create({ type: "basic", title: "Self-test", message: "hello", iconUrl: "icon.png" })
@@ -4082,6 +4093,10 @@ const HOST_CONTENT: &str = r#"if (location.pathname.startsWith("/host-page")) {
         .then(() => chrome.runtime.sendMessage({ seen: 1 }))
         .then((seen) => set("seen", JSON.stringify(seen)));
     },
+    (error) => set("error", (error && error.message) || error)
+  );
+  chrome.runtime.sendMessage({ cookies: 1 }).then(
+    (answer) => set("cookies", JSON.stringify(answer)),
     (error) => set("error", (error && error.message) || error)
   );
   chrome.runtime.sendMessage({ notify: 1 }).then(
@@ -4257,8 +4272,23 @@ fn step_extension_host(test: &mut SelfTest, app: &mut App, first: bool) -> Poll 
                         && seen.get("seen").is_some()
                         && seen.get("zoom").is_some()
                         && seen.get("menu").is_some()
-                        && seen.get("notify").is_some() =>
+                        && seen.get("notify").is_some()
+                        && seen.get("cookies").is_some() =>
                 {
+                    let cookies: Value = seen["cookies"]
+                        .as_str()
+                        .and_then(|text| serde_json::from_str(text).ok())
+                        .unwrap_or_default();
+                    if cookies["value"] != "1"
+                        || cookies["listed"] != true
+                        || cookies["removed"] != true
+                        || !cookies["after"].is_null()
+                    {
+                        return Poll::Fail(format!("chrome.cookies answered {cookies}"));
+                    }
+                    check
+                        .notes
+                        .push("a cookie was set, read, listed and removed".into());
                     let notified: Value = seen["notify"]
                         .as_str()
                         .and_then(|text| serde_json::from_str(text).ok())

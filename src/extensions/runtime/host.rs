@@ -590,6 +590,23 @@ impl Host {
         }
     }
 
+    /// The browser did `pending` and has a value to give (cookies): `Err`,
+    /// or what the call is answered with.
+    pub fn done_value(&mut self, pending: &Pending, result: Result<Value, String>) {
+        if self.runtime.is_running(&pending.to) {
+            self.io
+                .deliver(&pending.to, &calls::answer(pending.id, result.map(Some)));
+        }
+    }
+
+    /// May `extension` see this cookie (access to its site)?
+    pub fn cookie_visible(&self, extension: &str, cookie: &super::cookies_api::Rec) -> bool {
+        self.runtime
+            .extensions
+            .get(extension)
+            .is_some_and(|ext| ext.access.may_access(&cookie.address(), None))
+    }
+
     /// The user answered a [`Request::AskPermissions`].
     pub fn permission_decision(&mut self, pending: &Pending, allowed: bool) -> ForBrowser {
         let effects = self.runtime.permission_decision(pending, allowed);

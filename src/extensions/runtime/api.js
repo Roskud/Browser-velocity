@@ -686,6 +686,15 @@
     onButtonClicked: events["notifications.onButtonClicked"],
   };
 
+  // The browser's cookies (one store, "0": the ordinary profile's).
+  const cookies = {
+    get: api("cookies.get"),
+    getAll: api("cookies.getAll"),
+    set: api("cookies.set"),
+    remove: api("cookies.remove"),
+    getAllCookieStores: api("cookies.getAllCookieStores"),
+  };
+
   // Only the extension's own description, as Chrome gives it to every
   // extension without a permission.
   const management = {
@@ -697,6 +706,9 @@
     management,
     extension,
     commands,
+    get cookies() {
+      return has.has("cookies") ? cookies : undefined;
+    },
     get notifications() {
       return has.has("notifications") ? notifications : undefined;
     },

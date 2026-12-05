@@ -192,6 +192,9 @@ pub enum Request {
         title: String,
         message: String,
     },
+    /// `chrome.cookies`: read or changed by the browser; answered with
+    /// [`super::host::Host::done_value`].
+    Cookies(super::cookies_api::Call),
     /// `tabs.duplicate`: answered with the new tab.
     DuplicateTab(u64),
     /// `tabs.move` of one tab within its window to this place in the
@@ -1376,6 +1379,41 @@ impl Runtime {
                     "clearAll" => ok(json!(alarms.clear_all())),
                     _ => fail(format!("{method} is not supported in Velocity yet")),
                 }
+            }
+            "cookies.getAllCookieStores" => {
+                if !self.extensions[extension].access.has("cookies") {
+                    return fail("The \"cookies\" permission is required.");
+                }
+                let ids: Vec<u64> = tabs
+                    .iter()
+                    .filter(|tab| !tab.private)
+                    .map(|tab| tab.id)
+                    .collect();
+                ok(json!([{"id": super::cookies_api::STORE_ID, "tabIds": ids}]))
+            }
+            _ if namespace == "cookies" => {
+                let ext = &self.extensions[extension];
+                if !ext.access.has("cookies") {
+                    return fail("The \"cookies\" permission is required.");
+                }
+                let call = match super::cookies_api::parse(name, arg(0)) {
+                    Ok(call) => call,
+                    Err(error) => return fail(error),
+                };
+                let url = match &call {
+                    super::cookies_api::Call::Get { url, .. }
+                    | super::cookies_api::Call::Remove { url, .. }
+                    | super::cookies_api::Call::Set(super::cookies_api::Set { url, .. }) => {
+                        Some(url.clone())
+                    }
+                    super::cookies_api::Call::GetAll(filter) => filter.url.clone(),
+                };
+                if let Some(url) = url {
+                    if !ext.access.may_access(&url, None) {
+                        return fail(format!("No host permission for cookies at url: \"{url}\"."));
+                    }
+                }
+                self.request(caller, id, Request::Cookies(call), effects)
             }
             _ if namespace == "notifications" => {
                 let ext = self
@@ -2884,6 +2922,59 @@ mod tests {
         assert_eq!(
             ask("notifications.clear", json!(["a"])).send[0].1["value"],
             false
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cookies_need_the_permission_and_the_site() {
+        let dir = temp("cookies");
+        let manifest = r#"{"manifest_version":3,"name":"C","version":"1","permissions":["cookies"],
+            "host_permissions":["https://*.example.com/*"],"background":{"service_worker":"bg.js"}}"#;
+        let mut with_cookies = runtime(manifest, &dir);
+        with_cookies.part_started(part(Place::Background));
+        let bg = caller(Place::Background, &format!("chrome-extension://{ID}/bg.js"));
+        let mut ask =
+            |method: &str, args: Value| with_cookies.from_part(&bg, &call(1, method, args), &[]);
+        let got = ask(
+            "cookies.get",
+            json!([{"url": "https://www.example.com/", "name": "n"}]),
+        );
+        assert!(matches!(
+            got.requests[0].request,
+            Request::Cookies(super::super::cookies_api::Call::Get { .. })
+        ));
+        // A site it has no access to, and an address that is none.
+        assert_eq!(
+            ask(
+                "cookies.get",
+                json!([{"url": "https://other.org/", "name": "n"}])
+            )
+            .send[0]
+                .1["message"],
+            "No host permission for cookies at url: \"https://other.org/\"."
+        );
+        assert!(
+            ask("cookies.set", json!([{"url": "file:///x", "name": "n"}])).send[0].1["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("Invalid url")
+        );
+        // getAll without a url asks the browser for all, and filters later.
+        assert_eq!(ask("cookies.getAll", json!([{}])).requests.len(), 1);
+        assert_eq!(
+            ask("cookies.getAllCookieStores", json!([])).send[0].1["value"][0]["id"],
+            "0"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        // Without the permission.
+        let dir = temp("cookies-none");
+        let mut plain = runtime(SKIP, &dir);
+        plain.part_started(part(Place::Background));
+        let sent = plain.from_part(&bg, &call(1, "cookies.getAll", json!([{}])), &[]);
+        assert_eq!(
+            sent.send[0].1["message"],
+            "The \"cookies\" permission is required."
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
