@@ -3999,6 +3999,11 @@ struct TabMoveCheck {
 /// for it and, emptied, closed again.
 fn step_tab_move(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     use super::state::{AppAction, TabDestination};
+    // Does the engine give the tab's view to the other window, or load
+    // its page again there?
+    let moves_views = crate::webview::engine::Engine::current()
+        .capabilities()
+        .move_views;
     let url = test.server.url("/move-page");
     let requests = |test: &SelfTest| {
         test.server
@@ -4098,20 +4103,50 @@ fn step_tab_move(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             if window == check.home {
                 return Poll::Pending;
             }
-            if view != Some(check.view) || count != 1 || app.windows.len() < 2 {
+            if count != 1 || app.windows.len() < 2 {
                 return Poll::Fail(format!(
-                    "moved to a new window, the tab has view {view:?} (was {}), the window {count} tab(s), the browser {} window(s)",
-                    check.view,
+                    "moved to a new window, the window has {count} tab(s), the browser {} window(s)",
                     app.windows.len()
                 ));
             }
+            if moves_views && view != Some(check.view) {
+                return Poll::Fail(format!(
+                    "moved to a new window, the tab has view {view:?} (was {})",
+                    check.view
+                ));
+            }
+            if !moves_views && (view.is_none() || view == Some(check.view)) {
+                // A view of the new window's own, once there is one.
+                if view == Some(check.view) {
+                    return Poll::Fail("the moved tab kept a view of its first window".into());
+                }
+                return Poll::Pending;
+            }
             match answer {
                 Some(answer) => {
-                    if answer != check.first_answer || hits != 1 {
+                    if moves_views && (answer != check.first_answer || hits != 1) {
                         return Poll::Fail(format!(
                             "the page was loaded again: it says {answer} (was {}), {hits} request(s) for it",
                             check.first_answer
                         ));
+                    }
+                    if !moves_views {
+                        // Loaded again, in the new window's view: once its
+                        // page has said when it loaded.
+                        if answer.trim_matches('"').parse::<f64>().is_err() {
+                            ask(app, check);
+                            return Poll::Pending;
+                        }
+                        if answer == check.first_answer || hits != 2 {
+                            return Poll::Fail(format!(
+                                "in the new window the page says {answer} (was {}), {hits} request(s) for it",
+                                check.first_answer
+                            ));
+                        }
+                        check.first_answer = answer;
+                        if let Some(view) = view {
+                            check.view = view;
+                        }
                     }
                     app.core.queue(AppAction::MoveTab {
                         from: window,
@@ -4135,14 +4170,37 @@ fn step_tab_move(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             if window != check.home || app.windows.len() != 1 {
                 return Poll::Pending;
             }
-            if view != Some(check.view) {
+            if moves_views && view != Some(check.view) {
                 return Poll::Fail(format!(
                     "back home, the tab has view {view:?}, not {}",
                     check.view
                 ));
             }
+            if !moves_views && (view.is_none() || view == Some(check.view)) {
+                if view == Some(check.view) {
+                    return Poll::Fail("back home, the tab kept the new window's view".into());
+                }
+                return Poll::Pending;
+            }
+            // Loaded once, or - by an engine that cannot move a view - once
+            // in each window.
+            let loads = if moves_views { 1 } else { 3 };
             match answer {
-                Some(answer) if answer == check.first_answer && hits == 1 => {
+                Some(answer) if moves_views && answer == check.first_answer && hits == loads => {
+                    check.phase = 3;
+                    check.since = Instant::now();
+                    Poll::Pending
+                }
+                Some(answer)
+                    if !moves_views && answer.trim_matches('"').parse::<f64>().is_err() =>
+                {
+                    ask(app, check);
+                    Poll::Pending
+                }
+                Some(answer) if !moves_views && answer != check.first_answer && hits == loads => {
+                    if let Some(view) = view {
+                        check.view = view;
+                    }
                     check.phase = 3;
                     check.since = Instant::now();
                     Poll::Pending
@@ -4176,6 +4234,11 @@ fn step_tab_move(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             let core = &mut app.core;
             if let Some(win) = app.windows.get_mut(&check.home) {
                 win.close_tab(core, check.tab);
+            }
+            if !moves_views {
+                return Poll::Pass(
+                    "moved to a new window and back onto the first window's tabs; this engine cannot give a view to another window, so the page was loaded again in each and answered there; the window made for it closed when it was emptied, and no other tab of the first window was left shown under it".into(),
+                );
             }
             Poll::Pass(format!(
                 "moved to a new window and back onto the first window's tabs with its view {} - the page loaded once and answered in both windows; the window made for it closed when it was emptied, and no other tab of the first window was left shown under it",

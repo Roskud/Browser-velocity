@@ -33,6 +33,9 @@ pub struct Capabilities {
     /// Runs Chrome extensions itself (WebView2 does); otherwise the
     /// browser's own extension runtime is all there is.
     pub chrome_extensions: bool,
+    /// Gives a page's view to another window as it is; otherwise a tab
+    /// moved to another window has its page loaded again there.
+    pub move_views: bool,
 }
 
 impl Engine {
@@ -72,15 +75,19 @@ impl Engine {
             Engine::WebView2 => Capabilities {
                 suspend: true,
                 chrome_extensions: true,
+                move_views: true,
             },
             Engine::WebKitGtk => Capabilities {
                 suspend: false,
                 chrome_extensions: false,
+                move_views: true,
             },
-            // Servo has no page freezing and no extensions of its own.
+            // Servo has no page freezing and no extensions of its own, and
+            // a view of Servo's draws into the window it was made for.
             Engine::Servo => Capabilities {
                 suspend: false,
                 chrome_extensions: false,
+                move_views: false,
             },
         }
     }
