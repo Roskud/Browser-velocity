@@ -1328,6 +1328,11 @@ impl SelfTest {
                     run: step_pdf,
                 },
                 Step {
+                    name: "pdf_text_is_found_and_selected",
+                    timeout: second(20),
+                    run: step_pdf_text,
+                },
+                Step {
                     name: "site_notification_is_shown_by_windows",
                     timeout: second(20),
                     run: step_site_toast,
@@ -7403,17 +7408,22 @@ fn step_find(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     }
 }
 
-/// A one-page PDF (200 x 300 points) with a black square on it.
+/// A one-page PDF (200 x 300 points) with a black square on it, and two
+/// lines of text with a needle in each.
 fn square_pdf() -> Vec<u8> {
-    let content = "0 0 0 rg 50 50 100 100 re f";
+    let content = "0 0 0 rg 50 50 100 100 re f \
+                   BT /F1 12 Tf 20 250 Td (A needle here) Tj 0 -20 Td (and a needle there) Tj ET";
     let objects = [
         "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
-        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] /Contents 4 0 R >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] /Contents 4 0 R \
+         /Resources << /Font << /F1 5 0 R >> >> >>"
+            .to_string(),
         format!(
             "<< /Length {} >>\nstream\n{content}\nendstream",
             content.len()
         ),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
     ];
     let mut pdf = b"%PDF-1.4\n".to_vec();
     let mut offsets = Vec::new();
@@ -7513,6 +7523,82 @@ fn step_pdf(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         }
     }
     Poll::Pending
+}
+
+/// The text of a PDF in its tab is the browser's find's to count and show,
+/// and selected where it is: the viewer lays it over the page's picture.
+/// Runs on the PDF `pdf_is_shown_in_its_tab` left in the tab.
+fn step_pdf_text(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    if crate::webview::engine::Engine::current() != crate::webview::engine::Engine::Servo {
+        return Poll::Skip("this engine shows PDFs with a viewer of its own".into());
+    }
+    let Some(id) = test.first_tab else {
+        return Poll::Fail("no tab".into());
+    };
+    let Some(win) =
+        main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
+    else {
+        return Poll::Fail("no window".into());
+    };
+    let shown = win.strip.get(id).is_some_and(|tab| {
+        tab.url.starts_with("https://velocity-pdf.localhost/")
+            && tab.title == "shown-in-its-tab.pdf"
+    });
+    if !shown {
+        return Poll::Fail("the PDF is not in the tab (pdf_is_shown_in_its_tab)".into());
+    }
+    if first {
+        test.find_phase = 0;
+        test.pdf_asked = None;
+        if let Ok(mut slot) = test.pdf_answer.lock() {
+            *slot = None;
+        }
+    }
+    test.progress = Some(format!(
+        "phase {}: counted {}, {} of {}",
+        test.find_phase, win.find.counted, win.find.active, win.find.matches
+    ));
+    match test.find_phase {
+        0 => {
+            win.open_find();
+            win.find_in_page("needle", false);
+            test.find_phase = 1;
+            Poll::Pending
+        }
+        1 if win.find.counted && win.find.matches == 2 && win.find.active > 0 => {
+            test.find_phase = 2;
+            Poll::Pending
+        }
+        1 if win.find.counted && win.find.matches != 2 => {
+            win.close_find();
+            Poll::Fail(format!("{} matches of \"needle\", not 2", win.find.matches))
+        }
+        2 => {
+            let answer = test.pdf_answer.lock().ok().and_then(|mut slot| slot.take());
+            if let Some(answer) = answer {
+                win.close_find();
+                let selected = answer.trim_matches('"');
+                return if selected.eq_ignore_ascii_case("needle") {
+                    Poll::Pass("2 matches in the PDF's text, the active one selected".into())
+                } else {
+                    Poll::Fail(format!("the selection is {selected:?}, not the match"))
+                };
+            }
+            if test.pdf_asked.is_none() {
+                if let Some(view) = win.view(id) {
+                    let slot = test.pdf_answer.clone();
+                    view.eval_with_result("String(window.getSelection())", move |answer| {
+                        if let Ok(mut slot) = slot.lock() {
+                            *slot = Some(answer);
+                        }
+                    });
+                    test.pdf_asked = Some(Instant::now());
+                }
+            }
+            Poll::Pending
+        }
+        _ => Poll::Pending,
+    }
 }
 
 /// A site's notification goes to Windows, as WebView2's do: the toast is

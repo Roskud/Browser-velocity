@@ -5,7 +5,9 @@
 //! layer hands its body to the browser as for a download
 //! (`net::velocity_downloads`), the browser keeps it in memory and opens
 //! `https://velocity-pdf.localhost/<token>/` in the tab, a page of pictures
-//! of its pages, drawn in Rust ([`hayro`]) as they are asked for.
+//! of its pages, drawn in Rust ([`hayro`]) as they are asked for. Over each
+//! picture lies the page's text, unseen (`pdf_text.rs`): find counts it,
+//! and it can be selected and copied.
 //!
 //! The viewer is not one of the browser's pages: it runs no script and has
 //! no bridge, and its token is random, so no other page can name a
@@ -39,7 +41,16 @@ struct Doc {
     source: String,
     /// Each page's size in CSS pixels; empty if it could not be read.
     pages: Vec<(f32, f32)>,
+    /// Each page's text (`pdf_text.rs`); fewer than `pages` when reading
+    /// it was cut short ([`TEXT_TIME`], [`TEXT_CHARS`]).
+    text: Vec<Vec<crate::pdf_text::Line>>,
 }
+
+/// How long the text of a document is read for before its viewer opens:
+/// the pages after that are shown without it.
+const TEXT_TIME: std::time::Duration = std::time::Duration::from_secs(5);
+/// The most characters of a document's text laid over its pages.
+const TEXT_CHARS: usize = 2_000_000;
 
 static DOCS: Mutex<VecDeque<Arc<Doc>>> = Mutex::new(VecDeque::new());
 /// Viewers to open: the tab, and the address.
@@ -130,12 +141,13 @@ impl DownloadSink for Sink {
 /// Keeps a document; the address of its viewer.
 fn keep(source: String, bytes: Vec<u8>) -> String {
     let bytes = Arc::new(bytes);
-    let pages = page_sizes(&bytes);
+    let (pages, text) = read(&bytes);
     let doc = Arc::new(Doc {
         token: token(),
         bytes,
         source,
         pages,
+        text,
     });
     let address = format!("https://{HOST}/{}/", doc.token);
     if let Ok(mut docs) = DOCS.lock() {
@@ -169,22 +181,42 @@ fn find(token: &str) -> Option<Arc<Doc>> {
         .cloned()
 }
 
-fn page_sizes(bytes: &Arc<Vec<u8>>) -> Vec<(f32, f32)> {
-    match hayro::hayro_syntax::Pdf::new(bytes.clone()) {
-        Ok(pdf) => pdf
-            .pages()
-            .iter()
-            .map(|page| {
-                let (width, height) = page.render_dimensions();
-                // Points (1/72 inch) to CSS pixels (1/96 inch).
-                (width * 96.0 / 72.0, height * 96.0 / 72.0)
-            })
-            .collect(),
+/// Each page's size in CSS pixels, and the text of as many pages as is
+/// read in [`TEXT_TIME`] (and up to [`TEXT_CHARS`]).
+fn read(bytes: &Arc<Vec<u8>>) -> (Vec<(f32, f32)>, Vec<Vec<crate::pdf_text::Line>>) {
+    let pdf = match hayro::hayro_syntax::Pdf::new(bytes.clone()) {
+        Ok(pdf) => pdf,
         Err(error) => {
             tracing::warn!(?error, "a PDF could not be read");
-            Vec::new()
+            return (Vec::new(), Vec::new());
         }
+    };
+    let pages = pdf.pages();
+    let sizes = pages
+        .iter()
+        .map(|page| {
+            let (width, height) = page.render_dimensions();
+            // Points (1/72 inch) to CSS pixels (1/96 inch).
+            (width * 96.0 / 72.0, height * 96.0 / 72.0)
+        })
+        .collect();
+    let started = std::time::Instant::now();
+    let mut chars = 0;
+    let mut text = Vec::new();
+    for page in pages.iter() {
+        if started.elapsed() > TEXT_TIME || chars > TEXT_CHARS {
+            tracing::info!(
+                read = text.len(),
+                pages = pages.len(),
+                "a long PDF's text is laid over its first pages only"
+            );
+            break;
+        }
+        let lines = crate::pdf_text::lines(page);
+        chars += lines.iter().map(|line| line.text.len()).sum::<usize>();
+        text.push(lines);
     }
+    (sizes, text)
 }
 
 /// Page `number` (from 1) of `bytes`, drawn as PNG.
@@ -360,11 +392,16 @@ fn viewer(doc: &Doc) -> String {
     let name = escape(&percent_decode(name));
     let mut pages = String::new();
     for (index, (width, height)) in doc.pages.iter().enumerate() {
+        // The page at its size: its text lies where the picture shows it.
         pages.push_str(&format!(
-            "<img src=\"{}.png\" alt=\"{}\" loading=\"lazy\" style=\"width:min({width:.0}px,100%);aspect-ratio:{width:.0}/{height:.0}\">",
+            "<div class=\"p\" style=\"width:{width:.0}px;height:{height:.0}px\">\
+             <img src=\"{}.png\" alt=\"\" loading=\"lazy\" width=\"{width:.0}\" height=\"{height:.0}\">",
             index + 1,
-            index + 1
         ));
+        for line in doc.text.get(index).into_iter().flatten() {
+            pages.push_str(&text_line(line));
+        }
+        pages.push_str("</div>");
     }
     if doc.pages.is_empty() {
         pages.push_str("<p class=\"none\">This PDF could not be read.</p>");
@@ -375,11 +412,30 @@ fn viewer(doc: &Doc) -> String {
          body{{margin:0}}header{{position:sticky;top:0;background:#323639;padding:8px 16px;\
          overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}\
          main{{display:flex;flex-direction:column;align-items:center;gap:12px;padding:16px}}\
-         img{{display:block;background:#fff;box-shadow:0 2px 8px #0008;height:auto}}\
+         .p{{position:relative;flex:none;background:#fff;box-shadow:0 2px 8px #0008}}\
+         img{{display:block;user-select:none}}\
+         .p span{{position:absolute;white-space:pre;color:transparent;line-height:1;\
+         font-family:monospace;cursor:text}}\
+         .p span::selection{{background:#3b82f666;color:transparent}}\
          .none{{padding:32px}}</style></head>\
          <body><header>{source} &middot; {count}</header><main>{pages}</main></body></html>",
         source = escape(&doc.source),
         count = doc.pages.len(),
+    )
+}
+
+/// A line of a page's text, unseen over the picture where it is drawn. A
+/// monospace font's character is 0.6 em wide; the spacing between them
+/// makes up the rest of the line's width, so that a selection covers it.
+fn text_line(line: &crate::pdf_text::Line) -> String {
+    let chars = line.text.chars().count().max(1) as f32;
+    let spacing = line.width / chars - line.em * 0.6;
+    format!(
+        "<span style=\"left:{:.1}px;top:{:.1}px;font-size:{:.1}px;letter-spacing:{spacing:.2}px\">{}</span>",
+        line.x,
+        line.baseline - line.em * 0.8,
+        line.em,
+        escape(&line.text),
     )
 }
 
@@ -396,15 +452,23 @@ mod tests {
 
     /// A one-page PDF with a black square on it.
     fn square_pdf() -> Vec<u8> {
-        let content = "0 0 0 rg 50 50 100 100 re f";
+        pdf_of("0 0 0 rg 50 50 100 100 re f")
+    }
+
+    /// A one-page PDF (200 by 300 points) drawing `content`, with
+    /// Helvetica as its font `F1`.
+    pub(crate) fn pdf_of(content: &str) -> Vec<u8> {
         let objects = [
             "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
             "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] /Contents 4 0 R >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] /Contents 4 0 R \
+             /Resources << /Font << /F1 5 0 R >> >> >>"
+                .to_string(),
             format!(
                 "<< /Length {} >>\nstream\n{content}\nendstream",
                 content.len()
             ),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
         ];
         let mut pdf = b"%PDF-1.4\n".to_vec();
         let mut offsets = Vec::new();
@@ -447,7 +511,8 @@ mod tests {
     #[test]
     fn a_page_is_read_and_drawn() {
         let bytes = Arc::new(square_pdf());
-        let pages = page_sizes(&bytes);
+        let (pages, text) = read(&bytes);
+        assert_eq!(text, vec![Vec::new()]);
         assert_eq!(pages.len(), 1);
         assert!((pages[0].0 - 266.7).abs() < 0.5, "{pages:?}");
         let png = draw(&bytes, 1).expect("drawn");
@@ -477,6 +542,37 @@ mod tests {
         assert!(page.contains("<title>a b.pdf</title>"), "{page}");
         assert!(page.contains("src=\"1.png\""));
         assert!(find("0123456789abcdef0123456789abcdef").is_none());
+    }
+
+    #[test]
+    fn the_text_lies_where_the_page_shows_it() {
+        // 24 points from the left, 100 from the top (200 from the bottom).
+        let bytes = Arc::new(pdf_of(
+            "BT /F1 24 Tf 24 200 Td (Hello world) Tj 0 -30 Td (<second> & line) Tj ET",
+        ));
+        let (_, text) = read(&bytes);
+        let lines = &text[0];
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        let first = &lines[0];
+        assert_eq!(first.text, "Hello world");
+        assert!((first.x - 32.0).abs() < 0.5, "{first:?}");
+        assert!((first.baseline - 133.3).abs() < 0.5, "{first:?}");
+        assert!((first.em - 32.0).abs() < 0.5, "{first:?}");
+        // Helvetica's "Hello world" is about 5.3 em wide.
+        assert!((150.0..190.0).contains(&first.width), "{first:?}");
+        assert_eq!(lines[1].text, "<second> & line");
+        assert!((lines[1].baseline - 173.3).abs() < 0.5, "{:?}", lines[1]);
+
+        let address = keep("https://example.com/t.pdf".into(), (*bytes).clone());
+        let token = address.trim_end_matches('/').rsplit('/').next().unwrap();
+        let page = viewer(&find(token).expect("kept"));
+        assert!(page.contains(">Hello world</span>"), "{page}");
+        // A page's text is text, never markup.
+        assert!(page.contains(">&lt;second&gt; &amp; line</span>"), "{page}");
+        assert!(
+            page.contains("left:32.0px;top:107.7px;font-size:32.0px"),
+            "{page}"
+        );
     }
 
     #[test]
