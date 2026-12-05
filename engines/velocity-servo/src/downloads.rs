@@ -144,6 +144,27 @@ fn begin(shared: &Arc<Shared>, start: DownloadStart) -> Option<Box<dyn DownloadS
     let webview = start.webview?;
     let target = shared.targets.lock().ok()?.get(&webview).cloned()?;
     let key = shared.next_key.fetch_add(1, Ordering::SeqCst);
+    // A link's download the server refused (an error page): failed, as in
+    // Chrome, and nothing is written.
+    if !(200..300).contains(&start.status) {
+        shared.tell(
+            webview,
+            DownloadEvent::Finished {
+                key,
+                path: None,
+                success: false,
+                cancelled: false,
+                error: Some(format!("server_error_{}", start.status)),
+                received_bytes: 0,
+                total_bytes: 0,
+            },
+        );
+        let (pieces, _) = sync_channel(1);
+        return Some(Box::new(Sink {
+            pieces,
+            cancelled: Arc::new(AtomicBool::new(true)),
+        }));
+    }
     let url = start.url.as_str().to_string();
     let mime = header(&start, "content-type")
         .map(|value| value.split(';').next().unwrap_or("").trim().to_string())
@@ -153,6 +174,7 @@ fn begin(shared: &Arc<Shared>, start: DownloadStart) -> Option<Box<dyn DownloadS
         .unwrap_or(0);
     let name = suggested_name(
         header(&start, "content-disposition").as_deref(),
+        start.suggested_name.as_deref(),
         &url,
         Some(&mime)
             .filter(|mime| !mime.is_empty())

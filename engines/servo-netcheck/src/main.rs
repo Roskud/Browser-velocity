@@ -9,7 +9,8 @@
 //!   port 80 (not 443); `fetch`, `WebSocket` and an `https:` address go to
 //!   the proxy as well; nothing reaches the listener beside it; there is no
 //!   WebRTC to go around it. A file the page goes to (an attachment) comes
-//!   whole to the browser's download handler, and the page stays. A page of
+//!   whole to the browser's download handler, and the page stays; so does
+//!   a plain page the browser says is a download (a link's `download`). A page of
 //!   an extension (`chrome-extension://`) has its own origin: its module
 //!   scripts, its `fetch` of its files and its `localStorage` work.
 //! - `killswitch`: the proxy cannot be reached. A page and its requests do
@@ -38,6 +39,10 @@ const PAGE_TITLE: &str = "Velocity netcheck page";
 
 /// The file the proxy gives as an attachment: what a download must bring.
 const DOWNLOAD_PATH: &str = "/files/report.bin";
+/// A page the proxy gives as a page (HTML, no attachment): saved only when
+/// the browser says the navigation is a download (a link's `download`).
+const LINKED_PATH: &str = "/files/linked.html";
+const LINKED_BODY: &str = "<!doctype html><title>linked</title><p>saved, not shown</p>";
 
 fn download_body() -> Vec<u8> {
     (0..300_000u32)
@@ -115,6 +120,7 @@ struct Downloaded {
     url: String,
     status: u16,
     disposition: String,
+    suggested_name: Option<String>,
     bytes: Vec<u8>,
     finished: Option<Result<(), String>>,
 }
@@ -200,6 +206,14 @@ fn serve_proxy(stream: TcpStream, seen: &Seen, page: &str) {
             if let Ok(mut seen) = seen.lock() {
                 seen.push(format!("tunnel: {inner}"));
             }
+            if inner.starts_with(&format!("GET {LINKED_PATH} ")) {
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n\r\n{LINKED_BODY}",
+                    LINKED_BODY.len()
+                );
+                continue;
+            }
             if inner.starts_with(&format!("GET {DOWNLOAD_PATH} ")) {
                 let body = download_body();
                 let _ = write!(
@@ -246,6 +260,11 @@ fn start_beside(ip: IpAddr) -> Option<(u16, Arc<AtomicUsize>)> {
         }
     });
     Some((port, reached))
+}
+
+/// An address as the network layer has it.
+fn net_url(address: &str) -> servo_url::ServoUrl {
+    servo_url::ServoUrl::parse(address).expect("an address")
 }
 
 #[derive(Clone)]
@@ -398,14 +417,19 @@ fn online(report: &mut Report) {
     let record = downloaded.clone();
     net::velocity_downloads::set_handler(move |start| {
         if let Ok(mut downloaded) = record.lock() {
-            downloaded.url = start.url.to_string();
-            downloaded.status = start.status;
-            downloaded.disposition = start
-                .headers
-                .get("content-disposition")
-                .and_then(|value| value.to_str().ok())
-                .unwrap_or_default()
-                .to_string();
+            // Each download is recorded afresh.
+            *downloaded = Downloaded {
+                url: start.url.to_string(),
+                status: start.status,
+                disposition: start
+                    .headers
+                    .get("content-disposition")
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or_default()
+                    .to_string(),
+                suggested_name: start.suggested_name.clone(),
+                ..Downloaded::default()
+            };
         }
         Some(Box::new(Sink(record.clone())) as Box<dyn net::velocity_downloads::DownloadSink>)
     });
@@ -505,6 +529,51 @@ fn online(report: &mut Report) {
     report.check(
         "a_file_goes_to_the_browser_s_downloads",
         whole && here == format!("http://{PLAIN_HOST}/ | {PAGE_TITLE}"),
+        detail,
+    );
+
+    // A link with `download` to a plain page: the browser says so before
+    // the navigation, and the page is saved under the link's name.
+    net::velocity_downloads::expect_download(
+        net_url(&format!("http://{PLAIN_HOST}{LINKED_PATH}")),
+        webview.id(),
+        Some("saved.html".into()),
+    );
+    evaluate(
+        &servo,
+        &webview,
+        &format!("location.href = 'http://{PLAIN_HOST}{LINKED_PATH}'; 'went'"),
+    );
+    let finished = spin(
+        &servo,
+        &|| {
+            downloaded
+                .lock()
+                .is_ok_and(|d| d.url.ends_with(LINKED_PATH) && d.finished.is_some())
+        },
+        Duration::from_secs(60),
+    );
+    spin_for(&servo, Duration::from_secs(2));
+    let here = evaluate(&servo, &webview, "location.href + ' | ' + document.title");
+    let (saved, detail) = match downloaded.lock() {
+        Ok(d) => (
+            d.finished == Some(Ok(()))
+                && d.bytes == LINKED_BODY.as_bytes()
+                && d.suggested_name.as_deref() == Some("saved.html"),
+            format!(
+                "finished: {finished} {:?}; from {} named {:?}; {} bytes, the page's: {}; the page now: {here}",
+                d.finished,
+                d.url,
+                d.suggested_name,
+                d.bytes.len(),
+                d.bytes == LINKED_BODY.as_bytes()
+            ),
+        ),
+        Err(_) => (false, "the record of the download is poisoned".into()),
+    };
+    report.check(
+        "a_link_marked_download_saves_even_a_page",
+        saved && here == format!("http://{PLAIN_HOST}/ | {PAGE_TITLE}"),
         detail,
     );
 

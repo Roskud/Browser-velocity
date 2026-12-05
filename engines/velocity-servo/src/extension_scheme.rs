@@ -29,11 +29,14 @@ pub const SCHEME: &str = "chrome-extension";
 /// What the scheme serves: each enabled extension's manifest (its JSON)
 /// and the folder of its files, by id. The browser keeps it current as
 /// extensions are added, removed, switched on and off.
+/// One extension as the scheme serves it: its manifest and its folder.
+pub type Served = (Map<String, Value>, PathBuf);
+
 #[derive(Clone, Default)]
-pub struct Installed(Arc<RwLock<HashMap<String, (Map<String, Value>, PathBuf)>>>);
+pub struct Installed(Arc<RwLock<HashMap<String, Served>>>);
 
 impl Installed {
-    pub fn set(&self, id: &str, extension: Option<(Map<String, Value>, PathBuf)>) {
+    pub fn set(&self, id: &str, extension: Option<Served>) {
         if let Ok(mut all) = self.0.write() {
             match extension {
                 Some(extension) => all.insert(id.to_string(), extension),

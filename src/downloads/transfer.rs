@@ -133,9 +133,15 @@ fn extension_for(content_type: &str) -> Option<&'static str> {
 
 /// The name to save a download under, made safe for a single file name:
 /// the server's `Content-Disposition` (`filename*` over `filename`), else
-/// the last part of the address, else "download"; with an extension from
-/// its type when it has none.
-pub fn suggested_name(disposition: Option<&str>, url: &str, content_type: Option<&str>) -> String {
+/// `fallback` (a link's `download` attribute), else the last part of the
+/// address, else "download"; with an extension from its type when it has
+/// none.
+pub fn suggested_name(
+    disposition: Option<&str>,
+    fallback: Option<&str>,
+    url: &str,
+    content_type: Option<&str>,
+) -> String {
     let parameters = disposition.map(parameters).unwrap_or_default();
     let find = |key: &str| {
         parameters
@@ -146,7 +152,12 @@ pub fn suggested_name(disposition: Option<&str>, url: &str, content_type: Option
     let from_header = find("filename*")
         .and_then(extended_value)
         .or_else(|| find("filename").map(plain_value))
-        .filter(|name| !name.trim().is_empty());
+        .filter(|name| !name.trim().is_empty())
+        .or_else(|| {
+            fallback
+                .map(str::to_string)
+                .filter(|name| !name.trim().is_empty())
+        });
     let name = from_header.or_else(|| {
         let parsed = url::Url::parse(url).ok()?;
         let last = parsed.path_segments()?.next_back()?.to_string();
@@ -305,7 +316,7 @@ mod tests {
 
     #[test]
     fn the_name_comes_from_the_header_then_the_address() {
-        let name = |d: Option<&str>, url: &str, t: Option<&str>| suggested_name(d, url, t);
+        let name = |d: Option<&str>, url: &str, t: Option<&str>| suggested_name(d, None, url, t);
         assert_eq!(
             name(
                 Some("attachment; filename=\"report.pdf\""),
@@ -355,6 +366,19 @@ mod tests {
             "setup v2.exe"
         );
         assert_eq!(name(None, "https://x.test/", None), "download");
+        // A link's `download` name: after the server's, before the address.
+        let linked = |d: Option<&str>| {
+            suggested_name(d, Some("my report.pdf"), "https://x.test/r?id=1", None)
+        };
+        assert_eq!(linked(None), "my report.pdf");
+        assert_eq!(
+            linked(Some("attachment; filename=server.pdf")),
+            "server.pdf"
+        );
+        assert_eq!(
+            suggested_name(None, Some("../../evil.exe"), "https://x.test/", None),
+            "evil.exe"
+        );
         assert_eq!(
             name(None, "https://x.test/export", Some("application/zip")),
             "export.zip"
@@ -367,7 +391,7 @@ mod tests {
 
     #[test]
     fn a_name_from_a_server_cannot_lead_out_or_mislead() {
-        let name = |d: &str| suggested_name(Some(d), "https://x.test/", None);
+        let name = |d: &str| suggested_name(Some(d), None, "https://x.test/", None);
         assert_eq!(name("attachment; filename=\"../../evil.exe\""), "evil.exe");
         assert_eq!(
             name("attachment; filename=\"C:\\\\Windows\\\\evil.dll\""),

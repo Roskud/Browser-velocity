@@ -2338,21 +2338,31 @@ async fn http_network_fetch(
     // Velocity: a navigation's response that is to be saved rather than
     // shown goes to the browser's downloads (velocity_downloads.rs); the
     // navigation ends with an empty 204, and the page stays as it was.
-    if request.mode == RequestMode::Navigate &&
+    // A navigation the browser said is a download (a link's `download`)
+    // is one whatever its response; its name comes with it.
+    let navigation = request.mode == RequestMode::Navigate &&
         matches!(
             request.destination,
             Destination::Document | Destination::Frame | Destination::IFrame
-        ) &&
+        );
+    let expected = if navigation {
+        crate::velocity_downloads::take_expected(&request.url(), request.target_webview_id)
+    } else {
+        None
+    };
+    if navigation &&
         let Some(handler) = crate::velocity_downloads::handler() &&
-        crate::velocity_downloads::is_download(
-            response_stream.status().as_u16(),
-            response_stream.headers(),
-        ) &&
+        (expected.is_some() ||
+            crate::velocity_downloads::is_download(
+                response_stream.status().as_u16(),
+                response_stream.headers(),
+            )) &&
         let Some(mut sink) = handler(crate::velocity_downloads::DownloadStart {
             url: url.clone(),
             status: response_stream.status().as_u16(),
             headers: response.headers.clone(),
             webview: request.target_webview_id,
+            suggested_name: expected.flatten(),
         })
     {
         // What the server set goes where it would have: cookies and HSTS.
