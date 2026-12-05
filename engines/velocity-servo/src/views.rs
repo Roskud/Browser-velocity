@@ -665,9 +665,15 @@ impl WebViewDelegate for ViewCore {
                 }
             }
         }
-        // The browser's own documents are answered here; the rest goes on
-        // to the network.
-        let _ = crate::protocols::serve(load);
+        // The browser's own documents are answered here; the rest of a
+        // tab's requests is weighed by the browser's filter (ads,
+        // trackers) before it goes on to the network.
+        let Some(load) = crate::protocols::serve(load) else {
+            return;
+        };
+        if let Kind::Content { shared } = &self.kind {
+            let _ = crate::filter::apply(shared, &self.sink, load);
+        }
     }
 
     fn request_create_new(&self, _parent: WebView, request: servo::CreateNewWebViewRequest) {

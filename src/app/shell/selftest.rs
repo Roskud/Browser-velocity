@@ -884,6 +884,12 @@ pub fn write_missing_runtime_report(report_path: &std::path::Path) {
     }
 }
 
+/// The Linux development shell's engine (WebKitGTK), on which some of the
+/// browser's features are not wired.
+fn development_shell() -> bool {
+    crate::webview::engine::Engine::current() == crate::webview::engine::Engine::WebKitGtk
+}
+
 fn window(app: &mut App) -> Option<&mut BrowserWindow> {
     let id = app.current_window_id()?;
     app.windows.get_mut(&id)
@@ -6531,8 +6537,8 @@ fn step_program_download(test: &mut SelfTest, app: &mut App, first: bool) -> Pol
 /// (`privacy::surrogate`), so a page waiting on its callback goes on - and
 /// nothing reaches the tag manager's host (the answer is the browser's own).
 fn step_surrogate(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
-    if !cfg!(windows) {
-        return Poll::Skip("request blocking is wired for WebView2 only".into());
+    if development_shell() {
+        return Poll::Skip("request blocking is not wired for the development shell".into());
     }
     let core = &mut app.core;
     let Some(win) =
@@ -6573,8 +6579,8 @@ fn step_surrogate(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
 }
 
 fn step_blocking(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
-    if !cfg!(windows) {
-        return Poll::Skip("request blocking is wired for WebView2 only".into());
+    if development_shell() {
+        return Poll::Skip("request blocking is not wired for the development shell".into());
     }
     let port = test.server.port;
     let core = &mut app.core;

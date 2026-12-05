@@ -71,7 +71,16 @@ pub fn replace_host(host: &str) -> Cow<'_, str> {
         .lock()
         .as_ref()
         .and_then(|table| lookup_host_replacement(table, host))
+        .or_else(|| velocity_loopback(host))
         .map_or(host.into(), |replaced_host| {
             replaced_host.to_string().into()
         })
+}
+
+/// Velocity: `localhost` and the names under it are this computer, as RFC
+/// 6761 asks and other browsers do, whatever the system's resolver says
+/// (many resolve no name under `localhost`).
+fn velocity_loopback(host: &str) -> Option<IpAddr> {
+    let host = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
+    (host == "localhost" || host.ends_with(".localhost")).then_some(IpAddr::V4(Ipv4Addr::LOCALHOST))
 }
