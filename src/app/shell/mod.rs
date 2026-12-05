@@ -2279,8 +2279,14 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
         // while the event loop does. This covers everything else - above
         // all a web engine that never finishes starting.
         let marks = metrics.clone();
+        // Read here, on the UI thread: the engine is that thread's, and the
+        // watchdog's own thread would see the built-in one.
+        let engine = (
+            crate::webview::engine_description(),
+            crate::webview::engine_version(),
+        );
         watchdog::arm(selftest::WATCHDOG_LIMIT, move |stage, running| {
-            selftest::write_stuck_report(&report, stage, running, &marks);
+            selftest::write_stuck_report(&report, stage, running, &marks, &engine);
             std::process::exit(4);
         });
     }
@@ -2289,8 +2295,10 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
         platform::wait_for_process_exit(pid, Duration::from_secs(10));
     }
 
+    // The WebView2 Runtime is needed by the build on WebView2 only: the
+    // build on Servo starts without it.
     #[cfg(windows)]
-    {
+    if crate::webview::engine::Engine::current() == crate::webview::engine::Engine::WebView2 {
         match crate::webview::win::runtime_version() {
             Some(version) => tracing::info!(%version, "WebView2 Runtime found"),
             None => {

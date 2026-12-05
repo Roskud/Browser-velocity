@@ -1055,6 +1055,7 @@ pub fn write_stuck_report(
     stage: &str,
     running: Duration,
     metrics: &crate::performance::Metrics,
+    engine: &(&str, Option<String>),
 ) {
     let report = json!({
         "ok": false,
@@ -1069,8 +1070,8 @@ pub fn write_stuck_report(
             "version": crate::VERSION,
             "os": super::platform::os_description(),
             "session": super::platform::session_facts(),
-            "engine": crate::webview::engine_description(),
-            "engine_version": crate::webview::engine_version(),
+            "engine": engine.0,
+            "engine_version": engine.1,
         },
     });
     let text = serde_json::to_string_pretty(&report).unwrap_or_default();
