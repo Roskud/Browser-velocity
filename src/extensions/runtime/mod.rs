@@ -21,6 +21,7 @@ pub mod messaging;
 pub mod patterns;
 pub mod resources;
 pub mod scripting;
+pub mod shared;
 pub mod storage;
 pub mod tab_events;
 pub mod tabs;

@@ -126,6 +126,37 @@ impl Messages {
         substitute(&named, substitutions)
     }
 
+    /// The messages as a page of the extension is given them (`api.js`'s
+    /// `__velocityExtensionMessages`): by lower-case name, named
+    /// placeholders already put in, `$1..$9` left for `getMessage`; with
+    /// the predefined `@@` messages.
+    pub fn for_page(&self, extension_id: &str) -> serde_json::Map<String, Value> {
+        let mut out: serde_json::Map<String, Value> = self
+            .messages
+            .iter()
+            .map(|(name, message)| {
+                (
+                    name.clone(),
+                    Value::String(replace_named(&message.text, &message.placeholders)),
+                )
+            })
+            .collect();
+        for name in [
+            "@@extension_id",
+            "@@ui_locale",
+            "@@bidi_dir",
+            "@@bidi_reversed_dir",
+            "@@bidi_start_edge",
+            "@@bidi_end_edge",
+        ] {
+            out.insert(
+                name.to_string(),
+                Value::String(self.get(name, &[], extension_id)),
+            );
+        }
+        out
+    }
+
     fn rtl(&self) -> bool {
         matches!(
             self.ui_locale.split('_').next().unwrap_or(""),
@@ -203,6 +234,15 @@ mod tests {
     const RU: &str = r#"{
         "SwitchOn": { "message": "Пропускать на $site$", "placeholders": { "SITE": { "content": "$1" } } }
     }"#;
+
+    #[test]
+    fn a_page_gets_its_messages_by_name_with_their_placeholders_in() {
+        let messages = Messages::from_files(&[EN.as_bytes().to_vec()], "en");
+        let page = messages.for_page("abc");
+        assert_eq!(page.get("@@extension_id"), Some(&Value::String("abc".into())));
+        assert!(page.keys().all(|name| *name == name.to_lowercase()));
+        assert!(page.values().all(|text| !text.as_str().unwrap_or("").contains("$USER$")));
+    }
 
     #[test]
     fn messages_come_in_the_browser_s_language_falling_back_to_the_default() {
