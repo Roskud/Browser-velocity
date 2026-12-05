@@ -38,6 +38,7 @@ impl BrowserWindow {
             && received >= total
             && crate::downloads::engine_may_hold(name)
             && !self.held_downloads.iter().any(|(held, _)| *held == row)
+            && !self.held_shown.contains(&row)
         {
             self.held_downloads
                 .push((row, Instant::now() + HELD_PATIENCE));
@@ -47,6 +48,7 @@ impl BrowserWindow {
     /// The download of row `row` ended: nothing more to look at.
     pub fn forget_held_download(&mut self, row: i64) {
         self.held_downloads.retain(|(held, _)| *held != row);
+        self.held_shown.remove(&row);
     }
 
     /// When a held program is next to be looked at.
@@ -71,10 +73,27 @@ impl BrowserWindow {
         else {
             return;
         };
-        core.queue(AppAction::ControlDownload {
-            row,
-            action: crate::webview::host::DownloadAction::Review,
-        });
+        // Once only: from then on the program's "Review" in the browser's
+        // list brings the engine's window back. A later report of the same
+        // download (the engine reports it again as its window opens and
+        // closes) opened it anew, over the list the user has opened since.
+        self.held_shown.insert(row);
+        // Opened here and now, not queued: a queued "Review" ran after the
+        // browser's list had opened in the meantime, over it.
+        let route = self
+            .downloads
+            .iter()
+            .find(|(_, (candidate, _))| *candidate == row)
+            .map(|(key, _)| *key);
+        match route.and_then(|(view, key)| Some((self.view_by_id(view)?, key))) {
+            Some((view, key)) => {
+                view.control_download(key, crate::webview::host::DownloadAction::Review);
+            }
+            None => core.queue(AppAction::ControlDownload {
+                row,
+                action: crate::webview::host::DownloadAction::Review,
+            }),
+        }
         if self.overlay_kind() == Some("downloads") {
             self.close_overlay(core, "the engine's window for a held download opens");
         }

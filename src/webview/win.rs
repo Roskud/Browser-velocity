@@ -1089,7 +1089,10 @@ pub fn download_dialog_open(webview: &WebView) -> Option<bool> {
 }
 
 /// Closes the engine's own downloads window over `webview`, if it is open.
+/// The browser no longer asks for it: should it still be opening (asked
+/// for a moment ago), it is closed as it opens (see `DIALOG_ASKED`).
 pub fn close_download_dialog(webview: &WebView) {
+    DIALOG_ASKED.with(|asked| asked.set(false));
     // SAFETY: a plain call on a live WebView.
     unsafe {
         if let Ok(core) = webview.webview().cast::<ICoreWebView2_9>() {
