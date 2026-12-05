@@ -161,6 +161,9 @@ impl EngineState {
             // Servo draws into the window's own X11 window, which GTK makes
             // only when the window is realized.
             window.realize();
+            // The graphics driver looks the X11 window up on a connection
+            // of its own: the server must have made it by then.
+            window.display().sync();
             parent.fixed.set_visible(false);
         }
         let surface = Rc::new(Surface::new(parent.window).map_err(HostError::Platform)?);
