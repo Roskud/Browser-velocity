@@ -1771,7 +1771,8 @@ fn copy_route(from: &WebView, webview: &WebView) {
             net::velocity_routes::set_route(webview.id(), Some(proxy));
         }
         Way::Route(Route::Direct) => net::velocity_routes::set_route(webview.id(), None),
-        Way::Default | Way::Refused => {}
+        Way::Refused => net::velocity_routes::refuse_route(webview.id()),
+        Way::Default => {}
     }
 }
 

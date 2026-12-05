@@ -321,6 +321,11 @@ impl CertificateErrorOverrideManager {
         Self(Default::default())
     }
 
+    /// Velocity: forgets every certificate exception and failure seen.
+    pub fn velocity_forget(&self) {
+        *self.0.lock() = Default::default();
+    }
+
     /// Add a certificate to this manager's list of certificates for which to ignore
     /// validation errors.
     pub fn add_override(&self, certificate: &CertificateDer<'static>) {
