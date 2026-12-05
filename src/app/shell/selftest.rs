@@ -184,7 +184,13 @@ function out(text) { document.title = "Velocity Media: " + text; }
     audio.muted = true;
     audio.preload = "auto";
     var length = await new Promise(function (done, failed) {
-      audio.onloadedmetadata = function () { done(audio.duration); };
+      // The length may be told after the metadata (GStreamer says Infinity
+      // first, now and then): the first finite one counts, or what the
+      // element says once it has all of it.
+      var told = function () { if (isFinite(audio.duration)) done(audio.duration); };
+      audio.onloadedmetadata = told;
+      audio.ondurationchange = told;
+      audio.oncanplaythrough = function () { done(audio.duration); };
       audio.onerror = function () { failed("the element could not open it (" + (audio.error && audio.error.code) + ")"); };
       audio.src = "/tone.wav";
       audio.load();
