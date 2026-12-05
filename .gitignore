@@ -15,3 +15,4 @@ Thumbs.db
 /engines/servo-netcheck/target
 /engines/velocity-servo/target
 /engines/servo-extcheck/target
+/engines/velocity-webauthn/target

@@ -1,0 +1,36 @@
+# Velocity on Servo, WebAuthn (docs/SERVO-WEBAUTHN.md): the system's
+# authenticator (Windows Hello, security keys, phones) for a request the
+# browser checked (velocity_browser::security::webauthn). A crate of its own,
+# so that the Windows API it needs stays out of the root crate.
+[package]
+name = "velocity-webauthn"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MPL-2.0"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "velocity-webauthn-check"
+path = "src/check.rs"
+
+[dependencies]
+velocity-browser = { path = "../.." }
+serde_json = "1"
+url = "2.5"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Networking_WindowsWebServices",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[patch.crates-io]
+# As in the root crate: WebView2's bindings from vendor/.
+webview2-com = { path = "../../vendor/webview2-com" }
+
+# Not a member of the browser's workspace.
+[workspace]

@@ -44,13 +44,19 @@ Microsoft) на Servo не работает.
 
 ## Чего ещё нет
 
-- **Вызова системного аутентификатора.** На Windows — `webauthn.dll`
-  (`WebAuthNAuthenticatorMakeCredential` / `GetAssertion`, Windows Hello,
-  USB/NFC-ключи, телефон). Для этого в корневом `Cargo.toml` нужна фича
-  `Win32_Networking_WindowsWebServices` крейта `windows`; зависимости в нём
-  агенту B менять нельзя — нужно решение агента A или пользователя.
-- Подключения скрипта к мосту (этап агента A) и окна выбора/подтверждения,
-  если система его не показывает сама (на Windows показывает).
+- **Проверки с настоящим аутентификатором.** Вызов системы сделан в
+  отдельном crate `engines/velocity-webauthn` (чтобы фича
+  `Win32_Networking_WindowsWebServices` крейта `windows` не попадала в
+  корневой `Cargo.toml`): `make_credential` / `get_assertion` /
+  `cancel_current` поверх `webauthn.dll` (Windows Hello, USB/NFC/BLE-ключи,
+  телефон). Версия структур берётся по `WebAuthNGetApiVersionNumber()`,
+  заполняются только поля этой версии; приватное окно —
+  `bBrowserInPrivateMode`; ошибки системы — как `DOMException` страницы.
+  В CI (workflow «WebAuthn (Windows)») проверяется только то, что можно без
+  человека: `webauthn.dll` отвечает; ответ на церемонию без пользователя
+  печатается. С настоящим ключом и Windows Hello не проверялось.
+- Подключения скрипта к мосту и вызова `velocity-webauthn` из бэкенда (этап
+  агента A; вызов блокирующий — не в потоке интерфейса).
 - `conditional` mediation, расширения (`credProps`, `prf`, `largeBlob`).
 
 ## Проверено
