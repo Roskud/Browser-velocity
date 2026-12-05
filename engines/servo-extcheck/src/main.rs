@@ -642,7 +642,23 @@ fn main() {
         ),
     );
     runtime.part_started(content_part.clone());
-    let (tab, tab_events) = view(&page_url, Some(CONTENT));
+    // What goes into the site's page is the runtime's to say: its
+    // declared (and registered) content scripts for that address.
+    let injected = runtime.injections(1, &page_url, true, false);
+    let content: String = injected
+        .iter()
+        .flat_map(|(_, injection)| injection.js.iter())
+        .filter_map(|path| std::fs::read_to_string(files.join(path)).ok())
+        .collect::<Vec<_>>()
+        .join("\n;\n");
+    report.check(
+        "the_runtime_picks_the_site_s_content_scripts",
+        injected.len() == 1
+            && injected[0].1.js == ["content.js"]
+            && content.contains("sendMessage"),
+        format!("for {page_url}: {injected:?}"),
+    );
+    let (tab, tab_events) = view(&page_url, Some(&content));
     let tabs = vec![TabInfo {
         id: 1,
         window_id: 1,
