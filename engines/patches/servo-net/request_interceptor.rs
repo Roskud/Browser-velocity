@@ -86,5 +86,33 @@ impl RequestInterceptor {
                 WebResourceResponseMsg::DoNotIntercept => break,
             }
         }
+
+        // Velocity: an internal redirect. The embedder answered with a 307,
+        // its `Location` and the header `x-velocity-internal-redirect` (an
+        // extension's network rule sends the request elsewhere, as Chrome
+        // does it): the request goes on to that address, instead of the
+        // 307 being its response - Servo follows no redirect of an answer
+        // it is given.
+        let location = response
+            .as_ref()
+            .filter(|answer| {
+                answer.status.raw_code() == 307 &&
+                    answer.headers.contains_key(VELOCITY_INTERNAL_REDIRECT)
+            })
+            .and_then(|answer| answer.headers.get(http::header::LOCATION))
+            .and_then(|value| value.to_str().ok())
+            .and_then(|location| servo_url::ServoUrl::parse(location).ok())
+            .filter(|location| location.scheme() != "javascript");
+        if let Some(location) = location {
+            request
+                .url_list
+                .push(net_traits::blob_url_store::UrlWithBlobClaim::from_url_without_having_claimed_blob(location));
+            request.redirect_count += 1;
+            *response = None;
+        }
     }
 }
+
+/// Velocity: the header of an embedder's answer that makes it an internal
+/// redirect (see `intercept_request`).
+pub const VELOCITY_INTERNAL_REDIRECT: &str = "x-velocity-internal-redirect";

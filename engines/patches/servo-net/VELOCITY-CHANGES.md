@@ -87,4 +87,11 @@
    перечислял только сайты, и cookie одного хоста под сайтом
    (`www.example.com`) встраивающий код найти не мог.
 
+9. `request_interceptor.rs`, `fetch/methods.rs`: внутренний редирект по
+   ответу встраивающего кода. Ответ 307 с заголовком
+   `x-velocity-internal-redirect` и `Location` не отдаётся странице, а
+   запрос продолжается по адресу `Location` (правила расширений
+   `declarativeNetRequest`: перенаправление на файл расширения или другой
+   адрес). Без заголовка всё как раньше.
+
 Проверка: `engines/servo-netcheck`, workflow `.github/workflows/servo-netcheck.yml`.
