@@ -123,7 +123,10 @@ jobs:
             libgl1-mesa-dev libegl1-mesa-dev libdbus-1-dev libudev-dev \
             libssl-dev pkg-config cmake python3 \
             libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev libclang-dev \
-            xvfb xauth openbox dbus-x11 at-spi2-core
+            xvfb xauth openbox dbus-x11 at-spi2-core \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            libgstreamer-plugins-bad1.0-dev gstreamer1.0-plugins-base \
+            gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav
           # The bindings of ANGLE (mozangle) are made with libclang, and its
           # headers must be of the same LLVM: the runner has a newer LLVM
           # beside the one apt's clang is, and bindgen took the newer one's
@@ -144,6 +147,11 @@ jobs:
           echo "clang used: $(clang --version | head -n 1)"
           test "$(major)" -ge 22
           echo "LIBCLANG_PATH=C:\Program Files\LLVM\bin" >> "$GITHUB_ENV"
+      - name: GStreamer (Windows)
+        # Servo's video and sound (media-gstreamer).
+        if: runner.os == 'Windows'
+        shell: bash
+        run: scripts/gstreamer-windows.sh install
       - name: Build
         working-directory: engines/velocity-servo
         shell: bash
@@ -164,6 +172,10 @@ jobs:
             test -n "$found" || { echo "$dll was not built"; exit 1; }
             cp "$found" target/release/
           done
+      - name: GStreamer next to the program (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: scripts/gstreamer-windows.sh bundle engines/velocity-servo/target/release
       # The browser's own end-to-end checks, on Servo. Many of them need
       # what the Servo build does not have yet (docs/SERVO.md, stage 8): the
       # report is printed as it is, and this step fails only when the

@@ -71,6 +71,10 @@ jobs:
           echo "clang used: $(clang --version | head -n 1)"
           test "$(major)" -ge 22
           echo "LIBCLANG_PATH=C:\Program Files\LLVM\bin" >> "$GITHUB_ENV"
+      - name: GStreamer
+        # Servo's video and sound (media-gstreamer).
+        shell: bash
+        run: scripts/gstreamer-windows.sh install
       - name: Build Velocity on Servo
         shell: bash
         # The build knows its own pre-release, to tell a newer one
@@ -97,6 +101,7 @@ jobs:
             test -n "$found" || { echo "::error::$dll was not built"; exit 1; }
             cp "$found" target/release/
           done
+          ../../scripts/gstreamer-windows.sh bundle target/release
           data="$RUNNER_TEMP/velocity-servo-data"
           report="$RUNNER_TEMP/velocity-servo-selftest.json"
           set +e
@@ -133,6 +138,8 @@ jobs:
             test -n "$found" || { echo "::error::$dll was not built"; exit 1; }
             cp "$found" "$dir/"
           done
+          # Video and sound: GStreamer's libraries and the plugins Servo loads.
+          scripts/gstreamer-windows.sh bundle "$dir"
           cp LICENSE* "$dir/" 2>/dev/null || true
           # The build on Servo's own list (Servo, SpiderMonkey, ANGLE, the
           # modified copies in engines/patches): scripts/gen-notices.py --servo.
