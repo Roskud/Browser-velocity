@@ -15,6 +15,10 @@ on:
       - "engines/patches/servo-url/**"
       - "engines/patches/servo-storage/**"
       - "engines/patches/sea-query-rusqlite/**"
+      - "engines/patches/servo/**"
+      - "engines/patches/servo-constellation/**"
+      - "engines/patches/servo-embedder-traits/**"
+      - "engines/patches/servo-net-traits/**"
       - ".github/workflows/servo-netcheck.yml"
 
 concurrency:
@@ -102,3 +106,12 @@ jobs:
           exe=target/release/velocity-servo-netcheck
           if [ "$RUNNER_OS" = "Windows" ]; then exe="$exe.exe"; fi
           timeout 300 "$exe" routes
+
+      - name: Network partitions (cookies and storage of each context)
+        if: always()
+        working-directory: engines/servo-netcheck
+        shell: bash
+        run: |
+          exe=target/release/velocity-servo-netcheck
+          if [ "$RUNNER_OS" = "Windows" ]; then exe="$exe.exe"; fi
+          timeout 300 "$exe" partitions

@@ -1175,6 +1175,12 @@ pub struct NewWebViewDetails {
     /// (no cookies, cache or storage shared with the other WebViews, and
     /// nothing kept on disk).
     pub is_private: bool,
+    /// Velocity: the network partition of the WebView's pages - cookies,
+    /// cache and storage of their own, apart from the other partitions
+    /// (`servo-constellation`, `velocity_partitions.rs`). `None`: the shared
+    /// network and storage. Ignored for a private WebView and for one that a
+    /// page opens (it gets its opener's).
+    pub velocity_partition: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug)]

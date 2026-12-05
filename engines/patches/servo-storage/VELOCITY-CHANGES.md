@@ -12,3 +12,6 @@
    IndexedDB и Cache API — во временной папке, которая удаляется при остановке
    движка. Раньше приватные хранилища писали в ту же папку на диске, что и
    обычные.
+3. `storage_thread.rs`, `lib.rs`: `velocity_partition_storage_threads` —
+   хранилища одного сетевого раздела браузера в его папке
+   (`engines/patches/servo-constellation/VELOCITY-CHANGES.md`, пункт 3).

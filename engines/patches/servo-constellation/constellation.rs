@@ -169,6 +169,8 @@ use servo_constellation_traits::{
 };
 use servo_url::{Host, ImmutableOrigin, ServoUrl};
 use storage_traits::StorageThreads;
+
+use crate::velocity_partitions::NetworkPartitions;
 use storage_traits::cache_storage::CacheStorageThreadMessage;
 use storage_traits::client_storage::ClientStorageThreadMessage;
 use storage_traits::indexeddb::{IndexedDBThreadMsg, SyncOperation};
@@ -391,6 +393,13 @@ pub struct Constellation<STF, SWF> {
     /// browsing.
     pub(crate) private_storage_threads: StorageThreads,
 
+    /// Velocity: the network partitions (`velocity_partitions.rs`).
+    pub(crate) velocity_partitions: Arc<NetworkPartitions>,
+
+    /// Velocity: the partition of each WebView that has one. An auxiliary
+    /// WebView (`window.open`) has its opener's.
+    velocity_partition_of: FxHashMap<WebViewId, String>,
+
     /// A channel for the constellation to send messages to the font
     /// cache thread.
     pub(crate) system_font_service: Arc<SystemFontServiceProxy>,
@@ -571,6 +580,9 @@ pub struct InitialConstellationState {
     /// A channel to the storage thread.
     pub private_storage_threads: StorageThreads,
 
+    /// Velocity: the network partitions (`velocity_partitions.rs`).
+    pub velocity_partitions: Arc<NetworkPartitions>,
+
     /// A channel to the time profiler thread.
     pub time_profiler_chan: time::ProfilerChan,
 
@@ -715,6 +727,8 @@ where
                     private_resource_threads: state.private_resource_threads,
                     public_storage_threads: state.public_storage_threads,
                     private_storage_threads: state.private_storage_threads,
+                    velocity_partitions: state.velocity_partitions,
+                    velocity_partition_of: Default::default(),
                     system_font_service: state.system_font_service,
                     sw_managers: Default::default(),
                     message_ports: Default::default(),
@@ -967,7 +981,10 @@ where
             return Ok(event_loop);
         }
 
-        let event_loop = EventLoop::spawn(self, is_private)?;
+        // Velocity: a WebView's partition gives its pages their network and
+        // storage (`velocity_partitions.rs`).
+        let velocity_partition = self.velocity_partition_of.get(&webview_id).cloned();
+        let event_loop = EventLoop::spawn(self, is_private, velocity_partition.as_deref())?;
         if let Some(registered_domain_name) = registered_domain_name {
             self.set_event_loop(&event_loop, registered_domain_name, &webview_id);
         }
@@ -2945,6 +2962,11 @@ where
         debug!("Exiting the system font service thread.");
         self.system_font_service.exit();
 
+        // Velocity: stop the network partitions and wait for them (their
+        // cookies and HSTS are written to disk then).
+        debug!("Exiting network partitions.");
+        self.velocity_partitions.exit();
+
         // Receive exit signals from threads.
         if let Err(e) = core_ipc_receiver.recv() {
             warn!("Exit resource thread failed ({:?})", e);
@@ -3127,7 +3149,12 @@ where
             ..old_load_data.clone()
         };
 
-        let is_private = false;
+        // Velocity: the crash page is as private as the page it replaces
+        // (Servo gave it the public network and storage).
+        let is_private = self
+            .browsing_contexts
+            .get(&browsing_context_id)
+            .is_some_and(|context| context.is_private);
         self.new_pipeline(
             new_pipeline_id,
             browsing_context_id,
@@ -3369,8 +3396,13 @@ where
             user_content_manager_id,
             // Velocity: the embedder says whether the WebView is private.
             is_private,
+            // Velocity: and which network partition it is in.
+            velocity_partition,
         }: NewWebViewDetails,
     ) {
+        if let Some(partition) = velocity_partition {
+            self.velocity_partition_of.insert(webview_id, partition);
+        }
         let pipeline_id = PipelineId::new();
         let browsing_context_id = BrowsingContextId::from(webview_id);
         let load_data = LoadData::new_for_new_unrelated_webview(url);
@@ -3436,6 +3468,7 @@ where
             .send(ConstellationToEmbedderMsg::WebViewClosed(webview_id));
 
         // Step 5. Remove traversable from the user agent's top-level traversable set.
+        self.velocity_partition_of.remove(&webview_id);
         if let Some(mut webview) = self.webviews.remove(&webview_id) {
             // Any queued history traversal requests are never going to finish at this point,
             // so notify the embedder that they are now finished.
@@ -3734,8 +3767,10 @@ where
             webview_id: new_webview_id,
             viewport_details,
             user_content_manager_id,
-            // Velocity: an auxiliary WebView is as private as its opener.
+            // Velocity: an auxiliary WebView is as private as its opener, and
+            // in its opener's network partition.
             is_private: _,
+            velocity_partition: _,
         } = match webview_id_receiver.recv() {
             Ok(Some(new_webview_details)) => new_webview_details,
             Ok(None) | Err(_) => {
@@ -3817,6 +3852,10 @@ where
             viewport_details,
         });
         self.webviews.insert(new_webview_id, new_webview);
+        // Velocity: the opener's network partition.
+        if let Some(partition) = self.velocity_partition_of.get(&opener_webview_id).cloned() {
+            self.velocity_partition_of.insert(new_webview_id, partition);
+        }
     }
 
     #[servo_tracing::instrument(skip_all)]

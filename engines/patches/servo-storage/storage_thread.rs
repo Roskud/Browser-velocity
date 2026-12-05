@@ -62,3 +62,20 @@ pub fn new_storage_threads(
 
     (private_storage_threads, public_storage_threads)
 }
+
+/// Velocity: the storage of one network partition of the browser (web
+/// storage, IndexedDB, client storage and Cache API apart from the other
+/// partitions), kept in `config_dir` when it is given.
+pub fn velocity_partition_storage_threads(
+    mem_profiler_chan: MemProfilerChan,
+    config_dir: Option<PathBuf>,
+    temporary_storage: bool,
+    label: &str,
+) -> StorageThreads {
+    new_storage_thread_group(
+        mem_profiler_chan,
+        config_dir,
+        temporary_storage,
+        &format!("partition-{label}"),
+    )
+}

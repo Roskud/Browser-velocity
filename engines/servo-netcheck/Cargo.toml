@@ -33,6 +33,12 @@ servo-storage = { path = "../patches/servo-storage" }
 sea-query-rusqlite = { path = "../patches/sea-query-rusqlite" }
 # chrome-extension:// addresses with their own origin (engines/patches/servo-url).
 servo-url = { path = "../patches/servo-url" }
+# Network partitions and private views (engines/patches/servo*/VELOCITY-CHANGES.md):
+# the same Servo as the browser's.
+servo = { path = "../patches/servo" }
+servo-constellation = { path = "../patches/servo-constellation" }
+servo-embedder-traits = { path = "../patches/servo-embedder-traits" }
+servo-net-traits = { path = "../patches/servo-net-traits" }
 
 # Not a member of the browser's workspace.
 [workspace]
