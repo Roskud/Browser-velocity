@@ -1519,7 +1519,7 @@ impl Runtime {
                     _ => fail(format!("{method} is not supported in Velocity yet")),
                 }
             }
-            _ if namespace == "history" || namespace == "bookmarks" => {
+            _ if namespace == "history" || namespace == "bookmarks" || namespace == "topSites" => {
                 if !self.extensions[extension].access.has(namespace) {
                     return fail(format!("The \"{namespace}\" permission is required."));
                 }

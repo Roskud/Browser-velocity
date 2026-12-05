@@ -27,6 +27,8 @@ pub enum Call {
     HistoryVisits {
         url: String,
     },
+    /// `topSites.get`: the pages visited most (the new tab page's own).
+    TopSites,
     BookmarksTree,
     BookmarksGet(Vec<i64>),
     BookmarksChildren(i64),
@@ -77,6 +79,7 @@ pub fn parse(namespace: &str, method: &str, args: &[Value]) -> std::result::Resu
                 .ok_or("The url is needed.")?
                 .to_string(),
         }),
+        ("topSites", "get") => Ok(Call::TopSites),
         ("bookmarks", "getTree") => Ok(Call::BookmarksTree),
         ("bookmarks", "get") => {
             let ids = match arg(0) {
@@ -231,6 +234,15 @@ pub fn answer(conn: &Connection, call: &Call) -> std::result::Result<Value, Stri
                 .map_err(db_err)?;
             Value::Array(rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_err)?)
         }
+        Call::TopSites => {
+            let sites = crate::history::top_sites(conn, 20).map_err(|error| error.to_string())?;
+            Value::Array(
+                sites
+                    .iter()
+                    .map(|site| json!({"url": site.url, "title": site.title}))
+                    .collect(),
+            )
+        }
         Call::BookmarksTree => {
             let roots = crate::bookmarks::tree(conn).map_err(|error| error.to_string())?;
             // Chrome's root holds the bar and the other bookmarks.
@@ -361,6 +373,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(shop.as_array().unwrap().len(), 1);
+        assert!(answer(&conn, &Call::TopSites).unwrap().is_array());
+        assert_eq!(parse("topSites", "get", &[]), Ok(Call::TopSites));
         let tree = answer(&conn, &Call::BookmarksTree).unwrap();
         assert_eq!(tree[0]["id"], "0");
         assert!(tree[0]["children"]

@@ -711,6 +711,9 @@
     search: api("history.search"),
     getVisits: api("history.getVisits"),
   };
+  const topSites = {
+    get: api("topSites.get"),
+  };
   const bookmarks = {
     getTree: api("bookmarks.getTree"),
     get: api("bookmarks.get"),
@@ -754,6 +757,9 @@
     },
     get history() {
       return has.has("history") ? history : undefined;
+    },
+    get topSites() {
+      return has.has("topSites") ? topSites : undefined;
     },
     get bookmarks() {
       return has.has("bookmarks") ? bookmarks : undefined;
