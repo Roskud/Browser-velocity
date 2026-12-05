@@ -427,7 +427,30 @@
     },
   };
 
+  // A message, a port or an event that comes before the part's own scripts
+  // have run (its page is still loading: a background whose script is not
+  // there yet) waits for them - as Chrome starts a worker and waits for it -
+  // rather than finding no listener. Answers to its own calls do not wait.
+  const held = [];
+  const loaded = () => typeof document === "undefined" || document.readyState === "complete";
   transport.onMessage((message) => {
+    const waits = message && (message.type === "message" || message.type === "port.open" || message.type === "event");
+    // What follows a held message waits behind it (a port's messages).
+    if ((waits || held.length > 0) && !loaded()) {
+      held.push(message);
+      if (held.length === 1) {
+        // The page's window (for content scripts `global` is their own
+        // object, not the page's).
+        self.addEventListener("load", () => {
+          for (const each of held.splice(0)) handle(each);
+        }, { once: true });
+      }
+      return;
+    }
+    handle(message);
+  });
+
+  function handle(message) {
     if (!message || typeof message !== "object") return;
     if (message.type === "result" || message.type === "error") {
       const waiting = pending.get(message.id);
@@ -473,7 +496,7 @@
       const control = ports.get(message.port);
       if (control) control.closed();
     }
-  });
+  }
 
   const chrome = Object.freeze({
     runtime,

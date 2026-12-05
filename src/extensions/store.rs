@@ -347,6 +347,16 @@ pub fn stage(
 /// installed all the same, as it was before.
 fn equip_for_windows(id: &str, dir: &Path) -> bool {
     use super::windows::Equipped;
+    // The browser's own runtime (Servo) gives extensions chrome.windows
+    // itself; the shim is WebView2's, and starts the background with
+    // importScripts, which a background page there does not have.
+    #[cfg(shell)]
+    if !crate::webview::engine::Engine::current()
+        .capabilities()
+        .chrome_extensions
+    {
+        return false;
+    }
     match super::windows::equip(dir) {
         Ok(Equipped::Yes) => {
             tracing::info!(id, "the extension gets windows of its own");
