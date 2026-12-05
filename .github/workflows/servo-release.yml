@@ -94,7 +94,10 @@ jobs:
             test -n "$found" || { echo "::error::$dll was not built"; exit 1; }
             cp "$found" "$dir/"
           done
-          cp LICENSE* THIRD-PARTY-NOTICES.md "$dir/" 2>/dev/null || true
+          cp LICENSE* "$dir/" 2>/dev/null || true
+          # The build on Servo's own list (Servo, SpiderMonkey, ANGLE, the
+          # modified copies in engines/patches): scripts/gen-notices.py --servo.
+          cp engines/velocity-servo/THIRD-PARTY-NOTICES.md "$dir/LICENSES-THIRD-PARTY.txt"
           (cd dist && 7z a -tzip "VelocityBrowser-Servo-$VERSION-windows-x64.zip" "VelocityBrowser-Servo-$VERSION-windows-x64" >/dev/null)
           rm -rf "$dir"
           (cd dist && sha256sum ./*.zip | sed 's# \./# #' > SHA256SUMS.txt && cat SHA256SUMS.txt)
