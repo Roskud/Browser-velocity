@@ -73,6 +73,10 @@ jobs:
           echo "LIBCLANG_PATH=C:\Program Files\LLVM\bin" >> "$GITHUB_ENV"
       - name: Build Velocity on Servo
         shell: bash
+        # The build knows its own pre-release, to tell a newer one
+        # (update::servo_number).
+        env:
+          VELOCITY_SERVO_NUMBER: ${{ inputs.number }}
         run: |
           # The program on Servo is a crate of its own, with its own
           # Cargo.lock (engines/velocity-servo): the stable build's

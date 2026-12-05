@@ -519,6 +519,9 @@ fn infobar_action(win: &mut BrowserWindow, core: &mut Core, id: u64, action: &st
     if win.password_bar_action(core, tag, action) {
         return;
     }
+    if win.autofill_bar_action(core, tag, action) {
+        return;
+    }
     if tag == "export-passwords" {
         // Anything but the explicit "save" drops the request.
         win.finish_export_with_passwords(core, action == "export");

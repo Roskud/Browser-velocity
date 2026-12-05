@@ -88,6 +88,8 @@ pub struct ViewCore {
     held_blocked: RefCell<Option<Vec<String>>>,
     /// A frame came while the view was not shown: painted when it is.
     unpainted: Cell<bool>,
+    /// Its page is in its own (HTML) fullscreen, as Servo last said.
+    fullscreen: Cell<bool>,
     /// When the user last clicked or typed in the view's document, until
     /// a window it opens uses that up or another document is loaded.
     pub last_input: Cell<Option<std::time::Instant>>,
@@ -131,6 +133,7 @@ impl ViewCore {
             download_target: RefCell::new(None),
             held_blocked: RefCell::new(None),
             unpainted: Cell::new(false),
+            fullscreen: Cell::new(false),
             last_input: Cell::new(None),
             menus: RefCell::new(HashMap::new()),
             selects: RefCell::new(HashMap::new()),
@@ -972,6 +975,28 @@ impl WebViewDelegate for ViewCore {
         self.sink.send(ViewEvent::Favicon { data_url });
     }
 
+    fn notify_fullscreen_state_changed(&self, _webview: WebView, is_fullscreen: bool) {
+        // A tab's page: the browser's window follows it (toolbar hidden,
+        // the window full screen), as with WebView2.
+        if !matches!(self.kind, Kind::Content { .. }) {
+            return;
+        }
+        self.fullscreen.set(is_fullscreen);
+        self.sink.send(ViewEvent::Fullscreen { on: is_fullscreen });
+    }
+
+    fn show_notification(&self, _webview: WebView, notification: servo::Notification) {
+        // Shown by the browser, under the site's name. Servo has asked the
+        // browser for the permission before (`request_permission`).
+        if !matches!(self.kind, Kind::Content { .. }) || self.deny_notifications.get() {
+            return;
+        }
+        self.sink.send(ViewEvent::SiteNotification {
+            title: notification.title,
+            body: notification.body,
+        });
+    }
+
     fn notify_crashed(&self, _webview: WebView, reason: String, _backtrace: Option<String>) {
         tracing::error!(%reason, "a page of Servo's crashed");
         self.sink.send(ViewEvent::ProcessFailed {
@@ -1608,6 +1633,14 @@ impl ContentBackend for ServoContent {
 
     fn set_muted(&self, _muted: bool) -> bool {
         false
+    }
+
+    fn leave_fullscreen(&self) {
+        if self.0.fullscreen.get() {
+            if let Some(webview) = self.0.webview() {
+                webview.exit_fullscreen();
+            }
+        }
     }
 
     fn suspend(&self, _answered: Box<dyn FnOnce(bool)>) -> bool {

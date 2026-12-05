@@ -180,6 +180,14 @@ const LOGIN_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><ti
 <input id="u" name="user" autocomplete="username"><input id="p" name="pass" type="password" autocomplete="current-password">
 <button id="go" type="submit">Sign in</button></form></body></html>"#;
 
+/// A contact form, with a card field and a hidden one that are never read.
+const FORM_TITLE: &str = "Velocity Form Page";
+const FORM_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Velocity Form Page</title></head>
+<body><form id="f" onsubmit="event.preventDefault(); document.title = 'Velocity Form Sent';">
+<input id="name" autocomplete="name"><input id="email" type="email"><input id="phone" name="phone">
+<input id="city" name="city"><input id="card" autocomplete="cc-number"><input id="secret" type="hidden" name="email2">
+<button id="go" type="submit">Send</button></form></body></html>"#;
+
 /// A page to translate: text around bold, code, a repeated text.
 const TRANSLATE_PAGE: &str = r#"<!doctype html><html lang="de"><head><meta charset="utf-8"><title>Velocity Translate Page</title></head>
 <body><p>Hallo <b>Welt</b>, wie geht es?</p><p>Nutze <code>keep()</code> jetzt.</p><p>Hallo</p><p>42</p></body></html>"#;
@@ -480,6 +488,12 @@ fn serve(
             "text/html; charset=utf-8",
             "",
             FIND_PAGE.as_bytes().to_vec(),
+        ),
+        "/form-page" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            "",
+            FORM_PAGE.as_bytes().to_vec(),
         ),
         "/login-page" => (
             "200 OK",
@@ -1142,6 +1156,11 @@ impl SelfTest {
                     name: "password_is_saved_and_filled",
                     timeout: second(40),
                     run: step_password,
+                },
+                Step {
+                    name: "form_is_kept_and_filled",
+                    timeout: second(40),
+                    run: step_autofill,
                 },
                 Step {
                     name: "page_is_printed_to_pdf",
@@ -6774,6 +6793,163 @@ fn step_password(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                 Poll::Pending
             } else {
                 Poll::Fail(format!("the form holds {filled:?} after filling"))
+            }
+        }
+        _ => Poll::Pending,
+    }
+}
+
+/// The browser's own form filling (Servo, which has none): a contact form
+/// sent is offered to be kept, kept sealed, and on the next visit offered
+/// and filled in - but never its card field.
+fn step_autofill(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    if crate::webview::engine::Engine::current() != crate::webview::engine::Engine::Servo {
+        return Poll::Skip("this engine fills forms itself".into());
+    }
+    const SENT: [(&str, &str); 4] = [
+        ("name", "Anna Petrova"),
+        ("email", "anna@example.com"),
+        ("phone", "+371 2000 0000"),
+        ("city", "Riga"),
+    ];
+    let url = test.server.url("/form-page");
+    let Some(id) = test.first_tab else {
+        return Poll::Fail("no tab".into());
+    };
+    let core = &mut app.core;
+    let Some(win) =
+        main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
+    else {
+        return Poll::Fail("no window".into());
+    };
+    if first {
+        test.password_phase = 0;
+        if let Ok(mut slot) = test.password_answer.lock() {
+            *slot = None;
+        }
+        if !core.settings.general_autofill {
+            return Poll::Fail("form filling is off in the settings".into());
+        }
+        win.activate_tab(core, id);
+        win.navigate_display(core, id, &url, true, false);
+        return Poll::Pending;
+    }
+    let shown = |win: &crate::browser::window::BrowserWindow| {
+        win.strip
+            .get(id)
+            .is_some_and(|tab| !tab.loading && tab.url == url && tab.title == FORM_TITLE)
+    };
+    let bar = |win: &crate::browser::window::BrowserWindow, tag: &str| {
+        win.infobars
+            .iter()
+            .find(|bar| bar.tab == Some(id) && bar.tag.starts_with(tag))
+            .map(|bar| (bar.id, bar.tag.clone(), bar.actions.clone()))
+    };
+    let slot = test.password_answer.clone();
+    let answer = move |text: String| {
+        if let Ok(mut slot) = slot.lock() {
+            *slot = Some(text);
+        }
+    };
+    let answered = test.password_answer.lock().ok().and_then(|mut a| a.take());
+    test.progress = Some(format!("phase {}", test.password_phase));
+    match test.password_phase {
+        0 if shown(win) => {
+            let Some(view) = win.active_view() else {
+                return Poll::Pending;
+            };
+            let mut script = String::new();
+            for (field, value) in SENT {
+                script.push_str(&format!(
+                    "document.getElementById({field:?}).value = {value:?};"
+                ));
+            }
+            script.push_str(
+                "document.getElementById('card').value = '4111111111111111';\
+                 document.getElementById('go').click();",
+            );
+            view.eval(&script);
+            test.password_phase = 1;
+            Poll::Pending
+        }
+        1 => {
+            let Some((bar_id, tag, _)) = bar(win, "autofill-save:") else {
+                return Poll::Pending;
+            };
+            win.remove_infobar(bar_id);
+            win.autofill_bar_action(core, &tag, "save");
+            let path = crate::autofill::Store::path(core.profile_paths.dir());
+            let sealed = std::fs::read(&path).unwrap_or_default();
+            if sealed.is_empty() {
+                return Poll::Fail(format!("nothing was written to {}", path.display()));
+            }
+            if String::from_utf8_lossy(&sealed).contains("anna@example.com") {
+                return Poll::Fail("the kept form data lies in its file unsealed".into());
+            }
+            let kept = core
+                .autofill
+                .as_ref()
+                .map(|store| store.entries.clone())
+                .unwrap_or_default();
+            if kept
+                .iter()
+                .any(|entry| entry.values.values().any(|value| value.contains("4111")))
+            {
+                return Poll::Fail("the card number was kept".into());
+            }
+            win.navigate_display(core, id, &url, true, false);
+            test.password_phase = 2;
+            Poll::Pending
+        }
+        2 if shown(win) => {
+            let Some((bar_id, tag, actions)) = bar(win, "autofill-fill:") else {
+                return Poll::Pending;
+            };
+            let Some(fill) = actions.iter().find(|action| action.id.starts_with("fill:")) else {
+                return Poll::Fail(format!(
+                    "the entry was offered without a way to fill it: {tag}"
+                ));
+            };
+            win.remove_infobar(bar_id);
+            win.autofill_bar_action(core, &tag, &fill.id);
+            test.password_phase = 3;
+            Poll::Pending
+        }
+        3 => {
+            if let Some(view) = win.active_view() {
+                view.eval_with_result(
+                    "['name','email','phone','city','card'].map((id) => document.getElementById(id).value).join('|')",
+                    answer,
+                );
+            }
+            test.password_phase = 4;
+            Poll::Pending
+        }
+        4 => {
+            let Some(text) = answered else {
+                return Poll::Pending;
+            };
+            let filled = serde_json::from_str::<String>(&text).unwrap_or(text);
+            let wanted = format!(
+                "{}|",
+                SENT.iter()
+                    .map(|(_, value)| *value)
+                    .collect::<Vec<_>>()
+                    .join("|")
+            );
+            if filled == wanted {
+                Poll::Pass(
+                    "a sent contact form was offered to be kept and kept sealed, without its card \
+                     number; on the next visit it was offered and filled in"
+                        .into(),
+                )
+            } else if filled == "||||" {
+                test.password_phase = 3;
+                Poll::Pending
+            } else {
+                Poll::Fail(format!(
+                    "the form holds {filled:?} after filling, not {wanted:?}"
+                ))
             }
         }
         _ => Poll::Pending,

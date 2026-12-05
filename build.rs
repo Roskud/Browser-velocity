@@ -17,6 +17,8 @@ use std::{
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(shell)");
     println!("cargo:rerun-if-changed=build.rs");
+    // The number of a pre-release on Servo (`update::servo_number`).
+    println!("cargo:rerun-if-env-changed=VELOCITY_SERVO_NUMBER");
     println!("cargo:rerun-if-changed=ui");
     println!("cargo:rerun-if-changed=assets");
 

@@ -8,6 +8,7 @@
 //! See `docs/ARCHITECTURE.md` for the module map and data flow.
 
 pub mod app;
+pub mod autofill;
 pub mod bookmarks;
 pub mod browser;
 pub mod downloads;

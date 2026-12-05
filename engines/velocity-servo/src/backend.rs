@@ -1184,12 +1184,19 @@ impl Backend for ServoBackend {
         });
         // Saved passwords offered to its pages, and what they sign in with
         // saved (the page script speaks through the bridge's `window.ipc`).
-        let scripts: Vec<String> = spec
-            .settings
-            .password_assist
-            .then(|| velocity_browser::passwords::assist::page_script(!spec.private))
-            .into_iter()
-            .collect();
+        // And contact and address forms filled with what the browser keeps
+        // (Servo has no form filling of its own), if the user has it on.
+        let scripts: Vec<String> = [
+            spec.settings
+                .password_assist
+                .then(|| velocity_browser::passwords::assist::page_script(!spec.private)),
+            spec.settings
+                .general_autofill
+                .then(|| velocity_browser::autofill::page_script(!spec.private)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
         let core = self.0.make_view(
             parent,
             context,
