@@ -1345,11 +1345,26 @@ impl Backend for ServoBackend {
         for core in self.0.views.borrow().iter().filter_map(Weak::upgrade) {
             core.layer.webview.borrow_mut().take();
         }
+        // What the engine itself keeps views in goes now, while the process
+        // is whole: an extension's background view kept here to the end
+        // was dropped with the engine's thread-local at the process's exit,
+        // and its pictures' last reference ended ANGLE's display there
+        // (eglTerminate). Direct3D's software renderer (WARP) then asked
+        // its threads, already gone, to flush - 0xC000000D in ntdll, the
+        // browser ended as crashed (Windows, CI dump of the self-test).
+        let backgrounds = std::mem::take(&mut *self.0.backgrounds.borrow_mut());
+        let catchers = std::mem::take(&mut *self.0.catchers.borrow_mut());
+        let finished = std::mem::take(&mut *self.0.finished.borrow_mut());
+        drop((backgrounds, catchers, finished));
         self.0.surfaces.borrow_mut().clear();
         let servo = self.0.servo.borrow_mut().take();
         let stopping = std::time::Instant::now();
         drop(servo);
         tracing::info!(ms = stopping.elapsed().as_millis() as u64, "Servo stopped");
+        // Whatever graphics are still held through the engine are left to
+        // the system: nothing of it is torn down by the thread-local's
+        // destructor while the process ends.
+        std::mem::forget(Rc::clone(&self.0));
     }
 }
 
