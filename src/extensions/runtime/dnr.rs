@@ -62,6 +62,26 @@ impl ResourceType {
         })
     }
 
+    /// The name `webRequest` gives the type (those it has no name for are
+    /// "other").
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ResourceType::MainFrame => "main_frame",
+            ResourceType::SubFrame => "sub_frame",
+            ResourceType::Stylesheet => "stylesheet",
+            ResourceType::Script => "script",
+            ResourceType::Image => "image",
+            ResourceType::Font => "font",
+            ResourceType::Object => "object",
+            ResourceType::XmlHttpRequest => "xmlhttprequest",
+            ResourceType::Ping => "ping",
+            ResourceType::CspReport => "csp_report",
+            ResourceType::Media => "media",
+            ResourceType::WebSocket => "websocket",
+            ResourceType::WebTransport | ResourceType::WebBundle | ResourceType::Other => "other",
+        }
+    }
+
     fn is_frame(self) -> bool {
         matches!(self, ResourceType::MainFrame | ResourceType::SubFrame)
     }

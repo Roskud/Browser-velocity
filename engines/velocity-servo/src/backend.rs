@@ -98,6 +98,8 @@ pub struct EngineState {
     pub(crate) waiting: RefCell<Vec<Box<dyn FnMut() -> bool>>>,
     /// What the extensions' host asked of the engine (`ext.rs`).
     pub(crate) ext_asked: Rc<RefCell<crate::ext::Asked>>,
+    /// Answers pages that ask where the device is.
+    locator: std::cell::OnceCell<Rc<crate::geolocation::Locator>>,
     /// The extensions' backgrounds, by extension.
     pub(crate) backgrounds: RefCell<HashMap<String, Rc<ViewCore>>>,
     /// The route of the default context's views, for views in no context
@@ -144,6 +146,9 @@ impl EngineState {
                 // around the proxy: off, whatever Servo's defaults become.
                 dom_webrtc_enabled: false,
                 dom_webrtc_transceiver_enabled: false,
+                // Where the device is, when a site is allowed to ask
+                // (`geolocation`: the system's location service).
+                dom_geolocation_enabled: true,
                 ..Preferences::default()
             };
             // What sites keep - cookies, storage, caches - lives in the
@@ -472,8 +477,13 @@ impl EngineState {
             self.private_used.set(true);
         }
         let picture: Rc<dyn RenderingContext> = layer.picture.clone();
+        let locator = self
+            .locator
+            .get_or_init(|| crate::geolocation::Locator::new(Rc::downgrade(self)))
+            .clone();
         let mut builder = WebViewBuilder::new(servo, picture)
             .delegate(core.clone())
+            .geolocation_delegate(locator)
             .user_content_manager(user_content)
             .private(private)
             // A context of its own (a proxy's) keeps its cookies and storage
@@ -626,9 +636,10 @@ impl EngineState {
                         .map(|ext| (ext.files_dir.clone(), shared::part_data(ext, &language)))
                 })
                 .flatten();
-                let Some((files, data)) = found else {
+                let Some((files, mut data)) = found else {
                     continue;
                 };
+                data["incognito"] = serde_json::Value::Bool(core.private.get());
                 let read = |paths: &[String]| -> Vec<String> {
                     paths
                         .iter()
@@ -655,6 +666,70 @@ impl EngineState {
                 }
             }
         }
+        // Code an extension asked to run in a tab: a function reports
+        // through its channel there, files and style when they ran.
+        for execution in work.execute.drain(..) {
+            use velocity_browser::extensions::runtime::execute::Code;
+            let token = execution.token;
+            let core = views
+                .iter()
+                .find(|core| core.ext_tab.get() == Some(execution.tab));
+            let Some(webview) = core.and_then(|core| core.webview()) else {
+                work.executed
+                    .push((token, Err(format!("No tab with id: {}.", execution.tab))));
+                continue;
+            };
+            let Some(core) = core else {
+                continue;
+            };
+            let asked = self.ext_asked.clone();
+            let wake = self.waker();
+            let report = move |result: std::result::Result<serde_json::Value, String>| {
+                asked.borrow_mut().executed.push((token, result));
+                wake();
+            };
+            match execution.code {
+                Code::Function { source, args } => {
+                    let script = crate::ext::function_script(
+                        &core.transport_secret,
+                        &execution.extension,
+                        token,
+                        &source,
+                        &args,
+                    );
+                    // Only a script that did not run reports here.
+                    webview.evaluate_javascript(script, move |result| {
+                        if let Err(error) = result {
+                            report(Err(format!("The function could not run: {error:?}")));
+                        }
+                    });
+                }
+                Code::Files(text) => webview.evaluate_javascript(text, move |result| {
+                    report(
+                        result
+                            .map(|value| crate::bridge::to_json(&value))
+                            .map_err(|error| format!("The script failed: {error:?}")),
+                    )
+                }),
+                Code::Css { css, remove } => {
+                    webview.evaluate_javascript(
+                        crate::ext::css_script(&execution.extension, &css, remove),
+                        move |result| {
+                            report(result.map(|_| serde_json::Value::Null).map_err(|error| {
+                                format!("The style could not be put in: {error:?}")
+                            }))
+                        },
+                    )
+                }
+            }
+        }
+        if !work.executed.is_empty() {
+            shared::with(|host| {
+                for (token, result) in work.executed.drain(..) {
+                    host.executed(token, result);
+                }
+            });
+        }
         // What could not be done yet, for a later turn.
         if !waiting.is_empty() {
             self.ext_asked.borrow_mut().start.extend(waiting);
@@ -662,7 +737,7 @@ impl EngineState {
     }
 
     /// Wakes the browser's event loop for Servo's turn, from any thread.
-    pub fn waker(&self) -> impl Fn() + Send + 'static {
+    pub fn waker(&self) -> impl Fn() + Send + 'static + use<> {
         let wake = self.wake.borrow().clone();
         move || {
             if let Some(wake) = &wake {
@@ -1122,6 +1197,7 @@ impl ServoBackend {
             download_events: RefCell::new(None),
             extensions: Default::default(),
             ext_asked: Default::default(),
+            locator: Default::default(),
             backgrounds: RefCell::new(HashMap::new()),
             default_route: RefCell::new(None),
             later,
@@ -1288,6 +1364,9 @@ impl Backend for ServoBackend {
             servo.spin_event_loop();
         }
         self.0.pass_downloads();
+        if let Some(locator) = self.0.locator.get() {
+            locator.pass();
+        }
         self.0.pass_extension_work();
         self.0.pass_printing();
         // What other threads have for views.

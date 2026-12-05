@@ -207,6 +207,8 @@ pub struct Effects {
     /// Bridge messages to send, each to a part.
     pub send: Vec<(Endpoint, Value)>,
     pub requests: Vec<Pending>,
+    /// Code for the engine to run in a tab (`scripting.executeScript`...).
+    pub execute: Vec<super::execute::Execution>,
 }
 
 impl Effects {
@@ -281,6 +283,18 @@ pub struct Runtime {
     /// The browser's windows, and the one the user is in.
     windows: Vec<super::windows_api::WindowInfo>,
     focused_window: Option<u64>,
+    /// Code given the engine to run, by its token, until it reports.
+    executions: BTreeMap<u64, Running>,
+    next_token: u64,
+}
+
+/// A call whose code runs in a tab.
+struct Running {
+    asker: Endpoint,
+    id: u64,
+    tab: u64,
+    extension: String,
+    kind: super::execute::Kind,
 }
 
 /// Now, in milliseconds since the Unix epoch (as `Date.now()`).
@@ -566,6 +580,140 @@ impl Runtime {
     /// Tab `tab` went to another page: what was given or set for it alone
     /// goes (`activeTab`, the button's values), and its content scripts
     /// stop (the engine's layer reports their frames with `part_stopped`).
+    /// `scripting.executeScript`, `insertCSS` or `removeCSS`, by `caller`
+    /// (whose permission was checked).
+    fn execute(
+        &mut self,
+        caller: &Caller,
+        id: u64,
+        name: &str,
+        injection: &Value,
+        tabs: &[TabInfo],
+        effects: &mut Effects,
+    ) -> Outcome {
+        use super::execute;
+        let extension = caller.endpoint.extension.clone();
+        let Some(ext) = self.extensions.get(&extension) else {
+            return fail("No extension.");
+        };
+        let asked = match name {
+            "executeScript" => execute::script(injection, &ext.files_dir),
+            "insertCSS" => execute::css(injection, &ext.files_dir, false),
+            _ => execute::css(injection, &ext.files_dir, true),
+        };
+        let asked = match asked {
+            Ok(asked) => asked,
+            Err(error) => return fail(error),
+        };
+        let Some(tab) = self.visible_tab(&extension, asked.tab, tabs) else {
+            return fail(no_tab(asked.tab));
+        };
+        if !ext.access.may_access(&tab.url, Some(tab.id)) {
+            return fail(format!(
+                "Cannot access contents of url \"{}\". Extension manifest must request permission to access this host.",
+                tab.url
+            ));
+        }
+        self.next_token += 1;
+        let token = self.next_token;
+        let kind = if name == "executeScript" {
+            execute::Kind::Script
+        } else {
+            execute::Kind::Css
+        };
+        self.executions.insert(
+            token,
+            Running {
+                asker: caller.endpoint.clone(),
+                id,
+                tab: tab.id,
+                extension: extension.clone(),
+                kind,
+            },
+        );
+        effects.execute.push(execute::Execution {
+            token,
+            tab: tab.id,
+            extension,
+            code: asked.code,
+        });
+        Outcome::Later
+    }
+
+    /// The engine ran the code of `token`: its caller is answered. `from`:
+    /// the part that reports it, when it is a content script's channel - it
+    /// must be the extension's in that tab.
+    pub fn executed(
+        &mut self,
+        token: u64,
+        from: Option<&Endpoint>,
+        result: Result<Value, String>,
+    ) -> Effects {
+        let mut effects = Effects::default();
+        let Some(running) = self.executions.get(&token) else {
+            return effects;
+        };
+        if let Some(from) = from {
+            let theirs = from.extension == running.extension
+                && matches!(from.place, Place::ContentScript { tab, .. } if tab == running.tab);
+            if !theirs {
+                return effects;
+            }
+        }
+        let Some(running) = self.executions.remove(&token) else {
+            return effects;
+        };
+        let answered = super::execute::answer(running.kind, result);
+        effects.to(&running.asker, answer(running.id, answered));
+        effects
+    }
+
+    /// The calls whose code was to run in tab `tab` fail: its document
+    /// went before the code reported.
+    fn executions_gone(&mut self, tab: u64) -> Effects {
+        let gone: Vec<u64> = self
+            .executions
+            .iter()
+            .filter(|(_, running)| running.tab == tab)
+            .map(|(token, _)| *token)
+            .collect();
+        let mut effects = Effects::default();
+        for token in gone {
+            let more = self.executed(token, None, Err("The frame was removed.".into()));
+            effects.send.extend(more.send);
+        }
+        effects
+    }
+
+    /// `webNavigation`: tab `tab`'s top document took `step` at `url`;
+    /// each extension with the permission hears of it (of a private tab
+    /// only if it is allowed there).
+    pub fn navigation(
+        &mut self,
+        tab: &TabInfo,
+        step: &super::web_navigation::Step,
+        url: &str,
+    ) -> Effects {
+        let mut effects = if *step == super::web_navigation::Step::Committed {
+            self.executions_gone(tab.id)
+        } else {
+            Effects::default()
+        };
+        let details = step.details(tab.id, url, self.now());
+        let message = json!({"type": "event", "name": step.event(), "args": [details]});
+        for ext in self.extensions.values() {
+            if !ext.access.has("webNavigation") || (tab.private && !ext.access.private_allowed) {
+                continue;
+            }
+            for part in self.router.running_of(&ext.id) {
+                if !matches!(part.place, Place::ContentScript { .. }) {
+                    effects.to(&part, message.clone());
+                }
+            }
+        }
+        effects
+    }
+
     pub fn tab_navigated(&mut self, tab: u64) {
         for extension in self.extensions.values_mut() {
             extension.access.revoke_active_tab(tab);
@@ -578,7 +726,7 @@ impl Runtime {
     /// Tab `tab` closed.
     pub fn tab_closed(&mut self, tab: u64) -> Effects {
         self.tab_navigated(tab);
-        let mut effects = Effects::default();
+        let mut effects = self.executions_gone(tab);
         self.sealed
             .retain(|part| !matches!(part.place, Place::ContentScript { tab: t, .. } if t == tab));
         for (port, other) in self.router.tab_closed(tab) {
@@ -756,6 +904,16 @@ impl Runtime {
                         let id = self.asked.remove(&call).unwrap_or_default();
                         effects.to(&asker, answer(id, Ok(None)));
                     }
+                }
+            }
+            Some("executed") => {
+                if let Some(token) = number("token") {
+                    let result = match message.get("error") {
+                        Some(error) => Err(error.as_str().unwrap_or("Error").to_string()),
+                        None => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
+                    };
+                    let more = self.executed(token, Some(&caller.endpoint), result);
+                    effects.send.extend(more.send);
                 }
             }
             Some("port.post") => {
@@ -1078,6 +1236,35 @@ impl Runtime {
                     _ => fail(format!("{method} is not supported in Velocity yet")),
                 }
             }
+            "runtime.getPlatformInfo" => ok(json!({
+                "os": if cfg!(windows) { "win" } else if cfg!(target_os = "macos") { "mac" } else { "linux" },
+                "arch": if cfg!(target_arch = "aarch64") { "arm64" } else if cfg!(target_arch = "x86") { "x86-32" } else { "x86-64" },
+                "nacl_arch": if cfg!(target_arch = "aarch64") { "arm" } else if cfg!(target_arch = "x86") { "x86-32" } else { "x86-64" },
+            })),
+            _ if namespace == "webNavigation" => {
+                let ext = &self.extensions[extension];
+                if !ext.access.has("webNavigation") {
+                    return fail("The \"webNavigation\" permission is required.");
+                }
+                let details = arg(0);
+                let Some(tab) = details.get("tabId").and_then(Value::as_u64) else {
+                    return fail("tabId must be a tab's number");
+                };
+                // A tab it may not see is one that is not there.
+                let Some(found) = self.visible_tab(extension, tab, tabs) else {
+                    return Outcome::Now(Ok(Some(Value::Null)));
+                };
+                let frame = super::web_navigation::frame(&found.url, false);
+                match name {
+                    "getFrame" => match details.get("frameId").and_then(Value::as_u64) {
+                        Some(0) | None => ok(frame),
+                        // Frames are not known on this engine.
+                        Some(_) => Outcome::Now(Ok(Some(Value::Null))),
+                    },
+                    "getAllFrames" => ok(json!([frame])),
+                    _ => fail(format!("{method} is not supported in Velocity yet")),
+                }
+            }
             _ if namespace == "scripting" => {
                 let ext = self
                     .extensions
@@ -1085,6 +1272,9 @@ impl Runtime {
                     .expect("checked in from_part");
                 if !ext.access.has("scripting") {
                     return fail("The \"scripting\" permission is required.");
+                }
+                if matches!(name, "executeScript" | "insertCSS" | "removeCSS") {
+                    return self.execute(caller, id, name, arg(0), tabs, effects);
                 }
                 let exists = |path: &str| ext.has_file(path);
                 let mut scripts = ext.scripts.clone();
@@ -1191,6 +1381,48 @@ impl Runtime {
 
     /// What the extensions' network rules do with a request (`private`: it
     /// is a private tab's): block it, send it elsewhere, or nothing.
+    /// The extensions with the `webRequest` permission that may see the
+    /// request hear of it (`webRequest.onBeforeRequest`, to observe: a
+    /// listener cannot block or change it).
+    pub fn web_request_seen(
+        &self,
+        request: &super::dnr::RequestInfo,
+        id: u64,
+        private: bool,
+    ) -> Effects {
+        let mut effects = Effects::default();
+        if !matches!(request.url.scheme(), "http" | "https" | "ws" | "wss") {
+            return effects;
+        }
+        let details = json!({
+            "requestId": id.to_string(),
+            "url": request.url.as_str(),
+            "method": request.method,
+            "frameId": 0,
+            "parentFrameId": -1,
+            "tabId": request.tab.map_or(json!(-1), |tab| json!(tab)),
+            "type": request.resource_type.as_str(),
+            "timeStamp": self.now(),
+            "documentLifecycle": "active",
+        });
+        let message =
+            json!({"type": "event", "name": "webRequest.onBeforeRequest", "args": [details]});
+        for ext in self.extensions.values() {
+            if !ext.access.has("webRequest")
+                || (private && !ext.access.private_allowed)
+                || !ext.access.may_access(request.url.as_str(), request.tab)
+            {
+                continue;
+            }
+            for part in self.router.running_of(&ext.id) {
+                if !matches!(part.place, Place::ContentScript { .. }) {
+                    effects.to(&part, message.clone());
+                }
+            }
+        }
+        effects
+    }
+
     pub fn net_request(
         &mut self,
         request: &super::dnr::RequestInfo,

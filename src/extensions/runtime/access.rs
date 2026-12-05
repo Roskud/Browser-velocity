@@ -321,6 +321,24 @@ mod tests {
     }
 
     #[test]
+    fn the_browser_s_own_pages_are_never_an_extension_s() {
+        let all = manifest(
+            r#"{"manifest_version":3,"name":"All","version":"1","permissions":["activeTab"],
+                "host_permissions":["<all_urls>"]}"#,
+        );
+        let mut access = Access::of(&all, None, false);
+        for page in [
+            "https://velocity-internal.localhost/pages/error.html?code=x",
+            "velocity-internal://localhost/pages/settings.html",
+        ] {
+            assert!(!access.may_access(page, Some(1)), "{page}");
+            access.grant_active_tab(1);
+            assert!(!access.may_access(page, Some(1)), "{page}");
+        }
+        assert!(access.may_access("https://example.com/", None));
+    }
+
+    #[test]
     fn active_tab_gives_the_clicked_tab_until_it_goes() {
         let manifest = manifest(
             r#"{"manifest_version":3,"name":"A","version":"1","permissions":["activeTab"]}"#,

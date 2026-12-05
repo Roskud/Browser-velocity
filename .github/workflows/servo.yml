@@ -176,6 +176,12 @@ jobs:
         if: runner.os == 'Windows'
         shell: bash
         run: scripts/gstreamer-windows.sh bundle engines/velocity-servo/target/release
+      - name: The shipped folder carries all it needs (Windows)
+        # As servo-release.yml packs it: the program, ANGLE, GStreamer and
+        # the Visual C++ runtime, and nothing it imports is missing.
+        if: runner.os == 'Windows'
+        shell: bash
+        run: scripts/servo-package-windows.sh "$RUNNER_TEMP/velocity-servo-package"
       # The browser's own end-to-end checks, on Servo. Many of them need
       # what the Servo build does not have yet (docs/SERVO.md, stage 8): the
       # report is printed as it is, and this step fails only when the

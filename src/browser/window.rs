@@ -352,6 +352,9 @@ pub struct BrowserWindow {
     /// when the engine's window for the user's decision is to be opened
     /// for them if they still have not (`decide_held_downloads`).
     pub(crate) held_downloads: Vec<(i64, std::time::Instant)>,
+    /// Held programs whose engine's window was opened once already: they
+    /// are not looked at again (their "Review" in the list is there).
+    pub(crate) held_shown: std::collections::HashSet<i64>,
     /// Downloads waiting for the "Save as" dialog, one dialog at a time:
     /// (view, request, suggested path).
     pub(crate) save_queue: std::collections::VecDeque<(ViewId, u64, std::path::PathBuf)>,
@@ -552,6 +555,7 @@ impl BrowserWindow {
             session_dirty: false,
             downloads: HashMap::new(),
             held_downloads: Vec::new(),
+            held_shown: std::collections::HashSet::new(),
             save_queue: std::collections::VecDeque::new(),
             save_dialog_open: false,
             closing: false,

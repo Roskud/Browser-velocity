@@ -43,6 +43,12 @@ pub trait PartIo {
     /// document at `address` they are for: if the frame shows another by
     /// then, they are not run there.
     fn inject(&self, tab: u64, frame: u64, address: &str, injections: &[(String, Injection)]);
+    /// Runs code an extension asked for (`scripting.executeScript`...) in
+    /// tab `execution.tab`'s top document, then reports it: a function
+    /// through the extension's content-script channel in the tab (a bridge
+    /// message `{"type": "executed", "token", "result" | "error"}`), files
+    /// and style with [`Host::executed`].
+    fn execute(&self, execution: &super::execute::Execution);
 }
 
 /// What the browser has to do after something the host was told.
@@ -79,6 +85,8 @@ pub struct Host {
     /// Messages to an extension's background held while it starts, as a
     /// service worker is woken for them: by extension, in order.
     held: BTreeMap<String, Vec<Held>>,
+    /// The number of the last request `webRequest` listeners were told of.
+    next_request: u64,
 }
 
 /// A message held until its extension's background listens.
@@ -105,6 +113,7 @@ impl Host {
             tabs: BTreeMap::new(),
             focused_window: None,
             held: BTreeMap::new(),
+            next_request: 0,
         }
     }
 
@@ -296,7 +305,19 @@ impl Host {
             .tab
             .and_then(|tab| self.tabs.get(&tab))
             .is_some_and(|info| info.private);
-        self.runtime.net_request(request, private)
+        let action = self.runtime.net_request(request, private);
+        // What goes out is seen by `webRequest` listeners (not what a rule
+        // stopped).
+        if action.is_none() {
+            self.next_request += 1;
+            let effects = self
+                .runtime
+                .web_request_seen(request, self.next_request, private);
+            if !effects.send.is_empty() {
+                self.send(effects);
+            }
+        }
+        action
     }
 
     /// The window the user is in now (None: none of the browser's).
@@ -350,6 +371,23 @@ impl Host {
         if !injections.is_empty() {
             self.io.inject(tab, frame, address, &injections);
         }
+    }
+
+    /// The engine ran the code of `token` (files or style; a function
+    /// reports through its channel): `Err` with the error it threw, or why
+    /// it could not run.
+    pub fn executed(&mut self, token: u64, result: Result<Value, String>) {
+        let effects = self.runtime.executed(token, None, result);
+        self.send(effects);
+    }
+
+    /// `webNavigation`: tab `tab`'s top document took `step` at `url`.
+    pub fn navigation(&mut self, tab: u64, step: &super::web_navigation::Step, url: &str) {
+        let Some(info) = self.tabs.get(&tab).cloned() else {
+            return;
+        };
+        let effects = self.runtime.navigation(&info, step, url);
+        self.send(effects);
     }
 
     /// A part has the API and listens (its page loaded the bridge).
@@ -539,6 +577,9 @@ impl Host {
                 self.io.deliver(to, message);
             }
         }
+        for execution in &effects.execute {
+            self.io.execute(execution);
+        }
         ForBrowser {
             requests: effects.requests,
             buttons_changed: Vec::new(),
@@ -576,6 +617,12 @@ mod tests {
         }
         fn stop_background(&self, extension: &str) {
             self.0 .0.borrow_mut().push(format!("stop {extension}"));
+        }
+        fn execute(&self, execution: &crate::extensions::runtime::execute::Execution) {
+            self.0 .0.borrow_mut().push(format!(
+                "execute {} {} {:?}",
+                execution.token, execution.tab, execution.code
+            ));
         }
         fn inject(&self, tab: u64, frame: u64, _: &str, injections: &[(String, Injection)]) {
             let js: Vec<&str> = injections
@@ -1210,6 +1257,108 @@ mod tests {
             !sent.iter().any(|line| line.contains("Receiving end")),
             "{sent:?}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_script_runs_in_a_tab_and_answers_with_its_result() {
+        let dir = temp("execute");
+        let mut with_scripting = manifest();
+        with_scripting["permissions"] = json!(["scripting", "tabs", "webNavigation"]);
+        let wanted = extension(&dir, with_scripting);
+        let (mut host, log) = host(&dir);
+        host.sync(&[wanted], &|_| false);
+        host.set_tabs(vec![
+            tab(7, "https://example.com/page"),
+            tab(8, "https://other.example/"),
+        ]);
+        host.part_started(background());
+        taken(&log);
+        host.message(
+            &background(),
+            "",
+            &json!({"type": "call", "id": 4, "method": "scripting.executeScript",
+                    "args": [{"target": {"tabId": 7}, "funcSource": "() => 5"}]}),
+        );
+        let sent = taken(&log);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(sent[0].starts_with("execute 1 7 Function"), "{sent:?}");
+        // Only the extension's channel in that tab reports it.
+        let elsewhere = Endpoint {
+            extension: ID.into(),
+            place: Place::ContentScript { tab: 8, frame: 0 },
+        };
+        let content = Endpoint {
+            extension: ID.into(),
+            place: Place::ContentScript { tab: 7, frame: 0 },
+        };
+        host.part_started(elsewhere.clone());
+        host.part_started(content.clone());
+        taken(&log);
+        let report = json!({"type": "executed", "token": 1, "result": 5});
+        host.message(&elsewhere, "https://other.example/", &report);
+        assert!(taken(&log).is_empty());
+        host.message(&content, "https://example.com/page", &report);
+        let sent = taken(&log);
+        assert!(
+            sent.iter()
+                .any(|line| line.starts_with("deliver Background")
+                    && line.contains("\"id\":4")
+                    && line.contains("\"result\":5")),
+            "{sent:?}"
+        );
+        // A site it has no access to: refused.
+        host.message(
+            &background(),
+            "",
+            &json!({"type": "call", "id": 5, "method": "scripting.executeScript",
+                    "args": [{"target": {"tabId": 8}, "funcSource": "() => 5"}]}),
+        );
+        assert!(taken(&log)[0].contains("Cannot access contents"));
+        // Its navigation is told, with the permission.
+        host.navigation(
+            7,
+            &super::super::web_navigation::Step::Completed,
+            "https://example.com/page",
+        );
+        assert!(taken(&log)[0].contains("webNavigation.onCompleted"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn web_request_listeners_see_what_goes_out_and_only_with_the_permission() {
+        use super::super::dnr::ResourceType::Script;
+        let dir = temp("webrequest");
+        let mut watching = manifest();
+        watching["permissions"] = json!(["webRequest"]);
+        let wanted = extension(&dir, watching);
+        let (mut seeing, log) = host(&dir);
+        seeing.sync(&[wanted], &|_| false);
+        seeing.set_tabs(vec![tab(7, "https://example.com/page")]);
+        seeing.part_started(background());
+        taken(&log);
+        assert_eq!(net(&mut seeing, "https://example.com/app.js", Script), None);
+        let sent = taken(&log);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(sent[0].contains("webRequest.onBeforeRequest"), "{sent:?}");
+        assert!(
+            sent[0].contains("\"type\":\"script\"") && sent[0].contains("\"tabId\":7"),
+            "{sent:?}"
+        );
+        // A site it has no host permission for: not told.
+        net(&mut seeing, "https://other.example/app.js", Script);
+        assert!(taken(&log).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+        // Without the permission: nothing.
+        let dir = temp("webrequest-none");
+        let wanted = extension(&dir, manifest());
+        let (mut quiet, log) = host(&dir);
+        quiet.sync(&[wanted], &|_| false);
+        quiet.set_tabs(vec![tab(7, "https://example.com/page")]);
+        quiet.part_started(background());
+        taken(&log);
+        net(&mut quiet, "https://example.com/app.js", Script);
+        assert!(taken(&log).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -271,6 +271,9 @@ const TOO_MANY_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8">
 /// title says this - and repeats a click that still got no answer.
 const PAINTED: &str = " (painted)";
 /// How long a click may go unanswered before it is repeated.
+/// How long the file and color steps wait for their page before they close
+/// its tab and fail, short of their own timeout.
+const STEP_TAB_PATIENCE: Duration = Duration::from_secs(25);
 const CLICK_PATIENCE: Duration = Duration::from_millis(2000);
 
 fn hostile_page(internal_url: &str) -> String {
@@ -774,6 +777,8 @@ pub struct SelfTest {
     /// Progress of `step_site_switch`.
     site_switch: Option<SwitchCheck>,
     extension_host: Option<SwitchCheck>,
+    /// Progress of `step_geolocation`.
+    geolocation: Option<SwitchCheck>,
     /// Where the engine writes its record of its network activity for the
     /// network contexts created during the test (see `webview::net_log`).
     net_log_dir: PathBuf,
@@ -784,6 +789,8 @@ pub struct SelfTest {
     /// Start of the idle measurement: when, and the processor time used
     /// until then by the browser process and by the engine (ms).
     idle_start: Option<(Instant, u64, u64)>,
+    /// The browser's threads when the idle measurement started.
+    idle_threads: Vec<crate::performance::ThreadCpu>,
     /// Progress of the page-menu step, what its menu looked like and which
     /// load of the page was on screen before the engine's refresh.
     menu_phase: u8,
@@ -1048,6 +1055,7 @@ pub fn write_stuck_report(
     stage: &str,
     running: Duration,
     metrics: &crate::performance::Metrics,
+    engine: &(&str, Option<String>),
 ) {
     let report = json!({
         "ok": false,
@@ -1062,8 +1070,8 @@ pub fn write_stuck_report(
             "version": crate::VERSION,
             "os": super::platform::os_description(),
             "session": super::platform::session_facts(),
-            "engine": crate::webview::engine_description(),
-            "engine_version": crate::webview::engine_version(),
+            "engine": engine.0,
+            "engine_version": engine.1,
         },
     });
     let text = serde_json::to_string_pretty(&report).unwrap_or_default();
@@ -1412,6 +1420,11 @@ impl SelfTest {
                     run: step_site_switch,
                 },
                 Step {
+                    name: "page_asks_where_the_device_is",
+                    timeout: second(40),
+                    run: step_geolocation,
+                },
+                Step {
                     name: "extension_runs_on_the_browsers_runtime",
                     timeout: second(60),
                     run: step_extension_host,
@@ -1463,10 +1476,12 @@ impl SelfTest {
             webauthn: None,
             site_switch: None,
             extension_host: None,
+            geolocation: None,
             net_log_dir,
             names: None,
             webrtc: None,
             idle_start: None,
+            idle_threads: Vec::new(),
             menu_phase: 0,
             menu_shape: (0, 0),
             menu_load: 0,
@@ -2801,8 +2816,8 @@ fn step_upload(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     let painted = !title.0 && title.1.strip_suffix(PAINTED) == Some("Velocity Upload Page");
     let asked = open_dialogs_asked();
     test.progress = Some(format!(
-        "clicks sent: {}; title: {:?}; dialogs asked: {asked:?}",
-        test.upload_clicks, title.1
+        "clicks sent: {}; loading: {}; title: {:?}; dialogs asked: {asked:?}",
+        test.upload_clicks, title.0, title.1
     ));
     let read = title
         .1
@@ -2833,6 +2848,19 @@ fn step_upload(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         }
         return Poll::Pass(format!(
             "a click on the file input asked the dialog for {pattern} (several allowed); the page read the chosen file's name and content"
+        ));
+    }
+    // Short of the step's time: its tab goes, so that the steps after
+    // it find the window as it was, and the failure says what was seen.
+    if test.step_started.elapsed() > STEP_TAB_PATIENCE {
+        answer_open_dialogs_with(None);
+        win.close_tab(core, tab_id);
+        test.upload_tab = None;
+        let tabs = win.strip.len();
+        return Poll::Fail(format!(
+            "no answer in {} s; {}; {tabs} tab(s) left",
+            STEP_TAB_PATIENCE.as_secs(),
+            test.progress.clone().unwrap_or_default()
         ));
     }
     if !painted && test.upload_clicks == 0 {
@@ -2901,8 +2929,8 @@ fn step_color(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     let painted = !title.0 && title.1.strip_suffix(PAINTED) == Some("Velocity Color Page");
     let asked = color_dialogs_asked();
     test.progress = Some(format!(
-        "clicks sent: {}; title: {:?}; dialogs asked: {asked:?}",
-        test.color_clicks, title.1
+        "clicks sent: {}; loading: {}; title: {:?}; dialogs asked: {asked:?}",
+        test.color_clicks, title.0, title.1
     ));
     if let Some(read) = title.1.strip_prefix("Velocity Color: ") {
         let read = read.trim_end_matches(PAINTED).to_string();
@@ -2920,6 +2948,19 @@ fn step_color(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         return Poll::Pass(
             "a click on the color input opened the dialog at the input's color (#336699), and the page got the color chosen (#12abef)".into(),
         );
+    }
+    // Short of the step's time: its tab goes, so that the steps after
+    // it find the window as it was, and the failure says what was seen.
+    if test.step_started.elapsed() > STEP_TAB_PATIENCE {
+        answer_color_dialogs_with(None);
+        win.close_tab(core, tab_id);
+        test.color_tab = None;
+        let tabs = win.strip.len();
+        return Poll::Fail(format!(
+            "no answer in {} s; {}; {tabs} tab(s) left",
+            STEP_TAB_PATIENCE.as_secs(),
+            test.progress.clone().unwrap_or_default()
+        ));
     }
     if !painted && test.color_clicks == 0 {
         return Poll::Pending;
@@ -3924,13 +3965,25 @@ const HOST_MANIFEST: &str = r#"{
   "manifest_version": 3,
   "name": "Velocity self-test runtime",
   "version": "1.0",
-  "permissions": ["storage", "tabs"],
+  "permissions": ["storage", "tabs", "webRequest"],
   "host_permissions": ["<all_urls>"],
   "content_scripts": [{ "matches": ["<all_urls>"], "js": ["content.js"] }],
   "background": { "service_worker": "background.js" },
   "action": { "default_popup": "popup.html" }
 }"#;
-const HOST_BACKGROUND: &str = r#"chrome.runtime.onMessage.addListener((message, sender, respond) => {
+const HOST_BACKGROUND: &str = r#"const seen = [];
+chrome.webRequest.onBeforeRequest.addListener((details) => { seen.push(details); }, { urls: ["<all_urls>"] });
+chrome.runtime.onMessage.addListener((message, sender, respond) => {
+  if (message && message.seen) {
+    respond({ page: seen.filter((d) => d.url.includes("/host-page")).length, other: seen.filter((d) => !d.url.includes("/host-page")).length, type: (seen.find((d) => d.url.includes("/host-page")) || {}).type });
+    return;
+  }
+  if (message && message.window) {
+    chrome.windows
+      .create({ url: "popup.html", type: "popup", width: 320, height: 240 })
+      .then((made) => respond({ type: made.type, tabs: made.tabs ? made.tabs.length : 0 }), (error) => respond({ error: String(error && error.message || error) }));
+    return true;
+  }
   if (!message || message.hello === undefined) return;
   chrome.storage.local
     .set({ hello: message.hello })
@@ -3944,7 +3997,18 @@ const HOST_CONTENT: &str = r#"if (location.pathname.startsWith("/host-page")) {
   const set = (name, value) => document.documentElement.setAttribute("data-host-" + name, String(value));
   set("ready", 1);
   chrome.runtime.sendMessage({ hello: 7 }).then(
-    (answer) => set("answer", JSON.stringify(answer)),
+    (answer) => {
+      set("answer", JSON.stringify(answer));
+      // Its background listens now: a request of the page's own is seen.
+      return fetch("/host-page?second")
+        .catch(() => {})
+        .then(() => chrome.runtime.sendMessage({ seen: 1 }))
+        .then((seen) => set("seen", JSON.stringify(seen)));
+    },
+    (error) => set("error", (error && error.message) || error)
+  );
+  chrome.runtime.sendMessage({ window: 1 }).then(
+    (answer) => set("window", JSON.stringify(answer)),
     (error) => set("error", (error && error.message) || error)
   );
 }
@@ -4094,7 +4158,36 @@ fn step_extension_host(test: &mut SelfTest, app: &mut App, first: bool) -> Poll 
         // The content script's message went to the background and back.
         1 => {
             match seen {
-                Some(seen) if seen.get("answer").is_some() => {
+                Some(seen)
+                    if seen.get("answer").is_some()
+                        && seen.get("window").is_some()
+                        && seen.get("seen").is_some() =>
+                {
+                    let told: Value = seen["seen"]
+                        .as_str()
+                        .and_then(|text| serde_json::from_str(text).ok())
+                        .unwrap_or_default();
+                    if told["page"].as_u64().unwrap_or(0) < 1 || told["type"] != "xmlhttprequest" {
+                        return Poll::Fail(format!(
+                            "chrome.webRequest.onBeforeRequest did not see the page: {told}"
+                        ));
+                    }
+                    check
+                        .notes
+                        .push("webRequest.onBeforeRequest saw its page's request".into());
+                    let window: Value = seen["window"]
+                        .as_str()
+                        .and_then(|text| serde_json::from_str(text).ok())
+                        .unwrap_or_default();
+                    if window["type"] != "popup" || window["tabs"] != 1 {
+                        return Poll::Fail(format!("chrome.windows.create answered {window}"));
+                    }
+                    if app.extension_windows.open_windows().is_empty() {
+                        return Poll::Fail("the extension's window was not opened".into());
+                    }
+                    check
+                        .notes
+                        .push("it opened a window of its own with one tab".into());
                     let answer: Value = seen["answer"]
                         .as_str()
                         .and_then(|text| serde_json::from_str(text).ok())
@@ -4214,8 +4307,13 @@ fn step_extension_host(test: &mut SelfTest, app: &mut App, first: bool) -> Poll 
             if running {
                 return Poll::Fail("the extension still runs once turned off".into());
             }
+            if !app.extension_windows.open_windows().is_empty() {
+                return Poll::Fail(
+                    "a window of the extension stayed open once it was turned off".into(),
+                );
+            }
             Poll::Pass(format!(
-                "its background started; {}; turned off, it runs no more",
+                "its background started; {}; turned off, it runs no more, and its window closed",
                 check.notes.join("; ")
             ))
         }
@@ -4224,6 +4322,127 @@ fn step_extension_host(test: &mut SelfTest, app: &mut App, first: bool) -> Poll 
 
 /// What the host asks the page: what the extension's parts left on it.
 const SWITCH_PROBE: &str = "JSON.stringify(Object.fromEntries([...document.documentElement.attributes].filter((a) => a.name.startsWith('data-switch-')).map((a) => [a.name.slice(12), a.value])))";
+
+/// A page that asks where the device is (`navigator.geolocation`) is told
+/// the truth about the system's location service: a position within the
+/// globe's range, or - where the user turned location off in Windows, or the
+/// system has no service - the error that says so, never a made-up position.
+/// The site is allowed first (the browser's own prompt is not what this
+/// checks). Only the engine that answers for itself (Servo): the others have
+/// their own.
+fn step_geolocation(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    if crate::webview::engine::Engine::current() != crate::webview::engine::Engine::Servo {
+        return Poll::Skip("the engine answers geolocation itself".into());
+    }
+    let Some(tab) = test.first_tab else {
+        return Poll::Fail("no tab".into());
+    };
+    let page = test.server.url("/find-page");
+    let site = crate::navigation::origin_of(&page).unwrap_or_default();
+    if first {
+        app.core.remember_permission(&site, "geolocation", true);
+        let core = &mut app.core;
+        if let Some(win) = app
+            .windows
+            .values_mut()
+            .find(|win| win.strip.get(tab).is_some())
+        {
+            win.activate_tab(core, tab);
+            win.navigate_display(core, tab, &page, true, false);
+        }
+        test.geolocation = Some(SwitchCheck::default());
+        return Poll::Pending;
+    }
+    let Some(check) = test.geolocation.as_mut() else {
+        return Poll::Fail("the step was not started".into());
+    };
+    let view = app.windows.values().find_map(|win| win.view(tab));
+    let loaded = app.windows.values().any(|win| {
+        win.strip
+            .get(tab)
+            .is_some_and(|tab| !tab.loading && tab.url.contains("/find-page"))
+    });
+    let forget = |app: &mut App| app.core.forget_permission(&site, Some("geolocation"));
+    let answer = check.answer.lock().ok().and_then(|mut slot| slot.take());
+    let eval = |check: &mut SwitchCheck, script: &'static str| {
+        if check
+            .asked
+            .is_some_and(|asked| asked.elapsed() < Duration::from_millis(300))
+        {
+            return;
+        }
+        if let Some(view) = &view {
+            let slot = check.answer.clone();
+            view.eval_with_result(
+                script,
+                Box::new(move |answer| {
+                    if let Ok(mut slot) = slot.lock() {
+                        *slot = Some(answer);
+                    }
+                }),
+            );
+            check.asked = Some(Instant::now());
+        }
+    };
+    test.progress = Some(format!(
+        "phase {}, loaded {loaded}, answer {answer:?}",
+        check.phase
+    ));
+    match check.phase {
+        0 => {
+            if loaded {
+                eval(
+                    check,
+                    "navigator.geolocation.getCurrentPosition((p) => { window.__geo = { lat: p.coords.latitude, lon: p.coords.longitude, accuracy: p.coords.accuracy }; }, (e) => { window.__geo = { error: e.code }; }, { timeout: 25000 }); 'asked'",
+                );
+                if answer.is_some() {
+                    check.phase = 1;
+                    check.asked = None;
+                }
+            }
+            Poll::Pending
+        }
+        _ => {
+            let told = answer
+                .as_deref()
+                .and_then(|answer| serde_json::from_str::<Value>(answer).ok())
+                .and_then(|value| value.as_str().map(str::to_string))
+                .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                .filter(|value| !value.is_null());
+            let Some(told) = told else {
+                eval(check, "JSON.stringify(window.__geo || null)");
+                return Poll::Pending;
+            };
+            forget(app);
+            // The position itself is the user's: it is not written down.
+            if let (Some(lat), Some(lon), Some(accuracy)) = (
+                told["lat"].as_f64(),
+                told["lon"].as_f64(),
+                told["accuracy"].as_f64(),
+            ) {
+                return if (-90.0..=90.0).contains(&lat)
+                    && (-180.0..=180.0).contains(&lon)
+                    && accuracy >= 0.0
+                {
+                    Poll::Pass("the page was given the system's position (not logged)".into())
+                } else {
+                    Poll::Fail("the position the page was given is out of range".into())
+                };
+            }
+            match told["error"].as_u64() {
+                Some(1) => Poll::Pass(
+                    "the page was told the permission was denied (location is off in the system)"
+                        .into(),
+                ),
+                Some(2) => Poll::Pass(
+                    "the page was told the position is unavailable (no location service answered)"
+                        .into(),
+                ),
+                other => Poll::Fail(format!("the page was told {other:?} ({told})")),
+            }
+        }
+    }
+}
 
 /// Progress of `step_site_switch`.
 #[derive(Default)]
@@ -4845,6 +5064,23 @@ fn step_tab_move(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         return Poll::Pending;
     }
     let hits = requests(test);
+    // What a time-out reports: where the step was waiting.
+    if let Some(check) = test.tab_move.as_ref() {
+        let tab = app.windows.iter().find_map(|(id, win)| {
+            win.strip.get(check.tab).map(|tab| {
+                (
+                    *id == check.home,
+                    tab.loading,
+                    win.view(check.tab).map(|view| view.id),
+                )
+            })
+        });
+        test.progress = Some(format!(
+            "phase {}; the tab (in its first window, loading, view): {tab:?}; {} window(s); {hits} request(s) for the page",
+            check.phase,
+            app.windows.len(),
+        ));
+    }
     let Some(check) = test.tab_move.as_mut() else {
         return Poll::Fail("the step was not started".into());
     };
@@ -9376,6 +9612,7 @@ fn step_idle(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         let Some(own) = own() else {
             return Poll::Skip("processor time of the process is not available".into());
         };
+        test.idle_threads = crate::performance::current_threads_cpu();
         test.idle_start = Some((Instant::now(), own, engine_cpu_ms(app)));
         return Poll::Pending;
     };
@@ -9394,8 +9631,20 @@ fn step_idle(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     } else {
         "the web engine's share included (it runs in that process)".to_string()
     };
+    // Which of the process's threads used the time: with the engine in the
+    // process (Servo), which part of it.
+    let busiest = crate::performance::busiest_threads(
+        &test.idle_threads,
+        &crate::performance::current_threads_cpu(),
+        5,
+    );
+    let busiest = if busiest.is_empty() {
+        String::new()
+    } else {
+        format!("; busiest threads: {}", busiest.join(", "))
+    };
     let detail = format!(
-        "over {:.1} s of idling the browser process used {own_used} ms of processor time ({:.1} % of one core), {engine}",
+        "over {:.1} s of idling the browser process used {own_used} ms of processor time ({:.1} % of one core), {engine}{busiest}",
         elapsed.as_secs_f64(),
         own_used as f64 * 100.0 / wall_ms as f64,
     );

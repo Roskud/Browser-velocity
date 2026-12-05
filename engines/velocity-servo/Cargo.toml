@@ -63,7 +63,7 @@ net_traits = { package = "servo-net-traits", version = "=0.8.0" }
 [target.'cfg(windows)'.dependencies]
 velocity-browser = { path = "../.." }
 servo = { version = "=0.8.0", default-features = false, features = ["no-wgl"] }
-windows = { version = "0.62", features = ["Win32_Foundation"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Devices_Geolocation", "Foundation"] }
 
 # Elsewhere the shell is the development one (GTK windows); for trying the
 # engine out and for tests, not for users.

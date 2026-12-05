@@ -117,6 +117,9 @@ pub fn part_data(extension: &Extension, ui_language: &str) -> Value {
         "messages": messages.for_page(&extension.id),
         "ui": ui_language,
         "permissions": extension.access.all().apis,
+        // A content script in a private tab says so; the extension's own
+        // pages are never in a private window.
+        "incognito": false,
     })
 }
 
@@ -139,12 +142,17 @@ pub fn globals_script(scope: &str, data: &Value) -> String {
          {scope}.__velocityExtensionManifest = {manifest};\n\
          {scope}.__velocityExtensionMessages = {messages};\n\
          {scope}.__velocityUiLanguage = {ui};\n\
-         {scope}.__velocityExtensionPermissions = {permissions};\n",
+         {scope}.__velocityExtensionPermissions = {permissions};\n\
+         {scope}.__velocityIncognito = {incognito};\n",
         id = field("id"),
         manifest = field("manifest"),
         messages = field("messages"),
         ui = field("ui"),
         permissions = field("permissions"),
+        incognito = data
+            .get("incognito")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     )
 }
 

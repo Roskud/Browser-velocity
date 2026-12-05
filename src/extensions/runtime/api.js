@@ -124,6 +124,20 @@
     "tabs.onActivated": event(),
     "tabs.onRemoved": event(),
     "tabs.onCreated": event(),
+    "webRequest.onBeforeRequest": event(),
+    // Never fired here: the browser does not swap a tab's contents.
+    "tabs.onReplaced": event(),
+    "webNavigation.onBeforeNavigate": event(),
+    "webNavigation.onCommitted": event(),
+    "webNavigation.onDOMContentLoaded": event(),
+    "webNavigation.onCompleted": event(),
+    "webNavigation.onHistoryStateUpdated": event(),
+    "webNavigation.onReferenceFragmentUpdated": event(),
+    "webNavigation.onErrorOccurred": event(),
+    // Frames are not reported on this engine; nor are new windows a page
+    // opens, as targets of its own.
+    "webNavigation.onCreatedNavigationTarget": event(),
+    "webNavigation.onTabReplaced": event(),
     "action.onClicked": event(),
     "alarms.onAlarm": event(),
     "commands.onCommand": event(),
@@ -226,6 +240,7 @@
     getManifest() {
       return global.__velocityExtensionManifest || {};
     },
+    getPlatformInfo: api("runtime.getPlatformInfo"),
     sendMessage(...args) {
       // (extensionId?, message, options?, callback?), as Chrome reads it:
       // a string first, with more after it, is an extension's id. Only its
@@ -270,6 +285,7 @@
     onActivated: events["tabs.onActivated"],
     onRemoved: events["tabs.onRemoved"],
     onCreated: events["tabs.onCreated"],
+    onReplaced: events["tabs.onReplaced"],
   };
 
   // The toolbar button: `action` (V3), `browserAction` or `pageAction`
@@ -353,7 +369,20 @@
   events["permissions.onAdded"].addListener((what) => (what.permissions || []).forEach((name) => has.add(name)));
   events["permissions.onRemoved"].addListener((what) => (what.permissions || []).forEach((name) => has.delete(name)));
 
+  // The function goes as its source: it runs in the tab's page.
+  function injectionOf(injection) {
+    if (!injection || typeof injection !== "object") return injection;
+    const { func, function: older, ...rest } = injection;
+    const fn = func || older;
+    return typeof fn === "function" ? { ...rest, funcSource: String(fn) } : rest;
+  }
+
   const scripting = {
+    executeScript(injection, callback) {
+      return answer(call("scripting.executeScript", [injectionOf(injection)]), callback);
+    },
+    insertCSS: api("scripting.insertCSS"),
+    removeCSS: api("scripting.removeCSS"),
     registerContentScripts: api("scripting.registerContentScripts"),
     getRegisteredContentScripts: api("scripting.getRegisteredContentScripts"),
     unregisterContentScripts: api("scripting.unregisterContentScripts"),
@@ -514,9 +543,101 @@
     onCommand: events["commands.onCommand"],
   };
 
+  // A chrome match pattern as a test of an address.
+  function patternTest(pattern) {
+    if (pattern === "<all_urls>") return (url) => /^(https?|wss?):/.test(url);
+    const m = /^(\*|https?|wss?):\/\/([^/]*)(\/.*)$/.exec(pattern);
+    if (!m) return () => false;
+    const [, scheme, host, path] = m;
+    const escape = (text) => text.replace(/[.+?^${}()|[\]\\]/g, "\\$&");
+    const pathRe = new RegExp("^" + path.split("*").map(escape).join(".*") + "$");
+    return (url) => {
+      let u;
+      try { u = new URL(url); } catch { return false; }
+      const protocol = u.protocol.slice(0, -1);
+      if (scheme === "*" ? !/^(https?|wss?)$/.test(protocol) : scheme !== protocol) return false;
+      if (host !== "*") {
+        if (host.startsWith("*.")) {
+          const base = host.slice(2);
+          if (u.hostname !== base && !u.hostname.endsWith("." + base)) return false;
+        } else if (u.hostname !== host) return false;
+      }
+      return pathRe.test(u.pathname + u.search);
+    };
+  }
+
+  // A `webRequest` event: with its filter (urls, types, tabId). Listeners
+  // only observe: the browser lets no extension block a request this way
+  // (as Chrome for an extension not installed by policy).
+  function webRequestEvent(name) {
+    const base = events[name];
+    const wrapped = new Map();
+    return {
+      addListener(listener, filter, extraInfoSpec) {
+        if (typeof listener !== "function") return;
+        if ((extraInfoSpec || []).includes("blocking")) {
+          throw new Error("You do not have permission to use blocking webRequest listeners. Be sure to declare the webRequestBlocking permission in your manifest. Note that webRequestBlocking is only allowed for extensions that are installed using policy.");
+        }
+        const tests = ((filter && filter.urls) || ["<all_urls>"]).map(patternTest);
+        const types = filter && filter.types;
+        const tab = filter && filter.tabId;
+        const check = (details) => {
+          if (types && !types.includes(details.type)) return;
+          if (tab !== undefined && tab !== details.tabId) return;
+          if (!tests.some((test) => test(details.url))) return;
+          return listener(details);
+        };
+        wrapped.set(listener, check);
+        base.addListener(check);
+      },
+      removeListener(listener) {
+        const check = wrapped.get(listener);
+        if (check) base.removeListener(check);
+        wrapped.delete(listener);
+      },
+      hasListener(listener) {
+        return wrapped.has(listener);
+      },
+      hasListeners() {
+        return wrapped.size > 0;
+      },
+    };
+  }
+
+  const webRequest = {
+    onBeforeRequest: webRequestEvent("webRequest.onBeforeRequest"),
+  };
+
+  const webNavigation = {
+    getFrame: api("webNavigation.getFrame"),
+    getAllFrames: api("webNavigation.getAllFrames"),
+    onBeforeNavigate: events["webNavigation.onBeforeNavigate"],
+    onCommitted: events["webNavigation.onCommitted"],
+    onDOMContentLoaded: events["webNavigation.onDOMContentLoaded"],
+    onCompleted: events["webNavigation.onCompleted"],
+    onHistoryStateUpdated: events["webNavigation.onHistoryStateUpdated"],
+    onReferenceFragmentUpdated: events["webNavigation.onReferenceFragmentUpdated"],
+    onErrorOccurred: events["webNavigation.onErrorOccurred"],
+    onCreatedNavigationTarget: events["webNavigation.onCreatedNavigationTarget"],
+    onTabReplaced: events["webNavigation.onTabReplaced"],
+  };
+
+  // The parts of the older `chrome.extension` that still exist in Chrome.
+  const extension = {
+    inIncognitoContext: !!global.__velocityIncognito,
+    getURL: (path) => runtime.getURL(path),
+  };
+
   const chrome = Object.freeze({
     runtime,
+    extension,
     commands,
+    get webRequest() {
+      return has.has("webRequest") ? webRequest : undefined;
+    },
+    get webNavigation() {
+      return has.has("webNavigation") ? webNavigation : undefined;
+    },
     storage,
     tabs,
     i18n,
