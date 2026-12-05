@@ -44,8 +44,10 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 # Servo's network (patched: engines/patches/servo-net): each view's route
 # (velocity_routes) and the browser's downloads (velocity_downloads).
 net = { package = "servo-net", version = "=0.8.0" }
-# Addresses as Servo's network takes them (downloads.rs).
+# Addresses and requests as Servo's network takes them (downloads.rs,
+# extension_scheme.rs).
 servo-url = "=0.8.0"
+net_traits = { package = "servo-net-traits", version = "=0.8.0" }
 
 # Windows: the browser's shell is always built; Servo draws through ANGLE
 # (Direct3D 11, and its software adapter WARP where there is no graphics
@@ -76,6 +78,8 @@ servo-constellation = { path = "../patches/servo-constellation" }
 servo-embedder-traits = { path = "../patches/servo-embedder-traits" }
 # The whole cause of a network error, for the browser's error page.
 servo-net-traits = { path = "../patches/servo-net-traits" }
+# chrome-extension://<id> with an origin of its own, as in Chrome.
+servo-url = { path = "../patches/servo-url" }
 
 [profile.release]
 debug = false

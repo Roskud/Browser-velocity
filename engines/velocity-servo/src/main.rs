@@ -7,6 +7,7 @@
 mod backend;
 mod bridge;
 mod downloads;
+mod extension_scheme;
 mod filter;
 mod input;
 mod neterror;

@@ -73,6 +73,8 @@ pub struct EngineState {
     pub(crate) catchers: RefCell<Vec<(std::time::Instant, Rc<crate::views::NewWindowCatcher>)>>,
     /// The browser's downloads, taken from Servo's network once it is made.
     pub(crate) downloads: RefCell<Option<crate::downloads::Downloads>>,
+    /// The extensions whose files chrome-extension:// serves.
+    pub(crate) extensions: crate::extension_scheme::Installed,
     /// What the downloads tell, for the views they are of.
     download_events: RefCell<
         Option<
@@ -121,7 +123,17 @@ impl EngineState {
                 hard_fail: false,
                 ..Default::default()
             };
+            // Extensions' files at chrome-extension://<id>/ (agent B's
+            // handler), for the extensions the browser keeps enabled.
+            let mut protocols = servo::protocol_handler::ProtocolRegistry::default();
+            if let Err(err) = protocols.register(
+                crate::extension_scheme::SCHEME,
+                crate::extension_scheme::ExtensionScheme(self.extensions.clone()),
+            ) {
+                tracing::error!(?err, "extensions' pages cannot be served");
+            }
             let servo = ServoBuilder::default()
+                .protocol_registry(protocols)
                 .opts(opts)
                 .preferences(preferences)
                 .event_loop_waker(Box::new(Waker(self.wake.borrow().clone())))
@@ -576,12 +588,40 @@ fn send(layer: &Layer, event: InputEvent) {
 
 /// The engine of an extension plan: Servo runs no Chrome extensions itself
 /// (the browser's own runtime does, `extensions::runtime`).
-pub fn no_engine_extensions(context: &mut NetContext) {
+pub fn no_engine_extensions(engine: Option<&EngineState>, context: &mut NetContext) {
     if let Some(plan) = context.take_extension_plan() {
+        // Their files are served all the same, for the browser's own
+        // runtime of extensions (docs/SERVO-EXTENSIONS.md).
+        if let Some(engine) = engine {
+            for wanted in &plan.wanted {
+                let served = wanted
+                    .enabled
+                    .then(|| {
+                        read_manifest(&wanted.path).map(|manifest| (manifest, wanted.path.clone()))
+                    })
+                    .flatten();
+                engine.extensions.set(&wanted.id, served);
+            }
+        }
         (plan.done)(velocity_browser::extensions::EngineReport {
             unavailable: Some("Servo runs no Chrome extensions of its own".into()),
             ..Default::default()
         });
+    }
+}
+
+/// An extension's manifest, as its folder has it (read as the browser
+/// reads it: comments allowed).
+fn read_manifest(folder: &std::path::Path) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let bytes = std::fs::read(folder.join("manifest.json"))
+        .map_err(|err| tracing::warn!(%err, "an extension's manifest cannot be read"))
+        .ok()?;
+    match velocity_browser::extensions::manifest::Manifest::parse(&bytes) {
+        Ok(manifest) => Some(manifest.document().clone()),
+        Err(err) => {
+            tracing::warn!(?err, "an extension's manifest cannot be used");
+            None
+        }
     }
 }
 
@@ -600,6 +640,7 @@ impl ServoBackend {
             catchers: RefCell::new(Vec::new()),
             downloads: RefCell::new(None),
             download_events: RefCell::new(None),
+            extensions: Default::default(),
         }))
     }
 }

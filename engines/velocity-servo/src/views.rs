@@ -884,7 +884,7 @@ impl UiBackend for ServoUi {
     }
 
     fn apply_extension_plan(&self, context: &mut NetContext) {
-        crate::backend::no_engine_extensions(context);
+        crate::backend::no_engine_extensions(self.0.engine.upgrade().as_deref(), context);
     }
 
     fn load_url(&self, url: &str) {
@@ -1022,7 +1022,7 @@ impl ServoContent {
 
 impl ContentBackend for ServoContent {
     fn apply_extension_plan(&self, context: &mut NetContext) {
-        crate::backend::no_engine_extensions(context);
+        crate::backend::no_engine_extensions(self.0.engine.upgrade().as_deref(), context);
     }
 
     fn load_url(&self, url: &str) {
