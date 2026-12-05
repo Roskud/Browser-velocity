@@ -34,6 +34,7 @@ use crate::bridge;
 use crate::surface::{Layer, Surface};
 use velocity_browser::extensions::runtime::messaging::{Endpoint, Place};
 use velocity_browser::extensions::runtime::shared;
+use velocity_browser::extensions::runtime::web_navigation::Step;
 
 /// What a view is, for what it lets through.
 pub enum Kind {
@@ -375,6 +376,13 @@ impl ViewCore {
         }
         self.ext_parts.borrow_mut().push(endpoint.clone());
         Some(endpoint)
+    }
+
+    /// `webNavigation`: the tab's top document took `step` at `url`.
+    fn ext_navigation(&self, step: &Step, url: &str) {
+        if let Some(tab) = self.ext_tab.get() {
+            shared::with(|host| host.navigation(tab, step, url));
+        }
     }
 
     /// The view's document goes: its parts stop.
@@ -754,6 +762,14 @@ impl WebViewDelegate for ViewCore {
             // browser shows its own error page.
             self.failed.set(true);
             let url = webview.url().map(String::from).unwrap_or_default();
+            self.ext_navigation(
+                &Step::ErrorOccurred(if failure.certificate {
+                    "net::ERR_CERT_INVALID".into()
+                } else {
+                    "net::ERR_FAILED".into()
+                }),
+                &url,
+            );
             if failure.certificate {
                 self.sink
                     .send(ViewEvent::CertificateError { url: url.clone() });
@@ -796,7 +812,10 @@ impl WebViewDelegate for ViewCore {
                 // The content scripts for the new document are put in (the
                 // parts of the one before stopped as it started).
                 if let Some(tab) = self.ext_tab.get() {
-                    if let Some(out) = shared::with(|host| host.document_started(tab, 0, &url)) {
+                    if let Some(out) = shared::with(|host| {
+                        host.navigation(tab, &Step::Committed, &url);
+                        host.document_started(tab, 0, &url)
+                    }) {
                         shared::for_browser(out);
                     }
                 }
@@ -813,6 +832,7 @@ impl WebViewDelegate for ViewCore {
                 // Reported when the failure page said so.
             }
             LoadStatus::Complete => {
+                self.ext_navigation(&Step::Completed, &url);
                 self.sink.send(ViewEvent::LoadFinished { url: url.clone() });
                 self.sink.send(ViewEvent::NavResult {
                     url,
@@ -995,6 +1015,7 @@ impl WebViewDelegate for ViewCore {
 
     fn request_navigation(&self, _webview: WebView, request: NavigationRequest) {
         if self.may_navigate(request.url.as_str()) {
+            self.ext_navigation(&Step::BeforeNavigate, request.url.as_str());
             request.allow();
         } else {
             request.deny();
@@ -1037,6 +1058,12 @@ impl WebViewDelegate for ViewCore {
                     Some(said) if crate::ext::is_new_document(&said) => {
                         prompt.dismiss();
                         self.ext_stop_parts();
+                    }
+                    Some(said) if crate::ext::navigation_step(&said).is_some() => {
+                        prompt.dismiss();
+                        if let Some((step, url)) = crate::ext::navigation_step(&said) {
+                            self.ext_navigation(&step, &url);
+                        }
                     }
                     Some(said) if crate::ext::is_setup(&said) => match self.ext_setup(&said) {
                         Some(data) => {

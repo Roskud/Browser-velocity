@@ -31,6 +31,7 @@ use std::rc::Rc;
 
 use serde_json::Value;
 use velocity_browser::extensions::runtime::content_scripts::{Injection, RunAt};
+use velocity_browser::extensions::runtime::execute::Execution;
 use velocity_browser::extensions::runtime::host::PartIo;
 use velocity_browser::extensions::runtime::messaging::Endpoint;
 use velocity_browser::extensions::runtime::shared;
@@ -82,9 +83,24 @@ pub fn transport_script(secret: &str) -> String {
     configurable: false,
   }});
   // A new document: the parts of the one before are gone.
-  try {{
-    send(head + {page_part} + "\n" + page + "\n" + stringify({{ type: "document" }}));
-  }} catch (error) {{}}
+  const note = (message) => {{
+    try {{
+      send(head + {page_part} + "\n" + page + "\n" + stringify(message));
+    }} catch (error) {{}}
+  }};
+  note({{ type: "document" }});
+  // Its steps, for `webNavigation`: the DOM ready, and the address the
+  // page changes itself.
+  document.addEventListener("DOMContentLoaded", () => note({{ type: "nav", step: "dom", url: String(location.href) }}), {{ once: true }});
+  for (const name of ["pushState", "replaceState"]) {{
+    const original = history[name];
+    history[name] = function (...args) {{
+      const result = original.apply(this, args);
+      note({{ type: "nav", step: "history", url: String(location.href) }});
+      return result;
+    }};
+  }}
+  window.addEventListener("hashchange", () => note({{ type: "nav", step: "fragment", url: String(location.href) }}));
   if (location.protocol !== "chrome-extension:") return;
   let data = null;
   try {{
@@ -138,6 +154,79 @@ pub fn read(prompt: &str, secret: &str) -> Option<Said> {
 /// Is this a page's request for its data?
 pub fn is_setup(said: &Said) -> bool {
     said.part == PAGE_PART && said.message.get("type").and_then(Value::as_str) == Some("setup")
+}
+
+/// A document's step for `webNavigation` (`{"type": "nav"}`): the step
+/// and the address it was at.
+pub fn navigation_step(
+    said: &Said,
+) -> Option<(
+    velocity_browser::extensions::runtime::web_navigation::Step,
+    String,
+)> {
+    use velocity_browser::extensions::runtime::web_navigation::Step;
+    if said.part != PAGE_PART || said.message.get("type").and_then(Value::as_str) != Some("nav") {
+        return None;
+    }
+    let url = said.message.get("url").and_then(Value::as_str)?.to_string();
+    let step = match said.message.get("step").and_then(Value::as_str)? {
+        "dom" => Step::DomContentLoaded,
+        "history" => Step::HistoryStateUpdated,
+        "fragment" => Step::ReferenceFragmentUpdated,
+        _ => return None,
+    };
+    Some((step, url))
+}
+
+/// The script that runs an extension's function (`scripting.executeScript`)
+/// in a tab's page and reports its result - a promise's once it settles -
+/// through the extension's content-script channel there.
+pub fn function_script(
+    secret: &str,
+    extension: &str,
+    token: u64,
+    source: &str,
+    args: &[Value],
+) -> String {
+    let key = serde_json::to_string(secret).unwrap_or_default();
+    let part = serde_json::to_string(&content_part(extension)).unwrap_or_default();
+    let args = serde_json::to_string(args).unwrap_or_else(|_| "[]".into());
+    format!(
+        r#"(() => {{
+  const channel = window.__velocityExtChannel && window.__velocityExtChannel({key}, {part});
+  if (!channel) return;
+  const report = (message) => {{
+    try {{ channel.send(message); }}
+    catch (error) {{ channel.send({{ type: "executed", token: {token}, error: "The result could not be sent: " + String(error) }}); }}
+  }};
+  (async () => ({source})(...{args}))().then(
+    (result) => report({{ type: "executed", token: {token}, result: result === undefined ? null : result }}),
+    (error) => report({{ type: "executed", token: {token}, error: String((error && error.message) || error) }})
+  );
+}})();"#
+    )
+}
+
+/// The script that puts `css` into a page, or takes it out again (the
+/// first sheet of `extension`'s with that text, as Chrome's `removeCSS`).
+pub fn css_script(extension: &str, css: &str, remove: bool) -> String {
+    let owner = serde_json::to_string(extension).unwrap_or_default();
+    let css = serde_json::to_string(css).unwrap_or_default();
+    format!(
+        r#"(() => {{
+  const css = {css};
+  if ({remove}) {{
+    for (const sheet of document.querySelectorAll("style[data-velocity-extension]")) {{
+      if (sheet.dataset.velocityExtension === {owner} && sheet.textContent === css) {{ sheet.remove(); break; }}
+    }}
+    return;
+  }}
+  const sheet = document.createElement("style");
+  sheet.dataset.velocityExtension = {owner};
+  sheet.textContent = css;
+  (document.head || document.documentElement).appendChild(sheet);
+}})();"#
+    )
 }
 
 /// Is this a new document's word that it started (before any part of it)?
@@ -220,6 +309,9 @@ pub struct Asked {
     pub start: Vec<(String, String)>,
     pub stop: Vec<String>,
     pub inject: Vec<(u64, u64, Vec<(String, Injection)>)>,
+    pub execute: Vec<Execution>,
+    /// Code that ran (files, style), to report: by its token.
+    pub executed: Vec<(u64, Result<Value, String>)>,
 }
 
 impl Asked {
@@ -228,6 +320,8 @@ impl Asked {
             && self.start.is_empty()
             && self.stop.is_empty()
             && self.inject.is_empty()
+            && self.execute.is_empty()
+            && self.executed.is_empty()
     }
 }
 
@@ -255,6 +349,10 @@ impl PartIo for Io {
     }
     fn stop_background(&self, extension: &str) {
         self.asked.borrow_mut().stop.push(extension.to_string());
+        (self.wake)();
+    }
+    fn execute(&self, execution: &Execution) {
+        self.asked.borrow_mut().execute.push(execution.clone());
         (self.wake)();
     }
     fn inject(&self, tab: u64, frame: u64, injections: &[(String, Injection)]) {

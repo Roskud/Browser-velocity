@@ -590,6 +590,70 @@ impl EngineState {
                 }
             }
         }
+        // Code an extension asked to run in a tab: a function reports
+        // through its channel there, files and style when they ran.
+        for execution in work.execute.drain(..) {
+            use velocity_browser::extensions::runtime::execute::Code;
+            let token = execution.token;
+            let core = views
+                .iter()
+                .find(|core| core.ext_tab.get() == Some(execution.tab));
+            let Some(webview) = core.and_then(|core| core.webview()) else {
+                work.executed
+                    .push((token, Err(format!("No tab with id: {}.", execution.tab))));
+                continue;
+            };
+            let Some(core) = core else {
+                continue;
+            };
+            let asked = self.ext_asked.clone();
+            let wake = self.waker();
+            let report = move |result: std::result::Result<serde_json::Value, String>| {
+                asked.borrow_mut().executed.push((token, result));
+                wake();
+            };
+            match execution.code {
+                Code::Function { source, args } => {
+                    let script = crate::ext::function_script(
+                        &core.transport_secret,
+                        &execution.extension,
+                        token,
+                        &source,
+                        &args,
+                    );
+                    // Only a script that did not run reports here.
+                    webview.evaluate_javascript(script, move |result| {
+                        if let Err(error) = result {
+                            report(Err(format!("The function could not run: {error:?}")));
+                        }
+                    });
+                }
+                Code::Files(text) => webview.evaluate_javascript(text, move |result| {
+                    report(
+                        result
+                            .map(|value| crate::bridge::to_json(&value))
+                            .map_err(|error| format!("The script failed: {error:?}")),
+                    )
+                }),
+                Code::Css { css, remove } => {
+                    webview.evaluate_javascript(
+                        crate::ext::css_script(&execution.extension, &css, remove),
+                        move |result| {
+                            report(result.map(|_| serde_json::Value::Null).map_err(|error| {
+                                format!("The style could not be put in: {error:?}")
+                            }))
+                        },
+                    )
+                }
+            }
+        }
+        if !work.executed.is_empty() {
+            shared::with(|host| {
+                for (token, result) in work.executed.drain(..) {
+                    host.executed(token, result);
+                }
+            });
+        }
         // What could not be done yet, for a later turn.
         if !waiting.is_empty() {
             self.ext_asked.borrow_mut().start.extend(waiting);

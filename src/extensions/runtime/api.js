@@ -124,6 +124,19 @@
     "tabs.onActivated": event(),
     "tabs.onRemoved": event(),
     "tabs.onCreated": event(),
+    // Never fired here: the browser does not swap a tab's contents.
+    "tabs.onReplaced": event(),
+    "webNavigation.onBeforeNavigate": event(),
+    "webNavigation.onCommitted": event(),
+    "webNavigation.onDOMContentLoaded": event(),
+    "webNavigation.onCompleted": event(),
+    "webNavigation.onHistoryStateUpdated": event(),
+    "webNavigation.onReferenceFragmentUpdated": event(),
+    "webNavigation.onErrorOccurred": event(),
+    // Frames are not reported on this engine; nor are new windows a page
+    // opens, as targets of its own.
+    "webNavigation.onCreatedNavigationTarget": event(),
+    "webNavigation.onTabReplaced": event(),
     "action.onClicked": event(),
     "alarms.onAlarm": event(),
     "commands.onCommand": event(),
@@ -225,6 +238,7 @@
     getManifest() {
       return global.__velocityExtensionManifest || {};
     },
+    getPlatformInfo: api("runtime.getPlatformInfo"),
     sendMessage(...args) {
       // (extensionId?, message, options?, callback?), as Chrome reads it:
       // a string first, with more after it, is an extension's id. Only its
@@ -269,6 +283,7 @@
     onActivated: events["tabs.onActivated"],
     onRemoved: events["tabs.onRemoved"],
     onCreated: events["tabs.onCreated"],
+    onReplaced: events["tabs.onReplaced"],
   };
 
   // The toolbar button: `action` (V3), `browserAction` or `pageAction`
@@ -352,7 +367,20 @@
   events["permissions.onAdded"].addListener((what) => (what.permissions || []).forEach((name) => has.add(name)));
   events["permissions.onRemoved"].addListener((what) => (what.permissions || []).forEach((name) => has.delete(name)));
 
+  // The function goes as its source: it runs in the tab's page.
+  function injectionOf(injection) {
+    if (!injection || typeof injection !== "object") return injection;
+    const { func, function: older, ...rest } = injection;
+    const fn = func || older;
+    return typeof fn === "function" ? { ...rest, funcSource: String(fn) } : rest;
+  }
+
   const scripting = {
+    executeScript(injection, callback) {
+      return answer(call("scripting.executeScript", [injectionOf(injection)]), callback);
+    },
+    insertCSS: api("scripting.insertCSS"),
+    removeCSS: api("scripting.removeCSS"),
     registerContentScripts: api("scripting.registerContentScripts"),
     getRegisteredContentScripts: api("scripting.getRegisteredContentScripts"),
     unregisterContentScripts: api("scripting.unregisterContentScripts"),
@@ -513,9 +541,26 @@
     onCommand: events["commands.onCommand"],
   };
 
+  const webNavigation = {
+    getFrame: api("webNavigation.getFrame"),
+    getAllFrames: api("webNavigation.getAllFrames"),
+    onBeforeNavigate: events["webNavigation.onBeforeNavigate"],
+    onCommitted: events["webNavigation.onCommitted"],
+    onDOMContentLoaded: events["webNavigation.onDOMContentLoaded"],
+    onCompleted: events["webNavigation.onCompleted"],
+    onHistoryStateUpdated: events["webNavigation.onHistoryStateUpdated"],
+    onReferenceFragmentUpdated: events["webNavigation.onReferenceFragmentUpdated"],
+    onErrorOccurred: events["webNavigation.onErrorOccurred"],
+    onCreatedNavigationTarget: events["webNavigation.onCreatedNavigationTarget"],
+    onTabReplaced: events["webNavigation.onTabReplaced"],
+  };
+
   const chrome = Object.freeze({
     runtime,
     commands,
+    get webNavigation() {
+      return has.has("webNavigation") ? webNavigation : undefined;
+    },
     storage,
     tabs,
     i18n,
