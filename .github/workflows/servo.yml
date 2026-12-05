@@ -225,7 +225,7 @@ jobs:
               sys.exit(1)
           print(f"passed {report['passed']}, failed {report['failed']}, skipped {report['skipped']}")
           for step in report["steps"]:
-              detail = str(step.get("detail", ""))[:300]
+              detail = str(step.get("detail", ""))[:1200]
               print(f"{step['status']:>4} {step['name']}: {detail}")
           # Measured in this run, on this runner: start-up marks (ms from the
           # process start) and the process at the end of the run.
