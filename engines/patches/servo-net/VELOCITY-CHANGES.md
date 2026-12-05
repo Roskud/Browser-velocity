@@ -99,4 +99,15 @@
     не задано ни одному виду. Для режимов, которые Velocity на Servo
     применить не может (системный прокси, PAC): не напрямую, а никак.
 
+11. `resource_thread.rs` (`CoreResourceMsg::VelocityForget`, сообщение — в
+    патче servo-net-traits), `connector.rs`
+    (`CertificateErrorOverrideManager::velocity_forget`), `http_loader.rs`
+    (`RouteClients::velocity_forget`): потоки сети забывают сеанс — cookies,
+    HTTP-кеш, логины HTTP-аутентификации, HSTS, кеш CORS, исключения
+    сертификатов, соединения маршрутов и TLS-сессии для возобновления
+    (`tls_config` маршрутов теперь под `Mutex`, чтобы сменить хранилище
+    сессий). Браузер вызывает это для приватных потоков, когда закрыт
+    последний приватный вид: следующий приватный сеанс начинается с нуля.
+    Соединения, занятые запросом в этот момент, доживают до его конца.
+
 Проверка: `engines/servo-netcheck`, workflow `.github/workflows/servo-netcheck.yml`.

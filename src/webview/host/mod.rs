@@ -185,6 +185,11 @@ pub trait Backend {
     }
     /// The engine's turn on the UI thread: it does what has become due.
     fn spin(&self) {}
+    /// The last private window is closed: what private browsing left in
+    /// the engine (cookies, storage, caches, logins) is to go, so that the
+    /// next private window starts from nothing. WebView2 does this itself
+    /// once its last InPrivate view is gone.
+    fn forget_private(&self) {}
     /// A window of the browser got an event: the input of an engine that
     /// draws into the window itself.
     fn window_event(&self, window: tao::window::WindowId, event: &tao::event::WindowEvent<'_>) {

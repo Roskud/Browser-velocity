@@ -6,7 +6,7 @@
 //! windows itself (`surface`), so the windows' input comes here and goes to
 //! the view under the pointer, or the view with the keyboard focus.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
@@ -71,6 +71,11 @@ pub struct EngineState {
     /// WebViews done with, closed on Servo's next turn (not from inside
     /// one of their own callbacks).
     finished: RefCell<Vec<servo::WebView>>,
+    /// A private view was made since private browsing was last forgotten.
+    private_used: Cell<bool>,
+    /// The browser closed its last private window: private browsing is
+    /// forgotten once Servo has let go of its views (`spin`).
+    forget_private: Cell<bool>,
     /// The views a page asked to open, until their address is known
     /// (`views::NewWindowCatcher`).
     pub(crate) catchers: RefCell<Vec<(std::time::Instant, Rc<crate::views::NewWindowCatcher>)>>,
@@ -252,6 +257,28 @@ impl EngineState {
         self.clear_data(kinds, Box::new(|_| {}));
     }
 
+    /// Is a private view still open?
+    fn private_view_open(&self) -> bool {
+        self.views
+            .borrow()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|core| core.private.get() && core.layer.webview.borrow().is_some())
+    }
+
+    /// Forgets the private session in Servo (cookies, storage, caches,
+    /// logins, connections), when no private view is open any more.
+    fn forget_private_now(&self) {
+        if self.private_view_open() {
+            return;
+        }
+        if let Some(servo) = self.servo.borrow().as_ref() {
+            servo.site_data_manager().velocity_forget_private();
+            tracing::info!("private browsing forgotten");
+        }
+        self.forget_private.set(false);
+    }
+
     /// Closes a WebView on Servo's next turn.
     pub fn finish(&self, webview: servo::WebView) {
         self.finished.borrow_mut().push(webview);
@@ -421,6 +448,14 @@ impl EngineState {
             core.transport_secret = secret;
         }
         let core = Rc::new(core);
+        // The first view of a new private session: whatever an earlier one
+        // left (a page's last words as it closed, say) goes first.
+        if private {
+            if self.private_used.get() && !self.private_view_open() {
+                servo.site_data_manager().velocity_forget_private();
+            }
+            self.private_used.set(true);
+        }
         let picture: Rc<dyn RenderingContext> = layer.picture.clone();
         let mut builder = WebViewBuilder::new(servo, picture)
             .delegate(core.clone())
@@ -958,6 +993,8 @@ impl ServoBackend {
             views: RefCell::new(Vec::new()),
             input: RefCell::new(HashMap::new()),
             finished: RefCell::new(Vec::new()),
+            private_used: Cell::new(false),
+            forget_private: Cell::new(false),
             catchers: RefCell::new(Vec::new()),
             downloads: RefCell::new(None),
             download_events: RefCell::new(None),
@@ -1098,6 +1135,15 @@ impl Backend for ServoBackend {
         self.0.servo.borrow().is_some()
     }
 
+    fn forget_private(&self) {
+        // On Servo's next turn, once the private views it was given are
+        // let go of.
+        self.0.forget_private.set(true);
+        if let Some(wake) = self.0.wake.borrow().as_ref() {
+            wake();
+        }
+    }
+
     fn start(&self, wake: Arc<dyn Fn() + Send + Sync>) {
         *self.0.wake.borrow_mut() = Some(wake);
     }
@@ -1131,6 +1177,9 @@ impl Backend for ServoBackend {
         // What callbacks were done with is let go of here, outside them.
         let finished = std::mem::take(&mut *self.0.finished.borrow_mut());
         drop(finished);
+        if self.0.forget_private.get() {
+            self.0.forget_private_now();
+        }
         // A window a page opened that never loaded an address of its own
         // (written into by its opener, say) goes after a while.
         const CATCH_FOR: std::time::Duration = std::time::Duration::from_secs(30);
