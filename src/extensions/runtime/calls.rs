@@ -1451,6 +1451,19 @@ impl Runtime {
                     .collect();
                 ok(json!([{"id": super::cookies_api::STORE_ID, "tabIds": ids}]))
             }
+            "idle.queryState" => {
+                if !self.extensions[extension].access.has("idle") {
+                    return fail("The \"idle\" permission is required.");
+                }
+                let interval = match crate::extensions::idle::interval_of(arg(0)) {
+                    Ok(interval) => interval,
+                    Err(error) => return fail(error),
+                };
+                match crate::extensions::idle::state(interval) {
+                    Ok(state) => ok(json!(state)),
+                    Err(error) => fail(error),
+                }
+            }
             _ if namespace == "offscreen" => {
                 let ext = self
                     .extensions
