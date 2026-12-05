@@ -237,7 +237,7 @@ jobs:
               sys.exit(1)
           print(f"passed {report['passed']}, failed {report['failed']}, skipped {report['skipped']}")
           for step in report["steps"]:
-              detail = str(step.get("detail", ""))[:300]
+              detail = str(step.get("detail", ""))[:1200]
               print(f"{step['status']:>4} {step['name']}: {detail}")
           # Measured in this run, on this runner: start-up marks (ms from the
           # process start) and the process at the end of the run.
@@ -273,6 +273,8 @@ jobs:
           $cdb = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe' -ErrorAction SilentlyContinue
           foreach ($dump in $dumps) {
             "---- $($dump.Name), $($dump.Length) bytes"
-            if ($cdb) { & $cdb.FullName -z $dump.FullName -c '.ecxr; kn 40; lm; q' | Select-Object -Last 120 }
+            # The stack of the thread that crashed, and the other threads'
+            # tops: the program has no symbols, the system's DLLs do.
+            if ($cdb) { & $cdb.FullName -z $dump.FullName -c '.ecxr; kn 60; ~* kn 6; q' | Select-String -NotMatch '^(Symbol search path|Executable search path|\*\*\*|Loading|\s*$)' | Select-Object -Last 400 }
             else { "no cdb.exe on the runner to read it" }
           }

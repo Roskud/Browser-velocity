@@ -210,6 +210,32 @@ script, `storage`):
 
 Прогон здесь (Linux, debug): 5 из 5.
 
+**Настоящие расширения в CI: `velocity-servo-extcheck --real <ubol|signal-skip>
+<пакет.crx>`** (workflow «Servo extensions», шаги «uBlock Origin Lite on Servo» и
+«Signal Skip on Servo», Windows и Linux). Пакеты скачиваются в CI с сервера
+обновлений Chrome и в репозиторий не входят. Пакет читается так же, как браузер
+его устанавливает (`Package::from_bytes`: подписи CRX, id из ключа), расширение
+запускает хозяин runtime на Servo, страницы — из своего «веба» проверки (запросы
+не уходят в сеть). Печатается каждый вызов API расширения и каждый отказ.
+Согласие пользователя на разрешение даёт проверка (как нажатие «Разрешить»).
+Прогон 47547237236 (b4a236c), Windows и Linux:
+- **uBlock Origin Lite 2026.1204.2038** — 6/6: фон (модуль-worker) работает, ни
+  один вызов не отклонён (в том числе ~1400 `isRegexSupported`,
+  `updateDynamicRules`/`updateSessionRules`, `scripting.registerContentScripts`,
+  `storage.session.setAccessLevel`); правила останавливают
+  `securepubads.g.doubleclick.net/tag/js/gpt.js` — перенаправлением на заглушку
+  uBOL (`web_accessible_resources/googletagservices_gpt.js`, на странице
+  `googletag` есть); на странице сайта в Servo выполняется только скрипт сайта,
+  скрипты рекламного сервера и трекера — нет; его content scripts (scriptlets,
+  css-api и др.) ставятся в страницу и пользуются `storage.session`.
+- **Signal Skip 3.0.3** — 7/7: фон и popup без отказов; переключатель YouTube в
+  popup (щелчок по `<input aria-label="YouTube">`) просит `scripting` и
+  `*://www.youtube.com/*`, фон регистрирует `opt-in-youtube`; на странице видео
+  (своя страница проверки по адресу YouTube, не настоящий YouTube) его
+  `content.js` ставится и читает настройки (`storage.local.get`) без отказов.
+Не проверено этим: настоящие YouTube и рекламные сети в Servo, косметическая
+фильтрация uBOL на настоящих сайтах, пропуск сегментов Signal Skip в видео.
+
 **Signal Skip 3.0.3 на Servo** (`velocity-servo-extcheck <папка
 распакованного расширения>` — разведка, а не проверка; пакет в репозиторий не
 входит). Его настоящие фон и popup запущены через runtime браузера:
@@ -309,5 +335,8 @@ content scripts), это работа в движке. Это относится
 - Совместимость с Chrome не заявляется без проверки на конкретных расширениях.
   Пакеты расширений для проверки берутся с сервера обновлений Chrome и в
   репозиторий не входят.
-- `webRequest` с блокировкой, `declarativeNetRequest`, `nativeMessaging`,
-  `debugger`, `identity` — пока нет. Их место и порядок — после базовых API.
+- `webRequest` с блокировкой, `nativeMessaging`, `debugger`, `identity` — пока
+  нет. В `declarativeNetRequest` нет `modifyHeaders`.
+- `chrome.windows.create/update/remove` на Servo браузер пока не выполняет
+  (ответ «not supported in Velocity on Servo yet»); чтение окон работает.
+- Content scripts ставятся только в верхний кадр вкладки (не в iframe).
