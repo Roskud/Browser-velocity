@@ -194,20 +194,46 @@ jobs:
           code=$?
           set -e
           echo "== exit code $code =="
+          verdict=1
           if [ -f "$report" ]; then
+            set +e
             python3 - "$report" <<'PY'
           import json, sys
           report = json.load(open(sys.argv[1], encoding="utf-8"))
           if "steps" not in report:
               # Written by the watchdog when a step hung: as it is.
               print(json.dumps(report, ensure_ascii=False, indent=1)[:6000])
-              sys.exit(0)
+              sys.exit(1)
           print(f"passed {report['passed']}, failed {report['failed']}, skipped {report['skipped']}")
           for step in report["steps"]:
               detail = str(step.get("detail", ""))[:300]
               print(f"{step['status']:>4} {step['name']}: {detail}")
+          # Measured in this run, on this runner: start-up marks (ms from the
+          # process start) and the process at the end of the run.
+          print("== start-up (ms) ==")
+          for mark in report.get("startup", []):
+              print(f"{mark['at_ms']:>9.1f} {mark['name']}")
+          print("== process at the end ==")
+          print(json.dumps(report.get("process"), ensure_ascii=False))
+          sys.exit(0 if report["failed"] == 0 else 1)
           PY
+            verdict=$?
+            set -e
           fi
           echo "== browser log (tail) =="
           tail -n 200 "$data/logs/velocity.log" || true
           test -f "$report"
+          # A failed step, or a browser that did not end cleanly (a crash on
+          # the way out included), fails the job.
+          test "$verdict" -eq 0
+          test "$code" -eq 0
+      - name: Crashes of the run (Windows)
+        # Git's bash reports a process ended by an exception as 127: the
+        # system's log has the exception's code and the module it was in.
+        if: always() && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $events = Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'Application Error'; StartTime = (Get-Date).AddHours(-3) } -ErrorAction SilentlyContinue |
+            Where-Object { $_.Message -match 'velocity' }
+          if (-not $events) { "no crash of the browser recorded"; exit 0 }
+          $events | ForEach-Object { "---- $($_.TimeCreated)"; $_.Message }

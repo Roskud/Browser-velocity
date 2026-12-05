@@ -21,7 +21,9 @@
 //!   or `localStorage`, nor those of the shared and the private views; views
 //!   of one partition share them; a partition id that is not a plain folder
 //!   name makes the pages private, never shared; each partition's cookies
-//!   are written to its own folder when Servo stops.
+//!   are written to its own folder when Servo stops. Private browsing,
+//!   forgotten once its last view is closed, leaves a new private view no
+//!   cookie nor web storage of the earlier one.
 //!
 //! Each check is printed as "pass/FAIL name: detail"; the exit code says
 //! whether all passed.
@@ -931,7 +933,44 @@ fn partitions(report: &mut Report) {
             "stored in alpha: {stored:?}; read in another alpha view: {in_alpha:?}, in beta: {in_beta:?}, shared: {in_shared:?}"
         ),
     );
-    drop((setters, alpha, beta, shared, private, bad, alpha_again));
+    // Private browsing forgotten (the last private window closed): a new
+    // private view starts from nothing; the others keep theirs.
+    let private_stored = evaluate(
+        &servo,
+        &private,
+        "localStorage.setItem('who', 'private'); sessionStorage.setItem('who', 'private'); localStorage.getItem('who')",
+    );
+    let mut setters = setters;
+    let private_setter = setters.pop();
+    drop((private_setter, private, bad));
+    spin_for(&servo, Duration::from_millis(500));
+    servo.site_data_manager().velocity_forget_private();
+    let (private_again, private_again_sent) = view(None, true, "/echo");
+    let private_storage = evaluate(
+        &servo,
+        &private_again,
+        "String(localStorage.getItem('who')) + ',' + String(sessionStorage.getItem('who'))",
+    );
+    let (shared_again, shared_again_sent) = view(None, false, "/echo");
+    report.check(
+        "private_browsing_is_forgotten_after_its_last_view",
+        private_stored == "private"
+            && private_again_sent == "none"
+            && private_storage == "null,null"
+            && shared_again_sent == "who=shared",
+        format!(
+            "stored in private: {private_stored:?}; after forgetting, a new private view was sent {private_again_sent:?} and reads storage {private_storage:?}; a shared view was sent {shared_again_sent:?}"
+        ),
+    );
+    drop((
+        setters,
+        alpha,
+        beta,
+        shared,
+        alpha_again,
+        private_again,
+        shared_again,
+    ));
     // Servo stops when dropped, after its threads have written the profile.
     drop(servo);
     let jar = |folder: &std::path::Path| {

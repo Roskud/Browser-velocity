@@ -30,3 +30,10 @@
    хост» (патчи servo-net-traits и servo-net). Браузеру это нужно, чтобы
    читать cookies профиля целиком (импорт из другого браузера узнаёт уже
    имеющиеся).
+
+4. `site_data_manager.rs`, `SiteDataManager::velocity_forget_private`:
+   забыть приватный сеанс — cookies, `localStorage`/`sessionStorage`,
+   HTTP-кеш, логины HTTP, HSTS, исключения сертификатов, соединения и
+   TLS-сессии приватных видов (патчи servo-net-traits п. 3, servo-net
+   п. 11). Раньше всё это жило до выхода из программы, и новый приватный
+   сеанс получал cookies прежнего.

@@ -703,6 +703,18 @@ impl ResourceChannelManager {
                         .collect(),
                 );
             },
+            // Velocity: a browsing session forgotten (private browsing
+            // once its last window is closed).
+            CoreResourceMsg::VelocityForget(sender) => {
+                *http_state.cookie_jar.write() = CookieStorage::new(150);
+                *http_state.auth_cache.write() = AuthCache::default();
+                *http_state.hsts_list.write() = HstsList::default();
+                *http_state.cors_cache.write() = CorsCache::default();
+                http_state.http_cache.clear();
+                http_state.override_manager.velocity_forget();
+                http_state.route_clients.velocity_forget();
+                sender.send_or_ignore(());
+            },
             CoreResourceMsg::ListCookies(sender) => {
                 let mut cookie_jar = http_state.cookie_jar.write();
                 cookie_jar.remove_all_expired_cookies();

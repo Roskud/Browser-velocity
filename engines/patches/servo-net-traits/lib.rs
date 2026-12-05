@@ -642,6 +642,16 @@ impl ResourceThreads {
         let _ = receiver.recv();
     }
 
+    /// Velocity: forgets everything the network of these threads keeps
+    /// (`CoreResourceMsg::VelocityForget`), and waits for it.
+    pub fn velocity_forget(&self) {
+        let (sender, receiver) = generic_channel::channel().unwrap();
+        let _ = self
+            .core_thread
+            .send(CoreResourceMsg::VelocityForget(sender));
+        let _ = receiver.recv();
+    }
+
     /// Velocity: every cookie of the store, each with whether it is its
     /// host's alone (its domain is then that host).
     pub fn velocity_all_cookies(&self) -> Vec<(Cookie<'static>, bool)> {
@@ -838,6 +848,11 @@ pub enum CoreResourceMsg {
     /// Velocity: every cookie of the store, for the embedder: each with
     /// whether it is its host's alone.
     VelocityAllCookies(GenericSender<Vec<(Serde<Cookie<'static>>, bool)>>),
+    /// Velocity: forget everything the store's network keeps for a
+    /// browsing session - cookies, HTTP cache, HTTP logins, HSTS, CORS
+    /// cache, certificate exceptions, open connections and TLS sessions.
+    /// Answered once done.
+    VelocityForget(GenericSender<()>),
     /// Set a cookie for a URL on behalf of the embedder. The response is
     /// sent via [`NetToEmbedderMsg::EmbedderSetCookieForUrlResponse`].
     EmbedderSetCookieForUrl(

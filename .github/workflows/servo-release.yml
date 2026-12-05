@@ -6,8 +6,9 @@
 # (src/update: a pre-release, or a tag with a suffix, is never an update).
 # Its files carry "Servo" in their names, beside SHA256SUMS.txt.
 #
-# Until the program on Servo (engines/velocity-servo) builds, the build
-# step fails, and nothing is published.
+# Nothing is published unless the program builds and its self-test passes
+# on the runner (every step passes or is skipped with its reason, and the
+# browser ends cleanly).
 name: Servo pre-release
 
 on:
@@ -78,6 +79,40 @@ jobs:
           # dependencies are not moved by Servo's.
           cd engines/velocity-servo
           cargo build --release --locked
+      - name: Self-test of the build (published only if it passes)
+        shell: bash
+        env:
+          PYTHONIOENCODING: utf-8
+        run: |
+          # The program is tested as it will be shipped: ANGLE's DLLs beside
+          # it. A failed step, or a browser that does not end cleanly, stops
+          # the pre-release here.
+          cd engines/velocity-servo
+          for dll in libEGL.dll libGLESv2.dll; do
+            found=$(find target/release/build -path '*mozangle*/out/*' -name "$dll" | head -n 1)
+            test -n "$found" || { echo "::error::$dll was not built"; exit 1; }
+            cp "$found" target/release/
+          done
+          data="$RUNNER_TEMP/velocity-servo-data"
+          report="$RUNNER_TEMP/velocity-servo-selftest.json"
+          set +e
+          timeout 300 target/release/velocity-servo.exe --user-data-dir "$data" --self-test "$report"
+          code=$?
+          set -e
+          echo "== exit code $code =="
+          test -f "$report" || { echo "::error::no self-test report"; tail -n 100 "$data/logs/velocity.log" || true; exit 1; }
+          python - "$report" <<'PY'
+          import json, sys
+          report = json.load(open(sys.argv[1], encoding="utf-8"))
+          if "steps" not in report:
+              print(json.dumps(report, ensure_ascii=False, indent=1)[:6000])
+              sys.exit(1)
+          print(f"passed {report['passed']}, failed {report['failed']}, skipped {report['skipped']}")
+          for step in report["steps"]:
+              print(f"{step['status']:>4} {step['name']}: {str(step.get('detail', ''))[:300]}")
+          sys.exit(0 if report["failed"] == 0 else 1)
+          PY
+          test "$code" -eq 0
       - name: Package
         shell: bash
         env:

@@ -62,6 +62,14 @@ pub fn set_route(webview: WebViewId, proxy: Option<String>) {
     }
 }
 
+/// `webview` must not reach the network at all: every request of it is
+/// refused (its route is one the browser cannot give, such as the system's
+/// proxy). The same as a view given no route, without first giving it one.
+pub fn refuse_route(webview: WebViewId) {
+    ROUTING.store(true, Ordering::SeqCst);
+    clear_route(webview);
+}
+
 /// `webview` closed.
 pub fn clear_route(webview: WebViewId) {
     if let Ok(mut routes) = ROUTES.write()

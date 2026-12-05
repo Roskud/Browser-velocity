@@ -240,10 +240,26 @@ fn no_tab(tab: u64) -> String {
     format!("No tab with id: {tab}.")
 }
 
+/// What content scripts get of their extension's storage
+/// (docs/SERVO-EXTENSIONS.md, "Content scripts без изолированного мира").
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ContentScriptStorage {
+    /// As in Chrome: their extension's `local` and `sync` areas, and their
+    /// changes. The user's choice for Velocity on Servo, knowing that with
+    /// no isolated world the page's scripts can reach them too.
+    #[default]
+    Granted,
+    /// Only on a channel the engine's layer vouches for
+    /// ([`Runtime::part_sealed`]); otherwise a content script is the page.
+    SealedOnly,
+}
+
 /// The browser's extension runtime: its extensions and their messages.
 #[derive(Default)]
 pub struct Runtime {
     pub extensions: BTreeMap<String, Extension>,
+    /// What content scripts get of their extension's storage.
+    pub content_script_storage: ContentScriptStorage,
     router: Router,
     /// A message's call in the router, to the asker's call id.
     asked: BTreeMap<u64, u64>,
@@ -523,10 +539,13 @@ impl Runtime {
         }
     }
 
-    /// Is this part one of the extension's own, or a content script on a
-    /// sealed channel: trusted with the extension's data?
+    /// Is this part trusted with the extension's data: one of the
+    /// extension's own, or a content script as `content_script_storage`
+    /// says?
     fn trusted(&self, endpoint: &Endpoint) -> bool {
-        !matches!(endpoint.place, Place::ContentScript { .. }) || self.sealed.contains(endpoint)
+        !matches!(endpoint.place, Place::ContentScript { .. })
+            || self.content_script_storage == ContentScriptStorage::Granted
+            || self.sealed.contains(endpoint)
     }
 
     /// A part stopped: its ports close at their other ends.
@@ -814,8 +833,8 @@ impl Runtime {
         let (namespace, name) = method.rsplit_once('.').unwrap_or(("", method));
 
         // Content scripts have runtime messaging and storage, as in Chrome;
-        // the rest is for the extension's own pages. Storage only on a
-        // sealed channel (`part_sealed`): otherwise the page could reach it.
+        // the rest is for the extension's own pages. Storage as
+        // `content_script_storage` says.
         if from_content
             && !matches!(method, "runtime.sendMessage" | "runtime.connect")
             && !(namespace.starts_with("storage.") && self.trusted(&caller.endpoint))
@@ -1539,6 +1558,7 @@ mod tests {
     fn storage_answers_saves_and_tells_every_part() {
         let dir = temp("storage");
         let mut runtime = runtime(SKIP, &dir);
+        runtime.content_script_storage = ContentScriptStorage::SealedOnly;
         let background = part(Place::Background);
         let content = part(Place::ContentScript { tab: 3, frame: 0 });
         runtime.part_started(background.clone());
@@ -1584,6 +1604,7 @@ mod tests {
 
         // Read back by a fresh runtime from the file.
         let mut again = super::tests::runtime(SKIP, &dir);
+        again.content_script_storage = ContentScriptStorage::SealedOnly;
         again.part_started(content.clone());
         again.part_sealed(&content);
         let effects = again.from_part(&from, &call(2, "storage.local.get", json!(["on"])), &[]);
@@ -1615,6 +1636,65 @@ mod tests {
             &[],
         );
         assert_eq!(effects.send[0].1["type"], "error");
+    }
+
+    #[test]
+    fn content_scripts_have_their_extension_s_storage_when_granted() {
+        let dir = temp("granted");
+        let mut runtime = runtime(SKIP, &dir);
+        assert_eq!(
+            runtime.content_script_storage,
+            ContentScriptStorage::Granted
+        );
+        let background = part(Place::Background);
+        let content = part(Place::ContentScript { tab: 3, frame: 0 });
+        runtime.part_started(background.clone());
+        runtime.part_started(content.clone());
+        let from = caller(
+            Place::ContentScript { tab: 3, frame: 0 },
+            "https://www.youtube.com/",
+        );
+        // Not sealed: granted all the same.
+        let effects = runtime.from_part(
+            &from,
+            &call(1, "storage.local.set", json!([{"user": "a"}])),
+            &[],
+        );
+        assert!(effects
+            .send
+            .contains(&(content.clone(), json!({"type": "result", "id": 1}))));
+        let event = json!({"type": "event", "name": "storage.onChanged",
+            "args": [{"user": {"newValue": "a"}}, "local"]});
+        assert!(effects.send.contains(&(background.clone(), event.clone())));
+        assert!(effects.send.contains(&(content.clone(), event)));
+        let effects = runtime.from_part(&from, &call(2, "storage.local.get", json!(["user"])), &[]);
+        assert_eq!(
+            effects.send,
+            vec![(
+                content.clone(),
+                json!({"type": "result", "id": 2, "value": {"user": "a"}})
+            )]
+        );
+        // Still not session, and nothing beyond messaging and storage.
+        let effects = runtime.from_part(&from, &call(3, "storage.session.get", json!([null])), &[]);
+        assert_eq!(effects.send[0].1["type"], "error");
+        let effects = runtime.from_part(&from, &call(4, "tabs.query", json!([{}])), &[]);
+        assert_eq!(effects.send[0].1["type"], "error");
+        // Another extension's content script does not reach this one's.
+        let other = Caller {
+            endpoint: Endpoint {
+                extension: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+                place: Place::ContentScript { tab: 3, frame: 0 },
+            },
+            ..from.clone()
+        };
+        let effects =
+            runtime.from_part(&other, &call(5, "storage.local.get", json!(["user"])), &[]);
+        assert!(effects
+            .send
+            .iter()
+            .all(|(_, out)| out.get("value") != Some(&json!({"user": "a"}))));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn runtime_without_storage(dir: &std::path::Path) -> Runtime {

@@ -744,10 +744,6 @@ impl Core {
             browser_args.push(' ');
             browser_args.push_str(&crate::webview::net_log::switch(&file));
         }
-        let gateway_port = match network {
-            NetworkMode::Gateway { port } => Some(port),
-            _ => None,
-        };
         let data_dir = self.profile_paths.webview_dir(name);
         tracing::info!(
             context = name,
@@ -758,7 +754,7 @@ impl Core {
             name,
             data_dir,
             browser_args,
-            gateway_port,
+            network,
             self.extensions_allowed,
         );
         context.webrtc_guarded = crate::webview::args::webrtc_is_guarded(&config);

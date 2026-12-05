@@ -185,6 +185,11 @@ pub trait Backend {
     }
     /// The engine's turn on the UI thread: it does what has become due.
     fn spin(&self) {}
+    /// The last private window is closed: what private browsing left in
+    /// the engine (cookies, storage, caches, logins) is to go, so that the
+    /// next private window starts from nothing. WebView2 does this itself
+    /// once its last InPrivate view is gone.
+    fn forget_private(&self) {}
     /// A window of the browser got an event: the input of an engine that
     /// draws into the window itself.
     fn window_event(&self, window: tao::window::WindowId, event: &tao::event::WindowEvent<'_>) {
@@ -228,6 +233,8 @@ pub struct NetContext {
     pub browser_args: String,
     /// Loopback port of the Velocity gateway serving this context, if any.
     pub gateway_port: Option<u16>,
+    /// How the context reaches the network, as its engine was told.
+    pub network: crate::webview::args::NetworkMode,
     /// Number of tab views that currently live in this context.
     live: Rc<Cell<usize>>,
     /// The engine of this context is started with extensions allowed.
@@ -256,9 +263,13 @@ impl NetContext {
         name: &str,
         data_dir: PathBuf,
         browser_args: String,
-        gateway_port: Option<u16>,
+        network: crate::webview::args::NetworkMode,
         extensions: bool,
     ) -> NetContext {
+        let gateway_port = match network {
+            crate::webview::args::NetworkMode::Gateway { port } => Some(port),
+            _ => None,
+        };
         let backend = backend();
         let wry = wry::WryContext::new();
         NetContext {
@@ -270,6 +281,7 @@ impl NetContext {
             data_dir,
             browser_args,
             gateway_port,
+            network,
             live: Rc::new(Cell::new(0)),
             backend,
             wry,

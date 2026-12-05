@@ -1469,6 +1469,8 @@ impl App {
                 downloads::forget_private(conn, false).map(|_| ())
             });
             self.core.queue(AppAction::DownloadsChanged);
+            // And what the engine kept of the private session.
+            crate::webview::host::backend().forget_private();
         }
         self.save_session(false);
     }
