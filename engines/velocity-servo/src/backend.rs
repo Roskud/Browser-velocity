@@ -39,6 +39,9 @@ use crate::input;
 use crate::surface::{Layer, Surface};
 use crate::views::{Kind, ServoContent, ServoPopup, ServoUi, ViewCore};
 
+/// The browser's own icons drawn as its CSS asks (`icons.js`).
+const ICONS_SCRIPT: &str = include_str!("icons.js");
+
 /// The version of Servo this program is built with.
 pub const SERVO_VERSION: &str = "0.8.0";
 
@@ -252,6 +255,7 @@ impl EngineState {
         let secret = bridge::new_secret();
         let user_content = Rc::new(UserContentManager::new(&servo));
         user_content.add_script(Rc::new(UserScript::new(bridge::script(&secret), None)));
+        user_content.add_script(Rc::new(UserScript::new(ICONS_SCRIPT.to_string(), None)));
         let core = Rc::new(ViewCore::new(
             kind,
             layer.clone(),
@@ -611,6 +615,8 @@ impl Backend for ServoBackend {
         }
         self.0.surfaces.borrow_mut().clear();
         let servo = self.0.servo.borrow_mut().take();
+        let stopping = std::time::Instant::now();
         drop(servo);
+        tracing::info!(ms = stopping.elapsed().as_millis() as u64, "Servo stopped");
     }
 }
