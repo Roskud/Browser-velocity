@@ -94,7 +94,21 @@ impl EngineState {
                 preferences.network_http_no_proxy = String::new();
             }
             *self.gateway_port.borrow_mut() = Some(context.gateway_port);
+            // What sites keep - cookies, storage, caches - lives in the
+            // profile's folder for the engine, as WebView2's does.
+            let config_dir = context.data_dir.join("servo");
+            if let Err(err) = std::fs::create_dir_all(&config_dir) {
+                tracing::warn!(%err, "the engine's folder of the profile cannot be made");
+            }
+            let opts = servo::Opts {
+                config_dir: Some(config_dir),
+                // A page that brings its engine down gets a page saying so,
+                // not the end of the browser.
+                hard_fail: false,
+                ..Default::default()
+            };
             let servo = ServoBuilder::default()
+                .opts(opts)
                 .preferences(preferences)
                 .event_loop_waker(Box::new(Waker(self.wake.borrow().clone())))
                 .build();
@@ -183,6 +197,7 @@ impl EngineState {
         bounds: Rect,
         visible: bool,
         first_url: Option<Url>,
+        private: bool,
         sink: ViewSink,
     ) -> Result<Rc<ViewCore>> {
         let surface = self.surface(parent)?;
@@ -203,6 +218,7 @@ impl EngineState {
         let mut builder = WebViewBuilder::new(&servo, picture)
             .delegate(core.clone())
             .user_content_manager(user_content)
+            .private(private)
             .hidpi_scale_factor(Scale::new(surface.scale.get() as f32));
         if let Some(url) = first_url {
             builder = builder.url(url);
@@ -333,6 +349,7 @@ impl EngineState {
                         window.map(|w| w.modifiers).unwrap_or_default(),
                     )
                 };
+                tracing::trace!(key = ?event.physical_key, ?modifiers, has_focus = focused.is_some(), "key");
                 let Some(layer) = focused else {
                     return;
                 };
@@ -440,6 +457,7 @@ impl Backend for ServoBackend {
             spec.bounds,
             spec.visible,
             Some(url),
+            false,
             sink,
         )?;
         let view = ServoUi(core);
@@ -465,6 +483,7 @@ impl Backend for ServoBackend {
             spec.bounds,
             false,
             Some(url),
+            false,
             sink,
         )?;
         Ok(Box::new(ServoPopup(core)))
@@ -496,6 +515,7 @@ impl Backend for ServoBackend {
             spec.bounds,
             spec.visible,
             first_url,
+            spec.private,
             sink,
         )?;
         let view = ServoContent(core);

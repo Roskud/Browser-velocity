@@ -53,6 +53,11 @@ webview2-com = { path = "../../vendor/webview2-com" }
 servo-net = { path = "../patches/servo-net" }
 servo-storage = { path = "../patches/servo-storage" }
 sea-query-rusqlite = { path = "../patches/sea-query-rusqlite" }
+# Private windows: a WebView made private, and private storage kept out of
+# the profile (engines/patches/servo/VELOCITY-CHANGES.md).
+servo = { path = "../patches/servo" }
+servo-constellation = { path = "../patches/servo-constellation" }
+servo-embedder-traits = { path = "../patches/servo-embedder-traits" }
 
 [profile.release]
 debug = false

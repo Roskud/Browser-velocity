@@ -50,12 +50,13 @@ pub fn new_storage_threads(
     config_dir: Option<PathBuf>,
     temporary_storage: bool,
 ) -> (StorageThreads, StorageThreads) {
-    let private_storage_threads = new_storage_thread_group(
-        mem_profiler_chan.clone(),
-        config_dir.clone(),
-        temporary_storage,
-        "private",
-    );
+    // Velocity: private browsing keeps nothing in the profile. Its storage
+    // is in memory (web storage) or in a temporary folder removed when the
+    // engine stops (client storage, IndexedDB, Cache API) - never in the
+    // folder of the public storage below.
+    let _ = temporary_storage;
+    let private_storage_threads =
+        new_storage_thread_group(mem_profiler_chan.clone(), None, true, "private");
     let public_storage_threads =
         new_storage_thread_group(mem_profiler_chan, config_dir, temporary_storage, "public");
 
