@@ -85,14 +85,26 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+/// A number as `JSON.stringify` writes it: a whole number without a
+/// fraction (`1`, not `1.0`), and `null` for what JSON has no number for.
+fn number(value: f64) -> serde_json::Value {
+    // Whole numbers JSON readers take as integers exactly (2^53).
+    const EXACT: f64 = 9_007_199_254_740_992.0;
+    if value.fract() == 0.0 && value.abs() <= EXACT {
+        // -0 is written as 0, as `JSON.stringify` does.
+        return serde_json::Value::from(value as i64);
+    }
+    serde_json::Number::from_f64(value)
+        .map(serde_json::Value::Number)
+        .unwrap_or(serde_json::Value::Null)
+}
+
 /// A script's result as JSON, as WebView2 hands it over.
 pub fn to_json(value: &JSValue) -> serde_json::Value {
     match value {
         JSValue::Undefined | JSValue::Null => serde_json::Value::Null,
         JSValue::Boolean(value) => serde_json::Value::Bool(*value),
-        JSValue::Number(value) => serde_json::Number::from_f64(*value)
-            .map(serde_json::Value::Number)
-            .unwrap_or(serde_json::Value::Null),
+        JSValue::Number(value) => number(*value),
         JSValue::String(value) => serde_json::Value::String(value.clone()),
         // Nodes and windows have no JSON of their own: `{}`, as
         // `JSON.stringify` gives for them.
@@ -160,5 +172,16 @@ mod tests {
         ]);
         assert_eq!(to_json(&value).to_string(), r#"[1.5,"a",null,true]"#);
         assert_eq!(to_json(&JSValue::Number(f64::NAN)).to_string(), "null");
+        assert_eq!(to_json(&JSValue::Number(f64::INFINITY)).to_string(), "null");
+    }
+
+    #[test]
+    fn whole_numbers_are_written_as_json_stringify_writes_them() {
+        let number = |value: f64| to_json(&JSValue::Number(value)).to_string();
+        assert_eq!(number(3.0), "3");
+        assert_eq!(number(-0.0), "0");
+        assert_eq!(number(-12.0), "-12");
+        assert_eq!(number(0.25), "0.25");
+        assert_eq!(to_json(&JSValue::Number(2.0)).as_u64(), Some(2));
     }
 }
