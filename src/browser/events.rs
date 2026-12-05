@@ -741,7 +741,7 @@ impl BrowserWindow {
                     .get(id)
                     .map(|tab| navigation::host_of(&tab.url))
                     .unwrap_or_default();
-                self.show_site_notification(&site, &title, &body);
+                let _ = self.show_site_notification(core, Some(id), &site, &title, &body);
             }
             ViewEvent::Autofill {
                 source_url,
@@ -758,16 +758,62 @@ impl BrowserWindow {
 
     /// Shows a site's notification in the window's notice, with the site's
     /// name first: the page cannot pass it off as the browser's own.
-    pub(crate) fn show_site_notification(&self, site: &str, title: &str, body: &str) {
+    /// Shows a site's (or an extension's) notification; the tag of the
+    /// toast when Windows took it, `None` when the window shows it.
+    pub(crate) fn show_site_notification(
+        &self,
+        core: &Core,
+        tab: Option<TabId>,
+        site: &str,
+        title: &str,
+        body: &str,
+    ) -> Option<String> {
         let (title, body) = site_notification_text(title, body);
         if title.is_empty() && body.is_empty() {
-            return;
+            return None;
         }
+        // Windows shows it, as it does the build on WebView2's; a click on
+        // it brings the window back, and the tab (`tab`) if a page sent it. Where Windows refuses, the browser's
+        // window shows it.
+        #[cfg(windows)]
+        {
+            use crate::app::shell::site_toast;
+            let window = self.id();
+            let events = std::sync::Mutex::new(core.events.clone());
+            let clicked = Box::new(move || {
+                let Ok(events) = events.lock() else {
+                    return;
+                };
+                let _ =
+                    events.send_event(crate::app::shell::UserEvent::Task(Box::new(move |app| {
+                        if let Some(win) = app.windows.get_mut(&window) {
+                            if let Some(tab) = tab {
+                                win.activate_tab(&mut app.core, tab);
+                            }
+                            win.window.set_minimized(false);
+                            win.window.set_focus();
+                        }
+                    })));
+            });
+            let (toast_title, toast_body) = if title.is_empty() {
+                (body.as_str(), "")
+            } else {
+                (title.as_str(), body.as_str())
+            };
+            let tag = site_toast::new_tag();
+            match site_toast::show(&tag, site, toast_title, toast_body, clicked) {
+                Ok(()) => return Some(tag),
+                Err(err) => tracing::warn!("a site's notification is shown in the window: {err}"),
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = (core, tab);
         self.toast(
             "info",
             "toast.site_notification",
             json!({ "site": site, "title": title, "body": body }),
         );
+        None
     }
 
     /// Tells the user how the browser's own printing of a page ended.

@@ -370,7 +370,7 @@ impl App {
                     .current_window_id()
                     .and_then(|id| self.windows.get(&id))
                 {
-                    win.show_site_notification(&name, title, message);
+                    let _ = win.show_site_notification(&self.core, None, &name, title, message);
                 }
                 Ok(None)
             }

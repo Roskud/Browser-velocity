@@ -8,6 +8,7 @@ pub(crate) mod jump_list;
 pub mod platform;
 mod selftest;
 pub mod services;
+pub(crate) mod site_toast;
 pub mod state;
 mod subscriptions;
 mod tray;
