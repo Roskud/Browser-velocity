@@ -79,6 +79,17 @@ impl App {
         for out in shared::take_for_browser() {
             self.do_for_extensions(out);
         }
+        for (extension, command) in shared::take_key_commands() {
+            let Some(id) = self.current_window_id() else {
+                continue;
+            };
+            let core = &mut self.core;
+            if let Some(win) = self.windows.get_mut(&id) {
+                if let Err(err) = win.run_extension_command(core, &extension, &command) {
+                    tracing::debug!(%extension, %command, ?err, "an extension's keyboard command did nothing");
+                }
+            }
+        }
         self.send_button_icons();
     }
 

@@ -808,11 +808,17 @@ impl EngineState {
                 if event.state == ElementState::Pressed {
                     if let Some(core) = self.core_of(&layer) {
                         if let Kind::Content { .. } = core.kind {
-                            if let Some(command) = input::stroke(event, modifiers)
-                                .and_then(velocity_browser::browser::shortcuts::resolve)
-                            {
-                                core.sink.send(ViewEvent::Command(command));
-                                return;
+                            if let Some(stroke) = input::stroke(event, modifiers) {
+                                if let Some(command) =
+                                    velocity_browser::browser::shortcuts::resolve(stroke)
+                                {
+                                    core.sink.send(ViewEvent::Command(command));
+                                    return;
+                                }
+                                // An extension's keyboard command.
+                                if shared::key_command(stroke) {
+                                    return;
+                                }
                             }
                         }
                     }
@@ -990,6 +996,9 @@ impl Backend for ServoBackend {
             sink,
             &[],
         )?;
+        // The extensions' plan waits for the context's first view, as with
+        // the other engines: at start-up, the toolbar's.
+        no_engine_extensions(Some(&self.0), context);
         let view = ServoUi(core);
         view.set_appearance(spec.appearance);
         Ok(Box::new(view))
@@ -1060,6 +1069,11 @@ impl Backend for ServoBackend {
         )?;
         core.deny_notifications
             .set(spec.settings.block_notification_requests);
+        // A private view's profile runs no extensions: the plan is for the
+        // context's ordinary one.
+        if !spec.private {
+            no_engine_extensions(Some(&self.0), context);
+        }
         let view = ServoContent(core);
         view.set_appearance(spec.settings.appearance);
         Ok(Box::new(view))

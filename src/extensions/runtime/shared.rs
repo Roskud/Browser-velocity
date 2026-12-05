@@ -26,6 +26,7 @@ thread_local! {
     static FOR_BROWSER: RefCell<Vec<ForBrowser>> = const { RefCell::new(Vec::new()) };
     static WAKE: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
     static UI_LANGUAGE: RefCell<String> = RefCell::new("en".into());
+    static COMMANDS: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// The host from now on (an engine that runs no extensions of its own).
@@ -57,6 +58,27 @@ pub fn for_browser(out: ForBrowser) {
         return;
     }
     FOR_BROWSER.with(|queue| queue.borrow_mut().push(out));
+    wake();
+}
+
+/// A key stroke the browser does not take for itself: if a running
+/// extension's keyboard command is bound to it, the command is left for the
+/// browser to run, and the stroke is taken (true).
+pub fn key_command(stroke: crate::browser::shortcuts::KeyStroke) -> bool {
+    let Some(Some(command)) = with(|host| host.command_for(stroke)) else {
+        return false;
+    };
+    COMMANDS.with(|queue| queue.borrow_mut().push(command));
+    wake();
+    true
+}
+
+/// The extensions' keyboard commands to run: (extension, command).
+pub fn take_key_commands() -> Vec<(String, String)> {
+    COMMANDS.with(|queue| std::mem::take(&mut *queue.borrow_mut()))
+}
+
+fn wake() {
     WAKE.with(|wake| {
         if let Ok(wake) = wake.try_borrow() {
             if let Some(wake) = wake.as_ref() {

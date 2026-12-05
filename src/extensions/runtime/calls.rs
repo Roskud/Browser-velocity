@@ -565,6 +565,29 @@ impl Runtime {
 
     /// The user clicked `extension`'s button in tab `tab`: it gets the tab
     /// with `activeTab`; with no popup, its background hears of it.
+    /// The user ran `extension`'s keyboard command `name` (not its action)
+    /// in tab `tab`: its background hears `commands.onCommand`, and the
+    /// extension may use the tab, as after a click on its button.
+    pub fn command_run(&mut self, extension: &str, name: &str, tab: &TabInfo) -> Effects {
+        let mut effects = Effects::default();
+        let Some(ext) = self.extensions.get_mut(extension) else {
+            return effects;
+        };
+        ext.access.grant_active_tab(tab.id);
+        let with_url = ext.access.may_see_url(&tab.url, Some(tab.id));
+        let background = Endpoint {
+            extension: extension.to_string(),
+            place: Place::Background,
+        };
+        if self.router.is_running(&background) {
+            effects.to(
+                &background,
+                json!({"type": "event", "name": "commands.onCommand", "args": [name, tab_json(tab, with_url)]}),
+            );
+        }
+        effects
+    }
+
     pub fn button_clicked(&mut self, extension: &str, tab: &TabInfo) -> (Click, Effects) {
         let mut effects = Effects::default();
         let Some(ext) = self.extensions.get_mut(extension) else {
@@ -822,6 +845,12 @@ impl Runtime {
                 let name = arg(0).as_str().unwrap_or("");
                 self.open_port(caller, other, name, tabs, effects)
             }
+            "commands.getAll" => ok(Value::Array(
+                super::commands::of(self.extensions[extension].manifest.document())
+                    .iter()
+                    .map(super::commands::Command::to_json)
+                    .collect(),
+            )),
             "runtime.openOptionsPage" => {
                 let ext = &self.extensions[extension];
                 match &ext.manifest.options_page {

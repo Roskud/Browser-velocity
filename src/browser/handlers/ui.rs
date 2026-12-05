@@ -147,10 +147,15 @@ pub fn handle(
                 Ok(v) => v,
                 Err(err) => return Some(Err(err)),
             };
-            if let Some(command) = KeyStroke::from_vk(key.vk, key.ctrl, key.shift, key.alt)
-                .and_then(shortcuts::resolve)
-            {
-                win.run_command(core, command);
+            if let Some(stroke) = KeyStroke::from_vk(key.vk, key.ctrl, key.shift, key.alt) {
+                match shortcuts::resolve(stroke) {
+                    Some(command) => win.run_command(core, command),
+                    // An extension's keyboard command, where the browser
+                    // runs them (Servo).
+                    None => {
+                        crate::extensions::runtime::shared::key_command(stroke);
+                    }
+                }
             }
             done()
         }

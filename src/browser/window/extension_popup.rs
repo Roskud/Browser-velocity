@@ -590,6 +590,35 @@ fn may_run_here(core: &Core, id: &str) -> bool {
 }
 
 impl BrowserWindow {
+    /// Runs extension `id`'s keyboard command `name` (the browser runs the
+    /// extensions itself: Servo). Its action opens its window as a click on
+    /// its button does, under the toolbar's right end, where the buttons
+    /// of extensions are; any other goes to the extension.
+    pub fn run_extension_command(
+        &mut self,
+        core: &mut Core,
+        id: &str,
+        name: &str,
+    ) -> Result<(), CmdError> {
+        if self.private || !may_run_here(core, id) {
+            return Err(unavailable());
+        }
+        if crate::extensions::runtime::commands::EXECUTE_ACTION.contains(&name) {
+            let (width, _) = logical_size(&self.window);
+            let anchor = Rect::new(
+                (width - 96.0).max(0.0),
+                crate::browser::layout::CHROME_BASE_HEIGHT - 40.0,
+                32.0,
+                32.0,
+            );
+            return self.open_extension_popup(core, id, anchor);
+        }
+        let tab = self.strip.active_id().ok_or_else(unavailable)?;
+        crate::extensions::runtime::shared::with(|host| host.run_command(id, name, tab))
+            .ok_or_else(unavailable)?;
+        Ok(())
+    }
+
     /// Opens the window of extension `id` under `anchor`, or closes it if it
     /// is open - the button works both ways.
     pub fn open_extension_popup(

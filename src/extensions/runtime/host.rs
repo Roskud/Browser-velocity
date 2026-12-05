@@ -420,6 +420,36 @@ impl Host {
         click
     }
 
+    /// The keyboard command of a running extension bound to `stroke`, if
+    /// any: (extension, command).
+    pub fn command_for(
+        &self,
+        stroke: crate::browser::shortcuts::KeyStroke,
+    ) -> Option<(String, String)> {
+        self.loaded.keys().find_map(|id| {
+            let ext = self.runtime.extensions.get(id)?;
+            super::commands::of(ext.manifest.document())
+                .into_iter()
+                .find(|command| command.stroke == Some(stroke))
+                .map(|command| (id.clone(), command.name))
+        })
+    }
+
+    /// Runs `extension`'s keyboard command `name` in tab `tab`: its action
+    /// is a click on its button (what the browser is to open), any other
+    /// goes to its background.
+    pub fn run_command(&mut self, extension: &str, name: &str, tab: u64) -> Click {
+        if super::commands::EXECUTE_ACTION.contains(&name) {
+            return self.button_clicked(extension, tab);
+        }
+        let Some(info) = self.tabs.get(&tab).cloned() else {
+            return Click::Nothing;
+        };
+        let effects = self.runtime.command_run(extension, name, &info);
+        self.send(effects);
+        Click::Nothing
+    }
+
     /// The browser did `pending` (not a permission request). `Ok(Some(id))`:
     /// the tab it made or changed, which the extension gets as `tabs.Tab`
     /// (with its address if it may see it); for a window request, the

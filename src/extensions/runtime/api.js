@@ -126,6 +126,7 @@
     "tabs.onCreated": event(),
     "action.onClicked": event(),
     "alarms.onAlarm": event(),
+    "commands.onCommand": event(),
     "windows.onCreated": event(),
     "windows.onRemoved": event(),
     "windows.onFocusChanged": event(),
@@ -498,8 +499,23 @@
     }
   }
 
+  // Its keyboard commands; descriptions in the browser's language.
+  const commands = {
+    getAll(callback) {
+      const named = call("commands.getAll", []).then((list) =>
+        (list || []).map((command) => {
+          const key = /^__MSG_(\w+)__$/.exec(command.description || "");
+          return key ? { ...command, description: i18n.getMessage(key[1]) } : command;
+        })
+      );
+      return answer(named, callback);
+    },
+    onCommand: events["commands.onCommand"],
+  };
+
   const chrome = Object.freeze({
     runtime,
+    commands,
     storage,
     tabs,
     i18n,

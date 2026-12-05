@@ -13,6 +13,7 @@ pub mod action;
 pub mod alarms;
 pub mod button_image;
 pub mod calls;
+pub mod commands;
 pub mod content_scripts;
 pub mod dnr;
 pub mod host;
