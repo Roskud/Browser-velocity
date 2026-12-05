@@ -6,6 +6,7 @@
 
 mod backend;
 mod bridge;
+mod filter;
 mod input;
 mod neterror;
 mod protocols;

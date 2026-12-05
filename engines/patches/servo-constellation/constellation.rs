@@ -1325,6 +1325,12 @@ where
                         return warn!("{}: LoadUrl for unknown browsing context", webview_id);
                     },
                 };
+                // Velocity: a load the embedder asks for - the user's - takes
+                // the place of a navigation of the WebView still on its way,
+                // as in other browsers. `load_url` drops a load while one is
+                // pending, so an address typed while a page was still loading
+                // was lost.
+                self.velocity_abort_pending_loads(webview_id, ctx_id);
                 // Since this is a top-level load, initiated by the embedder, go straight to load_url,
                 // bypassing schedule_navigation.
                 self.load_url(
@@ -4352,6 +4358,34 @@ where
 
                 Some(new_pipeline_id)
             },
+        }
+    }
+
+    /// Velocity: aborts the navigations of a browsing context that are
+    /// still pending, as `handle_abort_load_url_msg` does for each.
+    fn velocity_abort_pending_loads(
+        &mut self,
+        webview_id: WebViewId,
+        browsing_context_id: BrowsingContextId,
+    ) {
+        let pending: Vec<PipelineId> = self
+            .webviews
+            .get(&webview_id)
+            .map(|webview| {
+                webview
+                    .pending_changes
+                    .iter()
+                    .filter(|change| {
+                        change.browsing_context_id == browsing_context_id &&
+                            change.new_browsing_context_info.is_none()
+                    })
+                    .map(|change| change.new_pipeline_id)
+                    .collect()
+            })
+            .unwrap_or_default();
+        for pipeline_id in pending {
+            debug!("{}: Aborted for a load of the embedder", pipeline_id);
+            self.handle_abort_load_url_msg(webview_id, pipeline_id);
         }
     }
 

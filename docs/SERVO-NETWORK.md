@@ -56,7 +56,7 @@ Servo без экрана, с подставным прокси; рядом — 
 В WebView2 у вкладки, привязанной к прокси, свой `NetContext` со своим портом
 шлюза. У Servo одна сеть на программу, поэтому такая вкладка шла бы туда же,
 куда вкладки по умолчанию, — при «Direct» напрямую. Сделано в патче servo-net
-(`VELOCITY-CHANGES.md`, п. 6): `net::velocity_routes::set_route(webview,
+(`VELOCITY-CHANGES.md`, п. 7): `net::velocity_routes::set_route(webview,
 proxy)` / `clear_route(webview)`. У каждого маршрута свои соединения; через
 прокси идут все соединения вкладки (HTTP, WebSocket, запросы её Worker'ов); как
 только задан хоть один маршрут, запрос без маршрута отклоняется.
