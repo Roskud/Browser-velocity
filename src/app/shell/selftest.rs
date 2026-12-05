@@ -501,6 +501,12 @@ fn serve(
             "",
             hostile_page(internal_url).into_bytes(),
         ),
+        "/host-page" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            "",
+            b"<!doctype html><html><head><meta charset=\"utf-8\"><title>Host page</title></head><body><p>A page an extension's content script is for.</p></body></html>".to_vec(),
+        ),
         "/switch-page" => (
             "200 OK",
             "text/html; charset=utf-8",
@@ -591,6 +597,7 @@ pub struct SelfTest {
     webauthn: Option<WebAuthnCheck>,
     /// Progress of `step_site_switch`.
     site_switch: Option<SwitchCheck>,
+    extension_host: Option<SwitchCheck>,
     /// Where the engine writes its record of its network activity for the
     /// network contexts created during the test (see `webview::net_log`).
     net_log_dir: PathBuf,
@@ -1164,6 +1171,11 @@ impl SelfTest {
                     run: step_site_switch,
                 },
                 Step {
+                    name: "extension_runs_on_the_browsers_runtime",
+                    timeout: second(60),
+                    run: step_extension_host,
+                },
+                Step {
                     name: "private_window_leaves_no_history",
                     timeout: second(40),
                     run: step_private,
@@ -1209,6 +1221,7 @@ impl SelfTest {
             tab_move: None,
             webauthn: None,
             site_switch: None,
+            extension_host: None,
             net_log_dir,
             names: None,
             webrtc: None,
@@ -3455,6 +3468,295 @@ const SWITCH_POPUP_SCRIPT: &str = r#"(async () => {
   document.documentElement.setAttribute("data-switch-popup", JSON.stringify(out));
 })();
 "#;
+const HOST_MANIFEST: &str = r#"{
+  "manifest_version": 3,
+  "name": "Velocity self-test runtime",
+  "version": "1.0",
+  "permissions": ["storage", "tabs"],
+  "host_permissions": ["<all_urls>"],
+  "content_scripts": [{ "matches": ["<all_urls>"], "js": ["content.js"] }],
+  "background": { "service_worker": "background.js" },
+  "action": { "default_popup": "popup.html" }
+}"#;
+const HOST_BACKGROUND: &str = r#"chrome.runtime.onMessage.addListener((message, sender, respond) => {
+  if (!message || message.hello === undefined) return;
+  chrome.storage.local
+    .set({ hello: message.hello })
+    .then(() => chrome.storage.local.get("hello"))
+    .then((got) => respond({ stored: got.hello, tab: sender.tab ? sender.tab.id : null }));
+  return true;
+});
+"#;
+const HOST_CONTENT: &str = r#"if (location.pathname.startsWith("/host-page")) {
+  const set = (name, value) => document.documentElement.setAttribute("data-host-" + name, String(value));
+  set("ready", 1);
+  chrome.runtime.sendMessage({ hello: 7 }).then(
+    (answer) => set("answer", JSON.stringify(answer)),
+    (error) => set("error", (error && error.message) || error)
+  );
+}
+"#;
+const HOST_POPUP: &str = r#"<!doctype html><html><head><meta charset="utf-8"><script src="popup.js"></script></head><body>popup</body></html>"#;
+const HOST_POPUP_SCRIPT: &str = r#"chrome.tabs.query({ active: true, currentWindow: true }).then(
+  (tabs) => document.documentElement.setAttribute("data-host-popup", JSON.stringify(tabs.map((tab) => tab.url || ""))),
+  (error) => document.documentElement.setAttribute("data-host-error", String((error && error.message) || error))
+);
+"#;
+/// Where a probe's answer goes.
+type Answered = Box<dyn Fn(String) + Send>;
+const HOST_PROBE: &str = "JSON.stringify(Object.fromEntries([...document.documentElement.attributes].filter((a) => a.name.startsWith('data-host-')).map((a) => [a.name.slice(10), a.value])))";
+
+/// An extension runs on the browser's own runtime (an engine with no
+/// extensions of its own: Servo): its background starts, its content script
+/// is put into a site's page and its message reaches the background, which
+/// keeps it in `chrome.storage` and answers with the tab it came from; its
+/// window (popup) asks for the active tab and is given the site's. Then it
+/// is turned off.
+fn step_extension_host(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    use crate::extensions::{
+        package::Package,
+        store,
+        zip::testkit::{archive, File},
+    };
+    if !crate::extensions::runtime::shared::installed() {
+        return Poll::Skip(
+            "the engine runs extensions of its own (or none): no runtime of the browser's".into(),
+        );
+    }
+    let Some(tab) = test.first_tab else {
+        return Poll::Fail("no tab".into());
+    };
+    let root = store::root_of(app.core.profile_paths.dir());
+    type Slot = Arc<std::sync::Mutex<Option<Result<crate::extensions::EngineReport, String>>>>;
+    fn sync(app: &mut App, slot: Slot) {
+        app.sync_extensions(Box::new(move |_, report| {
+            if let Ok(mut slot) = slot.lock() {
+                *slot = Some(Ok(report.clone()));
+            }
+        }));
+    }
+    if first {
+        let package = archive(&[
+            File::new("manifest.json", HOST_MANIFEST.as_bytes()),
+            File::new("content.js", HOST_CONTENT.as_bytes()),
+            File::new("background.js", HOST_BACKGROUND.as_bytes()),
+            File::new("popup.html", HOST_POPUP.as_bytes()),
+            File::new("popup.js", HOST_POPUP_SCRIPT.as_bytes()),
+        ]);
+        let package = match Package::from_bytes(&package, &["en"]) {
+            Ok(package) => package,
+            Err(err) => return Poll::Fail(format!("the package of the test is not one: {err}")),
+        };
+        let check = SwitchCheck {
+            id: package.id.clone(),
+            ..Default::default()
+        };
+        let slot = check.report.clone();
+        test.extension_host = Some(check);
+        app.core.db_then(
+            move |conn| Ok(store::install(conn, &root, &package, "").map_err(|err| err.to_string())),
+            move |app, installed| match installed {
+                Ok(Ok(_)) => sync(app, slot),
+                other => {
+                    let err = match other {
+                        Ok(Err(err)) => err,
+                        Err(err) => err.to_string(),
+                        Ok(Ok(_)) => String::new(),
+                    };
+                    if let Ok(mut slot) = slot.lock() {
+                        *slot = Some(Err(format!("it could not be installed: {err}")));
+                    }
+                }
+            },
+        );
+        return Poll::Pending;
+    }
+    let page = test.server.url("/host-page");
+    let Some(check) = test.extension_host.as_mut() else {
+        return Poll::Fail("the step was not started".into());
+    };
+    let id = check.id.clone();
+    let report = check.report.lock().ok().and_then(|mut slot| slot.take());
+    let answer = check.answer.lock().ok().and_then(|mut slot| slot.take());
+    let seen = answer
+        .as_deref()
+        .and_then(|answer| serde_json::from_str::<Value>(answer).ok())
+        .and_then(|answer| answer.as_str().map(str::to_string))
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+    let ask = |check: &mut SwitchCheck, eval: Option<&dyn Fn(Answered)>| {
+        if check
+            .asked
+            .is_some_and(|asked| asked.elapsed() < Duration::from_millis(300))
+        {
+            return;
+        }
+        if let Some(eval) = eval {
+            let slot = check.answer.clone();
+            eval(Box::new(move |answer| {
+                if let Ok(mut slot) = slot.lock() {
+                    *slot = Some(answer);
+                }
+            }));
+            check.asked = Some(Instant::now());
+        }
+    };
+    let waited = |check: &SwitchCheck, ms: u64| {
+        check
+            .since
+            .is_some_and(|since| since.elapsed() >= Duration::from_millis(ms))
+    };
+    test.progress = Some(format!("phase {}; seen {seen:?}", check.phase));
+    match check.phase {
+        0 => {
+            let Some(report) = report else {
+                return Poll::Pending;
+            };
+            let report = match report {
+                Ok(report) => report,
+                Err(err) => return Poll::Fail(err),
+            };
+            if !report
+                .present
+                .iter()
+                .any(|(present, running)| *present == id && *running)
+            {
+                return Poll::Fail(format!(
+                    "the runtime does not run the extension: {:?}, refused {:?}",
+                    report.present, report.refused
+                ));
+            }
+            let core = &mut app.core;
+            if let Some(win) = app
+                .windows
+                .values_mut()
+                .find(|win| win.strip.get(tab).is_some())
+            {
+                win.navigate_display(core, tab, &page, true, false);
+            }
+            check.phase = 1;
+            check.since = Some(Instant::now());
+            Poll::Pending
+        }
+        // The content script's message went to the background and back.
+        1 => {
+            match seen {
+                Some(seen) if seen.get("answer").is_some() => {
+                    let answer: Value = seen["answer"]
+                        .as_str()
+                        .and_then(|text| serde_json::from_str(text).ok())
+                        .unwrap_or_default();
+                    if answer["stored"] != 7 || answer["tab"] != tab {
+                        return Poll::Fail(format!("the background answered {answer} (tab {tab})"));
+                    }
+                    check
+                        .notes
+                        .push(format!("the background kept and answered {answer}"));
+                    let core = &mut app.core;
+                    let Some(win) = app
+                        .windows
+                        .values_mut()
+                        .find(|win| win.strip.get(tab).is_some())
+                    else {
+                        return Poll::Fail("no window".into());
+                    };
+                    let anchor = crate::browser::layout::Rect::new(0.0, 0.0, 32.0, 32.0);
+                    if let Err(err) = win.open_extension_popup(core, &id, anchor) {
+                        return Poll::Fail(format!(
+                            "the extension's window could not be opened: {err:?}"
+                        ));
+                    }
+                    check.phase = 2;
+                    check.since = Some(Instant::now());
+                    check.asked = None;
+                }
+                Some(seen) if seen.get("error").is_some() => {
+                    return Poll::Fail(format!("the content script's message failed: {seen}"));
+                }
+                Some(seen) if waited(check, 20_000) => {
+                    return Poll::Fail(format!("the content script did not hear back: {seen}"));
+                }
+                _ => {
+                    let view = app.windows.values().find_map(|win| win.view(tab));
+                    let eval = view.map(|view| {
+                        move |done: Box<dyn Fn(String) + Send>| {
+                            view.eval_with_result(HOST_PROBE, done)
+                        }
+                    });
+                    ask(check, eval.as_ref().map(|eval| eval as &dyn Fn(_)));
+                }
+            }
+            Poll::Pending
+        }
+        // The window asked for the active tab.
+        2 => {
+            let popup = seen
+                .as_ref()
+                .and_then(|seen| seen["popup"].as_str().map(str::to_string));
+            match popup {
+                Some(popup) => {
+                    if !popup.contains("/host-page") {
+                        return Poll::Fail(format!("the window was given the tabs {popup}"));
+                    }
+                    check
+                        .notes
+                        .push(format!("its window found the active tab {popup}"));
+                    let core = &mut app.core;
+                    if let Some(win) = app
+                        .windows
+                        .values_mut()
+                        .find(|win| win.strip.get(tab).is_some())
+                    {
+                        win.close_extension_popup("self-test", false);
+                        let _ = core;
+                    }
+                    let id = id.clone();
+                    let slot = check.report.clone();
+                    app.core.db_then(
+                        move |conn| {
+                            Ok(store::set_enabled(conn, &id, false).map_err(|err| err.to_string()))
+                        },
+                        move |app, _| sync(app, slot),
+                    );
+                    check.phase = 3;
+                }
+                None if waited(check, 20_000) => {
+                    return Poll::Fail(format!("the extension's window did not answer: {seen:?}"));
+                }
+                None => {
+                    let win = app
+                        .windows
+                        .values()
+                        .find(|win| win.strip.get(tab).is_some());
+                    let view = win.and_then(|win| win.extension_popup_view());
+                    let eval = view.map(|view| {
+                        move |done: Box<dyn Fn(String) + Send>| {
+                            view.eval_with_result(HOST_PROBE, done);
+                        }
+                    });
+                    ask(check, eval.as_ref().map(|eval| eval as &dyn Fn(_)));
+                }
+            }
+            Poll::Pending
+        }
+        // Turned off: it runs no more.
+        _ => {
+            let Some(report) = report else {
+                return Poll::Pending;
+            };
+            let running = report
+                .ok()
+                .is_some_and(|report| report.present.iter().any(|(present, _)| *present == id));
+            if running {
+                return Poll::Fail("the extension still runs once turned off".into());
+            }
+            Poll::Pass(format!(
+                "its background started; {}; turned off, it runs no more",
+                check.notes.join("; ")
+            ))
+        }
+    }
+}
+
 /// What the host asks the page: what the extension's parts left on it.
 const SWITCH_PROBE: &str = "JSON.stringify(Object.fromEntries([...document.documentElement.attributes].filter((a) => a.name.startsWith('data-switch-')).map((a) => [a.name.slice(12), a.value])))";
 

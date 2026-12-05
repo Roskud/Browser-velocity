@@ -1,0 +1,345 @@
+//! The browser's side of the extensions' runtime, where the browser runs
+//! them itself (Servo): the host (`extensions::runtime::shared`) is told
+//! what the browser's tabs and windows are, its alarms are kept, and what it
+//! leaves for the browser - a tab to open, change, reload or close, an
+//! extension's options to show, a permission to ask the user for - is done
+//! here, and answered.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use serde_json::json;
+use tao::window::WindowId;
+
+use super::App;
+use crate::browser::infobars::InfobarAction;
+use crate::extensions::runtime::calls::{Pending, Request};
+use crate::extensions::runtime::host::ForBrowser;
+use crate::extensions::runtime::shared;
+use crate::extensions::runtime::tabs::TabInfo;
+use crate::extensions::runtime::windows_api::WindowInfo;
+use crate::extensions::windows::Kind;
+
+/// How often the host is given the time, at most, for its alarms.
+const TICK_EVERY: Duration = Duration::from_secs(1);
+
+/// What the browser keeps of the host's world between turns.
+#[derive(Default)]
+pub struct ExtensionHost {
+    /// The number each window has for extensions.
+    window_numbers: HashMap<WindowId, u64>,
+    next_window_number: u64,
+    told_tabs: Vec<TabInfo>,
+    told_windows: Vec<WindowInfo>,
+    told_focus: Option<Option<u64>>,
+    next_tick: Option<Instant>,
+}
+
+thread_local! {
+    /// Permission requests waiting for the user, by the notice's number.
+    static ASKED: RefCell<HashMap<u64, Pending>> = RefCell::new(HashMap::new());
+}
+
+/// The milliseconds since the Unix epoch, as alarms count them.
+fn now_ms() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|since| since.as_secs_f64() * 1000.0)
+        .unwrap_or(0.0)
+}
+
+impl App {
+    /// The extensions' turn: the host learns what changed, and what it left
+    /// for the browser is done.
+    pub(super) fn extensions_turn(&mut self) {
+        if !shared::installed() {
+            return;
+        }
+        if shared::ui_language() != self.core.language {
+            shared::set_ui_language(&self.core.language);
+        }
+        self.tell_extensions_the_browser();
+        let now = Instant::now();
+        if self.extension_host.next_tick.is_none_or(|at| now >= at) {
+            self.extension_host.next_tick = Some(now + TICK_EVERY);
+            shared::with(|host| host.tick(now_ms()));
+        }
+        for out in shared::take_for_browser() {
+            self.do_for_extensions(out);
+        }
+    }
+
+    /// The number of window `id` for extensions.
+    fn extension_window_number(&mut self, id: WindowId) -> u64 {
+        let host = &mut self.extension_host;
+        *host.window_numbers.entry(id).or_insert_with(|| {
+            host.next_window_number += 1;
+            host.next_window_number
+        })
+    }
+
+    /// Tells the host the browser's windows, tabs and focus, when they
+    /// changed.
+    fn tell_extensions_the_browser(&mut self) {
+        let ids: Vec<WindowId> = self.windows.keys().copied().collect();
+        let mut windows = Vec::new();
+        let mut tabs = Vec::new();
+        for id in ids {
+            let number = self.extension_window_number(id);
+            let Some(win) = self.windows.get(&id) else {
+                continue;
+            };
+            let (width, height) = win.logical_size();
+            let placement = win.placement();
+            windows.push(WindowInfo {
+                id: number,
+                kind: Kind::Normal,
+                left: placement.as_ref().map_or(0, |p| i64::from(p.x)),
+                top: placement.as_ref().map_or(0, |p| i64::from(p.y)),
+                width: width as i64,
+                height: height as i64,
+                state: if win.is_minimized() {
+                    "minimized"
+                } else if placement.as_ref().is_some_and(|p| p.maximized) {
+                    "maximized"
+                } else {
+                    "normal"
+                },
+                private: win.private,
+            });
+            let active = win.strip.active_id();
+            for (index, tab) in win.strip.tabs().iter().enumerate() {
+                tabs.push(TabInfo {
+                    id: tab.id,
+                    window_id: number,
+                    index,
+                    url: tab.url.clone(),
+                    title: tab.title.clone(),
+                    favicon_url: tab.favicon.clone(),
+                    active: active == Some(tab.id),
+                    pinned: tab.pinned,
+                    audible: tab.audible,
+                    muted: tab.muted,
+                    loading: tab.loading,
+                    discarded: tab.state != crate::tabs::TabState::Live,
+                    private: win.private,
+                    opener: None,
+                    width: width as u32,
+                    height: height as u32,
+                });
+            }
+        }
+        self.extension_host
+            .window_numbers
+            .retain(|id, _| self.windows.contains_key(id));
+        let focus = self
+            .current_window_id()
+            .and_then(|id| self.extension_host.window_numbers.get(&id).copied());
+        let host = &mut self.extension_host;
+        if host.told_windows != windows {
+            host.told_windows = windows.clone();
+            shared::with(|h| h.set_windows(windows));
+        }
+        if host.told_tabs != tabs {
+            host.told_tabs = tabs.clone();
+            shared::with(|h| h.set_tabs(tabs));
+        }
+        if host.told_focus != Some(focus) {
+            host.told_focus = Some(focus);
+            shared::with(|h| h.window_focused(focus));
+        }
+    }
+
+    /// The window an extension's request is for: its number, or the one the
+    /// user is in.
+    fn window_for_extension(&self, number: Option<u64>) -> Option<WindowId> {
+        number
+            .and_then(|number| {
+                self.extension_host
+                    .window_numbers
+                    .iter()
+                    .find(|(_, n)| **n == number)
+                    .map(|(id, _)| *id)
+            })
+            .filter(|id| self.windows.contains_key(id))
+            .or_else(|| self.current_window_id())
+    }
+
+    /// The window that has tab `tab`.
+    fn window_of_tab(&self, tab: u64) -> Option<WindowId> {
+        self.windows
+            .iter()
+            .find(|(_, win)| win.strip.get(tab).is_some())
+            .map(|(id, _)| *id)
+    }
+
+    /// Does what the host left for the browser, and answers it.
+    fn do_for_extensions(&mut self, out: ForBrowser) {
+        if !out.buttons_changed.is_empty() {
+            for win in self.windows.values_mut() {
+                win.mark_dirty();
+            }
+        }
+        for pending in out.requests {
+            let result = self.do_extension_request(&pending);
+            if let Some(result) = result {
+                // What was done shows in the tabs first.
+                self.tell_extensions_the_browser();
+                shared::with(|host| host.done(&pending, result));
+            }
+        }
+    }
+
+    /// One request: its answer, or None when it is answered later (a
+    /// permission the user is asked for).
+    fn do_extension_request(&mut self, pending: &Pending) -> Option<Result<Option<u64>, String>> {
+        let result = match &pending.request {
+            Request::CreateTab(create) => {
+                let Some(id) = self.window_for_extension(create.window_id) else {
+                    return Some(Err("No window to open the tab in.".into()));
+                };
+                let core = &mut self.core;
+                let Some(win) = self.windows.get_mut(&id) else {
+                    return Some(Err("No window to open the tab in.".into()));
+                };
+                let url = create
+                    .url
+                    .clone()
+                    .unwrap_or_else(|| "velocity://newtab".into());
+                let at = create
+                    .index
+                    .map(crate::tabs::InsertAt::Index)
+                    .unwrap_or(crate::tabs::InsertAt::End);
+                let tab = win.open_tab(
+                    core,
+                    &url,
+                    at,
+                    create.active,
+                    create.opener,
+                    crate::tabs::DEFAULT_CONTEXT,
+                );
+                Ok(Some(tab))
+            }
+            Request::UpdateTab(tab, update) => {
+                let Some(id) = self.window_of_tab(*tab) else {
+                    return Some(Err(format!("No tab with id: {tab}.")));
+                };
+                let core = &mut self.core;
+                let Some(win) = self.windows.get_mut(&id) else {
+                    return Some(Err(format!("No tab with id: {tab}.")));
+                };
+                if let Some(url) = &update.url {
+                    win.navigate_display(core, *tab, url, false, false);
+                }
+                if update.active == Some(true) {
+                    win.activate_tab(core, *tab);
+                }
+                if let Some(muted) = update.muted {
+                    win.set_tab_muted(*tab, muted);
+                }
+                Ok(Some(*tab))
+            }
+            Request::RemoveTabs(tabs) => {
+                for tab in tabs {
+                    if let Some(id) = self.window_of_tab(*tab) {
+                        if let Some(win) = self.windows.get_mut(&id) {
+                            win.close_tab(&mut self.core, *tab);
+                        }
+                    }
+                }
+                Ok(None)
+            }
+            Request::ReloadTab { tab, bypass_cache } => {
+                let Some(id) = self.window_of_tab(*tab) else {
+                    return Some(Err(format!("No tab with id: {tab}.")));
+                };
+                let Some(win) = self.windows.get_mut(&id) else {
+                    return Some(Err(format!("No tab with id: {tab}.")));
+                };
+                win.reload_tab(&mut self.core, *tab, *bypass_cache);
+                Ok(None)
+            }
+            Request::OpenOptionsPage(path) => {
+                let url = format!(
+                    "chrome-extension://{}/{}",
+                    pending.to.extension,
+                    path.trim_start_matches('/')
+                );
+                let Some(id) = self.current_window_id() else {
+                    return Some(Err("No window to open the options in.".into()));
+                };
+                let Some(win) = self.windows.get_mut(&id) else {
+                    return Some(Err("No window to open the options in.".into()));
+                };
+                win.open_tab(
+                    &mut self.core,
+                    &url,
+                    crate::tabs::InsertAt::End,
+                    true,
+                    None,
+                    crate::tabs::DEFAULT_CONTEXT,
+                );
+                Ok(None)
+            }
+            Request::AskPermissions(wanted) => {
+                let name = shared::with(|host| {
+                    host.runtime()
+                        .extensions
+                        .get(&pending.to.extension)
+                        .map(|ext| ext.manifest.name.clone())
+                })
+                .flatten()
+                .unwrap_or_else(|| pending.to.extension.clone());
+                let what: Vec<String> = wanted
+                    .apis
+                    .iter()
+                    .chain(wanted.origins.iter())
+                    .cloned()
+                    .collect();
+                let Some(id) = self.current_window_id() else {
+                    return Some(Err("No window to ask in.".into()));
+                };
+                let Some(win) = self.windows.get_mut(&id) else {
+                    return Some(Err("No window to ask in.".into()));
+                };
+                let number = win.add_infobar(
+                    "info",
+                    &format!("ext-permission:{}", pending.id),
+                    "infobar.ext_permission",
+                    json!({ "name": name, "what": what.join(", ") }),
+                    vec![
+                        InfobarAction {
+                            id: "allow".into(),
+                            label_key: "infobar.ext_allow".into(),
+                            primary: true,
+                        },
+                        InfobarAction {
+                            id: "deny".into(),
+                            label_key: "infobar.ext_deny".into(),
+                            primary: false,
+                        },
+                    ],
+                );
+                ASKED.with(|asked| asked.borrow_mut().insert(number, pending.clone()));
+                return None;
+            }
+            // Windows of extensions' own are not opened on this engine yet.
+            Request::Window(_) => {
+                Err("Windows of extensions are not supported in Velocity on Servo yet.".into())
+            }
+        };
+        Some(result)
+    }
+}
+
+/// The user answered (or dismissed: not allowed) the permission notice
+/// `number`.
+pub fn permission_answer(number: u64, allowed: bool) {
+    let Some(pending) = ASKED.with(|asked| asked.borrow_mut().remove(&number)) else {
+        return;
+    };
+    if let Some(out) = shared::with(|host| host.permission_decision(&pending, allowed)) {
+        shared::for_browser(out);
+    }
+}

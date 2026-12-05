@@ -418,6 +418,12 @@ fn infobar_action(win: &mut BrowserWindow, core: &mut Core, id: u64, action: &st
         return;
     };
     let tag = bar.tag.as_str();
+    // An extension's request for more access (the browser runs it):
+    // dismissed, it is not given.
+    if tag.starts_with("ext-permission:") {
+        crate::app::shell::extension_host::permission_answer(id, action == "allow");
+        return;
+    }
     if tag.starts_with("permission:") {
         // Dismissed, it is refused this time and nothing is remembered; the
         // answer is remembered for the site's origin, not for the name the

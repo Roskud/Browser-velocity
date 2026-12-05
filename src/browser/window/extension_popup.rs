@@ -612,8 +612,8 @@ impl BrowserWindow {
         {
             return Ok(());
         }
-        if !cfg!(windows) {
-            // Only WebView2 runs extensions.
+        if !cfg!(windows) && !crate::extensions::runtime::shared::installed() {
+            // WebView2 runs extensions, or the browser's own runtime (Servo).
             return Err(unavailable());
         }
         let url = popup_url(core, id).ok_or_else(unavailable)?;

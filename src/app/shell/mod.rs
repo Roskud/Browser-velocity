@@ -2,6 +2,7 @@
 
 pub mod data;
 mod diagnose;
+pub(crate) mod extension_host;
 mod extension_windows;
 pub(crate) mod jump_list;
 pub mod platform;
@@ -123,6 +124,8 @@ pub struct App {
     pub windows: HashMap<WindowId, BrowserWindow>,
     /// Windows in focus order, most recent last.
     focus_order: Vec<WindowId>,
+    /// The extensions' runtime, where the browser runs them (Servo).
+    extension_host: extension_host::ExtensionHost,
     _instance: Option<InstanceGuard>,
     exit_code: Option<i32>,
     session_save_due: Option<Instant>,
@@ -180,6 +183,7 @@ impl App {
             core,
             windows: HashMap::new(),
             focus_order: Vec::new(),
+            extension_host: Default::default(),
             _instance: Some(instance),
             exit_code: None,
             session_save_due: None,
@@ -1934,6 +1938,7 @@ impl App {
     /// may create or destroy a WebView belongs here.
     fn pump(&mut self, target: &EventLoopWindowTarget<UserEvent>) {
         self.process_actions(target);
+        self.extensions_turn();
         self.refocus_after_extension_window();
         {
             let now = Instant::now();
@@ -2348,6 +2353,18 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
         }));
     }
 
+    // The extensions' runtime, where the browser runs them: what it leaves
+    // for the browser is done at the browser's next turn.
+    {
+        let proxy = proxy.clone();
+        let pending = engine_wake_pending.clone();
+        crate::extensions::runtime::shared::set_wake(move || {
+            if !pending.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                let _ = proxy.send_event(UserEvent::Engine);
+            }
+        });
+    }
+
     let instance = {
         let instance_proxy = proxy.clone();
         match instance::acquire(&profile_paths, move |request| {
@@ -2451,8 +2468,10 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
     // Decided once: the engine cannot be told later. Without an extension
     // that should run, the engine does not accept or load any.
     let (installed, wanted) = extensions;
-    core.extensions_allowed =
-        wanted.iter().any(|extension| extension.enabled) || core.args.allow_extensions;
+    // The browser's own runtime (Servo) takes extensions at any time.
+    core.extensions_allowed = wanted.iter().any(|extension| extension.enabled)
+        || core.args.allow_extensions
+        || crate::webview::engine::Engine::current() == crate::webview::engine::Engine::Servo;
     core.extensions_wanted = wanted;
     core.extensions_installed = installed;
     core.last_download_id = last_download;
