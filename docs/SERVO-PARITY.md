@@ -71,7 +71,7 @@ B (расширения, WebAuthn), C (сеть, приватность), D (з�
 
 | Функция | На Servo | Как проверено / почему | Кто |
 | --- | --- | --- | --- |
-| Воспроизведение `<video>` и `<audio>`, Web Audio | частично | сборка с GStreamer (`media-gstreamer`, d59592f). Звук проверен: шаг самотеста `sound_is_decoded_and_played_by_the_engine` прошёл на Linux под Xvfb (тон 1 с декодирован, отрисован Web Audio, `<audio>` открыл его). Видео (VP9, H.264) на сайтах и сборка на Windows (DLL GStreamer рядом с программой, `scripts/gstreamer-windows.sh`) ещё не проверены | F |
+| Воспроизведение `<video>` и `<audio>`, Web Audio | частично | сборка с GStreamer 1.26.10 (`media-gstreamer`, d59592f). Звук проверен на Linux: шаг самотеста `sound_is_decoded_and_played_by_the_engine` прошёл под Xvfb. На Windows GStreamer ставится и копируется рядом с программой (47 библиотек, все LGPL или свободнее, без GPL; 37 плагинов, прогон 47553981522), но самотест на Windows с ним пока не дошёл до отчёта: падение в libGLESv2.dll (прогон 47553691667) и зависание вкладок (47553981522), связь с GStreamer не доказана. Видео на сайтах (VP9, H.264) не проверено | F |
 | Громкость вкладки 0–300 %, выключение звука (Ctrl+Shift+M) | не проверено | громкость идёт через Web Audio страницы (`src/browser/volume.rs`), Web Audio на Servo теперь есть; `set_muted` на Servo по-прежнему отвечает `false`, значок звука на вкладке не приходит (`ViewEvent::Audio` не шлётся) | F |
 | DRM (Widevine): Netflix, Spotify Web и т. п. | невозможно | закрытая лицензия Google | — |
 
