@@ -195,6 +195,8 @@ pub struct Runtime {
     /// Content scripts whose channel the page's own scripts cannot reach
     /// (see [`Runtime::part_sealed`]).
     sealed: BTreeSet<Endpoint>,
+    /// Extensions told `onInstalled` or `onStartup` in this run.
+    lifecycle_told: BTreeSet<String>,
 }
 
 impl Runtime {
@@ -214,6 +216,95 @@ impl Runtime {
         self.extensions.remove(extension);
         // Messages to its parts have nowhere to go now.
         effects.send.retain(|(to, _)| to.extension != extension);
+        effects
+    }
+
+    /// The browser's tabs changed from `before` to `after`: each
+    /// extension's background and pages hear of it (`tabs.onCreated`,
+    /// `onUpdated`, `onActivated`, `onRemoved`) - of private tabs only if
+    /// it is allowed in private windows, and with a tab's address only if
+    /// it may see it.
+    pub fn tabs_changed(&self, before: &[TabInfo], after: &[TabInfo]) -> Effects {
+        let mut effects = Effects::default();
+        let changes = super::tab_events::changes(before, after);
+        if changes.is_empty() {
+            return effects;
+        }
+        let tab_of = |id: u64| after.iter().chain(before.iter()).find(|tab| tab.id == id);
+        for ext in self.extensions.values() {
+            let listeners: Vec<Endpoint> = self
+                .router
+                .running_of(&ext.id)
+                .into_iter()
+                .filter(|part| !matches!(part.place, Place::ContentScript { .. }))
+                .collect();
+            if listeners.is_empty() {
+                continue;
+            }
+            for change in &changes {
+                let id = match change {
+                    super::tab_events::Change::Created(tab)
+                    | super::tab_events::Change::Updated { now: tab, .. } => tab.id,
+                    super::tab_events::Change::Activated { tab, .. }
+                    | super::tab_events::Change::Removed { tab, .. } => *tab,
+                };
+                let Some(tab) = tab_of(id) else {
+                    continue;
+                };
+                if tab.private && !ext.access.private_allowed {
+                    continue;
+                }
+                let with_url = ext.access.may_see_url(&tab.url, Some(tab.id));
+                let Some((name, args)) = super::tab_events::event(change, with_url) else {
+                    continue;
+                };
+                let message = json!({"type": "event", "name": name, "args": args});
+                for part in &listeners {
+                    effects.to(part, message.clone());
+                }
+            }
+        }
+        effects
+    }
+
+    /// An extension's background started: the first time in this run of
+    /// the browser it hears `runtime.onInstalled` (first run of this
+    /// extension, or of a new version of it) or else `runtime.onStartup`.
+    /// The version it last ran is kept in its data folder.
+    pub fn background_started(&mut self, extension: &str) -> Effects {
+        let mut effects = Effects::default();
+        let Some(ext) = self.extensions.get(extension) else {
+            return effects;
+        };
+        if !self.lifecycle_told.insert(extension.to_string()) {
+            return effects;
+        }
+        let file = ext.data_dir.join("last-version");
+        let version = ext.manifest.version.clone();
+        let last = std::fs::read_to_string(&file).ok();
+        let (name, args) = match last.as_deref().map(str::trim) {
+            None => ("runtime.onInstalled", json!([{"reason": "install"}])),
+            Some(previous) if previous != version => (
+                "runtime.onInstalled",
+                json!([{"reason": "update", "previousVersion": previous}]),
+            ),
+            Some(_) => ("runtime.onStartup", json!([])),
+        };
+        if last.as_deref().map(str::trim) != Some(version.as_str()) {
+            let written = std::fs::create_dir_all(&ext.data_dir)
+                .and_then(|()| std::fs::write(&file, &version));
+            if let Err(error) = written {
+                tracing::warn!(%extension, %error, "the version an extension ran could not be kept");
+            }
+        }
+        let background = Endpoint {
+            extension: extension.to_string(),
+            place: Place::Background,
+        };
+        effects.to(
+            &background,
+            json!({"type": "event", "name": name, "args": args}),
+        );
         effects
     }
 

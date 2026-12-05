@@ -196,7 +196,12 @@ impl Host {
             .filter(|id| !now.contains(id))
             .copied()
             .collect();
+        let before: Vec<TabInfo> = self.tabs.values().cloned().collect();
         self.tabs = tabs.into_iter().map(|tab| (tab.id, tab)).collect();
+        let after: Vec<TabInfo> = self.tabs.values().cloned().collect();
+        // The extensions hear of it before the closed tabs' ports close.
+        let events = self.runtime.tabs_changed(&before, &after);
+        self.send(events);
         for tab in closed {
             let effects = self.runtime.tab_closed(tab);
             self.send(effects);
@@ -231,8 +236,17 @@ impl Host {
 
     /// A part has the API and listens (its page loaded the bridge).
     pub fn part_started(&mut self, endpoint: Endpoint) {
-        if self.loaded.contains_key(&endpoint.extension) {
-            self.runtime.part_started(endpoint);
+        if !self.loaded.contains_key(&endpoint.extension) {
+            return;
+        }
+        let background = endpoint.place == Place::Background;
+        let extension = endpoint.extension.clone();
+        self.runtime.part_started(endpoint);
+        if background {
+            // `api.js` keeps the event until the background's script
+            // listens for it.
+            let effects = self.runtime.background_started(&extension);
+            self.send(effects);
         }
     }
 
@@ -533,6 +547,8 @@ mod tests {
         assert_eq!(out, ForBrowser::default());
         assert!(taken(&log).is_empty());
         host.part_started(background());
+        // (It hears of its install first.)
+        assert!(taken(&log)[0].contains("runtime.onInstalled"));
         host.message(
             &background(),
             &format!("chrome-extension://{ID}/_velocity/background.html"),
@@ -562,6 +578,7 @@ mod tests {
         assert_eq!(out.requests.len(), 1);
         assert!(matches!(out.requests[0].request, Request::CreateTab(_)));
         host.set_tabs(vec![tab(11, "https://example.com/new")]);
+        assert!(taken(&log)[0].contains("tabs.onCreated"));
         host.done(&out.requests[0], Ok(Some(11)));
         let sent = taken(&log);
         assert_eq!(sent.len(), 1);
@@ -620,6 +637,73 @@ mod tests {
         assert_ne!(drawn, icon);
         // In another tab, the extension's file still.
         assert_eq!(host.button_icon(ID, Some(8), 16).unwrap(), icon);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_background_hears_of_its_install_then_of_each_startup() {
+        let dir = temp("lifecycle");
+        let wanted = extension(&dir, manifest());
+        let started = |expect: &str| {
+            let (mut host, log) = host(&dir);
+            host.sync(std::slice::from_ref(&wanted), &|_| false);
+            taken(&log);
+            host.part_started(background());
+            // Once per run of the browser.
+            host.part_stopped(&background());
+            host.part_started(background());
+            let sent = taken(&log);
+            assert_eq!(sent.len(), 1, "{sent:?}");
+            assert!(sent[0].contains(expect), "{sent:?}");
+        };
+        started(r#"{"args":[{"reason":"install"}],"name":"runtime.onInstalled""#);
+        started("runtime.onStartup");
+        // A new version: an update, with the version it had.
+        let mut newer = manifest();
+        newer["version"] = json!("2.0");
+        std::fs::write(wanted.path.join("manifest.json"), newer.to_string()).unwrap();
+        started(r#"{"previousVersion":"1.0","reason":"update"}"#);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tab_events_reach_the_background_with_what_it_may_see() {
+        let dir = temp("tab-events");
+        let mut document = manifest();
+        document["permissions"] = json!(["storage"]);
+        let wanted = extension(&dir, document);
+        let (mut host, log) = host(&dir);
+        host.sync(&[wanted], &|_| false);
+        host.part_started(background());
+        host.set_tabs(vec![tab(7, "https://example.com/page")]);
+        taken(&log);
+        let mut other = tab(8, "https://other.example/");
+        other.active = false;
+        let mut private = tab(9, "https://example.com/private");
+        private.private = true;
+        private.active = false;
+        host.set_tabs(vec![tab(7, "https://example.com/page"), other, private]);
+        let sent = taken(&log);
+        // Tab 8 is told of, without its address (no tabs permission, no
+        // host permission for its site); tab 9, private, not at all.
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(sent[0].contains("tabs.onCreated"), "{sent:?}");
+        assert!(sent[0].contains("\"id\":8"), "{sent:?}");
+        assert!(!sent[0].contains("other.example"), "{sent:?}");
+        // Its own site's tab: with the address.
+        host.set_tabs(vec![tab(7, "https://example.com/next")]);
+        let sent = taken(&log);
+        assert!(
+            sent.iter()
+                .any(|line| line.contains("tabs.onUpdated")
+                    && line.contains("https://example.com/next")),
+            "{sent:?}"
+        );
+        assert!(
+            sent.iter().any(|line| line.contains("tabs.onRemoved")
+                && line.contains("\"isWindowClosing\":false")),
+            "{sent:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

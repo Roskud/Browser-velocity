@@ -285,3 +285,24 @@ test("setIcon's drawn pixels reach the browser as bytes, one image or one per si
     ["action.setIcon", [{ path: "icon.png" }]],
   ]);
 });
+
+test("an install told before the background listens is kept for its first listener", async ({ page }) => {
+  await open(page);
+  const heard = await page.evaluate(
+    () =>
+      new Promise((resolve) => {
+        // The browser tells of it before the background's script ran.
+        window.deliver({ type: "event", name: "runtime.onInstalled", args: [{ reason: "install" }] });
+        const got = [];
+        chrome.runtime.onInstalled.addListener((details) => got.push(details));
+        // Told once only: a second listener gets nothing.
+        chrome.runtime.onInstalled.addListener((details) => got.push({ second: details }));
+        // Other events are not kept.
+        window.deliver({ type: "event", name: "tabs.onCreated", args: [{ id: 1 }] });
+        const tabs = [];
+        chrome.tabs.onCreated.addListener((tab) => tabs.push(tab));
+        setTimeout(() => resolve({ got, tabs }), 50);
+      })
+  );
+  expect(heard).toEqual({ got: [{ reason: "install" }], tabs: [] });
+});

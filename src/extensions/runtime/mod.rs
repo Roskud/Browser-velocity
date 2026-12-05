@@ -20,4 +20,5 @@ pub mod patterns;
 pub mod resources;
 pub mod scripting;
 pub mod storage;
+pub mod tab_events;
 pub mod tabs;

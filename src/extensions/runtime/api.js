@@ -63,12 +63,29 @@
     };
   }
 
-  /** An event: addListener, removeListener, hasListener(s). */
-  function event() {
+  /**
+   * An event: addListener, removeListener, hasListener(s). A `held` event
+   * that comes before anyone listens is kept for the first listener (the
+   * browser may tell of an install before the background's script ran).
+   */
+  function event(held) {
     const listeners = new Set();
+    let kept = null;
     return {
       addListener(listener) {
-        if (typeof listener === "function") listeners.add(listener);
+        if (typeof listener !== "function") return;
+        listeners.add(listener);
+        if (kept) {
+          const args = kept;
+          kept = null;
+          setTimeout(() => {
+            try {
+              listener(...args);
+            } catch (error) {
+              console.error(error);
+            }
+          });
+        }
       },
       removeListener(listener) {
         listeners.delete(listener);
@@ -80,6 +97,10 @@
         return listeners.size > 0;
       },
       dispatch(...args) {
+        if (held && listeners.size === 0) {
+          kept = args;
+          return [];
+        }
         const results = [];
         for (const listener of [...listeners]) {
           try {
@@ -97,8 +118,8 @@
     "storage.onChanged": event(),
     "runtime.onMessage": event(),
     "runtime.onConnect": event(),
-    "runtime.onInstalled": event(),
-    "runtime.onStartup": event(),
+    "runtime.onInstalled": event(true),
+    "runtime.onStartup": event(true),
     "tabs.onUpdated": event(),
     "tabs.onActivated": event(),
     "tabs.onRemoved": event(),
