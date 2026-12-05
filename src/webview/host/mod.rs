@@ -1046,6 +1046,9 @@ pub trait ContentBackend {
     fn resolve_download_path(&self, request: u64, path: Option<PathBuf>);
     /// Mutes or unmutes audio; false when the engine cannot.
     fn set_muted(&self, muted: bool) -> bool;
+    /// Takes the page out of its own (HTML) fullscreen: the browser left it
+    /// (Escape, another tab). Nothing where the engine leaves it by itself.
+    fn leave_fullscreen(&self) {}
     /// Asks the engine to suspend the page; false when it cannot be asked
     /// (`answered` never runs).
     fn suspend(&self, answered: Box<dyn FnOnce(bool)>) -> bool;
@@ -1328,6 +1331,12 @@ impl ContentView {
     /// Mutes or unmutes audio. Returns false when unsupported.
     pub fn set_muted(&self, muted: bool) -> bool {
         self.inner.set_muted(muted)
+    }
+
+    /// Takes the page out of its own (HTML) fullscreen, where the engine
+    /// needs telling that the browser left it.
+    pub fn leave_fullscreen(&self) {
+        self.inner.leave_fullscreen();
     }
 
     /// Asks the engine to suspend the page (scripts paused). The view must
