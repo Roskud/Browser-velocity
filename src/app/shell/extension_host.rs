@@ -307,6 +307,20 @@ impl App {
                 }
                 Ok(None)
             }
+            Request::Data(call) => {
+                let (call, pending) = (call.clone(), pending.clone());
+                self.core.db_then(
+                    move |conn| Ok(crate::extensions::data_api::answer(conn, &call)),
+                    move |_, result| {
+                        let result = match result {
+                            Ok(answer) => answer,
+                            Err(error) => Err(error.to_string()),
+                        };
+                        shared::with(|host| host.done_value(&pending, result));
+                    },
+                );
+                return None;
+            }
             Request::Cookies(call) => {
                 self.extension_cookies(pending, call);
                 return None;

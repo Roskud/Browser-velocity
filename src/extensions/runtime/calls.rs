@@ -192,6 +192,9 @@ pub enum Request {
         title: String,
         message: String,
     },
+    /// `chrome.history` / `chrome.bookmarks`, to read: answered from the
+    /// profile's database with [`super::host::Host::done_value`].
+    Data(crate::extensions::data_api::Call),
     /// `chrome.cookies`: read or changed by the browser; answered with
     /// [`super::host::Host::done_value`].
     Cookies(super::cookies_api::Call),
@@ -1390,6 +1393,17 @@ impl Runtime {
                     .map(|tab| tab.id)
                     .collect();
                 ok(json!([{"id": super::cookies_api::STORE_ID, "tabIds": ids}]))
+            }
+            _ if namespace == "history" || namespace == "bookmarks" => {
+                if !self.extensions[extension].access.has(namespace) {
+                    return fail(format!("The \"{namespace}\" permission is required."));
+                }
+                // A private window's history is nobody's: an extension
+                // allowed there reads the same profile's, no more.
+                match crate::extensions::data_api::parse(namespace, name, args) {
+                    Ok(call) => self.request(caller, id, Request::Data(call), effects),
+                    Err(error) => fail(error),
+                }
             }
             _ if namespace == "cookies" => {
                 let ext = &self.extensions[extension];

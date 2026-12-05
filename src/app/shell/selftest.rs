@@ -4020,7 +4020,7 @@ const HOST_MANIFEST: &str = r#"{
   "manifest_version": 3,
   "name": "Velocity self-test runtime",
   "version": "1.0",
-  "permissions": ["storage", "tabs", "webRequest", "contextMenus", "notifications", "cookies"],
+  "permissions": ["storage", "tabs", "webRequest", "contextMenus", "notifications", "cookies", "history", "bookmarks"],
   "host_permissions": ["<all_urls>"],
   "content_scripts": [{ "matches": ["<all_urls>"], "js": ["content.js"] }],
   "background": { "service_worker": "background.js" },
@@ -4031,6 +4031,12 @@ let lastMenuClick = null;
 chrome.contextMenus.onClicked.addListener((info, tab) => { lastMenuClick = { id: info.menuItemId, page: info.pageUrl, tab: tab && tab.id }; });
 chrome.webRequest.onBeforeRequest.addListener((details) => { seen.push(details); }, { urls: ["<all_urls>"] });
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
+  if (message && message.data) {
+    Promise.all([chrome.history.search({ text: "", maxResults: 3 }), chrome.bookmarks.getTree()])
+      .then(([pages, tree]) => respond({ pages: Array.isArray(pages) ? pages.length : -1, root: tree[0].id, roots: tree[0].children.length }))
+      .catch((error) => respond({ error: String((error && error.message) || error) }));
+    return true;
+  }
   if (message && message.cookies) {
     const url = sender.tab.url;
     chrome.cookies.set({ url, name: "vt", value: "1", path: "/" })
@@ -4093,6 +4099,10 @@ const HOST_CONTENT: &str = r#"if (location.pathname.startsWith("/host-page")) {
         .then(() => chrome.runtime.sendMessage({ seen: 1 }))
         .then((seen) => set("seen", JSON.stringify(seen)));
     },
+    (error) => set("error", (error && error.message) || error)
+  );
+  chrome.runtime.sendMessage({ data: 1 }).then(
+    (answer) => set("data", JSON.stringify(answer)),
     (error) => set("error", (error && error.message) || error)
   );
   chrome.runtime.sendMessage({ cookies: 1 }).then(
@@ -4273,8 +4283,22 @@ fn step_extension_host(test: &mut SelfTest, app: &mut App, first: bool) -> Poll 
                         && seen.get("zoom").is_some()
                         && seen.get("menu").is_some()
                         && seen.get("notify").is_some()
-                        && seen.get("cookies").is_some() =>
+                        && seen.get("cookies").is_some()
+                        && seen.get("data").is_some() =>
                 {
+                    let data: Value = seen["data"]
+                        .as_str()
+                        .and_then(|text| serde_json::from_str(text).ok())
+                        .unwrap_or_default();
+                    if data["root"] != "0"
+                        || data["roots"].as_u64().unwrap_or(0) < 1
+                        || data["pages"].as_i64().unwrap_or(-1) < 0
+                    {
+                        return Poll::Fail(format!("chrome.history/bookmarks answered {data}"));
+                    }
+                    check
+                        .notes
+                        .push("history was searched and the bookmarks' tree read".into());
                     let cookies: Value = seen["cookies"]
                         .as_str()
                         .and_then(|text| serde_json::from_str(text).ok())

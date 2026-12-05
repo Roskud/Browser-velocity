@@ -695,6 +695,18 @@
     getAllCookieStores: api("cookies.getAllCookieStores"),
   };
 
+  // History and bookmarks, to read.
+  const history = {
+    search: api("history.search"),
+    getVisits: api("history.getVisits"),
+  };
+  const bookmarks = {
+    getTree: api("bookmarks.getTree"),
+    get: api("bookmarks.get"),
+    getChildren: api("bookmarks.getChildren"),
+    search: api("bookmarks.search"),
+  };
+
   // Only the extension's own description, as Chrome gives it to every
   // extension without a permission.
   const management = {
@@ -706,6 +718,12 @@
     management,
     extension,
     commands,
+    get history() {
+      return has.has("history") ? history : undefined;
+    },
+    get bookmarks() {
+      return has.has("bookmarks") ? bookmarks : undefined;
+    },
     get cookies() {
       return has.has("cookies") ? cookies : undefined;
     },

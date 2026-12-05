@@ -17,6 +17,7 @@
 #[cfg(shell)]
 pub mod commands;
 pub mod crx;
+pub mod data_api;
 #[cfg(shell)]
 pub mod engine;
 pub mod id;
