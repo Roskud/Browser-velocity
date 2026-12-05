@@ -161,6 +161,71 @@ fn many_page(number: &str) -> String {
 const IDLE_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Velocity Idle Page</title></head>
 <body><form><input name="q" value="filled in by the site"></form></body></html>"#;
 
+/// A page that plays a short tone through the engine's media: decoded and
+/// rendered by Web Audio (no sound device needed), and opened by an
+/// `<audio>` element. Its title says what came of it.
+const MEDIA_PAGE_TITLE: &str = "Velocity Media: ";
+const MEDIA_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Velocity Media Page</title></head>
+<body><p>media</p><script>
+function out(text) { document.title = "Velocity Media: " + text; }
+(async function () {
+  try {
+    var data = await (await fetch("/tone.wav")).arrayBuffer();
+    var context = new OfflineAudioContext(1, 8000, 8000);
+    var buffer = await context.decodeAudioData(data);
+    var source = context.createBufferSource();
+    source.buffer = buffer;
+    source.connect(context.destination);
+    source.start();
+    var rendered = await context.startRendering();
+    var samples = rendered.getChannelData(0), peak = 0;
+    for (var i = 0; i < samples.length; i++) peak = Math.max(peak, Math.abs(samples[i]));
+    var audio = document.createElement("audio");
+    audio.muted = true;
+    audio.preload = "auto";
+    var length = await new Promise(function (done, failed) {
+      audio.onloadedmetadata = function () { done(audio.duration); };
+      audio.onerror = function () { failed("the element could not open it (" + (audio.error && audio.error.code) + ")"); };
+      audio.src = "/tone.wav";
+      audio.load();
+    });
+    out("decoded " + buffer.duration.toFixed(2) + " s, peak " + peak.toFixed(2) + ", element " + length.toFixed(2) + " s");
+  } catch (e) {
+    out("error " + e);
+  }
+})();
+</script></body></html>"#;
+
+/// One second of a 440 Hz tone at half the full scale: 8 kHz, mono,
+/// 16-bit PCM in a WAV file.
+fn tone_wav() -> Vec<u8> {
+    const RATE: u32 = 8000;
+    let samples: Vec<i16> = (0..RATE)
+        .map(|n| {
+            let phase = 2.0 * std::f64::consts::PI * 440.0 * f64::from(n) / f64::from(RATE);
+            (phase.sin() * 16384.0) as i16
+        })
+        .collect();
+    let data_len = (samples.len() * 2) as u32;
+    let mut wav = Vec::with_capacity(44 + data_len as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+    wav.extend_from_slice(&RATE.to_le_bytes());
+    wav.extend_from_slice(&(RATE * 2).to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_len.to_le_bytes());
+    for sample in samples {
+        wav.extend_from_slice(&sample.to_le_bytes());
+    }
+    wav
+}
+
 /// A page with three matches of one word, for the find bar.
 const FIND_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Velocity Find Page</title></head>
 <body><p>needle one</p><p>needle two</p><p>and the third needle</p></body></html>"#;
@@ -506,6 +571,13 @@ fn serve(
             "",
             SURROGATE_PAGE.as_bytes().to_vec(),
         ),
+        "/media-page" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            "",
+            MEDIA_PAGE.as_bytes().to_vec(),
+        ),
+        "/tone.wav" => ("200 OK", "audio/wav", "", tone_wav()),
         "/find-page" => (
             "200 OK",
             "text/html; charset=utf-8",
@@ -1179,6 +1251,11 @@ impl SelfTest {
                     name: "find_in_page_counts_matches",
                     timeout: second(20),
                     run: step_find,
+                },
+                Step {
+                    name: "sound_is_decoded_and_played_by_the_engine",
+                    timeout: second(30),
+                    run: step_media,
                 },
                 Step {
                     name: "password_is_saved_and_filled",
@@ -6718,6 +6795,60 @@ fn step_find(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     }
 }
 
+/// The engine's media: a page decodes a tone and renders it with Web Audio,
+/// and an `<audio>` element opens it. On Servo this is GStreamer's work.
+fn step_media(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    if development_shell() {
+        return Poll::Skip("the development shell plays what the machine's own plugins can".into());
+    }
+    let url = test.server.url("/media-page");
+    let Some(id) = test.first_tab else {
+        return Poll::Fail("no tab".into());
+    };
+    let core = &mut app.core;
+    let Some(win) =
+        main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
+    else {
+        return Poll::Fail("no window".into());
+    };
+    if first {
+        win.activate_tab(core, id);
+        win.navigate_display(core, id, &url, true, false);
+        return Poll::Pending;
+    }
+    let Some(said) = win
+        .strip
+        .get(id)
+        .filter(|tab| tab.url == url)
+        .and_then(|tab| tab.title.strip_prefix(MEDIA_PAGE_TITLE))
+        .map(str::to_string)
+    else {
+        return Poll::Pending;
+    };
+    media_verdict(&said)
+}
+
+/// What the media page's title says, judged: a second of tone decoded, a
+/// sound rendered from it, and the element's length a second too.
+fn media_verdict(said: &str) -> Poll {
+    let number = |label: &str| -> Option<f64> {
+        let rest = said.split(label).nth(1)?;
+        rest.trim_start()
+            .split(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .next()?
+            .parse()
+            .ok()
+    };
+    match (number("decoded"), number("peak"), number("element")) {
+        (Some(decoded), Some(peak), Some(element))
+            if (0.9..=1.1).contains(&decoded) && peak > 0.2 && (0.9..=1.1).contains(&element) =>
+        {
+            Poll::Pass(format!("a second of tone: {said}"))
+        }
+        _ => Poll::Fail(said.to_string()),
+    }
+}
+
 /// The browser's own password keeping, through the engine: a sign-in form
 /// sent is offered to be saved, saved, and on the next visit the account is
 /// offered and put into the form.
@@ -10000,5 +10131,34 @@ fn step_minimize(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     #[cfg(not(windows))]
     {
         Poll::Pass("minimized and restored".into())
+    }
+}
+
+#[cfg(test)]
+mod media_tests {
+    use super::*;
+
+    #[test]
+    fn the_tone_is_a_second_of_wav() {
+        let wav = tone_wav();
+        assert_eq!(&wav[..4], b"RIFF");
+        assert_eq!(&wav[8..16], b"WAVEfmt ");
+        assert_eq!(wav.len(), 44 + 16000);
+    }
+
+    #[test]
+    fn the_media_page_passes_only_with_a_second_decoded_and_heard() {
+        assert!(matches!(
+            media_verdict("decoded 1.00 s, peak 0.50, element 1.00 s"),
+            Poll::Pass(_)
+        ));
+        assert!(matches!(
+            media_verdict("decoded 1.00 s, peak 0.00, element 1.00 s"),
+            Poll::Fail(_)
+        ));
+        assert!(matches!(
+            media_verdict("error NotSupportedError"),
+            Poll::Fail(_)
+        ));
     }
 }
