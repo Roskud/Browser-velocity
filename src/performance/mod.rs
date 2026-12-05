@@ -278,6 +278,145 @@ pub struct ProcessUsage {
     pub cpu_ms: u64,
 }
 
+/// Processor time one thread of this process has used.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ThreadCpu {
+    pub id: u32,
+    /// The name the thread was given (empty when it has none).
+    pub name: String,
+    /// User and kernel time, milliseconds.
+    pub cpu_ms: u64,
+}
+
+/// The threads of this process and the processor time each has used, as
+/// the system reports them. An engine in the browser's process (Servo)
+/// shows here which of its parts is busy.
+#[cfg(windows)]
+pub fn current_threads_cpu() -> Vec<ThreadCpu> {
+    use windows::Win32::{
+        Foundation::{CloseHandle, LocalFree, FILETIME, HLOCAL},
+        System::{
+            Diagnostics::ToolHelp::{
+                CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD,
+                THREADENTRY32,
+            },
+            Threading::{
+                GetCurrentProcessId, GetThreadDescription, GetThreadTimes, OpenThread,
+                THREAD_QUERY_LIMITED_INFORMATION,
+            },
+        },
+    };
+    let mut threads = Vec::new();
+    // SAFETY: the snapshot and each thread's handle are opened, used and
+    // closed here; the description is freed with LocalFree as documented.
+    unsafe {
+        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) else {
+            return threads;
+        };
+        let process = GetCurrentProcessId();
+        let mut entry = THREADENTRY32 {
+            dwSize: std::mem::size_of::<THREADENTRY32>() as u32,
+            ..Default::default()
+        };
+        let mut more = Thread32First(snapshot, &mut entry).is_ok();
+        while more {
+            if entry.th32OwnerProcessID == process {
+                if let Ok(handle) =
+                    OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, entry.th32ThreadID)
+                {
+                    let (mut creation, mut exit, mut kernel, mut user) = (
+                        FILETIME::default(),
+                        FILETIME::default(),
+                        FILETIME::default(),
+                        FILETIME::default(),
+                    );
+                    let ticks = |t: FILETIME| {
+                        (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime)
+                    };
+                    let cpu_ms =
+                        if GetThreadTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user)
+                            .is_ok()
+                        {
+                            (ticks(kernel) + ticks(user)) / 10_000
+                        } else {
+                            0
+                        };
+                    let name = match GetThreadDescription(handle) {
+                        Ok(text) if !text.is_null() => {
+                            let name = text.to_string().unwrap_or_default();
+                            let _ = LocalFree(Some(HLOCAL(text.0.cast())));
+                            name
+                        }
+                        _ => String::new(),
+                    };
+                    let _ = CloseHandle(handle);
+                    threads.push(ThreadCpu {
+                        id: entry.th32ThreadID,
+                        name,
+                        cpu_ms,
+                    });
+                }
+            }
+            more = Thread32Next(snapshot, &mut entry).is_ok();
+        }
+        let _ = CloseHandle(snapshot);
+    }
+    threads
+}
+
+/// Linux: from `/proc/self/task`.
+#[cfg(not(windows))]
+pub fn current_threads_cpu() -> Vec<ThreadCpu> {
+    let Ok(tasks) = std::fs::read_dir("/proc/self/task") else {
+        return Vec::new();
+    };
+    tasks
+        .filter_map(|task| {
+            let task = task.ok()?;
+            let id: u32 = task.file_name().to_str()?.parse().ok()?;
+            let stat = std::fs::read_to_string(task.path().join("stat")).ok()?;
+            let (name, after) = stat.split_once(" (")?.1.rsplit_once(')')?;
+            let fields: Vec<&str> = after.split_whitespace().collect();
+            let utime: u64 = fields.get(11)?.parse().ok()?;
+            let stime: u64 = fields.get(12)?.parse().ok()?;
+            Some(ThreadCpu {
+                id,
+                name: name.to_string(),
+                cpu_ms: (utime + stime) * 10,
+            })
+        })
+        .collect()
+}
+
+/// The threads that used the most processor time between two readings of
+/// [`current_threads_cpu`]: up to `count`, busiest first, as
+/// "name (id): ms". Threads that ended between them are left out.
+pub fn busiest_threads(before: &[ThreadCpu], after: &[ThreadCpu], count: usize) -> Vec<String> {
+    let mut used: Vec<(u64, &ThreadCpu)> = after
+        .iter()
+        .map(|thread| {
+            let earlier = before
+                .iter()
+                .find(|old| old.id == thread.id)
+                .map_or(0, |old| old.cpu_ms);
+            (thread.cpu_ms.saturating_sub(earlier), thread)
+        })
+        .filter(|(ms, _)| *ms > 0)
+        .collect();
+    used.sort_by_key(|(ms, _)| std::cmp::Reverse(*ms));
+    used.into_iter()
+        .take(count)
+        .map(|(ms, thread)| {
+            let name = if thread.name.is_empty() {
+                "unnamed"
+            } else {
+                thread.name.as_str()
+            };
+            format!("{name} ({}): {ms} ms", thread.id)
+        })
+        .collect()
+}
+
 /// Usage of the current process.
 pub fn current_process_usage() -> Option<ProcessUsage> {
     process_usage(std::process::id())
@@ -384,6 +523,37 @@ mod tests {
                       Private_Clean: 4096 kB\nPrivate_Dirty: 76800 kB\nSwap: 0 kB\n";
         assert_eq!(private_of_smaps(rollup), (4096 + 76800) * 1024);
         assert_eq!(private_of_smaps(""), 0);
+    }
+
+    #[test]
+    fn busiest_threads_are_listed_by_the_time_they_used() {
+        let thread = |id, name: &str, cpu_ms| ThreadCpu {
+            id,
+            name: name.into(),
+            cpu_ms,
+        };
+        let before = [
+            thread(1, "main", 100),
+            thread(2, "Script", 50),
+            thread(3, "", 7),
+        ];
+        let after = [
+            thread(1, "main", 110),
+            thread(2, "Script", 450),
+            thread(3, "", 7),
+            thread(4, "new", 30),
+        ];
+        assert_eq!(
+            busiest_threads(&before, &after, 2),
+            ["Script (2): 400 ms", "new (4): 30 ms"]
+        );
+        assert_eq!(busiest_threads(&before, &after, 9).len(), 3);
+    }
+
+    #[test]
+    fn this_process_threads_are_read() {
+        let threads = current_threads_cpu();
+        assert!(threads.iter().any(|thread| thread.id != 0));
     }
 
     #[test]
