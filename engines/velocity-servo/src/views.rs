@@ -1095,7 +1095,7 @@ impl WebViewDelegate for ViewCore {
         self.sink.send(ViewEvent::CloseRequested);
     }
 
-    fn load_web_resource(&self, _webview: WebView, load: servo::WebResourceLoad) {
+    fn load_web_resource(&self, webview: WebView, load: servo::WebResourceLoad) {
         // A redirect of the tab's document is a navigation the policy
         // decides, as WebView2 announces it: Servo does not ask about it.
         if let Kind::Content { shared } = &self.kind {
@@ -1133,7 +1133,7 @@ impl WebViewDelegate for ViewCore {
             return;
         };
         // A PDF's viewer (`pdf`): never the network's.
-        let Some(load) = crate::pdf::serve(load) else {
+        let Some(load) = crate::pdf::serve(load, webview.id()) else {
             return;
         };
         if let Kind::Content { shared } = &self.kind {

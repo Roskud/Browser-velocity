@@ -94,6 +94,9 @@ impl Downloads {
             wake: Box::new(wake),
         });
         let handler = shared.clone();
+        let saver = shared.clone();
+        // The PDF viewer's "Save" hands its document over as a download.
+        crate::pdf::set_saver(Box::new(move |start| begin(&saver, start)));
         set_handler(move |start| begin(&handler, start)).then_some(Downloads(shared))
     }
 

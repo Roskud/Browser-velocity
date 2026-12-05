@@ -7,7 +7,8 @@
 //! `https://velocity-pdf.localhost/<token>/` in the tab, a page of pictures
 //! of its pages, drawn in Rust ([`hayro`]) as they are asked for. Over each
 //! picture lies the page's text, unseen (`pdf_text.rs`): find counts it,
-//! and it can be selected and copied.
+//! and it can be selected and copied. "Save" above it hands the document
+//! to the browser's downloads, as one from the network would be.
 //!
 //! The viewer is not one of the browser's pages: it runs no script and has
 //! no bridge, and its token is random, so no other page can name a
@@ -55,6 +56,84 @@ const TEXT_CHARS: usize = 2_000_000;
 static DOCS: Mutex<VecDeque<Arc<Doc>>> = Mutex::new(VecDeque::new());
 /// Viewers to open: the tab, and the address.
 static OPENED: Mutex<Vec<(WebViewId, String)>> = Mutex::new(Vec::new());
+
+type Saver = Box<dyn Fn(DownloadStart) -> Option<Box<dyn DownloadSink>> + Send + Sync>;
+/// The browser's downloads, for "Save" (set by `downloads.rs`).
+static SAVER: std::sync::OnceLock<Saver> = std::sync::OnceLock::new();
+
+/// Where "Save" hands a document over: the browser's downloads.
+pub fn set_saver(saver: Saver) {
+    let _ = SAVER.set(saver);
+}
+
+/// The viewer's "Save": the document goes to the browser's downloads as
+/// if its address had been a download (`<a download>`), under its own
+/// name, and the viewer stays as it is.
+fn save(doc: &Arc<Doc>, webview: WebViewId) -> bool {
+    let Some(saver) = SAVER.get() else {
+        return false;
+    };
+    let Ok(url) = servo_url::ServoUrl::parse(&doc.source) else {
+        return false;
+    };
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        http::header::CONTENT_TYPE,
+        HeaderValue::from_static("application/pdf"),
+    );
+    if let Ok(length) = HeaderValue::from_str(&doc.bytes.len().to_string()) {
+        headers.insert(http::header::CONTENT_LENGTH, length);
+    }
+    let Some(mut sink) = saver(DownloadStart {
+        url,
+        status: 200,
+        headers,
+        webview: Some(webview),
+        suggested_name: Some(file_name(doc)),
+    }) else {
+        return false;
+    };
+    let bytes = doc.bytes.clone();
+    std::thread::spawn(move || {
+        let mut result = Ok(());
+        for chunk in bytes.chunks(256 << 10) {
+            while sink.paused() {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            if !sink.chunk(chunk) {
+                result = Err("cancelled".to_string());
+                break;
+            }
+        }
+        sink.finished(result);
+    });
+    true
+}
+
+/// The document's file name: the last part of its address, a PDF's.
+fn file_name(doc: &Doc) -> String {
+    let name = doc
+        .source
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .rsplit('/')
+        .find(|part| !part.is_empty())
+        .map(percent_decode)
+        .unwrap_or_default();
+    let name: String = name
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '/' | '\\'))
+        .collect();
+    let name = name.trim();
+    if name.is_empty() {
+        "document.pdf".to_string()
+    } else if name.to_ascii_lowercase().ends_with(".pdf") {
+        name.to_string()
+    } else {
+        format!("{name}.pdf")
+    }
+}
 
 /// Is this response a PDF to be shown in its tab: of type PDF, and neither
 /// an attachment nor a link's download?
@@ -245,7 +324,7 @@ fn draw(bytes: &Arc<Vec<u8>>, number: usize) -> Option<Vec<u8>> {
 }
 
 /// Answers `load` if it is for the viewer; otherwise gives it back.
-pub fn serve(load: WebResourceLoad) -> Option<WebResourceLoad> {
+pub fn serve(load: WebResourceLoad, webview: WebViewId) -> Option<WebResourceLoad> {
     let url = load.request().url.clone().into_url();
     if url.scheme() != "https" || url.port().is_some() || url.host_str() != Some(HOST) {
         return Some(load);
@@ -259,6 +338,16 @@ pub fn serve(load: WebResourceLoad) -> Option<WebResourceLoad> {
         answer(load, url, StatusCode::NOT_FOUND, "text/plain", b"".to_vec());
         return None;
     };
+    if rest == "save" {
+        // A navigation answered with nothing: the viewer stays shown.
+        let status = if save(&doc, webview) {
+            StatusCode::NO_CONTENT
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        };
+        answer(load, url, status, "text/plain", Vec::new());
+        return None;
+    }
     if rest.is_empty() {
         let page = viewer(&doc);
         answer(
@@ -409,8 +498,11 @@ fn viewer(doc: &Doc) -> String {
     format!(
         "<!doctype html><html><head><meta charset=\"utf-8\"><title>{name}</title>\
          <style>html{{background:#525659;color:#eee;font:14px system-ui,sans-serif}}\
-         body{{margin:0}}header{{position:sticky;top:0;background:#323639;padding:8px 16px;\
-         overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}\
+         body{{margin:0}}header{{position:sticky;top:0;z-index:1;background:#323639;padding:8px 16px;\
+         display:flex;gap:16px;align-items:center}}\
+         header span{{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}\
+         header a{{color:#eee;text-decoration:none;padding:2px 10px;border-radius:4px;\
+         background:#ffffff1a}}header a:hover{{background:#ffffff33}}\
          main{{display:flex;flex-direction:column;align-items:center;gap:12px;padding:16px}}\
          .p{{position:relative;flex:none;background:#fff;box-shadow:0 2px 8px #0008}}\
          img{{display:block;user-select:none}}\
@@ -418,7 +510,8 @@ fn viewer(doc: &Doc) -> String {
          font-family:monospace;cursor:text}}\
          .p span::selection{{background:#3b82f666;color:transparent}}\
          .none{{padding:32px}}</style></head>\
-         <body><header>{source} &middot; {count}</header><main>{pages}</main></body></html>",
+         <body><header><span>{source} &middot; {count}</span>\
+         <a href=\"save\" id=\"save\">&#x2913; PDF</a></header><main>{pages}</main></body></html>",
         source = escape(&doc.source),
         count = doc.pages.len(),
     )
@@ -573,6 +666,23 @@ mod tests {
             page.contains("left:32.0px;top:107.7px;font-size:32.0px"),
             "{page}"
         );
+    }
+
+    #[test]
+    fn a_saved_document_is_named_after_its_address() {
+        let named = |source: &str| {
+            file_name(&Doc {
+                token: String::new(),
+                bytes: Arc::new(Vec::new()),
+                source: source.into(),
+                pages: Vec::new(),
+                text: Vec::new(),
+            })
+        };
+        assert_eq!(named("https://example.com/files/a%20b.pdf"), "a b.pdf");
+        assert_eq!(named("https://example.com/report?id=3"), "report.pdf");
+        assert_eq!(named("https://example.com/"), "example.com.pdf");
+        assert_eq!(named("https://example.com/x%2F..%5Cy.PDF"), "x..y.PDF");
     }
 
     #[test]
