@@ -1033,6 +1033,14 @@ pub trait ContentBackend {
     /// The page's zoom (already kept between 25% and 500%).
     fn zoom(&self, factor: f64);
     fn print(&self);
+    /// Writes the page into a PDF file at `path` the way [`Self::print`]
+    /// prints it, without asking anything: how many pages it has. For an
+    /// engine that prints with the browser's own code (`crate::print`);
+    /// others say they cannot.
+    fn print_to_pdf(&self, path: PathBuf, done: Done<usize>) {
+        let _ = path;
+        done(Err("this engine prints with its own dialog only".into()));
+    }
     fn open_devtools(&self);
     /// Settles a download waiting for the user to choose where it is saved.
     fn resolve_download_path(&self, request: u64, path: Option<PathBuf>);
@@ -1279,6 +1287,11 @@ impl ContentView {
 
     pub fn print(&self) {
         self.inner.print();
+    }
+
+    /// See [`ContentBackend::print_to_pdf`].
+    pub fn print_to_pdf(&self, path: PathBuf, done: Done<usize>) {
+        self.inner.print_to_pdf(path, done);
     }
 
     pub fn open_devtools(&self) {

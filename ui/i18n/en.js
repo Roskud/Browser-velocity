@@ -429,6 +429,11 @@ export default {
   "toast.volume_needs_click": "Click the page once, then the tab gets louder.",
   "toast.volume_cross_origin": "This page's sound comes from another site and cannot be made louder.",
   "toast.zoom": "Zoom: {percent}%",
+  "toast.printed": "Sent to the printer: {pages} page(s). Printed as a picture of the page: its print layout is not used.",
+  "toast.printed_cut_short": "Sent to the printer: {pages} page(s), the top of the page only (it is very long).",
+  "toast.printed_pdf": "Saved as PDF, {pages} page(s): {path}",
+  "toast.printed_pdf_cut_short": "Saved as PDF, {pages} page(s), the top of the page only (it is very long): {path}",
+  "toast.print_failed": "The page was not printed: {error}",
 
   // ---- Site permissions ----
   "infobar.downloads_running": "Downloads are still running. Closing the browser will cancel them.",

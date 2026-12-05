@@ -17,6 +17,7 @@ pub mod migration;
 pub mod navigation;
 pub mod passwords;
 pub mod performance;
+pub mod print;
 pub mod privacy;
 pub mod profiles;
 pub mod proxy;

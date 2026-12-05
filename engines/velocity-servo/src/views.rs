@@ -155,6 +155,13 @@ impl ViewCore {
         let Some(webview) = self.webview() else {
             return;
         };
+        // The tab's download settings reach the downloads before its page
+        // is asked for: changed just before (the folder, say), they would
+        // otherwise be told on the next turn, after a quick server's answer
+        // had already been saved where they said before.
+        if let (Kind::Content { shared }, Some(engine)) = (&self.kind, self.engine.upgrade()) {
+            engine.download_target(self, &webview, shared);
+        }
         match Url::parse(url) {
             Ok(url) => webview.load(url),
             Err(err) => tracing::warn!(%err, "an address Servo cannot load"),
@@ -1471,8 +1478,100 @@ impl ContentBackend for ServoContent {
         }
     }
 
+    /// Servo cannot print: the browser takes the page as it shows and
+    /// prints that (`print.rs`). On Windows to the printer the user picks
+    /// in the system's dialog - shown from another thread, over the
+    /// window, as the system's other windows are; elsewhere into a PDF in
+    /// the tab's download folder.
     fn print(&self) {
-        tracing::info!("printing is not done on Servo yet");
+        let (Some(engine), Some(webview)) = (self.0.engine.upgrade(), self.0.webview()) else {
+            return;
+        };
+        let id = webview.id();
+        #[cfg(windows)]
+        {
+            let owner = self.0.surface.native;
+            let to_print = engine.to_print.clone();
+            let events = engine.later_events.clone();
+            let wake = engine.waker();
+            let spawned = std::thread::Builder::new()
+                .name("velocity-print-dialog".into())
+                .spawn(
+                    move || match velocity_browser::print::system::choose(owner) {
+                        Ok(Some(printer)) => {
+                            let _ = to_print.send((id, crate::print::Output::Printer(printer)));
+                            wake();
+                        }
+                        Ok(None) => {}
+                        Err(error) => crate::print::tell(events, wake, id, None)(Err(error), false),
+                    },
+                );
+            if let Err(err) = spawned {
+                self.0.sink.send(ViewEvent::Printed {
+                    pages: Err(err.to_string()),
+                    file: None,
+                    cut_short: false,
+                });
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let dir = match &self.0.kind {
+                Kind::Content { shared } => shared.download_dir.borrow().clone(),
+                _ => return,
+            };
+            let title = webview.page_title().unwrap_or_default();
+            let path = crate::print::pdf_path(&dir, &title);
+            let ended = crate::print::tell(
+                engine.later_events.clone(),
+                engine.waker(),
+                id,
+                Some(path.clone()),
+            );
+            crate::print::start(
+                webview,
+                crate::print::Output::Pdf(path),
+                ended,
+                engine.deferrer(),
+            );
+        }
+    }
+
+    fn print_to_pdf(&self, path: PathBuf, done: Done<usize>) {
+        let Some(webview) = self.0.webview() else {
+            return done(Err("the view is gone".into()));
+        };
+        let Some(engine) = self.0.engine.upgrade() else {
+            return done(Err("the engine is gone".into()));
+        };
+        // The file is made on another thread; `done` is the browser's and is
+        // called on this one, at the turn after.
+        let (sender, received) = std::sync::mpsc::channel();
+        let wake = engine.waker();
+        let ended: crate::print::Ended = Box::new(move |pages, _cut_short| {
+            let _ = sender.send(pages);
+            wake();
+        });
+        let mut done = Some(done);
+        engine.waiting.borrow_mut().push(Box::new(move || {
+            let answer = match received.try_recv() {
+                Ok(pages) => pages,
+                Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Err("printing stopped before the file was made".into())
+                }
+            };
+            if let Some(done) = done.take() {
+                done(answer);
+            }
+            true
+        }));
+        crate::print::start(
+            webview,
+            crate::print::Output::Pdf(path),
+            ended,
+            engine.deferrer(),
+        );
     }
 
     fn open_devtools(&self) {
@@ -1894,9 +1993,13 @@ pub(crate) fn close(core: &ViewCore) {
     if let Some(webview) = &webview {
         net::velocity_routes::clear_route(webview.id());
     }
+    let closed = webview.is_some();
     drop(webview);
     core.layer.visible.set(false);
     core.surface.compose();
+    if closed {
+        crate::memory::view_closed();
+    }
 }
 
 impl Drop for ServoUi {
