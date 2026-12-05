@@ -10,7 +10,7 @@ on:
     branches: [main]
     paths:
       - "engines/servo-netcheck/**"
-      - "engines/patches/servo-net/**"
+      - "engines/patches/**"
       - ".github/workflows/servo-netcheck.yml"
 
 concurrency:
