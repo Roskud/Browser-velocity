@@ -125,7 +125,7 @@ pub struct App {
     /// Windows in focus order, most recent last.
     focus_order: Vec<WindowId>,
     /// The extensions' runtime, where the browser runs them (Servo).
-    extension_host: extension_host::ExtensionHost,
+    pub(crate) extension_host: extension_host::ExtensionHost,
     _instance: Option<InstanceGuard>,
     exit_code: Option<i32>,
     session_save_due: Option<Instant>,

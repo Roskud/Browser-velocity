@@ -92,6 +92,13 @@ impl<T> Offers<T> {
     }
 }
 
+/// Does this build run extensions: WebView2 runs them, or the browser
+/// itself does, on Servo (`runtime::shared`).
+pub fn supported() -> bool {
+    cfg!(windows)
+        || crate::webview::engine::Engine::current() == crate::webview::engine::Engine::Servo
+}
+
 /// Starts a thread named `name` that does `work` with `value` - work that
 /// would hold up the thread it was asked on (the window's, the network
 /// runtime's, the database's). If no thread can be started, `value` comes

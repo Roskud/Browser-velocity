@@ -579,6 +579,16 @@ fn popup_url(core: &Core, id: &str) -> Option<String> {
     core.extension_popup_url(id)
 }
 
+/// Where the browser runs extensions itself (Servo): may extension `id`'s
+/// window be open? Its page is the one its button has in the tab.
+fn may_run_here(core: &Core, id: &str) -> bool {
+    !core.extension_problems.contains_key(id)
+        && core
+            .extensions_wanted
+            .iter()
+            .any(|extension| extension.id == id && extension.enabled)
+}
+
 impl BrowserWindow {
     /// Opens the window of extension `id` under `anchor`, or closes it if it
     /// is open - the button works both ways.
@@ -616,8 +626,23 @@ impl BrowserWindow {
             // WebView2 runs extensions, or the browser's own runtime (Servo).
             return Err(unavailable());
         }
-        let url = popup_url(core, id).ok_or_else(unavailable)?;
         let tab = self.strip.active_id();
+        let url = if crate::extensions::runtime::shared::installed() {
+            // The browser runs it: the button is as the extension set it in
+            // this tab - its page, a click it is told of, or off.
+            if !may_run_here(core, id) {
+                return Err(unavailable());
+            }
+            let tab = tab.ok_or_else(unavailable)?;
+            use crate::extensions::runtime::action::Click;
+            match crate::extensions::runtime::shared::with(|host| host.button_clicked(id, tab)) {
+                Some(Click::Popup(path)) => crate::extensions::id::page_url(id, &path),
+                Some(Click::Clicked) => return Ok(()),
+                Some(Click::Nothing) | None => return Err(unavailable()),
+            }
+        } else {
+            popup_url(core, id).ok_or_else(unavailable)?
+        };
         let context = self.context_of(tab);
         // One popup at a time: the browser's own goes, without handing the
         // focus back to the page - the extension's window takes it. Not
@@ -828,10 +853,13 @@ impl BrowserWindow {
     /// any more (turned off, removed, held back, refused by the engine)
     /// closes.
     pub fn check_extension_popup(&mut self, core: &Core) {
-        let gone = self
-            .extension_popup
-            .as_ref()
-            .is_some_and(|open| popup_url(core, &open.extension).is_none());
+        let gone = self.extension_popup.as_ref().is_some_and(|open| {
+            if crate::extensions::runtime::shared::installed() {
+                !may_run_here(core, &open.extension)
+            } else {
+                popup_url(core, &open.extension).is_none()
+            }
+        });
         if gone {
             self.close_extension_popup("the extension may not run any more", false);
         }

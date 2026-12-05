@@ -34,6 +34,17 @@ pub struct ExtensionHost {
     told_windows: Vec<WindowInfo>,
     told_focus: Option<Option<u64>>,
     next_tick: Option<Instant>,
+    /// The buttons' pictures each window was sent, and for which tab.
+    icons_sent: HashMap<WindowId, (Option<u64>, String)>,
+    /// The pictures may have changed in every tab.
+    icons_stale: bool,
+}
+
+impl ExtensionHost {
+    /// The extensions changed: their buttons' pictures are sent again.
+    pub fn icons_stale(&mut self) {
+        self.icons_stale = true;
+    }
 }
 
 thread_local! {
@@ -67,6 +78,28 @@ impl App {
         }
         for out in shared::take_for_browser() {
             self.do_for_extensions(out);
+        }
+        self.send_button_icons();
+    }
+
+    /// Sends each window the pictures of the extensions' buttons in its
+    /// active tab, when they changed or another tab became active.
+    fn send_button_icons(&mut self) {
+        let stale = std::mem::take(&mut self.extension_host.icons_stale);
+        let sent = &mut self.extension_host.icons_sent;
+        sent.retain(|id, _| self.windows.contains_key(id));
+        for (id, win) in self.windows.iter_mut() {
+            let tab = win.strip.active_id();
+            let before = sent.get(id);
+            if !stale && before.is_some_and(|(shown, _)| *shown == tab) {
+                continue;
+            }
+            let icons = win.extension_icons(&self.core);
+            let text = icons.to_string();
+            if before.map(|(_, sent)| sent) != Some(&text) {
+                win.chrome_event("extension_icons", &json!({ "icons": icons }));
+            }
+            sent.insert(*id, (tab, text));
         }
     }
 
@@ -177,6 +210,7 @@ impl App {
     /// Does what the host left for the browser, and answers it.
     fn do_for_extensions(&mut self, out: ForBrowser) {
         if !out.buttons_changed.is_empty() {
+            self.extension_host.icons_stale = true;
             for win in self.windows.values_mut() {
                 win.mark_dirty();
             }

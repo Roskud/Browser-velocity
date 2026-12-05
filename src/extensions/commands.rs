@@ -412,7 +412,7 @@ fn list_of(installed: &[Installed], core_state: &ListState) -> Value {
         })
         .collect();
     json!({
-        "supported": cfg!(windows),
+        "supported": super::supported(),
         "running": core_state.allowed,
         // An extension should run, and the engine was started without
         // extensions: it will after a restart.

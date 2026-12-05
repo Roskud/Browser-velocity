@@ -47,6 +47,10 @@ pub use tab_move::MovingTab;
 /// The least time between two states sent to the toolbar.
 const STATE_GAP: std::time::Duration = std::time::Duration::from_millis(33);
 
+/// The side, in pixels, of an extension's button picture on the toolbar
+/// (16 at twice the density).
+const BUTTON_ICON_PIXELS: u32 = 32;
+
 /// The toolbar's height as the window follows it: the latest height its
 /// document reported, and the number of the state snapshot it was measured
 /// with.
@@ -1847,6 +1851,34 @@ impl BrowserWindow {
     }
 
     /// The state snapshot the toolbar renders.
+    /// The toolbar's extensions: where the browser runs them itself
+    /// (Servo), each button as its extension set it for the active tab.
+    pub fn toolbar_extensions(&self, core: &Core) -> Value {
+        let mut bar = crate::extensions::toolbar::toolbar(
+            &core.extensions_installed,
+            &core.extension_problems,
+            core.extension_state(),
+            self.private,
+        );
+        let tab = self.strip.active_id();
+        crate::extensions::runtime::shared::with(|host| {
+            crate::extensions::toolbar::with_buttons(&mut bar, &|id| host.button(id, tab));
+        });
+        bar
+    }
+
+    /// The icons of the toolbar's extensions, as they are in the active
+    /// tab (see `extensions::toolbar::icons`).
+    pub fn extension_icons(&self, core: &Core) -> Value {
+        let tab = self.strip.active_id();
+        crate::extensions::runtime::shared::with(|host| {
+            crate::extensions::toolbar::icons_with_buttons(&core.extensions_installed, &|id| {
+                host.button_icon(id, tab, BUTTON_ICON_PIXELS)
+            })
+        })
+        .unwrap_or_else(|| crate::extensions::toolbar::icons(&core.extensions_installed))
+    }
+
     pub fn snapshot(&self, core: &Core) -> Value {
         let tabs: Vec<Value> = self
             .strip
@@ -1915,12 +1947,7 @@ impl BrowserWindow {
             "privacy": { "protection": protection },
             "downloads": core.downloads_summary(self.private),
             "profile": { "name": core.profile.name, "color": core.profile.color },
-            "extensions": crate::extensions::toolbar::toolbar(
-                &core.extensions_installed,
-                &core.extension_problems,
-                core.extension_state(),
-                self.private,
-            ),
+            "extensions": self.toolbar_extensions(core),
             "infobars": self
                 .infobars
                 .iter()

@@ -135,6 +135,26 @@ pub fn icons(installed: &[Installed]) -> Value {
     Value::Object(icons)
 }
 
+/// [`icons`], where the browser runs extensions itself (Servo): the
+/// picture each extension set for its button in the active tab, where it
+/// set one. `picture`: `runtime::host::Host::button_icon`.
+pub fn icons_with_buttons(
+    installed: &[Installed],
+    picture: &dyn Fn(&str) -> Option<String>,
+) -> Value {
+    let mut icons = icons(installed);
+    if let Some(map) = icons.as_object_mut() {
+        for extension in offered(installed) {
+            if let Some(image) =
+                picture(&extension.id).filter(|image| image.starts_with("data:image/"))
+            {
+                map.insert(extension.id.clone(), Value::String(image));
+            }
+        }
+    }
+    icons
+}
+
 fn item(extension: &Installed, problems: &HashMap<String, String>) -> Value {
     json!({
         "id": extension.id,

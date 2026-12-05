@@ -98,8 +98,7 @@ pub fn handle(
             snapshot["favicons"] = Value::Object(favicons);
             // The icons of the extensions on the toolbar travel apart from
             // the state, which is sent often.
-            snapshot["extension_icons"] =
-                crate::extensions::toolbar::icons(&core.extensions_installed);
+            snapshot["extension_icons"] = win.extension_icons(core);
             Some(Ok(snapshot))
         }
         "chrome.layout" => {

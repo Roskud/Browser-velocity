@@ -3482,6 +3482,7 @@ const HOST_BACKGROUND: &str = r#"chrome.runtime.onMessage.addListener((message, 
   if (!message || message.hello === undefined) return;
   chrome.storage.local
     .set({ hello: message.hello })
+    .then(() => chrome.action.setBadgeText({ text: "7", tabId: sender.tab.id }))
     .then(() => chrome.storage.local.get("hello"))
     .then((got) => respond({ stored: got.hello, tab: sender.tab ? sender.tab.id : null }));
   return true;
@@ -3509,7 +3510,8 @@ const HOST_PROBE: &str = "JSON.stringify(Object.fromEntries([...document.documen
 /// An extension runs on the browser's own runtime (an engine with no
 /// extensions of its own: Servo): its background starts, its content script
 /// is put into a site's page and its message reaches the background, which
-/// keeps it in `chrome.storage` and answers with the tab it came from; its
+/// keeps it in `chrome.storage`, sets its button's badge in that tab and
+/// answers with the tab it came from; the toolbar shows the badge; its
 /// window (popup) asks for the active tab and is given the site's. Then it
 /// is turned off.
 fn step_extension_host(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
@@ -3659,6 +3661,17 @@ fn step_extension_host(test: &mut SelfTest, app: &mut App, first: bool) -> Poll 
                     else {
                         return Poll::Fail("no window".into());
                     };
+                    // Its button shows the badge it set in this tab.
+                    let bar = win.toolbar_extensions(core);
+                    let button = bar["items"]
+                        .as_array()
+                        .and_then(|items| items.iter().find(|item| item["id"] == id.as_str()))
+                        .cloned()
+                        .unwrap_or_default();
+                    if button["badge"] != "7" || button["popup"] != true {
+                        return Poll::Fail(format!("its toolbar button is {button}"));
+                    }
+                    check.notes.push("its button shows the badge it set".into());
                     let anchor = crate::browser::layout::Rect::new(0.0, 0.0, 32.0, 32.0);
                     if let Err(err) = win.open_extension_popup(core, &id, anchor) {
                         return Poll::Fail(format!(
