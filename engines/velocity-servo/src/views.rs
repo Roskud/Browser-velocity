@@ -904,10 +904,39 @@ impl WebViewDelegate for ViewCore {
     }
 
     fn notify_load_status_changed(&self, webview: WebView, status: LoadStatus) {
-        let Kind::Content { shared } = &self.kind else {
-            return;
-        };
         let url = webview.url().map(String::from).unwrap_or_default();
+        let shared = match &self.kind {
+            Kind::Content { shared } => shared,
+            // An extension's window is measured, then shown, once its page
+            // has loaded - and closed if it could not be.
+            Kind::Popup { .. } => {
+                match status {
+                    LoadStatus::Complete => {
+                        self.sink.send(ViewEvent::LoadFinished { url: url.clone() });
+                        self.sink.send(ViewEvent::NavResult {
+                            url,
+                            success: true,
+                            error_status: 0,
+                            http_status: 0,
+                            superseded: false,
+                            engine_error_page: false,
+                        });
+                    }
+                    LoadStatus::Stopped => self.sink.send(ViewEvent::NavResult {
+                        url,
+                        success: false,
+                        error_status:
+                            velocity_browser::navigation::errors::web_error_status::OPERATION_CANCELED,
+                        http_status: 0,
+                        superseded: false,
+                        engine_error_page: false,
+                    }),
+                    LoadStatus::Started | LoadStatus::HeadParsed => {}
+                }
+                return;
+            }
+            Kind::Ui { .. } => return,
+        };
         match status {
             LoadStatus::Started => {
                 self.failed.set(false);
