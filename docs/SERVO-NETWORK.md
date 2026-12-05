@@ -110,7 +110,8 @@ WebViewBuilder::new(&servo, rendering)
 виден другому виду того же раздела и не виден `beta` и общему; вид с id
 `../escape` получает приватные cookies и не создаёт папку вне `partitions`;
 после остановки в `partitions/alpha/cookie_jar.json` только cookie `alpha`, в
-общем — только общая. Прогон здесь (Linux): 4 из 4; режимы `online`,
+общем — только общая. Прогон здесь (Linux): 4 из 4; CI (e728e78): Windows и
+Linux — 4 из 4; режимы `online`,
 `killswitch`, `routes` с теми же патчами — 8, 1, 4 из 8, 1, 4.
 
 ## Загрузки
@@ -191,3 +192,15 @@ webview, name)`, и следующий переход этого вида по �
   `[patch.crates-io] servo-net = { path = "engines/patches/servo-net" }`
   (секцию добавлю я), а в THIRD-PARTY-NOTICES.md — запись об изменённом
   servo-net (MPL-2.0).
+
+## Правила расширений на Servo (declarativeNetRequest)
+
+Блокировщик (MV3) на Servo — правила из `runtime::dnr`, применяемые к каждому
+запросу вкладки через `WebResourceLoad` (`engines/velocity-servo/src/filter.rs`,
+`by_extensions`): блокировка — пустой ответ 403; перенаправление — внутренний
+редирект, которым слой сети Servo продолжает запрос по новому адресу
+(`engines/patches/servo-net`, `request_interceptor.rs`, пункт 9: ответ 307 с
+заголовком `x-velocity-internal-redirect` не отдаётся странице, а запрос
+уходит по `Location`). Проверка: `velocity-servo-extcheck --host` — правило
+блокирует скрипт, перенаправляет другой на файл расширения и убирает параметр
+из адреса запроса (`an_extension_s_network_rules_block_and_redirect_on_servo`).

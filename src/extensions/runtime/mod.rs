@@ -10,12 +10,18 @@
 
 pub mod access;
 pub mod action;
+pub mod alarms;
+pub mod button_image;
 pub mod calls;
 pub mod content_scripts;
+pub mod dnr;
+pub mod host;
 pub mod i18n;
 pub mod messaging;
 pub mod patterns;
 pub mod resources;
 pub mod scripting;
 pub mod storage;
+pub mod tab_events;
 pub mod tabs;
+pub mod windows_api;

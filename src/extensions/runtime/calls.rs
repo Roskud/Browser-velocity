@@ -37,7 +37,15 @@ pub struct Extension {
     declared: Vec<ContentScript>,
     pub scripts: Scripts,
     storage: HashMap<Area, StorageArea>,
+    /// Its alarms (`chrome.alarms`), for this run of the browser.
+    pub alarms: super::alarms::Alarms,
+    /// Its network rules (`chrome.declarativeNetRequest`).
+    pub net_rules: super::dnr::ExtensionRules,
 }
+
+/// The files where an extension's network rules it changed are kept.
+const DNR_ENABLED_FILE: &str = "dnr-enabled-rulesets.json";
+const DNR_DYNAMIC_FILE: &str = "dnr-dynamic-rules.json";
 
 /// The file of the permissions it was given after install.
 fn granted_file(data_dir: &std::path::Path) -> PathBuf {
@@ -65,6 +73,24 @@ impl Extension {
         }
         let declared = content_scripts::declared(manifest.document());
         let scripts = scripting::load(&data_dir);
+        let read = |name: &str| {
+            std::fs::read(data_dir.join(name))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        };
+        let enabled: Option<Vec<String>> = read(DNR_ENABLED_FILE).and_then(|list| {
+            list.as_array().map(|ids| {
+                ids.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+        });
+        let mut net_rules =
+            super::dnr::ExtensionRules::load(manifest.document(), &files_dir, enabled.as_deref());
+        if let Some(dynamic) = read(DNR_DYNAMIC_FILE) {
+            let _ = net_rules.update(false, &json!({ "addRules": dynamic }));
+        }
         Extension {
             id,
             files_dir,
@@ -75,7 +101,24 @@ impl Extension {
             declared,
             scripts,
             storage: HashMap::new(),
+            alarms: Default::default(),
+            net_rules,
         }
+    }
+
+    /// Keeps what the extension changed of its network rules.
+    fn save_net_rules(&self) -> std::io::Result<()> {
+        std::fs::create_dir_all(&self.data_dir)?;
+        for (name, value) in [
+            (DNR_ENABLED_FILE, json!(self.net_rules.enabled_ids())),
+            (DNR_DYNAMIC_FILE, self.net_rules.listed(false, &Value::Null)),
+        ] {
+            let path = self.data_dir.join(name);
+            let fresh = path.with_extension("json.new");
+            std::fs::write(&fresh, serde_json::to_vec(&value)?)?;
+            std::fs::rename(&fresh, &path)?;
+        }
+        Ok(())
     }
 
     fn save_granted(&self) -> std::io::Result<()> {
@@ -132,6 +175,10 @@ pub enum Request {
     /// Ask the user whether it may have these (checked: its manifest names
     /// them); the answer comes to [`Runtime::permission_decision`].
     AskPermissions(Wanted),
+    /// Open (`Create`: an address checked to be a page of the extension or
+    /// a website), change (`Update`) or close (`Remove`) a window
+    /// (`chrome.windows`); the window is one the extension may know of.
+    Window(crate::extensions::windows::Request),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -139,6 +186,14 @@ pub struct Pending {
     pub to: Endpoint,
     pub id: u64,
     pub request: Request,
+}
+
+/// What the extensions' network rules do with a request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NetAction {
+    Block,
+    /// To this address.
+    Redirect(String),
 }
 
 /// What follows a bridge message.
@@ -195,11 +250,254 @@ pub struct Runtime {
     /// Content scripts whose channel the page's own scripts cannot reach
     /// (see [`Runtime::part_sealed`]).
     sealed: BTreeSet<Endpoint>,
+    /// Extensions told `onInstalled` or `onStartup` in this run.
+    lifecycle_told: BTreeSet<String>,
+    /// Tabs whose page an extension's `allowAllRequests` rule let through,
+    /// with that rule's priority.
+    allowed_pages: HashMap<(String, u64), i64>,
+    /// The time to take as now, in tests (else the system's clock).
+    fixed_now: Option<f64>,
+    /// The browser's windows, and the one the user is in.
+    windows: Vec<super::windows_api::WindowInfo>,
+    focused_window: Option<u64>,
+}
+
+/// Now, in milliseconds since the Unix epoch (as `Date.now()`).
+fn system_now() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|since| since.as_secs_f64() * 1000.0)
+        .unwrap_or(0.0)
 }
 
 impl Runtime {
     pub fn add(&mut self, extension: Extension) {
         self.extensions.insert(extension.id.clone(), extension);
+    }
+
+    /// Takes an extension away (disabled, removed, or to be loaded again
+    /// with new files): each of its running parts is stopped, and the
+    /// ports other parts had with them close.
+    pub fn remove(&mut self, extension: &str) -> Effects {
+        let mut effects = Effects::default();
+        for part in self.router.running_of(extension) {
+            let stopped = self.part_stopped(&part);
+            effects.send.extend(stopped.send);
+        }
+        self.extensions.remove(extension);
+        // Messages to its parts have nowhere to go now.
+        effects.send.retain(|(to, _)| to.extension != extension);
+        effects
+    }
+
+    /// The browser's tabs changed from `before` to `after`: each
+    /// extension's background and pages hear of it (`tabs.onCreated`,
+    /// `onUpdated`, `onActivated`, `onRemoved`) - of private tabs only if
+    /// it is allowed in private windows, and with a tab's address only if
+    /// it may see it.
+    pub fn tabs_changed(&self, before: &[TabInfo], after: &[TabInfo]) -> Effects {
+        let mut effects = Effects::default();
+        let changes = super::tab_events::changes(before, after);
+        if changes.is_empty() {
+            return effects;
+        }
+        let tab_of = |id: u64| after.iter().chain(before.iter()).find(|tab| tab.id == id);
+        for ext in self.extensions.values() {
+            let listeners: Vec<Endpoint> = self
+                .router
+                .running_of(&ext.id)
+                .into_iter()
+                .filter(|part| !matches!(part.place, Place::ContentScript { .. }))
+                .collect();
+            if listeners.is_empty() {
+                continue;
+            }
+            for change in &changes {
+                let id = match change {
+                    super::tab_events::Change::Created(tab)
+                    | super::tab_events::Change::Updated { now: tab, .. } => tab.id,
+                    super::tab_events::Change::Activated { tab, .. }
+                    | super::tab_events::Change::Removed { tab, .. } => *tab,
+                };
+                let Some(tab) = tab_of(id) else {
+                    continue;
+                };
+                if tab.private && !ext.access.private_allowed {
+                    continue;
+                }
+                let with_url = ext.access.may_see_url(&tab.url, Some(tab.id));
+                let Some((name, args)) = super::tab_events::event(change, with_url) else {
+                    continue;
+                };
+                let message = json!({"type": "event", "name": name, "args": args});
+                for part in &listeners {
+                    effects.to(part, message.clone());
+                }
+            }
+        }
+        effects
+    }
+
+    /// An extension's background started: the first time in this run of
+    /// the browser it hears `runtime.onInstalled` (first run of this
+    /// extension, or of a new version of it) or else `runtime.onStartup`.
+    /// The version it last ran is kept in its data folder.
+    pub fn background_started(&mut self, extension: &str) -> Effects {
+        let mut effects = Effects::default();
+        let Some(ext) = self.extensions.get(extension) else {
+            return effects;
+        };
+        if !self.lifecycle_told.insert(extension.to_string()) {
+            return effects;
+        }
+        let file = ext.data_dir.join("last-version");
+        let version = ext.manifest.version.clone();
+        let last = std::fs::read_to_string(&file).ok();
+        let (name, args) = match last.as_deref().map(str::trim) {
+            None => ("runtime.onInstalled", json!([{"reason": "install"}])),
+            Some(previous) if previous != version => (
+                "runtime.onInstalled",
+                json!([{"reason": "update", "previousVersion": previous}]),
+            ),
+            Some(_) => ("runtime.onStartup", json!([])),
+        };
+        if last.as_deref().map(str::trim) != Some(version.as_str()) {
+            let written = std::fs::create_dir_all(&ext.data_dir)
+                .and_then(|()| std::fs::write(&file, &version));
+            if let Err(error) = written {
+                tracing::warn!(%extension, %error, "the version an extension ran could not be kept");
+            }
+        }
+        let background = Endpoint {
+            extension: extension.to_string(),
+            place: Place::Background,
+        };
+        effects.to(
+            &background,
+            json!({"type": "event", "name": name, "args": args}),
+        );
+        effects
+    }
+
+    /// The browser's windows now: extensions hear `windows.onCreated` and
+    /// `windows.onRemoved` (of private ones only if allowed there).
+    pub fn set_windows(&mut self, windows: Vec<super::windows_api::WindowInfo>) -> Effects {
+        let mut effects = Effects::default();
+        let before = std::mem::replace(&mut self.windows, windows);
+        let (created, removed) = super::windows_api::changes(&before, &self.windows);
+        for ext in self.extensions.values() {
+            let visible = |window: &super::windows_api::WindowInfo| {
+                !window.private || ext.access.private_allowed
+            };
+            let mut events = Vec::new();
+            for window in created.iter().filter(|window| visible(window)) {
+                let focused = self.focused_window == Some(window.id);
+                events.push(json!({"type": "event", "name": "windows.onCreated",
+                    "args": [super::windows_api::window_json(window, focused, None)]}));
+            }
+            for window in removed.iter().filter(|window| visible(window)) {
+                events.push(
+                    json!({"type": "event", "name": "windows.onRemoved", "args": [window.id]}),
+                );
+            }
+            self.to_listeners(&ext.id, events, &mut effects);
+        }
+        effects
+    }
+
+    /// The user is in `window` now (None: in none of the browser's):
+    /// extensions hear `windows.onFocusChanged` (-1 for none, or for a
+    /// private window one is not allowed in).
+    pub fn window_focused(&mut self, window: Option<u64>) -> Effects {
+        let mut effects = Effects::default();
+        if self.focused_window == window {
+            return effects;
+        }
+        self.focused_window = window;
+        let private = window.is_some_and(|id| {
+            self.windows
+                .iter()
+                .any(|known| known.id == id && known.private)
+        });
+        for ext in self.extensions.values() {
+            let id = match window {
+                Some(id) if !private || ext.access.private_allowed => json!(id),
+                _ => json!(crate::extensions::windows::WINDOW_ID_NONE),
+            };
+            let event = json!({"type": "event", "name": "windows.onFocusChanged", "args": [id]});
+            self.to_listeners(&ext.id, vec![event], &mut effects);
+        }
+        effects
+    }
+
+    /// Sends `events` to an extension's background and pages.
+    fn to_listeners(&self, extension: &str, events: Vec<Value>, effects: &mut Effects) {
+        if events.is_empty() {
+            return;
+        }
+        for part in self.router.running_of(extension) {
+            if matches!(part.place, Place::ContentScript { .. }) {
+                continue;
+            }
+            for event in &events {
+                effects.to(&part, event.clone());
+            }
+        }
+    }
+
+    /// Window `id` as `chrome.windows.Window` for `extension`, with its
+    /// tabs; None if it may not know of it.
+    pub fn window_value(&self, extension: &str, id: u64, tabs: &[TabInfo]) -> Option<Value> {
+        let ext = self.extensions.get(extension)?;
+        let window = self
+            .windows
+            .iter()
+            .find(|window| window.id == id && (!window.private || ext.access.private_allowed))?;
+        let with_url = |tab: &TabInfo| ext.access.may_see_url(&tab.url, Some(tab.id));
+        Some(super::windows_api::window_json(
+            window,
+            self.focused_window == Some(id),
+            Some((tabs, &with_url)),
+        ))
+    }
+
+    /// Takes `now` as the time from here on (tests).
+    pub fn set_now(&mut self, now: f64) {
+        self.fixed_now = Some(now);
+    }
+
+    fn now(&self) -> f64 {
+        self.fixed_now.unwrap_or_else(system_now)
+    }
+
+    /// The alarms due at `now` fire: each extension's background hears
+    /// `alarms.onAlarm`. Returns when the next is due, if any.
+    pub fn alarms_due(&mut self, now: f64) -> (Effects, Option<f64>) {
+        let mut effects = Effects::default();
+        let mut next: Option<f64> = None;
+        for ext in self.extensions.values_mut() {
+            let background = Endpoint {
+                extension: ext.id.clone(),
+                place: Place::Background,
+            };
+            for alarm in ext.alarms.due(now) {
+                if self.router.is_running(&background) {
+                    effects.to(
+                        &background,
+                        json!({"type": "event", "name": "alarms.onAlarm", "args": [alarm.to_json()]}),
+                    );
+                }
+            }
+            if let Some(due) = ext.alarms.next_due() {
+                next = Some(next.map_or(due, |next: f64| next.min(due)));
+            }
+        }
+        (effects, next)
+    }
+
+    /// Is this part running (started and not stopped)?
+    pub fn is_running(&self, endpoint: &Endpoint) -> bool {
+        self.router.is_running(endpoint)
     }
 
     /// A part started: its page or frame has the API and listens.
@@ -695,6 +993,38 @@ impl Runtime {
                     },
                 }
             }
+            _ if namespace == "windows" => self.windows_call(caller, id, name, args, tabs, effects),
+            _ if namespace == "declarativeNetRequest" => {
+                self.dnr_call(extension.clone(), name, args)
+            }
+            _ if namespace == "alarms" => {
+                let now = self.now();
+                let ext = self
+                    .extensions
+                    .get_mut(extension)
+                    .expect("checked in from_part");
+                if !ext.access.has("alarms") {
+                    return fail("The \"alarms\" permission is required.");
+                }
+                let alarms = &mut ext.alarms;
+                match name {
+                    "create" => match alarms.create(arg(0), arg(1), now) {
+                        Ok(()) => Outcome::Now(Ok(None)),
+                        Err(error) => fail(error),
+                    },
+                    "get" => Outcome::Now(Ok(alarms.get(arg(0)).map(|alarm| alarm.to_json()))),
+                    "getAll" => ok(Value::Array(
+                        alarms
+                            .all()
+                            .into_iter()
+                            .map(|alarm| alarm.to_json())
+                            .collect(),
+                    )),
+                    "clear" => ok(json!(alarms.clear(arg(0)))),
+                    "clearAll" => ok(json!(alarms.clear_all())),
+                    _ => fail(format!("{method} is not supported in Velocity yet")),
+                }
+            }
             _ if namespace == "scripting" => {
                 let ext = self
                     .extensions
@@ -737,6 +1067,237 @@ impl Runtime {
                 }
             }
             _ => fail(format!("{method} is not supported in Velocity yet")),
+        }
+    }
+
+    fn dnr_call(&mut self, extension: String, name: &str, args: &[Value]) -> Outcome {
+        let arg = |index: usize| args.get(index).unwrap_or(&Value::Null);
+        let Some(ext) = self.extensions.get_mut(&extension) else {
+            return fail("No extension.");
+        };
+        if !ext.access.has("declarativeNetRequest")
+            && !ext.access.has("declarativeNetRequestWithHostAccess")
+        {
+            return fail("The \"declarativeNetRequest\" permission is required.");
+        }
+        let rules = &mut ext.net_rules;
+        let before = rules.clone();
+        let changed = match name {
+            "getDynamicRules" => return ok(rules.listed(false, arg(0))),
+            "getSessionRules" => return ok(rules.listed(true, arg(0))),
+            "getEnabledRulesets" => return ok(json!(rules.enabled_ids())),
+            "getAvailableStaticRuleCount" => {
+                let used: usize = rules
+                    .static_sets
+                    .values()
+                    .filter(|(on, _)| *on)
+                    .map(|(_, set)| set.len())
+                    .sum();
+                return ok(json!(300_000usize.saturating_sub(used)));
+            }
+            // No regular-expression engine: no regexFilter is taken.
+            "isRegexSupported" => {
+                return ok(json!({"isSupported": false, "reason": "syntaxError"}))
+            }
+            "updateSessionRules" => {
+                return match rules.update(true, arg(0)) {
+                    Ok(()) => Outcome::Now(Ok(None)),
+                    Err(error) => fail(error),
+                }
+            }
+            "updateDynamicRules" => rules.update(false, arg(0)),
+            "updateEnabledRulesets" => rules.set_enabled(arg(0)),
+            _ => {
+                return fail(format!(
+                    "declarativeNetRequest.{name} is not supported in Velocity yet"
+                ))
+            }
+        };
+        match changed {
+            Err(error) => fail(error),
+            Ok(()) => {
+                if let Err(error) = ext.save_net_rules() {
+                    // Not kept: not made either.
+                    ext.net_rules = before;
+                    return fail(format!("The change could not be saved: {error}"));
+                }
+                Outcome::Now(Ok(None))
+            }
+        }
+    }
+
+    /// What the extensions' network rules do with a request (`private`: it
+    /// is a private tab's): block it, send it elsewhere, or nothing.
+    pub fn net_request(
+        &mut self,
+        request: &super::dnr::RequestInfo,
+        private: bool,
+    ) -> Option<NetAction> {
+        use super::dnr::{best, redirected, Action, ResourceType};
+        if !matches!(request.url.scheme(), "http" | "https" | "ws" | "wss") {
+            return None;
+        }
+        let address = request.url.as_str();
+        // The strongest action so far: a block (3), a redirect (2), an
+        // upgrade (1).
+        let mut outcome: Option<(u8, NetAction)> = None;
+        for ext in self.extensions.values() {
+            let plain = ext.access.has("declarativeNetRequest");
+            if !plain && !ext.access.has("declarativeNetRequestWithHostAccess") {
+                continue;
+            }
+            if private && !ext.access.private_allowed {
+                continue;
+            }
+            let Some(rule) = best(ext.net_rules.applying(), request) else {
+                if request.resource_type == ResourceType::MainFrame {
+                    if let Some(tab) = request.tab {
+                        self.allowed_pages.remove(&(ext.id.clone(), tab));
+                    }
+                }
+                continue;
+            };
+            let host_access = ext.access.may_access(address, request.tab);
+            if !plain && !host_access {
+                continue;
+            }
+            // A page an allowAllRequests rule let through: only a rule of a
+            // higher priority acts on its requests.
+            if let Some(tab) = request.tab {
+                let key = (ext.id.clone(), tab);
+                if request.resource_type == ResourceType::MainFrame {
+                    self.allowed_pages.remove(&key);
+                    if rule.action == Action::AllowAllRequests {
+                        self.allowed_pages.insert(key, rule.priority);
+                        continue;
+                    }
+                } else if self
+                    .allowed_pages
+                    .get(&key)
+                    .is_some_and(|priority| rule.priority <= *priority)
+                {
+                    continue;
+                }
+            }
+            let action = match &rule.action {
+                Action::Allow | Action::AllowAllRequests => continue,
+                Action::Block => (3, NetAction::Block),
+                Action::UpgradeScheme => {
+                    let scheme = match request.url.scheme() {
+                        "http" => "https",
+                        "ws" => "wss",
+                        _ => continue,
+                    };
+                    let mut upgraded = request.url.clone();
+                    if upgraded.set_scheme(scheme).is_err() {
+                        continue;
+                    }
+                    (1, NetAction::Redirect(upgraded.to_string()))
+                }
+                Action::Redirect(redirect) => {
+                    // A redirect needs access to the address, as in Chrome.
+                    if !host_access {
+                        continue;
+                    }
+                    match redirected(redirect, request.url, &ext.id) {
+                        Some(to) if to != address => (2, NetAction::Redirect(to)),
+                        _ => continue,
+                    }
+                }
+            };
+            // Across extensions: a block, then a redirect, then an upgrade
+            // (the first extension's, of equal ones).
+            if outcome.as_ref().is_none_or(|(rank, _)| action.0 > *rank) {
+                outcome = Some(action);
+            }
+        }
+        outcome.map(|(_, action)| action)
+    }
+
+    fn windows_call(
+        &mut self,
+        caller: &Caller,
+        id: u64,
+        name: &str,
+        args: &[Value],
+        tabs: &[TabInfo],
+        effects: &mut Effects,
+    ) -> Outcome {
+        use crate::extensions::windows::{target_of, Request as Asked, Target};
+        let extension = caller.endpoint.extension.clone();
+        let Some(ext) = self.extensions.get(&extension) else {
+            return fail("No extension.");
+        };
+        let asked = match Asked::parse(name, args, &caller.url) {
+            Ok(asked) => asked,
+            Err(error) => return fail(error),
+        };
+        let private_allowed = ext.access.private_allowed;
+        let visible: Vec<u64> = self
+            .windows
+            .iter()
+            .filter(|window| !window.private || private_allowed)
+            .map(|window| window.id)
+            .collect();
+        let known = |id: i64| u64::try_from(id).ok().filter(|id| visible.contains(id));
+        let populated = |id: u64, populate: bool| -> Option<Value> {
+            let mut value = self.window_value(&extension, id, tabs)?;
+            if !populate {
+                if let Some(fields) = value.as_object_mut() {
+                    fields.remove("tabs");
+                }
+            }
+            Some(value)
+        };
+        match asked {
+            Asked::Get {
+                id: window,
+                populate,
+            } => match known(window).and_then(|w| populated(w, populate)) {
+                Some(value) => ok(value),
+                None => fail(format!("No window with id: {window}.")),
+            },
+            Asked::GetCurrent { populate, .. } => {
+                let current = if name == "getLastFocused" {
+                    caller.windows.last_focused
+                } else {
+                    caller.windows.current.or(caller.windows.last_focused)
+                };
+                match current
+                    .filter(|w| visible.contains(w))
+                    .and_then(|w| populated(w, populate))
+                {
+                    Some(value) => ok(value),
+                    None => fail("No current window"),
+                }
+            }
+            Asked::GetAll { populate, types } => ok(Value::Array(
+                self.windows
+                    .iter()
+                    .filter(|window| visible.contains(&window.id))
+                    .filter(|window| {
+                        types.as_ref().is_none_or(|types| {
+                            types.iter().any(|kind| kind == window.kind.as_str())
+                        })
+                    })
+                    .filter_map(|window| populated(window.id, populate))
+                    .collect(),
+            )),
+            Asked::Create { ref url, .. } => {
+                if let Some(url) = url {
+                    if target_of(url, &extension) == Target::Refused {
+                        return fail(format!("The address {url:?} cannot be opened in a window."));
+                    }
+                }
+                self.request(caller, id, Request::Window(asked), effects)
+            }
+            Asked::Update { id: window, .. } | Asked::Remove { id: window } => {
+                if known(window).is_none() {
+                    return fail(format!("No window with id: {window}."));
+                }
+                self.request(caller, id, Request::Window(asked), effects)
+            }
+            _ => fail(format!("chrome.windows.{name} is not offered")),
         }
     }
 

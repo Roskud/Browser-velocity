@@ -263,3 +263,106 @@ test("permissions and scripting go to the browser, and their events come back", 
     ["scripting.registerContentScripts", [[{ id: "a", matches: ["*://www.youtube.com/*"], js: ["c.js"] }]]],
   ]);
 });
+
+test("setIcon's drawn pixels reach the browser as bytes, one image or one per size", async ({ page }) => {
+  await open(page, { name: "Test", version: "1", action: {} });
+  const sent = await page.evaluate(() => {
+    const canvas = new OffscreenCanvas(2, 1);
+    const context = canvas.getContext("2d");
+    context.fillStyle = "rgb(255, 0, 0)";
+    context.fillRect(0, 0, 1, 1);
+    const image = context.getImageData(0, 0, 2, 1);
+    chrome.action.setIcon({ imageData: image, tabId: 3 });
+    chrome.action.setIcon({ imageData: { 16: image, 32: image } }, () => {});
+    chrome.action.setIcon({ path: "icon.png" });
+    return window.sent;
+  });
+  const bytes = Buffer.from([255, 0, 0, 255, 0, 0, 0, 0]).toString("base64");
+  const one = { width: 2, height: 1, rgba: bytes };
+  expect(sent.map((m) => [m.method, m.args])).toEqual([
+    ["action.setIcon", [{ imageData: one, tabId: 3 }]],
+    ["action.setIcon", [{ imageData: { 16: one, 32: one } }]],
+    ["action.setIcon", [{ path: "icon.png" }]],
+  ]);
+});
+
+test("an install told before the background listens is kept for its first listener", async ({ page }) => {
+  await open(page);
+  const heard = await page.evaluate(
+    () =>
+      new Promise((resolve) => {
+        // The browser tells of it before the background's script ran.
+        window.deliver({ type: "event", name: "runtime.onInstalled", args: [{ reason: "install" }] });
+        const got = [];
+        chrome.runtime.onInstalled.addListener((details) => got.push(details));
+        // Told once only: a second listener gets nothing.
+        chrome.runtime.onInstalled.addListener((details) => got.push({ second: details }));
+        // Other events are not kept.
+        window.deliver({ type: "event", name: "tabs.onCreated", args: [{ id: 1 }] });
+        const tabs = [];
+        chrome.tabs.onCreated.addListener((tab) => tabs.push(tab));
+        setTimeout(() => resolve({ got, tabs }), 50);
+      })
+  );
+  expect(heard).toEqual({ got: [{ reason: "install" }], tabs: [] });
+});
+
+test("alarms: there with their permission, Chrome's argument forms, onAlarm", async ({ page }) => {
+  await open(page, { name: "Test", version: "1", permissions: ["alarms"] });
+  const seen = await page.evaluate(async () => {
+    const fired = [];
+    chrome.alarms.onAlarm.addListener((alarm) => fired.push(alarm.name));
+    chrome.alarms.create({ delayInMinutes: 1 });
+    chrome.alarms.create("poll", { periodInMinutes: 5 });
+    chrome.alarms.get(() => {});
+    chrome.alarms.clear("poll", () => {});
+    window.deliver({ type: "event", name: "alarms.onAlarm", args: [{ name: "poll", scheduledTime: 1 }] });
+    return { sent: window.sent.map((m) => [m.method, m.args]), fired };
+  });
+  expect(seen.sent).toEqual([
+    ["alarms.create", [null, { delayInMinutes: 1 }]],
+    ["alarms.create", ["poll", { periodInMinutes: 5 }]],
+    ["alarms.get", [null]],
+    ["alarms.clear", ["poll"]],
+  ]);
+  expect(seen.fired).toEqual(["poll"]);
+});
+
+test("without the alarms permission there is no chrome.alarms", async ({ page }) => {
+  await open(page);
+  expect(await page.evaluate(() => typeof chrome.alarms)).toBe("undefined");
+});
+
+test("windows: calls go to the browser, its events come back", async ({ page }) => {
+  await open(page);
+  const seen = await page.evaluate(() => {
+    const focus = [];
+    chrome.windows.onFocusChanged.addListener((id) => focus.push(id));
+    chrome.windows.getCurrent({ populate: true }, () => {});
+    chrome.windows.get(chrome.windows.WINDOW_ID_CURRENT);
+    chrome.windows.create({ url: "popup.html", type: "popup", width: 400, height: 600 });
+    window.deliver({ type: "event", name: "windows.onFocusChanged", args: [chrome.windows.WINDOW_ID_NONE] });
+    return { sent: window.sent.map((m) => [m.method, m.args]), focus };
+  });
+  expect(seen.sent).toEqual([
+    ["windows.getCurrent", [{ populate: true }]],
+    ["windows.get", [-2]],
+    ["windows.create", [{ url: "popup.html", type: "popup", width: 400, height: 600 }]],
+  ]);
+  expect(seen.focus).toEqual([-1]);
+});
+
+test("declarativeNetRequest: there with its permission, its calls go to the browser", async ({ page }) => {
+  await open(page, { name: "Blocker", version: "1", permissions: ["declarativeNetRequest"] });
+  const sent = await page.evaluate(() => {
+    const dnr = chrome.declarativeNetRequest;
+    dnr.updateDynamicRules({ addRules: [{ id: 1, action: { type: "block" }, condition: { urlFilter: "||ads.example^" } }] });
+    dnr.getEnabledRulesets(() => {});
+    return { sent: window.sent.map((m) => [m.method, m.args]), max: dnr.MAX_NUMBER_OF_DYNAMIC_RULES };
+  });
+  expect(sent.sent).toEqual([
+    ["declarativeNetRequest.updateDynamicRules", [{ addRules: [{ id: 1, action: { type: "block" }, condition: { urlFilter: "||ads.example^" } }] }]],
+    ["declarativeNetRequest.getEnabledRulesets", []],
+  ]);
+  expect(sent.max).toBe(30000);
+});

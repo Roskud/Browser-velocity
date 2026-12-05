@@ -63,12 +63,29 @@
     };
   }
 
-  /** An event: addListener, removeListener, hasListener(s). */
-  function event() {
+  /**
+   * An event: addListener, removeListener, hasListener(s). A `held` event
+   * that comes before anyone listens is kept for the first listener (the
+   * browser may tell of an install before the background's script ran).
+   */
+  function event(held) {
     const listeners = new Set();
+    let kept = null;
     return {
       addListener(listener) {
-        if (typeof listener === "function") listeners.add(listener);
+        if (typeof listener !== "function") return;
+        listeners.add(listener);
+        if (kept) {
+          const args = kept;
+          kept = null;
+          setTimeout(() => {
+            try {
+              listener(...args);
+            } catch (error) {
+              console.error(error);
+            }
+          });
+        }
       },
       removeListener(listener) {
         listeners.delete(listener);
@@ -80,6 +97,10 @@
         return listeners.size > 0;
       },
       dispatch(...args) {
+        if (held && listeners.size === 0) {
+          kept = args;
+          return [];
+        }
         const results = [];
         for (const listener of [...listeners]) {
           try {
@@ -97,13 +118,17 @@
     "storage.onChanged": event(),
     "runtime.onMessage": event(),
     "runtime.onConnect": event(),
-    "runtime.onInstalled": event(),
-    "runtime.onStartup": event(),
+    "runtime.onInstalled": event(true),
+    "runtime.onStartup": event(true),
     "tabs.onUpdated": event(),
     "tabs.onActivated": event(),
     "tabs.onRemoved": event(),
     "tabs.onCreated": event(),
     "action.onClicked": event(),
+    "alarms.onAlarm": event(),
+    "windows.onCreated": event(),
+    "windows.onRemoved": event(),
+    "windows.onFocusChanged": event(),
     "permissions.onAdded": event(),
     "permissions.onRemoved": event(),
   };
@@ -249,9 +274,34 @@
   // (V2), as the manifest has it. The browser keeps its state; every
   // namespace's call goes to it as `action.<name>`.
   const manifest = global.__velocityExtensionManifest || {};
+  // An `ImageData` does not survive JSON (its fields are the prototype's):
+  // setIcon's pixels go as {width, height, rgba: base64}, one per size.
+  function pixels(image) {
+    if (!image || typeof image.width !== "number" || !image.data) return image;
+    const bytes = image.data;
+    let binary = "";
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+      binary += String.fromCharCode.apply(null, Array.prototype.slice.call(bytes, i, i + 0x8000));
+    }
+    return { width: image.width, height: image.height, rgba: btoa(binary) };
+  }
+  function iconDetails(details) {
+    if (!details || !details.imageData) return details;
+    const image = details.imageData;
+    const out = Object.assign({}, details);
+    if (typeof image.width === "number") {
+      out.imageData = pixels(image);
+    } else {
+      out.imageData = {};
+      for (const size of Object.keys(image)) out.imageData[size] = pixels(image[size]);
+    }
+    return out;
+  }
   function button(names) {
     const out = { onClicked: events["action.onClicked"] };
     for (const [name, method] of names) out[name] = api(`action.${method}`);
+    const setIcon = out.setIcon;
+    if (setIcon) out.setIcon = (details, ...rest) => setIcon(iconDetails(details), ...rest);
     return out;
   }
   const common = [
@@ -306,6 +356,60 @@
     getRegisteredContentScripts: api("scripting.getRegisteredContentScripts"),
     unregisterContentScripts: api("scripting.unregisterContentScripts"),
     updateContentScripts: api("scripting.updateContentScripts"),
+  };
+
+  const alarms = {
+    create(...args) {
+      const callback = takeCallback(args);
+      // (name?, alarmInfo): without a name, the alarm named "".
+      const [name, info] = args.length >= 2 ? args : [null, args[0]];
+      return answer(call("alarms.create", [name ?? null, info ?? null]), callback);
+    },
+    get(...args) {
+      const callback = takeCallback(args);
+      return answer(call("alarms.get", [args[0] ?? null]), callback);
+    },
+    getAll: api("alarms.getAll"),
+    clear(...args) {
+      const callback = takeCallback(args);
+      return answer(call("alarms.clear", [args[0] ?? null]), callback);
+    },
+    clearAll: api("alarms.clearAll"),
+    onAlarm: events["alarms.onAlarm"],
+  };
+
+  // The browser's windows (no permission needed; their tabs' addresses
+  // only as the extension may see them).
+  const windows = {
+    WINDOW_ID_NONE: -1,
+    WINDOW_ID_CURRENT: -2,
+    get: api("windows.get"),
+    getCurrent: api("windows.getCurrent"),
+    getLastFocused: api("windows.getLastFocused"),
+    getAll: api("windows.getAll"),
+    create: api("windows.create"),
+    update: api("windows.update"),
+    remove: api("windows.remove"),
+    onCreated: events["windows.onCreated"],
+    onRemoved: events["windows.onRemoved"],
+    onFocusChanged: events["windows.onFocusChanged"],
+  };
+
+  const declarativeNetRequest = {
+    MAX_NUMBER_OF_DYNAMIC_RULES: 30000,
+    MAX_NUMBER_OF_SESSION_RULES: 5000,
+    MAX_NUMBER_OF_ENABLED_STATIC_RULESETS: 50,
+    GUARANTEED_MINIMUM_STATIC_RULES: 30000,
+    DYNAMIC_RULESET_ID: "_dynamic",
+    SESSION_RULESET_ID: "_session",
+    updateDynamicRules: api("declarativeNetRequest.updateDynamicRules"),
+    getDynamicRules: api("declarativeNetRequest.getDynamicRules"),
+    updateSessionRules: api("declarativeNetRequest.updateSessionRules"),
+    getSessionRules: api("declarativeNetRequest.getSessionRules"),
+    updateEnabledRulesets: api("declarativeNetRequest.updateEnabledRulesets"),
+    getEnabledRulesets: api("declarativeNetRequest.getEnabledRulesets"),
+    getAvailableStaticRuleCount: api("declarativeNetRequest.getAvailableStaticRuleCount"),
+    isRegexSupported: api("declarativeNetRequest.isRegexSupported"),
   };
 
   const messages = global.__velocityExtensionMessages || {};
@@ -377,8 +481,17 @@
     tabs,
     i18n,
     permissions,
+    windows,
     get scripting() {
       return has.has("scripting") ? scripting : undefined;
+    },
+    get declarativeNetRequest() {
+      return has.has("declarativeNetRequest") || has.has("declarativeNetRequestWithHostAccess")
+        ? declarativeNetRequest
+        : undefined;
+    },
+    get alarms() {
+      return has.has("alarms") ? alarms : undefined;
     },
     ...buttons,
   });

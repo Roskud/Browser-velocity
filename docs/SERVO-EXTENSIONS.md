@@ -21,7 +21,61 @@ WebView2 запускает расширения Chrome сам (`src/extensions/
 | `calls` | сторона браузера у моста `api.js`: `Runtime::from_part` принимает сообщение от части расширения (фон, своя страница, content script в кадре) и возвращает, что отправить каким частям (ответы, события, сообщения, порты) и что сделать браузеру (открыть, изменить, закрыть, перезагрузить вкладку, открыть настройки расширения); права и приватные вкладки проверяются здесь; content scripts получают только `runtime.sendMessage/connect` и `storage` (без `session`), как в Chrome; `button_clicked`, `tab_navigated`, `tab_closed`, `part_started/stopped` — события браузера |
 | `resources` | что отдавать по `chrome-extension://<id>/<путь>` (для обработчика схемы, `ProtocolHandler` агента A): своим страницам — любые файлы расширения, веб-страницам и другим расширениям — только из `web_accessible_resources` (V2 — список, V3 — `matches`/`extension_ids`) с `Access-Control-Allow-Origin: *`; путь не выходит из папки (в том числе по ссылкам), `_metadata` не отдаётся; тип по расширению файла; CSP страниц: V3 — только свои скрипты и WebAssembly, расширение с более слабой политикой не обслуживается (как Chrome отказывается его загружать); V2 — политика из манифеста; страница фона `_velocity/background.html` |
 | `access` | права расширения: API из `permissions`, сайты из оставленных пользователем host-шаблонов, `activeTab`, видимость адреса вкладки, приватные окна; `chrome.permissions` — запрос только того, что названо в манифесте (`optional_*`), выдача, отзыв (обязательные не отзываются), проверка покрытия шаблонов |
+| `dnr` | `chrome.declarativeNetRequest` (MV3-блокировщики): статические наборы правил из `declarative_net_request.rule_resources` (включённые; переключение `updateEnabledRulesets` сохраняется), динамические (до 30 000, хранятся в папке данных) и сессионные (до 5 000) правила; `urlFilter` (`\|\|`, `\|`, `^`, `*`, регистр), `requestDomains`, `initiatorDomains`, `resourceTypes`, `requestMethods`, `domainType` и исключения; действия `block`, `allow`, `allowAllRequests` (страница вкладки и её запросы), `upgradeScheme`, `redirect` (`url`, `extensionPath`, `transform` с `queryTransform`). Лучшее правило расширения — по приоритету, затем allow > block > upgrade > redirect; между расширениями — block > redirect > upgrade. Права как в Chrome: с `declarativeNetRequestWithHostAccess` и для redirect нужен доступ к адресу; приватные вкладки — только если разрешены. Не делается (правило не применяется и считается): `regexFilter`, `regexSubstitution` (в браузере нет движка регулярных выражений), `modifyHeaders`; `isRegexSupported` отвечает `false`. Вызов для слоя движка — `Host::net_request(&RequestInfo) -> Option<NetAction::{Block, Redirect(url)}>` на каждый запрос вкладки, «сторонний ли» запрос говорит движок (у него список публичных суффиксов). Индекс по домену и по трём символам шаблона: замер здесь (release, Linux) — 52 000 правил читаются за ~0,15 с, 1000 запросов сопоставляются за ~1 мс (без индекса по тексту было ~420 мс) |
+| `windows_api` | `chrome.windows`: `get` (и `WINDOW_ID_CURRENT`), `getCurrent`, `getLastFocused`, `getAll` (`populate`, `windowTypes`) — из того, что браузер сказал хозяину об окнах (`Host::set_windows`) и вкладках; приватные окна — только расширениям, которым они разрешены; вкладки окна — с адресом, если расширение может его видеть. `create` (адрес — только своя страница расширения или сайт, как в сборке WebView2: разбор и проверка там же, `crate::extensions::windows`), `update`, `remove` — запрос браузеру (`Request::Window`), ответ `done(&pending, Ok(Some(window_id)))` даёт расширению окно. События `onCreated`, `onRemoved` (по `set_windows`), `onFocusChanged` (по `window_focused`; -1 — ни одно или приватное, которое ему не разрешено) |
+| `alarms` | `chrome.alarms` (право `alarms`): `create` (`when`, `delayInMinutes`, `periodInMinutes`; не раньше чем через 30 с и не чаще раза в 30 с, как в Chrome; не больше 500 на расширение), `get`, `getAll`, `clear`, `clearAll`, `onAlarm` — фону, когда браузер вызывает `Host::tick(now)` (он возвращает, когда следующий); будильники — на время работы браузера |
+| `tab_events` | события вкладок для расширений: `tabs.onCreated`, `onUpdated` (только изменившееся; адрес, заголовок и значок — если расширение может видеть адрес; обновление только того, что ему не видно, не приходит), `onActivated`, `onRemoved` (`isWindowClosing`, если в окне не осталось вкладок); приватные вкладки — только расширениям, которым разрешены приватные окна. Шлёт `Runtime::tabs_changed` фону и страницам расширения (не content scripts) при каждом `Host::set_tabs` |
+| `calls::background_started` | `runtime.onInstalled` (`install`, или `update` с `previousVersion`) при первом запуске расширения или новой версии, иначе `runtime.onStartup` — один раз за запуск браузера; последняя версия — в `last-version` в папке данных расширения. `api.js` придерживает эти два события до первого слушателя: фон узнаёт о них, даже если браузер сказал раньше, чем выполнился его скрипт |
 | `scripting` | `registerContentScripts`, `getRegisteredContentScripts`, `updateContentScripts`, `unregisterContentScripts`: проверка id, шаблонов и файлов (всё или ничего), сохранение между запусками (`persistAcrossSessions`) |
+| `host` | «хозяин» runtime, не зависящий от движка: держит `Runtime`, вкладки и окна браузера, запускает включённые расширения из плана браузера (`sync`: фон стартует, выключенное или удалённое останавливается, обновлённое перезапускается; расширение с плохим манифестом не запускается, а возвращается с причиной), ставит content scripts в кадр при начале документа (`document_started`), принимает сообщения частей (`message`: кто прислал — со слов слоя движка, не из сообщения; часть, которая не стартовала, не слышна), доставляет ответы и события, отдаёт браузеру то, что делает только он (`ForBrowser`: запросы и какие кнопки изменились), ответ браузера — `done` (созданная или изменённая вкладка уходит расширению как `tabs.Tab`) или `permission_decision`; клик по кнопке — `button_clicked` |
+
+## Хозяин runtime и слой движка (`runtime/host.rs`)
+
+Граница с агентом A (issue #16): движок — `PartIo`, всё остальное —
+`Host`.
+
+```rust
+pub trait PartIo {
+    fn deliver(&self, to: &Endpoint, message: &Value);          // в часть, через её мост
+    fn start_background(&self, extension: &str, url: &str);     // скрытый вид фона
+    fn stop_background(&self, extension: &str);
+    fn inject(&self, tab: u64, frame: u64, injections: &[(String, Injection)]); // по run_at
+}
+
+let mut host = Host::new(Box::new(io), profile_dir.join("extension-data"));
+host.sync(&plan.wanted, &|id| private_allowed(id));      // при каждом плане браузера
+host.set_windows(all_windows); host.set_tabs(all_tabs); host.window_focused(Some(window)); // при изменениях
+let next = host.tick(now_ms);                                // будильники: раз в несколько секунд или к next
+host.document_started(tab, 0, &url);                      // документ вкладки начался
+host.part_started(endpoint); host.part_stopped(&endpoint); // мост части ожил / исчез
+let out = host.message(&endpoint, &url, &json);           // сообщение моста
+for pending in out.requests { /* окно делает */ host.done(&pending, Ok(Some(tab_id))); }
+// AskPermissions → вопрос пользователю → host.permission_decision(&pending, allowed)
+// out.buttons_changed → перерисовать кнопки: host.button(id, Some(tab))
+// клик по кнопке: host.button_clicked(id, tab) → Click::Popup(path) | Clicked | Nothing
+// панель: toolbar::with_buttons(&mut bar, &|id| host.button(id, active_tab)) — заголовок,
+//   бейдж и его цвета, «выключена во вкладке»; картинка — host.button_icon(id, active_tab, 32)
+//   в карту extension_icons (data:-PNG из setIcon({imageData}) или файл расширения, не SVG)
+```
+
+Кнопка на панели (`ui/js/chrome/main.js`): заголовок — тот, что задало
+расширение; бейдж (до 4 знаков, как в Chrome) — в правом нижнем углу, с его
+цветами или цветом темы; выключенная во вкладке кнопка — приглушена. Пиксели
+`setIcon({imageData})` `api.js` шлёт как `{width, height, rgba: base64}`
+(`ImageData` не переживает JSON — раньше доходил `{}`), браузер делает из них
+PNG (`runtime/button_image.rs`).
+
+Проверено: 7 юнит-тестов `host` (запуск и остановка по плану, плохой
+манифест и id, content scripts только на своих страницах и не в приватных
+вкладках без разрешения, ответ вызвавшей части, вкладка из `tabs.create`,
+кнопка и `onClicked`, закрытие портов со вкладкой). На Servo —
+`velocity-servo-extcheck --host`: тот же пример расширения через `Host` и
+маленький слой движка (`PartIo` с очередью, как у браузера): хозяин запускает
+фон, ставит content script в страницу сайта и переносит его сообщение фону
+(ответ `{"ok":true,"stored":{"hello":1},"tab":1}`), storage — в
+`data/<id>/storage-local.json`, выключенное расширение останавливается и его
+части больше не слышны. Прогон здесь (Linux): 4 из 4; шаг в workflow «Servo
+extensions».
 
 ## Что Servo 0.8.0 даёт для расширений (по исходникам)
 

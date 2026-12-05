@@ -555,6 +555,10 @@ pub async fn main_fetch(
         .await
         .intercept_request(request, &mut response, &fetch_params.timing_info)
         .await;
+    // Velocity: the embedder may have sent the request elsewhere (an
+    // internal redirect, `request_interceptor.rs`): its address now.
+    let current_url = request.current_url();
+    let current_scheme = current_url.scheme();
 
     let mut response = match response {
         Some(response) => response,

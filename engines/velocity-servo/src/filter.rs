@@ -6,6 +6,10 @@
 use http::{HeaderMap, HeaderValue, StatusCode};
 use servo::{WebResourceLoad, WebResourceResponse};
 use velocity_browser::{
+    extensions::runtime::{
+        calls::NetAction,
+        dnr::{RequestInfo, ResourceType},
+    },
     privacy::verdict::{Purpose, Verdict, verdict},
     webview::host::ContentShared,
 };
@@ -76,4 +80,89 @@ pub fn apply(
     response.finish();
     blocked(url.into());
     None
+}
+
+/// The extensions' network rules (`declarativeNetRequest`, the runtime's
+/// `Host::net_request`) on a request of tab `tab`: blocked (an empty 403),
+/// sent elsewhere (an internal redirect, engines/patches/servo-net item 9),
+/// or given back to go on. `page`: the address of the tab's page, the
+/// request's initiator (none for the page itself).
+pub fn by_extensions(
+    load: WebResourceLoad,
+    tab: u64,
+    page: Option<&str>,
+    rules: impl FnOnce(&RequestInfo) -> Option<NetAction>,
+) -> Option<WebResourceLoad> {
+    let request = load.request();
+    let url = request.url.clone().into_url();
+    let page = page.and_then(|page| servo_url::ServoUrl::parse(page).ok());
+    let initiator = (!request.is_for_main_frame)
+        .then(|| page.as_ref().and_then(|page| page.host_str().map(str::to_string)))
+        .flatten();
+    let info = RequestInfo {
+        url: &url,
+        method: request.method.as_str(),
+        resource_type: resource_type(request),
+        initiator: initiator.as_deref(),
+        third_party: !request.is_for_main_frame
+            && page
+                .as_ref()
+                .is_some_and(|page| third_party(&request.url, page)),
+        tab: Some(tab),
+    };
+    let (status, headers) = match rules(&info)? {
+        NetAction::Block => (StatusCode::FORBIDDEN, HeaderMap::new()),
+        NetAction::Redirect(to) => {
+            let mut headers = HeaderMap::new();
+            headers.insert(http::header::LOCATION, HeaderValue::from_str(&to).ok()?);
+            headers.insert(
+                net::request_interceptor::VELOCITY_INTERNAL_REDIRECT,
+                HeaderValue::from_static("1"),
+            );
+            (StatusCode::TEMPORARY_REDIRECT, headers)
+        }
+    };
+    let mut response = load.intercept(
+        WebResourceResponse::new(url)
+            .status_code(status)
+            .headers(headers),
+    );
+    response.finish();
+    None
+}
+
+/// Is a request to `url` from a page at `page` to another site (its
+/// registrable domain, by the public suffix list)?
+fn third_party(url: &servo_url::ServoUrl, page: &servo_url::ServoUrl) -> bool {
+    use net_traits::pub_domains::registered_domain_name;
+    match (registered_domain_name(url), registered_domain_name(page)) {
+        (Some(request), Some(page)) => request != page,
+        _ => url.host_str() != page.host_str(),
+    }
+}
+
+/// The rules' type of a request, from what Servo says of it.
+fn resource_type(request: &servo::WebResourceRequest) -> ResourceType {
+    if request.is_for_main_frame {
+        return ResourceType::MainFrame;
+    }
+    match format!("{:?}", request.destination)
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "document" | "iframe" | "frame" => ResourceType::SubFrame,
+        "script" | "worker" | "sharedworker" | "serviceworker" | "audioworklet"
+        | "paintworklet" => ResourceType::Script,
+        "style" | "xslt" => ResourceType::Stylesheet,
+        "image" => ResourceType::Image,
+        "font" => ResourceType::Font,
+        "audio" | "video" | "track" => ResourceType::Media,
+        "object" | "embed" => ResourceType::Object,
+        "report" => ResourceType::CspReport,
+        "none" | "" => match request.url.scheme() {
+            "ws" | "wss" => ResourceType::WebSocket,
+            _ => ResourceType::XmlHttpRequest,
+        },
+        _ => ResourceType::Other,
+    }
 }
