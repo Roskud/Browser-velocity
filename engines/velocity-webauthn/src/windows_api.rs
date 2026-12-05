@@ -144,8 +144,11 @@ fn credentials(list: &[CredentialRef]) -> Credentials {
     Credentials { _ids: ids, entries }
 }
 
-/// A fresh cancellation id for a ceremony, kept as the current one.
-fn begin_ceremony(api: u32) -> Option<GUID> {
+/// A fresh cancellation id for a ceremony, kept as the current one, and a
+/// watch that cancels it once its time is up: the system does not keep to
+/// the timeout it is given when nobody answers its window (seen on a
+/// machine with no user: it waited on and on).
+fn begin_ceremony(api: u32, timeout_ms: u64) -> Option<GUID> {
     if api < 2 {
         return None;
     }
@@ -154,6 +157,16 @@ fn begin_ceremony(api: u32) -> Option<GUID> {
     if let Ok(mut current) = CURRENT.lock() {
         *current = Some(id);
     }
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(
+            timeout_ms.saturating_add(1000),
+        ));
+        let still = CURRENT.lock().is_ok_and(|current| *current == Some(id));
+        if still {
+            // SAFETY: the id is the one the system gave for this ceremony.
+            let _ = unsafe { WebAuthNCancelCurrentOperation(&id) };
+        }
+    });
     Some(id)
 }
 
@@ -215,7 +228,7 @@ pub fn make_credential(request: &Registration, context: Context) -> Result<Attes
     };
     let mut exclude = credentials(&request.exclude);
     let version = make_credential_version(api);
-    let mut cancel = begin_ceremony(api);
+    let mut cancel = begin_ceremony(api, request.timeout_ms);
     let mut options = WEBAUTHN_AUTHENTICATOR_MAKE_CREDENTIAL_OPTIONS {
         dwVersion: version,
         dwTimeoutMilliseconds: request.timeout_ms.min(u64::from(u32::MAX)) as u32,
@@ -298,7 +311,7 @@ pub fn get_assertion(request: &Assertion, context: Context) -> Result<Signature,
     };
     let mut allow = credentials(&request.allow);
     let version = get_assertion_version(api);
-    let mut cancel = begin_ceremony(api);
+    let mut cancel = begin_ceremony(api, request.timeout_ms);
     let mut options = WEBAUTHN_AUTHENTICATOR_GET_ASSERTION_OPTIONS {
         dwVersion: version,
         dwTimeoutMilliseconds: request.timeout_ms.min(u64::from(u32::MAX)) as u32,
