@@ -10,7 +10,11 @@ on:
     branches: [main]
     paths:
       - "engines/servo-netcheck/**"
-      - "engines/patches/**"
+      # The patches it is built with (engines/servo-netcheck/Cargo.toml).
+      - "engines/patches/servo-net/**"
+      - "engines/patches/servo-url/**"
+      - "engines/patches/servo-storage/**"
+      - "engines/patches/sea-query-rusqlite/**"
       - ".github/workflows/servo-netcheck.yml"
 
 concurrency:

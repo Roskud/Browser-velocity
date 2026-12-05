@@ -79,7 +79,7 @@ impl servo::protocol_handler::ProtocolHandler for ExtensionFiles {
 try { localStorage.setItem('k', 'kept'); storage = localStorage.getItem('k'); } catch (e) { storage = 'error ' + e.name; }\
 let own = 'none';\
 try { own = await (await fetch('/data.txt')).text(); } catch (e) { own = 'error ' + e; }\
-document.title = JSON.stringify({ origin: location.origin, secure: isSecureContext, storage, own });"
+document.title = JSON.stringify({ origin: self.origin, secure: isSecureContext, storage, own, location: location.origin });"
                     .to_string(),
                 "text/javascript; charset=utf-8",
             ),
@@ -528,14 +528,18 @@ fn online(report: &mut Report) {
         },
         Duration::from_secs(30),
     );
+    // The document's origin is `self.origin`. `location.origin` follows the
+    // URL standard, which gives a scheme it does not know "null" (Chrome
+    // departs from it there; docs/SERVO-EXTENSIONS.md): reported, not
+    // required.
     let title = extension.title.borrow().clone().unwrap_or_default();
     let expected = format!(
-        "{{\"origin\":\"chrome-extension://{EXTENSION_ID}\",\"secure\":true,\"storage\":\"kept\",\"own\":\"own file\"}}"
+        "{{\"origin\":\"chrome-extension://{EXTENSION_ID}\",\"secure\":true,\"storage\":\"kept\",\"own\":\"own file\","
     );
     report.check(
         "extension_pages_have_their_own_origin",
-        title == expected,
-        format!("the page reported {title:?}; expected {expected:?}"),
+        title.starts_with(&expected),
+        format!("the page reported {title:?}; expected it to begin {expected:?}"),
     );
     drop(extension_view);
     drop(webview);
