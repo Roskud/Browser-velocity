@@ -8,6 +8,11 @@ name: Servo
 
 on:
   workflow_dispatch:
+    inputs:
+      selftest_runs:
+        description: "Self-test runs in a row (each with a profile of its own), to catch a rare hang"
+        required: false
+        default: "1"
   push:
     branches: [main]
     paths:
@@ -203,20 +208,25 @@ jobs:
         # printed as UTF-8, not in the console's code page.
         env:
           PYTHONIOENCODING: utf-8
+          SELFTEST_RUNS: ${{ inputs.selftest_runs || '1' }}
         run: |
+          # One run of the self-test; several (workflow_dispatch's
+          # selftest_runs) each have a profile and a report of their own.
+          run_once() {
+            suffix="$1"
           exe=target/release/velocity-servo
           if [ "$RUNNER_OS" = "Windows" ]; then exe="$exe.exe"; fi
           set +e
           if [ "$RUNNER_OS" = "Linux" ]; then
             # As the stable build's: a window manager, a D-Bus session and a
             # recording DNS server (scripts/linux-selftest.sh).
-            out="$RUNNER_TEMP/velocity-servo-selftest"
+            out="$RUNNER_TEMP/velocity-servo-selftest$suffix"
             data="$out/data"
             report="$out/report.json"
             sudo ../../scripts/linux-selftest.sh "$exe" "$out"
           else
-            data="$RUNNER_TEMP/velocity-servo-data"
-            report="$RUNNER_TEMP/velocity-servo-selftest.json"
+            data="$RUNNER_TEMP/velocity-servo-data$suffix"
+            report="$RUNNER_TEMP/velocity-servo-selftest$suffix.json"
             # The whole exit code: git's bash shows a process ended by an
             # exception (an NTSTATUS such as 0xC0000005) as 127.
             EXE="$(cygpath -w "$exe")" DATA="$(cygpath -w "$data")" REPORT="$(cygpath -w "$report")" \
@@ -279,11 +289,20 @@ jobs:
           fi
           echo "== browser log (tail) =="
           tail -n 200 "$data/logs/velocity.log" || true
-          test -f "$report"
           # A failed step, or a browser that did not end cleanly (a crash on
-          # the way out included), fails the job.
-          test "$verdict" -eq 0
-          test "$code" -eq 0
+          # the way out included), fails the run.
+          [ -f "$report" ] && [ "$verdict" -eq 0 ] && [ "$code" -eq 0 ]
+          }
+          runs="${SELFTEST_RUNS:-1}"
+          [[ "$runs" =~ ^[1-9][0-9]?$ ]] || { echo "::error::selftest_runs must be 1-99"; exit 1; }
+          failed=0
+          for i in $(seq 1 "$runs"); do
+            suffix=""
+            if [ "$runs" -gt 1 ]; then suffix="-$i"; echo "##### self-test run $i of $runs #####"; fi
+            run_once "$suffix" || { failed=$((failed + 1)); echo "##### run $i failed #####"; }
+          done
+          echo "== $failed of $runs run(s) failed =="
+          test "$failed" -eq 0
       - name: Crashes of the run (Windows)
         # Git's bash reports a process ended by an exception as 127: the
         # system's log has the exception's code and the module it was in.
@@ -297,7 +316,7 @@ jobs:
           # WER's dumps of a crash, and the one the self-test's watchdog
           # writes of a run that hung (beside the report).
           $dumps = @(Get-ChildItem "$env:RUNNER_TEMP\dumps" -Filter *.dmp -ErrorAction SilentlyContinue) +
-            @(Get-ChildItem "$env:RUNNER_TEMP\velocity-servo-selftest.json.dmp" -ErrorAction SilentlyContinue)
+            @(Get-ChildItem "$env:RUNNER_TEMP" -Filter "velocity-servo-selftest*.json.dmp" -ErrorAction SilentlyContinue)
           if (-not $dumps) { "no crash dump"; exit 0 }
           $cdb = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe' -ErrorAction SilentlyContinue
           foreach ($dump in $dumps) {
