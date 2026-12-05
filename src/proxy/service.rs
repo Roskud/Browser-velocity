@@ -341,6 +341,9 @@ pub struct ProxyService {
     /// Whether that engine keeps WebRTC from sending around the proxy. Fixed
     /// at start as well.
     engine_webrtc_guarded: bool,
+    /// Does the engine apply the system's proxy and PAC scripts itself?
+    /// Otherwise those modes go through the gateway too.
+    engine_applies_system_proxy: bool,
 }
 
 impl Default for ProxyService {
@@ -450,6 +453,9 @@ impl ProxyService {
             checking: HashSet::new(),
             engine_network: NetworkMode::Direct,
             engine_webrtc_guarded: false,
+            engine_applies_system_proxy: crate::webview::engine::Engine::current()
+                .capabilities()
+                .system_proxy,
         }
     }
 
@@ -582,6 +588,7 @@ impl ProxyService {
             proxies: upstreams,
             rotation: settings.proxy_rotation.clone(),
             failover: settings.proxy_failover.clone(),
+            pac_url: settings.proxy_pac_url.clone(),
         };
         self.shared.router.configure(config);
     }
@@ -597,8 +604,10 @@ impl ProxyService {
                 settings.proxy_engine == ProxyEngine::Always
                     || self.rules.iter().any(|rule| rule.enabled)
             }
-            // The engine handles these itself; rules do not apply.
-            ProxyMode::System | ProxyMode::Pac => false,
+            // An engine that applies these itself (WebView2) needs no
+            // gateway, and rules do not apply; another is behind the
+            // gateway, which applies them (`super::system`).
+            ProxyMode::System | ProxyMode::Pac => !self.engine_applies_system_proxy,
         }
     }
 
@@ -645,8 +654,12 @@ impl ProxyService {
 
     fn route_mismatch(&self, settings: &Settings) -> bool {
         match settings.proxy_mode {
-            ProxyMode::System => self.engine_network != NetworkMode::System,
-            ProxyMode::Pac if !settings.proxy_pac_url.is_empty() => {
+            ProxyMode::System if self.engine_applies_system_proxy => {
+                self.engine_network != NetworkMode::System
+            }
+            ProxyMode::Pac
+                if self.engine_applies_system_proxy && !settings.proxy_pac_url.is_empty() =>
+            {
                 self.engine_network != NetworkMode::PacUrl(settings.proxy_pac_url.clone())
             }
             _ => match self.engine_network {
@@ -760,6 +773,7 @@ impl ProxyService {
         let preferred = self.preferred_port(context);
         let mut options = GatewayOptions::new(Self::scope_of(context));
         options.peer_check = self.peer_check.clone();
+        options.system = Some(super::system::platform());
         let router = self.shared.router.clone();
         let tls = self.shared.tls.clone();
         let started = Gateway::bind(Some(preferred)).and_then(|listener| {
@@ -789,8 +803,10 @@ impl ProxyService {
     /// whether later settings need a restart is [`Self::restart_needed`].
     pub fn default_network(&self, settings: &Settings) -> NetworkMode {
         match settings.proxy_mode {
-            ProxyMode::System => NetworkMode::System,
-            ProxyMode::Pac if !settings.proxy_pac_url.is_empty() => {
+            ProxyMode::System if self.engine_applies_system_proxy => NetworkMode::System,
+            ProxyMode::Pac
+                if self.engine_applies_system_proxy && !settings.proxy_pac_url.is_empty() =>
+            {
                 NetworkMode::PacUrl(settings.proxy_pac_url.clone())
             }
             _ if self.starts_with_gateway(settings) => match self.gateways.get(DEFAULT_CONTEXT) {
@@ -1441,6 +1457,16 @@ impl ProxyService {
             return summary(kind, None, settings.proxy_mode == ProxyMode::Pac, problem);
         }
         match self.shared.router.peek(scope, &host) {
+            // The gateway asks the system or the script (an engine that
+            // does not apply them itself is behind it).
+            Decision::Direct { why: Why::System } => {
+                let kind = if settings.proxy_mode == ProxyMode::Pac {
+                    "pac"
+                } else {
+                    "system"
+                };
+                summary(kind, None, settings.proxy_mode == ProxyMode::Pac, problem)
+            }
             Decision::Direct { why } => {
                 let why = match why {
                     Why::Rule(_) => Some("rule"),
@@ -1648,6 +1674,7 @@ fn why_code(why: Why) -> &'static str {
         Why::Failover => "failover",
         Why::DirectFallback => "direct_fallback",
         Why::Pinned => "tab",
+        Why::System => "system",
     }
 }
 
@@ -1965,6 +1992,31 @@ mod tests {
             fx.service.default_network(&fx.settings),
             NetworkMode::PacUrl("https://config.example/proxy.pac".into())
         );
+    }
+
+    #[test]
+    fn an_engine_without_the_system_s_proxy_is_put_behind_the_gateway() {
+        let mut fx = fixture();
+        fx.service.engine_applies_system_proxy = false;
+        fx.settings.proxy_mode = ProxyMode::System;
+        fx.start();
+        assert!(fx.service.needs_gateway(&fx.settings));
+        assert!(matches!(
+            fx.service.default_network(&fx.settings),
+            NetworkMode::Gateway { .. }
+        ));
+        assert!(fx.service.default_gateway_port().is_some());
+        assert!(!fx.service.restart_needed(&fx.settings));
+        assert_eq!(fx.service.state(&fx.settings)["label_kind"], "system");
+        // A PAC script: the same gateway, no restart.
+        fx.settings.proxy_mode = ProxyMode::Pac;
+        fx.settings.proxy_pac_url = "https://config.example/proxy.pac".into();
+        fx.service.apply_settings(&fx.settings);
+        assert!(!fx.service.restart_needed(&fx.settings));
+        assert!(matches!(
+            fx.service.default_network(&fx.settings),
+            NetworkMode::Gateway { .. }
+        ));
     }
 
     #[test]

@@ -36,8 +36,10 @@ use tokio::{
 };
 
 use super::{
-    router::{BlockWhy, Decision, HostProblem, Router, Scope, Tunnel, Via},
+    model::ProxyKind,
+    router::{BlockWhy, Decision, HostProblem, Router, Scope, Tunnel, Via, Why},
     rules::normalize_destination,
+    system::{self, SystemResolver, SystemRoute},
     upstream::{
         find_head_end, open_forward, open_tunnel, parse_status_line, read_head, BoxIo,
         ConnectError, ConnectOptions, FailureKind, Stage, Target, TlsSettings, Upstream,
@@ -63,6 +65,9 @@ pub struct GatewayOptions {
     /// purpose.
     pub answer_timeout: Duration,
     pub peer_check: Option<PeerCheck>,
+    /// Applies the system's proxy and PAC scripts, for the modes that name
+    /// them ([`Why::System`]). Without it such connections are refused.
+    pub system: Option<Arc<dyn SystemResolver>>,
 }
 
 impl GatewayOptions {
@@ -76,6 +81,7 @@ impl GatewayOptions {
             head_timeout: Duration::from_secs(30),
             answer_timeout: Duration::from_secs(600),
             peer_check: None,
+            system: None,
         }
     }
 }
@@ -404,6 +410,9 @@ async fn open_route(context: &Context, target: &Target, forward: bool, retry: bo
                 };
                 return Opened::Refused { status, code };
             }
+            Decision::Direct { why: Why::System } => {
+                return open_system(context, target, forward).await;
+            }
             Decision::Direct { .. } => {
                 return match open_tunnel(None, target, &context.tls, &context.options.connect).await
                 {
@@ -514,6 +523,140 @@ async fn open_route(context: &Context, target: &Target, forward: bool, retry: bo
         },
     );
     Opened::Refused { status: 502, code }
+}
+
+/// The id the proxies the system names go by: no profile has it (profile
+/// ids are positive), so the router keeps no health for them.
+const SYSTEM_PROXY_ID: i64 = 0;
+
+/// Opens the stream for a request the way the system's proxy settings or
+/// the PAC script say: their ways in order, the next one only when a proxy
+/// fails. Directly only where they say so; when they cannot be read,
+/// nothing.
+async fn open_system(context: &Context, target: &Target, forward: bool) -> Opened {
+    let router = &context.router;
+    let refused = |code: &str, message: String, proxy: Option<String>| {
+        router.note_problem(
+            &target.host,
+            HostProblem {
+                code: code.to_string(),
+                message,
+                proxy,
+            },
+        );
+        Opened::Refused {
+            status: 502,
+            code: code.to_string(),
+        }
+    };
+    let (Some(resolver), Some(source)) = (context.options.system.clone(), router.system_source())
+    else {
+        return refused(
+            "system_proxy",
+            "The system's proxy settings cannot be applied here.".into(),
+            None,
+        );
+    };
+    let url = system::url_for(&target.host, target.port, forward);
+    let routes = match tokio::task::spawn_blocking(move || resolver.resolve(&source, &url)).await {
+        Ok(Ok(routes)) => routes,
+        Ok(Err(error)) => return refused("system_proxy", error, None),
+        Err(_) => {
+            return refused(
+                "system_proxy",
+                "The system's proxy settings could not be read.".into(),
+                None,
+            )
+        }
+    };
+    let mut last_error: Option<(Arc<Upstream>, ConnectError)> = None;
+    for route in routes {
+        let upstream = match route {
+            SystemRoute::Direct => None,
+            SystemRoute::Http { host, port } => Some((ProxyKind::Http, host, port)),
+            SystemRoute::Socks { host, port } => Some((ProxyKind::Socks5, host, port)),
+        }
+        .map(|(kind, host, port)| {
+            Arc::new(Upstream {
+                id: SYSTEM_PROXY_ID,
+                name: format!(
+                    "system proxy {}",
+                    super::model::format_endpoint(&host, port)
+                ),
+                kind,
+                host,
+                port,
+                credentials: None,
+                vless: None,
+                hysteria2: None,
+            })
+        });
+        let opened = match &upstream {
+            Some(proxy) if forward && proxy.kind.forwards_http() => {
+                open_forward(proxy, &context.tls, &context.options.connect).await
+            }
+            proxy => {
+                open_tunnel(
+                    proxy.as_deref(),
+                    target,
+                    &context.tls,
+                    &context.options.connect,
+                )
+                .await
+            }
+        };
+        match (opened, upstream) {
+            (Ok((stream, _)), upstream) => {
+                return Opened::Stream {
+                    stream,
+                    via: Via::System,
+                    upstream,
+                }
+            }
+            (Err(error), upstream) => {
+                router.count_failure(Via::System);
+                match upstream {
+                    // A proxy that fails: the next way, if there is one.
+                    Some(proxy) if error.is_proxy_fault() => last_error = Some((proxy, error)),
+                    // The site itself: no other way would reach it.
+                    proxy => {
+                        let code = if error.kind == FailureKind::Dns {
+                            "dns".to_string()
+                        } else {
+                            error.code().to_string()
+                        };
+                        router.note_problem(
+                            &target.host,
+                            HostProblem {
+                                code: code.clone(),
+                                message: error.detail.clone(),
+                                proxy: proxy.map(|proxy| proxy.name.clone()),
+                            },
+                        );
+                        return Opened::Refused {
+                            status: status_for(&error),
+                            code,
+                        };
+                    }
+                }
+            }
+        }
+    }
+    match last_error {
+        Some((proxy, error)) => refused(
+            error.code(),
+            format!(
+                "The proxy \"{}\" is not working: {}.",
+                proxy.name, error.detail
+            ),
+            Some(proxy.name.clone()),
+        ),
+        None => refused(
+            "system_proxy",
+            "The system's proxy settings name no way to this site.".into(),
+            None,
+        ),
+    }
 }
 
 /// Copies one direction of a tunnel, recording traffic. When the opposite
@@ -1706,6 +1849,151 @@ mod tests {
         assert!(router.status().blocked);
         let problem = router.problem_for("127.0.0.1").unwrap();
         assert_eq!(problem.code, "kill_switch");
+    }
+
+    /// Answers as the system's settings or a script would, and records
+    /// what it was asked.
+    struct Scripted {
+        answer: Result<Vec<SystemRoute>, String>,
+        asked: std::sync::Mutex<Vec<(system::SystemSource, String)>>,
+    }
+
+    impl SystemResolver for Scripted {
+        fn resolve(
+            &self,
+            source: &system::SystemSource,
+            url: &str,
+        ) -> Result<Vec<SystemRoute>, String> {
+            self.asked
+                .lock()
+                .unwrap()
+                .push((source.clone(), url.to_string()));
+            self.answer.clone()
+        }
+    }
+
+    fn start_system(
+        router: &Arc<Router>,
+        mode: ProxyMode,
+        answer: Result<Vec<SystemRoute>, String>,
+    ) -> (Gateway, Arc<Scripted>) {
+        let mut cfg = config(mode, Vec::new());
+        cfg.pac_url = "http://wpad.example/proxy.pac".into();
+        router.configure(cfg);
+        let scripted = Arc::new(Scripted {
+            answer,
+            asked: Default::default(),
+        });
+        let mut options = GatewayOptions::new(Scope::Default);
+        options.connect = ConnectOptions {
+            connect_timeout: Duration::from_secs(5),
+            handshake_timeout: Duration::from_secs(5),
+        };
+        options.system = Some(scripted.clone());
+        let gateway =
+            Gateway::serve(Gateway::bind(None).unwrap(), router.clone(), tls(), options).unwrap();
+        (gateway, scripted)
+    }
+
+    #[tokio::test]
+    async fn the_system_s_proxy_is_used_as_the_system_says() {
+        let echo = testkit::echo_server().await;
+        let proxy = MockProxy::http(ProxyBehavior {
+            map_all_to: Some(echo.port()),
+            ..ProxyBehavior::default()
+        })
+        .await;
+        let router = Router::new();
+        let (gateway, scripted) = start_system(
+            &router,
+            ProxyMode::Pac,
+            Ok(vec![SystemRoute::Http {
+                host: "127.0.0.1".into(),
+                port: proxy.port(),
+            }]),
+        );
+        let (mut stream, head) = connect(&gateway, "site.invalid:443").await;
+        assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+        echo_ok(&mut stream, b"hello").await;
+        assert_eq!(proxy.requests()[0].target, "site.invalid:443");
+        assert_eq!(
+            scripted.asked.lock().unwrap().as_slice(),
+            &[(
+                system::SystemSource::Pac("http://wpad.example/proxy.pac".into()),
+                "https://site.invalid/".to_string()
+            )]
+        );
+        assert_eq!(
+            router.traffic().get(&Via::System).map(|t| t.connections),
+            Some(1)
+        );
+    }
+
+    #[tokio::test]
+    async fn the_system_s_next_way_is_taken_only_when_a_proxy_fails() {
+        let echo = testkit::echo_server().await;
+        let dead = testkit::closed_port().await;
+        let router = Router::new();
+        // The script's own answer: a proxy, else directly.
+        let (gateway, _) = start_system(
+            &router,
+            ProxyMode::System,
+            Ok(vec![
+                SystemRoute::Http {
+                    host: "127.0.0.1".into(),
+                    port: dead,
+                },
+                SystemRoute::Direct,
+            ]),
+        );
+        let (mut stream, head) = connect(&gateway, &format!("127.0.0.1:{}", echo.port())).await;
+        assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+        echo_ok(&mut stream, b"hello").await;
+    }
+
+    /// A site that counts the connections that reach it.
+    async fn counting_site() -> (u16, Arc<AtomicU64>, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let count = Arc::new(AtomicU64::new(0));
+        let counted = count.clone();
+        let task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                counted.fetch_add(1, Ordering::SeqCst);
+                drop(stream);
+            }
+        });
+        (port, count, task)
+    }
+
+    #[tokio::test]
+    async fn without_an_answer_from_the_system_nothing_connects() {
+        let (site, reached, _site) = counting_site().await;
+        let dead = testkit::closed_port().await;
+        for answer in [
+            // The script could not be fetched.
+            Err("the proxy script gave no answer".to_string()),
+            // Its only proxy is down: not directly in its place.
+            Ok(vec![SystemRoute::Http {
+                host: "127.0.0.1".into(),
+                port: dead,
+            }]),
+        ] {
+            let router = Router::new();
+            let (gateway, _) = start_system(&router, ProxyMode::Pac, answer.clone());
+            let (_s, head) = connect(&gateway, &format!("127.0.0.1:{site}")).await;
+            assert!(head.starts_with("HTTP/1.1 502 "), "{answer:?}: {head}");
+            assert_eq!(reached.load(Ordering::SeqCst), 0, "{answer:?}");
+        }
+        // A gateway that cannot ask the system refuses as well.
+        let router = Router::new();
+        router.configure(config(ProxyMode::System, Vec::new()));
+        let gateway = start(&router, Scope::Default);
+        let (_s, head) = connect(&gateway, &format!("127.0.0.1:{site}")).await;
+        assert!(head.starts_with("HTTP/1.1 502 "), "{head}");
+        assert_eq!(reached.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
