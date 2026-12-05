@@ -29,6 +29,27 @@ pub enum ContextAction {
     Search(String),
     /// A screenshot of the page as it is shown (Ctrl+Shift+S).
     CapturePage,
+    /// An entry an extension added (`chrome.contextMenus`).
+    Extension(Box<ExtensionChoice>),
+}
+
+/// An extension's entry and what the menu was opened on, for the click it
+/// hears.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExtensionChoice {
+    pub extension: String,
+    pub item: String,
+    pub target: crate::extensions::runtime::context_menus::Target,
+}
+
+/// An extension's entries for one menu (`MenuConfig::extensions`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExtensionMenu {
+    pub extension: String,
+    /// Its name, which heads its entries.
+    pub name: String,
+    pub target: crate::extensions::runtime::context_menus::Target,
+    pub entries: Vec<crate::extensions::runtime::context_menus::Shown>,
 }
 
 /// What was right-clicked, as the engine reports it.
@@ -65,6 +86,8 @@ pub struct MenuConfig {
     /// Whether the page is a web page (not one of the browser's own):
     /// only then is its screenshot offered.
     pub web_page: bool,
+    /// What extensions add for this menu.
+    pub extensions: Vec<ExtensionMenu>,
 }
 
 /// One entry to add to the menu. An entry with children is a submenu.
@@ -356,6 +379,7 @@ fn action_icon(action: &ContextAction) -> &'static str {
         ContextAction::CopyText(_) => "copy",
         ContextAction::Search(_) => "search",
         ContextAction::CapturePage => "monitor",
+        ContextAction::Extension(_) => "",
     }
 }
 
@@ -455,6 +479,37 @@ pub fn build(target: &ContextTarget, config: &MenuConfig, engine: &[ContextMenuI
             }
             // Submenus and hidden entries are left out.
             _ => {}
+        }
+    }
+    // What extensions add: each under its name.
+    if !target.choice_list {
+        for group in &config.extensions {
+            if group.entries.is_empty() {
+                continue;
+            }
+            if !menu.rows.is_empty() {
+                menu.rows.push(MenuRow::separator());
+            }
+            menu.rows.push(MenuRow::title(excerpt(
+                &single_line(&group.name),
+                PROXY_NAME_CHARS,
+            )));
+            for shown in &group.entries {
+                add_action(
+                    &mut menu,
+                    excerpt(&single_line(&shown.label), 60),
+                    None,
+                    ContextAction::Extension(Box::new(ExtensionChoice {
+                        extension: group.extension.clone(),
+                        item: shown.id.clone(),
+                        target: group.target.clone(),
+                    })),
+                );
+                if let Some(row) = menu.rows.last_mut() {
+                    row.enabled = shown.enabled;
+                    row.checked = shown.checked;
+                }
+            }
         }
     }
     // The page itself (not a link, an image or a selection): its
@@ -640,7 +695,70 @@ mod tests {
             private_window: true,
             new_window: true,
             web_page: false,
+            extensions: Vec::new(),
         }
+    }
+
+    #[test]
+    fn an_extension_s_entries_are_listed_under_its_name_and_choose_its_click() {
+        use crate::extensions::runtime::context_menus::{Shown, Target};
+        let target = Target {
+            page_url: "https://news.example/a".into(),
+            selection: Some("words".into()),
+            ..Target::default()
+        };
+        let web = MenuConfig {
+            web_page: true,
+            extensions: vec![ExtensionMenu {
+                extension: "abc".into(),
+                name: "Dark Tool".into(),
+                target: target.clone(),
+                entries: vec![
+                    Shown {
+                        id: "go".into(),
+                        label: "Look up words".into(),
+                        enabled: true,
+                        checked: None,
+                    },
+                    Shown {
+                        id: "on".into(),
+                        label: "Switch".into(),
+                        enabled: false,
+                        checked: Some(true),
+                    },
+                ],
+            }],
+            ..config()
+        };
+        let selected = ContextTarget {
+            selection: Some("words".into()),
+            ..ContextTarget::default()
+        };
+        let menu = build(&selected, &web, &[]);
+        let labels: Vec<&str> = menu.rows.iter().map(|row| row.label.as_str()).collect();
+        let at = labels
+            .iter()
+            .position(|label| *label == "Dark Tool")
+            .unwrap();
+        assert_eq!(menu.rows[at].kind, "title");
+        assert_eq!(&labels[at + 1..at + 3], ["Look up words", "Switch"]);
+        assert!(!menu.rows[at + 2].enabled);
+        assert_eq!(menu.rows[at + 2].checked, Some(true));
+        let index = menu.rows[at + 1].custom.unwrap();
+        assert_eq!(
+            menu.actions[index],
+            ContextAction::Extension(Box::new(ExtensionChoice {
+                extension: "abc".into(),
+                item: "go".into(),
+                target,
+            }))
+        );
+        // A page's list to choose from has nothing of theirs.
+        let choice = ContextTarget {
+            choice_list: true,
+            ..ContextTarget::default()
+        };
+        assert!(build(&choice, &web, &[]).rows.is_empty());
     }
 
     #[test]

@@ -4020,15 +4020,25 @@ const HOST_MANIFEST: &str = r#"{
   "manifest_version": 3,
   "name": "Velocity self-test runtime",
   "version": "1.0",
-  "permissions": ["storage", "tabs", "webRequest"],
+  "permissions": ["storage", "tabs", "webRequest", "contextMenus"],
   "host_permissions": ["<all_urls>"],
   "content_scripts": [{ "matches": ["<all_urls>"], "js": ["content.js"] }],
   "background": { "service_worker": "background.js" },
   "action": { "default_popup": "popup.html" }
 }"#;
 const HOST_BACKGROUND: &str = r#"const seen = [];
+let lastMenuClick = null;
+chrome.contextMenus.onClicked.addListener((info, tab) => { lastMenuClick = { id: info.menuItemId, page: info.pageUrl, tab: tab && tab.id }; });
 chrome.webRequest.onBeforeRequest.addListener((details) => { seen.push(details); }, { urls: ["<all_urls>"] });
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
+  if (message && message.menu) {
+    chrome.contextMenus.create({ id: "selftest-entry", title: "Self-test entry", contexts: ["all"] }, () => respond({ created: !chrome.runtime.lastError }));
+    return true;
+  }
+  if (message && message.menuclick) {
+    respond({ clicked: lastMenuClick });
+    return;
+  }
   if (message && message.zoom) {
     chrome.tabs.setZoom(sender.tab.id, 1.5)
       .then(() => chrome.tabs.getZoom(sender.tab.id))
@@ -4068,6 +4078,10 @@ const HOST_CONTENT: &str = r#"if (location.pathname.startsWith("/host-page")) {
     },
     (error) => set("error", (error && error.message) || error)
   );
+  chrome.runtime.sendMessage({ menu: 1 }).then(
+    (answer) => set("menu", JSON.stringify(answer)),
+    (error) => set("error", (error && error.message) || error)
+  );
   chrome.runtime.sendMessage({ zoom: 1 }).then(
     (answer) => set("zoom", JSON.stringify(answer)),
     (error) => set("error", (error && error.message) || error)
@@ -4079,7 +4093,11 @@ const HOST_CONTENT: &str = r#"if (location.pathname.startsWith("/host-page")) {
 }
 "#;
 const HOST_POPUP: &str = r#"<!doctype html><html><head><meta charset="utf-8"><script src="popup.js"></script></head><body>popup</body></html>"#;
-const HOST_POPUP_SCRIPT: &str = r#"chrome.tabs.query({ active: true, currentWindow: true }).then(
+const HOST_POPUP_SCRIPT: &str = r#"chrome.runtime.sendMessage({ menuclick: 1 }).then(
+  (answer) => document.documentElement.setAttribute("data-host-click", JSON.stringify(answer)),
+  (error) => document.documentElement.setAttribute("data-host-error", String((error && error.message) || error))
+);
+chrome.tabs.query({ active: true, currentWindow: true }).then(
   (tabs) => document.documentElement.setAttribute("data-host-popup", JSON.stringify(tabs.map((tab) => tab.url || ""))),
   (error) => document.documentElement.setAttribute("data-host-error", String((error && error.message) || error))
 );
@@ -4227,8 +4245,43 @@ fn step_extension_host(test: &mut SelfTest, app: &mut App, first: bool) -> Poll 
                     if seen.get("answer").is_some()
                         && seen.get("window").is_some()
                         && seen.get("seen").is_some()
-                        && seen.get("zoom").is_some() =>
+                        && seen.get("zoom").is_some()
+                        && seen.get("menu").is_some() =>
                 {
+                    // The page menu offers the extension's entry, and a
+                    // choice of it reaches the extension.
+                    let page_url = app
+                        .windows
+                        .values()
+                        .find_map(|win| win.strip.get(tab).map(|tab| tab.url.clone()))
+                        .unwrap_or_default();
+                    let on_page = crate::extensions::runtime::context_menus::Target {
+                        page_url,
+                        ..Default::default()
+                    };
+                    let groups = crate::extensions::runtime::shared::with(|host| {
+                        host.menus_for(&on_page, false, &|_| None)
+                    })
+                    .unwrap_or_default();
+                    let offered = groups
+                        .iter()
+                        .flat_map(|(_, _, entries)| entries.iter())
+                        .any(|entry| {
+                            entry.id == "selftest-entry" && entry.label == "Self-test entry"
+                        });
+                    if !offered {
+                        return Poll::Fail(format!(
+                            "the page menu does not offer the entry: {groups:?}"
+                        ));
+                    }
+                    if let Some(out) = crate::extensions::runtime::shared::with(|host| {
+                        host.menu_clicked(&id, "selftest-entry", &on_page, tab)
+                    }) {
+                        crate::extensions::runtime::shared::for_browser(out);
+                    }
+                    check
+                        .notes
+                        .push("its entry is in the page menu and its click reached it".into());
                     let zoom: Value = seen["zoom"]
                         .as_str()
                         .and_then(|text| serde_json::from_str(text).ok())
@@ -4344,8 +4397,20 @@ fn step_extension_host(test: &mut SelfTest, app: &mut App, first: bool) -> Poll 
             let popup = seen
                 .as_ref()
                 .and_then(|seen| seen["popup"].as_str().map(str::to_string));
-            match popup {
+            let clicked = seen
+                .as_ref()
+                .and_then(|seen| seen["click"].as_str().map(str::to_string));
+            match popup.filter(|_| clicked.is_some()) {
                 Some(popup) => {
+                    let clicked: Value = clicked
+                        .as_deref()
+                        .and_then(|text| serde_json::from_str(text).ok())
+                        .unwrap_or_default();
+                    if clicked["clicked"]["id"] != "selftest-entry" {
+                        return Poll::Fail(format!(
+                            "the extension heard {clicked} of the menu click"
+                        ));
+                    }
                     if !popup.contains("/host-page") {
                         return Poll::Fail(format!("the window was given the tabs {popup}"));
                     }

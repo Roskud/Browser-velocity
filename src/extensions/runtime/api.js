@@ -141,6 +141,7 @@
     "action.onClicked": event(),
     "alarms.onAlarm": event(),
     "commands.onCommand": event(),
+    "contextMenus.onClicked": event(),
     "windows.onCreated": event(),
     "windows.onRemoved": event(),
     "windows.onFocusChanged": event(),
@@ -632,6 +633,33 @@
     getURL: (path) => runtime.getURL(path),
   };
 
+  // The entries it adds to the page menu. `create` gives the id back at
+  // once, as Chrome does (one is made when none is given).
+  let menuCounter = 0;
+  const contextMenus = {
+    create(properties, callback) {
+      const props = { ...(properties || {}) };
+      if (props.id === undefined || props.id === null || props.id === "") props.id = ++menuCounter;
+      call("contextMenus.create", [props]).then(
+        () => callback && callback(),
+        (error) => {
+          lastError = { message: String((error && error.message) || error) };
+          try {
+            if (callback) callback();
+            else console.error("Unchecked runtime.lastError: " + lastError.message);
+          } finally {
+            lastError = null;
+          }
+        }
+      );
+      return props.id;
+    },
+    update: api("contextMenus.update"),
+    remove: api("contextMenus.remove"),
+    removeAll: api("contextMenus.removeAll"),
+    onClicked: events["contextMenus.onClicked"],
+  };
+
   // Only the extension's own description, as Chrome gives it to every
   // extension without a permission.
   const management = {
@@ -643,6 +671,9 @@
     management,
     extension,
     commands,
+    get contextMenus() {
+      return has.has("contextMenus") ? contextMenus : undefined;
+    },
     get webRequest() {
       return has.has("webRequest") ? webRequest : undefined;
     },

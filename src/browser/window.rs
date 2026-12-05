@@ -2504,6 +2504,18 @@ impl BrowserWindow {
                 self.open_tab(core, &url, at, false, opener, &format!("proxy:{proxy}"));
             }
             ContextAction::CapturePage => self.capture_page(core),
+            ContextAction::Extension(choice) => {
+                // The extension hears of the click in the tab the menu was
+                // opened on.
+                if let Some(tab) = opener {
+                    let out = crate::extensions::runtime::shared::with(|host| {
+                        host.menu_clicked(&choice.extension, &choice.item, &choice.target, tab)
+                    });
+                    if let Some(out) = out {
+                        crate::extensions::runtime::shared::for_browser(out);
+                    }
+                }
+            }
             ContextAction::Search(query) => {
                 let url = core.search_engine().search_url(&query);
                 let at = opener.map(InsertAt::AfterOpener).unwrap_or(InsertAt::End);

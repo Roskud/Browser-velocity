@@ -635,6 +635,43 @@ impl BrowserWindow {
                 config.web_page = self.strip.get(id).is_some_and(|tab| {
                     tab.url.starts_with("http://") || tab.url.starts_with("https://")
                 });
+                // What extensions add, where the browser runs them (a web
+                // page's menu only).
+                if config.web_page && crate::extensions::runtime::shared::installed() {
+                    let context_target = crate::extensions::runtime::context_menus::Target {
+                        page_url: self
+                            .strip
+                            .get(id)
+                            .map(|tab| tab.url.clone())
+                            .unwrap_or_default(),
+                        link_url: target.link_url.clone(),
+                        source_url: target.source_url.clone(),
+                        is_image: target.is_image,
+                        selection: target.selection.clone(),
+                    };
+                    let private = self.private;
+                    let installed = &core.extensions_installed;
+                    let groups = crate::extensions::runtime::shared::with(|host| {
+                        host.menus_for(&context_target, private, &|extension| {
+                            installed
+                                .iter()
+                                .find(|each| each.id == extension)
+                                .map(|each| each.name.clone())
+                        })
+                    })
+                    .unwrap_or_default();
+                    config.extensions = groups
+                        .into_iter()
+                        .map(
+                            |(extension, name, entries)| super::context_menu::ExtensionMenu {
+                                extension,
+                                name,
+                                target: context_target.clone(),
+                                entries,
+                            },
+                        )
+                        .collect();
+                }
                 let menu = super::context_menu::build(&target, &config, &items);
                 tracing::debug!(
                     request,

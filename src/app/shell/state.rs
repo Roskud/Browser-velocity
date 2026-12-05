@@ -685,6 +685,7 @@ impl Core {
             private_window: true,
             new_window: true,
             web_page: false,
+            extensions: Vec::new(),
         }
     }
 

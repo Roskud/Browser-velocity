@@ -41,6 +41,8 @@ pub struct Extension {
     pub alarms: super::alarms::Alarms,
     /// Its network rules (`chrome.declarativeNetRequest`).
     pub net_rules: super::dnr::ExtensionRules,
+    /// Its entries in the page menu (`chrome.contextMenus`).
+    pub menus: super::context_menus::Menus,
     /// `storage.session.setAccessLevel`: its content scripts may use its
     /// session storage too (in Chrome, for as long as that storage lives:
     /// here, this run of the browser).
@@ -107,6 +109,7 @@ impl Extension {
             storage: HashMap::new(),
             alarms: Default::default(),
             net_rules,
+            menus: Default::default(),
             session_for_content_scripts: false,
         }
     }
@@ -750,6 +753,55 @@ impl Runtime {
 
     /// The user clicked `extension`'s button in tab `tab`: it gets the tab
     /// with `activeTab`; with no popup, its background hears of it.
+    /// The entries extensions with the `contextMenus` permission add to
+    /// the page menu for `target`: (extension, its name, entries).
+    pub fn menus_for(
+        &self,
+        target: &super::context_menus::Target,
+        private: bool,
+        names: &dyn Fn(&Extension) -> String,
+    ) -> Vec<(String, String, Vec<super::context_menus::Shown>)> {
+        self.extensions
+            .values()
+            .filter(|ext| {
+                ext.access.has("contextMenus") && (!private || ext.access.private_allowed)
+            })
+            .filter_map(|ext| {
+                let shown = ext.menus.shown(target);
+                (!shown.is_empty()).then(|| (ext.id.clone(), names(ext), shown))
+            })
+            .collect()
+    }
+
+    /// The user chose entry `item` of `extension`'s in the page menu, in
+    /// tab `tab`: its background hears `contextMenus.onClicked`.
+    pub fn menu_clicked(
+        &mut self,
+        extension: &str,
+        item: &str,
+        target: &super::context_menus::Target,
+        tab: &TabInfo,
+    ) -> Effects {
+        let mut effects = Effects::default();
+        let Some(ext) = self.extensions.get_mut(extension) else {
+            return effects;
+        };
+        let Some(info) = ext.menus.clicked(item, target) else {
+            return effects;
+        };
+        ext.access.grant_active_tab(tab.id);
+        let with_url = ext.access.may_see_url(&tab.url, Some(tab.id));
+        for part in self.router.running_of(extension) {
+            if !matches!(part.place, Place::ContentScript { .. }) {
+                effects.to(
+                    &part,
+                    json!({"type": "event", "name": "contextMenus.onClicked", "args": [info, tab_json(tab, with_url)]}),
+                );
+            }
+        }
+        effects
+    }
+
     /// The user ran `extension`'s keyboard command `name` (not its action)
     /// in tab `tab`: its background hears `commands.onCommand`, and the
     /// extension may use the tab, as after a click on its button.
@@ -1314,6 +1366,29 @@ impl Runtime {
                     "clear" => ok(json!(alarms.clear(arg(0)))),
                     "clearAll" => ok(json!(alarms.clear_all())),
                     _ => fail(format!("{method} is not supported in Velocity yet")),
+                }
+            }
+            _ if namespace == "contextMenus" => {
+                let ext = self
+                    .extensions
+                    .get_mut(extension)
+                    .expect("checked in from_part");
+                if !ext.access.has("contextMenus") {
+                    return fail("The \"contextMenus\" permission is required.");
+                }
+                let result = match name {
+                    "create" => ext.menus.create(arg(0)),
+                    "update" => ext.menus.update(arg(0), arg(1)),
+                    "remove" => ext.menus.remove(arg(0)),
+                    "removeAll" => {
+                        ext.menus.remove_all();
+                        Ok(())
+                    }
+                    _ => return fail(format!("{method} is not supported in Velocity yet")),
+                };
+                match result {
+                    Ok(()) => Outcome::Now(Ok(None)),
+                    Err(error) => fail(error),
                 }
             }
             "management.getSelf" => {

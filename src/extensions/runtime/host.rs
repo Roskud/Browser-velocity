@@ -490,6 +490,35 @@ impl Host {
         click
     }
 
+    /// The entries running extensions add to the page menu for `target`:
+    /// (extension, its name, entries).
+    pub fn menus_for(
+        &self,
+        target: &super::context_menus::Target,
+        private: bool,
+        name_of: &dyn Fn(&str) -> Option<String>,
+    ) -> Vec<(String, String, Vec<super::context_menus::Shown>)> {
+        self.runtime.menus_for(target, private, &|ext| {
+            name_of(&ext.id).unwrap_or_else(|| ext.manifest.name.clone())
+        })
+    }
+
+    /// The user chose entry `item` of `extension`'s in the page menu, in
+    /// tab `tab`.
+    pub fn menu_clicked(
+        &mut self,
+        extension: &str,
+        item: &str,
+        target: &super::context_menus::Target,
+        tab: u64,
+    ) -> ForBrowser {
+        let Some(info) = self.tabs.get(&tab).cloned() else {
+            return ForBrowser::default();
+        };
+        let effects = self.runtime.menu_clicked(extension, item, target, &info);
+        self.send(effects)
+    }
+
     /// The keyboard command of a running extension bound to `stroke`, if
     /// any: (extension, command).
     pub fn command_for(
