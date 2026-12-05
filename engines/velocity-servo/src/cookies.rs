@@ -10,7 +10,7 @@
 
 use cookie::time::OffsetDateTime;
 use cookie::{Cookie, SameSite};
-use servo::{CookieSource, Servo, StorageType};
+use servo::{CookieSource, Servo};
 use url::Url;
 use velocity_browser::migration::SameSite as Same;
 use velocity_browser::webview::host::StoredCookie;

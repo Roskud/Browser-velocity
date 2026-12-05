@@ -64,6 +64,8 @@ pub struct ViewCore {
     history: Cell<(bool, bool)>,
     /// A view of a private window.
     pub private: Cell<bool>,
+    /// The secret of the view's WebAuthn transport (`webauthn.rs`).
+    pub webauthn_secret: String,
     /// What its page asked for (camera, location...), until answered.
     permissions: crate::permissions::Pending,
     /// Requests to show notifications are refused without asking (the
@@ -107,6 +109,7 @@ impl ViewCore {
             surface,
             sink,
             secret,
+            webauthn_secret: bridge::new_secret(),
             history: Cell::new((false, false)),
             failed: Cell::new(false),
             private: Cell::new(false),
@@ -231,6 +234,40 @@ impl ViewCore {
     /// The browser takes the view to another document: the user's click or
     /// key in this one lets the next one open no window. (Servo says that a
     /// load started only after the new document's scripts may have run.)
+    /// Carries out a WebAuthn ceremony its page asked for, in a thread of
+    /// its own (the system's window waits for the user), and answers it
+    /// into the page.
+    fn webauthn(&self, request: crate::webauthn::Request) {
+        let (Kind::Content { .. }, Some(webview), Some(engine)) =
+            (&self.kind, self.webview(), self.engine.upgrade())
+        else {
+            return;
+        };
+        let Ok(origin) = Url::parse(&request.page) else {
+            return;
+        };
+        let (secret, private, window) = (
+            self.webauthn_secret.clone(),
+            self.private.get(),
+            self.surface.native,
+        );
+        let deliver = engine.later.clone();
+        let wake = engine.waker();
+        let id = webview.id();
+        let spawned = std::thread::Builder::new()
+            .name("webauthn".into())
+            .spawn(move || {
+                let answer = crate::webauthn::carry_out(&request, &origin, private, window);
+                let script = crate::webauthn::answer_script(&secret, request.id, &answer);
+                if deliver.send((id, script)).is_ok() {
+                    wake();
+                }
+            });
+        if let Err(err) = spawned {
+            tracing::warn!(%err, "a WebAuthn ceremony could not be started");
+        }
+    }
+
     /// The filter refused `url` for the view's page.
     fn blocked(&self, url: String) {
         match self.held_blocked.borrow_mut().as_mut() {
@@ -836,6 +873,16 @@ impl WebViewDelegate for ViewCore {
                                 .set(shared.rejected_messages.get() + 1);
                         }
                     }
+                }
+            }
+            EmbedderControl::SimpleDialog(SimpleDialog::Prompt(prompt))
+                if crate::webauthn::is_webauthn_prompt(prompt.message()) =>
+            {
+                let request = crate::webauthn::read(prompt.message(), &self.webauthn_secret);
+                // Answered at once: nobody is to see it.
+                prompt.dismiss();
+                if let Some(request) = request {
+                    self.webauthn(request);
                 }
             }
             EmbedderControl::SelectElement(select) => self.select_element(select),

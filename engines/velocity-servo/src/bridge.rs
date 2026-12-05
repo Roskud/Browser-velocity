@@ -81,6 +81,11 @@ pub fn is_bridge_prompt(prompt: &str) -> bool {
     prompt.starts_with(MARK)
 }
 
+/// Is `given` the view's `secret`? (In constant time.)
+pub fn same_secret(given: &str, secret: &str) -> bool {
+    constant_time_eq(given.as_bytes(), secret.as_bytes())
+}
+
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }

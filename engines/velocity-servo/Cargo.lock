@@ -9656,6 +9656,17 @@ dependencies = [
  "tracing",
  "url",
  "velocity-browser",
+ "velocity-webauthn",
+ "windows",
+]
+
+[[package]]
+name = "velocity-webauthn"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "url",
+ "velocity-browser",
  "windows",
 ]
 

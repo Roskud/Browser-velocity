@@ -15,6 +15,10 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde::Serialize;
 use serde_json::Value;
 
+/// The page's side (`webauthn.js`): `navigator.credentials` and its
+/// objects over the engine layer's `__velocityWebAuthnTransport`.
+pub const PAGE_SCRIPT: &str = include_str!("webauthn.js");
+
 /// Which ceremony.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ceremony {

@@ -73,6 +73,10 @@ pub struct EngineState {
     pub(crate) catchers: RefCell<Vec<(std::time::Instant, Rc<crate::views::NewWindowCatcher>)>>,
     /// The browser's downloads, taken from Servo's network once it is made.
     pub(crate) downloads: RefCell<Option<crate::downloads::Downloads>>,
+    /// Scripts other threads have for views (a WebAuthn ceremony's answer),
+    /// run on the browser's thread at Servo's next turn.
+    pub(crate) later: std::sync::mpsc::Sender<(servo::WebViewId, String)>,
+    later_received: std::sync::mpsc::Receiver<(servo::WebViewId, String)>,
     /// The extensions whose files chrome-extension:// serves.
     pub(crate) extensions: crate::extension_scheme::Installed,
     /// What the downloads tell, for the views they are of.
@@ -317,18 +321,35 @@ impl EngineState {
         let user_content = Rc::new(UserContentManager::new(&servo));
         user_content.add_script(Rc::new(UserScript::new(bridge::script(&secret), None)));
         user_content.add_script(Rc::new(UserScript::new(ICONS_SCRIPT.to_string(), None)));
+        // A tab's top document: WebAuthn, which Servo has none of, over a
+        // transport with the view's own secret.
+        let webauthn_secret = matches!(kind, Kind::Content { .. }).then(bridge::new_secret);
+        if let Some(secret) = &webauthn_secret {
+            user_content.add_script(Rc::new(UserScript::new(
+                crate::webauthn::transport_script(secret),
+                None,
+            )));
+            user_content.add_script(Rc::new(UserScript::new(
+                velocity_browser::security::webauthn::PAGE_SCRIPT.to_string(),
+                None,
+            )));
+        }
         // The view's own, after the bridge they may speak through.
         for script in scripts {
             user_content.add_script(Rc::new(UserScript::new(script.clone(), None)));
         }
-        let core = Rc::new(ViewCore::new(
+        let mut core = ViewCore::new(
             kind,
             layer.clone(),
             surface.clone(),
             sink,
             secret,
             Rc::downgrade(self),
-        ));
+        );
+        if let Some(secret) = webauthn_secret {
+            core.webauthn_secret = secret;
+        }
+        let core = Rc::new(core);
         let picture: Rc<dyn RenderingContext> = layer.picture.clone();
         let mut builder = WebViewBuilder::new(&servo, picture)
             .delegate(core.clone())
@@ -359,6 +380,16 @@ impl EngineState {
         *layer.webview.borrow_mut() = Some(webview);
         self.views.borrow_mut().push(Rc::downgrade(&core));
         Ok(core)
+    }
+
+    /// Wakes the browser's event loop for Servo's turn, from any thread.
+    pub fn waker(&self) -> impl Fn() + Send + 'static {
+        let wake = self.wake.borrow().clone();
+        move || {
+            if let Some(wake) = &wake {
+                wake();
+            }
+        }
     }
 
     /// Where the downloads of a tab's `webview` go: its folder, and whether
@@ -638,6 +669,7 @@ pub struct ServoBackend(Rc<EngineState>);
 
 impl ServoBackend {
     pub fn new() -> ServoBackend {
+        let (later, later_received) = std::sync::mpsc::channel();
         ServoBackend(Rc::new(EngineState {
             servo: RefCell::new(None),
             wake: RefCell::new(None),
@@ -649,6 +681,8 @@ impl ServoBackend {
             downloads: RefCell::new(None),
             download_events: RefCell::new(None),
             extensions: Default::default(),
+            later,
+            later_received,
         }))
     }
 }
@@ -782,6 +816,25 @@ impl Backend for ServoBackend {
             servo.spin_event_loop();
         }
         self.0.pass_downloads();
+        // What other threads have for views.
+        let later: Vec<_> = self.0.later_received.try_iter().collect();
+        if !later.is_empty() {
+            let views: Vec<Rc<ViewCore>> = self
+                .0
+                .views
+                .borrow()
+                .iter()
+                .filter_map(Weak::upgrade)
+                .collect();
+            for (id, script) in later {
+                let webview = views
+                    .iter()
+                    .find_map(|core| core.layer.webview.borrow().clone().filter(|w| w.id() == id));
+                if let Some(webview) = webview {
+                    webview.evaluate_javascript(script, |_| {});
+                }
+            }
+        }
         // What callbacks were done with is let go of here, outside them.
         let finished = std::mem::take(&mut *self.0.finished.borrow_mut());
         drop(finished);

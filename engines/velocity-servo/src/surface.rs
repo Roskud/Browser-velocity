@@ -61,6 +61,9 @@ pub struct Surface {
     pub context: Rc<WindowRenderingContext>,
     /// The window's scale factor (physical pixels per logical pixel).
     pub scale: Cell<f64>,
+    /// The window's system handle (Windows: its `HWND`), for the system's
+    /// own windows to be put over it; 0 where there is none.
+    pub native: isize,
     /// What shows where no view is: the browser's background.
     pub background: Cell<(u8, u8, u8, u8)>,
     /// The views, bottom first.
@@ -76,7 +79,12 @@ impl Surface {
         let size = PhysicalSize::new(size.width.max(1), size.height.max(1));
         let context = WindowRenderingContext::new(display, handle, size)
             .map_err(|err| format!("no rendering context for the window: {err:?}"))?;
+        let native = match handle.as_raw() {
+            raw_window_handle::RawWindowHandle::Win32(handle) => handle.hwnd.get(),
+            _ => 0,
+        };
         Ok(Surface {
+            native,
             window: window.id(),
             context: Rc::new(context),
             scale: Cell::new(window.scale_factor()),

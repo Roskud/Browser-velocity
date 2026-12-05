@@ -17,6 +17,7 @@ mod protocols;
 mod resources;
 mod surface;
 mod views;
+mod webauthn;
 
 use std::rc::Rc;
 

@@ -46,6 +46,8 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 net = { package = "servo-net", version = "=0.8.0" }
 # Cookies as Servo keeps them (cookies.rs).
 cookie = "0.18"
+# The system's WebAuthn authenticator (webauthn.rs; Windows: webauthn.dll).
+velocity-webauthn = { path = "../velocity-webauthn" }
 # Addresses and requests as Servo's network takes them (downloads.rs,
 # extension_scheme.rs).
 servo-url = "=0.8.0"
