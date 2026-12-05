@@ -55,6 +55,10 @@ pub struct ViewCore {
     pub secret: String,
     /// What Servo last said of the view's history.
     history: Cell<(bool, bool)>,
+    /// A view of a private window.
+    pub private: Cell<bool>,
+    /// The download folder and "ask where to save" last told for the view.
+    pub download_target: RefCell<Option<(PathBuf, bool)>>,
     /// The filter's refusals while a document of the view is on its way,
     /// told once Servo says it started loading.
     held_blocked: RefCell<Option<Vec<String>>>,
@@ -93,6 +97,8 @@ impl ViewCore {
             secret,
             history: Cell::new((false, false)),
             failed: Cell::new(false),
+            private: Cell::new(false),
+            download_target: RefCell::new(None),
             held_blocked: RefCell::new(None),
             unpainted: Cell::new(false),
             last_input: Cell::new(None),
@@ -999,7 +1005,13 @@ impl ContentBackend for ServoContent {
     }
 
     fn has_active_downloads(&self) -> bool {
-        false
+        let (Some(engine), Some(webview)) = (self.0.engine.upgrade(), self.0.webview()) else {
+            return false;
+        };
+        let downloads = engine.downloads.borrow();
+        downloads
+            .as_ref()
+            .is_some_and(|downloads| downloads.has_active(webview.id()))
     }
 
     fn reload(&self, _bypass_cache: bool) {
@@ -1085,7 +1097,13 @@ impl ContentBackend for ServoContent {
         tracing::info!("Servo has no developer tools here");
     }
 
-    fn resolve_download_path(&self, _request: u64, _path: Option<PathBuf>) {}
+    fn resolve_download_path(&self, request: u64, path: Option<PathBuf>) {
+        if let Some(engine) = self.0.engine.upgrade() {
+            if let Some(downloads) = engine.downloads.borrow().as_ref() {
+                downloads.choose(request, path);
+            }
+        }
+    }
 
     fn set_muted(&self, _muted: bool) -> bool {
         false
@@ -1215,8 +1233,18 @@ impl ContentBackend for ServoContent {
         None
     }
 
-    fn control_download(&self, _key: u64, _action: DownloadAction) -> bool {
-        false
+    fn control_download(&self, key: u64, action: DownloadAction) -> bool {
+        // Servo's downloads can be cancelled; not paused yet.
+        if action != DownloadAction::Cancel {
+            return false;
+        }
+        let Some(engine) = self.0.engine.upgrade() else {
+            return false;
+        };
+        let downloads = engine.downloads.borrow();
+        downloads
+            .as_ref()
+            .is_some_and(|downloads| downloads.cancel(key))
     }
 
     fn answer_dialog(&self, request: u64, ok: bool, value: Option<String>) {

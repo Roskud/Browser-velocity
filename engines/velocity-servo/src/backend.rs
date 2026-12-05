@@ -71,6 +71,17 @@ pub struct EngineState {
     /// The views a page asked to open, until their address is known
     /// (`views::NewWindowCatcher`).
     pub(crate) catchers: RefCell<Vec<(std::time::Instant, Rc<crate::views::NewWindowCatcher>)>>,
+    /// The browser's downloads, taken from Servo's network once it is made.
+    pub(crate) downloads: RefCell<Option<crate::downloads::Downloads>>,
+    /// What the downloads tell, for the views they are of.
+    download_events: RefCell<
+        Option<
+            std::sync::mpsc::Receiver<(
+                servo::WebViewId,
+                velocity_browser::webview::events::DownloadEvent,
+            )>,
+        >,
+    >,
 }
 
 /// Wakes the browser's event loop for Servo's turn.
@@ -121,6 +132,19 @@ impl EngineState {
                 servo.setup_logging();
             }
             *self.servo.borrow_mut() = Some(servo);
+            // Downloads, before the first navigation can give one.
+            let (events, received) = std::sync::mpsc::channel();
+            let wake = self.wake.borrow().clone();
+            let downloads = crate::downloads::Downloads::install(events, move || {
+                if let Some(wake) = &wake {
+                    wake();
+                }
+            });
+            if downloads.is_none() {
+                tracing::error!("Servo's downloads were taken already: none are saved");
+            }
+            *self.downloads.borrow_mut() = downloads;
+            *self.download_events.borrow_mut() = Some(received);
         }
         std::cell::Ref::map(self.servo.borrow(), |servo| {
             servo.as_ref().expect("made above")
@@ -301,6 +325,10 @@ impl EngineState {
         // Its way to the network, before its first request is sent (one
         // sent before would be refused, never sent around the proxy).
         net::velocity_routes::set_route(webview.id(), route(context));
+        core.private.set(private);
+        if let Kind::Content { shared } = &core.kind {
+            self.download_target(&core, &webview, shared);
+        }
         // Every WebView starts with the focus: only the one given it keeps it.
         webview.set_focused(false);
         if !visible {
@@ -309,6 +337,66 @@ impl EngineState {
         *layer.webview.borrow_mut() = Some(webview);
         self.views.borrow_mut().push(Rc::downgrade(&core));
         Ok(core)
+    }
+
+    /// Where the downloads of a tab's `webview` go: its folder, and whether
+    /// the user is asked where to save each.
+    fn download_target(&self, core: &ViewCore, webview: &servo::WebView, shared: &ContentShared) {
+        let target = (
+            shared.download_dir.borrow().clone(),
+            shared.ask_download_location.get(),
+        );
+        // Told again only when the settings changed.
+        if core.download_target.borrow().as_ref() == Some(&target) {
+            return;
+        }
+        if let Some(downloads) = self.downloads.borrow().as_ref() {
+            downloads.set_target(
+                webview.id(),
+                Some(crate::downloads::Target {
+                    dir: target.0.clone(),
+                    private: core.private.get(),
+                    ask: target.1,
+                }),
+            );
+            *core.download_target.borrow_mut() = Some(target);
+        }
+    }
+
+    /// Hands what the downloads told to the views they are of, and tells
+    /// the downloads the tabs' settings when they changed (they change
+    /// live).
+    fn pass_downloads(&self) {
+        let events: Vec<_> = match self.download_events.borrow().as_ref() {
+            Some(received) => received.try_iter().collect(),
+            None => return,
+        };
+        let views: Vec<Rc<ViewCore>> = self
+            .views
+            .borrow()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect();
+        for (id, event) in events {
+            let core = views.iter().find(|core| {
+                core.layer
+                    .webview
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|webview| webview.id() == id)
+            });
+            match core {
+                Some(core) => core.sink.send(ViewEvent::Download(event)),
+                None => tracing::debug!("a download's view is gone"),
+            }
+        }
+        for core in &views {
+            if let (Kind::Content { shared }, Some(webview)) =
+                (&core.kind, core.layer.webview.borrow().as_ref())
+            {
+                self.download_target(core, webview, shared);
+            }
+        }
     }
 
     fn window_event(&self, id: WindowId, event: &WindowEvent<'_>) {
@@ -508,6 +596,8 @@ impl ServoBackend {
             input: RefCell::new(HashMap::new()),
             finished: RefCell::new(Vec::new()),
             catchers: RefCell::new(Vec::new()),
+            downloads: RefCell::new(None),
+            download_events: RefCell::new(None),
         }))
     }
 }
@@ -627,6 +717,7 @@ impl Backend for ServoBackend {
         if let Some(servo) = self.0.servo.borrow().as_ref() {
             servo.spin_event_loop();
         }
+        self.0.pass_downloads();
         // What callbacks were done with is let go of here, outside them.
         let finished = std::mem::take(&mut *self.0.finished.borrow_mut());
         drop(finished);

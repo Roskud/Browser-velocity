@@ -9651,6 +9651,7 @@ dependencies = [
  "serde_json",
  "servo",
  "servo-net",
+ "servo-url",
  "tao",
  "tracing",
  "url",

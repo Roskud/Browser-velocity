@@ -6308,10 +6308,10 @@ fn step_site_errors(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
 }
 
 fn step_download(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
-    if !cfg!(windows) {
+    if development_shell() {
         // wry's WebKitGTK backend does not turn attachment responses into
-        // downloads; the download manager is exercised on WebView2 only.
-        return Poll::Skip("downloads are only wired for WebView2".into());
+        // downloads.
+        return Poll::Skip("downloads are not wired for the development shell".into());
     }
     let url = test.server.url("/download");
     let dir = test.download_dir.clone();
@@ -6379,8 +6379,8 @@ fn step_download(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
 /// is made, and the download is shown as waiting for it rather than as
 /// still downloading. The held download is then cancelled.
 fn step_program_download(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
-    if !cfg!(windows) {
-        return Poll::Skip("downloads are only wired for WebView2".into());
+    if development_shell() {
+        return Poll::Skip("downloads are not wired for the development shell".into());
     }
     let url = test.server.url("/tool.exe");
     let dir = test.download_dir.clone();
