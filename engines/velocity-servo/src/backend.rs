@@ -60,7 +60,7 @@ struct WindowInput {
 }
 
 pub struct EngineState {
-    servo: RefCell<Option<Servo>>,
+    pub(crate) servo: RefCell<Option<Servo>>,
     wake: RefCell<Option<Arc<dyn Fn() + Send + Sync>>>,
     surfaces: RefCell<HashMap<WindowId, Rc<Surface>>>,
     views: RefCell<Vec<Weak<ViewCore>>>,

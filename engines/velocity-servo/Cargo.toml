@@ -44,6 +44,8 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 # Servo's network (patched: engines/patches/servo-net): each view's route
 # (velocity_routes) and the browser's downloads (velocity_downloads).
 net = { package = "servo-net", version = "=0.8.0" }
+# Cookies as Servo keeps them (cookies.rs).
+cookie = "0.18"
 # Addresses and requests as Servo's network takes them (downloads.rs,
 # extension_scheme.rs).
 servo-url = "=0.8.0"

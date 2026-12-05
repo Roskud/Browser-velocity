@@ -6,6 +6,7 @@
 
 mod backend;
 mod bridge;
+mod cookies;
 mod downloads;
 mod extension_scheme;
 mod filter;

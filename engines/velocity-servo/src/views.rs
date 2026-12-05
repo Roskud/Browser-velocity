@@ -1165,10 +1165,36 @@ impl ContentBackend for ServoContent {
     fn set_tracking_prevention(&self, _level: velocity_browser::settings::TrackingLevel) {}
 
     fn cookies(&self) -> Vec<Cookie<'static>> {
-        Vec::new()
+        // The ordinary store only: a private tab's cookies are not read.
+        let page = self.0.webview().and_then(|webview| webview.url());
+        let (Some(engine), Some(page)) = (self.0.engine.upgrade(), page) else {
+            return Vec::new();
+        };
+        if self.0.private.get() || !matches!(page.scheme(), "http" | "https") {
+            return Vec::new();
+        }
+        let servo = engine.servo.borrow();
+        servo
+            .as_ref()
+            .map(|servo| {
+                crate::cookies::for_address(servo, page)
+                    .into_iter()
+                    .map(crate::cookies::with_domain)
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
-    fn delete_cookie(&self, _cookie: &Cookie<'_>) {}
+    fn delete_cookie(&self, cookie: &Cookie<'_>) {
+        if self.0.private.get() {
+            return;
+        }
+        if let Some(engine) = self.0.engine.upgrade() {
+            if let Some(servo) = engine.servo.borrow().as_ref() {
+                crate::cookies::delete(servo, cookie);
+            }
+        }
+    }
 
     fn clear_browsing_data(&self, kinds: DataKinds, done: Done<()>) {
         self.0.clear_data(kinds, done);
@@ -1251,13 +1277,39 @@ impl ContentBackend for ServoContent {
 
     fn add_cookies(
         &self,
-        _cookies: &[velocity_browser::migration::Cookie],
+        cookies: &[velocity_browser::migration::Cookie],
     ) -> Option<(usize, usize)> {
-        None
+        if self.0.private.get() {
+            return None;
+        }
+        let engine = self.0.engine.upgrade()?;
+        let servo = engine.servo.borrow();
+        servo
+            .as_ref()
+            .map(|servo| crate::cookies::add(servo, cookies))
     }
 
-    fn read_cookies(&self, _uri: &str, done: Done<Vec<StoredCookie>>) {
-        done(Err("cookies are not read on Servo yet".into()));
+    fn read_cookies(&self, uri: &str, done: Done<Vec<StoredCookie>>) {
+        if self.0.private.get() {
+            return done(Err("a private tab's cookies are not read".into()));
+        }
+        let Some(engine) = self.0.engine.upgrade() else {
+            return done(Err("the engine is gone".into()));
+        };
+        let servo = engine.servo.borrow();
+        let Some(servo) = servo.as_ref() else {
+            return done(Ok(Vec::new()));
+        };
+        // "" is every cookie, as WebView2 reads it.
+        let cookies = if uri.is_empty() {
+            crate::cookies::all(servo)
+        } else {
+            match Url::parse(uri) {
+                Ok(url) => crate::cookies::for_address(servo, url),
+                Err(err) => return done(Err(format!("not an address: {err}"))),
+            }
+        };
+        done(Ok(cookies.iter().map(crate::cookies::stored).collect()));
     }
 
     fn resolve_permission(&self, request: u64, allow: Option<bool>) {

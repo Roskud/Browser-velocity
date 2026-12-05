@@ -653,6 +653,9 @@ pub struct SelfTest {
     import_before: Vec<(PathBuf, Vec<u8>)>,
     import_cookie: Arc<std::sync::Mutex<Option<CookiesRead>>>,
     import_cookie_checked: Option<String>,
+    /// The engine takes cookies (WebView2, Servo): the import's are read
+    /// back from it.
+    import_cookie_taken: bool,
     /// The id the made-up profile was listed under, and what an import
     /// said while that browser kept its cookie database to itself.
     import_source: String,
@@ -1233,6 +1236,7 @@ impl SelfTest {
             import_before: Vec::new(),
             import_cookie: Arc::new(std::sync::Mutex::new(None)),
             import_cookie_checked: None,
+            import_cookie_taken: false,
             import_source: String::new(),
             import_locked: None,
             #[cfg(windows)]
@@ -2968,10 +2972,12 @@ fn step_import(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             if left != 0 {
                 return Poll::Fail(format!("{left} copy(ies) left in {}", scratch.display()));
             }
-            // The cookie: taken by the engine on Windows, which is then
-            // asked for it back; elsewhere the engine has no way in.
+            // The cookie: taken by the engine (WebView2, Servo), which is
+            // then asked for it back; the development shell's engine has no
+            // way in.
             let cookies = report.cookies.clone().unwrap_or_default();
-            if cfg!(windows) {
+            test.import_cookie_taken = !cookies.unsupported;
+            if cfg!(windows) || test.import_cookie_taken {
                 // All three decrypted; the engine may refuse "__Host-".
                 if cookies.imported + cookies.skipped != 3
                     || cookies.imported < 2
@@ -2996,7 +3002,7 @@ fn step_import(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             Poll::Pending
         }
         // The cookie is where the sites of ordinary tabs will look for it.
-        2 if cfg!(windows) && test.import_cookie_checked.is_none() => {
+        2 if test.import_cookie_taken && test.import_cookie_checked.is_none() => {
             let Some(read) = test
                 .import_cookie
                 .lock()
@@ -3322,6 +3328,15 @@ fn step_import(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                         "a profile in the layout of Chrome was found, its bookmarks and history were read while its database was held open and locked, its cookies (encrypted with a key wrapped by DPAPI, bound to their domain) were decrypted, went into the engine and were read back from it ({}); {}; the bookmarks bar showed what was on that browser's bar, and nothing of that browser's was changed or left copied",
                         test.import_cookie_checked.clone().unwrap_or_default(),
                         test.import_locked.clone().unwrap_or_default()
+                    )
+                } else if test.import_cookie_taken {
+                    format!(
+                        "a profile in the layout of Chrome was found, its bookmarks and history were read while its database was held open and locked, its cookies went into the engine and were read back from it ({}){}; the bookmarks bar showed what was on that browser's bar, and nothing of that browser's was changed or left copied",
+                        test.import_cookie_checked.clone().unwrap_or_default(),
+                        test.import_locked
+                            .as_deref()
+                            .map(|locked| format!("; {locked}"))
+                            .unwrap_or_default()
                     )
                 } else {
                     "a profile in the layout of Chrome was found, its bookmarks and history were read while its database was held open and locked, its cookie was read (this engine takes none), the bookmarks bar showed what was on that browser's bar, and nothing of that browser's was changed or left copied"
