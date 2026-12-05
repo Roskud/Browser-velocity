@@ -213,6 +213,11 @@ fn create_http_states(
     }
 
     let override_manager = CertificateErrorOverrideManager::new();
+    let tls_config = create_tls_config(
+        ca_certificates.clone(),
+        ignore_certificate_errors,
+        override_manager.clone(),
+    );
     let http_state = HttpState {
         hsts_list: RwLock::new(hsts_list),
         cookie_jar: RwLock::new(cookie_jar),
@@ -220,16 +225,16 @@ fn create_http_states(
         cors_cache: RwLock::new(CorsCache::default()),
         history_states: RwLock::new(FxHashMap::default()),
         http_cache: HttpCache::new(HttpCacheAssignment::Public),
-        client: create_http_client(create_tls_config(
-            ca_certificates.clone(),
-            ignore_certificate_errors,
-            override_manager.clone(),
-        )),
+        // Velocity: the views' own routes use the same TLS settings.
+        route_clients: crate::http_loader::RouteClients::new(tls_config.clone()),
+        client: create_http_client(tls_config),
         override_manager,
         embedder_proxy: embedder_proxy.clone(),
     };
 
     let override_manager = CertificateErrorOverrideManager::new();
+    let private_tls_config =
+        create_tls_config(ca_certificates, ignore_certificate_errors, override_manager.clone());
     let private_http_state = HttpState {
         hsts_list: RwLock::new(HstsList::default()),
         cookie_jar: RwLock::new(CookieStorage::new(150)),
@@ -237,11 +242,8 @@ fn create_http_states(
         cors_cache: RwLock::new(CorsCache::default()),
         history_states: RwLock::new(FxHashMap::default()),
         http_cache: HttpCache::new(HttpCacheAssignment::Private),
-        client: create_http_client(create_tls_config(
-            ca_certificates,
-            ignore_certificate_errors,
-            override_manager.clone(),
-        )),
+        route_clients: crate::http_loader::RouteClients::new(private_tls_config.clone()),
+        client: create_http_client(private_tls_config),
         override_manager,
         embedder_proxy,
     };

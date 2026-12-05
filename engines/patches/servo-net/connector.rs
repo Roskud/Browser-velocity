@@ -609,6 +609,16 @@ pub struct ProxyConnector {
 }
 
 impl ProxyConnector {
+    /// Velocity: a connector for one view's route (velocity_routes.rs): every
+    /// connection through its proxy, none left out by `no_proxy`; or none
+    /// through any proxy for a direct route.
+    fn for_route(route: &crate::velocity_routes::Route) -> Self {
+        ProxyConnector {
+            client: ServoHttpConnector::new(),
+            matcher: std::sync::Arc::new(route_matcher(route)),
+        }
+    }
+
     fn new() -> Self {
         let matcher_builder = hyper_util::client::proxy::matcher::Matcher::builder()
             .http(servo_config::pref!(network_http_proxy_uri))
@@ -697,15 +707,53 @@ pub(crate) fn proxy_for(dest: &Destination) -> Option<(Destination, Option<http:
     Some((intercept.uri().clone(), intercept.basic_auth().cloned()))
 }
 
+/// Velocity: what a route's connections go through.
+fn route_matcher(route: &crate::velocity_routes::Route) -> hyper_util::client::proxy::matcher::Matcher {
+    let builder = hyper_util::client::proxy::matcher::Matcher::builder();
+    match route {
+        crate::velocity_routes::Route::Direct => builder.build(),
+        crate::velocity_routes::Route::Proxy(proxy) => {
+            builder.http(proxy.clone()).https(proxy.clone()).build()
+        },
+    }
+}
+
+/// Velocity: the proxy a WebSocket of a view whose way is `way` goes
+/// through (as `proxy_for` for the preferences'); Err when it is refused.
+pub(crate) fn proxy_for_way(
+    dest: &Destination,
+    way: &crate::velocity_routes::Way,
+) -> Result<Option<(Destination, Option<http::HeaderValue>)>, ()> {
+    match way {
+        crate::velocity_routes::Way::Default => Ok(proxy_for(dest)),
+        crate::velocity_routes::Way::Refused => Err(()),
+        crate::velocity_routes::Way::Route(route) => Ok(route_matcher(route)
+            .intercept(dest)
+            .map(|intercept| (intercept.uri().clone(), intercept.basic_auth().cloned()))),
+    }
+}
+
 pub type ServoClient = Client<InstrumentedConnector<ProxyConnector>, BoxedBody>;
 
 pub fn create_http_client(tls_config: TlsConfig) -> ServoClient {
+    client_with(tls_config, ProxyConnector::new())
+}
+
+/// Velocity: a client of its own for one view's route.
+pub fn create_route_client(
+    tls_config: TlsConfig,
+    route: &crate::velocity_routes::Route,
+) -> ServoClient {
+    client_with(tls_config, ProxyConnector::for_route(route))
+}
+
+fn client_with(tls_config: TlsConfig, proxy_connector: ProxyConnector) -> ServoClient {
     let connector = hyper_rustls::HttpsConnectorBuilder::new()
         .with_tls_config(tls_config)
         .https_or_http()
         .enable_http1()
         .enable_http2()
-        .wrap_connector(ProxyConnector::new());
+        .wrap_connector(proxy_connector);
 
     Client::builder(TokioExecutor {})
         .http1_title_case_headers(true)

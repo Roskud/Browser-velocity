@@ -358,6 +358,11 @@ fn evaluate(servo: &Servo, webview: &WebView, script: &str) -> String {
 }
 
 fn start_servo(proxy_port: u16) -> (Servo, Rc<dyn RenderingContext>) {
+    start_servo_with(Some(proxy_port))
+}
+
+/// Servo with the preferences' proxy at `proxy_port`, or none (direct).
+fn start_servo_with(proxy_port: Option<u16>) -> (Servo, Rc<dyn RenderingContext>) {
     let rendering: Rc<dyn RenderingContext> = Rc::new(
         SoftwareRenderingContext::new(PhysicalSize {
             width: 640,
@@ -369,8 +374,10 @@ fn start_servo(proxy_port: u16) -> (Servo, Rc<dyn RenderingContext>) {
         .make_current()
         .expect("the rendering context made current");
     let mut preferences = Preferences::default();
-    preferences.network_http_proxy_uri = format!("http://127.0.0.1:{proxy_port}");
-    preferences.network_https_proxy_uri = format!("http://127.0.0.1:{proxy_port}");
+    if let Some(proxy_port) = proxy_port {
+        preferences.network_http_proxy_uri = format!("http://127.0.0.1:{proxy_port}");
+        preferences.network_https_proxy_uri = format!("http://127.0.0.1:{proxy_port}");
+    }
     let mut protocols = servo::protocol_handler::ProtocolRegistry::default();
     protocols
         .register("chrome-extension", ExtensionFiles)
@@ -615,6 +622,117 @@ fn online(report: &mut Report) {
     drop(servo);
 }
 
+/// The page the routed view's proxy gives: it fetches, and starts a worker
+/// that fetches, so that both are seen at the proxy.
+const ROUTED_PAGE: &str = "<!doctype html><meta charset=utf-8><title>routed</title><script>\
+window.__r = {};\
+fetch('/data').then(r => window.__r.fetch = r.status, e => window.__r.fetch = 'failed');\
+const w = new Worker(URL.createObjectURL(new Blob([\"fetch('http://plain.velocity.invalid/worker').then(r => postMessage(r.status), e => postMessage('failed'))\"])));\
+w.onmessage = e => window.__r.worker = e.data;\
+</script>";
+
+/// Each view's own route (velocity_routes.rs), with Servo's own default
+/// direct - the case where a mistake would go around a proxy.
+fn routes(report: &mut Report) {
+    let Some((ip, beside, reached)) =
+        own_address().and_then(|ip| start_beside(ip).map(|(port, reached)| (ip, port, reached)))
+    else {
+        report.check(
+            "routes_nothing_around_the_proxies",
+            false,
+            "this machine has no address but loopback: a connection around a proxy could not be told apart",
+        );
+        return;
+    };
+    let host = match ip {
+        IpAddr::V6(v6) => format!("[{v6}]"),
+        IpAddr::V4(v4) => v4.to_string(),
+    };
+    let around = format!("{host}:{beside}");
+    let seen: Seen = Seen::default();
+    let working = start_proxy(seen.clone(), ROUTED_PAGE.to_string());
+    let dead = {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
+        listener.local_addr().expect("its address").port()
+    };
+    let (servo, rendering) = start_servo_with(None);
+    // The route is set as the view is made, before its first request can
+    // reach the network layer; one that came first would be refused, never
+    // sent around the proxy.
+    let view = |route: Option<Option<u16>>, address: &str| {
+        let delegate = Rc::new(Delegate::default());
+        let webview = WebViewBuilder::new(&servo, rendering.clone())
+            .delegate(delegate.clone())
+            .url(url::Url::parse(address).expect("an address"))
+            .build();
+        if let Some(port) = route {
+            net::velocity_routes::set_route(
+                webview.id(),
+                port.map(|port| format!("http://127.0.0.1:{port}")),
+            );
+        }
+        (webview, delegate)
+    };
+    // A: its own working proxy. B: its proxy is gone. C: no route at all.
+    let (a, a_events) = view(Some(Some(working)), &format!("http://{PLAIN_HOST}/"));
+    let (b, b_events) = view(Some(Some(dead)), &format!("http://{PLAIN_HOST}/"));
+    let (c, c_events) = view(None, &format!("http://{around}/page"));
+    spin(&servo, &|| a_events.complete.get(), Duration::from_secs(60));
+    spin_for(&servo, Duration::from_secs(8));
+    let lines = || seen.lock().map(|seen| seen.clone()).unwrap_or_default();
+    let results = evaluate(&servo, &a, "JSON.stringify(window.__r || null)");
+    report.check(
+        "a_routed_view_goes_through_its_own_proxy",
+        a_events.title.borrow().as_deref() == Some("routed")
+            && lines().first().map(String::as_str)
+                == Some(&format!("CONNECT {PLAIN_HOST}:80 HTTP/1.1")),
+        format!(
+            "the page: {:?} {results}; its proxy was asked: {:?}",
+            a_events.title.borrow(),
+            lines()
+        ),
+    );
+    report.check(
+        "a_worker_takes_its_view_s_route",
+        lines()
+            .iter()
+            .any(|line| line == "tunnel: GET /worker HTTP/1.1"),
+        format!("the page: {results}; its proxy was asked: {:?}", lines()),
+    );
+    // B and C reach out every way they can.
+    let reach = format!(
+        "try {{ new WebSocket('ws://{around}/socket'); }} catch (e) {{}} \
+         fetch('http://{around}/data').catch(() => {{}}); 'tried'"
+    );
+    let tried_b = evaluate(&servo, &b, &reach);
+    let tried_c = evaluate(&servo, &c, &reach);
+    spin_for(&servo, Duration::from_secs(8));
+    let direct = reached.load(Ordering::SeqCst);
+    let to_working = lines().iter().filter(|line| line.contains(&around)).count();
+    report.check(
+        "a_view_whose_proxy_is_gone_reaches_nothing",
+        direct == 0 && to_working == 0 && b_events.title.borrow().as_deref() != Some("routed"),
+        format!(
+            "connections that reached {around} directly: {direct}; the other view's proxy was asked for it {to_working} times; the view's title {:?}; it tried: {tried_b}",
+            b_events.title.borrow()
+        ),
+    );
+    report.check(
+        "a_view_without_a_route_is_refused",
+        // Its page is at this machine's own address: refused, nothing
+        // reaches it.
+        direct == 0,
+        format!(
+            "connections that reached {around} directly: {direct}; the view's title {:?}; it tried: {tried_c}",
+            c_events.title.borrow()
+        ),
+    );
+    net::velocity_routes::clear_route(a.id());
+    net::velocity_routes::clear_route(b.id());
+    drop((a, b, c));
+    drop(servo);
+}
+
 fn killswitch(report: &mut Report) {
     // A port nothing listens on: the proxy is gone.
     let dead = {
@@ -672,8 +790,9 @@ fn main() {
     match mode.as_str() {
         "online" => online(&mut report),
         "killswitch" => killswitch(&mut report),
+        "routes" => routes(&mut report),
         other => {
-            eprintln!("usage: velocity-servo-netcheck online|killswitch (not {other:?})");
+            eprintln!("usage: velocity-servo-netcheck online|killswitch|routes (not {other:?})");
             std::process::exit(2);
         }
     }
