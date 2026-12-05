@@ -14,7 +14,7 @@ use std::sync::Arc;
 use euclid::Scale;
 use servo::{
     EventLoopWaker, ImeEvent, InputEvent, Preferences, RenderingContext, Servo, ServoBuilder,
-    UserContentManager, UserScript, WebViewBuilder,
+    StorageType, UserContentManager, UserScript, WebViewBuilder,
 };
 use tao::event::{ElementState, WindowEvent};
 use tao::keyboard::ModifiersState;
@@ -27,8 +27,9 @@ use velocity_browser::{
         engine::Engine,
         events::ViewEvent,
         host::{
-            Backend, ContentBackend, ContentShared, ContentSpec, ExtensionPopupSpec, HostError,
-            NetContext, Parent, PopupBackend, Result, UiBackend, UiSpec, ViewSink,
+            Backend, ContentBackend, ContentShared, ContentSpec, DataKinds, Done,
+            ExtensionPopupSpec, HostError, NetContext, Parent, PopupBackend, Result, UiBackend,
+            UiSpec, ViewSink,
         },
     },
 };
@@ -164,6 +165,41 @@ impl EngineState {
             .iter()
             .filter_map(Weak::upgrade)
             .find(|core| Rc::ptr_eq(&core.layer, layer))
+    }
+
+    /// Clears what sites keep in Servo: `kinds` of the browser's choice
+    /// (saved passwords and form data are the browser's own, not Servo's).
+    /// `done` runs once Servo has answered for the cookies.
+    pub fn clear_data(&self, kinds: DataKinds, done: Done<()>) {
+        let servo = self.servo.borrow();
+        let Some(servo) = servo.as_ref() else {
+            // No engine yet: nothing it keeps.
+            return done(Ok(()));
+        };
+        let sites = servo.site_data_manager();
+        if kinds.site_storage {
+            let storage = StorageType::Local | StorageType::Session;
+            let names: Vec<String> = sites
+                .site_data(storage)
+                .into_iter()
+                .map(|site| site.name())
+                .collect();
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            sites.clear_site_data(&names, storage);
+        }
+        if kinds.cache {
+            servo.network_manager().clear_cache();
+        }
+        if kinds.cookies {
+            sites.clear_cookies(Some(Box::new(move || done(Ok(())))));
+        } else {
+            done(Ok(()));
+        }
+    }
+
+    /// The same, without waiting (the browser is closing).
+    pub fn clear_data_now(&self, kinds: DataKinds) {
+        self.clear_data(kinds, Box::new(|_| {}));
     }
 
     /// Where the pointer is over the view of `layer`, in the view's logical

@@ -188,6 +188,19 @@ impl ViewCore {
         true
     }
 
+    fn clear_data(&self, kinds: DataKinds, done: Done<()>) {
+        match self.engine.upgrade() {
+            Some(engine) => engine.clear_data(kinds, done),
+            None => done(Err("the engine is gone".into())),
+        }
+    }
+
+    fn clear_data_now(&self, kinds: DataKinds) {
+        if let Some(engine) = self.engine.upgrade() {
+            engine.clear_data_now(kinds);
+        }
+    }
+
     fn take_picture(&self, done: Done<Vec<u8>>) {
         let Some(webview) = self.webview() else {
             return done(Err("the view is gone".into()));
@@ -534,13 +547,11 @@ pub struct ServoUi(pub Rc<ViewCore>);
 
 impl UiBackend for ServoUi {
     fn clear_browsing_data(&self, kinds: DataKinds, done: Done<()>) {
-        let _ = kinds;
-        done(Err("clearing browsing data is not done on Servo yet".into()));
+        self.0.clear_data(kinds, done);
     }
 
-    fn clear_browsing_data_blocking(&self, kinds: DataKinds, timeout: std::time::Duration) {
-        let _ = (kinds, timeout);
-        tracing::warn!("clearing browsing data is not done on Servo yet");
+    fn clear_browsing_data_blocking(&self, kinds: DataKinds, _timeout: std::time::Duration) {
+        self.0.clear_data_now(kinds);
     }
 
     fn eval(&self, script: &str) {
@@ -822,12 +833,12 @@ impl ContentBackend for ServoContent {
 
     fn delete_cookie(&self, _cookie: &Cookie<'_>) {}
 
-    fn clear_browsing_data(&self, _kinds: DataKinds, done: Done<()>) {
-        done(Err("clearing browsing data is not done on Servo yet".into()));
+    fn clear_browsing_data(&self, kinds: DataKinds, done: Done<()>) {
+        self.0.clear_data(kinds, done);
     }
 
-    fn clear_browsing_data_blocking(&self, _kinds: DataKinds, _timeout: std::time::Duration) {
-        tracing::warn!("clearing browsing data is not done on Servo yet");
+    fn clear_browsing_data_blocking(&self, kinds: DataKinds, _timeout: std::time::Duration) {
+        self.0.clear_data_now(kinds);
     }
 
     fn synthetic_click(&self, x: f64, y: f64, button: &str) -> bool {
@@ -844,7 +855,12 @@ impl ContentBackend for ServoContent {
     }
 
     fn clear_all_browsing_data(&self) {
-        tracing::warn!("clearing browsing data is not done on Servo yet");
+        self.0.clear_data_now(DataKinds {
+            cookies: true,
+            cache: true,
+            site_storage: true,
+            ..Default::default()
+        });
     }
 
     #[cfg(windows)]
