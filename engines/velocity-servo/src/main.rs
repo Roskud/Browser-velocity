@@ -15,6 +15,8 @@ mod filter;
 mod geolocation;
 mod input;
 mod memory;
+#[cfg(test)]
+mod mute_tests;
 mod neterror;
 mod pdf;
 mod permissions;

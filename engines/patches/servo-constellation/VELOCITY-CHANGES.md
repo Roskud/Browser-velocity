@@ -32,3 +32,11 @@ Crate `servo-constellation` 0.8.0 из crates.io (проект Servo), MPL-2.0;
    которую заменяет; раньше она всегда получала общие сеть и хранилища.
    Не разделены: service workers (Servo держит их по origin на общих потоках,
    в 0.8 они выключены настройкой по умолчанию).
+4. `constellation.rs`, `tracing.rs`, `Cargo.toml` (зависимость `servo-media`):
+   выключение звука вкладки. На `VelocitySetAudioMuted(webview, muted)`
+   (`engines/patches/servo-constellation-traits`) constellation запоминает
+   WebView и вызывает `ServoMedia::mute` для каждого документа WebView во
+   всех фреймах. Новый документ выключенного WebView сразу выключается,
+   завершённый — забывается медиабэкендом. Плееры и аудиоконтексты,
+   созданные позже в выключенном документе, выключаются в
+   `engines/patches/servo-media-gstreamer`.

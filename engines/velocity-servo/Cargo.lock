@@ -7365,6 +7365,7 @@ dependencies = [
  "servo-embedder-traits",
  "servo-fonts",
  "servo-layout-api",
+ "servo-media",
  "servo-media-thread",
  "servo-net",
  "servo-net-traits",
@@ -7382,8 +7383,6 @@ dependencies = [
 [[package]]
 name = "servo-constellation-traits"
 version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a877d7852a4d254dc250fc6e9883b5c01db639012660aab65050be2f53835ec8"
 dependencies = [
  "accesskit",
  "base64 0.23.1",
@@ -7818,8 +7817,6 @@ dependencies = [
 [[package]]
 name = "servo-media-gstreamer"
 version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7bb5bc60a53436a224a57f23059a494bf84296119f1c6e8f5bbba8a2af3fa96f"
 dependencies = [
  "byte-slice-cast",
  "data-url",
@@ -10252,6 +10249,7 @@ dependencies = [
  "euclid",
  "getrandom 0.3.4",
  "glow",
+ "gstreamer",
  "gtk",
  "hayro",
  "http",
@@ -10261,6 +10259,10 @@ dependencies = [
  "rustls",
  "serde_json",
  "servo",
+ "servo-base",
+ "servo-media-gstreamer",
+ "servo-media-player",
+ "servo-media-traits",
  "servo-net",
  "servo-net-traits",
  "servo-url",

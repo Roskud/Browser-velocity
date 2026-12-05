@@ -136,6 +136,8 @@ use rand::rngs::SmallRng;
 use rand::seq::IndexedRandom;
 use rand::{RngExt, SeedableRng, make_rng};
 use rustc_hash::{FxHashMap, FxHashSet};
+// Velocity: muting a WebView (`velocity_set_audio_muted`).
+use servo_media::{ClientContextId, ServoMedia};
 use script_traits::{
     ConstellationInputEvent, DiscardBrowsingContext, DocumentActivity, MouseButtons,
     NewPipelineInfo, ScriptThreadMessage, UpdatePipelineIdReason,
@@ -399,6 +401,10 @@ pub struct Constellation<STF, SWF> {
     /// Velocity: the partition of each WebView that has one. An auxiliary
     /// WebView (`window.open`) has its opener's.
     velocity_partition_of: FxHashMap<WebViewId, String>,
+
+    /// Velocity: the WebViews whose sound the embedder muted
+    /// (`velocity_set_audio_muted`).
+    velocity_muted: FxHashSet<WebViewId>,
 
     /// A channel for the constellation to send messages to the font
     /// cache thread.
@@ -729,6 +735,7 @@ where
                     private_storage_threads: state.private_storage_threads,
                     velocity_partitions: state.velocity_partitions,
                     velocity_partition_of: Default::default(),
+                    velocity_muted: Default::default(),
                     system_font_service: state.system_font_service,
                     sw_managers: Default::default(),
                     message_ports: Default::default(),
@@ -1056,6 +1063,7 @@ where
         };
 
         assert!(!self.pipelines.contains_key(&new_pipeline_id));
+        self.velocity_mute_new_pipeline(&pipeline);
         self.pipelines.insert(new_pipeline_id, pipeline);
     }
 
@@ -1414,6 +1422,9 @@ where
             },
             EmbedderToConstellationMessage::ExitFullScreen(webview_id) => {
                 self.handle_exit_fullscreen_msg(webview_id);
+            },
+            EmbedderToConstellationMessage::VelocitySetAudioMuted(webview_id, muted) => {
+                self.velocity_set_audio_muted(webview_id, muted);
             },
             EmbedderToConstellationMessage::MediaSessionAction(action) => {
                 self.handle_media_session_action_msg(action);
@@ -3010,6 +3021,18 @@ where
         let Some(pipeline) = self.pipelines.remove(&pipeline_id) else {
             return;
         };
+        // Velocity: the media backend forgets the document's muting.
+        if self.velocity_muted.contains(&pipeline.webview_id) {
+            ServoMedia::get().mute(&velocity_media_context(pipeline_id), false);
+            if !self.webviews.contains_key(&pipeline.webview_id) &&
+                !self
+                    .pipelines
+                    .values()
+                    .any(|other| other.webview_id == pipeline.webview_id)
+            {
+                self.velocity_muted.remove(&pipeline.webview_id);
+            }
+        }
 
         // Let the embedding layer release resources it is holding on this pipeline's behalf.
         self.constellation_to_embedder_proxy
@@ -3715,6 +3738,7 @@ where
         );
 
         assert!(!self.pipelines.contains_key(&new_pipeline_id));
+        self.velocity_mute_new_pipeline(&pipeline);
         self.pipelines.insert(new_pipeline_id, pipeline);
 
         if let Some(webview) = self.webviews.get_mut(&webview_id) {
@@ -3821,6 +3845,7 @@ where
         }));
 
         assert!(!self.pipelines.contains_key(&new_pipeline_id));
+        self.velocity_mute_new_pipeline(&pipeline);
         self.pipelines.insert(new_pipeline_id, pipeline);
 
         let mut new_webview = ConstellationWebView::new(
@@ -5868,6 +5893,34 @@ where
 
     /// Called when the window exits from fullscreen mode
     #[servo_tracing::instrument(skip_all)]
+    /// Velocity: mutes or unmutes every document of the WebView, in all its
+    /// frames; a document it loads later starts as the WebView is
+    /// (`velocity_mute_new_pipeline`). The media backend keeps this apart
+    /// from the page's own `muted`, so the page cannot undo it.
+    fn velocity_set_audio_muted(&mut self, webview_id: WebViewId, muted: bool) {
+        let changed = if muted {
+            self.velocity_muted.insert(webview_id)
+        } else {
+            self.velocity_muted.remove(&webview_id)
+        };
+        if !changed {
+            return;
+        }
+        let media = ServoMedia::get();
+        for pipeline in self.pipelines.values() {
+            if pipeline.webview_id == webview_id {
+                media.mute(&velocity_media_context(pipeline.id), muted);
+            }
+        }
+    }
+
+    /// Velocity: a new document of a muted WebView starts muted.
+    fn velocity_mute_new_pipeline(&self, pipeline: &Pipeline) {
+        if self.velocity_muted.contains(&pipeline.webview_id) {
+            ServoMedia::get().mute(&velocity_media_context(pipeline.id), true);
+        }
+    }
+
     fn handle_exit_fullscreen_msg(&mut self, webview_id: WebViewId) {
         let browsing_context_id = BrowsingContextId::from(webview_id);
         self.switch_fullscreen_mode(browsing_context_id);
@@ -6507,4 +6560,10 @@ where
             }
         }
     }
+}
+
+/// Velocity: the media backend's id of a document, as the script thread
+/// makes it (`ClientContextId::build` there).
+fn velocity_media_context(pipeline_id: PipelineId) -> ClientContextId {
+    ClientContextId::build(pipeline_id.namespace_id.0, pipeline_id.index.0.get())
 }

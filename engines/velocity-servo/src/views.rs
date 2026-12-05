@@ -1682,8 +1682,17 @@ impl ContentBackend for ServoContent {
         }
     }
 
-    fn set_muted(&self, _muted: bool) -> bool {
-        false
+    // Every media element and audio context of the page, in all its frames
+    // and on the pages it loads later; the page's own `muted` cannot undo
+    // it (engines/patches/servo-constellation/VELOCITY-CHANGES.md).
+    fn set_muted(&self, muted: bool) -> bool {
+        match self.0.webview() {
+            Some(webview) => {
+                webview.set_audio_muted(muted);
+                true
+            }
+            None => false,
+        }
     }
 
     fn leave_fullscreen(&self) {
