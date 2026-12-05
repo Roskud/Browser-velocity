@@ -1170,6 +1170,19 @@ impl WebViewDelegate for ViewCore {
             EmbedderControl::SelectElement(select) => self.select_element(select),
             EmbedderControl::FilePicker(picker) => self.file_picker(picker),
             EmbedderControl::ColorPicker(picker) => self.color_picker(picker),
+            // A text field got the focus: the input method's windows go
+            // there, in the browser's documents as in pages.
+            EmbedderControl::InputMethod(control) => {
+                let view = self.layer.physical_rect(self.surface.scale.get());
+                let field = control.position();
+                velocity_browser::app::shell::platform::place_input_method(
+                    self.surface.native,
+                    view.origin.x + field.min.x,
+                    view.origin.y + field.min.y,
+                    field.width(),
+                    field.height(),
+                );
+            }
             EmbedderControl::SimpleDialog(dialog) => self.page_dialog(dialog),
             EmbedderControl::ContextMenu(menu) => {
                 if let Some(webview) = self.webview() {

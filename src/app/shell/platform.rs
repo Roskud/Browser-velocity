@@ -1169,6 +1169,62 @@ fn pick_color_now(owner: isize, current: Option<Rgb>) -> Option<Rgb> {
     chosen.then(|| rgb_of_colorref(choose.rgbResult.0))
 }
 
+/// Puts the input method's windows (what is being composed, and the
+/// candidates) at the text field being written in: the field's area in the
+/// window `owner`, in physical pixels of its client area. The composition
+/// starts at the field's top left; the candidates go below the field and
+/// never over it. Without it the system puts them at the window's corner.
+/// Does nothing elsewhere than on Windows, or when the window has no input
+/// context (no input method in use).
+pub fn place_input_method(owner: isize, x: i32, y: i32, width: i32, height: i32) {
+    #[cfg(windows)]
+    {
+        use windows::Win32::{
+            Foundation::{HWND, POINT, RECT},
+            UI::Input::Ime::{
+                ImmGetContext, ImmReleaseContext, ImmSetCandidateWindow, ImmSetCompositionWindow,
+                CANDIDATEFORM, CFS_EXCLUDE, CFS_POINT, COMPOSITIONFORM,
+            },
+        };
+        if owner == 0 {
+            return;
+        }
+        let window = HWND(owner as _);
+        let field = RECT {
+            left: x,
+            top: y,
+            right: x.saturating_add(width.max(1)),
+            bottom: y.saturating_add(height.max(1)),
+        };
+        // SAFETY: called on the window's own thread; the input context is
+        // released as it was got, and the structures outlive the calls.
+        unsafe {
+            let context = ImmGetContext(window);
+            if context.is_invalid() {
+                return;
+            }
+            let composition = COMPOSITIONFORM {
+                dwStyle: CFS_POINT,
+                ptCurrentPos: POINT { x, y },
+                rcArea: field,
+            };
+            let _ = ImmSetCompositionWindow(context, &composition);
+            let candidates = CANDIDATEFORM {
+                dwIndex: 0,
+                dwStyle: CFS_EXCLUDE,
+                ptCurrentPos: POINT { x, y: field.bottom },
+                rcArea: field,
+            };
+            let _ = ImmSetCandidateWindow(context, &candidates);
+            let _ = ImmReleaseContext(window, context);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (owner, x, y, width, height);
+    }
+}
+
 /// Facts about the session the process runs in, for diagnostics: whether
 /// there is an interactive desktop at all decides whether a web engine can
 /// show anything.
