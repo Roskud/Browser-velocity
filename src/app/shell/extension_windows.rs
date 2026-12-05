@@ -27,6 +27,10 @@ use tao::{
 };
 
 use super::{state::AppAction, App, UserEvent};
+use crate::extensions::runtime::calls::Pending;
+use crate::extensions::runtime::shared;
+use crate::extensions::runtime::tabs::TabInfo;
+use crate::extensions::runtime::windows_api::WindowInfo;
 use crate::{
     browser::{commands::Command, layout::Rect},
     extensions::{
@@ -154,6 +158,9 @@ struct Asked {
     state: Option<String>,
     /// The call to answer once it is made.
     call: u64,
+    /// Where the browser runs the extensions itself (Servo): the host's
+    /// request this answers (`call` is then of no use).
+    pending: Option<Pending>,
 }
 
 /// What a bridge page sends (`velocity/bridge.js`).
@@ -259,6 +266,43 @@ impl ExtensionWindows {
             .iter()
             .map(|own| &own.view)
             .find(|own| own.id == view)
+    }
+
+    /// The windows open, as the runtime of the browser knows windows and
+    /// their one tab each (`App::tell_extensions_the_browser`).
+    pub(crate) fn for_host(&self) -> Vec<(WindowInfo, TabInfo)> {
+        self.windows
+            .iter()
+            .map(|own| {
+                let facts = own.facts();
+                let tab = facts.tab.clone();
+                (
+                    WindowInfo {
+                        id: own.id as u64,
+                        kind: own.kind,
+                        left: facts.bounds.left as i64,
+                        top: facts.bounds.top as i64,
+                        width: facts.bounds.width as i64,
+                        height: facts.bounds.height as i64,
+                        state: facts.state,
+                        private: false,
+                    },
+                    TabInfo {
+                        id: own.tab as u64,
+                        window_id: own.id as u64,
+                        index: 0,
+                        url: tab.as_ref().map(|tab| tab.url.clone()).unwrap_or_default(),
+                        title: own.title.clone(),
+                        favicon_url: None,
+                        active: true,
+                        loading: own.loading,
+                        width: tab.as_ref().map_or(0, |tab| tab.width as u32),
+                        height: tab.as_ref().map_or(0, |tab| tab.height as u32),
+                        ..TabInfo::default()
+                    },
+                )
+            })
+            .collect()
     }
 
     /// The windows open, as `(extension, address, window id)` (the
@@ -393,11 +437,24 @@ impl App {
             })
             .collect();
         self.core.windowed_extensions = wanted.iter().cloned().collect();
+        // Windows stay while their extension runs: for the browser's own
+        // runtime that is the plan's word, not a bridge.
+        let running: Vec<&String> = present
+            .iter()
+            .filter(|(_, running)| *running)
+            .map(|(id, _)| id)
+            .collect();
         let windows = &mut self.extension_windows;
         let gone: Vec<i64> = windows
             .windows
             .iter()
-            .filter(|own| !wanted.contains(&own.extension))
+            .filter(|own| {
+                if own_runtime {
+                    !running.contains(&&own.extension)
+                } else {
+                    !wanted.contains(&own.extension)
+                }
+            })
             .map(|own| own.id)
             .collect();
         for id in gone {
@@ -424,6 +481,21 @@ impl App {
             let made = self.make_extension_window(target, &asked);
             let windows = &mut self.extension_windows;
             match made {
+                Ok(id) if asked.pending.is_some() => {
+                    windows.opened += 1;
+                    // The runtime of the browser answers (and hears of the
+                    // window first, to describe it).
+                    self.tell_extensions_the_browser();
+                    if let Some(pending) = &asked.pending {
+                        shared::with(|host| host.done(pending, Ok(Some(id as u64))));
+                    }
+                }
+                Err(err) if asked.pending.is_some() => {
+                    tracing::warn!(extension = %asked.extension, %err, "an extension's window could not be made");
+                    if let Some(pending) = &asked.pending {
+                        shared::with(|host| host.done(pending, Err(err)));
+                    }
+                }
                 Ok(id) => {
                     windows.opened += 1;
                     let facts = windows
@@ -964,6 +1036,146 @@ impl App {
         }
     }
 
+    /// A window request of an extension the browser runs itself (Servo):
+    /// the answer, or `None` when it comes later (a window to make). The
+    /// number it answers with is the window's, which the host was told.
+    pub(crate) fn extension_window_for_host(
+        &mut self,
+        pending: &Pending,
+        request: &Request,
+    ) -> Option<Result<Option<u64>, String>> {
+        let extension = pending.to.extension.clone();
+        let windows = &mut self.extension_windows;
+        match request {
+            Request::Create {
+                url,
+                kind,
+                focused,
+                placement,
+                state,
+            } => {
+                let Some(url) = url else {
+                    return Some(Err(
+                        "Velocity opens a window of an extension's own page only: give its address"
+                            .into(),
+                    ));
+                };
+                match rules::target_of(url, &extension) {
+                    Target::OwnPage(url) => {
+                        windows.asked.push(Asked {
+                            extension,
+                            context: DEFAULT_CONTEXT.to_string(),
+                            url,
+                            kind: *kind,
+                            focused: *focused,
+                            placement: *placement,
+                            state: state.clone(),
+                            call: 0,
+                            pending: Some(pending.clone()),
+                        });
+                        self.core.queue(AppAction::ExtensionWindows);
+                        None
+                    }
+                    // A website: a tab of the browser's window.
+                    Target::Site(url) => {
+                        let target = self.current_window_id();
+                        let Some(win) = target.and_then(|id| self.windows.get_mut(&id)) else {
+                            return Some(Err("there is no browser window to open it in".into()));
+                        };
+                        win.open_tab(
+                            &mut self.core,
+                            &url,
+                            InsertAt::End,
+                            *focused,
+                            None,
+                            DEFAULT_CONTEXT,
+                        );
+                        Some(Ok(target.and_then(|id| self.window_number_of(id))))
+                    }
+                    Target::Refused => Some(Err(
+                        "this address does not open in a window of the extension".into(),
+                    )),
+                }
+            }
+            Request::Update {
+                id,
+                focused,
+                placement,
+                state,
+            } => {
+                let found = windows
+                    .windows
+                    .iter()
+                    .find(|own| own.id == *id && own.extension == extension);
+                let Some(own) = found else {
+                    // The browser's own window: only its focus is the
+                    // extension's to ask for.
+                    if *focused == Some(true) {
+                        if let Some(win) = self
+                            .current_window_id()
+                            .and_then(|id| self.windows.get(&id))
+                        {
+                            win.window.set_minimized(false);
+                            win.window.set_focus();
+                        }
+                    }
+                    return Some(Ok(Some(*id as u64)));
+                };
+                if !placement.is_empty() {
+                    let now = bounds_of(&own.window);
+                    let inner = own
+                        .window
+                        .inner_size()
+                        .to_logical::<f64>(own.window.scale_factor());
+                    own.window.set_outer_position(LogicalPosition::new(
+                        placement.left.unwrap_or(now.left),
+                        placement.top.unwrap_or(now.top),
+                    ));
+                    if placement.width.is_some() || placement.height.is_some() {
+                        own.window.set_inner_size(LogicalSize::new(
+                            placement.width.unwrap_or(inner.width),
+                            placement.height.unwrap_or(inner.height),
+                        ));
+                    }
+                }
+                match state.as_deref() {
+                    Some("minimized") => own.window.set_minimized(true),
+                    Some("maximized") => own.window.set_maximized(true),
+                    Some("fullscreen") | Some("locked-fullscreen") => own
+                        .window
+                        .set_fullscreen(Some(Fullscreen::Borderless(None))),
+                    Some("normal") => {
+                        own.window.set_fullscreen(None);
+                        own.window.set_minimized(false);
+                        own.window.set_maximized(false);
+                    }
+                    _ => {}
+                }
+                if *focused == Some(true) {
+                    own.window.set_minimized(false);
+                    own.window.set_focus();
+                    own.view.focus();
+                }
+                Some(Ok(Some(*id as u64)))
+            }
+            Request::Remove { id } => {
+                let own = windows
+                    .windows
+                    .iter()
+                    .any(|own| own.id == *id && own.extension == extension);
+                if own {
+                    windows.close(*id, "its extension closed it");
+                    Some(Ok(None))
+                } else {
+                    Some(Err(
+                        "Velocity does not let an extension close the browser's window".into(),
+                    ))
+                }
+            }
+            _ => Some(Err("this window call is not offered".into())),
+        }
+    }
+
     /// Carries out a call; `None` when it is answered later (a window to
     /// make).
     fn extension_window_call(
@@ -1013,6 +1225,7 @@ impl App {
                             placement,
                             state,
                             call,
+                            pending: None,
                         });
                         self.core.queue(AppAction::ExtensionWindows);
                         return None;
@@ -1272,26 +1485,31 @@ impl App {
     }
 }
 
-/// Makes an extension's view in `window`.
-#[cfg(windows)]
+/// Makes an extension's view in `window`. Where WebView2 is not the engine,
+/// only the browser's own runtime (Servo) has extensions to show.
 fn make_view(
     window: &Window,
     context: &mut crate::webview::host::NetContext,
     spec: ExtensionPopupSpec,
     sink: crate::webview::host::ViewSink,
 ) -> Result<ExtensionPopupView, String> {
-    let parent = crate::webview::host::Parent { window };
+    if !cfg!(windows) && !shared::installed() {
+        return Err("extensions need the WebView2 engine".into());
+    }
+    #[cfg(not(windows))]
+    let fixed = {
+        use gtk::prelude::*;
+        use tao::platform::unix::WindowExtUnix;
+        let fixed = gtk::Fixed::new();
+        let vbox = window.default_vbox().ok_or("window has no content box")?;
+        vbox.pack_start(&fixed, true, true, 0);
+        fixed.show_all();
+        fixed
+    };
+    let parent = crate::webview::host::Parent {
+        window,
+        #[cfg(not(windows))]
+        fixed: &fixed,
+    };
     create_extension_popup_view(&parent, context, spec, sink).map_err(|err| err.to_string())
-}
-
-/// Only WebView2 runs extensions: elsewhere no bridge or window is wanted.
-#[cfg(not(windows))]
-fn make_view(
-    _window: &Window,
-    _context: &mut crate::webview::host::NetContext,
-    _spec: ExtensionPopupSpec,
-    _sink: crate::webview::host::ViewSink,
-) -> Result<ExtensionPopupView, String> {
-    let _ = create_extension_popup_view;
-    Err("extensions need the WebView2 engine".into())
 }
