@@ -893,6 +893,12 @@ fn development_shell() -> bool {
     crate::webview::engine::Engine::current() == crate::webview::engine::Engine::WebKitGtk
 }
 
+/// WebView2: the engine whose own tools (its network log, its virtual
+/// authenticator, its processes) some steps look into.
+fn webview2() -> bool {
+    crate::webview::engine::Engine::current() == crate::webview::engine::Engine::WebView2
+}
+
 fn window(app: &mut App) -> Option<&mut BrowserWindow> {
     let id = app.current_window_id()?;
     app.windows.get_mut(&id)
@@ -3864,7 +3870,7 @@ struct WebAuthnCheck {
 /// hardware (a security key, Windows Hello) is not there to test with; the
 /// browser's part, the engine's WebAuthn in a tab, is what is tested.
 fn step_webauthn(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
-    if !cfg!(windows) {
+    if !webview2() {
         return Poll::Skip("the engine's virtual authenticator is WebView2's".into());
     }
     let url = format!("http://localhost:{}/webauthn", test.server.port);
@@ -6280,7 +6286,7 @@ fn step_site_errors(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             if test.error_seen.get_or_insert_with(Instant::now).elapsed() < SETTLED {
                 return Poll::Pending;
             }
-            if !cfg!(windows) {
+            if !webview2() {
                 return Poll::Pass(
                     "a document sent with status 429 stayed on screen as the site sent it (an answer without a document is told apart on WebView2 only)".into(),
                 );
@@ -6928,12 +6934,11 @@ const NAME_RECORD_WAIT: Duration = Duration::from_secs(15);
 /// own host. The record has to show the page's own request: a record that
 /// does not cannot tell anything.
 fn step_names_through_proxy(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
-    #[cfg(not(windows))]
-    {
-        step_names_recorded(test, app, first)
-    }
     #[cfg(windows)]
-    step_names_in_net_log(test, app, first)
+    if webview2() {
+        return step_names_in_net_log(test, app, first);
+    }
+    step_names_recorded(test, app, first)
 }
 
 /// The check of `step_names_through_proxy` where the engine keeps no record
@@ -6943,7 +6948,6 @@ fn step_names_through_proxy(test: &mut SelfTest, app: &mut App, first: bool) -> 
 /// names its file in `VELOCITY_SELFTEST_DNS_LOG`). An ordinary tab loads a
 /// page with a picture of a name of its own as well: that name must be in
 /// the file, or the recording sees nothing and the check proves nothing.
-#[cfg(not(windows))]
 fn step_names_recorded(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     let Some(log) = std::env::var_os("VELOCITY_SELFTEST_DNS_LOG").map(PathBuf::from) else {
         return Poll::Skip(
@@ -8658,8 +8662,10 @@ fn step_session(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
 /// toolbar, the tab on screen with its page loaded again, and a word to the
 /// user - instead of staying black until the browser is restarted.
 fn step_engine_exit(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
-    if !cfg!(windows) {
-        return Poll::Skip("the engine's processes are WebView2's".into());
+    if !webview2() {
+        return Poll::Skip(
+            "the engine's processes are WebView2's (Servo runs in the browser's own)".into(),
+        );
     }
     if first {
         let pid = app

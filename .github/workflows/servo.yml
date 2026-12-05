@@ -171,6 +171,10 @@ jobs:
       - name: Self-test
         working-directory: engines/velocity-servo
         shell: bash
+        # The report has words in other scripts (the error report's title):
+        # printed as UTF-8, not in the console's code page.
+        env:
+          PYTHONIOENCODING: utf-8
         run: |
           exe=target/release/velocity-servo
           if [ "$RUNNER_OS" = "Windows" ]; then exe="$exe.exe"; fi
