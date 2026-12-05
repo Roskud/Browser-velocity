@@ -57,6 +57,11 @@ pub struct ViewCore {
     history: Cell<(bool, bool)>,
     /// A view of a private window.
     pub private: Cell<bool>,
+    /// What its page asked for (camera, location...), until answered.
+    permissions: crate::permissions::Pending,
+    /// Requests to show notifications are refused without asking (the
+    /// browser's setting).
+    pub deny_notifications: Cell<bool>,
     /// The download folder and "ask where to save" last told for the view.
     pub download_target: RefCell<Option<(PathBuf, bool)>>,
     /// The filter's refusals while a document of the view is on its way,
@@ -98,6 +103,8 @@ impl ViewCore {
             history: Cell::new((false, false)),
             failed: Cell::new(false),
             private: Cell::new(false),
+            permissions: crate::permissions::Pending::default(),
+            deny_notifications: Cell::new(false),
             download_target: RefCell::new(None),
             held_blocked: RefCell::new(None),
             unpainted: Cell::new(false),
@@ -599,6 +606,17 @@ impl WebViewDelegate for ViewCore {
         }
     }
 
+    fn request_permission(&self, _webview: WebView, request: servo::PermissionRequest) {
+        let Kind::Content { shared } = &self.kind else {
+            // The browser's own documents ask for nothing.
+            request.deny();
+            return;
+        };
+        let page = shared.current_url.borrow().clone();
+        self.permissions
+            .ask(&self.sink, &page, request, self.deny_notifications.get());
+    }
+
     fn notify_load_status_changed(&self, webview: WebView, status: LoadStatus) {
         let Kind::Content { shared } = &self.kind else {
             return;
@@ -607,6 +625,8 @@ impl WebViewDelegate for ViewCore {
         match status {
             LoadStatus::Started => {
                 self.failed.set(false);
+                // What the page before asked is refused with it.
+                self.permissions.deny_all();
                 // The user's click is the document's they clicked in.
                 self.last_input.set(None);
                 *shared.current_url.borrow_mut() = url.clone();
@@ -1207,7 +1227,9 @@ impl ContentBackend for ServoContent {
         done(Err("cookies are not read on Servo yet".into()));
     }
 
-    fn resolve_permission(&self, _request: u64, _allow: Option<bool>) {}
+    fn resolve_permission(&self, request: u64, allow: Option<bool>) {
+        self.0.permissions.resolve(request, allow);
+    }
 
     fn select_context_menu_item(&self, request: u64, item: Option<i32>) {
         self.0.answer_menu(request, item);
@@ -1427,6 +1449,7 @@ fn copy_route(from: &WebView, webview: &WebView) {
 /// view's core as its delegate, so the two would keep each other alive),
 /// and the window is put together without it.
 fn close(core: &ViewCore) {
+    core.permissions.deny_all();
     let webview = core.layer.webview.borrow_mut().take();
     if let Some(webview) = &webview {
         net::velocity_routes::clear_route(webview.id());

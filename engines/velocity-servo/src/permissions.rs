@@ -4,8 +4,9 @@
 //! here until the browser answers it with `resolve` - from its own store of
 //! the user's choices, or by asking.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use servo::{PermissionFeature, PermissionRequest};
 use velocity_browser::webview::{events::ViewEvent, host::ViewSink};
@@ -34,8 +35,12 @@ pub fn origin_of(page_url: &str) -> String {
 #[derive(Default)]
 pub struct Pending {
     requests: RefCell<HashMap<u64, PermissionRequest>>,
-    next: Cell<u64>,
 }
+
+/// Request numbers are unique across the views of the process, as with
+/// WebView2: a notice that outlived its view must never answer another
+/// view's request of the same number.
+static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
 
 impl Pending {
     /// A page of `page_url` asks: the browser is told, and the request
@@ -57,8 +62,7 @@ impl Pending {
             request.deny();
             return;
         }
-        let id = self.next.get() + 1;
-        self.next.set(id);
+        let id = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
         self.requests.borrow_mut().insert(id, request);
         sink.send(ViewEvent::Permission {
             request: id,

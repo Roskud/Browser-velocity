@@ -10,6 +10,7 @@ mod downloads;
 mod filter;
 mod input;
 mod neterror;
+mod permissions;
 mod protocols;
 mod resources;
 mod surface;

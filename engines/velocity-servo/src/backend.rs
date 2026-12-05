@@ -691,6 +691,8 @@ impl Backend for ServoBackend {
             spec.private,
             sink,
         )?;
+        core.deny_notifications
+            .set(spec.settings.block_notification_requests);
         let view = ServoContent(core);
         view.set_appearance(spec.settings.appearance);
         Ok(Box::new(view))
