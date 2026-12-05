@@ -99,6 +99,23 @@ impl BrowserWindow {
         }
     }
 
+    /// While the browser's list of downloads is open, the engine's window
+    /// is not: closed again should it still show (the engine can leave a
+    /// close asked for as its window opens unheeded).
+    pub fn keep_download_lists_apart(&self) {
+        if self.overlay_kind() != Some("downloads") {
+            return;
+        }
+        for view in self.views.values() {
+            if view.download_dialog_open() == Some(true) {
+                tracing::debug!(
+                    "the engine's downloads window shows under the browser's list: closed"
+                );
+                view.close_download_dialog();
+            }
+        }
+    }
+
     /// The browser's list of downloads opens: the engine's window goes, and
     /// a held program keeps its "Review" in the list to bring it back.
     pub(super) fn downloads_list_opens(&mut self) {

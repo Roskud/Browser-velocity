@@ -6433,10 +6433,10 @@ fn step_program_download(test: &mut SelfTest, app: &mut App, first: bool) -> Pol
                 if since.elapsed() < Duration::from_secs(3) {
                     return Poll::Pending;
                 }
-                return Poll::Fail(
-                    "the browser's list of downloads opened over the engine's window, which stayed open"
-                        .into(),
-                );
+                return Poll::Fail(format!(
+                    "the browser's list of downloads opened over the engine's window, which stayed open (the browser's popup now: {:?})",
+                    win.overlay_kind()
+                ));
             }
             win.close_overlay(core, "the self-test has seen it");
             let files = leftovers();
