@@ -245,6 +245,16 @@
       return global.__velocityExtensionManifest || {};
     },
     getPlatformInfo: api("runtime.getPlatformInfo"),
+    // The extension is loaded again: its pages stop, its background starts
+    // anew; nobody is left to be answered.
+    reload() {
+      call("runtime.reload", []).catch(() => {});
+    },
+    // The extension is loaded again: its pages stop, its background starts
+    // anew; nobody is left to be answered.
+    reload() {
+      call("runtime.reload", []).catch(() => {});
+    },
     sendMessage(...args) {
       // (extensionId?, message, options?, callback?), as Chrome reads it:
       // a string first, with more after it, is an extension's id. Only its
