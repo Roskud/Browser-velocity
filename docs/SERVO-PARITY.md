@@ -118,7 +118,9 @@ B (расширения, WebAuthn), C (сеть, приватность), D (з�
 | --- | --- | --- | --- |
 | Расширения на runtime браузера (фон, storage, кнопка, бейдж) | работает | самотест `extension_runs_on_the_browsers_runtime` | B |
 | Установка и привязка к сайтам | не работает | самотест `extension_installed_and_kept_to_websites` — fail | B |
-| Окно расширения | не работает | самотест `extension_opens_a_window_of_its_own` — fail (тайм-аут) | B |
+| Окно расширения (`chrome.windows.create/update/remove`) | работает (Linux) | страница расширения — окно системы с одной вкладкой, сайт — вкладка; проверено самотестом `extension_runs_on_the_browsers_runtime` на Linux; на Windows — только сборкой (шаг `extension_opens_a_window_of_its_own` для моста WebView2 на Servo — skip) | G |
+| Дополнительные API расширений (`webNavigation`, `scripting.executeScript/insertCSS`, `contextMenus`, `commands`, `webRequest.onBeforeRequest` для наблюдения, `tabs.setZoom/getZoom/duplicate/move`, `management.getSelf`, `regexFilter` в DNR) | работает (Linux) | перечень и границы — docs/SERVO-EXTENSIONS.md; Chromium даёт расширениям все `chrome.*`, runtime браузера — только перечисленное | G |
+| Content scripts в iframe (`all_frames`) | не сделано | Servo выполняет код расширения только в верхнем документе (`evaluate_javascript`); в кадр код попал бы через `eval`, который закрывает CSP страницы, а ответы кадру нечем доставить без правки Servo | G |
 | Переключатель сайта расширения доходит до открытых вкладок | не работает | самотест `extension_site_switch_reaches_open_tabs` — fail (content script не стартовал) | B |
 | Установка из Chrome Web Store / Edge Add-ons | частично | uBlock Origin Lite и Signal Skip проверяются на Servo (49bea5b, «Servo extensions») | B |
 | Совместимость с расширениями Chrome вообще | не заявляется | только проверенные расширения | B |
