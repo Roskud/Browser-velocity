@@ -155,6 +155,13 @@ impl ViewCore {
         let Some(webview) = self.webview() else {
             return;
         };
+        // The tab's download settings reach the downloads before its page
+        // is asked for: changed just before (the folder, say), they would
+        // otherwise be told on the next turn, after a quick server's answer
+        // had already been saved where they said before.
+        if let (Kind::Content { shared }, Some(engine)) = (&self.kind, self.engine.upgrade()) {
+            engine.download_target(self, &webview, shared);
+        }
         match Url::parse(url) {
             Ok(url) => webview.load(url),
             Err(err) => tracing::warn!(%err, "an address Servo cannot load"),

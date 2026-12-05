@@ -608,7 +608,12 @@ impl EngineState {
 
     /// Where the downloads of a tab's `webview` go: its folder, and whether
     /// the user is asked where to save each.
-    fn download_target(&self, core: &ViewCore, webview: &servo::WebView, shared: &ContentShared) {
+    pub(crate) fn download_target(
+        &self,
+        core: &ViewCore,
+        webview: &servo::WebView,
+        shared: &ContentShared,
+    ) {
         let target = (
             shared.download_dir.borrow().clone(),
             shared.ask_download_location.get(),
