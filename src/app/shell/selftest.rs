@@ -8530,7 +8530,9 @@ fn step_route_pause(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
 }
 
 fn step_private(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
-    let url = test.server.url("/page2");
+    // An address no ordinary tab of the self-test visits (the server reads
+    // the path only): only the private window could have recorded it.
+    let url = test.server.url("/page2?private-window");
     if first {
         app.core.queue(super::state::AppAction::NewWindow {
             private: true,

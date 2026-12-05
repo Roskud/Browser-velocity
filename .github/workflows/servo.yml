@@ -122,7 +122,8 @@ jobs:
             clang libfontconfig1-dev libfreetype-dev libx11-dev libxcb1-dev \
             libgl1-mesa-dev libegl1-mesa-dev libdbus-1-dev libudev-dev \
             libssl-dev pkg-config cmake python3 \
-            libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev xvfb
+            libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev \
+            xvfb xauth openbox dbus-x11 at-spi2-core
       - name: LLVM 22 or newer (Windows)
         if: runner.os == 'Windows'
         shell: bash
@@ -165,12 +166,19 @@ jobs:
         run: |
           exe=target/release/velocity-servo
           if [ "$RUNNER_OS" = "Windows" ]; then exe="$exe.exe"; fi
-          data="$RUNNER_TEMP/velocity-servo-data"
-          report="$RUNNER_TEMP/velocity-servo-selftest.json"
-          run=(timeout 300 "$exe" --user-data-dir "$data" --self-test "$report" --log-level debug)
-          if [ "$RUNNER_OS" = "Linux" ]; then run=(xvfb-run -a -s "-screen 0 1280x800x24" "${run[@]}"); fi
           set +e
-          "${run[@]}"
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            # As the stable build's: a window manager, a D-Bus session and a
+            # recording DNS server (scripts/linux-selftest.sh).
+            out="$RUNNER_TEMP/velocity-servo-selftest"
+            data="$out/data"
+            report="$out/report.json"
+            sudo ../../scripts/linux-selftest.sh "$exe" "$out"
+          else
+            data="$RUNNER_TEMP/velocity-servo-data"
+            report="$RUNNER_TEMP/velocity-servo-selftest.json"
+            timeout 300 "$exe" --user-data-dir "$data" --self-test "$report" --log-level debug
+          fi
           code=$?
           set -e
           echo "== exit code $code =="
