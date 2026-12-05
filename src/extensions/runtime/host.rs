@@ -192,6 +192,23 @@ impl Host {
         Ok(())
     }
 
+    /// `runtime.reload`: the extension is read from its files again and
+    /// started anew (what it keeps in storage stays).
+    fn reload(&mut self, id: &str) {
+        let Some(files) = self.loaded.get(id).cloned() else {
+            return;
+        };
+        let private_allowed = self
+            .runtime
+            .extensions
+            .get(id)
+            .is_some_and(|ext| ext.access.private_allowed);
+        self.unload(id);
+        if let Err(reason) = self.load(id, &files, private_allowed) {
+            tracing::warn!(extension = id, %reason, "an extension could not be loaded again");
+        }
+    }
+
     fn unload(&mut self, id: &str) {
         self.held.remove(id);
         self.io.stop_offscreen(id);
@@ -636,8 +653,14 @@ impl Host {
         }
         // The offscreen documents are the host's with the engine, not the
         // browser's: done here and answered.
-        let (offscreen, requests): (Vec<_>, Vec<_>) = effects
+        let (reloads, requests): (Vec<_>, Vec<_>) = effects
             .requests
+            .into_iter()
+            .partition(|pending| matches!(pending.request, Request::ReloadExtension));
+        for pending in reloads {
+            self.reload(&pending.to.extension);
+        }
+        let (offscreen, requests): (Vec<_>, Vec<_>) = requests
             .into_iter()
             .partition(|pending| matches!(pending.request, Request::Offscreen(_)));
         for pending in offscreen {
@@ -1443,6 +1466,34 @@ mod tests {
         taken(&log);
         net(&mut quiet, "https://example.com/app.js", Script);
         assert!(taken(&log).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_extension_that_reloads_itself_is_started_anew() {
+        let dir = temp("reload");
+        let wanted = extension(&dir, manifest());
+        let (mut host, log) = host(&dir);
+        host.sync(&[wanted], &|_| false);
+        host.part_started(background());
+        taken(&log);
+        host.message(
+            &background(),
+            "",
+            &json!({"type": "call", "id": 1, "method": "runtime.reload", "args": []}),
+        );
+        let sent = taken(&log);
+        let stopped = sent
+            .iter()
+            .position(|line| line.starts_with("stop "))
+            .unwrap();
+        let started = sent
+            .iter()
+            .position(|line| line.starts_with("start "))
+            .unwrap();
+        assert!(stopped < started, "{sent:?}");
+        // Still there, and its parts are to start again.
+        assert_eq!(host.running().count(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

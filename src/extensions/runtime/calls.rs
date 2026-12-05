@@ -212,6 +212,9 @@ pub enum Request {
     /// `tabs.captureVisibleTab`: a picture of the tab's page as a `data:`
     /// address, through [`super::host::Host::done_value`].
     Capture(u64),
+    /// `runtime.reload`: the host loads the extension again from its files
+    /// (`Host::send`), nobody to answer.
+    ReloadExtension,
     /// `chrome.offscreen`: the host and the engine's layer do it, never the
     /// browser (`Host::send` answers).
     Offscreen(OffscreenOp),
@@ -1137,6 +1140,7 @@ impl Runtime {
                     .map(super::commands::Command::to_json)
                     .collect(),
             )),
+            "runtime.reload" => self.request(caller, id, Request::ReloadExtension, effects),
             "runtime.openOptionsPage" => {
                 let ext = &self.extensions[extension];
                 match &ext.manifest.options_page {
