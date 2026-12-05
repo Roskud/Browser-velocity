@@ -9,9 +9,11 @@
 //! with an explicit `--user-data-dir` so it can never touch a real profile.
 
 use std::{
+    cell::RefCell,
     io::{BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     path::PathBuf,
+    rc::Rc,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
@@ -85,6 +87,31 @@ const POPUP_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><ti
 <script>window.open("/page2");</script>
 <script>requestAnimationFrame(function () { requestAnimationFrame(function () { setTimeout(function () { document.title += " (painted)"; }, 50); }); });</script></body></html>"#;
 
+/// A page with a color input across its top: the color it is given goes
+/// into its title.
+const COLOR_PAGE: &str = r##"<!doctype html><html><head><meta charset="utf-8"><title>Velocity Color Page</title></head>
+<body><input type="color" id="color" value="#336699" style="position:fixed;left:0;top:0;width:100%;height:40%;display:block">
+<script>
+document.getElementById("color").addEventListener("change", function () { document.title = "Velocity Color: " + this.value; });
+requestAnimationFrame(function () { requestAnimationFrame(function () { setTimeout(function () { document.title += " (painted)"; }, 50); }); });
+</script></body></html>"##;
+
+/// A page with a file input across its top: what the page reads of the
+/// chosen files goes into its title.
+const UPLOAD_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Velocity Upload Page</title></head>
+<body><input type="file" id="files" accept=".txt,image/png" multiple style="position:fixed;left:0;top:0;width:100%;height:40%;display:block">
+<script>
+document.getElementById("files").addEventListener("change", function () {
+  var files = this.files;
+  if (!files.length) { document.title = "Velocity Upload: none"; return; }
+  var reader = new FileReader();
+  reader.onload = function () { document.title = "Velocity Upload: " + files.length + " " + files[0].name + " " + reader.result; };
+  reader.onerror = function () { document.title = "Velocity Upload: unreadable"; };
+  reader.readAsText(files[0]);
+});
+requestAnimationFrame(function () { requestAnimationFrame(function () { setTimeout(function () { document.title += " (painted)"; }, 50); }); });
+</script></body></html>"#;
+
 /// A page whose title says which color scheme the engine offers it, and
 /// keeps saying it when that changes.
 const SCHEME_PAGE_TITLE: &str = "Velocity Scheme Page: ";
@@ -137,6 +164,21 @@ const IDLE_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><tit
 /// A page with three matches of one word, for the find bar.
 const FIND_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Velocity Find Page</title></head>
 <body><p>needle one</p><p>needle two</p><p>and the third needle</p></body></html>"#;
+
+/// A page to print, taller than a screen: a fixed green bar at the top, a
+/// red block under it, a blue one at the very end.
+const PRINT_TITLE: &str = "Velocity Print Page";
+const PRINT_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Velocity Print Page</title>
+<style>html,body{margin:0;background:#fff}#bar{position:fixed;top:0;left:0;right:0;height:40px;background:#00c000}
+#top{height:200px;margin-top:60px;background:#e00000}#gap{height:2600px}#end{height:200px;background:#0000e0}</style></head>
+<body><div id="bar"></div><div id="top"></div><div id="gap"></div><div id="end"></div></body></html>"#;
+
+/// A sign-in form that stays on its page when sent.
+const LOGIN_TITLE: &str = "Velocity Login Page";
+const LOGIN_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Velocity Login Page</title></head>
+<body><form id="f" onsubmit="event.preventDefault(); document.title = 'Velocity Login Sent';">
+<input id="u" name="user" autocomplete="username"><input id="p" name="pass" type="password" autocomplete="current-password">
+<button id="go" type="submit">Sign in</button></form></body></html>"#;
 
 /// A page to translate: text around bold, code, a repeated text.
 const TRANSLATE_PAGE: &str = r#"<!doctype html><html lang="de"><head><meta charset="utf-8"><title>Velocity Translate Page</title></head>
@@ -439,6 +481,18 @@ fn serve(
             "",
             FIND_PAGE.as_bytes().to_vec(),
         ),
+        "/login-page" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            "",
+            LOGIN_PAGE.as_bytes().to_vec(),
+        ),
+        "/print-page" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            "",
+            PRINT_PAGE.as_bytes().to_vec(),
+        ),
         "/draft-page" => (
             "200 OK",
             "text/html; charset=utf-8",
@@ -489,6 +543,18 @@ fn serve(
             TOO_MANY_PAGE.as_bytes().to_vec(),
         ),
         "/no-document" => ("404 Not Found", "text/html; charset=utf-8", "", Vec::new()),
+        "/color-page" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            "",
+            COLOR_PAGE.as_bytes().to_vec(),
+        ),
+        "/upload-page" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            "",
+            UPLOAD_PAGE.as_bytes().to_vec(),
+        ),
         "/popup-page" => (
             "200 OK",
             "text/html; charset=utf-8",
@@ -619,12 +685,29 @@ pub struct SelfTest {
     /// When the popup step clicked the link, and how often.
     popup_clicked: Option<Instant>,
     popup_clicks: u32,
+    /// When the upload step clicked the file input, how often, and the
+    /// file its stand-in for the user chose.
+    upload_clicked: Option<Instant>,
+    upload_clicks: u32,
+    upload_file: Option<PathBuf>,
+    upload_tab: Option<TabId>,
+    color_tab: Option<TabId>,
+    /// When the color step clicked the color input, and how often.
+    color_clicked: Option<Instant>,
+    color_clicks: u32,
     /// Progress of the theme step.
     theme_phase: u8,
     /// Progress of the translation step, and the engine's last answer to
     /// one of its scripts.
     translate_phase: u8,
     translate_answer: Arc<std::sync::Mutex<Option<String>>>,
+    /// Progress of the password step, and the engine's last answer to one
+    /// of its scripts.
+    password_phase: u8,
+    password_answer: Arc<std::sync::Mutex<Option<String>>>,
+    /// The print step's PDF, once written: its pages, or why not.
+    printed: Rc<RefCell<Option<Result<usize, String>>>>,
+    print_asked: bool,
     /// Progress of the find step, and the selected match it saw first.
     find_phase: u8,
     find_first: u32,
@@ -1016,6 +1099,16 @@ impl SelfTest {
                     run: step_popups,
                 },
                 Step {
+                    name: "file_chosen_reaches_the_page",
+                    timeout: second(30),
+                    run: step_upload,
+                },
+                Step {
+                    name: "color_chosen_reaches_the_page",
+                    timeout: second(30),
+                    run: step_color,
+                },
+                Step {
                     name: "popup_document",
                     timeout: second(20),
                     run: step_overlay,
@@ -1044,6 +1137,16 @@ impl SelfTest {
                     name: "find_in_page_counts_matches",
                     timeout: second(20),
                     run: step_find,
+                },
+                Step {
+                    name: "password_is_saved_and_filled",
+                    timeout: second(40),
+                    run: step_password,
+                },
+                Step {
+                    name: "page_is_printed_to_pdf",
+                    timeout: second(60),
+                    run: step_print,
                 },
                 Step {
                     name: "page_is_translated_in_place",
@@ -1233,9 +1336,20 @@ impl SelfTest {
             menu_clicked: None,
             popup_clicked: None,
             popup_clicks: 0,
+            upload_clicked: None,
+            upload_clicks: 0,
+            upload_file: None,
+            upload_tab: None,
+            color_tab: None,
+            color_clicked: None,
+            color_clicks: 0,
             theme_phase: 0,
             translate_phase: 0,
             translate_answer: Arc::new(std::sync::Mutex::new(None)),
+            password_phase: 0,
+            password_answer: Arc::new(std::sync::Mutex::new(None)),
+            printed: Rc::new(RefCell::new(None)),
+            print_asked: false,
             surrogate_tab: None,
             find_phase: 0,
             find_first: 0,
@@ -2489,6 +2603,201 @@ fn step_popups(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             ))
         }
     }
+}
+
+/// A page's file input: a click opens the system's "Open" dialog (answered
+/// here by a stand-in for the user), with the types the page accepts, and
+/// the page reads the file chosen.
+fn step_upload(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    use crate::app::shell::platform::{answer_open_dialogs_with, open_dialogs_asked};
+    if webview2() || development_shell() {
+        return Poll::Skip(
+            "the engine shows its own file dialog, which the self-test cannot answer".into(),
+        );
+    }
+    const CONTENT: &str = "velocity-upload-content";
+    let url = test.server.url("/upload-page");
+    let core = &mut app.core;
+    let Some(win) =
+        main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
+    else {
+        return Poll::Fail("no window".into());
+    };
+    if first {
+        let file = std::env::temp_dir().join(format!(
+            "velocity-selftest-upload-{}.txt",
+            std::process::id()
+        ));
+        if let Err(err) = std::fs::write(&file, CONTENT) {
+            return Poll::Fail(format!("the file to choose could not be written: {err}"));
+        }
+        answer_open_dialogs_with(Some(vec![file.clone()]));
+        test.upload_file = Some(file);
+        test.upload_clicks = 0;
+        test.upload_clicked = None;
+        // A tab of its own, closed when done: the steps after it find the
+        // window as it was.
+        test.upload_tab = Some(win.open_tab(
+            core,
+            &url,
+            crate::tabs::InsertAt::End,
+            true,
+            None,
+            crate::tabs::DEFAULT_CONTEXT,
+        ));
+        return Poll::Pending;
+    }
+    let Some(tab_id) = test.upload_tab else {
+        return Poll::Fail("the step was not started".into());
+    };
+    let title = win
+        .strip
+        .get(tab_id)
+        .map(|tab| (tab.loading, tab.title.clone()))
+        .unwrap_or_default();
+    let painted = !title.0 && title.1.strip_suffix(PAINTED) == Some("Velocity Upload Page");
+    let asked = open_dialogs_asked();
+    test.progress = Some(format!(
+        "clicks sent: {}; title: {:?}; dialogs asked: {asked:?}",
+        test.upload_clicks, title.1
+    ));
+    let read = title
+        .1
+        .strip_prefix("Velocity Upload: ")
+        .map(|read| read.trim_end_matches(PAINTED).to_string());
+    if let Some(read) = read {
+        let asked = answer_open_dialogs_with(None);
+        win.close_tab(core, tab_id);
+        test.upload_tab = None;
+        if let Some(file) = test.upload_file.take() {
+            let _ = std::fs::remove_file(file);
+        }
+        let name = format!("velocity-selftest-upload-{}.txt", std::process::id());
+        if read != format!("1 {name} {CONTENT}") {
+            return Poll::Fail(format!("the page read {read:?}"));
+        }
+        let Some((pattern, multiple)) = asked.first() else {
+            return Poll::Fail("the page got a file without the dialog being asked".into());
+        };
+        let pattern = pattern.clone().unwrap_or_default();
+        if !pattern.split(';').any(|one| one == "*.txt")
+            || !pattern.split(';').any(|one| one == "*.png")
+            || !multiple
+        {
+            return Poll::Fail(format!(
+                "the dialog was asked for {pattern:?}, several: {multiple}"
+            ));
+        }
+        return Poll::Pass(format!(
+            "a click on the file input asked the dialog for {pattern} (several allowed); the page read the chosen file's name and content"
+        ));
+    }
+    if !painted && test.upload_clicks == 0 {
+        return Poll::Pending;
+    }
+    // A click the engine dropped gets no answer; repeat it.
+    let due = asked.is_empty()
+        && test
+            .upload_clicked
+            .is_none_or(|at| at.elapsed() > CLICK_PATIENCE);
+    if due {
+        let page_height = (win.logical_size().1 - win.chrome_height()).max(100.0);
+        let clicked = win
+            .view(tab_id)
+            .is_some_and(|view| view.synthetic_left_click(80.0, page_height * 0.2));
+        if !clicked {
+            return Poll::Fail("the click could not be sent".into());
+        }
+        test.upload_clicks += 1;
+        test.upload_clicked = Some(Instant::now());
+    }
+    Poll::Pending
+}
+
+/// A page's color input: a click opens the system's color dialog (answered
+/// here by a stand-in for the user) at the input's color, and the page gets
+/// the color chosen.
+fn step_color(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    use crate::app::shell::platform::{answer_color_dialogs_with, color_dialogs_asked};
+    if webview2() || development_shell() {
+        return Poll::Skip(
+            "the engine shows its own color dialog, which the self-test cannot answer".into(),
+        );
+    }
+    let url = test.server.url("/color-page");
+    let core = &mut app.core;
+    let Some(win) =
+        main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
+    else {
+        return Poll::Fail("no window".into());
+    };
+    if first {
+        answer_color_dialogs_with(Some((0x12, 0xab, 0xef)));
+        test.color_clicks = 0;
+        test.color_clicked = None;
+        // A tab of its own, closed when done: the steps after it find the
+        // window as it was.
+        test.color_tab = Some(win.open_tab(
+            core,
+            &url,
+            crate::tabs::InsertAt::End,
+            true,
+            None,
+            crate::tabs::DEFAULT_CONTEXT,
+        ));
+        return Poll::Pending;
+    }
+    let Some(tab_id) = test.color_tab else {
+        return Poll::Fail("the step was not started".into());
+    };
+    let title = win
+        .strip
+        .get(tab_id)
+        .map(|tab| (tab.loading, tab.title.clone()))
+        .unwrap_or_default();
+    let painted = !title.0 && title.1.strip_suffix(PAINTED) == Some("Velocity Color Page");
+    let asked = color_dialogs_asked();
+    test.progress = Some(format!(
+        "clicks sent: {}; title: {:?}; dialogs asked: {asked:?}",
+        test.color_clicks, title.1
+    ));
+    if let Some(read) = title.1.strip_prefix("Velocity Color: ") {
+        let read = read.trim_end_matches(PAINTED).to_string();
+        let asked = answer_color_dialogs_with(None);
+        win.close_tab(core, tab_id);
+        test.color_tab = None;
+        if read != "#12abef" {
+            return Poll::Fail(format!("the page got {read:?}"));
+        }
+        if asked.first() != Some(&Some((0x33, 0x66, 0x99))) {
+            return Poll::Fail(format!(
+                "the dialog did not start at the input's color: {asked:?}"
+            ));
+        }
+        return Poll::Pass(
+            "a click on the color input opened the dialog at the input's color (#336699), and the page got the color chosen (#12abef)".into(),
+        );
+    }
+    if !painted && test.color_clicks == 0 {
+        return Poll::Pending;
+    }
+    // A click the engine dropped gets no answer; repeat it.
+    let due = asked.is_empty()
+        && test
+            .color_clicked
+            .is_none_or(|at| at.elapsed() > CLICK_PATIENCE);
+    if due {
+        let page_height = (win.logical_size().1 - win.chrome_height()).max(100.0);
+        let clicked = win
+            .view(tab_id)
+            .is_some_and(|view| view.synthetic_left_click(80.0, page_height * 0.2));
+        if !clicked {
+            return Poll::Fail("the click could not be sent".into());
+        }
+        test.color_clicks += 1;
+        test.color_clicked = Some(Instant::now());
+    }
+    Poll::Pending
 }
 
 fn step_overlay(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
@@ -4331,7 +4640,8 @@ struct TabMoveCheck {
     tab: TabId,
     home: tao::window::WindowId,
     view: crate::webview::events::ViewId,
-    loaded_at: Arc<std::sync::Mutex<Option<String>>>,
+    /// The last answer of the page, with the view that gave it.
+    loaded_at: Arc<std::sync::Mutex<Option<(crate::webview::events::ViewId, String)>>>,
     first_answer: String,
     since: Instant,
 }
@@ -4389,7 +4699,6 @@ fn step_tab_move(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     let Some(check) = test.tab_move.as_mut() else {
         return Poll::Fail("the step was not started".into());
     };
-    let answer = check.loaded_at.lock().ok().and_then(|mut slot| slot.take());
     // Where the tab is, and its view.
     let place = app.windows.iter().find_map(|(id, win)| {
         win.strip.get(check.tab).map(|tab| {
@@ -4401,13 +4710,24 @@ fn step_tab_move(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             )
         })
     });
+    // An answer is the tab's view's of now: one a view the tab has left
+    // gave late (asked before the move) says nothing of the page now.
+    let current_view = place.and_then(|(_, _, view, _)| view);
+    let answer = check
+        .loaded_at
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take())
+        .filter(|(view, _)| Some(*view) == current_view)
+        .map(|(_, answer)| answer);
     let ask = |app: &App, check: &TabMoveCheck| {
         let view = app.windows.values().find_map(|win| win.view(check.tab));
         if let Some(view) = view {
             let slot = check.loaded_at.clone();
+            let id = view.id;
             view.eval_with_result("String(window.__loadedAt)", move |answer| {
                 if let Ok(mut slot) = slot.lock() {
-                    *slot = Some(answer);
+                    *slot = Some((id, answer));
                 }
             });
         }
@@ -6341,6 +6661,220 @@ fn step_find(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         }
         _ => Poll::Pending,
     }
+}
+
+/// The browser's own password keeping, through the engine: a sign-in form
+/// sent is offered to be saved, saved, and on the next visit the account is
+/// offered and put into the form.
+fn step_password(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    const USER: &str = "anna";
+    const PASSWORD: &str = "Velocity-s3cret";
+    let url = test.server.url("/login-page");
+    let Some(id) = test.first_tab else {
+        return Poll::Fail("no tab".into());
+    };
+    let core = &mut app.core;
+    let Some(win) =
+        main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
+    else {
+        return Poll::Fail("no window".into());
+    };
+    if first {
+        test.password_phase = 0;
+        if let Ok(mut slot) = test.password_answer.lock() {
+            *slot = None;
+        }
+        if !core.settings.password_offer_save || !core.settings.password_autofill {
+            return Poll::Fail("saving or filling passwords is off in the settings".into());
+        }
+        win.activate_tab(core, id);
+        win.navigate_display(core, id, &url, true, false);
+        return Poll::Pending;
+    }
+    let shown = |win: &crate::browser::window::BrowserWindow, title: &str| {
+        win.strip
+            .get(id)
+            .is_some_and(|tab| !tab.loading && tab.url == url && tab.title == title)
+    };
+    // The bar of the tab whose tag starts so, and its actions.
+    let bar = |win: &crate::browser::window::BrowserWindow, tag: &str| {
+        win.infobars
+            .iter()
+            .find(|bar| bar.tab == Some(id) && bar.tag.starts_with(tag))
+            .map(|bar| (bar.id, bar.tag.clone(), bar.actions.clone()))
+    };
+    let slot = test.password_answer.clone();
+    let answer = move |text: String| {
+        if let Ok(mut slot) = slot.lock() {
+            *slot = Some(text);
+        }
+    };
+    let answered = test.password_answer.lock().ok().and_then(|mut a| a.take());
+    test.progress = Some(format!("phase {}", test.password_phase));
+    match test.password_phase {
+        0 if shown(win, LOGIN_TITLE) => {
+            let Some(view) = win.active_view() else {
+                return Poll::Pending;
+            };
+            view.eval(&format!(
+                "document.getElementById('u').value = {USER:?};                  document.getElementById('p').value = {PASSWORD:?};                  document.getElementById('go').click();"
+            ));
+            test.password_phase = 1;
+            Poll::Pending
+        }
+        1 => {
+            // As the user's click on the bar's "save".
+            let Some((bar_id, tag, _)) = bar(win, "password-save:") else {
+                return Poll::Pending;
+            };
+            win.remove_infobar(bar_id);
+            win.password_bar_action(core, &tag, "save");
+            win.navigate_display(core, id, &url, true, false);
+            test.password_phase = 2;
+            Poll::Pending
+        }
+        2 if shown(win, LOGIN_TITLE) => {
+            let Some((bar_id, tag, actions)) = bar(win, "password-fill:") else {
+                return Poll::Pending;
+            };
+            let Some(fill) = actions.iter().find(|action| action.id.starts_with("fill:")) else {
+                return Poll::Fail(format!(
+                    "the account was offered without a way to fill it: {tag}"
+                ));
+            };
+            win.remove_infobar(bar_id);
+            win.password_bar_action(core, &tag, &fill.id);
+            test.password_phase = 3;
+            Poll::Pending
+        }
+        3 => {
+            if let Some(view) = win.active_view() {
+                view.eval_with_result(
+                    "document.getElementById('u').value + '|' + document.getElementById('p').value",
+                    answer,
+                );
+            }
+            test.password_phase = 4;
+            Poll::Pending
+        }
+        4 => {
+            let Some(text) = answered else {
+                return Poll::Pending;
+            };
+            let filled = serde_json::from_str::<String>(&text).unwrap_or(text);
+            if filled == format!("{USER}|{PASSWORD}") {
+                Poll::Pass(
+                    "a sent sign-in was offered to be saved and saved; on the next visit the \
+                     account was offered and filled in"
+                        .into(),
+                )
+            } else if filled == "|" {
+                // Not filled yet (the password is read from the store first).
+                test.password_phase = 3;
+                Poll::Pending
+            } else {
+                Poll::Fail(format!("the form holds {filled:?} after filling"))
+            }
+        }
+        _ => Poll::Pending,
+    }
+}
+
+/// The browser's own printing (Servo, which cannot print): a page taller
+/// than the screen is taken screen by screen into a PDF, all of it, with
+/// what stays in place on the screen (a fixed bar) printed once.
+fn step_print(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    if crate::webview::engine::Engine::current() != crate::webview::engine::Engine::Servo {
+        return Poll::Skip("this engine prints with its own dialog".into());
+    }
+    let url = test.server.url("/print-page");
+    let path = test.download_dir.join("velocity-selftest-print.pdf");
+    let Some(id) = test.first_tab else {
+        return Poll::Fail("no tab".into());
+    };
+    let core = &mut app.core;
+    let Some(win) =
+        main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
+    else {
+        return Poll::Fail("no window".into());
+    };
+    if first {
+        test.print_asked = false;
+        *test.printed.borrow_mut() = None;
+        let _ = std::fs::remove_file(&path);
+        win.activate_tab(core, id);
+        win.navigate_display(core, id, &url, true, false);
+        return Poll::Pending;
+    }
+    let loaded = win
+        .strip
+        .get(id)
+        .is_some_and(|tab| !tab.loading && tab.url == url && tab.title == PRINT_TITLE);
+    let Some(view) = win.active_view().filter(|_| loaded) else {
+        return Poll::Pending;
+    };
+    if !test.print_asked {
+        test.print_asked = true;
+        let slot = test.printed.clone();
+        view.print_to_pdf(
+            path,
+            Box::new(move |pages| *slot.borrow_mut() = Some(pages)),
+        );
+        return Poll::Pending;
+    }
+    let Some(pages) = test.printed.borrow_mut().take() else {
+        return Poll::Pending;
+    };
+    let pages = match pages {
+        Ok(pages) => pages,
+        Err(err) => return Poll::Fail(format!("no PDF: {err}")),
+    };
+    let file = match std::fs::read(&path) {
+        Ok(file) => file,
+        Err(err) => return Poll::Fail(format!("{}: {err}", path.display())),
+    };
+    let pictures = crate::print::pdf::pictures(&file);
+    if pictures.len() != pages || pages < 2 {
+        return Poll::Fail(format!(
+            "{pages} page(s) told, {} in the file; the page is taller than one",
+            pictures.len()
+        ));
+    }
+    // Rows of each page that hold a colour, mostly.
+    let rows_of = |rgb: &[u8], width: u32, test: fn(&[u8]) -> bool| {
+        rgb.chunks_exact(width as usize * 3)
+            .filter(|row| {
+                let hits = row.chunks_exact(3).filter(|pixel| test(pixel)).count();
+                hits * 2 > width as usize
+            })
+            .count()
+    };
+    let green = |p: &[u8]| p[1] > 150 && p[0] < 80 && p[2] < 80;
+    let red = |p: &[u8]| p[0] > 150 && p[1] < 80 && p[2] < 80;
+    let blue = |p: &[u8]| p[2] > 150 && p[0] < 80 && p[1] < 80;
+    let count = |test: fn(&[u8]) -> bool| -> Vec<usize> {
+        pictures
+            .iter()
+            .map(|(width, _, rgb)| rows_of(rgb, *width, test))
+            .collect()
+    };
+    let (greens, reds, blues) = (count(green), count(red), count(blue));
+    let last = pictures.len() - 1;
+    let seen = format!("rows of green {greens:?}, red {reds:?}, blue {blues:?} by page");
+    let on_first_only = |rows: &[usize]| rows[0] > 0 && rows[1..].iter().all(|&n| n == 0);
+    if !on_first_only(&greens) || !on_first_only(&reds) || blues[last] == 0 {
+        return Poll::Fail(format!(
+            "the fixed bar and the red block belong on the first page only, the blue block on the last: {seen}"
+        ));
+    }
+    // The blocks are 200 CSS pixels high, the bar 40: whole, not cut off
+    // or printed twice.
+    let (red_rows, blue_rows): (usize, usize) = (reds.iter().sum(), blues.iter().sum());
+    let ratio = blue_rows as f64 / red_rows.max(1) as f64;
+    if !(0.95..=1.05).contains(&ratio) || greens[0] * 4 > red_rows {
+        return Poll::Fail(format!("blocks of the same height came out unlike: {seen}"));
+    }
+    Poll::Pass(format!("{pages} pages of {} bytes; {seen}", file.len()))
 }
 
 /// The page's text is read for translating, a translation put back into
