@@ -23,3 +23,4 @@ pub mod scripting;
 pub mod storage;
 pub mod tab_events;
 pub mod tabs;
+pub mod windows_api;

@@ -217,9 +217,17 @@ impl Host {
         next
     }
 
-    /// The window the user is in now.
+    /// The window the user is in now (None: none of the browser's).
     pub fn window_focused(&mut self, window: Option<u64>) {
         self.focused_window = window;
+        let effects = self.runtime.window_focused(window);
+        self.send(effects);
+    }
+
+    /// The browser's windows as they are now (all of them).
+    pub fn set_windows(&mut self, windows: Vec<super::windows_api::WindowInfo>) {
+        let effects = self.runtime.set_windows(windows);
+        self.send(effects);
     }
 
     /// A frame of tab `tab` (0: its top frame) starts showing the document
@@ -323,15 +331,20 @@ impl Host {
         click
     }
 
-    /// The browser did `pending` (not a permission request): `Ok(Some(tab))`
-    /// with the tab it made or changed (a tab opened or updated: the
-    /// extension gets it as `tabs.Tab`, with its address if it may see it),
-    /// `Ok(None)` when there is nothing to give back, `Err` with why it
-    /// could not be done. Call [`Host::set_tabs`] first, so the tab is known.
+    /// The browser did `pending` (not a permission request). `Ok(Some(id))`:
+    /// the tab it made or changed, which the extension gets as `tabs.Tab`
+    /// (with its address if it may see it); for a window request, the
+    /// window, as `windows.Window` with its tabs. `Ok(None)`: nothing to
+    /// give back. `Err`: why it could not be done. Call [`Host::set_tabs`]
+    /// (and [`Host::set_windows`]) first, so the tab or window is known.
     pub fn done(&mut self, pending: &Pending, result: Result<Option<u64>, String>) {
+        let tabs: Vec<TabInfo> = self.tabs.values().cloned().collect();
         let value = match result {
             Err(error) => Err(error),
             Ok(None) => Ok(None),
+            Ok(Some(window)) if matches!(pending.request, Request::Window(_)) => Ok(self
+                .runtime
+                .window_value(&pending.to.extension, window, &tabs)),
             Ok(Some(tab)) => match (
                 self.tabs.get(&tab),
                 self.runtime.extensions.get(&pending.to.extension),
@@ -345,7 +358,12 @@ impl Host {
         };
         let value = match (&pending.request, value) {
             // What these give back in Chrome: nothing.
-            (Request::RemoveTabs(_) | Request::ReloadTab { .. }, Ok(_)) => Ok(None),
+            (
+                Request::RemoveTabs(_)
+                | Request::ReloadTab { .. }
+                | Request::Window(crate::extensions::windows::Request::Remove { .. }),
+                Ok(_),
+            ) => Ok(None),
             (_, value) => value,
         };
         if self.runtime.is_running(&pending.to) {
@@ -762,6 +780,100 @@ mod tests {
         let sent = taken(&log);
         assert!(sent[0].contains("permission is required"), "{sent:?}");
         assert_eq!(host.tick(f64::MAX), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn window(id: u64, private: bool) -> super::super::windows_api::WindowInfo {
+        super::super::windows_api::WindowInfo {
+            id,
+            kind: crate::extensions::windows::Kind::Normal,
+            left: 0,
+            top: 0,
+            width: 1000,
+            height: 700,
+            state: "normal",
+            private,
+        }
+    }
+
+    #[test]
+    fn windows_are_read_watched_and_opened_through_the_browser() {
+        let dir = temp("windows");
+        let wanted = extension(&dir, manifest());
+        let (mut host, log) = host(&dir);
+        host.sync(&[wanted], &|_| false);
+        host.part_started(background());
+        host.set_windows(vec![window(1, false)]);
+        host.set_tabs(vec![tab(7, "https://example.com/page")]);
+        host.window_focused(Some(1));
+        taken(&log);
+        // A private window is not this extension's to know of.
+        host.set_windows(vec![window(1, false), window(2, true), window(3, false)]);
+        let sent = taken(&log);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(
+            sent[0].contains("windows.onCreated") && sent[0].contains("\"id\":3"),
+            "{sent:?}"
+        );
+        host.window_focused(Some(2));
+        assert!(taken(&log)[0].contains("\"args\":[-1]"));
+        host.window_focused(Some(1));
+        taken(&log);
+        let call = |host: &mut Host, id: u64, method: &str, args: Value| {
+            host.message(
+                &background(),
+                "",
+                &json!({"type": "call", "id": id, "method": method, "args": args}),
+            )
+        };
+        call(
+            &mut host,
+            1,
+            "windows.getCurrent",
+            json!([{"populate": true}]),
+        );
+        let sent = taken(&log);
+        assert!(
+            sent[0].contains("\"focused\":true") && sent[0].contains("https://example.com/page"),
+            "{sent:?}"
+        );
+        call(&mut host, 2, "windows.getAll", json!([]));
+        let sent = taken(&log);
+        // Windows 1 and 3; not the private one.
+        assert!(
+            sent[0].contains("\"id\":3,") && !sent[0].contains("\"incognito\":true"),
+            "{sent:?}"
+        );
+        call(&mut host, 3, "windows.get", json!([2]));
+        assert!(taken(&log)[0].contains("No window with id: 2."));
+        // Opening one is the browser's; another extension's page is refused.
+        let out = call(
+            &mut host,
+            4,
+            "windows.create",
+            json!([{"url": "popup.html", "type": "popup"}]),
+        );
+        assert!(matches!(out.requests[0].request, Request::Window(_)));
+        call(
+            &mut host,
+            5,
+            "windows.create",
+            json!([{"url": "chrome-extension://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/x.html"}]),
+        );
+        assert!(taken(&log)[0].contains("cannot be opened"));
+        host.set_windows(vec![
+            window(1, false),
+            window(2, true),
+            window(3, false),
+            window(4, false),
+        ]);
+        taken(&log);
+        host.done(&out.requests[0], Ok(Some(4)));
+        let sent = taken(&log);
+        assert!(
+            sent[0].contains("\"id\":4") && sent[0].contains("\"tabs\":[]"),
+            "{sent:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

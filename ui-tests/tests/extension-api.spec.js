@@ -332,3 +332,22 @@ test("without the alarms permission there is no chrome.alarms", async ({ page })
   await open(page);
   expect(await page.evaluate(() => typeof chrome.alarms)).toBe("undefined");
 });
+
+test("windows: calls go to the browser, its events come back", async ({ page }) => {
+  await open(page);
+  const seen = await page.evaluate(() => {
+    const focus = [];
+    chrome.windows.onFocusChanged.addListener((id) => focus.push(id));
+    chrome.windows.getCurrent({ populate: true }, () => {});
+    chrome.windows.get(chrome.windows.WINDOW_ID_CURRENT);
+    chrome.windows.create({ url: "popup.html", type: "popup", width: 400, height: 600 });
+    window.deliver({ type: "event", name: "windows.onFocusChanged", args: [chrome.windows.WINDOW_ID_NONE] });
+    return { sent: window.sent.map((m) => [m.method, m.args]), focus };
+  });
+  expect(seen.sent).toEqual([
+    ["windows.getCurrent", [{ populate: true }]],
+    ["windows.get", [-2]],
+    ["windows.create", [{ url: "popup.html", type: "popup", width: 400, height: 600 }]],
+  ]);
+  expect(seen.focus).toEqual([-1]);
+});

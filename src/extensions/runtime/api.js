@@ -126,6 +126,9 @@
     "tabs.onCreated": event(),
     "action.onClicked": event(),
     "alarms.onAlarm": event(),
+    "windows.onCreated": event(),
+    "windows.onRemoved": event(),
+    "windows.onFocusChanged": event(),
     "permissions.onAdded": event(),
     "permissions.onRemoved": event(),
   };
@@ -375,6 +378,23 @@
     onAlarm: events["alarms.onAlarm"],
   };
 
+  // The browser's windows (no permission needed; their tabs' addresses
+  // only as the extension may see them).
+  const windows = {
+    WINDOW_ID_NONE: -1,
+    WINDOW_ID_CURRENT: -2,
+    get: api("windows.get"),
+    getCurrent: api("windows.getCurrent"),
+    getLastFocused: api("windows.getLastFocused"),
+    getAll: api("windows.getAll"),
+    create: api("windows.create"),
+    update: api("windows.update"),
+    remove: api("windows.remove"),
+    onCreated: events["windows.onCreated"],
+    onRemoved: events["windows.onRemoved"],
+    onFocusChanged: events["windows.onFocusChanged"],
+  };
+
   const messages = global.__velocityExtensionMessages || {};
   const i18n = {
     getMessage(name, substitutions) {
@@ -444,6 +464,7 @@
     tabs,
     i18n,
     permissions,
+    windows,
     get scripting() {
       return has.has("scripting") ? scripting : undefined;
     },

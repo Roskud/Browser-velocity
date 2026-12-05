@@ -135,6 +135,10 @@ pub enum Request {
     /// Ask the user whether it may have these (checked: its manifest names
     /// them); the answer comes to [`Runtime::permission_decision`].
     AskPermissions(Wanted),
+    /// Open (`Create`: an address checked to be a page of the extension or
+    /// a website), change (`Update`) or close (`Remove`) a window
+    /// (`chrome.windows`); the window is one the extension may know of.
+    Window(crate::extensions::windows::Request),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -202,6 +206,9 @@ pub struct Runtime {
     lifecycle_told: BTreeSet<String>,
     /// The time to take as now, in tests (else the system's clock).
     fixed_now: Option<f64>,
+    /// The browser's windows, and the one the user is in.
+    windows: Vec<super::windows_api::WindowInfo>,
+    focused_window: Option<u64>,
 }
 
 /// Now, in milliseconds since the Unix epoch (as `Date.now()`).
@@ -319,6 +326,88 @@ impl Runtime {
             json!({"type": "event", "name": name, "args": args}),
         );
         effects
+    }
+
+    /// The browser's windows now: extensions hear `windows.onCreated` and
+    /// `windows.onRemoved` (of private ones only if allowed there).
+    pub fn set_windows(&mut self, windows: Vec<super::windows_api::WindowInfo>) -> Effects {
+        let mut effects = Effects::default();
+        let before = std::mem::replace(&mut self.windows, windows);
+        let (created, removed) = super::windows_api::changes(&before, &self.windows);
+        for ext in self.extensions.values() {
+            let visible = |window: &super::windows_api::WindowInfo| {
+                !window.private || ext.access.private_allowed
+            };
+            let mut events = Vec::new();
+            for window in created.iter().filter(|window| visible(window)) {
+                let focused = self.focused_window == Some(window.id);
+                events.push(json!({"type": "event", "name": "windows.onCreated",
+                    "args": [super::windows_api::window_json(window, focused, None)]}));
+            }
+            for window in removed.iter().filter(|window| visible(window)) {
+                events.push(
+                    json!({"type": "event", "name": "windows.onRemoved", "args": [window.id]}),
+                );
+            }
+            self.to_listeners(&ext.id, events, &mut effects);
+        }
+        effects
+    }
+
+    /// The user is in `window` now (None: in none of the browser's):
+    /// extensions hear `windows.onFocusChanged` (-1 for none, or for a
+    /// private window one is not allowed in).
+    pub fn window_focused(&mut self, window: Option<u64>) -> Effects {
+        let mut effects = Effects::default();
+        if self.focused_window == window {
+            return effects;
+        }
+        self.focused_window = window;
+        let private = window.is_some_and(|id| {
+            self.windows
+                .iter()
+                .any(|known| known.id == id && known.private)
+        });
+        for ext in self.extensions.values() {
+            let id = match window {
+                Some(id) if !private || ext.access.private_allowed => json!(id),
+                _ => json!(crate::extensions::windows::WINDOW_ID_NONE),
+            };
+            let event = json!({"type": "event", "name": "windows.onFocusChanged", "args": [id]});
+            self.to_listeners(&ext.id, vec![event], &mut effects);
+        }
+        effects
+    }
+
+    /// Sends `events` to an extension's background and pages.
+    fn to_listeners(&self, extension: &str, events: Vec<Value>, effects: &mut Effects) {
+        if events.is_empty() {
+            return;
+        }
+        for part in self.router.running_of(extension) {
+            if matches!(part.place, Place::ContentScript { .. }) {
+                continue;
+            }
+            for event in &events {
+                effects.to(&part, event.clone());
+            }
+        }
+    }
+
+    /// Window `id` as `chrome.windows.Window` for `extension`, with its
+    /// tabs; None if it may not know of it.
+    pub fn window_value(&self, extension: &str, id: u64, tabs: &[TabInfo]) -> Option<Value> {
+        let ext = self.extensions.get(extension)?;
+        let window = self
+            .windows
+            .iter()
+            .find(|window| window.id == id && (!window.private || ext.access.private_allowed))?;
+        let with_url = |tab: &TabInfo| ext.access.may_see_url(&tab.url, Some(tab.id));
+        Some(super::windows_api::window_json(
+            window,
+            self.focused_window == Some(id),
+            Some((tabs, &with_url)),
+        ))
     }
 
     /// Takes `now` as the time from here on (tests).
@@ -853,6 +942,7 @@ impl Runtime {
                     },
                 }
             }
+            _ if namespace == "windows" => self.windows_call(caller, id, name, args, tabs, effects),
             _ if namespace == "alarms" => {
                 let now = self.now();
                 let ext = self
@@ -923,6 +1013,93 @@ impl Runtime {
                 }
             }
             _ => fail(format!("{method} is not supported in Velocity yet")),
+        }
+    }
+
+    fn windows_call(
+        &mut self,
+        caller: &Caller,
+        id: u64,
+        name: &str,
+        args: &[Value],
+        tabs: &[TabInfo],
+        effects: &mut Effects,
+    ) -> Outcome {
+        use crate::extensions::windows::{target_of, Request as Asked, Target};
+        let extension = caller.endpoint.extension.clone();
+        let Some(ext) = self.extensions.get(&extension) else {
+            return fail("No extension.");
+        };
+        let asked = match Asked::parse(name, args, &caller.url) {
+            Ok(asked) => asked,
+            Err(error) => return fail(error),
+        };
+        let private_allowed = ext.access.private_allowed;
+        let visible: Vec<u64> = self
+            .windows
+            .iter()
+            .filter(|window| !window.private || private_allowed)
+            .map(|window| window.id)
+            .collect();
+        let known = |id: i64| u64::try_from(id).ok().filter(|id| visible.contains(id));
+        let populated = |id: u64, populate: bool| -> Option<Value> {
+            let mut value = self.window_value(&extension, id, tabs)?;
+            if !populate {
+                if let Some(fields) = value.as_object_mut() {
+                    fields.remove("tabs");
+                }
+            }
+            Some(value)
+        };
+        match asked {
+            Asked::Get {
+                id: window,
+                populate,
+            } => match known(window).and_then(|w| populated(w, populate)) {
+                Some(value) => ok(value),
+                None => fail(format!("No window with id: {window}.")),
+            },
+            Asked::GetCurrent { populate, .. } => {
+                let current = if name == "getLastFocused" {
+                    caller.windows.last_focused
+                } else {
+                    caller.windows.current.or(caller.windows.last_focused)
+                };
+                match current
+                    .filter(|w| visible.contains(w))
+                    .and_then(|w| populated(w, populate))
+                {
+                    Some(value) => ok(value),
+                    None => fail("No current window"),
+                }
+            }
+            Asked::GetAll { populate, types } => ok(Value::Array(
+                self.windows
+                    .iter()
+                    .filter(|window| visible.contains(&window.id))
+                    .filter(|window| {
+                        types.as_ref().is_none_or(|types| {
+                            types.iter().any(|kind| kind == window.kind.as_str())
+                        })
+                    })
+                    .filter_map(|window| populated(window.id, populate))
+                    .collect(),
+            )),
+            Asked::Create { ref url, .. } => {
+                if let Some(url) = url {
+                    if target_of(url, &extension) == Target::Refused {
+                        return fail(format!("The address {url:?} cannot be opened in a window."));
+                    }
+                }
+                self.request(caller, id, Request::Window(asked), effects)
+            }
+            Asked::Update { id: window, .. } | Asked::Remove { id: window } => {
+                if known(window).is_none() {
+                    return fail(format!("No window with id: {window}."));
+                }
+                self.request(caller, id, Request::Window(asked), effects)
+            }
+            _ => fail(format!("chrome.windows.{name} is not offered")),
         }
     }
 
