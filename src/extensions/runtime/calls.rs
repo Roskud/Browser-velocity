@@ -198,6 +198,9 @@ pub enum Request {
     /// `chrome.cookies`: read or changed by the browser; answered with
     /// [`super::host::Host::done_value`].
     Cookies(super::cookies_api::Call),
+    /// `tabs.captureVisibleTab`: a picture of the tab's page as a `data:`
+    /// address, through [`super::host::Host::done_value`].
+    Capture(u64),
     /// `tabs.duplicate`: answered with the new tab.
     DuplicateTab(u64),
     /// `tabs.move` of one tab within its window to this place in the
@@ -1214,6 +1217,35 @@ impl Runtime {
                     }
                     Err(error) => fail(error.0),
                 }
+            }
+            "tabs.captureVisibleTab" => {
+                // (windowId?, options?): the active tab of that window.
+                let (window, options) = match arg(0) {
+                    Value::Object(_) => (None, arg(0)),
+                    other => (other.as_u64(), arg(1)),
+                };
+                if options
+                    .get("format")
+                    .and_then(Value::as_str)
+                    .is_some_and(|f| f != "png")
+                {
+                    return fail("Only png pictures are made in Velocity yet.");
+                }
+                let ext = &self.extensions[extension];
+                let target = tabs.iter().find(|tab| {
+                    tab.active
+                        && window
+                            .or(caller.windows.current)
+                            .is_none_or(|w| w == tab.window_id)
+                        && (ext.access.private_allowed || !tab.private)
+                });
+                let Some(target) = target else {
+                    return fail("No active tab to take a picture of.");
+                };
+                if !ext.access.may_access(&target.url, Some(target.id)) {
+                    return fail("Either the '<all_urls>' or 'activeTab' permission is required.");
+                }
+                self.request(caller, id, Request::Capture(target.id), effects)
             }
             "tabs.getZoom" => {
                 let tab = arg(0).as_u64().or_else(|| self.active_tab(caller, tabs));
@@ -2990,6 +3022,39 @@ mod tests {
             sent.send[0].1["message"],
             "The \"cookies\" permission is required."
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_picture_of_the_active_tab_needs_access_to_it() {
+        let dir = temp("capture");
+        let mut runtime = runtime(SKIP, &dir);
+        runtime.part_started(part(Place::Background));
+        let tabs = vec![
+            tab(3, "https://www.youtube.com/watch", true, false),
+            tab(4, "https://example.com/", false, false),
+        ];
+        let bg = caller(Place::Background, &format!("chrome-extension://{ID}/bg.js"));
+        let taken = runtime.from_part(&bg, &call(1, "tabs.captureVisibleTab", json!([])), &tabs);
+        assert_eq!(taken.requests[0].request, Request::Capture(3));
+        // jpeg is not made.
+        let jpeg = runtime.from_part(
+            &bg,
+            &call(
+                2,
+                "tabs.captureVisibleTab",
+                json!([null, {"format": "jpeg"}]),
+            ),
+            &tabs,
+        );
+        assert!(jpeg.send[0].1["message"].as_str().unwrap().contains("png"));
+        // The active tab is a site it has no access to.
+        let other = vec![tab(5, "https://example.com/", true, false)];
+        let refused = runtime.from_part(&bg, &call(3, "tabs.captureVisibleTab", json!([])), &other);
+        assert!(refused.send[0].1["message"]
+            .as_str()
+            .unwrap()
+            .contains("permission"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

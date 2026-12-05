@@ -288,6 +288,7 @@
     onUpdated: events["tabs.onUpdated"],
     onActivated: events["tabs.onActivated"],
     onRemoved: events["tabs.onRemoved"],
+    captureVisibleTab: api("tabs.captureVisibleTab"),
     getZoom: api("tabs.getZoom"),
     setZoom: api("tabs.setZoom"),
     duplicate: api("tabs.duplicate"),

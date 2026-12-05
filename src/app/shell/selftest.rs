@@ -4035,6 +4035,12 @@ let lastMenuClick = null;
 chrome.contextMenus.onClicked.addListener((info, tab) => { lastMenuClick = { id: info.menuItemId, page: info.pageUrl, tab: tab && tab.id }; });
 chrome.webRequest.onBeforeRequest.addListener((details) => { seen.push(details); }, { urls: ["<all_urls>"] });
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
+  if (message && message.capture) {
+    chrome.tabs.captureVisibleTab()
+      .then((url) => respond({ prefix: url.slice(0, 22), size: url.length }))
+      .catch((error) => respond({ error: String((error && error.message) || error) }));
+    return true;
+  }
   if (message && message.history) {
     respond({ history: lastHistory, dom: lastDom });
     return;
@@ -4124,6 +4130,10 @@ const HOST_CONTENT: &str = r#"if (location.pathname.startsWith("/host-page")) {
     (error) => set("error", (error && error.message) || error)
   );
 
+  chrome.runtime.sendMessage({ capture: 1 }).then(
+    (answer) => set("capture", JSON.stringify(answer)),
+    (error) => set("error", (error && error.message) || error)
+  );
   chrome.runtime.sendMessage({ data: 1 }).then(
     (answer) => set("data", JSON.stringify(answer)),
     (error) => set("error", (error && error.message) || error)
@@ -4308,8 +4318,19 @@ fn step_extension_host(test: &mut SelfTest, app: &mut App, first: bool) -> Poll 
                         && seen.get("notify").is_some()
                         && seen.get("cookies").is_some()
                         && seen.get("data").is_some()
-                        && seen.get("history").is_some() =>
+                        && seen.get("history").is_some()
+                        && seen.get("capture").is_some() =>
                 {
+                    let capture: Value = seen["capture"]
+                        .as_str()
+                        .and_then(|text| serde_json::from_str(text).ok())
+                        .unwrap_or_default();
+                    if capture["prefix"] != "data:image/png;base64," {
+                        return Poll::Fail(format!("tabs.captureVisibleTab answered {capture}"));
+                    }
+                    check
+                        .notes
+                        .push("tabs.captureVisibleTab gave a picture of the page".into());
                     let moved: Value = seen["history"]
                         .as_str()
                         .and_then(|text| serde_json::from_str(text).ok())
