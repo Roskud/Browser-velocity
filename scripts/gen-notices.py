@@ -37,7 +37,8 @@ SERVO_MODIFIED = [
     "`VELOCITY-CHANGES.md` describes every change. The source of these files, as "
     "built, is in the Velocity Browser repository under `engines/patches`:",
     "",
-    "- `servo`, `servo-constellation`, `servo-embedder-traits`, `servo-net`, "
+    "- `servo`, `servo-constellation`, `servo-constellation-traits`, "
+    "`servo-embedder-traits`, `servo-media-gstreamer`, `servo-net`, "
     "`servo-net-traits`, `servo-storage`, `servo-url`: 0.8.0, MPL-2.0;",
     "- `sea-query-rusqlite`: the SQLite of the browser (rusqlite 0.43), MIT OR Apache-2.0.",
 ]

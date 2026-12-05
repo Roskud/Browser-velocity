@@ -37,3 +37,8 @@
    TLS-сессии приватных видов (патчи servo-net-traits п. 3, servo-net
    п. 11). Раньше всё это жило до выхода из программы, и новый приватный
    сеанс получал cookies прежнего.
+
+5. `webview.rs`, `WebView::set_audio_muted(bool)`: выключить или включить
+   весь звук WebView (сообщение `VelocitySetAudioMuted` в constellation,
+   см. `engines/patches/servo-constellation/VELOCITY-CHANGES.md`). В Servo
+   не было способа выключить звук вкладки.

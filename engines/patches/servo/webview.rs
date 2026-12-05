@@ -713,6 +713,18 @@ impl WebView {
             .send(EmbedderToConstellationMessage::ExitFullScreen(self.id()));
     }
 
+    /// Velocity: mute or unmute all sound of this [`WebView`]: media
+    /// elements and audio contexts in every frame, including those made
+    /// later. Kept apart from a page's own `muted`, which cannot undo it.
+    pub fn set_audio_muted(&self, muted: bool) {
+        self.servo()
+            .constellation_proxy()
+            .send(EmbedderToConstellationMessage::VelocitySetAudioMuted(
+                self.id(),
+                muted,
+            ));
+    }
+
     /// Toggle the given [`WebRenderDebugOption`] from its current state.
     ///
     /// Note that this method toggles the debugging options globally i.e., it affects

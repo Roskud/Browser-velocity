@@ -57,6 +57,14 @@ velocity-webauthn = { path = "../velocity-webauthn" }
 servo-url = "=0.8.0"
 net_traits = { package = "servo-net-traits", version = "=0.8.0" }
 
+[dev-dependencies]
+# A muted tab's player stays silent (tests in mute_tests.rs).
+servo-media-gstreamer = "=0.8.0"
+servo-media-player = "=0.8.0"
+servo-media-traits = "=0.8.0"
+servo-base = "=0.8.0"
+gstreamer = "0.25"
+
 # Windows: the browser's shell is always built; Servo draws through ANGLE
 # (Direct3D 11, and its software adapter WARP where there is no graphics
 # driver) instead of WGL. libEGL.dll and libGLESv2.dll go next to the program.
@@ -84,6 +92,10 @@ sea-query-rusqlite = { path = "../patches/sea-query-rusqlite" }
 servo = { path = "../patches/servo" }
 servo-constellation = { path = "../patches/servo-constellation" }
 servo-embedder-traits = { path = "../patches/servo-embedder-traits" }
+# A muted tab: the browser mutes a WebView's sound, the page cannot unmute it
+# (engines/patches/servo-constellation/VELOCITY-CHANGES.md).
+servo-constellation-traits = { path = "../patches/servo-constellation-traits" }
+servo-media-gstreamer = { path = "../patches/servo-media-gstreamer" }
 # The whole cause of a network error, for the browser's error page.
 servo-net-traits = { path = "../patches/servo-net-traits" }
 # chrome-extension://<id> with an origin of its own, as in Chrome.
