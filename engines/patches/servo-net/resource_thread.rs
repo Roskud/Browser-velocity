@@ -541,8 +541,10 @@ impl ResourceChannelManager {
             CoreResourceMsg::GetCookiesForUrl(url, consumer, source) => {
                 let mut cookie_jar = http_state.cookie_jar.write();
                 cookie_jar.remove_expired_cookies_for_url(&url);
+                // Velocity: as the embedder is given them (`cookies_for_embedder`).
                 let cookies = cookie_jar
-                    .cookies_data_for_url(&url, source)
+                    .cookies_for_embedder(&url, source)
+                    .into_iter()
                     .map(Serde)
                     .collect();
                 consumer.send_or_ignore(cookies);
@@ -570,8 +572,8 @@ impl ResourceChannelManager {
             CoreResourceMsg::EmbedderGetCookiesForUrl(operation_id, url, source) => {
                 let mut cookie_jar = http_state.cookie_jar.write();
                 cookie_jar.remove_expired_cookies_for_url(&url);
-                let cookies: Vec<Cookie<'static>> =
-                    cookie_jar.cookies_data_for_url(&url, source).collect();
+                // Velocity: as the embedder is given them (`cookies_for_embedder`).
+                let cookies: Vec<Cookie<'static>> = cookie_jar.cookies_for_embedder(&url, source);
                 http_state.embedder_proxy.send(
                     NetToEmbedderMsg::EmbedderCookieOperationResponseWithCookies(
                         operation_id,
@@ -619,6 +621,18 @@ impl ResourceChannelManager {
                 self.resource_manager
                     .sw_managers
                     .insert(origin, mediator_chan);
+            },
+            // Velocity: every cookie, for the embedder.
+            CoreResourceMsg::VelocityAllCookies(sender) => {
+                let mut cookie_jar = http_state.cookie_jar.write();
+                cookie_jar.remove_all_expired_cookies();
+                sender.send_or_ignore(
+                    cookie_jar
+                        .velocity_all()
+                        .into_iter()
+                        .map(|(cookie, host_only)| (Serde(cookie), host_only))
+                        .collect(),
+                );
             },
             CoreResourceMsg::ListCookies(sender) => {
                 let mut cookie_jar = http_state.cookie_jar.write();

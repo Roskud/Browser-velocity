@@ -29,6 +29,8 @@ webview2-com = { path = "../../vendor/webview2-com" }
 # Servo's network layer with Velocity's changes, one SQLite for the whole
 # program, and chrome-extension:// with its own origin (engines/patches).
 servo-net = { path = "../patches/servo-net" }
+# The messages of the patched network layer (engines/patches/servo-net-traits).
+servo-net-traits = { path = "../patches/servo-net-traits" }
 servo-storage = { path = "../patches/servo-storage" }
 sea-query-rusqlite = { path = "../patches/sea-query-rusqlite" }
 servo-url = { path = "../patches/servo-url" }

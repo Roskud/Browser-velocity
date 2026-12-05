@@ -642,6 +642,21 @@ impl ResourceThreads {
         let _ = receiver.recv();
     }
 
+    /// Velocity: every cookie of the store, each with whether it is its
+    /// host's alone (its domain is then that host).
+    pub fn velocity_all_cookies(&self) -> Vec<(Cookie<'static>, bool)> {
+        let (sender, receiver) = generic_channel::channel().unwrap();
+        let _ = self
+            .core_thread
+            .send(CoreResourceMsg::VelocityAllCookies(sender));
+        receiver
+            .recv()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(cookie, host_only)| (cookie.into_inner(), host_only))
+            .collect()
+    }
+
     pub fn cookies_for_url(&self, url: ServoUrl, source: CookieSource) -> Vec<Cookie<'static>> {
         let (sender, receiver) = generic_channel::channel().unwrap();
         let _ = self
@@ -820,6 +835,9 @@ pub enum CoreResourceMsg {
     /// Retrieve cookies for a URL for embedder. The response is
     /// sent via [`NetToEmbedderMsg::EmbedderGetCookiesForUrlResponse`].
     EmbedderGetCookiesForUrl(CookieOperationId, ServoUrl, CookieSource),
+    /// Velocity: every cookie of the store, for the embedder: each with
+    /// whether it is its host's alone.
+    VelocityAllCookies(GenericSender<Vec<(Serde<Cookie<'static>>, bool)>>),
     /// Set a cookie for a URL on behalf of the embedder. The response is
     /// sent via [`NetToEmbedderMsg::EmbedderSetCookieForUrlResponse`].
     EmbedderSetCookieForUrl(

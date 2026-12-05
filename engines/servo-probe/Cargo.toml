@@ -27,6 +27,8 @@ servo = { version = "=0.8.0", features = ["no-wgl"] }
 # (engines/patches/SQLITE.md).
 [patch.crates-io]
 servo-net = { path = "../patches/servo-net" }
+# The messages of the patched network layer (engines/patches/servo-net-traits).
+servo-net-traits = { path = "../patches/servo-net-traits" }
 servo-storage = { path = "../patches/servo-storage" }
 sea-query-rusqlite = { path = "../patches/sea-query-rusqlite" }
 

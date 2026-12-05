@@ -290,6 +290,45 @@ impl CookieStorage {
             })
     }
 
+    /// Velocity: the cookies for `url` as the embedder is given them: a
+    /// cookie of a domain and its subdomains with its domain, one of a
+    /// single host (the host of `url`) without one, so that the embedder can
+    /// tell them apart, as other engines let it. Only for the embedder: what
+    /// pages see of a cookie is `cookies_data_for_url`'s.
+    pub fn cookies_for_embedder(
+        &mut self,
+        url: &ServoUrl,
+        source: CookieSource,
+    ) -> Vec<cookie::Cookie<'static>> {
+        let domain = reg_host(url.host_str().unwrap_or(""));
+        let cookies = self.cookies_map.entry(domain).or_default();
+        cookies
+            .iter_mut()
+            .filter(|c| c.appropriate_for_url(url, source))
+            .sorted_by(|a: &&mut ServoCookie, b: &&mut ServoCookie| {
+                CookieStorage::cookie_comparator(a, b)
+            })
+            .map(|c| {
+                c.touch();
+                let mut cookie = c.cookie.clone();
+                if c.host_only {
+                    cookie.unset_domain();
+                }
+                cookie
+            })
+            .collect()
+    }
+
+    /// Velocity: every cookie of the store, each with whether it is its
+    /// host's alone, for the embedder.
+    pub fn velocity_all(&self) -> Vec<(cookie::Cookie<'static>, bool)> {
+        self.cookies_map
+            .values()
+            .flatten()
+            .map(|c| (c.cookie.clone(), c.host_only))
+            .collect()
+    }
+
     pub fn cookie_site_descriptors(&self) -> Vec<SiteDescriptor> {
         self.cookies_map
             .keys()

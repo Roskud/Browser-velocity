@@ -278,6 +278,12 @@ impl SiteDataManager {
         }
     }
 
+    /// Velocity: every cookie of the public store, each with whether it is
+    /// its host's alone (its domain is then that host).
+    pub fn velocity_all_cookies(&self) -> Vec<(Cookie<'static>, bool)> {
+        self.public_resource_threads.velocity_all_cookies()
+    }
+
     /// Returns the cookies for the domain associated with the given [`Url`].
     pub fn cookies_for_url(&self, url: Url, source: CookieSource) -> Vec<Cookie<'static>> {
         self.public_resource_threads

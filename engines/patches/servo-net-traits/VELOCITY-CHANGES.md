@@ -8,3 +8,7 @@ Crate `servo-net-traits` 0.8.0 из crates.io (проект Servo), MPL-2.0;
    только верхним сообщением. По нему браузер отличает ненайденное имя от
    отказа в соединении и таймаута и показывает свою страницу ошибки с
    верной причиной (`engines/velocity-servo/src/neterror.rs`).
+2. `lib.rs`, `CoreResourceMsg::VelocityAllCookies` и
+   `ResourceThreads::velocity_all_cookies`: все cookies хранилища для
+   встраивающего кода, у каждого признак «только хост» (ответ — в патче
+   servo-net, пункт 7). Servo перечислял встраивающему коду только сайты.

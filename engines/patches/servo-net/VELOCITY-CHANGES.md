@@ -65,4 +65,17 @@
    ошибка, а не прямое соединение. Без вызовов `set_route` всё как раньше
    (прокси из настроек).
 
+7. `cookie_storage.rs` (`cookies_for_embedder`), `resource_thread.rs`
+   (`GetCookiesForUrl`, `EmbedderGetCookiesForUrl`): в cookies, которые
+   получает встраивающий код, у cookie домена есть домен, у cookie одного
+   хоста (хоста запрошенного адреса) его нет. Раньше у обоих был голый
+   домен, и браузер не мог отличить одно от другого: импорт cookies из
+   другого браузера не узнавал уже импортированные. То, что видят страницы
+   (`document.cookie`, заголовки, `cookieStore`), не изменилось.
+   `VelocityAllCookies` (`cookie_storage.rs` `velocity_all`,
+   `resource_thread.rs`; сообщение — в патче servo-net-traits): все cookies
+   хранилища для встраивающего кода, у каждого признак «только хост». Servo
+   перечислял только сайты, и cookie одного хоста под сайтом
+   (`www.example.com`) встраивающий код найти не мог.
+
 Проверка: `engines/servo-netcheck`, workflow `.github/workflows/servo-netcheck.yml`.

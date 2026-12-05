@@ -11,3 +11,9 @@
    (`engines/patches/servo-embedder-traits`), а constellation создаёт с ним
    контекст просмотра (`engines/patches/servo-constellation`). Раньше каждый
    новый WebView был обычным: в Servo не было способа сделать приватное окно.
+
+2. `site_data_manager.rs`, `SiteDataManager::velocity_all_cookies`: все
+   cookies обычного (не приватного) хранилища, у каждого признак «только
+   хост» (патчи servo-net-traits и servo-net). Браузеру это нужно, чтобы
+   читать cookies профиля целиком (импорт из другого браузера узнаёт уже
+   имеющиеся).
