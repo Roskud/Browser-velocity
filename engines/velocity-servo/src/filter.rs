@@ -7,10 +7,7 @@ use http::{HeaderMap, HeaderValue, StatusCode};
 use servo::{WebResourceLoad, WebResourceResponse};
 use velocity_browser::{
     privacy::verdict::{Purpose, Verdict, verdict},
-    webview::{
-        events::ViewEvent,
-        host::{ContentShared, ViewSink},
-    },
+    webview::host::ContentShared,
 };
 
 /// What the request is for: Servo says whether it is the tab's page, and
@@ -42,11 +39,12 @@ pub fn decide(shared: &ContentShared, load: &WebResourceLoad) -> Verdict {
 }
 
 /// Answers `load` if the filter refuses it (an empty 403) or stands in for
-/// it (a harmless script), and tells the tab; gives it back otherwise.
+/// it (a harmless script), and tells `blocked` its address; gives it back
+/// otherwise.
 pub fn apply(
     shared: &ContentShared,
-    sink: &ViewSink,
     load: WebResourceLoad,
+    blocked: impl FnOnce(String),
 ) -> Option<WebResourceLoad> {
     let answer = match decide(shared, &load) {
         Verdict::Allow => return Some(load),
@@ -76,6 +74,6 @@ pub fn apply(
     );
     response.send_body_data(body);
     response.finish();
-    sink.send(ViewEvent::Blocked { url: url.into() });
+    blocked(url.into());
     None
 }

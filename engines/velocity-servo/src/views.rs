@@ -55,6 +55,11 @@ pub struct ViewCore {
     pub secret: String,
     /// What Servo last said of the view's history.
     history: Cell<(bool, bool)>,
+    /// The filter's refusals while a document of the view is on its way,
+    /// told once Servo says it started loading.
+    held_blocked: RefCell<Option<Vec<String>>>,
+    /// A frame came while the view was not shown: painted when it is.
+    unpainted: Cell<bool>,
     /// When the user last clicked or typed in the view's document, until
     /// a window it opens uses that up or another document is loaded.
     pub last_input: Cell<Option<std::time::Instant>>,
@@ -88,6 +93,8 @@ impl ViewCore {
             secret,
             history: Cell::new((false, false)),
             failed: Cell::new(false),
+            held_blocked: RefCell::new(None),
+            unpainted: Cell::new(false),
             last_input: Cell::new(None),
             menus: RefCell::new(HashMap::new()),
             selects: RefCell::new(HashMap::new()),
@@ -161,6 +168,9 @@ impl ViewCore {
         if let Some(webview) = self.webview() {
             if visible {
                 webview.show();
+                if self.unpainted.replace(false) {
+                    webview.paint();
+                }
             } else {
                 webview.hide();
                 // A popup of the browser's keeps its focus when hidden: its
@@ -199,6 +209,22 @@ impl ViewCore {
     /// The browser takes the view to another document: the user's click or
     /// key in this one lets the next one open no window. (Servo says that a
     /// load started only after the new document's scripts may have run.)
+    /// The filter refused `url` for the view's page.
+    fn blocked(&self, url: String) {
+        match self.held_blocked.borrow_mut().as_mut() {
+            Some(held) => held.push(url),
+            None => self.sink.send(ViewEvent::Blocked { url }),
+        }
+    }
+
+    /// Tells what was held back of the filter's refusals.
+    fn tell_blocked(&self) {
+        let held = self.held_blocked.borrow_mut().take();
+        for url in held.unwrap_or_default() {
+            self.sink.send(ViewEvent::Blocked { url });
+        }
+    }
+
     fn leave_document(&self) {
         self.last_input.set(None);
     }
@@ -520,6 +546,13 @@ impl ViewCore {
 
 impl WebViewDelegate for ViewCore {
     fn notify_new_frame_ready(&self, webview: WebView) {
+        // A view not shown is painted when it is shown again, not for each
+        // of its frames meanwhile (a background tab's animation would keep
+        // the graphics busy for nothing).
+        if !self.layer.visible.get() {
+            self.unpainted.set(true);
+            return;
+        }
         webview.paint();
         self.surface.compose();
     }
@@ -572,8 +605,9 @@ impl WebViewDelegate for ViewCore {
                 self.last_input.set(None);
                 *shared.current_url.borrow_mut() = url.clone();
                 self.sink.send(ViewEvent::LoadStarted { url });
+                self.tell_blocked();
             }
-            LoadStatus::HeadParsed => {}
+            LoadStatus::HeadParsed => self.tell_blocked(),
             LoadStatus::Complete if self.failed.get() => {
                 // Reported when the failure page said so.
             }
@@ -597,6 +631,10 @@ impl WebViewDelegate for ViewCore {
                 superseded: false,
                 engine_error_page: false,
             }),
+        }
+        // A load that ended (or failed) leaves nothing held back.
+        if matches!(status, LoadStatus::Complete | LoadStatus::Stopped) {
+            self.tell_blocked();
         }
     }
 
@@ -673,6 +711,7 @@ impl WebViewDelegate for ViewCore {
                         superseded: false,
                         engine_error_page: false,
                     });
+                    self.tell_blocked();
                     return;
                 }
             }
@@ -684,7 +723,13 @@ impl WebViewDelegate for ViewCore {
             return;
         };
         if let Kind::Content { shared } = &self.kind {
-            let _ = crate::filter::apply(shared, &self.sink, load);
+            // Servo says a document started loading only once its own
+            // requests are under way: what the filter refuses for it is
+            // told after that, not counted for the page before.
+            if load.request().is_for_main_frame {
+                self.held_blocked.borrow_mut().get_or_insert_with(Vec::new);
+            }
+            let _ = crate::filter::apply(shared, load, |url| self.blocked(url));
         }
     }
 
