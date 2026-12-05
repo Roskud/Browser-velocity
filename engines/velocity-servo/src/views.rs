@@ -88,6 +88,8 @@ pub struct ViewCore {
     held_blocked: RefCell<Option<Vec<String>>>,
     /// A frame came while the view was not shown: painted when it is.
     unpainted: Cell<bool>,
+    /// Its page is in its own (HTML) fullscreen, as Servo last said.
+    fullscreen: Cell<bool>,
     /// When the user last clicked or typed in the view's document, until
     /// a window it opens uses that up or another document is loaded.
     pub last_input: Cell<Option<std::time::Instant>>,
@@ -131,6 +133,7 @@ impl ViewCore {
             download_target: RefCell::new(None),
             held_blocked: RefCell::new(None),
             unpainted: Cell::new(false),
+            fullscreen: Cell::new(false),
             last_input: Cell::new(None),
             menus: RefCell::new(HashMap::new()),
             selects: RefCell::new(HashMap::new()),
@@ -970,6 +973,16 @@ impl WebViewDelegate for ViewCore {
         self.sink.send(ViewEvent::Favicon { data_url });
     }
 
+    fn notify_fullscreen_state_changed(&self, _webview: WebView, is_fullscreen: bool) {
+        // A tab's page: the browser's window follows it (toolbar hidden,
+        // the window full screen), as with WebView2.
+        if !matches!(self.kind, Kind::Content { .. }) {
+            return;
+        }
+        self.fullscreen.set(is_fullscreen);
+        self.sink.send(ViewEvent::Fullscreen { on: is_fullscreen });
+    }
+
     fn notify_crashed(&self, _webview: WebView, reason: String, _backtrace: Option<String>) {
         tracing::error!(%reason, "a page of Servo's crashed");
         self.sink.send(ViewEvent::ProcessFailed {
@@ -1170,6 +1183,19 @@ impl WebViewDelegate for ViewCore {
             EmbedderControl::SelectElement(select) => self.select_element(select),
             EmbedderControl::FilePicker(picker) => self.file_picker(picker),
             EmbedderControl::ColorPicker(picker) => self.color_picker(picker),
+            // A text field got the focus: the input method's windows go
+            // there, in the browser's documents as in pages.
+            EmbedderControl::InputMethod(control) => {
+                let view = self.layer.physical_rect(self.surface.scale.get());
+                let field = control.position();
+                velocity_browser::app::shell::platform::place_input_method(
+                    self.surface.native,
+                    view.origin.x + field.min.x,
+                    view.origin.y + field.min.y,
+                    field.width(),
+                    field.height(),
+                );
+            }
             EmbedderControl::SimpleDialog(dialog) => self.page_dialog(dialog),
             EmbedderControl::ContextMenu(menu) => {
                 if let Some(webview) = self.webview() {
@@ -1588,6 +1614,14 @@ impl ContentBackend for ServoContent {
 
     fn set_muted(&self, _muted: bool) -> bool {
         false
+    }
+
+    fn leave_fullscreen(&self) {
+        if self.0.fullscreen.get() {
+            if let Some(webview) = self.0.webview() {
+                webview.exit_fullscreen();
+            }
+        }
     }
 
     fn suspend(&self, _answered: Box<dyn FnOnce(bool)>) -> bool {

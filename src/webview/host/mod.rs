@@ -787,6 +787,42 @@ pub struct ContentShared {
     pub flavor: UrlFlavor,
 }
 
+/// What the browser is told of a page's link to another program, when the
+/// engine does not report it itself: blocked, or to be asked about (the
+/// browser's bar, or the site's saved answer). `page` is the address of the
+/// page the link was followed from.
+fn external_link_event(url: String, page: &str) -> ViewEvent {
+    use crate::security::url_policy::{decide_external, ExternalDecision};
+    // Whether the user clicked is not known here; it decides nothing
+    // either: nothing starts without the user's consent.
+    if decide_external(&url, false) == ExternalDecision::Block {
+        return ViewEvent::ExternalBlocked { url };
+    }
+    let scheme = url
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    #[cfg(windows)]
+    let app_name = super::win::resolve_protocol_app_name(&scheme);
+    #[cfg(not(windows))]
+    let app_name = {
+        let mut chars = scheme.chars();
+        chars
+            .next()
+            .map(|first| format!("{}{}", first.to_uppercase(), chars.as_str()))
+            .unwrap_or_default()
+    };
+    ViewEvent::ExternalProtocol {
+        origin: crate::navigation::origin_of(page).unwrap_or_default(),
+        url,
+        scheme,
+        app_name,
+        user_initiated: false,
+    }
+}
+
 /// What a content view's engine is to do with a message a document sent
 /// (see [`ContentShared::accept_message`]).
 #[derive(Debug, PartialEq)]
@@ -859,8 +895,17 @@ impl ContentShared {
                 // The navigation ends as "aborted" whatever becomes of the
                 // launch; the browser is told first, so that it keeps the
                 // tab's page instead of showing an error for it.
-                sink.send(ViewEvent::ExternalStarting { url: target });
-                cfg!(windows) && self.external_policy.get()
+                sink.send(ViewEvent::ExternalStarting {
+                    url: target.clone(),
+                });
+                if Engine::current().capabilities().external_links_by_engine {
+                    return cfg!(windows) && self.external_policy.get();
+                }
+                // An engine that says nothing of launches (Servo): the
+                // browser asks the user itself, as WebView2 lets it. The
+                // engine never goes to the link.
+                sink.send(external_link_event(target, &current));
+                false
             }
             NavDecision::Deny(_) => {
                 self.denied_navigations
@@ -1012,6 +1057,9 @@ pub trait ContentBackend {
     fn resolve_download_path(&self, request: u64, path: Option<PathBuf>);
     /// Mutes or unmutes audio; false when the engine cannot.
     fn set_muted(&self, muted: bool) -> bool;
+    /// Takes the page out of its own (HTML) fullscreen: the browser left it
+    /// (Escape, another tab). Nothing where the engine leaves it by itself.
+    fn leave_fullscreen(&self) {}
     /// Asks the engine to suspend the page; false when it cannot be asked
     /// (`answered` never runs).
     fn suspend(&self, answered: Box<dyn FnOnce(bool)>) -> bool;
@@ -1294,6 +1342,12 @@ impl ContentView {
     /// Mutes or unmutes audio. Returns false when unsupported.
     pub fn set_muted(&self, muted: bool) -> bool {
         self.inner.set_muted(muted)
+    }
+
+    /// Takes the page out of its own (HTML) fullscreen, where the engine
+    /// needs telling that the browser left it.
+    pub fn leave_fullscreen(&self) {
+        self.inner.leave_fullscreen();
     }
 
     /// Asks the engine to suspend the page (scripts paused). The view must
@@ -1676,6 +1730,40 @@ mod tests {
             Message::Dropped
         );
         assert_eq!(elsewhere.rejected_messages.get(), 2);
+    }
+
+    #[test]
+    fn another_programs_link_is_asked_about_with_the_pages_site() {
+        match external_link_event(
+            "tg://resolve?domain=velocity".into(),
+            "https://site.example:8443/page?q=1",
+        ) {
+            ViewEvent::ExternalProtocol {
+                url,
+                origin,
+                scheme,
+                app_name,
+                ..
+            } => {
+                assert_eq!(url, "tg://resolve?domain=velocity");
+                assert_eq!(origin, "https://site.example:8443");
+                assert_eq!(scheme, "tg");
+                assert!(!app_name.is_empty());
+            }
+            other => panic!("not asked about: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_dangerous_programs_link_is_blocked_and_no_page_gives_a_site() {
+        assert!(matches!(
+            external_link_event("ms-msdt:/id PCWDiagnostic".into(), "https://site.example/"),
+            ViewEvent::ExternalBlocked { .. }
+        ));
+        match external_link_event("mailto:a@example.com".into(), "about:blank") {
+            ViewEvent::ExternalProtocol { origin, .. } => assert_eq!(origin, ""),
+            other => panic!("not asked about: {other:?}"),
+        }
     }
 
     #[test]

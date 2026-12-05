@@ -2449,7 +2449,8 @@ fn friendly_protocol_app_name(scheme: &str) -> Option<String> {
     (!name.is_empty() && !generic.iter().any(|g| name.eq_ignore_ascii_case(g))).then_some(name)
 }
 
-fn resolve_protocol_app_name(scheme: &str) -> String {
+/// The name of the program that opens `scheme`'s links, as the user knows it.
+pub(crate) fn resolve_protocol_app_name(scheme: &str) -> String {
     if let Some(name) = friendly_protocol_app_name(scheme) {
         return name;
     }

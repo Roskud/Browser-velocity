@@ -2585,6 +2585,12 @@ impl BrowserWindow {
             return;
         }
         self.page_fullscreen = on;
+        if !on {
+            // The page leaves it too, when the browser was the one to leave.
+            if let Some(view) = self.active_view() {
+                view.leave_fullscreen();
+            }
+        }
         self.apply_fullscreen();
     }
 

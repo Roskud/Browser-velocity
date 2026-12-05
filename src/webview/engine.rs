@@ -39,6 +39,11 @@ pub struct Capabilities {
     /// Runs pages in processes of its own; otherwise (Servo) the engine
     /// lives in the browser's process, and what it costs is read there.
     pub own_processes: bool,
+    /// A link to another program (`tg:`, `mailto:`...) is left to the
+    /// engine's own flow: WebView2 reports the launch to the browser, the
+    /// development shell opens none. Otherwise the browser takes it from the
+    /// navigation itself and asks the user in the same bar.
+    pub external_links_by_engine: bool,
 }
 
 impl Engine {
@@ -80,12 +85,14 @@ impl Engine {
                 chrome_extensions: true,
                 move_views: true,
                 own_processes: true,
+                external_links_by_engine: true,
             },
             Engine::WebKitGtk => Capabilities {
                 suspend: false,
                 chrome_extensions: false,
                 move_views: true,
                 own_processes: true,
+                external_links_by_engine: true,
             },
             // Servo has no page freezing and no extensions of its own, and
             // a view of Servo's draws into the window it was made for.
@@ -94,6 +101,7 @@ impl Engine {
                 chrome_extensions: false,
                 move_views: false,
                 own_processes: false,
+                external_links_by_engine: false,
             },
         }
     }
