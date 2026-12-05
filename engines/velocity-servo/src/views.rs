@@ -972,6 +972,11 @@ impl WebViewDelegate for ViewCore {
             }
             LoadStatus::Complete => {
                 self.ext_navigation(&Step::Completed, &url);
+                // The title once more: one told while the tab was still
+                // being set up must not leave the tab named by its address.
+                if let Some(title) = webview.page_title().filter(|t| !t.is_empty()) {
+                    self.sink.send(ViewEvent::TitleChanged(title));
+                }
                 self.sink.send(ViewEvent::LoadFinished { url: url.clone() });
                 self.sink.send(ViewEvent::NavResult {
                     url,
@@ -1052,6 +1057,19 @@ impl WebViewDelegate for ViewCore {
         }
         self.fullscreen.set(is_fullscreen);
         self.sink.send(ViewEvent::Fullscreen { on: is_fullscreen });
+    }
+
+    // The tab's sound icon: a page's media playing or not, as its media
+    // session tells (Servo says nothing of how loud).
+    fn notify_media_session_event(&self, _webview: WebView, event: servo::MediaSessionEvent) {
+        if !matches!(self.kind, Kind::Content { .. }) {
+            return;
+        }
+        if let servo::MediaSessionEvent::PlaybackStateChange(state) = event {
+            self.sink.send(ViewEvent::Audio {
+                audible: matches!(state, servo::MediaSessionPlaybackState::Playing),
+            });
+        }
     }
 
     fn show_notification(&self, _webview: WebView, notification: servo::Notification) {
@@ -1730,6 +1748,19 @@ impl ContentBackend for ServoContent {
         match self.0.webview() {
             Some(webview) => {
                 webview.set_audio_muted(muted);
+                true
+            }
+            None => false,
+        }
+    }
+
+    // The engine's media players play at the page's volume times this, in
+    // every frame and on the pages after (engines/patches/servo-constellation
+    // VELOCITY-CHANGES.md). Web Audio is not changed.
+    fn set_volume(&self, percent: u16) -> bool {
+        match self.0.webview() {
+            Some(webview) => {
+                webview.set_audio_volume(f64::from(percent.min(300)) / 100.0);
                 true
             }
             None => false,

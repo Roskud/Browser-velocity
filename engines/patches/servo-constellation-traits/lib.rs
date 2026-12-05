@@ -90,6 +90,10 @@ pub enum EmbedderToConstellationMessage {
     /// Velocity: mute or unmute all sound of a `WebView`: its media elements
     /// and audio contexts, in every frame, including those it makes later.
     VelocitySetAudioMuted(WebViewId, bool),
+    /// Velocity: the volume of all sound of a `WebView`'s media elements, in
+    /// every frame and in those it makes later: 1 as the pages play it, up
+    /// to 3.
+    VelocitySetAudioVolume(WebViewId, f64),
     /// Media session action.
     MediaSessionAction(MediaSessionActionType),
     /// Notify the Constellation that a WebView has been hidden. Hidden `WebView`s are throttled,

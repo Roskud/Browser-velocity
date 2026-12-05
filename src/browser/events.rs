@@ -253,8 +253,11 @@ impl BrowserWindow {
                 }
                 // A tab made louder stays louder on its next page; the page
                 // starts playing with a click of its own, and is louder then.
+                // An engine that sets the volume itself keeps it.
                 if let (Some(percent), Some(view)) = (louder, self.views.get(&id)) {
-                    view.eval(&super::volume::script(percent));
+                    if !view.set_volume(percent) {
+                        view.eval(&super::volume::script(percent));
+                    }
                 }
                 self.refresh_history_buttons(id);
                 self.offer_translation(core, id);
@@ -2483,6 +2486,11 @@ impl BrowserWindow {
         let Some(view) = self.views.get(&id) else {
             return;
         };
+        // The engine plays the tab's sound at the volume itself (Servo):
+        // every page, no click needed, nothing asked of the page.
+        if view.set_volume(percent) {
+            return;
+        }
         let window = self.id();
         let events = core.events.clone();
         view.eval_with_result(&super::volume::script(percent), move |answer| {

@@ -40,3 +40,9 @@ Crate `servo-constellation` 0.8.0 из crates.io (проект Servo), MPL-2.0;
    завершённый — забывается медиабэкендом. Плееры и аудиоконтексты,
    созданные позже в выключенном документе, выключаются в
    `engines/patches/servo-media-gstreamer`.
+5. `constellation.rs`, `tracing.rs`, `Cargo.toml` (зависимость
+   `servo-media-gstreamer`): громкость вкладки. На
+   `VelocitySetAudioVolume(webview, level)` constellation запоминает уровень
+   WebView (не 1) и задаёт его каждому документу WebView во всех фреймах
+   (`servo_media_gstreamer::velocity_volume`); новый документ получает его
+   сразу, завершённый — забывается.
