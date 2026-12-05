@@ -5605,7 +5605,7 @@ fn step_extension_windows(test: &mut SelfTest, app: &mut App, first: bool) -> Po
         .chrome_extensions
     {
         return Poll::Skip(
-            "Velocity's windows for extensions are WebView2's; on Servo chrome.windows.create is not done yet (docs/SERVO-EXTENSIONS.md)"
+            "this step drives WebView2's bridge for windows; on Servo the browser's own runtime opens them, checked by extension_runs_on_the_browsers_runtime (docs/SERVO-EXTENSIONS.md)"
                 .into(),
         );
     }
