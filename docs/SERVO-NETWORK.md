@@ -64,6 +64,17 @@ Servo без экрана, с подставным прокси; рядом — 
   (`src/privacy/surrogate.rs`) отдаются через `intercept` с телом заглушки.
   `destination` (script, image, document…) позволит точнее разбирать правила,
   если фильтр начнёт различать типы.
+- **Сделано: одно решение для любого движка** — `privacy::verdict::verdict(filter,
+  url, page_url, purpose)` → `Allow` / `Block` / `StandIn(скрипт)`. Логика та
+  же, что в WebView2: только http(s), страница вкладки не блокируется, свой
+  сайт не блокируется, отключение для сайта и целиком, заглушка — только для
+  скрипта. В Servo: `is_for_main_frame` → `Purpose::Page`, `destination` =
+  script → `Purpose::Script`, остальное → `Purpose::Other`. `page_url` —
+  адрес вкладки, а до первого показа — загружаемый. `Block` →
+  `intercept` с ошибкой, `StandIn` → `intercept` с телом и
+  `Content-Type: text/javascript; charset=utf-8`, `Cache-Control: no-store`.
+  Затем `ViewEvent::Blocked { url }`, как сейчас. Обёртку `decide` для
+  `engines/velocity-servo/src/filter.rs` напишу, когда там будет каркас.
 - **Cookies и данные сайтов.** `SiteDataManager`: список сайтов с данными по
   типу хранилища (`site_data`), очистка по сайтам (`clear_site_data`), всех
   cookies и cookies сессии (`clear_cookies`, `clear_session_cookies`),
