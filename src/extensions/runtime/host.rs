@@ -208,6 +208,15 @@ impl Host {
         }
     }
 
+    /// Fires the extensions' alarms due at `now` (milliseconds since the
+    /// Unix epoch); returns when the next is due, so the browser can call
+    /// again then (or every few seconds).
+    pub fn tick(&mut self, now: f64) -> Option<f64> {
+        let (effects, next) = self.runtime.alarms_due(now);
+        self.send(effects);
+        next
+    }
+
     /// The window the user is in now.
     pub fn window_focused(&mut self, window: Option<u64>) {
         self.focused_window = window;
@@ -704,6 +713,55 @@ mod tests {
                 && line.contains("\"isWindowClosing\":false")),
             "{sent:?}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_alarm_reaches_the_background_when_due() {
+        let dir = temp("alarms");
+        let mut document = manifest();
+        document["permissions"] = json!(["alarms"]);
+        let wanted = extension(&dir, document);
+        let (mut host, log) = host(&dir);
+        host.sync(&[wanted], &|_| false);
+        host.part_started(background());
+        taken(&log);
+        let now = 1_700_000_000_000.0;
+        host.runtime.set_now(now);
+        host.message(
+            &background(),
+            "",
+            &json!({"type": "call", "id": 1, "method": "alarms.create", "args": ["poll", {"periodInMinutes": 1}]}),
+        );
+        taken(&log);
+        assert_eq!(host.tick(now + 59_000.0), Some(now + 60_000.0));
+        assert!(taken(&log).is_empty());
+        assert_eq!(host.tick(now + 60_000.0), Some(now + 120_000.0));
+        let sent = taken(&log);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(
+            sent[0].contains("alarms.onAlarm") && sent[0].contains("\"poll\""),
+            "{sent:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn alarms_need_their_permission() {
+        let dir = temp("alarms-refused");
+        let wanted = extension(&dir, manifest());
+        let (mut host, log) = host(&dir);
+        host.sync(&[wanted], &|_| false);
+        host.part_started(background());
+        taken(&log);
+        host.message(
+            &background(),
+            "",
+            &json!({"type": "call", "id": 1, "method": "alarms.create", "args": ["x", {"delayInMinutes": 1}]}),
+        );
+        let sent = taken(&log);
+        assert!(sent[0].contains("permission is required"), "{sent:?}");
+        assert_eq!(host.tick(f64::MAX), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

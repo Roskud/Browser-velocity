@@ -306,3 +306,29 @@ test("an install told before the background listens is kept for its first listen
   );
   expect(heard).toEqual({ got: [{ reason: "install" }], tabs: [] });
 });
+
+test("alarms: there with their permission, Chrome's argument forms, onAlarm", async ({ page }) => {
+  await open(page, { name: "Test", version: "1", permissions: ["alarms"] });
+  const seen = await page.evaluate(async () => {
+    const fired = [];
+    chrome.alarms.onAlarm.addListener((alarm) => fired.push(alarm.name));
+    chrome.alarms.create({ delayInMinutes: 1 });
+    chrome.alarms.create("poll", { periodInMinutes: 5 });
+    chrome.alarms.get(() => {});
+    chrome.alarms.clear("poll", () => {});
+    window.deliver({ type: "event", name: "alarms.onAlarm", args: [{ name: "poll", scheduledTime: 1 }] });
+    return { sent: window.sent.map((m) => [m.method, m.args]), fired };
+  });
+  expect(seen.sent).toEqual([
+    ["alarms.create", [null, { delayInMinutes: 1 }]],
+    ["alarms.create", ["poll", { periodInMinutes: 5 }]],
+    ["alarms.get", [null]],
+    ["alarms.clear", ["poll"]],
+  ]);
+  expect(seen.fired).toEqual(["poll"]);
+});
+
+test("without the alarms permission there is no chrome.alarms", async ({ page }) => {
+  await open(page);
+  expect(await page.evaluate(() => typeof chrome.alarms)).toBe("undefined");
+});

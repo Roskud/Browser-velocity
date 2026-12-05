@@ -37,6 +37,8 @@ pub struct Extension {
     declared: Vec<ContentScript>,
     pub scripts: Scripts,
     storage: HashMap<Area, StorageArea>,
+    /// Its alarms (`chrome.alarms`), for this run of the browser.
+    pub alarms: super::alarms::Alarms,
 }
 
 /// The file of the permissions it was given after install.
@@ -75,6 +77,7 @@ impl Extension {
             declared,
             scripts,
             storage: HashMap::new(),
+            alarms: Default::default(),
         }
     }
 
@@ -197,6 +200,16 @@ pub struct Runtime {
     sealed: BTreeSet<Endpoint>,
     /// Extensions told `onInstalled` or `onStartup` in this run.
     lifecycle_told: BTreeSet<String>,
+    /// The time to take as now, in tests (else the system's clock).
+    fixed_now: Option<f64>,
+}
+
+/// Now, in milliseconds since the Unix epoch (as `Date.now()`).
+fn system_now() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|since| since.as_secs_f64() * 1000.0)
+        .unwrap_or(0.0)
 }
 
 impl Runtime {
@@ -306,6 +319,40 @@ impl Runtime {
             json!({"type": "event", "name": name, "args": args}),
         );
         effects
+    }
+
+    /// Takes `now` as the time from here on (tests).
+    pub fn set_now(&mut self, now: f64) {
+        self.fixed_now = Some(now);
+    }
+
+    fn now(&self) -> f64 {
+        self.fixed_now.unwrap_or_else(system_now)
+    }
+
+    /// The alarms due at `now` fire: each extension's background hears
+    /// `alarms.onAlarm`. Returns when the next is due, if any.
+    pub fn alarms_due(&mut self, now: f64) -> (Effects, Option<f64>) {
+        let mut effects = Effects::default();
+        let mut next: Option<f64> = None;
+        for ext in self.extensions.values_mut() {
+            let background = Endpoint {
+                extension: ext.id.clone(),
+                place: Place::Background,
+            };
+            for alarm in ext.alarms.due(now) {
+                if self.router.is_running(&background) {
+                    effects.to(
+                        &background,
+                        json!({"type": "event", "name": "alarms.onAlarm", "args": [alarm.to_json()]}),
+                    );
+                }
+            }
+            if let Some(due) = ext.alarms.next_due() {
+                next = Some(next.map_or(due, |next: f64| next.min(due)));
+            }
+        }
+        (effects, next)
     }
 
     /// Is this part running (started and not stopped)?
@@ -804,6 +851,34 @@ impl Runtime {
                         }
                         Err(error) => fail(error),
                     },
+                }
+            }
+            _ if namespace == "alarms" => {
+                let now = self.now();
+                let ext = self
+                    .extensions
+                    .get_mut(extension)
+                    .expect("checked in from_part");
+                if !ext.access.has("alarms") {
+                    return fail("The \"alarms\" permission is required.");
+                }
+                let alarms = &mut ext.alarms;
+                match name {
+                    "create" => match alarms.create(arg(0), arg(1), now) {
+                        Ok(()) => Outcome::Now(Ok(None)),
+                        Err(error) => fail(error),
+                    },
+                    "get" => Outcome::Now(Ok(alarms.get(arg(0)).map(|alarm| alarm.to_json()))),
+                    "getAll" => ok(Value::Array(
+                        alarms
+                            .all()
+                            .into_iter()
+                            .map(|alarm| alarm.to_json())
+                            .collect(),
+                    )),
+                    "clear" => ok(json!(alarms.clear(arg(0)))),
+                    "clearAll" => ok(json!(alarms.clear_all())),
+                    _ => fail(format!("{method} is not supported in Velocity yet")),
                 }
             }
             _ if namespace == "scripting" => {

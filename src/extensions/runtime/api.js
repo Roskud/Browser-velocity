@@ -125,6 +125,7 @@
     "tabs.onRemoved": event(),
     "tabs.onCreated": event(),
     "action.onClicked": event(),
+    "alarms.onAlarm": event(),
     "permissions.onAdded": event(),
     "permissions.onRemoved": event(),
   };
@@ -354,6 +355,26 @@
     updateContentScripts: api("scripting.updateContentScripts"),
   };
 
+  const alarms = {
+    create(...args) {
+      const callback = takeCallback(args);
+      // (name?, alarmInfo): without a name, the alarm named "".
+      const [name, info] = args.length >= 2 ? args : [null, args[0]];
+      return answer(call("alarms.create", [name ?? null, info ?? null]), callback);
+    },
+    get(...args) {
+      const callback = takeCallback(args);
+      return answer(call("alarms.get", [args[0] ?? null]), callback);
+    },
+    getAll: api("alarms.getAll"),
+    clear(...args) {
+      const callback = takeCallback(args);
+      return answer(call("alarms.clear", [args[0] ?? null]), callback);
+    },
+    clearAll: api("alarms.clearAll"),
+    onAlarm: events["alarms.onAlarm"],
+  };
+
   const messages = global.__velocityExtensionMessages || {};
   const i18n = {
     getMessage(name, substitutions) {
@@ -425,6 +446,9 @@
     permissions,
     get scripting() {
       return has.has("scripting") ? scripting : undefined;
+    },
+    get alarms() {
+      return has.has("alarms") ? alarms : undefined;
     },
     ...buttons,
   });
