@@ -16,6 +16,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -73,7 +74,23 @@ pub struct Host {
     backgrounds: BTreeSet<String>,
     tabs: BTreeMap<u64, TabInfo>,
     focused_window: Option<u64>,
+    /// Messages to an extension's background held while it starts, as a
+    /// service worker is woken for them: by extension, in order.
+    held: BTreeMap<String, Vec<Held>>,
 }
+
+/// A message held until its extension's background listens.
+struct Held {
+    from: Endpoint,
+    url: String,
+    message: Value,
+    since: Instant,
+}
+
+/// How long a message waits for a background that does not start; then
+/// it is handled as if none were there (its sender hears there is no
+/// receiver).
+const HOLD_AT_MOST: Duration = Duration::from_secs(10);
 
 impl Host {
     pub fn new(io: Box<dyn PartIo>, data_root: PathBuf) -> Host {
@@ -85,6 +102,7 @@ impl Host {
             backgrounds: BTreeSet::new(),
             tabs: BTreeMap::new(),
             focused_window: None,
+            held: BTreeMap::new(),
         }
     }
 
@@ -157,6 +175,7 @@ impl Host {
     }
 
     fn unload(&mut self, id: &str) {
+        self.held.remove(id);
         if self.backgrounds.remove(id) {
             self.io.stop_background(id);
         }
@@ -214,7 +233,45 @@ impl Host {
     pub fn tick(&mut self, now: f64) -> Option<f64> {
         let (effects, next) = self.runtime.alarms_due(now);
         self.send(effects);
+        // Backgrounds that did not start in time: their messages go on.
+        let late: Vec<String> = self
+            .held
+            .iter()
+            .filter(|(_, held)| {
+                held.first()
+                    .is_some_and(|first| first.since.elapsed() >= HOLD_AT_MOST)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in late {
+            self.release(&id);
+        }
         next
+    }
+
+    /// Hands on the messages held for `extension`'s background.
+    fn release(&mut self, extension: &str) {
+        for held in self.held.remove(extension).unwrap_or_default() {
+            self.handle(&held.from, &held.url, &held.message);
+        }
+    }
+
+    /// Is this message for `extension`'s background, which was started and
+    /// does not listen yet?
+    fn waits_for_background(&self, from: &Endpoint, message: &Value) -> bool {
+        let background = Endpoint {
+            extension: from.extension.clone(),
+            place: Place::Background,
+        };
+        let to_extension = message.get("type").and_then(Value::as_str) == Some("call")
+            && matches!(
+                message.get("method").and_then(Value::as_str),
+                Some("runtime.sendMessage" | "runtime.connect")
+            );
+        to_extension
+            && *from != background
+            && self.backgrounds.contains(&from.extension)
+            && !self.runtime.is_running(&background)
     }
 
     /// What the extensions' network rules (`declarativeNetRequest`) do with
@@ -276,6 +333,7 @@ impl Host {
             // listens for it.
             let effects = self.runtime.background_started(&extension);
             self.send(effects);
+            self.release(&extension);
         }
     }
 
@@ -295,6 +353,25 @@ impl Host {
     /// `url`: the address of the page or frame it came from, as the engine
     /// has it.
     pub fn message(&mut self, from: &Endpoint, url: &str, message: &Value) -> ForBrowser {
+        if !self.runtime.is_running(from) {
+            return ForBrowser::default();
+        }
+        if self.waits_for_background(from, message) {
+            self.held
+                .entry(from.extension.clone())
+                .or_default()
+                .push(Held {
+                    from: from.clone(),
+                    url: url.to_string(),
+                    message: message.clone(),
+                    since: Instant::now(),
+                });
+            return ForBrowser::default();
+        }
+        self.handle(from, url, message)
+    }
+
+    fn handle(&mut self, from: &Endpoint, url: &str, message: &Value) -> ForBrowser {
         if !self.runtime.is_running(from) {
             return ForBrowser::default();
         }
@@ -1016,6 +1093,40 @@ mod tests {
         assert!(
             sent.iter()
                 .any(|line| line.starts_with("deliver Background") && line.contains("port.closed")),
+            "{sent:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_message_waits_for_the_background_to_start() {
+        let dir = temp("waits");
+        let wanted = extension(&dir, manifest());
+        let (mut host, log) = host(&dir);
+        host.sync(&[wanted], &|_| false);
+        host.set_tabs(vec![tab(7, "https://example.com/page")]);
+        let content = Endpoint {
+            extension: ID.into(),
+            place: Place::ContentScript { tab: 7, frame: 0 },
+        };
+        host.part_started(content.clone());
+        taken(&log);
+        host.message(
+            &content,
+            "https://example.com/page",
+            &json!({"type": "call", "id": 1, "method": "runtime.sendMessage", "args": [{"hello": 1}]}),
+        );
+        // Not an error ("no receiver"): held while the background starts.
+        assert!(taken(&log).is_empty());
+        host.part_started(background());
+        let sent = taken(&log);
+        assert!(
+            sent.iter()
+                .any(|line| line.starts_with("deliver Background") && line.contains("\"hello\":1")),
+            "{sent:?}"
+        );
+        assert!(
+            !sent.iter().any(|line| line.contains("Receiving end")),
             "{sent:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
