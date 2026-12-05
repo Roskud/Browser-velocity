@@ -242,4 +242,14 @@ pub enum ViewEvent {
     Cursor {
         name: String,
     },
+    /// The browser's own printing of the page (an engine that cannot print,
+    /// Servo: `print`) ended: how many pages were printed, or why none.
+    /// `file`: the PDF written instead of printing (no printer dialog on
+    /// this system). `cut_short`: only the top of a very long page was
+    /// taken (`print::MAX_HEIGHT`).
+    Printed {
+        pages: Result<usize, String>,
+        file: Option<std::path::PathBuf>,
+        cut_short: bool,
+    },
 }

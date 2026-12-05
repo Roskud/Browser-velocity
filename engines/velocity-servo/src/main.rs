@@ -15,6 +15,7 @@ mod filter;
 mod input;
 mod neterror;
 mod permissions;
+mod print;
 mod protocols;
 mod resources;
 mod surface;

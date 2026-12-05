@@ -693,12 +693,50 @@ impl BrowserWindow {
                 self.nav.entry(id).or_default().cert_error_host = Some(navigation::host_of(&url));
                 self.mark_dirty();
             }
+            ViewEvent::Printed {
+                pages,
+                file,
+                cut_short,
+            } => self.on_printed(pages, file, cut_short),
             ViewEvent::Ipc { .. }
             | ViewEvent::Command(_)
             | ViewEvent::Download(_)
             | ViewEvent::RuntimeUpdated
             | ViewEvent::Cursor { .. }
             | ViewEvent::FileDialogOpening => {}
+        }
+    }
+
+    /// Tells the user how the browser's own printing of a page ended.
+    fn on_printed(
+        &mut self,
+        pages: Result<usize, String>,
+        file: Option<std::path::PathBuf>,
+        cut_short: bool,
+    ) {
+        match (pages, file) {
+            (Ok(pages), None) => self.toast(
+                "info",
+                if cut_short {
+                    "toast.printed_cut_short"
+                } else {
+                    "toast.printed"
+                },
+                json!({ "pages": pages }),
+            ),
+            (Ok(pages), Some(file)) => self.toast(
+                "info",
+                if cut_short {
+                    "toast.printed_pdf_cut_short"
+                } else {
+                    "toast.printed_pdf"
+                },
+                json!({ "pages": pages, "path": file.display().to_string() }),
+            ),
+            (Err(error), _) => {
+                tracing::warn!(%error, "the page was not printed");
+                self.toast("error", "toast.print_failed", json!({ "error": error }));
+            }
         }
     }
 

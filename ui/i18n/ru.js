@@ -431,6 +431,11 @@ export default {
   "toast.volume_needs_click": "Щёлкните по странице один раз — и вкладка станет громче.",
   "toast.volume_cross_origin": "Звук этой страницы идёт с другого сайта, усилить его нельзя.",
   "toast.zoom": "Масштаб: {percent}%",
+  "toast.printed": "Отправлено на принтер: страниц — {pages}. Печатается снимок страницы, её макет для печати не применяется.",
+  "toast.printed_cut_short": "Отправлено на принтер: страниц — {pages}, только начало страницы (она очень длинная).",
+  "toast.printed_pdf": "Сохранено в PDF, страниц — {pages}: {path}",
+  "toast.printed_pdf_cut_short": "Сохранено в PDF, страниц — {pages}, только начало страницы (она очень длинная): {path}",
+  "toast.print_failed": "Страница не напечатана: {error}",
 
   // ---- Site permissions ----
   "infobar.downloads_running": "Загрузки ещё выполняются. При закрытии браузера они будут отменены.",

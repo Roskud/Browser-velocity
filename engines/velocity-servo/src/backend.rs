@@ -79,6 +79,17 @@ pub struct EngineState {
     /// run on the browser's thread at Servo's next turn.
     pub(crate) later: std::sync::mpsc::Sender<(servo::WebViewId, String)>,
     later_received: std::sync::mpsc::Receiver<(servo::WebViewId, String)>,
+    /// Events other threads have for views (printing's end), handed to
+    /// them on the browser's thread at Servo's next turn.
+    pub(crate) later_events: std::sync::mpsc::Sender<(servo::WebViewId, ViewEvent)>,
+    later_events_received: std::sync::mpsc::Receiver<(servo::WebViewId, ViewEvent)>,
+    /// Pages to print, once the user chose the printer (on another
+    /// thread: the system's dialog), taken on the browser's thread.
+    pub(crate) to_print: std::sync::mpsc::Sender<(servo::WebViewId, crate::print::Output)>,
+    to_print_received: std::sync::mpsc::Receiver<(servo::WebViewId, crate::print::Output)>,
+    /// What waits on the browser's thread for another thread's answer:
+    /// each is asked at Servo's turns until it says it is done.
+    pub(crate) waiting: RefCell<Vec<Box<dyn FnMut() -> bool>>>,
     /// What the extensions' host asked of the engine (`ext.rs`).
     pub(crate) ext_asked: Rc<RefCell<crate::ext::Asked>>,
     /// The extensions' backgrounds, by extension.
@@ -630,6 +641,68 @@ impl EngineState {
         }
     }
 
+    /// Runs a step at Servo's next turn on the browser's thread, outside
+    /// Servo's callbacks (`print::Defer`).
+    pub(crate) fn deferrer(self: &Rc<Self>) -> crate::print::Defer {
+        let engine = Rc::downgrade(self);
+        let wake = self.waker();
+        Rc::new(move |step: Box<dyn FnOnce()>| {
+            let Some(engine) = engine.upgrade() else {
+                return;
+            };
+            let mut step = Some(step);
+            engine.waiting.borrow_mut().push(Box::new(move || {
+                if let Some(step) = step.take() {
+                    step();
+                }
+                true
+            }));
+            wake();
+        })
+    }
+
+    /// The view showing `webview`, if it is still open.
+    fn view_of(&self, webview: servo::WebViewId) -> Option<Rc<ViewCore>> {
+        self.views
+            .borrow()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .find(|core| {
+                core.layer
+                    .webview
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|shown| shown.id() == webview)
+            })
+    }
+
+    /// Starts printing what the user chose a printer for, and tells the
+    /// views how printing ended.
+    fn pass_printing(self: &Rc<Self>) {
+        let to_print: Vec<_> = self.to_print_received.try_iter().collect();
+        for (id, output) in to_print {
+            match self.view_of(id).and_then(|core| core.webview()) {
+                Some(webview) => {
+                    let ended =
+                        crate::print::tell(self.later_events.clone(), self.waker(), id, None);
+                    crate::print::start(webview, output, ended, self.deferrer());
+                }
+                None => tracing::debug!("the view to print is gone"),
+            }
+        }
+        // Taken out while asked: an answer may add to them.
+        let mut waiting = std::mem::take(&mut *self.waiting.borrow_mut());
+        waiting.retain_mut(|ask| !ask());
+        self.waiting.borrow_mut().extend(waiting);
+        let events: Vec<_> = self.later_events_received.try_iter().collect();
+        for (id, event) in events {
+            match self.view_of(id) {
+                Some(core) => core.sink.send(event),
+                None => tracing::debug!("a view told of later is gone"),
+            }
+        }
+    }
+
     /// Hands what the downloads told to the views they are of, and tells
     /// the downloads the tabs' settings when they changed (they change
     /// live).
@@ -944,6 +1017,8 @@ pub struct ServoBackend(Rc<EngineState>);
 impl ServoBackend {
     pub fn new() -> ServoBackend {
         let (later, later_received) = std::sync::mpsc::channel();
+        let (later_events, later_events_received) = std::sync::mpsc::channel();
+        let (to_print, to_print_received) = std::sync::mpsc::channel();
         ServoBackend(Rc::new(EngineState {
             servo: RefCell::new(None),
             wake: RefCell::new(None),
@@ -960,6 +1035,11 @@ impl ServoBackend {
             default_route: RefCell::new(None),
             later,
             later_received,
+            later_events,
+            later_events_received,
+            to_print,
+            to_print_received,
+            waiting: RefCell::new(Vec::new()),
         }))
     }
 }
@@ -1102,6 +1182,7 @@ impl Backend for ServoBackend {
         }
         self.0.pass_downloads();
         self.0.pass_extension_work();
+        self.0.pass_printing();
         // What other threads have for views.
         let later: Vec<_> = self.0.later_received.try_iter().collect();
         if !later.is_empty() {
