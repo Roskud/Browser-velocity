@@ -254,7 +254,16 @@ impl EngineState {
         let popup = self
             .core_of(layer)
             .is_some_and(|core| matches!(core.kind, Kind::Ui { popup: true, .. }));
-        if !popup {
+        // A popup already hidden keeps its focus: its document would take
+        // the loss for the user clicking elsewhere and close the popup that
+        // has just replaced it. A popup on screen loses it, and closes.
+        let hidden_popup = previous.as_ref().is_some_and(|previous| {
+            !previous.visible.get()
+                && self
+                    .core_of(previous)
+                    .is_some_and(|core| matches!(core.kind, Kind::Ui { popup: true, .. }))
+        });
+        if !popup && !hidden_popup {
             if let Some(webview) = previous.and_then(|previous| previous.webview.borrow().clone()) {
                 webview.set_focused(false);
             }

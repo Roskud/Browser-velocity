@@ -225,6 +225,16 @@ pub enum ViewEvent {
     },
     /// A newer WebView2 Runtime is installed and will be used after restart.
     RuntimeUpdated,
+    /// A page asked for one of its simple dialogs - `alert()` ("alert"),
+    /// `confirm()` ("confirm") or `prompt()` ("prompt", with the text it
+    /// offers) - for an engine that has the browser show them (Servo);
+    /// answered with `answer_dialog`. WebView2 shows its own.
+    Dialog {
+        request: u64,
+        kind: String,
+        message: String,
+        default_value: String,
+    },
     /// The mouse pointer over the view is to look like this CSS `cursor`
     /// keyword (`pointer`, `text`, `none`...). Reported by an engine that
     /// draws into the browser's window itself (Servo); WebView2 sets the

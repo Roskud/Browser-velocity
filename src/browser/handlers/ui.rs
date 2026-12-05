@@ -317,6 +317,25 @@ pub fn handle(
         }
 
         // ---- page context menu -------------------------------------------
+        "page_dialog.answer" => {
+            // Only the popup document answers a page's dialog.
+            if caller.role != ViewRole::Overlay {
+                return Some(Err(CmdError::forbidden()));
+            }
+            #[derive(Deserialize)]
+            struct Answer {
+                request_id: u64,
+                ok: bool,
+                #[serde(default)]
+                value: Option<String>,
+            }
+            let answer: Answer = match args(raw) {
+                Ok(v) => v,
+                Err(err) => return Some(Err(err)),
+            };
+            win.answer_page_dialog(core, answer.request_id, answer.ok, answer.value);
+            done()
+        }
         "contextmenu.select" => {
             #[derive(Deserialize)]
             struct Select {

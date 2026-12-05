@@ -652,6 +652,12 @@ impl BrowserWindow {
                     self.open_page_menu(core, id, request, (x, y), menu);
                 }
             }
+            ViewEvent::Dialog {
+                request,
+                kind,
+                message,
+                default_value,
+            } => self.open_page_dialog(core, id, request, &kind, &message, &default_value),
             ViewEvent::FindResult { active, matches } => {
                 // Only the tab whose page the find bar searches.
                 if is_active && self.find.open {

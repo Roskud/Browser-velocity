@@ -1037,6 +1037,11 @@ pub trait ContentBackend {
     /// Is the engine's own downloads window open? `None` where it has none.
     fn download_dialog_open(&self) -> Option<bool>;
     fn control_download(&self, key: u64, action: DownloadAction) -> bool;
+    /// Answers a page's dialog the view reported (`ViewEvent::Dialog`): OK
+    /// (with the text typed, for a prompt) or Cancel.
+    fn answer_dialog(&self, request: u64, ok: bool, value: Option<String>) {
+        let _ = (request, ok, value);
+    }
 }
 
 /// A WebView showing a tab.
@@ -1445,6 +1450,12 @@ impl ContentView {
     /// Pauses, resumes or cancels one of this view's downloads.
     pub fn control_download(&self, key: u64, action: DownloadAction) -> bool {
         self.inner.control_download(key, action)
+    }
+
+    /// Answers a page's dialog (`ViewEvent::Dialog`): OK, with the text
+    /// typed for a prompt, or Cancel.
+    pub fn answer_dialog(&self, request: u64, ok: bool, value: Option<String>) {
+        self.inner.answer_dialog(request, ok, value);
     }
 }
 

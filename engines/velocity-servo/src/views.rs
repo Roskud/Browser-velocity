@@ -64,6 +64,8 @@ pub struct ViewCore {
     menus: RefCell<HashMap<u64, servo::ContextMenu>>,
     /// `<select>` pickers waiting for the browser's answer, by request.
     selects: RefCell<HashMap<u64, servo::SelectElement>>,
+    /// Pages' dialogs waiting for the user's answer, by request.
+    dialogs: RefCell<HashMap<u64, SimpleDialog>>,
     next_request: Cell<u64>,
     pub engine: Weak<EngineState>,
 }
@@ -88,6 +90,7 @@ impl ViewCore {
             last_input: Cell::new(None),
             menus: RefCell::new(HashMap::new()),
             selects: RefCell::new(HashMap::new()),
+            dialogs: RefCell::new(HashMap::new()),
             next_request: Cell::new(0),
             engine,
         }
@@ -159,7 +162,12 @@ impl ViewCore {
                 webview.show();
             } else {
                 webview.hide();
-                webview.set_focused(false);
+                // A popup of the browser's keeps its focus when hidden: its
+                // document would take the loss for a click elsewhere and
+                // close the popup the browser shows next.
+                if !matches!(self.kind, Kind::Ui { popup: true, .. }) {
+                    webview.set_focused(false);
+                }
             }
         }
         self.surface.compose();
@@ -355,6 +363,55 @@ impl ViewCore {
                 ..Default::default()
             },
         });
+    }
+
+    /// A page's alert, confirm or prompt: the browser shows it over the tab
+    /// and answers through `answer_dialog`. Only a tab's pages get one.
+    fn page_dialog(&self, dialog: SimpleDialog) {
+        if !matches!(self.kind, Kind::Content { .. }) {
+            return match dialog {
+                SimpleDialog::Alert(alert) => alert.confirm(),
+                SimpleDialog::Confirm(confirm) => confirm.dismiss(),
+                SimpleDialog::Prompt(prompt) => prompt.dismiss(),
+            };
+        }
+        let request = self.next_request.get() + 1;
+        self.next_request.set(request);
+        let (kind, message, default_value) = match &dialog {
+            SimpleDialog::Alert(alert) => ("alert", alert.message().to_string(), String::new()),
+            SimpleDialog::Confirm(confirm) => {
+                ("confirm", confirm.message().to_string(), String::new())
+            }
+            SimpleDialog::Prompt(prompt) => (
+                "prompt",
+                prompt.message().to_string(),
+                prompt.current_value().to_string(),
+            ),
+        };
+        self.dialogs.borrow_mut().insert(request, dialog);
+        self.sink.send(ViewEvent::Dialog {
+            request,
+            kind: kind.into(),
+            message,
+            default_value,
+        });
+    }
+
+    /// The user's answer to a page's dialog.
+    fn answer_dialog(&self, request: u64, ok: bool, value: Option<String>) {
+        let Some(dialog) = self.dialogs.borrow_mut().remove(&request) else {
+            return;
+        };
+        match dialog {
+            SimpleDialog::Alert(alert) => alert.confirm(),
+            SimpleDialog::Confirm(confirm) if ok => confirm.confirm(),
+            SimpleDialog::Confirm(confirm) => confirm.dismiss(),
+            SimpleDialog::Prompt(mut prompt) if ok => {
+                prompt.set_current_value(value.as_deref().unwrap_or_default());
+                prompt.confirm();
+            }
+            SimpleDialog::Prompt(prompt) => prompt.dismiss(),
+        }
     }
 
     /// Answers a page menu: the entry of Servo's chosen, or none.
@@ -680,6 +737,7 @@ impl WebViewDelegate for ViewCore {
                 }
             }
             EmbedderControl::SelectElement(select) => self.select_element(select),
+            EmbedderControl::SimpleDialog(dialog) => self.page_dialog(dialog),
             EmbedderControl::ContextMenu(menu) => {
                 if let Some(webview) = self.webview() {
                     self.context_menu(webview, menu);
@@ -1084,6 +1142,10 @@ impl ContentBackend for ServoContent {
 
     fn control_download(&self, _key: u64, _action: DownloadAction) -> bool {
         false
+    }
+
+    fn answer_dialog(&self, request: u64, ok: bool, value: Option<String>) {
+        self.0.answer_dialog(request, ok, value);
     }
 }
 
