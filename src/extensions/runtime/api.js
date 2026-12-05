@@ -622,8 +622,15 @@
     onTabReplaced: events["webNavigation.onTabReplaced"],
   };
 
+  // The parts of the older `chrome.extension` that still exist in Chrome.
+  const extension = {
+    inIncognitoContext: !!global.__velocityIncognito,
+    getURL: (path) => runtime.getURL(path),
+  };
+
   const chrome = Object.freeze({
     runtime,
+    extension,
     commands,
     get webRequest() {
       return has.has("webRequest") ? webRequest : undefined;

@@ -112,13 +112,31 @@ pub struct ActionState {
     tabs: HashMap<u64, Values>,
 }
 
+/// An icon's path in the extension, read as an address in it is: `.` and `..`
+/// are resolved, and `..` at the root stays at the root (a manifest in a
+/// folder asking for `../icons/x.png` is asking for `/icons/x.png`).
+fn icon_path(value: &Value) -> Option<String> {
+    let text = value.as_str()?.trim();
+    let mut parts: Vec<&str> = Vec::new();
+    for part in text.trim_start_matches('/').split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            part => parts.push(part),
+        }
+    }
+    inner_path(Some(&Value::String(parts.join("/"))))
+}
+
 fn icon_from(value: &Value) -> Option<Icon> {
     match value {
-        Value::String(_) => Some(Icon::Paths(vec![(16, inner_path(Some(value))?)])),
+        Value::String(_) => Some(Icon::Paths(vec![(16, icon_path(value)?)])),
         Value::Object(sizes) => {
             let mut paths: Vec<(u32, String)> = sizes
                 .iter()
-                .filter_map(|(size, path)| Some((size.parse().ok()?, inner_path(Some(path))?)))
+                .filter_map(|(size, path)| Some((size.parse().ok()?, icon_path(path)?)))
                 .collect();
             paths.sort();
             (!paths.is_empty()).then_some(Icon::Paths(paths))
@@ -522,5 +540,15 @@ mod tests {
             .call("setIcon", &[json!({"path": "C:/Windows/x.png"})])
             .is_err());
         assert!(action.call("openPopup", &[]).is_err());
+    }
+
+    #[test]
+    fn an_icon_path_is_an_address_in_the_extension() {
+        let path = |text: &str| icon_path(&json!(text));
+        assert_eq!(path("icons/a.png").as_deref(), Some("icons/a.png"));
+        assert_eq!(path("../icons/a.png").as_deref(), Some("icons/a.png"));
+        assert_eq!(path("/a/../../b.png").as_deref(), Some("b.png"));
+        assert_eq!(path("./x/./y.png").as_deref(), Some("x/y.png"));
+        assert_eq!(path(".."), None);
     }
 }

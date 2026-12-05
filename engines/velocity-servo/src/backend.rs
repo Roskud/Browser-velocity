@@ -636,9 +636,10 @@ impl EngineState {
                         .map(|ext| (ext.files_dir.clone(), shared::part_data(ext, &language)))
                 })
                 .flatten();
-                let Some((files, data)) = found else {
+                let Some((files, mut data)) = found else {
                     continue;
                 };
+                data["incognito"] = serde_json::Value::Bool(core.private.get());
                 let read = |paths: &[String]| -> Vec<String> {
                     paths
                         .iter()
