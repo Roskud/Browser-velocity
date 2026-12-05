@@ -217,6 +217,12 @@ impl ViewCore {
     fn set_visible(&self, visible: bool) {
         self.layer.visible.set(visible);
         if let Some(webview) = self.webview() {
+            tracing::debug!(
+                view = ?webview.id(),
+                visible,
+                unpainted = self.unpainted.get(),
+                "view shown or hidden"
+            );
             if visible {
                 webview.show();
                 if self.unpainted.replace(false) {
@@ -841,7 +847,9 @@ impl WebViewDelegate for ViewCore {
         // of its frames meanwhile (a background tab's animation would keep
         // the graphics busy for nothing).
         if !self.layer.visible.get() {
-            self.unpainted.set(true);
+            if !self.unpainted.replace(true) {
+                tracing::debug!(view = ?webview.id(), "a frame of a hidden view is kept for later");
+            }
             return;
         }
         webview.paint();
@@ -905,6 +913,12 @@ impl WebViewDelegate for ViewCore {
 
     fn notify_load_status_changed(&self, webview: WebView, status: LoadStatus) {
         let url = webview.url().map(String::from).unwrap_or_default();
+        tracing::debug!(
+            view = ?webview.id(),
+            ?status,
+            visible = self.layer.visible.get(),
+            "load status"
+        );
         let shared = match &self.kind {
             Kind::Content { shared } => shared,
             // An extension's window is measured, then shown, once its page
