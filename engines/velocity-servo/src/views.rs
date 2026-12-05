@@ -130,10 +130,12 @@ impl ViewCore {
 
     fn set_bounds(&self, bounds: Rect) {
         self.layer.bounds.set(bounds);
+        // Servo resizes the view's picture itself, and lays the page out
+        // again for it - only when the picture is not that size already.
         let size = self.layer.picture_size(self.surface.scale.get());
-        servo::RenderingContext::resize(&*self.layer.picture, size);
-        if let Some(webview) = self.webview() {
-            webview.resize(size);
+        match self.webview() {
+            Some(webview) => webview.resize(size),
+            None => servo::RenderingContext::resize(&*self.layer.picture, size),
         }
         self.surface.compose();
     }
