@@ -621,6 +621,94 @@ impl ViewCore {
         });
     }
 
+    /// A page's `<input type=file>` asks for files: the system's "Open"
+    /// dialog of the window, with the types the page accepts offered first.
+    /// Cancelled, or with no dialog to show, the page gets no files.
+    fn file_picker(&self, picker: servo::FilePicker) {
+        let (Kind::Content { .. }, Some(engine)) = (&self.kind, self.engine.upgrade()) else {
+            return picker.dismiss();
+        };
+        let accepted: Vec<&str> = picker
+            .filter_patterns()
+            .iter()
+            .map(|pattern| pattern.0.as_str())
+            .collect();
+        let pattern = velocity_browser::app::shell::platform::open_dialog_pattern(&accepted);
+        let multiple = picker.allow_select_multiple();
+        let wake = engine.waker();
+        let started = velocity_browser::app::shell::platform::pick_open_files(
+            self.surface.native,
+            pattern,
+            multiple,
+            move |picked| {
+                let mut picker = picker;
+                match picked {
+                    Ok(Some(paths)) => {
+                        picker.select(&paths);
+                        picker.submit();
+                    }
+                    Ok(None) => picker.dismiss(),
+                    Err(err) => {
+                        tracing::warn!(%err, "the open dialog failed; the page gets no file");
+                        picker.dismiss();
+                    }
+                }
+                wake();
+            },
+        );
+        match started {
+            Ok(()) => self.sink.send(ViewEvent::FileDialogOpening),
+            // The picker went with the closure: dropped, it told the page
+            // that nothing was chosen.
+            Err(err) => tracing::info!(%err, "no open dialog here; the page gets no file"),
+        }
+    }
+
+    /// A page's `<input type=color>`: the system's color dialog of the
+    /// window, starting at the input's color. Cancelled, or with no dialog
+    /// to show, the input keeps its color.
+    fn color_picker(&self, picker: servo::ColorPicker) {
+        let (Kind::Content { .. }, Some(engine)) = (&self.kind, self.engine.upgrade()) else {
+            return picker.submit();
+        };
+        let current = picker
+            .current_color()
+            .map(|color| (color.red, color.green, color.blue));
+        let wake = engine.waker();
+        let (deliver, page) = (engine.later.clone(), self.webview().map(|w| w.id()));
+        let started = velocity_browser::app::shell::platform::pick_color(
+            self.surface.native,
+            current,
+            move |picked| {
+                let mut picker = picker;
+                let chosen = match picked {
+                    Ok(Some((red, green, blue))) => {
+                        picker.select(Some(servo::RgbColor { red, green, blue }));
+                        Some((red, green, blue))
+                    }
+                    Ok(None) => None,
+                    Err(err) => {
+                        tracing::warn!(%err, "the color dialog failed");
+                        None
+                    }
+                };
+                picker.submit();
+                // Servo 0.8 sets the input's value without the "input" and
+                // "change" events the user's choice fires (HTML, the color
+                // well): told to the page here, once the value is there.
+                if let (Some(color), Some(page)) = (chosen, page) {
+                    let _ = deliver.send((page, color_chosen_script(color)));
+                }
+                wake();
+            },
+        );
+        if let Err(err) = started {
+            // The picker went with the closure: dropped, it answered with
+            // the color the input had.
+            tracing::info!(%err, "no color dialog here; the input keeps its color");
+        }
+    }
+
     /// The user's answer to a page's dialog.
     fn answer_dialog(&self, request: u64, ok: bool, value: Option<String>) {
         let Some(dialog) = self.dialogs.borrow_mut().remove(&request) else {
@@ -1080,6 +1168,8 @@ impl WebViewDelegate for ViewCore {
                 prompt.dismiss();
             }
             EmbedderControl::SelectElement(select) => self.select_element(select),
+            EmbedderControl::FilePicker(picker) => self.file_picker(picker),
+            EmbedderControl::ColorPicker(picker) => self.color_picker(picker),
             EmbedderControl::SimpleDialog(dialog) => self.page_dialog(dialog),
             EmbedderControl::ContextMenu(menu) => {
                 if let Some(webview) = self.webview() {
@@ -1094,6 +1184,24 @@ impl WebViewDelegate for ViewCore {
             }
         }
     }
+}
+
+/// Fires "input" and "change" at the color input the user just chose
+/// `color` for (the focused one), as soon as its value is that color; gives
+/// up after half a second, or when another element has the focus.
+fn color_chosen_script((red, green, blue): (u8, u8, u8)) -> String {
+    format!(
+        r##"(function () {{
+  var color = "#{red:02x}{green:02x}{blue:02x}", tries = 0;
+  (function fire() {{
+    var input = document.activeElement;
+    if (!input || input.localName !== "input" || input.type !== "color") return;
+    if (input.value !== color) {{ if (++tries < 25) setTimeout(fire, 20); return; }}
+    input.dispatchEvent(new Event("input", {{ bubbles: true }}));
+    input.dispatchEvent(new Event("change", {{ bubbles: true }}));
+  }})();
+}})()"##
+    )
 }
 
 /// The number of the next page of an extension's (`Place::Page`).
@@ -1370,8 +1478,100 @@ impl ContentBackend for ServoContent {
         }
     }
 
+    /// Servo cannot print: the browser takes the page as it shows and
+    /// prints that (`print.rs`). On Windows to the printer the user picks
+    /// in the system's dialog - shown from another thread, over the
+    /// window, as the system's other windows are; elsewhere into a PDF in
+    /// the tab's download folder.
     fn print(&self) {
-        tracing::info!("printing is not done on Servo yet");
+        let (Some(engine), Some(webview)) = (self.0.engine.upgrade(), self.0.webview()) else {
+            return;
+        };
+        let id = webview.id();
+        #[cfg(windows)]
+        {
+            let owner = self.0.surface.native;
+            let to_print = engine.to_print.clone();
+            let events = engine.later_events.clone();
+            let wake = engine.waker();
+            let spawned = std::thread::Builder::new()
+                .name("velocity-print-dialog".into())
+                .spawn(
+                    move || match velocity_browser::print::system::choose(owner) {
+                        Ok(Some(printer)) => {
+                            let _ = to_print.send((id, crate::print::Output::Printer(printer)));
+                            wake();
+                        }
+                        Ok(None) => {}
+                        Err(error) => crate::print::tell(events, wake, id, None)(Err(error), false),
+                    },
+                );
+            if let Err(err) = spawned {
+                self.0.sink.send(ViewEvent::Printed {
+                    pages: Err(err.to_string()),
+                    file: None,
+                    cut_short: false,
+                });
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let dir = match &self.0.kind {
+                Kind::Content { shared } => shared.download_dir.borrow().clone(),
+                _ => return,
+            };
+            let title = webview.page_title().unwrap_or_default();
+            let path = crate::print::pdf_path(&dir, &title);
+            let ended = crate::print::tell(
+                engine.later_events.clone(),
+                engine.waker(),
+                id,
+                Some(path.clone()),
+            );
+            crate::print::start(
+                webview,
+                crate::print::Output::Pdf(path),
+                ended,
+                engine.deferrer(),
+            );
+        }
+    }
+
+    fn print_to_pdf(&self, path: PathBuf, done: Done<usize>) {
+        let Some(webview) = self.0.webview() else {
+            return done(Err("the view is gone".into()));
+        };
+        let Some(engine) = self.0.engine.upgrade() else {
+            return done(Err("the engine is gone".into()));
+        };
+        // The file is made on another thread; `done` is the browser's and is
+        // called on this one, at the turn after.
+        let (sender, received) = std::sync::mpsc::channel();
+        let wake = engine.waker();
+        let ended: crate::print::Ended = Box::new(move |pages, _cut_short| {
+            let _ = sender.send(pages);
+            wake();
+        });
+        let mut done = Some(done);
+        engine.waiting.borrow_mut().push(Box::new(move || {
+            let answer = match received.try_recv() {
+                Ok(pages) => pages,
+                Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Err("printing stopped before the file was made".into())
+                }
+            };
+            if let Some(done) = done.take() {
+                done(answer);
+            }
+            true
+        }));
+        crate::print::start(
+            webview,
+            crate::print::Output::Pdf(path),
+            ended,
+            engine.deferrer(),
+        );
     }
 
     fn open_devtools(&self) {
@@ -1778,7 +1978,8 @@ fn copy_route(from: &WebView, webview: &WebView) {
             net::velocity_routes::set_route(webview.id(), Some(proxy));
         }
         Way::Route(Route::Direct) => net::velocity_routes::set_route(webview.id(), None),
-        Way::Default | Way::Refused => {}
+        Way::Refused => net::velocity_routes::refuse_route(webview.id()),
+        Way::Default => {}
     }
 }
 

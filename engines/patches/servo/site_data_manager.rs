@@ -276,6 +276,31 @@ impl SiteDataManager {
     /// Clears all cookies from both the public and private cookie jars.
     ///
     /// An optional callback is provided for async operation.
+    /// Velocity: forgets the private browsing session - cookies, web
+    /// storage, HTTP cache, HTTP logins, HSTS, certificate exceptions,
+    /// connections and TLS sessions of private views (servo-net-traits'
+    /// `velocity_forget`). Call it once no private view is left: the next
+    /// private view starts from nothing. Waits for the network's answer.
+    pub fn velocity_forget_private(&self) {
+        self.private_resource_threads.velocity_forget();
+        for storage_type in [WebStorageType::Local, WebStorageType::Session] {
+            let sites: Vec<String> = self
+                .private_storage_threads
+                .webstorage_origins(storage_type)
+                .into_iter()
+                .filter_map(|origin| {
+                    let url = ServoUrl::parse(&origin.name).ok()?;
+                    registered_domain_name(&url).map(|domain| domain.to_string())
+                })
+                .collect();
+            let sites: Vec<&str> = sites.iter().map(String::as_str).collect();
+            if !sites.is_empty() {
+                self.private_storage_threads
+                    .clear_webstorage_for_sites(storage_type, &sites);
+            }
+        }
+    }
+
     pub fn clear_cookies(&self, callback: Option<Box<dyn FnOnce()>>) {
         // Velocity: every network partition's cookies too.
         let partitions = self.velocity_partitions.all_threads();

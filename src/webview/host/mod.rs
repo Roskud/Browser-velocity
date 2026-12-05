@@ -185,6 +185,11 @@ pub trait Backend {
     }
     /// The engine's turn on the UI thread: it does what has become due.
     fn spin(&self) {}
+    /// The last private window is closed: what private browsing left in
+    /// the engine (cookies, storage, caches, logins) is to go, so that the
+    /// next private window starts from nothing. WebView2 does this itself
+    /// once its last InPrivate view is gone.
+    fn forget_private(&self) {}
     /// A window of the browser got an event: the input of an engine that
     /// draws into the window itself.
     fn window_event(&self, window: tao::window::WindowId, event: &tao::event::WindowEvent<'_>) {
@@ -228,6 +233,8 @@ pub struct NetContext {
     pub browser_args: String,
     /// Loopback port of the Velocity gateway serving this context, if any.
     pub gateway_port: Option<u16>,
+    /// How the context reaches the network, as its engine was told.
+    pub network: crate::webview::args::NetworkMode,
     /// Number of tab views that currently live in this context.
     live: Rc<Cell<usize>>,
     /// The engine of this context is started with extensions allowed.
@@ -256,9 +263,13 @@ impl NetContext {
         name: &str,
         data_dir: PathBuf,
         browser_args: String,
-        gateway_port: Option<u16>,
+        network: crate::webview::args::NetworkMode,
         extensions: bool,
     ) -> NetContext {
+        let gateway_port = match network {
+            crate::webview::args::NetworkMode::Gateway { port } => Some(port),
+            _ => None,
+        };
         let backend = backend();
         let wry = wry::WryContext::new();
         NetContext {
@@ -270,6 +281,7 @@ impl NetContext {
             data_dir,
             browser_args,
             gateway_port,
+            network,
             live: Rc::new(Cell::new(0)),
             backend,
             wry,
@@ -976,6 +988,14 @@ pub trait ContentBackend {
     /// The page's zoom (already kept between 25% and 500%).
     fn zoom(&self, factor: f64);
     fn print(&self);
+    /// Writes the page into a PDF file at `path` the way [`Self::print`]
+    /// prints it, without asking anything: how many pages it has. For an
+    /// engine that prints with the browser's own code (`crate::print`);
+    /// others say they cannot.
+    fn print_to_pdf(&self, path: PathBuf, done: Done<usize>) {
+        let _ = path;
+        done(Err("this engine prints with its own dialog only".into()));
+    }
     fn open_devtools(&self);
     /// Settles a download waiting for the user to choose where it is saved.
     fn resolve_download_path(&self, request: u64, path: Option<PathBuf>);
@@ -1222,6 +1242,11 @@ impl ContentView {
 
     pub fn print(&self) {
         self.inner.print();
+    }
+
+    /// See [`ContentBackend::print_to_pdf`].
+    pub fn print_to_pdf(&self, path: PathBuf, done: Done<usize>) {
+        self.inner.print_to_pdf(path, done);
     }
 
     pub fn open_devtools(&self) {
