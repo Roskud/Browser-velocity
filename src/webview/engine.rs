@@ -44,6 +44,10 @@ pub struct Capabilities {
     /// development shell opens none. Otherwise the browser takes it from the
     /// navigation itself and asks the user in the same bar.
     pub external_links_by_engine: bool,
+    /// Applies the system's proxy settings and PAC scripts itself;
+    /// otherwise the browser puts it behind its gateway for them
+    /// (`proxy::system`).
+    pub system_proxy: bool,
 }
 
 impl Engine {
@@ -86,6 +90,7 @@ impl Engine {
                 move_views: true,
                 own_processes: true,
                 external_links_by_engine: true,
+                system_proxy: true,
             },
             Engine::WebKitGtk => Capabilities {
                 suspend: false,
@@ -93,6 +98,7 @@ impl Engine {
                 move_views: true,
                 own_processes: true,
                 external_links_by_engine: true,
+                system_proxy: true,
             },
             // Servo has no page freezing and no extensions of its own, and
             // a view of Servo's draws into the window it was made for.
@@ -102,6 +108,7 @@ impl Engine {
                 move_views: false,
                 own_processes: false,
                 external_links_by_engine: false,
+                system_proxy: false,
             },
         }
     }
