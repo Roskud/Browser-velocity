@@ -268,13 +268,30 @@ impl Transfer {
         &self.path
     }
 
+    /// Where it is to end up after all: the place the user chose while it
+    /// was being written ("Ask where to save"). It is still written beside
+    /// the first name, and moved there when whole.
+    pub fn set_destination(&mut self, path: PathBuf) {
+        self.path = path;
+    }
+
     /// The body is whole: on disk, marked, under its name.
     pub fn finish(mut self, origin: &Origin) -> io::Result<PathBuf> {
         if let Some(file) = self.file.take() {
             file.sync_all()?;
         }
         mark_of_the_web(&self.part, origin)?;
-        std::fs::rename(&self.part, &self.path)?;
+        if std::fs::rename(&self.part, &self.path).is_err() {
+            // Another disk: copied, marked again (a copy may not carry the
+            // mark), and the part removed only once the copy is whole.
+            let copied = std::fs::copy(&self.part, &self.path)
+                .and_then(|_| mark_of_the_web(&self.path, origin));
+            if let Err(error) = copied {
+                let _ = std::fs::remove_file(&self.path);
+                return Err(error);
+            }
+            let _ = std::fs::remove_file(&self.part);
+        }
         Ok(self.path.clone())
     }
 }
@@ -453,6 +470,17 @@ mod tests {
         drop(transfer);
         assert!(!other.exists());
         assert!(!dir.join("other.zip.velocity-part").exists());
+        // A place chosen while it was written: moved there when whole.
+        let elsewhere = dir.join("chosen");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let mut transfer = Transfer::begin(dir.join("asked.zip")).unwrap();
+        transfer.write(b"chosen").unwrap();
+        transfer.set_destination(elsewhere.join("mine.zip"));
+        let done = transfer.finish(&Origin::default()).unwrap();
+        assert_eq!(done, elsewhere.join("mine.zip"));
+        assert_eq!(std::fs::read(&done).unwrap(), b"chosen");
+        assert!(!dir.join("asked.zip").exists());
+        assert!(!dir.join("asked.zip.velocity-part").exists());
         // A part that is there already is not overwritten.
         std::fs::write(dir.join("taken.zip.velocity-part"), b"x").unwrap();
         assert!(Transfer::begin(dir.join("taken.zip")).is_err());
