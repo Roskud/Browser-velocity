@@ -31,6 +31,8 @@ pub struct TabInfo {
     pub opener: Option<u64>,
     pub width: u32,
     pub height: u32,
+    /// The page's zoom factor (0: not told, as 1).
+    pub zoom: f64,
 }
 
 /// The windows a query's `currentWindow` and `lastFocusedWindow` name.

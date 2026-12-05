@@ -175,6 +175,19 @@ pub enum Request {
         tab: u64,
         bypass_cache: bool,
     },
+    /// `tabs.setZoom`: the page's zoom factor (0.25 to 5).
+    SetZoom {
+        tab: u64,
+        factor: f64,
+    },
+    /// `tabs.duplicate`: answered with the new tab.
+    DuplicateTab(u64),
+    /// `tabs.move` of one tab within its window to this place in the
+    /// strip: answered with the tab.
+    MoveTab {
+        tab: u64,
+        index: usize,
+    },
     /// Open this page of the extension (a path in it) as its options.
     OpenOptionsPage(String),
     /// Ask the user whether it may have these (checked: its manifest names
@@ -1135,6 +1148,73 @@ impl Runtime {
                     Err(error) => fail(error.0),
                 }
             }
+            "tabs.getZoom" => {
+                let tab = arg(0).as_u64().or_else(|| self.active_tab(caller, tabs));
+                let Some(found) = tab.and_then(|tab| self.visible_tab(extension, tab, tabs)) else {
+                    return fail("No current tab.");
+                };
+                ok(json!(if found.zoom > 0.0 { found.zoom } else { 1.0 }))
+            }
+            "tabs.setZoom" => {
+                // (tabId?, zoomFactor): a factor alone is for the active tab.
+                let (tab, factor) = match (arg(0).as_u64(), arg(1).as_f64()) {
+                    (Some(tab), Some(factor)) => (Some(tab), factor),
+                    (_, _) => match arg(0).as_f64() {
+                        Some(factor) => (self.active_tab(caller, tabs), factor),
+                        None => return fail("zoomFactor must be a number"),
+                    },
+                };
+                let Some(tab) = tab.filter(|tab| self.visible_tab(extension, *tab, tabs).is_some())
+                else {
+                    return fail("No current tab.");
+                };
+                if !(factor.is_finite() && factor >= 0.0) {
+                    return fail("Invalid zoom factor.");
+                }
+                // 0 is the default: 100 %.
+                let factor = if factor == 0.0 {
+                    1.0
+                } else {
+                    factor.clamp(0.25, 5.0)
+                };
+                self.request(caller, id, Request::SetZoom { tab, factor }, effects)
+            }
+            "tabs.duplicate" => {
+                let Some(tab) = arg(0)
+                    .as_u64()
+                    .filter(|tab| self.visible_tab(extension, *tab, tabs).is_some())
+                else {
+                    return fail(no_tab(arg(0).as_u64().unwrap_or(0)));
+                };
+                self.request(caller, id, Request::DuplicateTab(tab), effects)
+            }
+            "tabs.move" => {
+                let Some(tab) = arg(0)
+                    .as_u64()
+                    .filter(|tab| self.visible_tab(extension, *tab, tabs).is_some())
+                else {
+                    return fail("tabs.move moves one tab, given by its id.");
+                };
+                let place = arg(1);
+                let Some(index) = place.get("index").and_then(Value::as_i64) else {
+                    return fail("The index of the new place is needed.");
+                };
+                let window = tabs.iter().find(|each| each.id == tab).map(|t| t.window_id);
+                if place
+                    .get("windowId")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|asked| Some(asked) != window)
+                {
+                    return fail("A tab cannot be moved to another window yet.");
+                }
+                // -1 is the end.
+                let index = if index < 0 {
+                    usize::MAX
+                } else {
+                    index as usize
+                };
+                self.request(caller, id, Request::MoveTab { tab, index }, effects)
+            }
             "tabs.reload" => {
                 let (tab, properties) = match arg(0).as_u64() {
                     Some(tab) => (Some(tab), arg(1)),
@@ -1235,6 +1315,36 @@ impl Runtime {
                     "clearAll" => ok(json!(alarms.clear_all())),
                     _ => fail(format!("{method} is not supported in Velocity yet")),
                 }
+            }
+            "management.getSelf" => {
+                let ext = &self.extensions[extension];
+                let manifest = &ext.manifest;
+                let messages = super::i18n::Messages::load(
+                    &ext.files_dir,
+                    "en",
+                    manifest.default_locale.as_deref(),
+                );
+                let text = |text: &str| match Manifest::message_key(text) {
+                    Some(key) => messages.get(key, &[], &ext.id),
+                    None => text.to_string(),
+                };
+                ok(json!({
+                    "id": ext.id,
+                    "name": text(&manifest.name),
+                    "description": text(&manifest.description),
+                    "version": manifest.version,
+                    "mayDisable": true,
+                    "enabled": true,
+                    "isApp": false,
+                    "type": "extension",
+                    "installType": "normal",
+                    "offlineEnabled": false,
+                    "optionsUrl": manifest.options_page.as_ref().map_or(String::new(), |page| {
+                        format!("chrome-extension://{}/{}", ext.id, page.trim_start_matches('/'))
+                    }),
+                    "permissions": manifest.permissions,
+                    "hostPermissions": manifest.hosts,
+                }))
             }
             "runtime.getPlatformInfo" => ok(json!({
                 "os": if cfg!(windows) { "win" } else if cfg!(target_os = "macos") { "mac" } else { "linux" },
@@ -2473,6 +2583,102 @@ mod tests {
             effects.send[0].1["message"],
             "Could not load file: 'missing.js'."
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tabs_zoom_duplicate_move_and_the_extension_s_own_description() {
+        let dir = temp("tabs-more");
+        let mut runtime = runtime(SKIP, &dir);
+        let background = part(Place::Background);
+        runtime.part_started(background.clone());
+        let mut zoomed = tab(3, "https://www.youtube.com/watch", true, false);
+        zoomed.zoom = 1.5;
+        let tabs = vec![zoomed, tab(4, "https://example.com/", false, false)];
+        let bg = caller(Place::Background, &format!("chrome-extension://{ID}/bg.js"));
+        let one = |runtime: &mut Runtime, method: &str, args: Value| {
+            runtime.from_part(&bg, &call(1, method, args), &tabs)
+        };
+        // A tab not given is the active one; no zoom told is 100 %.
+        assert_eq!(
+            one(&mut runtime, "tabs.getZoom", json!([])).send[0].1["value"],
+            1.5
+        );
+        assert_eq!(
+            one(&mut runtime, "tabs.getZoom", json!([4])).send[0].1["value"],
+            1.0
+        );
+        let set = one(&mut runtime, "tabs.setZoom", json!([4, 2.0]));
+        assert_eq!(
+            set.requests[0].request,
+            Request::SetZoom {
+                tab: 4,
+                factor: 2.0
+            }
+        );
+        // A factor alone is for the active tab; 0 is the default; beyond the
+        // range it is held within it.
+        let set = one(&mut runtime, "tabs.setZoom", json!([9.0]));
+        assert_eq!(
+            set.requests[0].request,
+            Request::SetZoom {
+                tab: 3,
+                factor: 5.0
+            }
+        );
+        let set = one(&mut runtime, "tabs.setZoom", json!([3, 0]));
+        assert_eq!(
+            set.requests[0].request,
+            Request::SetZoom {
+                tab: 3,
+                factor: 1.0
+            }
+        );
+        assert_eq!(
+            one(&mut runtime, "tabs.setZoom", json!([77, 1.0])).send[0].1["message"],
+            "No current tab."
+        );
+        let copy = one(&mut runtime, "tabs.duplicate", json!([4]));
+        assert_eq!(copy.requests[0].request, Request::DuplicateTab(4));
+        assert_eq!(
+            one(&mut runtime, "tabs.duplicate", json!([55])).send[0].1["message"],
+            "No tab with id: 55."
+        );
+        let moved = one(&mut runtime, "tabs.move", json!([4, {"index": 0}]));
+        assert_eq!(
+            moved.requests[0].request,
+            Request::MoveTab { tab: 4, index: 0 }
+        );
+        let end = one(&mut runtime, "tabs.move", json!([4, {"index": -1}]));
+        assert_eq!(
+            end.requests[0].request,
+            Request::MoveTab {
+                tab: 4,
+                index: usize::MAX
+            }
+        );
+        assert_eq!(
+            one(
+                &mut runtime,
+                "tabs.move",
+                json!([4, {"index": 0, "windowId": 9}])
+            )
+            .send[0]
+                .1["message"],
+            "A tab cannot be moved to another window yet."
+        );
+        // What the extension may know of itself, with no permission.
+        let me = one(&mut runtime, "management.getSelf", json!([]));
+        let me = &me.send[0].1["value"];
+        assert_eq!(
+            (me["id"].as_str(), me["name"].as_str()),
+            (Some(ID), Some("Skip"))
+        );
+        assert_eq!(me["type"], "extension");
+        assert!(me["optionsUrl"]
+            .as_str()
+            .unwrap()
+            .ends_with("/options.html"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

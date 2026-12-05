@@ -3973,6 +3973,12 @@ const HOST_MANIFEST: &str = r#"{
 const HOST_BACKGROUND: &str = r#"const seen = [];
 chrome.webRequest.onBeforeRequest.addListener((details) => { seen.push(details); }, { urls: ["<all_urls>"] });
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
+  if (message && message.zoom) {
+    chrome.tabs.setZoom(sender.tab.id, 1.5)
+      .then(() => chrome.tabs.getZoom(sender.tab.id))
+      .then((zoom) => chrome.management.getSelf().then((me) => respond({ zoom, name: me.name })));
+    return true;
+  }
   if (message && message.seen) {
     respond({ page: seen.filter((d) => d.url.includes("/host-page")).length, other: seen.filter((d) => !d.url.includes("/host-page")).length, type: (seen.find((d) => d.url.includes("/host-page")) || {}).type });
     return;
@@ -4004,6 +4010,10 @@ const HOST_CONTENT: &str = r#"if (location.pathname.startsWith("/host-page")) {
         .then(() => chrome.runtime.sendMessage({ seen: 1 }))
         .then((seen) => set("seen", JSON.stringify(seen)));
     },
+    (error) => set("error", (error && error.message) || error)
+  );
+  chrome.runtime.sendMessage({ zoom: 1 }).then(
+    (answer) => set("zoom", JSON.stringify(answer)),
     (error) => set("error", (error && error.message) || error)
   );
   chrome.runtime.sendMessage({ window: 1 }).then(
@@ -4160,8 +4170,37 @@ fn step_extension_host(test: &mut SelfTest, app: &mut App, first: bool) -> Poll 
                 Some(seen)
                     if seen.get("answer").is_some()
                         && seen.get("window").is_some()
-                        && seen.get("seen").is_some() =>
+                        && seen.get("seen").is_some()
+                        && seen.get("zoom").is_some() =>
                 {
+                    let zoom: Value = seen["zoom"]
+                        .as_str()
+                        .and_then(|text| serde_json::from_str(text).ok())
+                        .unwrap_or_default();
+                    let applied = app
+                        .windows
+                        .values()
+                        .find_map(|win| win.strip.get(tab).map(|tab| tab.zoom));
+                    if zoom["zoom"] != 1.5
+                        || applied != Some(1.5)
+                        || zoom["name"] != "Velocity self-test runtime"
+                    {
+                        return Poll::Fail(format!(
+                            "tabs.setZoom/getZoom answered {zoom}, the tab's zoom is {applied:?}"
+                        ));
+                    }
+                    // Back to 100 %, for the steps after this one.
+                    let core = &mut app.core;
+                    if let Some(win) = app
+                        .windows
+                        .values_mut()
+                        .find(|win| win.strip.get(tab).is_some())
+                    {
+                        win.set_tab_zoom(core, tab, 1.0);
+                    }
+                    check
+                        .notes
+                        .push("tabs.setZoom changed the page's zoom, getZoom told it".into());
                     let told: Value = seen["seen"]
                         .as_str()
                         .and_then(|text| serde_json::from_str(text).ok())

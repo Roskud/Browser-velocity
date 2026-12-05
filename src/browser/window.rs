@@ -1468,10 +1468,8 @@ impl BrowserWindow {
         self.tab_changed();
     }
 
-    pub fn duplicate_tab(&mut self, core: &mut Core, id: TabId) {
-        let Some(tab) = self.strip.get(id) else {
-            return;
-        };
+    pub fn duplicate_tab(&mut self, core: &mut Core, id: TabId) -> Option<TabId> {
+        let tab = self.strip.get(id)?;
         let (url, context, pinned) = (tab.url.clone(), tab.context.clone(), tab.pinned);
         let new_id = self.open_tab(
             core,
@@ -1484,6 +1482,7 @@ impl BrowserWindow {
         if pinned {
             self.strip.set_pinned(new_id, true);
         }
+        Some(new_id)
     }
 
     /// Moves a tab into another network context (proxy container). The tab's

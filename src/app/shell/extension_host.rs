@@ -171,6 +171,7 @@ impl App {
                     opener: None,
                     width: width as u32,
                     height: height as u32,
+                    zoom: tab.zoom,
                 });
             }
         }
@@ -304,6 +305,40 @@ impl App {
                     }
                 }
                 Ok(None)
+            }
+            Request::SetZoom { tab, factor } => {
+                let Some(id) = self.window_of_tab(*tab) else {
+                    return Some(Err(format!("No tab with id: {tab}.")));
+                };
+                let core = &mut self.core;
+                if let Some(win) = self.windows.get_mut(&id) {
+                    win.set_tab_zoom(core, *tab, *factor);
+                }
+                Ok(None)
+            }
+            Request::DuplicateTab(tab) => {
+                let Some(id) = self.window_of_tab(*tab) else {
+                    return Some(Err(format!("No tab with id: {tab}.")));
+                };
+                let core = &mut self.core;
+                match self
+                    .windows
+                    .get_mut(&id)
+                    .and_then(|win| win.duplicate_tab(core, *tab))
+                {
+                    Some(new) => Ok(Some(new)),
+                    None => Err(format!("No tab with id: {tab}.")),
+                }
+            }
+            Request::MoveTab { tab, index } => {
+                let Some(id) = self.window_of_tab(*tab) else {
+                    return Some(Err(format!("No tab with id: {tab}.")));
+                };
+                if let Some(win) = self.windows.get_mut(&id) {
+                    win.strip.move_tab(*tab, *index);
+                    win.mark_dirty();
+                }
+                Ok(Some(*tab))
             }
             Request::ReloadTab { tab, bypass_cache } => {
                 let Some(id) = self.window_of_tab(*tab) else {

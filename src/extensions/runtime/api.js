@@ -284,6 +284,10 @@
     onUpdated: events["tabs.onUpdated"],
     onActivated: events["tabs.onActivated"],
     onRemoved: events["tabs.onRemoved"],
+    getZoom: api("tabs.getZoom"),
+    setZoom: api("tabs.setZoom"),
+    duplicate: api("tabs.duplicate"),
+    move: api("tabs.move"),
     onCreated: events["tabs.onCreated"],
     onReplaced: events["tabs.onReplaced"],
   };
@@ -628,8 +632,15 @@
     getURL: (path) => runtime.getURL(path),
   };
 
+  // Only the extension's own description, as Chrome gives it to every
+  // extension without a permission.
+  const management = {
+    getSelf: api("management.getSelf"),
+  };
+
   const chrome = Object.freeze({
     runtime,
+    management,
     extension,
     commands,
     get webRequest() {

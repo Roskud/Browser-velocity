@@ -2424,14 +2424,24 @@ impl BrowserWindow {
     /// Changes the zoom of the active tab: "in", "out", "reset" or "none".
     /// Returns the resulting factor.
     pub fn zoom_active(&mut self, core: &mut Core, direction: &str) -> f64 {
-        let Some(tab) = self.strip.active_mut() else {
+        let Some(tab) = self.strip.active() else {
             return 1.0;
         };
+        let (id, current) = (tab.id, tab.zoom);
         let zoom = match direction {
-            "in" => next_zoom(tab.zoom, true),
-            "out" => next_zoom(tab.zoom, false),
+            "in" => next_zoom(current, true),
+            "out" => next_zoom(current, false),
             "reset" => 1.0,
-            _ => tab.zoom,
+            _ => current,
+        };
+        self.set_tab_zoom(core, id, zoom);
+        zoom
+    }
+
+    /// Sets the zoom factor of tab `id` (as the user's change of it).
+    pub fn set_tab_zoom(&mut self, core: &mut Core, id: TabId, zoom: f64) {
+        let Some(tab) = self.strip.get_mut(id) else {
+            return;
         };
         if (zoom - tab.zoom).abs() > 0.001 {
             tab.zoom = zoom;
@@ -2468,7 +2478,6 @@ impl BrowserWindow {
             self.mark_dirty();
             self.session_dirty = true;
         }
-        zoom
     }
 
     // ------------------------------------------------------------------ find --
