@@ -224,7 +224,27 @@ jobs:
                 $p = Start-Process -FilePath $env:EXE -PassThru -ArgumentList @(
                   "--user-data-dir", "`"$env:DATA`"", "--self-test", "`"$env:REPORT`"", "--log-level", "debug")
                 $null = $p.Handle
-                if (-not $p.WaitForExit(300000)) { $p.Kill(); "timed out"; exit 124 }
+                # Once a step hangs (the watchdog says a step is slow, or a
+                # step timed out), the threads of the browser are read once,
+                # without stopping it: which used the processor (!runaway),
+                # and where each is (the names of the threads are the browserss own).
+                $log = Join-Path $env:DATA "logs\velocity.log"
+                $cdb = "C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe"
+                $taken = $false
+                $deadline = (Get-Date).AddSeconds(300)
+                while (-not $p.HasExited -and (Get-Date) -lt $deadline) {
+                  Start-Sleep -Seconds 2
+                  if (-not $taken -and (Test-Path $log) -and (Select-String -Path $log -Pattern "is slow|timed out after" -Quiet)) {
+                    $taken = $true
+                    if (Test-Path $cdb) {
+                      "== threads of the browser while a step hangs =="
+                      & $cdb -pv -p $p.Id -c "!runaway 7; ~* kn 12; qd" 2>&1 |
+                        Select-String -NotMatch "^(Symbol search path|Executable search path|\*\*\*|Loading|\s*$)" |
+                        Select-Object -Last 800 | Out-String | Write-Output
+                    } else { "no cdb.exe on the runner to read the threads" }
+                  }
+                }
+                if (-not $p.HasExited) { $p.Kill(); "timed out"; exit 124 }
                 "process exit code: 0x{0:X8} ({0})" -f $p.ExitCode
                 if ($p.ExitCode -eq 0 -or $p.ExitCode -eq 1) { exit $p.ExitCode } else { exit 3 }'
           fi
