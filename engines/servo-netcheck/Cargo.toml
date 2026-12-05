@@ -16,6 +16,7 @@ url = "2.5"
 rustls = { version = "0.23", default-features = false, features = ["logging", "std", "tls12"] }
 # The patched network layer itself: its download handler (velocity_downloads).
 net = { package = "servo-net", version = "=0.8.0" }
+http = "1"
 
 # Windows: ANGLE (WARP) instead of WGL, as in engines/servo-probe.
 [target.'cfg(windows)'.dependencies]
@@ -29,6 +30,8 @@ servo-net = { path = "../patches/servo-net" }
 # One SQLite for the whole program (engines/patches/SQLITE.md).
 servo-storage = { path = "../patches/servo-storage" }
 sea-query-rusqlite = { path = "../patches/sea-query-rusqlite" }
+# chrome-extension:// addresses with their own origin (engines/patches/servo-url).
+servo-url = { path = "../patches/servo-url" }
 
 # Not a member of the browser's workspace.
 [workspace]

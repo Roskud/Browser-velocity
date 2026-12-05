@@ -6352,8 +6352,6 @@ dependencies = [
 [[package]]
 name = "servo-url"
 version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "32ded84830b695220e51ca050dfa7d142ccf6856131208a8bf3cbb3edf20b045"
 dependencies = [
  "encoding_rs",
  "malloc_size_of_derive",
@@ -7725,6 +7723,7 @@ name = "velocity-servo-netcheck"
 version = "0.1.0"
 dependencies = [
  "dpi",
+ "http",
  "rustls",
  "servo",
  "servo-net",

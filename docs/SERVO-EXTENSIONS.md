@@ -30,10 +30,15 @@ WebView2 запускает расширения Chrome сам (`src/extensions/
   `http`, `https`, `chrome`, `about`, поэтому `chrome-extension://<id>/…` браузер
   может отдавать сам: файлы расширения из его папки. `is_secure()` даёт
   безопасный контекст, `is_fetchable()` — `fetch()` своих файлов.
-  **Не проверено:** какое origin получат такие адреса (url даёт непрозрачное
-  origin для неизвестных схем). От этого зависят `localStorage` и IndexedDB
-  страниц расширения. Это первое, что нужно проверить, когда появится бинарник
-  на Servo.
+  **Origin.** По исходникам: `url` даёт незнакомой схеме непрозрачный origin,
+  а Servo (`ImmutableOrigin::new`) создаёт новый при каждом вычислении.
+  Страница расширения не совпадала бы по origin даже со своими файлами:
+  модули с `crossorigin`, `fetch` своих файлов и `localStorage` не работали
+  бы. Исправлено патчем `engines/patches/servo-url`: у `chrome-extension://<id>`
+  свой origin (схема, хост), как в Chrome, и это безопасный контекст.
+  Проверка — `extension_pages_have_their_own_origin` в servo-netcheck
+  (страница расширения с модулем `crossorigin`, `fetch` своего файла,
+  `localStorage`, `isSecureContext`, `location.origin`).
 - **Внедрение скриптов.** `UserContentManager` (`add_script`, `add_stylesheet`)
   на WebView — путь для content scripts и для объекта `chrome` в них.
   **Не проверено:** можно ли выбрать момент (`run_at`) и изолированный мир.
