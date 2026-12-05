@@ -92,20 +92,16 @@ jobs:
         env:
           PYTHONIOENCODING: utf-8
         run: |
-          # The program is tested as it will be shipped: ANGLE's DLLs beside
-          # it. A failed step, or a browser that does not end cleanly, stops
-          # the pre-release here.
-          cd engines/velocity-servo
-          for dll in libEGL.dll libGLESv2.dll; do
-            found=$(find target/release/build -path '*mozangle*/out/*' -name "$dll" | head -n 1)
-            test -n "$found" || { echo "::error::$dll was not built"; exit 1; }
-            cp "$found" target/release/
-          done
-          ../../scripts/gstreamer-windows.sh bundle target/release
+          # The program is tested as it will be shipped: the folder that goes
+          # into the archive, with ANGLE, GStreamer and the Visual C++
+          # runtime beside it, checked to carry everything it imports. A
+          # failed step, or a browser that does not end cleanly, stops the
+          # pre-release here.
+          scripts/servo-package-windows.sh "$RUNNER_TEMP/velocity-servo-package"
           data="$RUNNER_TEMP/velocity-servo-data"
           report="$RUNNER_TEMP/velocity-servo-selftest.json"
           set +e
-          timeout 300 target/release/velocity-servo.exe --user-data-dir "$data" --self-test "$report"
+          timeout 300 "$RUNNER_TEMP/velocity-servo-package/velocity-servo.exe" --user-data-dir "$data" --self-test "$report"
           code=$?
           set -e
           echo "== exit code $code =="
@@ -130,16 +126,8 @@ jobs:
           set -eu
           dir="dist/VelocityBrowser-Servo-$VERSION-windows-x64"
           mkdir -p "$dir"
-          cp engines/velocity-servo/target/release/velocity-servo.exe "$dir/"
-          # Servo's `no-wgl` build draws through ANGLE: its two DLLs go
-          # next to the program.
-          for dll in libEGL.dll libGLESv2.dll; do
-            found=$(find engines/velocity-servo/target/release/build -path '*mozangle*/out/*' -name "$dll" | head -n 1)
-            test -n "$found" || { echo "::error::$dll was not built"; exit 1; }
-            cp "$found" "$dir/"
-          done
-          # Video and sound: GStreamer's libraries and the plugins Servo loads.
-          scripts/gstreamer-windows.sh bundle "$dir"
+          # The folder the self-test ran from: the program and all it needs.
+          cp -r "$RUNNER_TEMP/velocity-servo-package/." "$dir/"
           cp LICENSE* "$dir/" 2>/dev/null || true
           # The build on Servo's own list (Servo, SpiderMonkey, ANGLE, the
           # modified copies in engines/patches): scripts/gen-notices.py --servo.
