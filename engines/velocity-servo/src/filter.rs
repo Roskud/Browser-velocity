@@ -97,7 +97,10 @@ pub fn by_extensions(
     let url = request.url.clone().into_url();
     let page = page.and_then(|page| servo_url::ServoUrl::parse(page).ok());
     let initiator = (!request.is_for_main_frame)
-        .then(|| page.as_ref().and_then(|page| page.host_str().map(str::to_string)))
+        .then(|| {
+            page.as_ref()
+                .and_then(|page| page.host_str().map(str::to_string))
+        })
         .flatten();
     let info = RequestInfo {
         url: &url,
@@ -110,11 +113,19 @@ pub fn by_extensions(
                 .is_some_and(|page| third_party(&request.url, page)),
         tab: Some(tab),
     };
-    let (status, headers) = match rules(&info)? {
+    // Nothing of the rules' to do: the request goes on - to the browser's
+    // own filter too.
+    let Some(action) = rules(&info) else {
+        return Some(load);
+    };
+    let (status, headers) = match action {
         NetAction::Block => (StatusCode::FORBIDDEN, HeaderMap::new()),
         NetAction::Redirect(to) => {
             let mut headers = HeaderMap::new();
-            headers.insert(http::header::LOCATION, HeaderValue::from_str(&to).ok()?);
+            let Ok(location) = HeaderValue::from_str(&to) else {
+                return Some(load);
+            };
+            headers.insert(http::header::LOCATION, location);
             headers.insert(
                 net::request_interceptor::VELOCITY_INTERNAL_REDIRECT,
                 HeaderValue::from_static("1"),
@@ -122,7 +133,7 @@ pub fn by_extensions(
             (StatusCode::TEMPORARY_REDIRECT, headers)
         }
     };
-    let mut response = load.intercept(
+    let response = load.intercept(
         WebResourceResponse::new(url)
             .status_code(status)
             .headers(headers),

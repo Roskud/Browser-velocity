@@ -948,6 +948,7 @@ impl BrowserWindow {
             let _ = view.set_muted(true);
         }
         self.view_tabs.insert(view.id, id);
+        view.set_tab(id);
         self.views.insert(id, view);
         let meta = self.nav.entry(id).or_default();
         meta.started = Some(Instant::now());

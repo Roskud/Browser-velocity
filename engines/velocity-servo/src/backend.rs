@@ -20,6 +20,7 @@ use tao::event::{ElementState, WindowEvent};
 use tao::keyboard::ModifiersState;
 use tao::window::WindowId;
 use url::Url;
+use velocity_browser::extensions::runtime::{host::Host, shared};
 use velocity_browser::webview::events::DownloadEvent;
 use velocity_browser::{
     browser::layout::Rect,
@@ -78,6 +79,13 @@ pub struct EngineState {
     /// run on the browser's thread at Servo's next turn.
     pub(crate) later: std::sync::mpsc::Sender<(servo::WebViewId, String)>,
     later_received: std::sync::mpsc::Receiver<(servo::WebViewId, String)>,
+    /// What the extensions' host asked of the engine (`ext.rs`).
+    pub(crate) ext_asked: Rc<RefCell<crate::ext::Asked>>,
+    /// The extensions' backgrounds, by extension.
+    pub(crate) backgrounds: RefCell<HashMap<String, Rc<ViewCore>>>,
+    /// The route of the default context's views, for views in no context
+    /// of the browser's (an extension's background).
+    default_route: RefCell<Option<Option<String>>>,
     /// The extensions whose files chrome-extension:// serves.
     pub(crate) extensions: crate::extension_scheme::Installed,
     /// What the downloads tell, for the views they are of.
@@ -317,15 +325,49 @@ impl EngineState {
     ) -> Result<Rc<ViewCore>> {
         let surface = self.surface(parent)?;
         let servo = self.servo(context);
+        if context.name == velocity_browser::tabs::DEFAULT_CONTEXT {
+            *self.default_route.borrow_mut() = Some(route(context));
+        }
+        self.build_view(
+            &surface,
+            &servo,
+            (route(context), partition(context)),
+            kind,
+            bounds,
+            visible,
+            first_url,
+            private,
+            sink,
+            scripts,
+        )
+    }
+
+    /// Makes a view in `surface`'s window, on `route` and in `partition`
+    /// (`make_view`, and an extension's background, which is in no window
+    /// of its own).
+    #[allow(clippy::too_many_arguments)]
+    fn build_view(
+        self: &Rc<Self>,
+        surface: &Rc<Surface>,
+        servo: &Servo,
+        (way, network): (Option<String>, Option<String>),
+        kind: Kind,
+        bounds: Rect,
+        visible: bool,
+        first_url: Option<Url>,
+        private: bool,
+        sink: ViewSink,
+        scripts: &[String],
+    ) -> Result<Rc<ViewCore>> {
         let layer = surface.add_layer(bounds, visible);
         let secret = bridge::new_secret();
-        let user_content = Rc::new(UserContentManager::new(&servo));
+        let user_content = Rc::new(UserContentManager::new(servo));
         user_content.add_script(Rc::new(UserScript::new(bridge::script(&secret), None)));
         user_content.add_script(Rc::new(UserScript::new(ICONS_SCRIPT.to_string(), None)));
         // A tab's top document: WebAuthn, which Servo has none of, over a
         // transport with the view's own secret.
-        let transport_secret = matches!(kind, Kind::Content { .. }).then(bridge::new_secret);
-        if let Some(secret) = &transport_secret {
+        let transport_secret = (!matches!(kind, Kind::Ui { .. })).then(bridge::new_secret);
+        if let (Some(secret), Kind::Content { .. }) = (&transport_secret, &kind) {
             user_content.add_script(Rc::new(UserScript::new(
                 crate::webauthn::transport_script(secret),
                 None,
@@ -341,6 +383,18 @@ impl EngineState {
             )));
             user_content.add_script(Rc::new(UserScript::new(
                 velocity_browser::downloads::DOWNLOAD_LINKS_SCRIPT.to_string(),
+                None,
+            )));
+        }
+        // Extensions' parts: a tab (its content scripts, or a page of an
+        // extension's), an extension's window or background (`ext.rs`).
+        if let Some(secret) = &transport_secret {
+            user_content.add_script(Rc::new(UserScript::new(
+                crate::ext::transport_script(secret),
+                None,
+            )));
+            user_content.add_script(Rc::new(UserScript::new(
+                velocity_browser::extensions::runtime::shared::API_SCRIPT.to_string(),
                 None,
             )));
         }
@@ -361,13 +415,13 @@ impl EngineState {
         }
         let core = Rc::new(core);
         let picture: Rc<dyn RenderingContext> = layer.picture.clone();
-        let mut builder = WebViewBuilder::new(&servo, picture)
+        let mut builder = WebViewBuilder::new(servo, picture)
             .delegate(core.clone())
             .user_content_manager(user_content)
             .private(private)
             // A context of its own (a proxy's) keeps its cookies and storage
             // apart, as with WebView2 (engines/patches/servo, item 2).
-            .network_partition(partition(context))
+            .network_partition(network)
             .hidpi_scale_factor(Scale::new(surface.scale.get() as f32));
         if let Some(url) = first_url {
             builder = builder.url(url);
@@ -375,7 +429,7 @@ impl EngineState {
         let webview = builder.build();
         // Its way to the network, before its first request is sent (one
         // sent before would be refused, never sent around the proxy).
-        net::velocity_routes::set_route(webview.id(), route(context));
+        net::velocity_routes::set_route(webview.id(), way);
         core.private.set(private);
         if let Kind::Content { shared } = &core.kind {
             self.download_target(&core, &webview, shared);
@@ -390,6 +444,156 @@ impl EngineState {
         *layer.webview.borrow_mut() = Some(webview);
         self.views.borrow_mut().push(Rc::downgrade(&core));
         Ok(core)
+    }
+
+    /// Does what the extensions' host asked of the engine (`ext.rs`).
+    fn pass_extension_work(self: &Rc<Self>) {
+        use velocity_browser::extensions::runtime::messaging::Place;
+        let mut work = std::mem::take(&mut *self.ext_asked.borrow_mut());
+        if work.is_empty() {
+            return;
+        }
+        let views: Vec<Rc<ViewCore>> = self
+            .views
+            .borrow()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect();
+        // Backgrounds: a view of the background's page, in no window of its
+        // own (drawn in none), on the default context's route - known once a
+        // view of it was made; until then, and without a window, it waits.
+        let surface = self.surfaces.borrow().values().next().cloned();
+        let way = self.default_route.borrow().clone();
+        let mut waiting = Vec::new();
+        for (extension, url) in work.start.drain(..) {
+            if self.backgrounds.borrow().contains_key(&extension) {
+                continue;
+            }
+            let (Some(surface), Some(way), Ok(address)) = (&surface, &way, Url::parse(&url)) else {
+                waiting.push((extension, url));
+                continue;
+            };
+            let servo = self.servo.borrow();
+            let Some(servo) = servo.as_ref() else {
+                waiting.push((extension, url));
+                continue;
+            };
+            let made = self.build_view(
+                surface,
+                servo,
+                (way.clone(), None),
+                Kind::Popup {
+                    extension: extension.clone(),
+                },
+                Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1.0,
+                    height: 1.0,
+                },
+                false,
+                Some(address),
+                false,
+                ViewSink::new(|_| {}),
+                &[],
+            );
+            match made {
+                Ok(core) => {
+                    *core.ext_background.borrow_mut() = Some(extension.clone());
+                    self.backgrounds.borrow_mut().insert(extension, core);
+                }
+                Err(err) => {
+                    tracing::warn!(%err, %extension, "an extension's background cannot be made")
+                }
+            }
+        }
+        for extension in work.stop.drain(..) {
+            if let Some(core) = self.backgrounds.borrow_mut().remove(&extension) {
+                crate::views::close(&core);
+            }
+        }
+        // Messages, each to the view its part runs in.
+        for (to, message) in work.deliver.drain(..) {
+            tracing::debug!(
+                to = ?to.place,
+                kind = message.get("type").and_then(serde_json::Value::as_str).unwrap_or(""),
+                "to an extension's part"
+            );
+            let core = match to.place {
+                Place::Background => self.backgrounds.borrow().get(&to.extension).cloned(),
+                _ => views
+                    .iter()
+                    .find(|core| core.ext_parts.borrow().contains(&to))
+                    .cloned(),
+            };
+            let (Some(core), part) = (
+                core,
+                match to.place {
+                    Place::ContentScript { .. } => crate::ext::content_part(&to.extension),
+                    _ => crate::ext::PAGE_PART.to_string(),
+                },
+            ) else {
+                continue;
+            };
+            if let Some(webview) = core.webview() {
+                webview.evaluate_javascript(
+                    crate::ext::deliver_script(&core.transport_secret, &part, &message),
+                    |_| {},
+                );
+            }
+        }
+        // Content scripts, into a tab's top document.
+        let language = shared::ui_language();
+        for (tab, frame, injections) in work.inject.drain(..) {
+            if frame != 0 {
+                continue;
+            }
+            let Some(core) = views.iter().find(|core| core.ext_tab.get() == Some(tab)) else {
+                continue;
+            };
+            let Some(webview) = core.webview() else {
+                continue;
+            };
+            for (extension, injection) in injections {
+                let found = shared::with(|host| {
+                    host.runtime()
+                        .extensions
+                        .get(&extension)
+                        .map(|ext| (ext.files_dir.clone(), shared::part_data(ext, &language)))
+                })
+                .flatten();
+                let Some((files, data)) = found else {
+                    continue;
+                };
+                let read = |paths: &[String]| -> Vec<String> {
+                    paths
+                        .iter()
+                        .filter_map(|path| std::fs::read_to_string(files.join(path)).ok())
+                        .collect()
+                };
+                let script = crate::ext::content_script(
+                    &core.transport_secret,
+                    &extension,
+                    &data,
+                    &injection,
+                    &read(&injection.js),
+                    &read(&injection.css),
+                );
+                webview.evaluate_javascript(script, |_| {});
+                let endpoint = velocity_browser::extensions::runtime::messaging::Endpoint {
+                    extension,
+                    place: Place::ContentScript { tab, frame: 0 },
+                };
+                if !core.ext_parts.borrow().contains(&endpoint) {
+                    core.ext_parts.borrow_mut().push(endpoint.clone());
+                    shared::with(|host| host.part_started(endpoint));
+                }
+            }
+        }
+        // What could not be done yet, for a later turn.
+        if !waiting.is_empty() {
+            self.ext_asked.borrow_mut().start.extend(waiting);
+        }
     }
 
     /// Wakes the browser's event loop for Servo's turn, from any thread.
@@ -654,25 +858,63 @@ fn send(layer: &Layer, event: InputEvent) {
 /// The engine of an extension plan: Servo runs no Chrome extensions itself
 /// (the browser's own runtime does, `extensions::runtime`).
 pub fn no_engine_extensions(engine: Option<&EngineState>, context: &mut NetContext) {
-    if let Some(plan) = context.take_extension_plan() {
-        // Their files are served all the same, for the browser's own
-        // runtime of extensions (docs/SERVO-EXTENSIONS.md).
-        if let Some(engine) = engine {
-            for wanted in &plan.wanted {
-                let served = wanted
-                    .enabled
-                    .then(|| {
-                        read_manifest(&wanted.path).map(|manifest| (manifest, wanted.path.clone()))
-                    })
-                    .flatten();
-                engine.extensions.set(&wanted.id, served);
-            }
-        }
-        (plan.done)(velocity_browser::extensions::EngineReport {
-            unavailable: Some("Servo runs no Chrome extensions of its own".into()),
+    let Some(plan) = context.take_extension_plan() else {
+        return;
+    };
+    let Some(engine) = engine else {
+        return (plan.done)(velocity_browser::extensions::EngineReport {
+            unavailable: Some("the engine is gone".into()),
             ..Default::default()
         });
+    };
+    // Their files, served at chrome-extension://.
+    for wanted in &plan.wanted {
+        let served = wanted
+            .enabled
+            .then(|| read_manifest(&wanted.path).map(|manifest| (manifest, wanted.path.clone())))
+            .flatten();
+        engine.extensions.set(&wanted.id, served);
     }
+    // Servo runs no extensions of its own: the browser's runtime does
+    // (docs/SERVO-EXTENSIONS.md), its host made at the first plan.
+    if !shared::installed() {
+        // `<profile>/webview/<context>`: the profile's folder two up.
+        let profile = context.data_dir.parent().and_then(std::path::Path::parent);
+        let Some(profile) = profile else {
+            return (plan.done)(velocity_browser::extensions::EngineReport {
+                unavailable: Some("no profile folder for the extensions' data".into()),
+                ..Default::default()
+            });
+        };
+        let io = crate::ext::Io {
+            asked: engine.ext_asked.clone(),
+            wake: Box::new(engine.waker()),
+        };
+        shared::install(Host::new(Box::new(io), profile.join("extension-data")));
+    }
+    let outcome = shared::with(|host| {
+        // Private windows: no extension yet (there is no setting for it).
+        let failed = host.sync(&plan.wanted, &|_| false);
+        let running: Vec<String> = host.running().map(str::to_string).collect();
+        (failed, running)
+    });
+    let Some((failed, running)) = outcome else {
+        return (plan.done)(velocity_browser::extensions::EngineReport {
+            unavailable: Some("the extensions' runtime is busy".into()),
+            ..Default::default()
+        });
+    };
+    for not in &failed {
+        tracing::warn!(extension = %not.extension, reason = %not.reason, "an extension is not run");
+    }
+    (plan.done)(velocity_browser::extensions::EngineReport {
+        present: running.into_iter().map(|id| (id, true)).collect(),
+        refused: failed
+            .into_iter()
+            .map(|not| (not.extension, not.reason))
+            .collect(),
+        ..Default::default()
+    });
 }
 
 /// An extension's manifest, as its folder has it (read as the browser
@@ -707,6 +949,9 @@ impl ServoBackend {
             downloads: RefCell::new(None),
             download_events: RefCell::new(None),
             extensions: Default::default(),
+            ext_asked: Default::default(),
+            backgrounds: RefCell::new(HashMap::new()),
+            default_route: RefCell::new(None),
             later,
             later_received,
         }))
@@ -842,6 +1087,7 @@ impl Backend for ServoBackend {
             servo.spin_event_loop();
         }
         self.0.pass_downloads();
+        self.0.pass_extension_work();
         // What other threads have for views.
         let later: Vec<_> = self.0.later_received.try_iter().collect();
         if !later.is_empty() {

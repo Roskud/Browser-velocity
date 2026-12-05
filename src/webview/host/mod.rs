@@ -1028,6 +1028,9 @@ pub trait ContentBackend {
     fn select_context_menu_item(&self, request: u64, item: Option<i32>);
     /// Gives the view to another window of the browser; whether it moved.
     fn reparent(&self, parent: &Parent<'_>) -> bool;
+    /// The browser's tab the view shows, for an engine whose extensions the
+    /// browser runs (their content scripts go by tab).
+    fn set_tab(&self, _tab: u64) {}
     /// A method of the engine's DevTools protocol, in the process.
     fn devtools_call(&self, method: &str, params: &str, done: Done<String>);
     /// A picture of what the view shows, as PNG.
@@ -1399,6 +1402,11 @@ impl ContentView {
         done: impl FnOnce(std::result::Result<Vec<StoredCookie>, String>) + 'static,
     ) {
         self.inner.read_cookies(uri, Box::new(done));
+    }
+
+    /// The browser's tab the view shows (it changes when it moves).
+    pub fn set_tab(&self, tab: u64) {
+        self.inner.set_tab(tab);
     }
 
     /// Answers a pending site permission request.

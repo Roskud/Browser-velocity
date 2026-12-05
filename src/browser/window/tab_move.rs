@@ -133,6 +133,7 @@ impl BrowserWindow {
             // Its events go to this window from now on.
             core.view_windows.insert(view.id, self.id());
             self.view_tabs.insert(view.id, id);
+            view.set_tab(id);
             self.views.insert(id, view);
         }
         // What was kept of the view goes with it.

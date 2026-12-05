@@ -9,6 +9,7 @@ mod bridge;
 mod cookies;
 mod download_links;
 mod downloads;
+mod ext;
 mod extension_scheme;
 mod filter;
 mod input;

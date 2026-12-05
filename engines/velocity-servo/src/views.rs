@@ -32,6 +32,8 @@ use velocity_browser::{
 use crate::backend::EngineState;
 use crate::bridge;
 use crate::surface::{Layer, Surface};
+use velocity_browser::extensions::runtime::messaging::{Endpoint, Place};
+use velocity_browser::extensions::runtime::shared;
 
 /// What a view is, for what it lets through.
 pub enum Kind {
@@ -64,6 +66,13 @@ pub struct ViewCore {
     history: Cell<(bool, bool)>,
     /// A view of a private window.
     pub private: Cell<bool>,
+    /// The browser's tab the view shows (a tab's view), for the extensions'
+    /// host.
+    pub ext_tab: Cell<Option<u64>>,
+    /// The extension whose background the view is.
+    pub ext_background: RefCell<Option<String>>,
+    /// The parts of extensions running in the view's document.
+    pub ext_parts: RefCell<Vec<Endpoint>>,
     /// The secret of the transports of a tab's top document (WebAuthn,
     /// links marked `download`): what comes without it is not theirs.
     pub transport_secret: String,
@@ -111,6 +120,9 @@ impl ViewCore {
             sink,
             secret,
             transport_secret: bridge::new_secret(),
+            ext_tab: Cell::new(None),
+            ext_background: RefCell::new(None),
+            ext_parts: RefCell::new(Vec::new()),
             history: Cell::new((false, false)),
             failed: Cell::new(false),
             private: Cell::new(false),
@@ -267,6 +279,87 @@ impl ViewCore {
         if let Err(err) = spawned {
             tracing::warn!(%err, "a WebAuthn ceremony could not be started");
         }
+    }
+
+    /// A page of an extension's asks for its data: the extension's part it
+    /// is - its background, or a page of its own - starts, and gets it.
+    fn ext_setup(&self, said: &crate::ext::Said) -> Option<serde_json::Value> {
+        let extension = velocity_browser::extensions::id::extension_of_url(&said.page)?.to_string();
+        // The page must be what the view shows.
+        let shown = self.webview()?.url()?;
+        if velocity_browser::extensions::id::extension_of_url(shown.as_str())
+            != Some(extension.as_str())
+        {
+            return None;
+        }
+        let place = if self.ext_background.borrow().as_deref() == Some(extension.as_str()) {
+            Place::Background
+        } else {
+            Place::Page(next_page_number())
+        };
+        let endpoint = Endpoint {
+            extension: extension.clone(),
+            place,
+        };
+        let language = shared::ui_language();
+        let data = shared::with(|host| {
+            let data = host
+                .runtime()
+                .extensions
+                .get(&extension)
+                .map(|ext| shared::part_data(ext, &language))?;
+            host.part_started(endpoint.clone());
+            Some(data)
+        })??;
+        self.ext_parts.borrow_mut().push(endpoint);
+        Some(data)
+    }
+
+    /// A part's message to its extension, as the part its channel is.
+    fn ext_message(&self, said: crate::ext::Said) {
+        let endpoint = {
+            let parts = self.ext_parts.borrow();
+            if said.part == crate::ext::PAGE_PART {
+                parts
+                    .iter()
+                    .find(|part| matches!(part.place, Place::Background | Place::Page(_)))
+                    .cloned()
+            } else {
+                parts
+                    .iter()
+                    .find(|part| {
+                        matches!(part.place, Place::ContentScript { .. })
+                            && crate::ext::content_part(&part.extension) == said.part
+                    })
+                    .cloned()
+            }
+        };
+        tracing::debug!(
+            part = %said.part,
+            kind = said.message.get("type").and_then(serde_json::Value::as_str).unwrap_or(""),
+            method = said.message.get("method").and_then(serde_json::Value::as_str).unwrap_or(""),
+            known = endpoint.is_some(),
+            "an extension's part speaks"
+        );
+        let Some(endpoint) = endpoint else {
+            return;
+        };
+        if let Some(out) = shared::with(|host| host.message(&endpoint, &said.page, &said.message)) {
+            shared::for_browser(out);
+        }
+    }
+
+    /// The view's document goes: its parts stop.
+    pub fn ext_stop_parts(&self) {
+        let parts = std::mem::take(&mut *self.ext_parts.borrow_mut());
+        if parts.is_empty() {
+            return;
+        }
+        shared::with(|host| {
+            for part in &parts {
+                host.part_stopped(part);
+            }
+        });
     }
 
     /// The filter refused `url` for the view's page.
@@ -672,6 +765,13 @@ impl WebViewDelegate for ViewCore {
         match status {
             LoadStatus::Started => {
                 self.failed.set(false);
+                // The content scripts for the new document are put in (the
+                // parts of the one before stopped as it started).
+                if let Some(tab) = self.ext_tab.get() {
+                    if let Some(out) = shared::with(|host| host.document_started(tab, 0, &url)) {
+                        shared::for_browser(out);
+                    }
+                }
                 // What the page before asked is refused with it.
                 self.permissions.deny_all();
                 // The user's click is the document's they clicked in.
@@ -802,6 +902,22 @@ impl WebViewDelegate for ViewCore {
             if load.request().is_for_main_frame {
                 self.held_blocked.borrow_mut().get_or_insert_with(Vec::new);
             }
+            // The extensions' network rules first (declarativeNetRequest).
+            let load = match self.ext_tab.get().filter(|_| shared::installed()) {
+                Some(tab) => {
+                    let page = shared.current_url.borrow().clone();
+                    let page = (!page.is_empty()).then_some(page);
+                    let Some(load) =
+                        crate::filter::by_extensions(load, tab, page.as_deref(), |info| {
+                            shared::with(|host| host.net_request(info)).flatten()
+                        })
+                    else {
+                        return;
+                    };
+                    load
+                }
+                None => load,
+            };
             let _ = crate::filter::apply(shared, load, |url| self.blocked(url));
         }
     }
@@ -886,6 +1002,29 @@ impl WebViewDelegate for ViewCore {
                     self.webauthn(request);
                 }
             }
+            EmbedderControl::SimpleDialog(SimpleDialog::Prompt(mut prompt))
+                if crate::ext::is_part_prompt(prompt.message()) =>
+            {
+                match crate::ext::read(prompt.message(), &self.transport_secret) {
+                    Some(said) if crate::ext::is_new_document(&said) => {
+                        prompt.dismiss();
+                        self.ext_stop_parts();
+                    }
+                    Some(said) if crate::ext::is_setup(&said) => match self.ext_setup(&said) {
+                        Some(data) => {
+                            prompt.set_current_value(&data.to_string());
+                            prompt.confirm();
+                        }
+                        None => prompt.dismiss(),
+                    },
+                    Some(said) => {
+                        // Answered at once: the part's answer comes later.
+                        prompt.dismiss();
+                        self.ext_message(said);
+                    }
+                    None => prompt.dismiss(),
+                }
+            }
             EmbedderControl::SimpleDialog(SimpleDialog::Prompt(prompt))
                 if crate::download_links::is_download_prompt(prompt.message()) =>
             {
@@ -920,6 +1059,13 @@ impl WebViewDelegate for ViewCore {
             }
         }
     }
+}
+
+/// The number of the next page of an extension's (`Place::Page`).
+fn next_page_number() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Find in page (Servo has none of its own): a function of the text and
@@ -1387,6 +1533,10 @@ impl ContentBackend for ServoContent {
         self.0.answer_menu(request, item);
     }
 
+    fn set_tab(&self, tab: u64) {
+        self.0.ext_tab.set(Some(tab));
+    }
+
     fn reparent(&self, _parent: &Parent<'_>) -> bool {
         // A Servo view draws into the window it was made for (its rendering
         // context cannot be changed yet).
@@ -1600,8 +1750,9 @@ fn copy_route(from: &WebView, webview: &WebView) {
 /// A view the browser lets go of: its WebView is closed (it holds the
 /// view's core as its delegate, so the two would keep each other alive),
 /// and the window is put together without it.
-fn close(core: &ViewCore) {
+pub(crate) fn close(core: &ViewCore) {
     core.permissions.deny_all();
+    core.ext_stop_parts();
     let webview = core.layer.webview.borrow_mut().take();
     if let Some(webview) = &webview {
         net::velocity_routes::clear_route(webview.id());
