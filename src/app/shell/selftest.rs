@@ -271,6 +271,9 @@ const TOO_MANY_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8">
 /// title says this - and repeats a click that still got no answer.
 const PAINTED: &str = " (painted)";
 /// How long a click may go unanswered before it is repeated.
+/// How long the file and color steps wait for their page before they close
+/// its tab and fail, short of their own timeout.
+const STEP_TAB_PATIENCE: Duration = Duration::from_secs(25);
 const CLICK_PATIENCE: Duration = Duration::from_millis(2000);
 
 fn hostile_page(internal_url: &str) -> String {
@@ -2804,8 +2807,8 @@ fn step_upload(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     let painted = !title.0 && title.1.strip_suffix(PAINTED) == Some("Velocity Upload Page");
     let asked = open_dialogs_asked();
     test.progress = Some(format!(
-        "clicks sent: {}; title: {:?}; dialogs asked: {asked:?}",
-        test.upload_clicks, title.1
+        "clicks sent: {}; loading: {}; title: {:?}; dialogs asked: {asked:?}",
+        test.upload_clicks, title.0, title.1
     ));
     let read = title
         .1
@@ -2836,6 +2839,19 @@ fn step_upload(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         }
         return Poll::Pass(format!(
             "a click on the file input asked the dialog for {pattern} (several allowed); the page read the chosen file's name and content"
+        ));
+    }
+    // Short of the step's time: its tab goes, so that the steps after
+    // it find the window as it was, and the failure says what was seen.
+    if test.step_started.elapsed() > STEP_TAB_PATIENCE {
+        answer_open_dialogs_with(None);
+        win.close_tab(core, tab_id);
+        test.upload_tab = None;
+        let tabs = win.strip.len();
+        return Poll::Fail(format!(
+            "no answer in {} s; {}; {tabs} tab(s) left",
+            STEP_TAB_PATIENCE.as_secs(),
+            test.progress.clone().unwrap_or_default()
         ));
     }
     if !painted && test.upload_clicks == 0 {
@@ -2904,8 +2920,8 @@ fn step_color(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     let painted = !title.0 && title.1.strip_suffix(PAINTED) == Some("Velocity Color Page");
     let asked = color_dialogs_asked();
     test.progress = Some(format!(
-        "clicks sent: {}; title: {:?}; dialogs asked: {asked:?}",
-        test.color_clicks, title.1
+        "clicks sent: {}; loading: {}; title: {:?}; dialogs asked: {asked:?}",
+        test.color_clicks, title.0, title.1
     ));
     if let Some(read) = title.1.strip_prefix("Velocity Color: ") {
         let read = read.trim_end_matches(PAINTED).to_string();
@@ -2923,6 +2939,19 @@ fn step_color(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         return Poll::Pass(
             "a click on the color input opened the dialog at the input's color (#336699), and the page got the color chosen (#12abef)".into(),
         );
+    }
+    // Short of the step's time: its tab goes, so that the steps after
+    // it find the window as it was, and the failure says what was seen.
+    if test.step_started.elapsed() > STEP_TAB_PATIENCE {
+        answer_color_dialogs_with(None);
+        win.close_tab(core, tab_id);
+        test.color_tab = None;
+        let tabs = win.strip.len();
+        return Poll::Fail(format!(
+            "no answer in {} s; {}; {tabs} tab(s) left",
+            STEP_TAB_PATIENCE.as_secs(),
+            test.progress.clone().unwrap_or_default()
+        ));
     }
     if !painted && test.color_clicks == 0 {
         return Poll::Pending;
