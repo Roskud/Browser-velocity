@@ -972,6 +972,11 @@ impl WebViewDelegate for ViewCore {
             }
             LoadStatus::Complete => {
                 self.ext_navigation(&Step::Completed, &url);
+                // The title once more: one told while the tab was still
+                // being set up must not leave the tab named by its address.
+                if let Some(title) = webview.page_title().filter(|t| !t.is_empty()) {
+                    self.sink.send(ViewEvent::TitleChanged(title));
+                }
                 self.sink.send(ViewEvent::LoadFinished { url: url.clone() });
                 self.sink.send(ViewEvent::NavResult {
                     url,
