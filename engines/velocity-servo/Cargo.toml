@@ -43,6 +43,8 @@ rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", 
 getrandom = "0.3"
 base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["png"] }
+# PDF documents shown in a tab, drawn in Rust (pdf.rs).
+hayro = "0.9"
 # Servo's network (patched: engines/patches/servo-net): each view's route
 # (velocity_routes) and the browser's downloads (velocity_downloads).
 net = { package = "servo-net", version = "=0.8.0" }

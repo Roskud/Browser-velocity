@@ -20,20 +20,21 @@ dependencies change.
 
 ## Rust crates
 
-788 crates. License expressions as declared by each crate:
+808 crates. License expressions as declared by each crate:
 
 - `MIT OR Apache-2.0`: 309
-- `MIT`: 124
+- `MIT`: 128
+- `Apache-2.0 OR MIT`: 98
 - `MPL-2.0`: 85
-- `Apache-2.0 OR MIT`: 84
 - `Unicode-3.0`: 50
 - `MIT/Apache-2.0`: 31
 - `BSD-3-Clause`: 23
 - `Unlicense OR MIT`: 13
-- `Apache-2.0`: 11
+- `Apache-2.0`: 12
 - `MIT OR Apache-2.0 OR Zlib`: 6
 - `BSD-2-Clause`: 4
 - `Zlib`: 4
+- `BSD-3-Clause OR Apache-2.0`: 3
 - `ISC`: 3
 - `Unlicense/MIT`: 3
 - `Zlib OR Apache-2.0 OR MIT`: 3
@@ -41,7 +42,6 @@ dependencies change.
 - `Apache-2.0 OR ISC OR MIT`: 2
 - `BSD-2-Clause OR Apache-2.0 OR MIT`: 2
 - `BSD-3-Clause AND MIT`: 2
-- `BSD-3-Clause OR Apache-2.0`: 2
 - `BSD-3-Clause OR MIT OR Apache-2.0`: 2
 - `BSD-3-Clause/MIT`: 2
 - `BSL-1.0`: 2
@@ -75,6 +75,7 @@ Servo's crates are built from modified copies in `engines/patches` where Velocit
 
 | Crate | Version | License | Source |
 | --- | --- | --- | --- |
+| ab_glyph_rasterizer | 0.1.10 | Apache-2.0 | https://github.com/alexheretic/ab-glyph |
 | accesskit | 0.24.1 | MIT OR Apache-2.0 | https://github.com/AccessKit/accesskit |
 | adler2 | 2.0.1 | 0BSD OR MIT OR Apache-2.0 | https://github.com/oyvindln/adler2 |
 | aead | 0.6.1 | MIT OR Apache-2.0 | https://github.com/RustCrypto/traits |
@@ -248,6 +249,8 @@ Servo's crates are built from modified copies in `engines/patches` where Velocit
 | fax | 0.2.7 | MIT | https://github.com/pdf-rs/fax |
 | fdeflate | 0.3.7 | MIT OR Apache-2.0 | https://github.com/image-rs/fdeflate |
 | fearless_simd | 0.4.1 | Apache-2.0 OR MIT | https://github.com/linebender/fearless_simd |
+| fearless_simd | 0.7.0 | Apache-2.0 OR MIT | https://github.com/linebender/fearless_simd |
+| fearless_simd | 1.3.0 | Apache-2.0 OR MIT | https://github.com/linebender/fearless_simd |
 | ff | 0.14.0 | MIT/Apache-2.0 | https://github.com/zkcrypto/ff |
 | fft-convolver | 0.4.0 | MIT | https://github.com/neodsp/fft-convolver |
 | filetime | 0.2.30 | MIT/Apache-2.0 | https://github.com/alexcrichton/filetime |
@@ -288,6 +291,7 @@ Servo's crates are built from modified copies in `engines/patches` where Velocit
 | glib-macros | 0.22.11 | MIT | https://github.com/gtk-rs/gtk-rs-core |
 | glib-sys | 0.22.11 | MIT | https://github.com/gtk-rs/gtk-rs-core |
 | glifo | 0.3.0 | Apache-2.0 OR MIT | https://github.com/linebender/vello |
+| glifo | 0.4.0 | Apache-2.0 OR MIT | https://github.com/linebender/vello |
 | glob | 0.3.4 | MIT OR Apache-2.0 | https://github.com/rust-lang/glob |
 | glow | 0.17.0 | MIT OR Apache-2.0 OR Zlib | https://github.com/grovesNL/glow |
 | glslopt | 0.1.14 | MIT | https://github.com/jamienicol/glslopt-rs |
@@ -323,6 +327,15 @@ Servo's crates are built from modified copies in `engines/patches` where Velocit
 | hashbrown | 0.17.2 | MIT OR Apache-2.0 | https://github.com/rust-lang/hashbrown |
 | hashlink | 0.11.1 | MIT OR Apache-2.0 | https://github.com/djc/hashlink |
 | hashlink | 0.12.2 | MIT OR Apache-2.0 | https://github.com/djc/hashlink |
+| hayro | 0.9.0 | Apache-2.0 OR MIT | https://github.com/LaurenzV/hayro |
+| hayro-ccitt | 0.5.0 | Apache-2.0 OR MIT | https://github.com/LaurenzV/hayro |
+| hayro-cmap | 0.1.1 | Apache-2.0 OR MIT | https://github.com/LaurenzV/hayro |
+| hayro-font | 0.5.0 | Apache-2.0 OR MIT | https://github.com/LaurenzV/hayro |
+| hayro-interpret | 0.9.0 | Apache-2.0 OR MIT | https://github.com/LaurenzV/hayro |
+| hayro-jbig2 | 0.4.0 | Apache-2.0 OR MIT | https://github.com/LaurenzV/hayro |
+| hayro-jpeg2000 | 0.5.0 | Apache-2.0 OR MIT | https://github.com/LaurenzV/hayro |
+| hayro-postscript | 0.2.0 | Apache-2.0 OR MIT | https://github.com/LaurenzV/hayro |
+| hayro-syntax | 0.9.0 | Apache-2.0 OR MIT | https://github.com/LaurenzV/hayro |
 | headers | 0.4.2 | MIT | https://github.com/hyperium/headers |
 | headers-core | 0.3.0 | MIT | https://github.com/hyperium/headers |
 | heck | 0.4.1 | MIT OR Apache-2.0 | https://github.com/withoutboats/heck |
@@ -499,11 +512,16 @@ Servo's crates are built from modified copies in `engines/patches` where Velocit
 | percent-encoding | 2.3.2 | MIT OR Apache-2.0 | https://github.com/servo/rust-url/ |
 | petgraph | 0.8.3 | MIT OR Apache-2.0 | https://github.com/petgraph/petgraph |
 | phc | 0.6.1 | Apache-2.0 OR MIT | https://github.com/RustCrypto/formats |
+| phf | 0.13.1 | MIT | https://github.com/rust-phf/rust-phf |
 | phf | 0.14.0 | MIT | https://github.com/rust-phf/rust-phf |
 | phf_codegen | 0.14.0 | MIT | https://github.com/rust-phf/rust-phf |
+| phf_generator | 0.13.1 | MIT | https://github.com/rust-phf/rust-phf |
 | phf_generator | 0.14.0 | MIT | https://github.com/rust-phf/rust-phf |
+| phf_macros | 0.13.1 | MIT | https://github.com/rust-phf/rust-phf |
 | phf_macros | 0.14.0 | MIT | https://github.com/rust-phf/rust-phf |
+| phf_shared | 0.13.1 | MIT | https://github.com/rust-phf/rust-phf |
 | phf_shared | 0.14.0 | MIT | https://github.com/rust-phf/rust-phf |
+| pic-scale | 0.7.14 | BSD-3-Clause OR Apache-2.0 | https://github.com/awxkee/pic-scale |
 | pico-args | 0.5.0 | MIT | https://github.com/RazrFalcon/pico-args |
 | pin-project | 1.2.0 | Apache-2.0 OR MIT | https://github.com/taiki-e/pin-project |
 | pin-project-internal | 1.2.0 | Apache-2.0 OR MIT | https://github.com/taiki-e/pin-project |
@@ -783,7 +801,9 @@ Servo's crates are built from modified copies in `engines/patches` where Velocit
 | v_frame | 0.3.9 | BSD-2-Clause | https://github.com/rust-av/v_frame |
 | vcpkg | 0.2.15 | MIT/Apache-2.0 | https://github.com/mcgoo/vcpkg-rs |
 | vello_common | 0.2.0 | Apache-2.0 OR MIT | https://github.com/linebender/vello |
+| vello_common | 0.3.0 | Apache-2.0 OR MIT | https://github.com/linebender/vello |
 | vello_cpu | 0.2.0 | Apache-2.0 OR MIT | https://github.com/linebender/vello |
+| vello_cpu | 0.3.0 | Apache-2.0 OR MIT | https://github.com/linebender/vello |
 | velocity-browser | 0.1.60 | see repository |  |
 | velocity-webauthn | 0.1.0 | MPL-2.0 |  |
 | version-compare | 0.2.1 | MIT | https://gitlab.com/timvisee/version-compare |

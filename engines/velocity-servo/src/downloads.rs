@@ -230,6 +230,16 @@ fn header(start: &DownloadStart, name: &str) -> Option<String> {
 fn begin(shared: &Arc<Shared>, start: DownloadStart) -> Option<Box<dyn DownloadSink>> {
     let webview = start.webview?;
     let target = shared.targets.lock().ok()?.get(&webview).cloned()?;
+    // A PDF the tab went to is shown in it, as WebView2 shows one
+    // (`pdf`): not saved.
+    if crate::pdf::is_shown(&start) {
+        let shared = shared.clone();
+        return Some(crate::pdf::sink(
+            webview,
+            &start,
+            Box::new(move || (shared.wake)()),
+        ));
+    }
     let key = shared.next_key.fetch_add(1, Ordering::SeqCst);
     // A link's download the server refused (an error page): failed, as in
     // Chrome, and nothing is written.

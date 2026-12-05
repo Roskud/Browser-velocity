@@ -15,6 +15,7 @@ mod filter;
 mod input;
 mod memory;
 mod neterror;
+mod pdf;
 mod permissions;
 mod print;
 mod protocols;

@@ -183,6 +183,10 @@ impl EngineState {
             // Downloads, before the first navigation can give one.
             let (events, received) = std::sync::mpsc::channel();
             let wake = self.wake.borrow().clone();
+            // PDFs' pages are drawn off this thread, and handed out here.
+            if let Some(wake) = &wake {
+                crate::pdf::set_wake(wake.clone());
+            }
             let downloads = crate::downloads::Downloads::install(events, move || {
                 if let Some(wake) = &wake {
                     wake();
@@ -755,10 +759,40 @@ impl EngineState {
         }
     }
 
+    /// Opens, in their tabs, the viewers of the PDFs they went to (`pdf`).
+    fn open_pdfs(&self) {
+        crate::pdf::answer_drawn();
+        let opened = crate::pdf::take_opened();
+        if opened.is_empty() {
+            return;
+        }
+        let views: Vec<Rc<ViewCore>> = self
+            .views
+            .borrow()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect();
+        for (id, address) in opened {
+            let webview = views.iter().find_map(|core| {
+                core.layer
+                    .webview
+                    .borrow()
+                    .as_ref()
+                    .filter(|webview| webview.id() == id)
+                    .cloned()
+            });
+            match (webview, url::Url::parse(&address)) {
+                (Some(webview), Ok(url)) => webview.load(url),
+                _ => tracing::debug!("a PDF's tab is gone"),
+            }
+        }
+    }
+
     /// Hands what the downloads told to the views they are of, and tells
     /// the downloads the tabs' settings when they changed (they change
     /// live).
     fn pass_downloads(&self) {
+        self.open_pdfs();
         let events: Vec<_> = match self.download_events.borrow().as_ref() {
             Some(received) => received.try_iter().collect(),
             None => return,

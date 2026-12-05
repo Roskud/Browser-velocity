@@ -1045,6 +1045,10 @@ impl WebViewDelegate for ViewCore {
         let Some(load) = crate::protocols::serve(load) else {
             return;
         };
+        // A PDF's viewer (`pdf`): never the network's.
+        let Some(load) = crate::pdf::serve(load) else {
+            return;
+        };
         if let Kind::Content { shared } = &self.kind {
             // Servo says a document started loading only once its own
             // requests are under way: what the filter refuses for it is
