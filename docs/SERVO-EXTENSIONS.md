@@ -358,6 +358,6 @@ content scripts), это работа в движке. Это относится
   `downloads`, `idle`, `sidePanel`, `omnibox`, `topSites`, `sessions`,
   `tabGroups`, `declarativeContent`, `fontSettings`, `storage.managed`,
   `runtime.getContexts`, `tabs.getCurrent/detectLanguage/group`,
-  `windows.onBoundsChanged`, `proxy`, `privacy`, `browsingData`, `alarms` — есть,
+  `windows.onBoundsChanged`, `proxy`, `privacy`, `browsingData`,
   `readingList`, `devtools.*`. Chromium (WebView2) даёт расширениям все
   `chrome.*`; runtime браузера — только перечисленное в этом файле.
