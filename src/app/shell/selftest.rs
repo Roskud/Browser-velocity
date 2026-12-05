@@ -6344,16 +6344,24 @@ fn extension_window_settings(win: &BrowserWindow, core: &super::Core) -> Result<
     else {
         return Err("the engine did not say how the extension's window is set up".into());
     };
+    // Servo has no form filling of its own: the browser's is offered in a
+    // tab's bar, which an extension's window has not (docs/SERVO-EXTENSIONS.md).
+    let servo = crate::webview::engine::Engine::current() == crate::webview::engine::Engine::Servo;
     let wanted = crate::webview::win::PopupSettings {
         background: crate::webview::host::EXTENSION_BACKGROUND,
         drag_regions: false,
-        general_autofill: core.settings.general_autofill,
-        password_autosave: core.settings.password_autosave,
+        general_autofill: core.settings.general_autofill && !servo,
+        password_autosave: core.settings.password_autosave && !servo,
     };
     if seen != wanted {
         return Err(format!(
             "the engine has the extension's window set up as {seen:?}, expected {wanted:?}"
         ));
+    }
+    if servo {
+        return Ok(
+            "the engine has white behind its page and no drag regions of the window for it; Servo fills no forms and saves no passwords in it (the browser's own form filling is not offered there)".into(),
+        );
     }
     Ok(format!(
         "the engine has white behind its page, no drag regions of the window for it, and form filling {} and password saving {} as chosen",
