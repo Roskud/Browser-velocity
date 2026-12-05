@@ -435,6 +435,7 @@ export default {
   "toast.blocked_scheme": "Адреса такого вида открыть нельзя",
   "toast.external_no_app": "Не найдено приложение для ссылок «{scheme}:»",
   "toast.external_failed": "Не удалось запустить «{app}»",
+  "toast.site_notification": "{site}: {title} {body}",
   "toast.tab_crashed": "Страница аварийно завершила работу. Обновите её, чтобы продолжить.",
   "toast.volume_needs_click": "Щёлкните по странице один раз — и вкладка станет громче.",
   "toast.volume_cross_origin": "Звук этой страницы идёт с другого сайта, усилить его нельзя.",

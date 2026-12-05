@@ -258,4 +258,11 @@ pub enum ViewEvent {
         file: Option<std::path::PathBuf>,
         cut_short: bool,
     },
+    /// The page shows a notification (`new Notification(...)`), its site
+    /// having been allowed to. Reported by an engine that does not show
+    /// them itself (Servo).
+    SiteNotification {
+        title: String,
+        body: String,
+    },
 }
