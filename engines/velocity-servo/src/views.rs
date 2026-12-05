@@ -89,6 +89,8 @@ pub struct ViewCore {
     held_blocked: RefCell<Option<Vec<String>>>,
     /// A frame came while the view was not shown: painted when it is.
     unpainted: Cell<bool>,
+    /// Its page is in its own (HTML) fullscreen, as Servo last said.
+    fullscreen: Cell<bool>,
     /// When the user last clicked or typed in the view's document, until
     /// a window it opens uses that up or another document is loaded.
     pub last_input: Cell<Option<std::time::Instant>>,
@@ -132,6 +134,7 @@ impl ViewCore {
             download_target: RefCell::new(None),
             held_blocked: RefCell::new(None),
             unpainted: Cell::new(false),
+            fullscreen: Cell::new(false),
             last_input: Cell::new(None),
             menus: RefCell::new(HashMap::new()),
             selects: RefCell::new(HashMap::new()),
@@ -156,6 +159,13 @@ impl ViewCore {
         let Some(webview) = self.webview() else {
             return;
         };
+        // The tab's download settings reach the downloads before its page
+        // is asked for: changed just before (the folder, say), they would
+        // otherwise be told on the next turn, after a quick server's answer
+        // had already been saved where they said before.
+        if let (Kind::Content { shared }, Some(engine)) = (&self.kind, self.engine.upgrade()) {
+            engine.download_target(self, &webview, shared);
+        }
         match Url::parse(url) {
             Ok(url) => webview.load(url),
             Err(err) => tracing::warn!(%err, "an address Servo cannot load"),
@@ -622,6 +632,94 @@ impl ViewCore {
         });
     }
 
+    /// A page's `<input type=file>` asks for files: the system's "Open"
+    /// dialog of the window, with the types the page accepts offered first.
+    /// Cancelled, or with no dialog to show, the page gets no files.
+    fn file_picker(&self, picker: servo::FilePicker) {
+        let (Kind::Content { .. }, Some(engine)) = (&self.kind, self.engine.upgrade()) else {
+            return picker.dismiss();
+        };
+        let accepted: Vec<&str> = picker
+            .filter_patterns()
+            .iter()
+            .map(|pattern| pattern.0.as_str())
+            .collect();
+        let pattern = velocity_browser::app::shell::platform::open_dialog_pattern(&accepted);
+        let multiple = picker.allow_select_multiple();
+        let wake = engine.waker();
+        let started = velocity_browser::app::shell::platform::pick_open_files(
+            self.surface.native,
+            pattern,
+            multiple,
+            move |picked| {
+                let mut picker = picker;
+                match picked {
+                    Ok(Some(paths)) => {
+                        picker.select(&paths);
+                        picker.submit();
+                    }
+                    Ok(None) => picker.dismiss(),
+                    Err(err) => {
+                        tracing::warn!(%err, "the open dialog failed; the page gets no file");
+                        picker.dismiss();
+                    }
+                }
+                wake();
+            },
+        );
+        match started {
+            Ok(()) => self.sink.send(ViewEvent::FileDialogOpening),
+            // The picker went with the closure: dropped, it told the page
+            // that nothing was chosen.
+            Err(err) => tracing::info!(%err, "no open dialog here; the page gets no file"),
+        }
+    }
+
+    /// A page's `<input type=color>`: the system's color dialog of the
+    /// window, starting at the input's color. Cancelled, or with no dialog
+    /// to show, the input keeps its color.
+    fn color_picker(&self, picker: servo::ColorPicker) {
+        let (Kind::Content { .. }, Some(engine)) = (&self.kind, self.engine.upgrade()) else {
+            return picker.submit();
+        };
+        let current = picker
+            .current_color()
+            .map(|color| (color.red, color.green, color.blue));
+        let wake = engine.waker();
+        let (deliver, page) = (engine.later.clone(), self.webview().map(|w| w.id()));
+        let started = velocity_browser::app::shell::platform::pick_color(
+            self.surface.native,
+            current,
+            move |picked| {
+                let mut picker = picker;
+                let chosen = match picked {
+                    Ok(Some((red, green, blue))) => {
+                        picker.select(Some(servo::RgbColor { red, green, blue }));
+                        Some((red, green, blue))
+                    }
+                    Ok(None) => None,
+                    Err(err) => {
+                        tracing::warn!(%err, "the color dialog failed");
+                        None
+                    }
+                };
+                picker.submit();
+                // Servo 0.8 sets the input's value without the "input" and
+                // "change" events the user's choice fires (HTML, the color
+                // well): told to the page here, once the value is there.
+                if let (Some(color), Some(page)) = (chosen, page) {
+                    let _ = deliver.send((page, color_chosen_script(color)));
+                }
+                wake();
+            },
+        );
+        if let Err(err) = started {
+            // The picker went with the closure: dropped, it answered with
+            // the color the input had.
+            tracing::info!(%err, "no color dialog here; the input keeps its color");
+        }
+    }
+
     /// The user's answer to a page's dialog.
     fn answer_dialog(&self, request: u64, ok: bool, value: Option<String>) {
         let Some(dialog) = self.dialogs.borrow_mut().remove(&request) else {
@@ -809,12 +907,14 @@ impl WebViewDelegate for ViewCore {
         match status {
             LoadStatus::Started => {
                 self.failed.set(false);
-                // The content scripts for the new document are put in (the
-                // parts of the one before stopped as it started).
+                // What was given for the page before ends. Its content
+                // scripts go in once the new document says it is there:
+                // until then a script run in the view may still reach the
+                // page before (and an extension a page it may not see).
                 if let Some(tab) = self.ext_tab.get() {
                     if let Some(out) = shared::with(|host| {
                         host.navigation(tab, &Step::Committed, &url);
-                        host.document_started(tab, 0, &url)
+                        host.navigation_started(tab, &url)
                     }) {
                         shared::for_browser(out);
                     }
@@ -895,6 +995,28 @@ impl WebViewDelegate for ViewCore {
         self.sink.send(ViewEvent::Favicon { data_url });
     }
 
+    fn notify_fullscreen_state_changed(&self, _webview: WebView, is_fullscreen: bool) {
+        // A tab's page: the browser's window follows it (toolbar hidden,
+        // the window full screen), as with WebView2.
+        if !matches!(self.kind, Kind::Content { .. }) {
+            return;
+        }
+        self.fullscreen.set(is_fullscreen);
+        self.sink.send(ViewEvent::Fullscreen { on: is_fullscreen });
+    }
+
+    fn show_notification(&self, _webview: WebView, notification: servo::Notification) {
+        // Shown by the browser, under the site's name. Servo has asked the
+        // browser for the permission before (`request_permission`).
+        if !matches!(self.kind, Kind::Content { .. }) || self.deny_notifications.get() {
+            return;
+        }
+        self.sink.send(ViewEvent::SiteNotification {
+            title: notification.title,
+            body: notification.body,
+        });
+    }
+
     fn notify_crashed(&self, _webview: WebView, reason: String, _backtrace: Option<String>) {
         tracing::error!(%reason, "a page of Servo's crashed");
         self.sink.send(ViewEvent::ProcessFailed {
@@ -941,6 +1063,10 @@ impl WebViewDelegate for ViewCore {
         // tab's requests is weighed by the browser's filter (ads,
         // trackers) before it goes on to the network.
         let Some(load) = crate::protocols::serve(load) else {
+            return;
+        };
+        // A PDF's viewer (`pdf`): never the network's.
+        let Some(load) = crate::pdf::serve(load) else {
             return;
         };
         if let Kind::Content { shared } = &self.kind {
@@ -1058,6 +1184,11 @@ impl WebViewDelegate for ViewCore {
                     Some(said) if crate::ext::is_new_document(&said) => {
                         prompt.dismiss();
                         self.ext_stop_parts();
+                        // Said from the new document itself, before its
+                        // own scripts: what is run in the view now runs there.
+                        if let Some(tab) = self.ext_tab.get() {
+                            shared::with(|host| host.scripts_for_document(tab, 0, &said.page));
+                        }
                     }
                     Some(said) if crate::ext::navigation_step(&said).is_some() => {
                         prompt.dismiss();
@@ -1100,6 +1231,21 @@ impl WebViewDelegate for ViewCore {
                 prompt.dismiss();
             }
             EmbedderControl::SelectElement(select) => self.select_element(select),
+            EmbedderControl::FilePicker(picker) => self.file_picker(picker),
+            EmbedderControl::ColorPicker(picker) => self.color_picker(picker),
+            // A text field got the focus: the input method's windows go
+            // there, in the browser's documents as in pages.
+            EmbedderControl::InputMethod(control) => {
+                let view = self.layer.physical_rect(self.surface.scale.get());
+                let field = control.position();
+                velocity_browser::app::shell::platform::place_input_method(
+                    self.surface.native,
+                    view.origin.x + field.min.x,
+                    view.origin.y + field.min.y,
+                    field.width(),
+                    field.height(),
+                );
+            }
             EmbedderControl::SimpleDialog(dialog) => self.page_dialog(dialog),
             EmbedderControl::ContextMenu(menu) => {
                 if let Some(webview) = self.webview() {
@@ -1114,6 +1260,24 @@ impl WebViewDelegate for ViewCore {
             }
         }
     }
+}
+
+/// Fires "input" and "change" at the color input the user just chose
+/// `color` for (the focused one), as soon as its value is that color; gives
+/// up after half a second, or when another element has the focus.
+fn color_chosen_script((red, green, blue): (u8, u8, u8)) -> String {
+    format!(
+        r##"(function () {{
+  var color = "#{red:02x}{green:02x}{blue:02x}", tries = 0;
+  (function fire() {{
+    var input = document.activeElement;
+    if (!input || input.localName !== "input" || input.type !== "color") return;
+    if (input.value !== color) {{ if (++tries < 25) setTimeout(fire, 20); return; }}
+    input.dispatchEvent(new Event("input", {{ bubbles: true }}));
+    input.dispatchEvent(new Event("change", {{ bubbles: true }}));
+  }})();
+}})()"##
+    )
 }
 
 /// The number of the next page of an extension's (`Place::Page`).
@@ -1390,8 +1554,100 @@ impl ContentBackend for ServoContent {
         }
     }
 
+    /// Servo cannot print: the browser takes the page as it shows and
+    /// prints that (`print.rs`). On Windows to the printer the user picks
+    /// in the system's dialog - shown from another thread, over the
+    /// window, as the system's other windows are; elsewhere into a PDF in
+    /// the tab's download folder.
     fn print(&self) {
-        tracing::info!("printing is not done on Servo yet");
+        let (Some(engine), Some(webview)) = (self.0.engine.upgrade(), self.0.webview()) else {
+            return;
+        };
+        let id = webview.id();
+        #[cfg(windows)]
+        {
+            let owner = self.0.surface.native;
+            let to_print = engine.to_print.clone();
+            let events = engine.later_events.clone();
+            let wake = engine.waker();
+            let spawned = std::thread::Builder::new()
+                .name("velocity-print-dialog".into())
+                .spawn(
+                    move || match velocity_browser::print::system::choose(owner) {
+                        Ok(Some(printer)) => {
+                            let _ = to_print.send((id, crate::print::Output::Printer(printer)));
+                            wake();
+                        }
+                        Ok(None) => {}
+                        Err(error) => crate::print::tell(events, wake, id, None)(Err(error), false),
+                    },
+                );
+            if let Err(err) = spawned {
+                self.0.sink.send(ViewEvent::Printed {
+                    pages: Err(err.to_string()),
+                    file: None,
+                    cut_short: false,
+                });
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let dir = match &self.0.kind {
+                Kind::Content { shared } => shared.download_dir.borrow().clone(),
+                _ => return,
+            };
+            let title = webview.page_title().unwrap_or_default();
+            let path = crate::print::pdf_path(&dir, &title);
+            let ended = crate::print::tell(
+                engine.later_events.clone(),
+                engine.waker(),
+                id,
+                Some(path.clone()),
+            );
+            crate::print::start(
+                webview,
+                crate::print::Output::Pdf(path),
+                ended,
+                engine.deferrer(),
+            );
+        }
+    }
+
+    fn print_to_pdf(&self, path: PathBuf, done: Done<usize>) {
+        let Some(webview) = self.0.webview() else {
+            return done(Err("the view is gone".into()));
+        };
+        let Some(engine) = self.0.engine.upgrade() else {
+            return done(Err("the engine is gone".into()));
+        };
+        // The file is made on another thread; `done` is the browser's and is
+        // called on this one, at the turn after.
+        let (sender, received) = std::sync::mpsc::channel();
+        let wake = engine.waker();
+        let ended: crate::print::Ended = Box::new(move |pages, _cut_short| {
+            let _ = sender.send(pages);
+            wake();
+        });
+        let mut done = Some(done);
+        engine.waiting.borrow_mut().push(Box::new(move || {
+            let answer = match received.try_recv() {
+                Ok(pages) => pages,
+                Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Err("printing stopped before the file was made".into())
+                }
+            };
+            if let Some(done) = done.take() {
+                done(answer);
+            }
+            true
+        }));
+        crate::print::start(
+            webview,
+            crate::print::Output::Pdf(path),
+            ended,
+            engine.deferrer(),
+        );
     }
 
     fn open_devtools(&self) {
@@ -1408,6 +1664,14 @@ impl ContentBackend for ServoContent {
 
     fn set_muted(&self, _muted: bool) -> bool {
         false
+    }
+
+    fn leave_fullscreen(&self) {
+        if self.0.fullscreen.get() {
+            if let Some(webview) = self.0.webview() {
+                webview.exit_fullscreen();
+            }
+        }
     }
 
     fn suspend(&self, _answered: Box<dyn FnOnce(bool)>) -> bool {
@@ -1613,17 +1877,20 @@ impl ContentBackend for ServoContent {
     }
 
     fn control_download(&self, key: u64, action: DownloadAction) -> bool {
-        // Servo's downloads can be cancelled; not paused yet.
-        if action != DownloadAction::Cancel {
-            return false;
-        }
         let Some(engine) = self.0.engine.upgrade() else {
             return false;
         };
         let downloads = engine.downloads.borrow();
-        downloads
-            .as_ref()
-            .is_some_and(|downloads| downloads.cancel(key))
+        let Some(downloads) = downloads.as_ref() else {
+            return false;
+        };
+        match action {
+            DownloadAction::Cancel => downloads.cancel(key),
+            DownloadAction::Pause => downloads.set_paused(key, true),
+            DownloadAction::Resume => downloads.set_paused(key, false),
+            // There is no engine's own downloads window on Servo.
+            DownloadAction::Review => false,
+        }
     }
 
     fn answer_dialog(&self, request: u64, ok: bool, value: Option<String>) {
@@ -1798,7 +2065,8 @@ fn copy_route(from: &WebView, webview: &WebView) {
             net::velocity_routes::set_route(webview.id(), Some(proxy));
         }
         Way::Route(Route::Direct) => net::velocity_routes::set_route(webview.id(), None),
-        Way::Default | Way::Refused => {}
+        Way::Refused => net::velocity_routes::refuse_route(webview.id()),
+        Way::Default => {}
     }
 }
 
@@ -1812,9 +2080,13 @@ pub(crate) fn close(core: &ViewCore) {
     if let Some(webview) = &webview {
         net::velocity_routes::clear_route(webview.id());
     }
+    let closed = webview.is_some();
     drop(webview);
     core.layer.visible.set(false);
     core.surface.compose();
+    if closed {
+        crate::memory::view_closed();
+    }
 }
 
 impl Drop for ServoUi {

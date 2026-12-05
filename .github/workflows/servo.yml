@@ -123,7 +123,10 @@ jobs:
             libgl1-mesa-dev libegl1-mesa-dev libdbus-1-dev libudev-dev \
             libssl-dev pkg-config cmake python3 \
             libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev libclang-dev \
-            xvfb xauth openbox dbus-x11 at-spi2-core
+            xvfb xauth openbox dbus-x11 at-spi2-core \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            libgstreamer-plugins-bad1.0-dev gstreamer1.0-plugins-base \
+            gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav
           # The bindings of ANGLE (mozangle) are made with libclang, and its
           # headers must be of the same LLVM: the runner has a newer LLVM
           # beside the one apt's clang is, and bindgen took the newer one's
@@ -144,6 +147,11 @@ jobs:
           echo "clang used: $(clang --version | head -n 1)"
           test "$(major)" -ge 22
           echo "LIBCLANG_PATH=C:\Program Files\LLVM\bin" >> "$GITHUB_ENV"
+      - name: GStreamer (Windows)
+        # Servo's video and sound (media-gstreamer).
+        if: runner.os == 'Windows'
+        shell: bash
+        run: scripts/gstreamer-windows.sh install
       - name: Build
         working-directory: engines/velocity-servo
         shell: bash
@@ -164,10 +172,24 @@ jobs:
             test -n "$found" || { echo "$dll was not built"; exit 1; }
             cp "$found" target/release/
           done
+      - name: GStreamer next to the program (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: scripts/gstreamer-windows.sh bundle engines/velocity-servo/target/release
       # The browser's own end-to-end checks, on Servo. Many of them need
       # what the Servo build does not have yet (docs/SERVO.md, stage 8): the
       # report is printed as it is, and this step fails only when the
       # browser did not run through to a report.
+      - name: Crash dumps of the browser (Windows)
+        # Windows Error Reporting keeps a small dump of a crash of the
+        # browser; the step after the self-test reads its stack.
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $key = 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\velocity-servo.exe'
+          New-Item -Path $key -Force | Out-Null
+          New-ItemProperty -Path $key -Name DumpFolder -PropertyType ExpandString -Value "$env:RUNNER_TEMP\dumps" -Force | Out-Null
+          New-ItemProperty -Path $key -Name DumpType -PropertyType DWord -Value 1 -Force | Out-Null
       - name: Self-test
         working-directory: engines/velocity-servo
         shell: bash
@@ -189,25 +211,70 @@ jobs:
           else
             data="$RUNNER_TEMP/velocity-servo-data"
             report="$RUNNER_TEMP/velocity-servo-selftest.json"
-            timeout 300 "$exe" --user-data-dir "$data" --self-test "$report" --log-level debug
+            # The whole exit code: git's bash shows a process ended by an
+            # exception (an NTSTATUS such as 0xC0000005) as 127.
+            EXE="$(cygpath -w "$exe")" DATA="$(cygpath -w "$data")" REPORT="$(cygpath -w "$report")" \
+              pwsh -NoProfile -Command '
+                $p = Start-Process -FilePath $env:EXE -PassThru -ArgumentList @(
+                  "--user-data-dir", "`"$env:DATA`"", "--self-test", "`"$env:REPORT`"", "--log-level", "debug")
+                $null = $p.Handle
+                if (-not $p.WaitForExit(300000)) { $p.Kill(); "timed out"; exit 124 }
+                "process exit code: 0x{0:X8} ({0})" -f $p.ExitCode
+                if ($p.ExitCode -eq 0 -or $p.ExitCode -eq 1) { exit $p.ExitCode } else { exit 3 }'
           fi
           code=$?
           set -e
           echo "== exit code $code =="
+          verdict=1
           if [ -f "$report" ]; then
+            set +e
             python3 - "$report" <<'PY'
           import json, sys
           report = json.load(open(sys.argv[1], encoding="utf-8"))
           if "steps" not in report:
               # Written by the watchdog when a step hung: as it is.
               print(json.dumps(report, ensure_ascii=False, indent=1)[:6000])
-              sys.exit(0)
+              sys.exit(1)
           print(f"passed {report['passed']}, failed {report['failed']}, skipped {report['skipped']}")
           for step in report["steps"]:
-              detail = str(step.get("detail", ""))[:300]
+              detail = str(step.get("detail", ""))[:1200]
               print(f"{step['status']:>4} {step['name']}: {detail}")
+          # Measured in this run, on this runner: start-up marks (ms from the
+          # process start) and the process at the end of the run.
+          print("== start-up (ms) ==")
+          for mark in report.get("startup", []):
+              print(f"{mark['at_ms']:>9.1f} {mark['name']}")
+          print("== process at the end ==")
+          print(json.dumps(report.get("process"), ensure_ascii=False))
+          sys.exit(0 if report["failed"] == 0 else 1)
           PY
+            verdict=$?
+            set -e
           fi
           echo "== browser log (tail) =="
           tail -n 200 "$data/logs/velocity.log" || true
           test -f "$report"
+          # A failed step, or a browser that did not end cleanly (a crash on
+          # the way out included), fails the job.
+          test "$verdict" -eq 0
+          test "$code" -eq 0
+      - name: Crashes of the run (Windows)
+        # Git's bash reports a process ended by an exception as 127: the
+        # system's log has the exception's code and the module it was in.
+        if: always() && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $events = Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'Application Error'; StartTime = (Get-Date).AddHours(-3) } -ErrorAction SilentlyContinue |
+            Where-Object { $_.Message -match 'velocity' }
+          if (-not $events) { "no crash of the browser recorded in the event log" }
+          $events | ForEach-Object { "---- $($_.TimeCreated)"; $_.Message }
+          $dumps = Get-ChildItem "$env:RUNNER_TEMP\dumps" -Filter *.dmp -ErrorAction SilentlyContinue
+          if (-not $dumps) { "no crash dump"; exit 0 }
+          $cdb = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe' -ErrorAction SilentlyContinue
+          foreach ($dump in $dumps) {
+            "---- $($dump.Name), $($dump.Length) bytes"
+            # The stack of the thread that crashed, and the other threads'
+            # tops: the program has no symbols, the system's DLLs do.
+            if ($cdb) { & $cdb.FullName -z $dump.FullName -c '.ecxr; kn 60; ~* kn 6; q' | Select-String -NotMatch '^(Symbol search path|Executable search path|\*\*\*|Loading|\s*$)' | Select-Object -Last 400 }
+            else { "no cdb.exe on the runner to read it" }
+          }

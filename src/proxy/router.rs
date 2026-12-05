@@ -45,6 +45,9 @@ pub enum Scope {
 pub enum Via {
     Direct,
     Proxy(i64),
+    /// Where the system's proxy settings or a PAC script say
+    /// ([`super::system`]).
+    System,
 }
 
 /// Why a connection takes its route.
@@ -66,6 +69,9 @@ pub enum Why {
     DirectFallback,
     /// The tab's own proxy.
     Pinned,
+    /// The mode is the system's proxy or a PAC script: the gateway asks
+    /// them ([`super::system`]); the connection is not direct by itself.
+    System,
 }
 
 /// Why a connection is refused.
@@ -116,6 +122,7 @@ pub enum Decision {
 impl Decision {
     pub fn via(&self) -> Option<Via> {
         match self {
+            Decision::Direct { why: Why::System } => Some(Via::System),
             Decision::Direct { .. } => Some(Via::Direct),
             Decision::Proxy { upstream, .. } => Some(Via::Proxy(upstream.id)),
             Decision::Block { .. } => None,
@@ -196,6 +203,8 @@ pub struct Config {
     pub latency: HashMap<i64, u32>,
     pub rotation: RotationSettings,
     pub failover: FailoverSettings,
+    /// The PAC script of [`ProxyMode::Pac`].
+    pub pac_url: String,
 }
 
 impl Config {
@@ -679,10 +688,13 @@ impl Router {
             return Decision::Direct { why: Why::Local };
         }
         let (chosen, why) = match config.mode {
-            ProxyMode::Direct | ProxyMode::System | ProxyMode::Pac => {
+            ProxyMode::Direct => {
                 return Decision::Direct {
                     why: Why::DirectMode,
                 }
+            }
+            ProxyMode::System | ProxyMode::Pac => {
+                return Decision::Direct { why: Why::System };
             }
             ProxyMode::Fixed => (
                 dynamic.current,
@@ -708,6 +720,18 @@ impl Router {
             None => Decision::Direct {
                 why: Why::DirectFallback,
             },
+        }
+    }
+
+    /// Where the ways of [`Why::System`] come from under the current mode.
+    pub fn system_source(&self) -> Option<super::system::SystemSource> {
+        let compiled = self.compiled();
+        match compiled.config.mode {
+            ProxyMode::System => Some(super::system::SystemSource::System),
+            ProxyMode::Pac if !compiled.config.pac_url.is_empty() => Some(
+                super::system::SystemSource::Pac(compiled.config.pac_url.clone()),
+            ),
+            _ => None,
         }
     }
 
@@ -1989,6 +2013,32 @@ mod tests {
         let mut cfg = config(ProxyMode::Rotation, ids);
         cfg.selected = None;
         cfg
+    }
+
+    #[test]
+    fn the_system_s_proxy_and_pac_scripts_are_the_gateway_s_to_ask() {
+        let router = Router::new();
+        router.configure(config(ProxyMode::System, &[1]));
+        assert_eq!(via(&router, "example.com"), Some(Via::System));
+        assert_eq!(
+            router.system_source(),
+            Some(crate::proxy::system::SystemSource::System)
+        );
+        let mut pac = config(ProxyMode::Pac, &[1]);
+        pac.pac_url = "http://wpad.example/proxy.pac".into();
+        router.configure(pac);
+        assert_eq!(via(&router, "example.com"), Some(Via::System));
+        assert_eq!(
+            router.system_source(),
+            Some(crate::proxy::system::SystemSource::Pac(
+                "http://wpad.example/proxy.pac".into()
+            ))
+        );
+        // A PAC mode without a script names nothing to ask.
+        router.configure(config(ProxyMode::Pac, &[1]));
+        assert_eq!(router.system_source(), None);
+        router.configure(config(ProxyMode::Fixed, &[1]));
+        assert_eq!(router.system_source(), None);
     }
 
     #[test]

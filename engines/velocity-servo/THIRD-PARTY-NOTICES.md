@@ -15,24 +15,26 @@ dependencies change.
 | Servo (crate `servo` 0.8.0 and its crates) | Web engine of the build on Servo, compiled in. | Mozilla Public License 2.0 (MPL-2.0); the crates are listed below. |
 | SpiderMonkey (crate `mozjs`, part of Servo) | JavaScript engine, compiled in. | Mozilla Public License 2.0 (MPL-2.0) |
 | ANGLE (crate `mozangle`) | OpenGL ES on Direct3D on Windows: `libEGL.dll` and `libGLESv2.dll` next to the program. | BSD-3-Clause (Copyright The ANGLE Project Authors) |
+| GStreamer, its plugins and the libraries they use (FFmpeg's `libav*` through gst-libav, GLib, libvpx, Opus, Vorbis, Theora, Ogg, libnice and others) | Video and sound of the build on Servo on Windows: unmodified DLLs next to the program, only those the program and the plugins Servo loads need (`scripts/gstreamer-windows.sh`). Source: https://gstreamer.freedesktop.org/src/ | GStreamer and FFmpeg: GNU Lesser General Public License 2.1 or later (LGPL-2.1-or-later); the other libraries under their own licenses (BSD-style, LGPL), as listed in GStreamer's Windows packages. |
 | Servo's resources (`engines/velocity-servo/resources/servo`) | Pages and lists Servo reads (public suffix list, HSTS preload list, its internal pages), unchanged. | Mozilla Public License 2.0 (MPL-2.0); the public suffix list: MPL-2.0 |
 
 ## Rust crates
 
-757 crates. License expressions as declared by each crate:
+808 crates. License expressions as declared by each crate:
 
-- `MIT OR Apache-2.0`: 297
-- `MIT`: 109
-- `Apache-2.0 OR MIT`: 84
-- `MPL-2.0`: 83
+- `MIT OR Apache-2.0`: 309
+- `MIT`: 128
+- `Apache-2.0 OR MIT`: 98
+- `MPL-2.0`: 85
 - `Unicode-3.0`: 50
-- `MIT/Apache-2.0`: 30
+- `MIT/Apache-2.0`: 31
 - `BSD-3-Clause`: 23
 - `Unlicense OR MIT`: 13
-- `Apache-2.0`: 11
+- `Apache-2.0`: 12
 - `MIT OR Apache-2.0 OR Zlib`: 6
 - `BSD-2-Clause`: 4
 - `Zlib`: 4
+- `BSD-3-Clause OR Apache-2.0`: 3
 - `ISC`: 3
 - `Unlicense/MIT`: 3
 - `Zlib OR Apache-2.0 OR MIT`: 3
@@ -40,7 +42,6 @@ dependencies change.
 - `Apache-2.0 OR ISC OR MIT`: 2
 - `BSD-2-Clause OR Apache-2.0 OR MIT`: 2
 - `BSD-3-Clause AND MIT`: 2
-- `BSD-3-Clause OR Apache-2.0`: 2
 - `BSD-3-Clause OR MIT OR Apache-2.0`: 2
 - `BSD-3-Clause/MIT`: 2
 - `BSL-1.0`: 2
@@ -51,6 +52,7 @@ dependencies change.
 - `Apache-2.0 AND ISC`: 1
 - `Apache-2.0 AND MIT`: 1
 - `Apache-2.0 OR BSL-1.0`: 1
+- `Apache-2.0 WITH LLVM-exception`: 1
 - `Apache-2.0/MIT`: 1
 - `BSD-3-Clause AND BSD-2-Clause`: 1
 - `CC0-1.0 OR Apache-2.0`: 1
@@ -73,6 +75,7 @@ Servo's crates are built from modified copies in `engines/patches` where Velocit
 
 | Crate | Version | License | Source |
 | --- | --- | --- | --- |
+| ab_glyph_rasterizer | 0.1.10 | Apache-2.0 | https://github.com/alexheretic/ab-glyph |
 | accesskit | 0.24.1 | MIT OR Apache-2.0 | https://github.com/AccessKit/accesskit |
 | adler2 | 2.0.1 | 0BSD OR MIT OR Apache-2.0 | https://github.com/oyvindln/adler2 |
 | aead | 0.6.1 | MIT OR Apache-2.0 | https://github.com/RustCrypto/traits |
@@ -146,6 +149,7 @@ Servo's crates are built from modified copies in `engines/patches` where Velocit
 | cbindgen | 0.29.4 | MPL-2.0 | https://github.com/mozilla/cbindgen |
 | cc | 1.13.0 | MIT OR Apache-2.0 | https://github.com/rust-lang/cc-rs |
 | cexpr | 0.6.0 | Apache-2.0/MIT | https://github.com/jethrogb/rust-cexpr |
+| cfg-expr | 0.20.11 | MIT OR Apache-2.0 | https://github.com/EmbarkStudios/cfg-expr |
 | cfg-if | 1.0.5 | MIT OR Apache-2.0 | https://github.com/rust-lang/cfg-if |
 | cfg_aliases | 0.2.2 | MIT | https://github.com/katharostech/cfg_aliases |
 | chacha20 | 0.10.2 | MIT OR Apache-2.0 | https://github.com/RustCrypto/stream-ciphers |
@@ -245,6 +249,8 @@ Servo's crates are built from modified copies in `engines/patches` where Velocit
 | fax | 0.2.7 | MIT | https://github.com/pdf-rs/fax |
 | fdeflate | 0.3.7 | MIT OR Apache-2.0 | https://github.com/image-rs/fdeflate |
 | fearless_simd | 0.4.1 | Apache-2.0 OR MIT | https://github.com/linebender/fearless_simd |
+| fearless_simd | 0.7.0 | Apache-2.0 OR MIT | https://github.com/linebender/fearless_simd |
+| fearless_simd | 1.3.0 | Apache-2.0 OR MIT | https://github.com/linebender/fearless_simd |
 | ff | 0.14.0 | MIT/Apache-2.0 | https://github.com/zkcrypto/ff |
 | fft-convolver | 0.4.0 | MIT | https://github.com/neodsp/fft-convolver |
 | filetime | 0.2.30 | MIT/Apache-2.0 | https://github.com/alexcrichton/filetime |
@@ -278,13 +284,35 @@ Servo's crates are built from modified copies in `engines/patches` where Velocit
 | getrandom | 0.4.3 | MIT OR Apache-2.0 | https://github.com/rust-random/getrandom |
 | ghash | 0.6.0 | Apache-2.0 OR MIT | https://github.com/RustCrypto/universal-hashes |
 | gif | 0.14.2 | MIT OR Apache-2.0 | https://github.com/image-rs/image-gif |
+| gio-sys | 0.22.11 | MIT | https://github.com/gtk-rs/gtk-rs-core |
 | gl_generator | 0.14.0 | Apache-2.0 | https://github.com/brendanzab/gl-rs/ |
 | gleam | 0.15.1 | MIT OR Apache-2.0 | https://github.com/servo/gleam |
+| glib | 0.22.11 | MIT | https://github.com/gtk-rs/gtk-rs-core |
+| glib-macros | 0.22.11 | MIT | https://github.com/gtk-rs/gtk-rs-core |
+| glib-sys | 0.22.11 | MIT | https://github.com/gtk-rs/gtk-rs-core |
 | glifo | 0.3.0 | Apache-2.0 OR MIT | https://github.com/linebender/vello |
+| glifo | 0.4.0 | Apache-2.0 OR MIT | https://github.com/linebender/vello |
 | glob | 0.3.4 | MIT OR Apache-2.0 | https://github.com/rust-lang/glob |
 | glow | 0.17.0 | MIT OR Apache-2.0 OR Zlib | https://github.com/grovesNL/glow |
 | glslopt | 0.1.14 | MIT | https://github.com/jamienicol/glslopt-rs |
+| gobject-sys | 0.22.9 | MIT | https://github.com/gtk-rs/gtk-rs-core |
 | group | 0.14.0 | MIT/Apache-2.0 | https://github.com/zkcrypto/group |
+| gstreamer | 0.25.4 | MIT OR Apache-2.0 | https://gitlab.freedesktop.org/gstreamer/gstreamer-rs |
+| gstreamer-app | 0.25.2 | MIT OR Apache-2.0 | https://gitlab.freedesktop.org/gstreamer/gstreamer-rs |
+| gstreamer-app-sys | 0.25.4 | MIT | https://gitlab.freedesktop.org/gstreamer/gstreamer-rs |
+| gstreamer-audio | 0.25.4 | MIT OR Apache-2.0 | https://gitlab.freedesktop.org/gstreamer/gstreamer-rs |
+| gstreamer-audio-sys | 0.25.4 | MIT | https://gitlab.freedesktop.org/gstreamer/gstreamer-rs |
+| gstreamer-base | 0.25.4 | MIT OR Apache-2.0 | https://gitlab.freedesktop.org/gstreamer/gstreamer-rs |
+| gstreamer-base-sys | 0.25.4 | MIT | https://gitlab.freedesktop.org/gstreamer/gstreamer-rs |
+| gstreamer-play | 0.25.0 | MIT OR Apache-2.0 | https://gitlab.freedesktop.org/gstreamer/gstreamer-rs |
+| gstreamer-play-sys | 0.25.4 | MIT | https://gitlab.freedesktop.org/gstreamer/gstreamer-rs |
+| gstreamer-sdp | 0.25.3 | MIT OR Apache-2.0 | https://gitlab.freedesktop.org/gstreamer/gstreamer-rs |
+| gstreamer-sdp-sys | 0.25.4 | MIT | https://gitlab.freedesktop.org/gstreamer/gstreamer-rs |
+| gstreamer-sys | 0.25.4 | MIT | https://gitlab.freedesktop.org/gstreamer/gstreamer-rs |
+| gstreamer-video | 0.25.4 | MIT OR Apache-2.0 | https://gitlab.freedesktop.org/gstreamer/gstreamer-rs |
+| gstreamer-video-sys | 0.25.4 | MIT | https://gitlab.freedesktop.org/gstreamer/gstreamer-rs |
+| gstreamer-webrtc | 0.25.4 | MIT OR Apache-2.0 | https://gitlab.freedesktop.org/gstreamer/gstreamer-rs |
+| gstreamer-webrtc-sys | 0.25.4 | MIT | https://gitlab.freedesktop.org/gstreamer/gstreamer-rs |
 | guillotiere | 0.7.0 | MIT/Apache-2.0 | https://github.com/nical/guillotiere |
 | h2 | 0.4.21 | MIT | https://github.com/hyperium/h2 |
 | h3 | 0.0.8 | MIT | https://github.com/hyperium/h3 |
@@ -299,6 +327,15 @@ Servo's crates are built from modified copies in `engines/patches` where Velocit
 | hashbrown | 0.17.2 | MIT OR Apache-2.0 | https://github.com/rust-lang/hashbrown |
 | hashlink | 0.11.1 | MIT OR Apache-2.0 | https://github.com/djc/hashlink |
 | hashlink | 0.12.2 | MIT OR Apache-2.0 | https://github.com/djc/hashlink |
+| hayro | 0.9.0 | Apache-2.0 OR MIT | https://github.com/LaurenzV/hayro |
+| hayro-ccitt | 0.5.0 | Apache-2.0 OR MIT | https://github.com/LaurenzV/hayro |
+| hayro-cmap | 0.1.1 | Apache-2.0 OR MIT | https://github.com/LaurenzV/hayro |
+| hayro-font | 0.5.0 | Apache-2.0 OR MIT | https://github.com/LaurenzV/hayro |
+| hayro-interpret | 0.9.0 | Apache-2.0 OR MIT | https://github.com/LaurenzV/hayro |
+| hayro-jbig2 | 0.4.0 | Apache-2.0 OR MIT | https://github.com/LaurenzV/hayro |
+| hayro-jpeg2000 | 0.5.0 | Apache-2.0 OR MIT | https://github.com/LaurenzV/hayro |
+| hayro-postscript | 0.2.0 | Apache-2.0 OR MIT | https://github.com/LaurenzV/hayro |
+| hayro-syntax | 0.9.0 | Apache-2.0 OR MIT | https://github.com/LaurenzV/hayro |
 | headers | 0.4.2 | MIT | https://github.com/hyperium/headers |
 | headers-core | 0.3.0 | MIT | https://github.com/hyperium/headers |
 | heck | 0.4.1 | MIT OR Apache-2.0 | https://github.com/withoutboats/heck |
@@ -382,6 +419,7 @@ Servo's crates are built from modified copies in `engines/patches` where Velocit
 | kem | 0.3.0 | Apache-2.0 OR MIT | https://github.com/RustCrypto/traits |
 | keyboard-types | 0.8.3 | MIT OR Apache-2.0 | https://github.com/rust-windowing/keyboard-types |
 | khronos_api | 3.1.0 | Apache-2.0 | https://github.com/brendanzab/gl-rs/ |
+| kstring | 2.0.5 | MIT OR Apache-2.0 | https://github.com/cobalt-org/kstring |
 | kurbo | 0.13.1 | Apache-2.0 OR MIT | https://github.com/linebender/kurbo |
 | lazy_static | 1.5.1 | MIT OR Apache-2.0 | https://github.com/rust-lang-nursery/lazy-static.rs |
 | lebe | 0.5.3 | BSD-3-Clause | https://github.com/johannesvollmer/lebe |
@@ -426,6 +464,7 @@ Servo's crates are built from modified copies in `engines/patches` where Velocit
 | mozjs_unicode_bidi_ffi | 153.6.0 | MPL-2.0 | https://github.com/servo/mozjs |
 | mozjs_utf16_iter | 153.6.0 | Apache-2.0 OR MIT | https://github.com/servo/mozjs |
 | mozjs_utf8_iter | 153.6.0 | Apache-2.0 OR MIT | https://github.com/servo/mozjs |
+| muldiv | 1.0.1 | MIT | https://github.com/sdroege/rust-muldiv |
 | multiversion | 0.8.1 | MIT OR Apache-2.0 | https://github.com/calebzulawski/multiversion |
 | multiversion | 0.9.2 | MIT OR Apache-2.0 | https://github.com/calebzulawski/multiversion |
 | multiversion-macros | 0.8.1 | MIT OR Apache-2.0 | https://github.com/calebzulawski/multiversion |
@@ -454,6 +493,7 @@ Servo's crates are built from modified copies in `engines/patches` where Velocit
 | ohos-deviceinfo-sys | 0.1.8 | Apache-2.0 | https://github.com/openharmony-rs/ohos-sys |
 | once_cell | 1.21.4 | MIT OR Apache-2.0 | https://github.com/matklad/once_cell |
 | once_cell_polyfill | 1.70.2 | MIT OR Apache-2.0 | https://github.com/polyfill-rs/once_cell_polyfill |
+| option-operations | 0.6.1 | MIT/Apache-2.0 | https://github.com/fengalin/option-operations |
 | ordered-channel | 1.2.0 | MIT OR Apache-2.0 | https://gitlab.com/kornelski/ordered-channel |
 | p256 | 0.14.0 | Apache-2.0 OR MIT | https://github.com/RustCrypto/elliptic-curves |
 | p384 | 0.14.0 | Apache-2.0 OR MIT | https://github.com/RustCrypto/elliptic-curves |
@@ -463,6 +503,7 @@ Servo's crates are built from modified copies in `engines/patches` where Velocit
 | password-hash | 0.6.1 | MIT OR Apache-2.0 | https://github.com/RustCrypto/traits |
 | paste | 1.0.15 | MIT OR Apache-2.0 | https://github.com/dtolnay/paste |
 | pastey | 0.1.1 | MIT OR Apache-2.0 | https://github.com/as1100k/pastey |
+| pastey | 0.2.3 | MIT OR Apache-2.0 | https://github.com/as1100k/pastey |
 | pbkdf2 | 0.13.0 | MIT OR Apache-2.0 | https://github.com/RustCrypto/password-hashes |
 | peek-poke | 0.3.0 | MIT/Apache-2.0 | https://github.com/servo/webrender |
 | peek-poke-derive | 0.3.0 | MIT OR Apache-2.0 | https://github.com/servo/webrender |
@@ -471,11 +512,16 @@ Servo's crates are built from modified copies in `engines/patches` where Velocit
 | percent-encoding | 2.3.2 | MIT OR Apache-2.0 | https://github.com/servo/rust-url/ |
 | petgraph | 0.8.3 | MIT OR Apache-2.0 | https://github.com/petgraph/petgraph |
 | phc | 0.6.1 | Apache-2.0 OR MIT | https://github.com/RustCrypto/formats |
+| phf | 0.13.1 | MIT | https://github.com/rust-phf/rust-phf |
 | phf | 0.14.0 | MIT | https://github.com/rust-phf/rust-phf |
 | phf_codegen | 0.14.0 | MIT | https://github.com/rust-phf/rust-phf |
+| phf_generator | 0.13.1 | MIT | https://github.com/rust-phf/rust-phf |
 | phf_generator | 0.14.0 | MIT | https://github.com/rust-phf/rust-phf |
+| phf_macros | 0.13.1 | MIT | https://github.com/rust-phf/rust-phf |
 | phf_macros | 0.14.0 | MIT | https://github.com/rust-phf/rust-phf |
+| phf_shared | 0.13.1 | MIT | https://github.com/rust-phf/rust-phf |
 | phf_shared | 0.14.0 | MIT | https://github.com/rust-phf/rust-phf |
+| pic-scale | 0.7.14 | BSD-3-Clause OR Apache-2.0 | https://github.com/awxkee/pic-scale |
 | pico-args | 0.5.0 | MIT | https://github.com/RazrFalcon/pico-args |
 | pin-project | 1.2.0 | Apache-2.0 OR MIT | https://github.com/taiki-e/pin-project |
 | pin-project-internal | 1.2.0 | Apache-2.0 OR MIT | https://github.com/taiki-e/pin-project |
@@ -593,6 +639,8 @@ Servo's crates are built from modified copies in `engines/patches` where Velocit
 | servo-media-audio | 0.8.0 | MPL-2.0 | https://github.com/servo/servo |
 | servo-media-derive | 0.8.0 | MPL-2.0 | https://github.com/servo/servo |
 | servo-media-dummy | 0.8.0 | MPL-2.0 | https://github.com/servo/servo |
+| servo-media-gstreamer | 0.8.0 | MPL-2.0 | https://github.com/servo/servo |
+| servo-media-gstreamer-render | 0.8.0 | MPL-2.0 | https://github.com/servo/servo |
 | servo-media-player | 0.8.0 | MPL-2.0 | https://github.com/servo/servo |
 | servo-media-streams | 0.8.0 | MPL-2.0 | https://github.com/servo/servo |
 | servo-media-thread | 0.8.0 | MPL-2.0 | https://github.com/servo/servo |
@@ -675,10 +723,12 @@ Servo's crates are built from modified copies in `engines/patches` where Velocit
 | synstructure | 0.13.2 | MIT | https://github.com/mystor/synstructure |
 | synstructure | 0.14.0 | MIT | https://github.com/mystor/synstructure |
 | sys-locale | 0.3.2 | MIT OR Apache-2.0 | https://github.com/1Password/sys-locale |
+| system-deps | 9.0.1 | MIT OR Apache-2.0 | https://github.com/gdesmott/system-deps |
 | taffy | 0.15.1 | MIT | https://github.com/DioxusLabs/taffy |
 | tao | 0.38.0 | Apache-2.0 | https://github.com/tauri-apps/tao |
 | tar | 0.4.46 | MIT OR Apache-2.0 | https://github.com/composefs/tar-rs |
 | target-features | 0.1.6 | MIT OR Apache-2.0 | https://github.com/calebzulawski/target-features |
+| target-lexicon | 0.13.5 | Apache-2.0 WITH LLVM-exception | https://github.com/bytecodealliance/target-lexicon |
 | tempfile | 3.27.0 | MIT OR Apache-2.0 | https://github.com/Stebalien/tempfile |
 | tendril | 0.5.1 | MIT OR Apache-2.0 | https://github.com/servo/html5ever |
 | thin-vec | 0.2.21 | MIT OR Apache-2.0 | https://github.com/mozilla/thin-vec |
@@ -751,9 +801,12 @@ Servo's crates are built from modified copies in `engines/patches` where Velocit
 | v_frame | 0.3.9 | BSD-2-Clause | https://github.com/rust-av/v_frame |
 | vcpkg | 0.2.15 | MIT/Apache-2.0 | https://github.com/mcgoo/vcpkg-rs |
 | vello_common | 0.2.0 | Apache-2.0 OR MIT | https://github.com/linebender/vello |
+| vello_common | 0.3.0 | Apache-2.0 OR MIT | https://github.com/linebender/vello |
 | vello_cpu | 0.2.0 | Apache-2.0 OR MIT | https://github.com/linebender/vello |
+| vello_cpu | 0.3.0 | Apache-2.0 OR MIT | https://github.com/linebender/vello |
 | velocity-browser | 0.1.60 | see repository |  |
 | velocity-webauthn | 0.1.0 | MPL-2.0 |  |
+| version-compare | 0.2.1 | MIT | https://gitlab.com/timvisee/version-compare |
 | version_check | 0.9.5 | MIT/Apache-2.0 | https://github.com/SergioBenitez/version_check |
 | void | 1.0.2 | MIT | https://github.com/reem/rust-void.git |
 | walkdir | 2.5.1 | Unlicense/MIT | https://github.com/BurntSushi/walkdir |

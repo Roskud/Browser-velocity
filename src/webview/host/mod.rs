@@ -185,6 +185,11 @@ pub trait Backend {
     }
     /// The engine's turn on the UI thread: it does what has become due.
     fn spin(&self) {}
+    /// The last private window is closed: what private browsing left in
+    /// the engine (cookies, storage, caches, logins) is to go, so that the
+    /// next private window starts from nothing. WebView2 does this itself
+    /// once its last InPrivate view is gone.
+    fn forget_private(&self) {}
     /// A window of the browser got an event: the input of an engine that
     /// draws into the window itself.
     fn window_event(&self, window: tao::window::WindowId, event: &tao::event::WindowEvent<'_>) {
@@ -228,6 +233,8 @@ pub struct NetContext {
     pub browser_args: String,
     /// Loopback port of the Velocity gateway serving this context, if any.
     pub gateway_port: Option<u16>,
+    /// How the context reaches the network, as its engine was told.
+    pub network: crate::webview::args::NetworkMode,
     /// Number of tab views that currently live in this context.
     live: Rc<Cell<usize>>,
     /// The engine of this context is started with extensions allowed.
@@ -256,9 +263,13 @@ impl NetContext {
         name: &str,
         data_dir: PathBuf,
         browser_args: String,
-        gateway_port: Option<u16>,
+        network: crate::webview::args::NetworkMode,
         extensions: bool,
     ) -> NetContext {
+        let gateway_port = match network {
+            crate::webview::args::NetworkMode::Gateway { port } => Some(port),
+            _ => None,
+        };
         let backend = backend();
         let wry = wry::WryContext::new();
         NetContext {
@@ -270,6 +281,7 @@ impl NetContext {
             data_dir,
             browser_args,
             gateway_port,
+            network,
             live: Rc::new(Cell::new(0)),
             backend,
             wry,
@@ -775,6 +787,42 @@ pub struct ContentShared {
     pub flavor: UrlFlavor,
 }
 
+/// What the browser is told of a page's link to another program, when the
+/// engine does not report it itself: blocked, or to be asked about (the
+/// browser's bar, or the site's saved answer). `page` is the address of the
+/// page the link was followed from.
+fn external_link_event(url: String, page: &str) -> ViewEvent {
+    use crate::security::url_policy::{decide_external, ExternalDecision};
+    // Whether the user clicked is not known here; it decides nothing
+    // either: nothing starts without the user's consent.
+    if decide_external(&url, false) == ExternalDecision::Block {
+        return ViewEvent::ExternalBlocked { url };
+    }
+    let scheme = url
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    #[cfg(windows)]
+    let app_name = super::win::resolve_protocol_app_name(&scheme);
+    #[cfg(not(windows))]
+    let app_name = {
+        let mut chars = scheme.chars();
+        chars
+            .next()
+            .map(|first| format!("{}{}", first.to_uppercase(), chars.as_str()))
+            .unwrap_or_default()
+    };
+    ViewEvent::ExternalProtocol {
+        origin: crate::navigation::origin_of(page).unwrap_or_default(),
+        url,
+        scheme,
+        app_name,
+        user_initiated: false,
+    }
+}
+
 /// What a content view's engine is to do with a message a document sent
 /// (see [`ContentShared::accept_message`]).
 #[derive(Debug, PartialEq)]
@@ -783,6 +831,8 @@ pub enum Message {
     Browser(String),
     /// The password page script's, as [`ViewEvent::Login`].
     Login(crate::passwords::assist::LoginMessage),
+    /// The form-filling page script's, as [`ViewEvent::Autofill`].
+    Autofill(crate::autofill::AutofillMessage),
     /// Dropped (and counted).
     Dropped,
 }
@@ -845,8 +895,17 @@ impl ContentShared {
                 // The navigation ends as "aborted" whatever becomes of the
                 // launch; the browser is told first, so that it keeps the
                 // tab's page instead of showing an error for it.
-                sink.send(ViewEvent::ExternalStarting { url: target });
-                cfg!(windows) && self.external_policy.get()
+                sink.send(ViewEvent::ExternalStarting {
+                    url: target.clone(),
+                });
+                if Engine::current().capabilities().external_links_by_engine {
+                    return cfg!(windows) && self.external_policy.get();
+                }
+                // An engine that says nothing of launches (Servo): the
+                // browser asks the user itself, as WebView2 lets it. The
+                // engine never goes to the link.
+                sink.send(external_link_event(target, &current));
+                false
             }
             NavDecision::Deny(_) => {
                 self.denied_navigations
@@ -881,6 +940,11 @@ impl ContentShared {
             zeroize::Zeroize::zeroize(&mut body);
             return message.map_or(Message::Dropped, Message::Login);
         }
+        // The form-filling page script's (an engine without form filling
+        // of its own): its two messages, only from a web page.
+        if !trusted && crate::autofill::is_autofill_message(&body) && is_web_url(source_url) {
+            return crate::autofill::parse(&body).map_or(Message::Dropped, Message::Autofill);
+        }
         if !trusted || body.len() > crate::security::ipc::MAX_MESSAGE_BYTES {
             self.rejected_messages.set(self.rejected_messages.get() + 1);
             return Message::Dropped;
@@ -894,6 +958,10 @@ impl ContentShared {
         match self.accept_message(&source_url, body) {
             Message::Browser(body) => sink.send(ViewEvent::Ipc { source_url, body }),
             Message::Login(message) => sink.send(ViewEvent::Login {
+                source_url,
+                message,
+            }),
+            Message::Autofill(message) => sink.send(ViewEvent::Autofill {
                 source_url,
                 message,
             }),
@@ -976,11 +1044,22 @@ pub trait ContentBackend {
     /// The page's zoom (already kept between 25% and 500%).
     fn zoom(&self, factor: f64);
     fn print(&self);
+    /// Writes the page into a PDF file at `path` the way [`Self::print`]
+    /// prints it, without asking anything: how many pages it has. For an
+    /// engine that prints with the browser's own code (`crate::print`);
+    /// others say they cannot.
+    fn print_to_pdf(&self, path: PathBuf, done: Done<usize>) {
+        let _ = path;
+        done(Err("this engine prints with its own dialog only".into()));
+    }
     fn open_devtools(&self);
     /// Settles a download waiting for the user to choose where it is saved.
     fn resolve_download_path(&self, request: u64, path: Option<PathBuf>);
     /// Mutes or unmutes audio; false when the engine cannot.
     fn set_muted(&self, muted: bool) -> bool;
+    /// Takes the page out of its own (HTML) fullscreen: the browser left it
+    /// (Escape, another tab). Nothing where the engine leaves it by itself.
+    fn leave_fullscreen(&self) {}
     /// Asks the engine to suspend the page; false when it cannot be asked
     /// (`answered` never runs).
     fn suspend(&self, answered: Box<dyn FnOnce(bool)>) -> bool;
@@ -1224,6 +1303,11 @@ impl ContentView {
         self.inner.print();
     }
 
+    /// See [`ContentBackend::print_to_pdf`].
+    pub fn print_to_pdf(&self, path: PathBuf, done: Done<usize>) {
+        self.inner.print_to_pdf(path, done);
+    }
+
     pub fn open_devtools(&self) {
         self.inner.open_devtools();
     }
@@ -1258,6 +1342,12 @@ impl ContentView {
     /// Mutes or unmutes audio. Returns false when unsupported.
     pub fn set_muted(&self, muted: bool) -> bool {
         self.inner.set_muted(muted)
+    }
+
+    /// Takes the page out of its own (HTML) fullscreen, where the engine
+    /// needs telling that the browser left it.
+    pub fn leave_fullscreen(&self) {
+        self.inner.leave_fullscreen();
     }
 
     /// Asks the engine to suspend the page (scripts paused). The view must
@@ -1640,6 +1730,40 @@ mod tests {
             Message::Dropped
         );
         assert_eq!(elsewhere.rejected_messages.get(), 2);
+    }
+
+    #[test]
+    fn another_programs_link_is_asked_about_with_the_pages_site() {
+        match external_link_event(
+            "tg://resolve?domain=velocity".into(),
+            "https://site.example:8443/page?q=1",
+        ) {
+            ViewEvent::ExternalProtocol {
+                url,
+                origin,
+                scheme,
+                app_name,
+                ..
+            } => {
+                assert_eq!(url, "tg://resolve?domain=velocity");
+                assert_eq!(origin, "https://site.example:8443");
+                assert_eq!(scheme, "tg");
+                assert!(!app_name.is_empty());
+            }
+            other => panic!("not asked about: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_dangerous_programs_link_is_blocked_and_no_page_gives_a_site() {
+        assert!(matches!(
+            external_link_event("ms-msdt:/id PCWDiagnostic".into(), "https://site.example/"),
+            ViewEvent::ExternalBlocked { .. }
+        ));
+        match external_link_event("mailto:a@example.com".into(), "about:blank") {
+            ViewEvent::ExternalProtocol { origin, .. } => assert_eq!(origin, ""),
+            other => panic!("not asked about: {other:?}"),
+        }
     }
 
     #[test]

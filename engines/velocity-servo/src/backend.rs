@@ -6,7 +6,7 @@
 //! windows itself (`surface`), so the windows' input comes here and goes to
 //! the view under the pointer, or the view with the keyboard focus.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
@@ -21,6 +21,7 @@ use tao::keyboard::ModifiersState;
 use tao::window::WindowId;
 use url::Url;
 use velocity_browser::extensions::runtime::{host::Host, shared};
+use velocity_browser::webview::args::EngineRoute;
 use velocity_browser::webview::events::DownloadEvent;
 use velocity_browser::{
     browser::layout::Rect,
@@ -70,6 +71,11 @@ pub struct EngineState {
     /// WebViews done with, closed on Servo's next turn (not from inside
     /// one of their own callbacks).
     finished: RefCell<Vec<servo::WebView>>,
+    /// A private view was made since private browsing was last forgotten.
+    private_used: Cell<bool>,
+    /// The browser closed its last private window: private browsing is
+    /// forgotten once Servo has let go of its views (`spin`).
+    forget_private: Cell<bool>,
     /// The views a page asked to open, until their address is known
     /// (`views::NewWindowCatcher`).
     pub(crate) catchers: RefCell<Vec<(std::time::Instant, Rc<crate::views::NewWindowCatcher>)>>,
@@ -79,13 +85,24 @@ pub struct EngineState {
     /// run on the browser's thread at Servo's next turn.
     pub(crate) later: std::sync::mpsc::Sender<(servo::WebViewId, String)>,
     later_received: std::sync::mpsc::Receiver<(servo::WebViewId, String)>,
+    /// Events other threads have for views (printing's end), handed to
+    /// them on the browser's thread at Servo's next turn.
+    pub(crate) later_events: std::sync::mpsc::Sender<(servo::WebViewId, ViewEvent)>,
+    later_events_received: std::sync::mpsc::Receiver<(servo::WebViewId, ViewEvent)>,
+    /// Pages to print, once the user chose the printer (on another
+    /// thread: the system's dialog), taken on the browser's thread.
+    pub(crate) to_print: std::sync::mpsc::Sender<(servo::WebViewId, crate::print::Output)>,
+    to_print_received: std::sync::mpsc::Receiver<(servo::WebViewId, crate::print::Output)>,
+    /// What waits on the browser's thread for another thread's answer:
+    /// each is asked at Servo's turns until it says it is done.
+    pub(crate) waiting: RefCell<Vec<Box<dyn FnMut() -> bool>>>,
     /// What the extensions' host asked of the engine (`ext.rs`).
     pub(crate) ext_asked: Rc<RefCell<crate::ext::Asked>>,
     /// The extensions' backgrounds, by extension.
     pub(crate) backgrounds: RefCell<HashMap<String, Rc<ViewCore>>>,
     /// The route of the default context's views, for views in no context
     /// of the browser's (an extension's background).
-    default_route: RefCell<Option<Option<String>>>,
+    default_route: RefCell<Option<EngineRoute>>,
     /// The extensions whose files chrome-extension:// serves.
     pub(crate) extensions: crate::extension_scheme::Installed,
     /// What the downloads tell, for the views they are of.
@@ -122,7 +139,13 @@ impl EngineState {
         if self.servo.borrow().is_none() {
             // No proxy of Servo's own: each view is given its route
             // (`route`), and a request of none is refused.
-            let preferences = Preferences::default();
+            let preferences = Preferences {
+                // WebRTC would send UDP from the computer's own address,
+                // around the proxy: off, whatever Servo's defaults become.
+                dom_webrtc_enabled: false,
+                dom_webrtc_transceiver_enabled: false,
+                ..Preferences::default()
+            };
             // What sites keep - cookies, storage, caches - lives in the
             // profile's folder for the engine, as WebView2's does.
             let config_dir = context.data_dir.join("servo");
@@ -160,6 +183,10 @@ impl EngineState {
             // Downloads, before the first navigation can give one.
             let (events, received) = std::sync::mpsc::channel();
             let wake = self.wake.borrow().clone();
+            // PDFs' pages are drawn off this thread, and handed out here.
+            if let Some(wake) = &wake {
+                crate::pdf::set_wake(wake.clone());
+            }
             let downloads = crate::downloads::Downloads::install(events, move || {
                 if let Some(wake) = &wake {
                     wake();
@@ -243,6 +270,28 @@ impl EngineState {
     /// The same, without waiting (the browser is closing).
     pub fn clear_data_now(&self, kinds: DataKinds) {
         self.clear_data(kinds, Box::new(|_| {}));
+    }
+
+    /// Is a private view still open?
+    fn private_view_open(&self) -> bool {
+        self.views
+            .borrow()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|core| core.private.get() && core.layer.webview.borrow().is_some())
+    }
+
+    /// Forgets the private session in Servo (cookies, storage, caches,
+    /// logins, connections), when no private view is open any more.
+    fn forget_private_now(&self) {
+        if self.private_view_open() {
+            return;
+        }
+        if let Some(servo) = self.servo.borrow().as_ref() {
+            servo.site_data_manager().velocity_forget_private();
+            tracing::info!("private browsing forgotten");
+        }
+        self.forget_private.set(false);
     }
 
     /// Closes a WebView on Servo's next turn.
@@ -350,7 +399,7 @@ impl EngineState {
         self: &Rc<Self>,
         surface: &Rc<Surface>,
         servo: &Servo,
-        (way, network): (Option<String>, Option<String>),
+        (way, network): (EngineRoute, Option<String>),
         kind: Kind,
         bounds: Rect,
         visible: bool,
@@ -414,6 +463,14 @@ impl EngineState {
             core.transport_secret = secret;
         }
         let core = Rc::new(core);
+        // The first view of a new private session: whatever an earlier one
+        // left (a page's last words as it closed, say) goes first.
+        if private {
+            if self.private_used.get() && !self.private_view_open() {
+                servo.site_data_manager().velocity_forget_private();
+            }
+            self.private_used.set(true);
+        }
         let picture: Rc<dyn RenderingContext> = layer.picture.clone();
         let mut builder = WebViewBuilder::new(servo, picture)
             .delegate(core.clone())
@@ -429,7 +486,7 @@ impl EngineState {
         let webview = builder.build();
         // Its way to the network, before its first request is sent (one
         // sent before would be refused, never sent around the proxy).
-        net::velocity_routes::set_route(webview.id(), way);
+        apply_route(webview.id(), &way);
         core.private.set(private);
         if let Kind::Content { shared } = &core.kind {
             self.download_target(&core, &webview, shared);
@@ -442,7 +499,12 @@ impl EngineState {
             webview.hide();
         }
         *layer.webview.borrow_mut() = Some(webview);
-        self.views.borrow_mut().push(Rc::downgrade(&core));
+        // Closed views' entries go as new ones come: the list holds the
+        // views that are, not every view the run made.
+        let mut views = self.views.borrow_mut();
+        views.retain(|view| view.strong_count() > 0);
+        views.push(Rc::downgrade(&core));
+        drop(views);
         Ok(core)
     }
 
@@ -672,7 +734,12 @@ impl EngineState {
 
     /// Where the downloads of a tab's `webview` go: its folder, and whether
     /// the user is asked where to save each.
-    fn download_target(&self, core: &ViewCore, webview: &servo::WebView, shared: &ContentShared) {
+    pub(crate) fn download_target(
+        &self,
+        core: &ViewCore,
+        webview: &servo::WebView,
+        shared: &ContentShared,
+    ) {
         let target = (
             shared.download_dir.borrow().clone(),
             shared.ask_download_location.get(),
@@ -694,10 +761,102 @@ impl EngineState {
         }
     }
 
+    /// Runs a step at Servo's next turn on the browser's thread, outside
+    /// Servo's callbacks (`print::Defer`).
+    pub(crate) fn deferrer(self: &Rc<Self>) -> crate::print::Defer {
+        let engine = Rc::downgrade(self);
+        let wake = self.waker();
+        Rc::new(move |step: Box<dyn FnOnce()>| {
+            let Some(engine) = engine.upgrade() else {
+                return;
+            };
+            let mut step = Some(step);
+            engine.waiting.borrow_mut().push(Box::new(move || {
+                if let Some(step) = step.take() {
+                    step();
+                }
+                true
+            }));
+            wake();
+        })
+    }
+
+    /// The view showing `webview`, if it is still open.
+    fn view_of(&self, webview: servo::WebViewId) -> Option<Rc<ViewCore>> {
+        self.views
+            .borrow()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .find(|core| {
+                core.layer
+                    .webview
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|shown| shown.id() == webview)
+            })
+    }
+
+    /// Starts printing what the user chose a printer for, and tells the
+    /// views how printing ended.
+    fn pass_printing(self: &Rc<Self>) {
+        let to_print: Vec<_> = self.to_print_received.try_iter().collect();
+        for (id, output) in to_print {
+            match self.view_of(id).and_then(|core| core.webview()) {
+                Some(webview) => {
+                    let ended =
+                        crate::print::tell(self.later_events.clone(), self.waker(), id, None);
+                    crate::print::start(webview, output, ended, self.deferrer());
+                }
+                None => tracing::debug!("the view to print is gone"),
+            }
+        }
+        // Taken out while asked: an answer may add to them.
+        let mut waiting = std::mem::take(&mut *self.waiting.borrow_mut());
+        waiting.retain_mut(|ask| !ask());
+        self.waiting.borrow_mut().extend(waiting);
+        let events: Vec<_> = self.later_events_received.try_iter().collect();
+        for (id, event) in events {
+            match self.view_of(id) {
+                Some(core) => core.sink.send(event),
+                None => tracing::debug!("a view told of later is gone"),
+            }
+        }
+    }
+
+    /// Opens, in their tabs, the viewers of the PDFs they went to (`pdf`).
+    fn open_pdfs(&self) {
+        crate::pdf::answer_drawn();
+        let opened = crate::pdf::take_opened();
+        if opened.is_empty() {
+            return;
+        }
+        let views: Vec<Rc<ViewCore>> = self
+            .views
+            .borrow()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect();
+        for (id, address) in opened {
+            let webview = views.iter().find_map(|core| {
+                core.layer
+                    .webview
+                    .borrow()
+                    .as_ref()
+                    .filter(|webview| webview.id() == id)
+                    .cloned()
+            });
+            match (webview, url::Url::parse(&address)) {
+                (Some(webview), Ok(url)) => webview.load(url),
+                _ => tracing::debug!("a PDF's tab is gone"),
+            }
+        }
+    }
+
     /// Hands what the downloads told to the views they are of, and tells
     /// the downloads the tabs' settings when they changed (they change
     /// live).
     fn pass_downloads(&self) {
+        self.open_pdfs();
         let events: Vec<_> = match self.download_events.borrow().as_ref() {
             Some(received) => received.try_iter().collect(),
             None => return,
@@ -1008,6 +1167,8 @@ pub struct ServoBackend(Rc<EngineState>);
 impl ServoBackend {
     pub fn new() -> ServoBackend {
         let (later, later_received) = std::sync::mpsc::channel();
+        let (later_events, later_events_received) = std::sync::mpsc::channel();
+        let (to_print, to_print_received) = std::sync::mpsc::channel();
         ServoBackend(Rc::new(EngineState {
             servo: RefCell::new(None),
             wake: RefCell::new(None),
@@ -1015,6 +1176,8 @@ impl ServoBackend {
             views: RefCell::new(Vec::new()),
             input: RefCell::new(HashMap::new()),
             finished: RefCell::new(Vec::new()),
+            private_used: Cell::new(false),
+            forget_private: Cell::new(false),
             catchers: RefCell::new(Vec::new()),
             downloads: RefCell::new(None),
             download_events: RefCell::new(None),
@@ -1024,6 +1187,11 @@ impl ServoBackend {
             default_route: RefCell::new(None),
             later,
             later_received,
+            later_events,
+            later_events_received,
+            to_print,
+            to_print_received,
+            waiting: RefCell::new(Vec::new()),
         }))
     }
 }
@@ -1114,12 +1282,19 @@ impl Backend for ServoBackend {
         });
         // Saved passwords offered to its pages, and what they sign in with
         // saved (the page script speaks through the bridge's `window.ipc`).
-        let scripts: Vec<String> = spec
-            .settings
-            .password_assist
-            .then(|| velocity_browser::passwords::assist::page_script(!spec.private))
-            .into_iter()
-            .collect();
+        // And contact and address forms filled with what the browser keeps
+        // (Servo has no form filling of its own), if the user has it on.
+        let scripts: Vec<String> = [
+            spec.settings
+                .password_assist
+                .then(|| velocity_browser::passwords::assist::page_script(!spec.private)),
+            spec.settings
+                .general_autofill
+                .then(|| velocity_browser::autofill::page_script(!spec.private)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
         let core = self.0.make_view(
             parent,
             context,
@@ -1155,6 +1330,15 @@ impl Backend for ServoBackend {
         self.0.servo.borrow().is_some()
     }
 
+    fn forget_private(&self) {
+        // On Servo's next turn, once the private views it was given are
+        // let go of.
+        self.0.forget_private.set(true);
+        if let Some(wake) = self.0.wake.borrow().as_ref() {
+            wake();
+        }
+    }
+
     fn start(&self, wake: Arc<dyn Fn() + Send + Sync>) {
         *self.0.wake.borrow_mut() = Some(wake);
     }
@@ -1166,6 +1350,7 @@ impl Backend for ServoBackend {
         }
         self.0.pass_downloads();
         self.0.pass_extension_work();
+        self.0.pass_printing();
         // What other threads have for views.
         let later: Vec<_> = self.0.later_received.try_iter().collect();
         if !later.is_empty() {
@@ -1188,6 +1373,9 @@ impl Backend for ServoBackend {
         // What callbacks were done with is let go of here, outside them.
         let finished = std::mem::take(&mut *self.0.finished.borrow_mut());
         drop(finished);
+        if self.0.forget_private.get() {
+            self.0.forget_private_now();
+        }
         // A window a page opened that never loaded an address of its own
         // (written into by its opener, say) goes after a while.
         const CATCH_FOR: std::time::Duration = std::time::Duration::from_secs(30);
@@ -1231,11 +1419,27 @@ impl Backend for ServoBackend {
 
 /// The way a view of `context` reaches the network: through the context's
 /// gateway (Velocity's proxy, which takes it where the user's settings
-/// say), or directly when it has none.
-fn route(context: &NetContext) -> Option<String> {
-    context
-        .gateway_port
-        .map(|port| format!("http://127.0.0.1:{port}"))
+/// say), directly when it has none, and not at all where the settings name
+/// the system's proxy or a PAC script, which Servo cannot apply (connecting
+/// directly would go around the proxy the user chose).
+fn route(context: &NetContext) -> EngineRoute {
+    let way = context.network.engine_route();
+    if way == EngineRoute::Refused {
+        tracing::error!(
+            context = %context.name,
+            "the system's proxy and PAC scripts are not applied on Servo: its pages get no connection"
+        );
+    }
+    way
+}
+
+/// Gives the view `webview` its way to the network.
+pub(crate) fn apply_route(webview: servo::WebViewId, way: &EngineRoute) {
+    match way {
+        EngineRoute::Direct => net::velocity_routes::set_route(webview, None),
+        EngineRoute::Proxy(proxy) => net::velocity_routes::set_route(webview, Some(proxy.clone())),
+        EngineRoute::Refused => net::velocity_routes::refuse_route(webview),
+    }
 }
 
 /// The network partition of a view of `context`: none for the default

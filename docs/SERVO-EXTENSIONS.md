@@ -204,11 +204,37 @@ script, `storage`):
   (`window.__velocityExtDeliver(...)`);
 - content script отправляет сообщение, фон сохраняет его в
   `chrome.storage.local` и отвечает; файл `storage-local.json` на диске;
-- content script (мир страницы, канал не закрыт) получает отказ в storage;
+- content script читает storage своего расширения (решение пользователя, см. ниже);
 - страница расширения не выполняет чужой скрипт (`data:`), CSP действует.
   Без CSP эта проверка падает — значит, она что-то проверяет.
 
 Прогон здесь (Linux, debug): 5 из 5.
+
+**Настоящие расширения в CI: `velocity-servo-extcheck --real <ubol|signal-skip>
+<пакет.crx>`** (workflow «Servo extensions», шаги «uBlock Origin Lite on Servo» и
+«Signal Skip on Servo», Windows и Linux). Пакеты скачиваются в CI с сервера
+обновлений Chrome и в репозиторий не входят. Пакет читается так же, как браузер
+его устанавливает (`Package::from_bytes`: подписи CRX, id из ключа), расширение
+запускает хозяин runtime на Servo, страницы — из своего «веба» проверки (запросы
+не уходят в сеть). Печатается каждый вызов API расширения и каждый отказ.
+Согласие пользователя на разрешение даёт проверка (как нажатие «Разрешить»).
+Прогон 47547237236 (b4a236c), Windows и Linux:
+- **uBlock Origin Lite 2026.1204.2038** — 6/6: фон (модуль-worker) работает, ни
+  один вызов не отклонён (в том числе ~1400 `isRegexSupported`,
+  `updateDynamicRules`/`updateSessionRules`, `scripting.registerContentScripts`,
+  `storage.session.setAccessLevel`); правила останавливают
+  `securepubads.g.doubleclick.net/tag/js/gpt.js` — перенаправлением на заглушку
+  uBOL (`web_accessible_resources/googletagservices_gpt.js`, на странице
+  `googletag` есть); на странице сайта в Servo выполняется только скрипт сайта,
+  скрипты рекламного сервера и трекера — нет; его content scripts (scriptlets,
+  css-api и др.) ставятся в страницу и пользуются `storage.session`.
+- **Signal Skip 3.0.3** — 7/7: фон и popup без отказов; переключатель YouTube в
+  popup (щелчок по `<input aria-label="YouTube">`) просит `scripting` и
+  `*://www.youtube.com/*`, фон регистрирует `opt-in-youtube`; на странице видео
+  (своя страница проверки по адресу YouTube, не настоящий YouTube) его
+  `content.js` ставится и читает настройки (`storage.local.get`) без отказов.
+Не проверено этим: настоящие YouTube и рекламные сети в Servo, косметическая
+фильтрация uBOL на настоящих сайтах, пропуск сегментов Signal Skip в видео.
 
 **Signal Skip 3.0.3 на Servo** (`velocity-servo-extcheck <папка
 распакованного расширения>` — разведка, а не проверка; пакет в репозиторий не
@@ -240,16 +266,22 @@ origin, который для незнакомой схемы непрозрач
 
 В Servo нет изолированных миров: content script выполняется в мире страницы,
 и её скрипты могут вызвать тот же мост и назваться content script'ом любого
-кадра своего origin. Поэтому `calls.rs` по умолчанию считает content script
-самой страницей:
-- он может отправлять сообщения своему расширению (`runtime.sendMessage`,
-  `runtime.connect`). Расширение и так должно проверять их, как любые данные
-  от веб-страницы; `sender.frameId` и `sender.url` в пределах origin могут
-  быть подделаны;
-- storage расширения (все области) и события `storage.onChanged` ему **не
-  даются**.
+кадра своего origin.
 
-Слой движка может пометить кадр `Runtime::part_sealed(endpoint)`. Так он
+**Решение пользователя (2026-12-05): storage content scripts даётся, как в
+Chrome** (`Runtime::content_script_storage = Granted`, по умолчанию):
+`storage.local`/`sync` своего расширения и `storage.onChanged`; `session` и
+остальные API — нет, как в Chrome. Цена, о которой сказано и в описании
+pre-release: **скрипты сайта, на котором работает content script расширения,
+могут читать и менять storage этого расширения** (только его, не других
+расширений и не браузера). Расширение и так должно проверять сообщения от
+content scripts, как любые данные от веб-страницы; `sender.frameId` и
+`sender.url` в пределах origin могут быть подделаны. Надёжное решение —
+изолированный мир в самом Servo; до него это отличие от Chrome.
+
+Прежнее правило осталось режимом `ContentScriptStorage::SealedOnly`: content
+script считается самой страницей и storage не получает, пока слой движка не
+поручится за канал. Слой движка может пометить кадр `Runtime::part_sealed(endpoint)`. Так он
 ручается, что канал этого content script'а недоступен скриптам страницы:
 транспорт захвачен в замыкании обёртки, поставленной до скриптов страницы,
 глобального имени у него нет, есть секрет кадра. Тогда content script
@@ -267,13 +299,11 @@ origin, который для незнакомой схемы непрозрач
 Поэтому пометка закрытого канала защищает только от вызовов «от имени
 content script'а» без него, но не от страницы, в мире которой он работает.
 Надёжное решение — изолированный мир в самом Servo (отдельный global для
-content scripts), это работа в движке. Решение, давать ли storage помеченным
-кадрам с таким остатком, — за пользователем; пока помечать нечем (моста нет),
-storage у content scripts в Servo нет.
+content scripts), это работа в движке. Это относится к режиму `SealedOnly`.
 
 Это задевает Signal Skip: его `content.js` читает настройки из
-`chrome.storage.local` (среди них id пользователя для телеметрии) и без
-storage работать не будет.
+`chrome.storage.local` (среди них id пользователя для телеметрии). С решением
+выше он их получает; сайт (например, YouTube) технически может их прочитать.
 
 ## Проверка на Signal Skip 3.0.3
 
@@ -305,5 +335,8 @@ storage работать не будет.
 - Совместимость с Chrome не заявляется без проверки на конкретных расширениях.
   Пакеты расширений для проверки берутся с сервера обновлений Chrome и в
   репозиторий не входят.
-- `webRequest` с блокировкой, `declarativeNetRequest`, `nativeMessaging`,
-  `debugger`, `identity` — пока нет. Их место и порядок — после базовых API.
+- `webRequest` с блокировкой, `nativeMessaging`, `debugger`, `identity` — пока
+  нет. В `declarativeNetRequest` нет `modifyHeaders`.
+- `chrome.windows.create/update/remove` на Servo браузер пока не выполняет
+  (ответ «not supported in Velocity on Servo yet»); чтение окон работает.
+- Content scripts ставятся только в верхний кадр вкладки (не в iframe).

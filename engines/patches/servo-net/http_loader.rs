@@ -137,14 +137,14 @@ pub struct HttpState {
 /// Velocity: the clients of the views' routes, one per route, so that
 /// connections of different routes never share a pool.
 pub struct RouteClients {
-    tls_config: crate::connector::TlsConfig,
+    tls_config: Mutex<crate::connector::TlsConfig>,
     clients: Mutex<FxHashMap<crate::velocity_routes::Route, ServoClient>>,
 }
 
 impl RouteClients {
     pub fn new(tls_config: crate::connector::TlsConfig) -> Self {
         RouteClients {
-            tls_config,
+            tls_config: Mutex::new(tls_config),
             clients: Mutex::new(FxHashMap::default()),
         }
     }
@@ -154,9 +154,17 @@ impl RouteClients {
             .lock()
             .entry(route.clone())
             .or_insert_with(|| {
-                crate::connector::create_route_client(self.tls_config.clone(), route)
+                crate::connector::create_route_client(self.tls_config.lock().clone(), route)
             })
             .clone()
+    }
+
+    /// Velocity: lets go of every route's connections and of the TLS
+    /// sessions kept for resuming: the next request opens new ones, which
+    /// a site cannot link to the earlier ones.
+    pub fn velocity_forget(&self) {
+        self.tls_config.lock().resumption = rustls::client::Resumption::default();
+        self.clients.lock().clear();
     }
 }
 
@@ -2419,6 +2427,10 @@ async fn http_network_fetch(
         spawn_task(async move {
             let mut body = std::pin::pin!(response_stream.into_body());
             let result = loop {
+                // Velocity: paused by the user - nothing is read meanwhile.
+                while sink.paused() {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
                 match body.try_next().await {
                     Ok(Some(chunk)) => {
                         if !sink.chunk(&chunk) {

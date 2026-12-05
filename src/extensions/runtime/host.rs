@@ -310,20 +310,39 @@ impl Host {
     /// the tab's last one (`activeTab`, the button's values for it); the
     /// content scripts for it are put in.
     pub fn document_started(&mut self, tab: u64, frame: u64, address: &str) -> ForBrowser {
-        let mut out = ForBrowser::default();
-        if frame == 0 {
-            self.runtime.tab_navigated(tab);
-            out.buttons_changed = self.runtime.extensions.keys().cloned().collect();
-            if let Some(info) = self.tabs.get_mut(&tab) {
-                info.url = address.to_string();
-            }
+        let out = if frame == 0 {
+            self.navigation_started(tab, address)
+        } else {
+            ForBrowser::default()
+        };
+        self.scripts_for_document(tab, frame, address);
+        out
+    }
+
+    /// Tab `tab` started going to `address` (its top frame): what was given
+    /// for its last page ends (`activeTab`, the button's values for it).
+    /// Nothing is put in: an engine that cannot yet tell the new document
+    /// from the one before calls [`Host::scripts_for_document`] once the
+    /// new one says it is there.
+    pub fn navigation_started(&mut self, tab: u64, address: &str) -> ForBrowser {
+        self.runtime.tab_navigated(tab);
+        if let Some(info) = self.tabs.get_mut(&tab) {
+            info.url = address.to_string();
         }
+        ForBrowser {
+            buttons_changed: self.runtime.extensions.keys().cloned().collect(),
+            ..ForBrowser::default()
+        }
+    }
+
+    /// The document at `address` in a frame of tab `tab` (0: its top
+    /// frame) is there: the content scripts for it are put in.
+    pub fn scripts_for_document(&mut self, tab: u64, frame: u64, address: &str) {
         let private = self.tabs.get(&tab).is_some_and(|info| info.private);
         let injections = self.runtime.injections(tab, address, frame == 0, private);
         if !injections.is_empty() {
             self.io.inject(tab, frame, &injections);
         }
-        out
     }
 
     /// The engine ran the code of `token` (files or style; a function
@@ -704,6 +723,25 @@ mod tests {
         host.set_tabs(vec![tab(7, "https://example.com/page"), private]);
         host.document_started(9, 0, "https://example.com/page");
         assert!(taken(&log).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_navigation_puts_nothing_in_until_its_document_is_there() {
+        let dir = temp("navigation");
+        let wanted = extension(&dir, manifest());
+        let (mut host, log) = host(&dir);
+        host.sync(&[wanted], &|_| false);
+        host.set_tabs(vec![tab(7, "https://other.example/before")]);
+        taken(&log);
+        // Started: what was given for the page before ends, and nothing
+        // goes in yet - the view may still show the page before.
+        let out = host.navigation_started(7, "https://example.com/page");
+        assert_eq!(out.buttons_changed, vec![ID.to_string()]);
+        assert!(taken(&log).is_empty());
+        // The new document says it is there: its scripts go in.
+        host.scripts_for_document(7, 0, "https://example.com/page");
+        assert_eq!(taken(&log), vec!["inject 7/0 [\"content.js\"]".to_string()]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

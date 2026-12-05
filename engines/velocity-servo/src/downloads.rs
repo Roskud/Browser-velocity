@@ -9,8 +9,10 @@
 //! through a channel to the event loop, which hands each to its view.
 //!
 //! "Ask where to save": the user is asked while it is written, and it
-//! takes the place chosen once whole. Not yet: pause and resume (only
-//! cancel).
+//! takes the place chosen once whole. Paused, the body is not read on
+//! (`DownloadSink::paused`) and the connection holds the server back; a
+//! server that gives up on it meanwhile ends the download with an error,
+//! and "Retry" starts it again from the beginning.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -48,6 +50,7 @@ struct Choice {
 struct Run {
     webview: WebViewId,
     cancelled: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
     choice: Option<Arc<Choice>>,
 }
 
@@ -122,6 +125,21 @@ impl Downloads {
         }
     }
 
+    /// Pauses (`true`) or resumes download `key`; false if it is not
+    /// running.
+    pub fn set_paused(&self, key: u64, paused: bool) -> bool {
+        let Ok(running) = self.0.running.lock() else {
+            return false;
+        };
+        match running.get(&key) {
+            Some(run) => {
+                run.paused.store(paused, Ordering::SeqCst);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// The user's answer to `ChoosePath` for download `key`: the place, or
     /// None to cancel it. False if it is not running or was not asked.
     pub fn choose(&self, key: u64, place: Option<PathBuf>) -> bool {
@@ -181,12 +199,18 @@ enum Piece {
 struct Sink {
     pieces: SyncSender<Piece>,
     cancelled: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
 }
 
 impl DownloadSink for Sink {
     fn chunk(&mut self, bytes: &[u8]) -> bool {
         !self.cancelled.load(Ordering::SeqCst)
             && self.pieces.send(Piece::Bytes(bytes.to_vec())).is_ok()
+    }
+
+    /// A cancelled download is not held: it goes on to its end.
+    fn paused(&self) -> bool {
+        self.paused.load(Ordering::SeqCst) && !self.cancelled.load(Ordering::SeqCst)
     }
 
     fn finished(self: Box<Self>, result: Result<(), String>) {
@@ -206,6 +230,16 @@ fn header(start: &DownloadStart, name: &str) -> Option<String> {
 fn begin(shared: &Arc<Shared>, start: DownloadStart) -> Option<Box<dyn DownloadSink>> {
     let webview = start.webview?;
     let target = shared.targets.lock().ok()?.get(&webview).cloned()?;
+    // A PDF the tab went to is shown in it, as WebView2 shows one
+    // (`pdf`): not saved.
+    if crate::pdf::is_shown(&start) {
+        let shared = shared.clone();
+        return Some(crate::pdf::sink(
+            webview,
+            &start,
+            Box::new(move || (shared.wake)()),
+        ));
+    }
     let key = shared.next_key.fetch_add(1, Ordering::SeqCst);
     // A link's download the server refused (an error page): failed, as in
     // Chrome, and nothing is written.
@@ -226,6 +260,7 @@ fn begin(shared: &Arc<Shared>, start: DownloadStart) -> Option<Box<dyn DownloadS
         return Some(Box::new(Sink {
             pieces,
             cancelled: Arc::new(AtomicBool::new(true)),
+            paused: Arc::default(),
         }));
     }
     let url = start.url.as_str().to_string();
@@ -270,16 +305,22 @@ fn begin(shared: &Arc<Shared>, start: DownloadStart) -> Option<Box<dyn DownloadS
             // The body is not read; the page stays, as for any download.
             cancelled.store(true, Ordering::SeqCst);
             let (pieces, _) = sync_channel(1);
-            return Some(Box::new(Sink { pieces, cancelled }));
+            return Some(Box::new(Sink {
+                pieces,
+                cancelled,
+                paused: Arc::default(),
+            }));
         }
     };
     let choice = target.ask.then(|| Arc::new(Choice::default()));
+    let paused = Arc::new(AtomicBool::new(false));
     if let Ok(mut running) = shared.running.lock() {
         running.insert(
             key,
             Run {
                 webview,
                 cancelled: cancelled.clone(),
+                paused: paused.clone(),
                 choice: choice.clone(),
             },
         );
@@ -310,16 +351,23 @@ fn begin(shared: &Arc<Shared>, start: DownloadStart) -> Option<Box<dyn DownloadS
         referrer: None,
         private: target.private,
     };
-    let flag = cancelled.clone();
+    let flags = Flags {
+        cancelled: cancelled.clone(),
+        paused: paused.clone(),
+    };
     std::thread::Builder::new()
         .name("velocity-download".into())
         .spawn(move || {
             write(
-                &writer, webview, key, total, transfer, origin, flag, choice, received,
+                &writer, webview, key, total, transfer, origin, flags, choice, received,
             )
         })
         .ok()?;
-    Some(Box::new(Sink { pieces, cancelled }))
+    Some(Box::new(Sink {
+        pieces,
+        cancelled,
+        paused,
+    }))
 }
 
 /// The place the user chose, once they have; None if the download was
@@ -337,6 +385,12 @@ fn wait_for_choice(choice: &Choice, cancelled: &AtomicBool) -> Option<PathBuf> {
     }
 }
 
+/// What the user can do to a running download.
+struct Flags {
+    cancelled: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
+}
+
 /// The writer of one download.
 #[allow(clippy::too_many_arguments)]
 fn write(
@@ -346,16 +400,34 @@ fn write(
     total: i64,
     mut transfer: Transfer,
     origin: Origin,
-    cancelled: Arc<AtomicBool>,
+    Flags { cancelled, paused }: Flags,
     choice: Option<Arc<Choice>>,
     pieces: Receiver<Piece>,
 ) {
     // The name kept for it, given back at the end whatever place it took.
     let reserved = transfer.path().to_path_buf();
     let mut reported = Instant::now();
+    // Whether the browser was last told it is paused.
+    let mut told_paused = false;
     let result = loop {
         if cancelled.load(Ordering::SeqCst) {
             break Err(None);
+        }
+        // Paused or resumed: told at once, with how far it got.
+        let now_paused = paused.load(Ordering::SeqCst);
+        if now_paused != told_paused {
+            told_paused = now_paused;
+            reported = Instant::now();
+            shared.tell(
+                webview,
+                DownloadEvent::Progress {
+                    key,
+                    received_bytes: transfer.received() as i64,
+                    total_bytes: total,
+                    paused: now_paused,
+                    interrupted: None,
+                },
+            );
         }
         // Woken now and then without a part, to see a cancel of a
         // download whose connection went quiet.
@@ -374,7 +446,7 @@ fn write(
                             key,
                             received_bytes: transfer.received() as i64,
                             total_bytes: total,
-                            paused: false,
+                            paused: told_paused,
                             interrupted: None,
                         },
                     );

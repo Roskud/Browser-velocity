@@ -95,3 +95,36 @@ jobs:
           exe=target/release/velocity-servo-extcheck
           if [ "$RUNNER_OS" = "Windows" ]; then exe="$exe.exe"; fi
           timeout 300 "$exe" --host
+
+      # Real extensions from the Chrome Web Store, run by the browser's host
+      # on Servo (engines/servo-extcheck/src/real.rs). The packages are
+      # fetched here, from Chrome's update server, and never kept in the
+      # repository.
+      - name: Real extensions - fetch their packages
+        if: always()
+        id: packages
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/crx"
+          for pair in ubol:ddkjiahejlhfcafbddmgiahcphecmpfh signal-skip:olbhbkoaachepoahjnpfcfbjmmhdcpbn; do
+            name="${pair%%:*}"; id="${pair##*:}"
+            curl -fsSL --retry 3 -o "$RUNNER_TEMP/crx/$name.crx" \
+              "https://clients2.google.com/service/update2/crx?response=redirect&prodversion=140.0.0.0&acceptformat=crx3&x=id%3D$id%26uc"
+            ls -l "$RUNNER_TEMP/crx/$name.crx"
+          done
+      - name: uBlock Origin Lite on Servo
+        if: always() && steps.packages.outcome == 'success'
+        working-directory: engines/servo-extcheck
+        shell: bash
+        run: |
+          exe=target/release/velocity-servo-extcheck
+          if [ "$RUNNER_OS" = "Windows" ]; then exe="$exe.exe"; fi
+          timeout 300 "$exe" --real ubol "$RUNNER_TEMP/crx/ubol.crx"
+      - name: Signal Skip on Servo
+        if: always() && steps.packages.outcome == 'success'
+        working-directory: engines/servo-extcheck
+        shell: bash
+        run: |
+          exe=target/release/velocity-servo-extcheck
+          if [ "$RUNNER_OS" = "Windows" ]; then exe="$exe.exe"; fi
+          timeout 300 "$exe" --real signal-skip "$RUNNER_TEMP/crx/signal-skip.crx"
