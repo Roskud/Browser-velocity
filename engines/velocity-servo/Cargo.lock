@@ -9650,6 +9650,7 @@ dependencies = [
  "rustls",
  "serde_json",
  "servo",
+ "servo-net",
  "tao",
  "tracing",
  "url",
