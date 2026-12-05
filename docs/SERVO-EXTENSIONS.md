@@ -38,7 +38,13 @@ WebView2 запускает расширения Chrome сам (`src/extensions/
   свой origin (схема, хост), как в Chrome, и это безопасный контекст.
   Проверка — `extension_pages_have_their_own_origin` в servo-netcheck
   (страница расширения с модулем `crossorigin`, `fetch` своего файла,
-  `localStorage`, `isSecureContext`, `location.origin`).
+  `localStorage`, `isSecureContext`, `self.origin`). Первый прогон на Linux:
+  модули, `fetch`, `localStorage` и безопасный контекст работают.
+  `location.origin` (и `new URL(...).origin`) остаётся `"null"`: Servo считает
+  его по стандарту URL, где у незнакомой схемы origin непрозрачный. Chrome
+  здесь от стандарта отступает, Servo — нет; origin документа (`self.origin`,
+  проверки same-origin, хранилища) — `chrome-extension://<id>`. Расширение,
+  которое сравнивает `location.origin`, увидит отличие от Chrome.
 - **Внедрение скриптов.** `UserContentManager` (`add_script`, `add_stylesheet`)
   на WebView — путь для content scripts и для объекта `chrome` в них.
   **Не проверено:** можно ли выбрать момент (`run_at`) и изолированный мир.
