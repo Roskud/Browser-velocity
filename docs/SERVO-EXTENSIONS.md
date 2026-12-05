@@ -350,4 +350,14 @@ content scripts), это работа в движке. Это относится
   `extension_runs_on_the_browsers_runtime` (Linux, Servo) открывает такое окно.
   Окна на Windows проверены только сборкой. Адрес другого расширения, файла
   и страниц браузера отклоняется.
-- Content scripts ставятся только в верхний кадр вкладки (не в iframe).
+- Content scripts ставятся только в верхний кадр вкладки (не в iframe): Servo
+  выполняет код расширения только в верхнем документе
+  (`evaluate_javascript`), а в кадр его пришлось бы вносить через `eval`
+  (закрыт CSP страницы) и отвечать кадру нечем без правки Servo.
+- Нет вовсе (вызов отвечает «not supported» или `chrome.<имя>` не определён):
+  `downloads`, `idle`, `sidePanel`, `omnibox`, `topSites`, `sessions`,
+  `tabGroups`, `declarativeContent`, `fontSettings`, `storage.managed`,
+  `runtime.getContexts`, `tabs.getCurrent/detectLanguage/group`,
+  `windows.onBoundsChanged`, `proxy`, `privacy`, `browsingData`, `alarms` — есть,
+  `readingList`, `devtools.*`. Chromium (WebView2) даёт расширениям все
+  `chrome.*`; runtime браузера — только перечисленное в этом файле.
