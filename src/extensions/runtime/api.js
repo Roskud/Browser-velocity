@@ -145,6 +145,9 @@
     "commands.onCommand": event(),
     "contextMenus.onClicked": event(),
     "cookies.onChanged": event(),
+    "downloads.onCreated": event(),
+    "downloads.onChanged": event(),
+    "downloads.onErased": event(),
     "notifications.onClosed": event(),
     "notifications.onClicked": event(),
     "notifications.onButtonClicked": event(),
@@ -710,6 +713,29 @@
   };
 
   // The browser's cookies (one store, "0": the ordinary profile's).
+  // An event the browser only tells while a page listens: the browser is told
+  // when the first listener comes and the last goes (`<space>.listen`).
+  function listened(space, name) {
+    const base = events[name];
+    const watch = () => {
+      const any = ["downloads.onCreated", "downloads.onChanged", "downloads.onErased"].some((each) => events[each].hasListeners());
+      const wanted = space === "downloads" ? any : base.hasListeners();
+      call(space + (wanted ? ".listen" : ".unlisten"), []).catch(() => {});
+    };
+    return {
+      addListener(listener) {
+        base.addListener(listener);
+        watch();
+      },
+      removeListener(listener) {
+        base.removeListener(listener);
+        watch();
+      },
+      hasListener: (listener) => base.hasListener(listener),
+      hasListeners: () => base.hasListeners(),
+    };
+  }
+
   const cookies = {
     get: api("cookies.get"),
     getAll: api("cookies.getAll"),
@@ -719,19 +745,7 @@
     // The browser looks at its cookies once a second while a page listens
     // (the engine says nothing of changes): a change is told within about a
     // second, with the cause "explicit" (the engine does not say why).
-    onChanged: {
-      addListener(listener) {
-        const had = events["cookies.onChanged"].hasListeners();
-        events["cookies.onChanged"].addListener(listener);
-        if (!had) call("cookies.listen", []).catch(() => {});
-      },
-      removeListener(listener) {
-        events["cookies.onChanged"].removeListener(listener);
-        if (!events["cookies.onChanged"].hasListeners()) call("cookies.unlisten", []).catch(() => {});
-      },
-      hasListener: (listener) => events["cookies.onChanged"].hasListener(listener),
-      hasListeners: () => events["cookies.onChanged"].hasListeners(),
-    },
+    onChanged: listened("cookies", "cookies.onChanged"),
   };
 
   // The tabs closed lately, and bringing one back.
@@ -776,6 +790,10 @@
     resume: api("downloads.resume"),
     cancel: api("downloads.cancel"),
     download: api("downloads.download"),
+    // The browser looks at its list once a second while a page listens.
+    onCreated: listened("downloads", "downloads.onCreated"),
+    onChanged: listened("downloads", "downloads.onChanged"),
+    onErased: listened("downloads", "downloads.onErased"),
   };
 
   // Whether the user has used the computer lately; the system must say

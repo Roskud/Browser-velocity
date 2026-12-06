@@ -4122,6 +4122,8 @@ let lastHistory = null;
 let lastDom = null;
 chrome.webNavigation.onHistoryStateUpdated.addListener((details) => { lastHistory = details.url; });
 chrome.webNavigation.onDOMContentLoaded.addListener((details) => { lastDom = details.url; });
+chrome.downloads.onCreated.addListener(() => {});
+chrome.downloads.onChanged.addListener(() => {});
 const cookieEvents = [];
 chrome.cookies.onChanged.addListener((info) => { if (info.cookie.name === "vt") cookieEvents.push(info.removed ? "removed" : "added"); });
 const until = (test, ms) => new Promise((done) => { const started = Date.now(); const poll = () => (test() || Date.now() - started > ms ? done() : setTimeout(poll, 100)); poll(); });

@@ -700,6 +700,60 @@ fn iso(ms: i64) -> String {
     )
 }
 
+/// The ordinary windows' downloads as `DownloadItem`s, by id.
+pub fn download_items(conn: &Connection) -> std::result::Result<Vec<Value>, String> {
+    crate::downloads::list(conn, "", 1000, 0, false)
+        .map(|all| all.iter().map(download_item).collect())
+        .map_err(|error| error.to_string())
+}
+
+/// What an extension hears of the change from `before` to `after` (both
+/// from [`download_items`]): `onCreated` with the item, `onErased` with the
+/// id, `onChanged` with each field that differs as `{previous, current}`.
+pub fn download_events(before: &[Value], after: &[Value]) -> Vec<(&'static str, Value)> {
+    const FIELDS: [&str; 8] = [
+        "state",
+        "paused",
+        "error",
+        "endTime",
+        "filename",
+        "totalBytes",
+        "canResume",
+        "exists",
+    ];
+    let mut events = Vec::new();
+    for old in before {
+        if !after.iter().any(|new| new["id"] == old["id"]) {
+            events.push(("downloads.onErased", old["id"].clone()));
+        }
+    }
+    for new in after {
+        match before.iter().find(|old| old["id"] == new["id"]) {
+            None => events.push(("downloads.onCreated", new.clone())),
+            Some(old) => {
+                let mut delta = serde_json::Map::new();
+                for field in FIELDS {
+                    if old.get(field) != new.get(field) {
+                        let mut change = serde_json::Map::new();
+                        if let Some(previous) = old.get(field) {
+                            change.insert("previous".into(), previous.clone());
+                        }
+                        if let Some(current) = new.get(field) {
+                            change.insert("current".into(), current.clone());
+                        }
+                        delta.insert(field.into(), Value::Object(change));
+                    }
+                }
+                if !delta.is_empty() {
+                    delta.insert("id".into(), new["id"].clone());
+                    events.push(("downloads.onChanged", Value::Object(delta)));
+                }
+            }
+        }
+    }
+    events
+}
+
 /// `downloads.DownloadItem`.
 fn download_item(found: &crate::downloads::Download) -> Value {
     use crate::downloads::DownloadState;
@@ -1072,5 +1126,46 @@ mod tests {
         .contains("not supported"));
         assert_eq!(iso(0), "1970-01-01T00:00:00.000Z");
         assert_eq!(iso(1_796_516_886_392), "2026-12-06T00:28:06.392Z");
+    }
+
+    #[test]
+    fn a_look_at_the_downloads_tells_what_began_changed_and_went() {
+        let mut conn = open_memory_connection(&PROFILE_SCHEMA).unwrap();
+        let first =
+            crate::downloads::insert(&conn, "https://a.example/a.zip", "C:/d/a.zip", "", 5, false)
+                .unwrap();
+        let second =
+            crate::downloads::insert(&conn, "https://a.example/b.zip", "C:/d/b.zip", "", 5, false)
+                .unwrap();
+        let before = download_items(&conn).unwrap();
+        crate::downloads::finish(
+            &conn,
+            second,
+            crate::downloads::DownloadState::Completed,
+            None,
+            None,
+        )
+        .unwrap();
+        crate::downloads::remove(&conn, first).unwrap();
+        let third =
+            crate::downloads::insert(&conn, "https://a.example/c.zip", "C:/d/c.zip", "", 5, false)
+                .unwrap();
+        let events = download_events(&before, &download_items(&conn).unwrap());
+        let names: Vec<_> = events.iter().map(|(name, _)| *name).collect();
+        assert_eq!(
+            names,
+            [
+                "downloads.onErased",
+                "downloads.onCreated",
+                "downloads.onChanged"
+            ]
+        );
+        assert_eq!(events[0].1, json!(first));
+        assert_eq!(events[1].1["id"], third);
+        assert_eq!(events[2].1["id"], second);
+        assert_eq!(events[2].1["state"]["previous"], "in_progress");
+        assert_eq!(events[2].1["state"]["current"], "complete");
+        assert!(download_events(&before, &before).is_empty());
+        let _ = &mut conn;
     }
 }

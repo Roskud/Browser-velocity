@@ -749,6 +749,17 @@ impl Host {
         self.runtime.wants_cookie_changes()
     }
 
+    /// Does an extension listen to the downloads' events?
+    pub fn wants_download_changes(&self) -> bool {
+        self.runtime.wants_download_changes()
+    }
+
+    /// Downloads changed since the last look.
+    pub fn downloads_changed(&mut self, events: &[(&'static str, serde_json::Value)]) {
+        let effects = self.runtime.downloads_changed(events);
+        self.send(effects);
+    }
+
     /// Cookies changed since the last look (see
     /// [`Runtime::cookies_changed`]).
     pub fn cookies_changed(&mut self, changes: &[(super::cookies_api::Rec, bool, &'static str)]) {
