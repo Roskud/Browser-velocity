@@ -170,7 +170,7 @@ pub fn run(report: &Path) -> i32 {
                     hardware_acceleration: true,
                 },
             )
-            .map(|args| args.split(' ').map(str::to_string).collect())
+            .map(|args| crate::webview::args::split_browser_args(&args))
             .unwrap_or_default(),
         },
         wake,

@@ -570,3 +570,51 @@ mod tests {
         check_args_are_safe("--disable-features=msWebOOUI,msPdfOOUI --disable-gpu").unwrap();
     }
 }
+
+/// The arguments of [`build_browser_args`] one by one, as a process would get
+/// them: split at spaces outside double quotes, the quotes taken away (CEF
+/// takes each switch on its own; WebView2 takes the whole line).
+pub fn split_browser_args(args: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut quoted = false;
+    let mut any = false;
+    for c in args.chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                any = true;
+            }
+            ' ' if !quoted => {
+                if any || !current.is_empty() {
+                    out.push(std::mem::take(&mut current));
+                }
+                any = false;
+            }
+            c => current.push(c),
+        }
+    }
+    if any || !current.is_empty() {
+        out.push(current);
+    }
+    out
+}
+
+#[cfg(test)]
+mod split_tests {
+    use super::split_browser_args;
+
+    #[test]
+    fn a_quoted_value_stays_one_argument() {
+        assert_eq!(
+            split_browser_args(
+                "--disable-quic  --host-resolver-rules=\"MAP * ~NOTFOUND , EXCLUDE 127.0.0.1\" --x=1"
+            ),
+            vec![
+                "--disable-quic".to_string(),
+                "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1".to_string(),
+                "--x=1".to_string(),
+            ]
+        );
+    }
+}
