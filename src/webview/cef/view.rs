@@ -1216,7 +1216,8 @@ impl Default for Options {
     }
 }
 
-/// A page in a child window of the browser's.
+/// A page in a child window of the browser's. A clone is the same page.
+#[derive(Clone)]
 pub struct ContentView {
     shared: Rc<Shared>,
 }

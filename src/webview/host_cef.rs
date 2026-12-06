@@ -53,6 +53,8 @@ fn context_of(net: &NetContext) -> Result<Rc<Context>> {
             .map(|name| name.to_os_string())
             .unwrap_or_else(|| "default".into()),
     );
+    // CEF makes no profile in a folder whose parent is missing.
+    std::fs::create_dir_all(&folder).map_err(|err| HostError::Platform(err.to_string()))?;
     let context = Rc::new(
         Context::new(&ContextSpec {
             data_dir: Some(folder),
@@ -299,6 +301,8 @@ impl UiView {
 }
 
 /// Clears data of the profile a view belongs to, by the DevTools protocol.
+/// Site storage is cleared site by site - CEF has no call for all of them -
+/// for every site the profile holds a cookie of; the cookies go after.
 fn clear_data(
     view: &cef_view::ContentView,
     kinds: DataKinds,
@@ -308,18 +312,50 @@ fn clear_data(
     if kinds.cache {
         calls.push(("Network.clearBrowserCache", "{}".into()));
     }
-    if kinds.cookies {
-        calls.push(("Network.clearBrowserCookies", "{}".into()));
-    }
-    if kinds.site_storage {
-        calls.push((
-            "Storage.clearDataForOrigin",
-            r#"{"origin":"*","storageTypes":"local_storage,indexeddb,websql,service_workers,cache_storage,file_systems,shader_cache"}"#.into(),
-        ));
-    }
     // Saved passwords and form data are the browser's own (its database),
     // cleared there: the engine keeps none of its own on CEF.
-    run_calls(view, calls, Box::new(done));
+    if !kinds.site_storage {
+        if kinds.cookies {
+            calls.push(("Network.clearBrowserCookies", "{}".into()));
+        }
+        run_calls(view, calls, Box::new(done));
+        return;
+    }
+    let view_for_sites = view.clone();
+    let cookies = kinds.cookies;
+    view.devtools_call("Network.getAllCookies", "{}", move |answer| {
+        let answer = match answer {
+            Ok(answer) => answer,
+            Err(err) => return done(Err(format!("Network.getAllCookies: {err}"))),
+        };
+        for origin in cookie_origins(&answer) {
+            let params = serde_json::json!({"origin": origin, "storageTypes": "all"}).to_string();
+            calls.push(("Storage.clearDataForOrigin", params));
+        }
+        if cookies {
+            calls.push(("Network.clearBrowserCookies", "{}".into()));
+        }
+        run_calls(&view_for_sites, calls, Box::new(done));
+    });
+}
+
+/// The origins (both schemes) of the sites cookies are kept for.
+fn cookie_origins(answer: &str) -> Vec<String> {
+    let value: serde_json::Value = serde_json::from_str(answer).unwrap_or_default();
+    let mut hosts: Vec<String> = value["cookies"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|cookie| cookie["domain"].as_str())
+        .map(|domain| domain.trim_start_matches('.').to_ascii_lowercase())
+        .filter(|host| !host.is_empty())
+        .collect();
+    hosts.sort();
+    hosts.dedup();
+    hosts
+        .into_iter()
+        .flat_map(|host| [format!("https://{host}"), format!("http://{host}")])
+        .collect()
 }
 
 /// What is done when data has been cleared (or could not be).
@@ -422,5 +458,24 @@ fn round_corners(hwnd: isize, radius_dip: f64) {
         if SetWindowRgn(hwnd, Some(region), true) == 0 {
             let _ = DeleteObject(HGDIOBJ::from(region));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cookie_origins;
+
+    #[test]
+    fn the_sites_of_cookies_are_their_origins_once() {
+        let answer = r#"{"cookies":[{"domain":".Example.com"},{"domain":"example.com"},{"domain":"a.test"}]}"#;
+        assert_eq!(
+            cookie_origins(answer),
+            vec![
+                "https://a.test",
+                "http://a.test",
+                "https://example.com",
+                "http://example.com"
+            ]
+        );
     }
 }
