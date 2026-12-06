@@ -88,7 +88,7 @@ jobs:
     defaults:
       run:
         # Git's bash: a plain `bash` on this machine is WSL's.
-        shell: C:\Program Files\Git\bin\bash.exe --noprofile --norc -e -o pipefail {0}
+        shell: C:\PROGRA~1\Git\bin\bash.exe --noprofile --norc -e -o pipefail {0}
     steps:
       - uses: actions/checkout@v4
       - name: Tools
