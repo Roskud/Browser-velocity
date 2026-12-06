@@ -159,6 +159,7 @@
     "windows.onCreated": event(),
     "windows.onRemoved": event(),
     "windows.onFocusChanged": event(),
+    "windows.onBoundsChanged": event(),
     "permissions.onAdded": event(),
     "permissions.onRemoved": event(),
   };
@@ -476,6 +477,7 @@
     onCreated: events["windows.onCreated"],
     onRemoved: events["windows.onRemoved"],
     onFocusChanged: events["windows.onFocusChanged"],
+    onBoundsChanged: events["windows.onBoundsChanged"],
   };
 
   const declarativeNetRequest = {

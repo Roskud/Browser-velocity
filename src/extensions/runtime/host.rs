@@ -1321,6 +1321,18 @@ mod tests {
             sent[0].contains("windows.onCreated") && sent[0].contains("\"id\":3"),
             "{sent:?}"
         );
+        // A window that moved is told, a private one's moving is not.
+        let mut moved = window(1, false);
+        moved.left += 5;
+        let mut private_moved = window(2, true);
+        private_moved.width += 1;
+        host.set_windows(vec![moved, private_moved, window(3, false)]);
+        let sent = taken(&log);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(
+            sent[0].contains("windows.onBoundsChanged") && sent[0].contains("\"id\":1"),
+            "{sent:?}"
+        );
         host.window_focused(Some(2));
         assert!(taken(&log)[0].contains("\"args\":[-1]"));
         host.window_focused(Some(1));

@@ -511,6 +511,19 @@ impl Runtime {
                     json!({"type": "event", "name": "windows.onRemoved", "args": [window.id]}),
                 );
             }
+            // A window that moved or changed its size.
+            for window in self.windows.iter().filter(|window| visible(window)) {
+                let moved = before.iter().any(|was| {
+                    was.id == window.id
+                        && (was.left, was.top, was.width, was.height)
+                            != (window.left, window.top, window.width, window.height)
+                });
+                if moved {
+                    let focused = self.focused_window == Some(window.id);
+                    events.push(json!({"type": "event", "name": "windows.onBoundsChanged",
+                        "args": [super::windows_api::window_json(window, focused, None)]}));
+                }
+            }
             self.to_listeners(&ext.id, events, &mut effects);
         }
         effects

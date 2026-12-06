@@ -361,7 +361,7 @@ content scripts), это работа в движке. Это относится
   `downloads.download`, `sidePanel`, `omnibox`,
   `tabGroups`, `declarativeContent`, `fontSettings`,
   `runtime.getContexts`, `tabs.detectLanguage/group`,
-  `windows.onBoundsChanged`, `proxy`, `privacy`, `browsingData`,
+  `proxy`, `privacy`, `browsingData`,
   `readingList`, `devtools.*`. Chromium (WebView2) даёт расширениям все
   `chrome.*`; runtime браузера — только перечисленное в этом файле.
 - В окне расширения (popup под кнопкой на панели) нет автозаполнения форм и
