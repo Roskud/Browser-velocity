@@ -104,18 +104,18 @@ jobs:
       - name: Build
         run: |
           set -o pipefail
-          cargo build --release --features cef-engine --bin velocity 2>&1 | grep -v "^\s*Compiling " | tail -n 80
+          cargo build --profile fastrel --features cef-engine --bin velocity 2>&1 | grep -v "^\s*Compiling " | tail -n 80
       - name: CEF's files next to the program
         run: |
-          dll=$(find target -name libcef.dll -not -path "target/release/libcef.dll" | head -n 1)
+          dll=$(find target -name libcef.dll -not -path "target/fastrel/libcef.dll" | head -n 1)
           echo "CEF from: $dll"
           test -n "$dll"
           from=$(dirname "$dll")
-          find "$from" -maxdepth 1 -type f ! -name "*.exe" -exec cp -f {} target/release/ \;
-          mkdir -p target/release/locales
-          cp -f "$from"/locales/* target/release/locales/
+          find "$from" -maxdepth 1 -type f ! -name "*.exe" -exec cp -f {} target/fastrel/ \;
+          mkdir -p target/fastrel/locales
+          cp -f "$from"/locales/* target/fastrel/locales/
       - name: Run the engine check
-        working-directory: target/release
+        working-directory: target/fastrel
         run: |
           set +e
           timeout 180 ./velocity.exe --cef-check "$RUNNER_TEMP/cef-check-report.json"
