@@ -128,15 +128,6 @@ pub enum ViewEvent {
         code: i32,
         text: String,
     },
-    /// A site asks for a user name and password (HTTP Basic/Digest, or a
-    /// proxy): answered with [`ContentView::answer_login`].
-    Login {
-        id: u64,
-        origin: String,
-        proxy: bool,
-        realm: String,
-        scheme: String,
-    },
     /// The address under the pointer (a link), or empty.
     Status(String),
     /// The page went into or out of full screen.
@@ -217,7 +208,6 @@ enum Waiting {
     Media(MediaAccessCallback, u32),
     Dialog(JsdialogCallback),
     Files(FileDialogCallback),
-    Login(AuthCallback),
     Download(BeforeDownloadCallback),
 }
 
@@ -321,6 +311,9 @@ pub struct NetPolicy {
     pub main_empty_error: std::sync::atomic::AtomicBool,
     /// The address of the page's last main-frame request.
     pub main_url: std::sync::Mutex<String>,
+    /// The credentials the page answers the browser's proxy with (the
+    /// gateway's front door: its context and this run's secret).
+    pub proxy_login: Option<(String, String)>,
 }
 
 /// The host of an address, if it has one.
@@ -431,7 +424,6 @@ fn refuse(waiting: Waiting) {
         Waiting::Media(callback, _) => callback.cancel(),
         Waiting::Dialog(callback) => callback.cont(0, None),
         Waiting::Files(callback) => callback.cancel(),
-        Waiting::Login(callback) => callback.cancel(),
         // Not continued: CEF drops the download.
         Waiting::Download(_) => {}
     }
@@ -1082,30 +1074,28 @@ wrap_request_handler! {
             i32::from(!allowed)
         }
 
+        // Called on CEF's IO thread: only `net` is touched here. The
+        // browser's proxy is answered at once; a site's login is not given
+        // (the browser's own dialog for it comes in stage 2).
         #[allow(clippy::too_many_arguments)]
         fn auth_credentials(
             &self,
             _browser: Option<&mut Browser>,
-            origin_url: Option<&CefString>,
+            _origin_url: Option<&CefString>,
             is_proxy: ::std::os::raw::c_int,
             _host: Option<&CefString>,
             _port: ::std::os::raw::c_int,
-            realm: Option<&CefString>,
-            scheme: Option<&CefString>,
+            _realm: Option<&CefString>,
+            _scheme: Option<&CefString>,
             callback: Option<&mut AuthCallback>,
         ) -> ::std::os::raw::c_int {
-            let Some(callback) = callback else {
-                return 0;
-            };
-            let id = self.shared.wait(Waiting::Login(callback.clone()));
-            self.shared.send(ViewEvent::Login {
-                id,
-                origin: text(origin_url),
-                proxy: is_proxy == 1,
-                realm: text(realm),
-                scheme: text(scheme),
-            });
-            1
+            match (is_proxy == 1, &self.net.proxy_login, callback) {
+                (true, Some((user, secret)), Some(callback)) => {
+                    callback.cont(Some(&CefString::from(user.as_str())), Some(&CefString::from(secret.as_str())));
+                    1
+                }
+                _ => 0,
+            }
         }
 
         fn on_certificate_error(
@@ -1734,24 +1724,6 @@ impl ContentView {
     /// Are downloads of this page still running?
     pub fn has_active_downloads(&self) -> bool {
         !self.shared.downloads.borrow().is_empty()
-    }
-
-    /// The browser's answer to [`ViewEvent::Login`]: `None` cancels.
-    pub fn answer_login(&self, id: u64, login: Option<(&str, &str)>) {
-        let waiting = self.shared.waiting.borrow_mut().remove(&id);
-        match waiting {
-            Some(Waiting::Login(callback)) => match login {
-                Some((user, password)) => callback.cont(
-                    Some(&CefString::from(user)),
-                    Some(&CefString::from(password)),
-                ),
-                None => callback.cancel(),
-            },
-            Some(other) => {
-                self.shared.waiting.borrow_mut().insert(id, other);
-            }
-            None => {}
-        }
     }
 
     /// An editing command in the focused frame (the browser's menu).

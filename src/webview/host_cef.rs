@@ -232,10 +232,6 @@ fn ui_event(flavor: UrlFlavor, sink: &ViewSink, event: cef_view::ViewEvent) {
             tracing::error!(status, code, %text, "the renderer of the browser's UI ended");
         }
         // No dialog, menu or permission of the engine's in the UI.
-        Cef::Dialog { .. }
-        | Cef::Permission { .. }
-        | Cef::FileDialog { .. }
-        | Cef::Login { .. } => {}
         _ => {}
     }
 }
@@ -612,7 +608,6 @@ pub fn create_content_view(
         let blocked = state.blocked.clone();
         let password_assist = spec.settings.password_assist;
         let private = spec.private;
-        let context_name = context.name.clone();
         Owner {
             events: Box::new(move |event| {
                 tab_event(
@@ -623,7 +618,6 @@ pub fn create_content_view(
                         scale_hwnd,
                         password_assist,
                         private,
-                        context: &context_name,
                     },
                     event,
                 )
@@ -669,6 +663,7 @@ pub fn create_content_view(
                         }
                     }
                 })),
+                proxy_login: crate::proxy::front::login(&context.name),
                 ..Default::default()
             }),
         }
@@ -732,26 +727,23 @@ fn download_decision(
 
 /// What a tab's page reports, as the browser takes it.
 /// What a tab's events are read with.
-struct TabFacts<'a> {
+struct TabFacts {
     scale_hwnd: isize,
     password_assist: bool,
     private: bool,
-    /// The network context the tab belongs to.
-    context: &'a str,
 }
 
 fn tab_event(
     shared: &ContentShared,
     state: &TabState,
     sink: &ViewSink,
-    facts: TabFacts<'_>,
+    facts: TabFacts,
     event: cef_view::ViewEvent,
 ) {
     let TabFacts {
         scale_hwnd,
         password_assist,
         private,
-        context,
     } = facts;
     use super::events::DownloadEvent;
     use cef_view::ViewEvent as Cef;
@@ -1056,20 +1048,6 @@ fn tab_event(
         } => {
             if let Some(page) = state.page.borrow().clone() {
                 ask_for_files(scale_hwnd, page, id, mode, &title);
-            }
-        }
-        Cef::Login { id, proxy, .. } => {
-            if let Some(page) = state.page.borrow().as_ref() {
-                // The gateway's front door asks which context this is: the
-                // tab's own, with this run's secret. A site's login waits
-                // for the browser's own dialog (stage 2): none is given.
-                let login = proxy.then(|| crate::proxy::front::login(context)).flatten();
-                page.answer_login(
-                    id,
-                    login
-                        .as_ref()
-                        .map(|(user, secret)| (user.as_str(), secret.as_str())),
-                );
             }
         }
         Cef::Status(_) => {}
