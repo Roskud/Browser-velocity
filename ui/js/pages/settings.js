@@ -2078,7 +2078,11 @@ function aboutView() {
         h("div.about-status", { class: kind }, mark, h("span", { text: words })),
         problem ? h("div.desc.about-problem", { text: problem }) : null,
         h("div.desc.about-version", { text: versionLine() }),
-        appInfo && appInfo.engine_version ? h("div.desc.about-version", { text: t("about.engine_line", { version: appInfo.engine_version }) }) : null
+        appInfo && appInfo.engine ? h("div.desc.about-version", {
+          text: appInfo.engine_version
+            ? t("about.engine_line", { engine: appInfo.engine, version: appInfo.engine_version })
+            : appInfo.engine,
+        }) : null
       ),
       h("div.control.about-actions", actions)
     ),
