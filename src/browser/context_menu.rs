@@ -65,6 +65,8 @@ pub struct ContextTarget {
     /// The menu is a page's list to choose from (a `<select>`, for an
     /// engine that has the browser show it): its entries are all there is.
     pub choice_list: bool,
+    /// The click was on a text the user can type in.
+    pub is_editable: bool,
 }
 
 /// What the menu depends on besides the target.

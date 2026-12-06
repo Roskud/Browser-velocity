@@ -651,6 +651,7 @@ impl BrowserWindow {
                         source_url: target.source_url.clone(),
                         is_image: target.is_image,
                         selection: target.selection.clone(),
+                        is_editable: target.is_editable,
                     };
                     let private = self.private;
                     let installed = &core.extensions_installed;

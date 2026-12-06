@@ -8,9 +8,9 @@
 //! background is told `onInstalled` and makes them again. A menu shows an
 //! extension's entries under its name; an entry with a parent is shown as
 //! `parent › entry`, and a parent with entries of its own only through
-//! them. Separators, icons and the contexts `frame`, `editable`, `video`,
-//! `audio` and `launcher` are not offered (the engine does not tell what a
-//! click was on beyond link, image, selection and page).
+//! them. Separators, icons and the contexts `frame`, `video`, `audio` and
+//! `launcher` are not offered (the engine does not tell what a click was on
+//! beyond link, image, selection, editable text and page).
 
 use std::collections::BTreeMap;
 
@@ -29,11 +29,13 @@ pub struct Target {
     pub source_url: Option<String>,
     pub is_image: bool,
     pub selection: Option<String>,
+    /// The click was on a text the user can type in.
+    pub is_editable: bool,
 }
 
 impl Target {
     fn is_plain_page(&self) -> bool {
-        self.link_url.is_none() && !self.is_image && self.selection.is_none()
+        self.link_url.is_none() && !self.is_image && self.selection.is_none() && !self.is_editable
     }
 
     /// Does an entry for `context` apply here?
@@ -43,6 +45,7 @@ impl Target {
             "page" => self.is_plain_page(),
             "selection" => self.selection.is_some(),
             "link" => self.link_url.is_some(),
+            "editable" => self.is_editable,
             "image" => self.is_image && self.source_url.is_some(),
             _ => false,
         }
@@ -409,7 +412,7 @@ impl Menus {
         if let Some(selection) = &target.selection {
             info.insert("selectionText".into(), json!(selection));
         }
-        info.insert("editable".into(), json!(false));
+        info.insert("editable".into(), json!(target.is_editable));
         info.insert("frameId".into(), json!(0));
         if matches!(kind.as_str(), "checkbox" | "radio") {
             info.insert("wasChecked".into(), json!(was));
@@ -500,6 +503,27 @@ mod tests {
         // The page is not what was clicked once there is a selection.
         assert_eq!(ids(&selected), ["s"]);
         assert_eq!(menus.shown(&selected)[0].label, "Look up two words");
+        // A text field is not the page either: the entry for it shows there.
+        menus
+            .create(&json!({"id": "e", "title": "Fill", "contexts": ["editable"]}))
+            .unwrap();
+        let ids = |target: &Target| -> Vec<String> {
+            menus
+                .shown(target)
+                .into_iter()
+                .map(|shown| shown.id)
+                .collect()
+        };
+        let field = Target {
+            is_editable: true,
+            ..target()
+        };
+        assert_eq!(ids(&field), ["e"]);
+        assert_eq!(ids(&target()), ["p"]);
+        assert_eq!(
+            menus.clone().clicked("e", &field).unwrap()["editable"],
+            true
+        );
         let link = Target {
             link_url: Some("https://a.example/x".into()),
             ..target()

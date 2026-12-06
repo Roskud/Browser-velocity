@@ -563,6 +563,9 @@ impl ViewCore {
             is_image: flags.contains("Image"),
             selection: None,
             choice_list: false,
+            is_editable: info
+                .flags
+                .contains(servo::ContextMenuElementInformationFlags::EditableText),
         };
         self.menus.borrow_mut().insert(request, menu);
         let sink = self.sink.clone();
