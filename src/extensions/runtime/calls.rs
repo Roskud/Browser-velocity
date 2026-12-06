@@ -47,8 +47,9 @@ pub struct Extension {
     offscreen: bool,
     /// Its pages listen to `cookies.onChanged`.
     cookie_listener: bool,
-    /// Its pages listen to `downloads.onCreated`, `onChanged` or `onErased`.
-    download_listener: bool,
+    /// The namespaces (`downloads`, `history`, `bookmarks`) whose events its
+    /// pages listen to: the browser looks at the data while one does.
+    watching: std::collections::BTreeSet<String>,
     /// Its notifications shown and not cleared, by id (`chrome.notifications`).
     notifications: BTreeMap<String, (String, String)>,
     /// `storage.session.setAccessLevel`: its content scripts may use its
@@ -121,7 +122,7 @@ impl Extension {
             notifications: BTreeMap::new(),
             offscreen: false,
             cookie_listener: false,
-            download_listener: false,
+            watching: std::collections::BTreeSet::new(),
             session_for_content_scripts: false,
         }
     }
@@ -797,22 +798,24 @@ impl Runtime {
             .any(|ext| ext.cookie_listener && ext.access.has("cookies"))
     }
 
-    /// Does an extension listen to the downloads' events?
-    pub fn wants_download_changes(&self) -> bool {
+    /// Does an extension listen to the events of `namespace` (`downloads`,
+    /// `history`, `bookmarks`)?
+    pub fn wants_changes_of(&self, namespace: &str) -> bool {
         self.extensions
             .values()
-            .any(|ext| ext.download_listener && ext.access.has("downloads"))
+            .any(|ext| ext.watching.contains(namespace) && ext.access.has(namespace))
     }
 
-    /// Downloads changed: `events` are (event name, its one argument).
-    pub fn downloads_changed(&self, events: &[(&'static str, Value)]) -> Effects {
+    /// Data of `namespace` changed: `events` are (event name, its
+    /// arguments).
+    pub fn data_changed(&self, namespace: &str, events: &[(&'static str, Vec<Value>)]) -> Effects {
         let mut effects = Effects::default();
         for ext in self.extensions.values() {
-            if !ext.download_listener || !ext.access.has("downloads") {
+            if !ext.watching.contains(namespace) || !ext.access.has(namespace) {
                 continue;
             }
-            for (name, argument) in events {
-                let message = json!({"type": "event", "name": name, "args": [argument]});
+            for (name, arguments) in events {
+                let message = json!({"type": "event", "name": name, "args": arguments});
                 for part in self.router.running_of(&ext.id) {
                     if !matches!(part.place, Place::ContentScript { .. }) {
                         effects.to(&part, message.clone());
@@ -1562,15 +1565,20 @@ impl Runtime {
                 ext.cookie_listener = method == "cookies.listen";
                 Outcome::Now(Ok(None))
             }
-            "downloads.listen" | "downloads.unlisten" => {
+            "downloads.listen" | "downloads.unlisten" | "history.listen" | "history.unlisten"
+            | "bookmarks.listen" | "bookmarks.unlisten" => {
                 let ext = self
                     .extensions
                     .get_mut(extension)
                     .expect("checked in from_part");
-                if !ext.access.has("downloads") {
-                    return fail("The \"downloads\" permission is required.");
+                if !ext.access.has(namespace) {
+                    return fail(format!("The \"{namespace}\" permission is required."));
                 }
-                ext.download_listener = method == "downloads.listen";
+                if name == "listen" {
+                    ext.watching.insert(namespace.to_string());
+                } else {
+                    ext.watching.remove(namespace);
+                }
                 Outcome::Now(Ok(None))
             }
             "cookies.getAllCookieStores" => {

@@ -145,6 +145,11 @@
     "commands.onCommand": event(),
     "contextMenus.onClicked": event(),
     "cookies.onChanged": event(),
+    "history.onVisited": event(),
+    "bookmarks.onCreated": event(),
+    "bookmarks.onRemoved": event(),
+    "bookmarks.onChanged": event(),
+    "bookmarks.onMoved": event(),
     "downloads.onCreated": event(),
     "downloads.onChanged": event(),
     "downloads.onErased": event(),
@@ -718,8 +723,7 @@
   function listened(space, name) {
     const base = events[name];
     const watch = () => {
-      const any = ["downloads.onCreated", "downloads.onChanged", "downloads.onErased"].some((each) => events[each].hasListeners());
-      const wanted = space === "downloads" ? any : base.hasListeners();
+      const wanted = Object.keys(events).some((each) => each.startsWith(space + ".on") && events[each].hasListeners());
       call(space + (wanted ? ".listen" : ".unlisten"), []).catch(() => {});
     };
     return {
@@ -757,6 +761,8 @@
 
   // History and bookmarks, to read.
   const history = {
+    // `onVisitRemoved` is not offered.
+    onVisited: listened("history", "history.onVisited"),
     search: api("history.search"),
     getVisits: api("history.getVisits"),
     addUrl: api("history.addUrl"),
@@ -768,6 +774,10 @@
     get: api("topSites.get"),
   };
   const bookmarks = {
+    onCreated: listened("bookmarks", "bookmarks.onCreated"),
+    onRemoved: listened("bookmarks", "bookmarks.onRemoved"),
+    onChanged: listened("bookmarks", "bookmarks.onChanged"),
+    onMoved: listened("bookmarks", "bookmarks.onMoved"),
     getTree: api("bookmarks.getTree"),
     get: api("bookmarks.get"),
     getChildren: api("bookmarks.getChildren"),

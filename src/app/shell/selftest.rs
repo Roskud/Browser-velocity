@@ -4396,6 +4396,9 @@ chrome.webNavigation.onHistoryStateUpdated.addListener((details) => { lastHistor
 chrome.webNavigation.onDOMContentLoaded.addListener((details) => { lastDom = details.url; });
 chrome.downloads.onCreated.addListener(() => {});
 chrome.downloads.onChanged.addListener(() => {});
+chrome.history.onVisited.addListener(() => {});
+const markEvents = [];
+chrome.bookmarks.onCreated.addListener((id, mark) => { if (mark.url === "https://velocity-selftest.example/mark") markEvents.push(id); });
 const cookieEvents = [];
 chrome.cookies.onChanged.addListener((info) => { if (info.cookie.name === "vt") cookieEvents.push(info.removed ? "removed" : "added"); });
 const until = (test, ms) => new Promise((done) => { const started = Date.now(); const poll = () => (test() || Date.now() - started > ms ? done() : setTimeout(poll, 100)); poll(); });
@@ -4437,11 +4440,11 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
           .then(() => chrome.history.search({ text: "velocity-selftest.example", maxResults: 5 }))
           .then((found) => chrome.history.deleteUrl({ url: address }).then(() => chrome.history.search({ text: "velocity-selftest.example", maxResults: 5 })).then((gone) =>
             chrome.bookmarks.create({ title: "Self-test", url: "https://velocity-selftest.example/mark" })
-              .then((mark) => chrome.bookmarks.update(mark.id, { title: "Self-test 2" })
+              .then((mark) => until(() => markEvents.length > 0, 4000).then(() => chrome.bookmarks.update(mark.id, { title: "Self-test 2" }))
                 .then((renamed) => chrome.bookmarks.search({ url: "https://velocity-selftest.example/mark" })
                   .then((hits) => chrome.bookmarks.remove(mark.id).then(() => chrome.bookmarks.search({ url: "https://velocity-selftest.example/mark" })
                     .then((after) => respond({ pages: Array.isArray(pages) ? pages.length : -1, top: Array.isArray(top) && Array.isArray(closed), root: tree[0].id, roots: tree[0].children.length,
-                      added: found.length, deleted: gone.length, downloads: Array.isArray(listed) ? listed.length : -1, download: String(refused), renamed: renamed.title, hits: hits.length, after: after.length })))))))));
+                      created: markEvents.length, added: found.length, deleted: gone.length, downloads: Array.isArray(listed) ? listed.length : -1, download: String(refused), renamed: renamed.title, hits: hits.length, after: after.length })))))))));
       })
       .catch((error) => respond({ error: String((error && error.message) || error) }));
     return true;
@@ -4769,6 +4772,7 @@ fn step_extension_host(test: &mut SelfTest, app: &mut App, first: bool) -> Poll 
                         || data["root"] != "0"
                         || data["roots"].as_u64().unwrap_or(0) < 1
                         || data["pages"].as_i64().unwrap_or(-1) < 0
+                        || data["created"] != 1
                         || data["added"] != 1
                         || data["deleted"] != 0
                         || data["renamed"] != "Self-test 2"

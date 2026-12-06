@@ -710,7 +710,7 @@ pub fn download_items(conn: &Connection) -> std::result::Result<Vec<Value>, Stri
 /// What an extension hears of the change from `before` to `after` (both
 /// from [`download_items`]): `onCreated` with the item, `onErased` with the
 /// id, `onChanged` with each field that differs as `{previous, current}`.
-pub fn download_events(before: &[Value], after: &[Value]) -> Vec<(&'static str, Value)> {
+pub fn download_events(before: &[Value], after: &[Value]) -> Vec<(&'static str, Vec<Value>)> {
     const FIELDS: [&str; 8] = [
         "state",
         "paused",
@@ -724,12 +724,12 @@ pub fn download_events(before: &[Value], after: &[Value]) -> Vec<(&'static str, 
     let mut events = Vec::new();
     for old in before {
         if !after.iter().any(|new| new["id"] == old["id"]) {
-            events.push(("downloads.onErased", old["id"].clone()));
+            events.push(("downloads.onErased", vec![old["id"].clone()]));
         }
     }
     for new in after {
         match before.iter().find(|old| old["id"] == new["id"]) {
-            None => events.push(("downloads.onCreated", new.clone())),
+            None => events.push(("downloads.onCreated", vec![new.clone()])),
             Some(old) => {
                 let mut delta = serde_json::Map::new();
                 for field in FIELDS {
@@ -746,7 +746,98 @@ pub fn download_events(before: &[Value], after: &[Value]) -> Vec<(&'static str, 
                 }
                 if !delta.is_empty() {
                     delta.insert("id".into(), new["id"].clone());
-                    events.push(("downloads.onChanged", Value::Object(delta)));
+                    events.push(("downloads.onChanged", vec![Value::Object(delta)]));
+                }
+            }
+        }
+    }
+    events
+}
+
+/// The pages visited most lately, as `HistoryItem`s (what `history.onVisited`
+/// is told from).
+pub fn history_items(conn: &Connection) -> std::result::Result<Vec<Value>, String> {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT id, url, title, visit_count, typed_count, last_visit
+             FROM history_urls ORDER BY last_visit DESC LIMIT 100",
+        )
+        .map_err(|error| error.to_string())?;
+    let rows = stmt
+        .query_map([], history_item)
+        .map_err(|error| error.to_string())?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|error| error.to_string())
+}
+
+/// `history.onVisited` for each page visited since `before`.
+pub fn history_events(before: &[Value], after: &[Value]) -> Vec<(&'static str, Vec<Value>)> {
+    after
+        .iter()
+        .rev()
+        .filter(|new| {
+            before
+                .iter()
+                .find(|old| old["id"] == new["id"])
+                .is_none_or(|old| {
+                    old["lastVisitTime"] != new["lastVisitTime"]
+                        || old["visitCount"] != new["visitCount"]
+                })
+        })
+        .map(|new| ("history.onVisited", vec![new.clone()]))
+        .collect()
+}
+
+/// Every bookmark and folder, flat, as `BookmarkTreeNode`s.
+pub fn bookmark_items(conn: &Connection) -> std::result::Result<Vec<Value>, String> {
+    fn flatten(nodes: &[crate::bookmarks::BookmarkNode], out: &mut Vec<Value>) {
+        for each in nodes {
+            out.push(node(&each.bookmark));
+            flatten(&each.children, out);
+        }
+    }
+    let roots = crate::bookmarks::tree(conn).map_err(|error| error.to_string())?;
+    let mut out = Vec::new();
+    flatten(&roots, &mut out);
+    Ok(out)
+}
+
+/// What an extension hears of the change of the bookmarks: `onCreated`,
+/// `onRemoved`, `onChanged` (title or address) and `onMoved` (to another
+/// folder: a place shifted by what came or went before it is not told).
+pub fn bookmark_events(before: &[Value], after: &[Value]) -> Vec<(&'static str, Vec<Value>)> {
+    let mut events = Vec::new();
+    for old in before {
+        if !after.iter().any(|new| new["id"] == old["id"]) {
+            events.push((
+                "bookmarks.onRemoved",
+                vec![
+                    old["id"].clone(),
+                    json!({"parentId": old["parentId"], "index": old["index"], "node": old}),
+                ],
+            ));
+        }
+    }
+    for new in after {
+        match before.iter().find(|old| old["id"] == new["id"]) {
+            None => events.push(("bookmarks.onCreated", vec![new["id"].clone(), new.clone()])),
+            Some(old) => {
+                if old["title"] != new["title"] || old["url"] != new["url"] {
+                    let mut change = json!({"title": new["title"]});
+                    if let Some(url) = new.get("url") {
+                        change["url"] = url.clone();
+                    }
+                    events.push(("bookmarks.onChanged", vec![new["id"].clone(), change]));
+                }
+                if old["parentId"] != new["parentId"] {
+                    events.push((
+                        "bookmarks.onMoved",
+                        vec![
+                            new["id"].clone(),
+                            json!({"parentId": new["parentId"], "index": new["index"],
+                                   "oldParentId": old["parentId"], "oldIndex": old["index"]}),
+                        ],
+                    ));
                 }
             }
         }
@@ -1160,12 +1251,61 @@ mod tests {
                 "downloads.onChanged"
             ]
         );
-        assert_eq!(events[0].1, json!(first));
-        assert_eq!(events[1].1["id"], third);
-        assert_eq!(events[2].1["id"], second);
-        assert_eq!(events[2].1["state"]["previous"], "in_progress");
-        assert_eq!(events[2].1["state"]["current"], "complete");
+        assert_eq!(events[0].1, [json!(first)]);
+        assert_eq!(events[1].1[0]["id"], third);
+        assert_eq!(events[2].1[0]["id"], second);
+        assert_eq!(events[2].1[0]["state"]["previous"], "in_progress");
+        assert_eq!(events[2].1[0]["state"]["current"], "complete");
         assert!(download_events(&before, &before).is_empty());
+        let _ = &mut conn;
+    }
+
+    #[test]
+    fn a_look_at_history_and_bookmarks_tells_visits_and_changes() {
+        let mut conn = open_memory_connection(&PROFILE_SCHEMA).unwrap();
+        let visit = |conn: &Connection, url: &str, time: i64| {
+            crate::history::record_visit(conn, url, "T", time, crate::history::Transition::Link)
+                .unwrap();
+        };
+        visit(&conn, "https://a.example/", 1_000);
+        let before = history_items(&conn).unwrap();
+        visit(&conn, "https://a.example/", 2_000);
+        visit(&conn, "https://b.example/", 3_000);
+        let told = history_events(&before, &history_items(&conn).unwrap());
+        let urls: Vec<_> = told
+            .iter()
+            .map(|(_, args)| args[0]["url"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(urls, ["https://a.example/", "https://b.example/"]);
+        assert!(history_events(&before, &before).is_empty());
+        // Bookmarks.
+        let first =
+            crate::bookmarks::add(&conn, 1, "One", Some("https://one.example/"), None).unwrap();
+        let second =
+            crate::bookmarks::add(&conn, 1, "Two", Some("https://two.example/"), None).unwrap();
+        let before = bookmark_items(&conn).unwrap();
+        crate::bookmarks::update(&conn, first, Some("Uno"), None).unwrap();
+        crate::bookmarks::move_to(&conn, second, 2, None).unwrap();
+        let third =
+            crate::bookmarks::add(&conn, 1, "Three", Some("https://three.example/"), None).unwrap();
+        let names: Vec<_> = bookmark_events(&before, &bookmark_items(&conn).unwrap())
+            .into_iter()
+            .map(|(name, args)| (name, args[0].clone()))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("bookmarks.onChanged", json!(first.to_string())),
+                ("bookmarks.onCreated", json!(third.to_string())),
+                ("bookmarks.onMoved", json!(second.to_string())),
+            ]
+        );
+        let with_third = bookmark_items(&conn).unwrap();
+        crate::bookmarks::remove(&conn, third).unwrap();
+        let gone = bookmark_events(&with_third, &bookmark_items(&conn).unwrap());
+        assert_eq!(gone.len(), 1);
+        assert_eq!(gone[0].0, "bookmarks.onRemoved");
+        assert_eq!(gone[0].1[0], json!(third.to_string()));
         let _ = &mut conn;
     }
 }

@@ -749,14 +749,18 @@ impl Host {
         self.runtime.wants_cookie_changes()
     }
 
-    /// Does an extension listen to the downloads' events?
-    pub fn wants_download_changes(&self) -> bool {
-        self.runtime.wants_download_changes()
+    /// Does an extension listen to the events of `namespace`?
+    pub fn wants_changes_of(&self, namespace: &str) -> bool {
+        self.runtime.wants_changes_of(namespace)
     }
 
-    /// Downloads changed since the last look.
-    pub fn downloads_changed(&mut self, events: &[(&'static str, serde_json::Value)]) {
-        let effects = self.runtime.downloads_changed(events);
+    /// Data of `namespace` changed since the last look.
+    pub fn data_changed(
+        &mut self,
+        namespace: &str,
+        events: &[(&'static str, Vec<serde_json::Value>)],
+    ) {
+        let effects = self.runtime.data_changed(namespace, events);
         self.send(effects);
     }
 

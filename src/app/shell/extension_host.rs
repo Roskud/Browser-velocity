@@ -42,8 +42,10 @@ pub struct ExtensionHost {
     /// The cookies as the last look found them (none before the first), for
     /// `cookies.onChanged`.
     cookies_seen: std::rc::Rc<RefCell<Option<Vec<cookies_api::Rec>>>>,
-    /// The downloads as the last look found them, for `downloads.onChanged`.
-    downloads_seen: Option<Vec<serde_json::Value>>,
+    /// The downloads, history and bookmarks as the last look found them.
+    data_seen: HashMap<&'static str, Vec<serde_json::Value>>,
+    /// Those whose first look was asked for (and may not be answered yet).
+    data_asked: std::collections::HashSet<&'static str>,
 }
 
 impl ExtensionHost {
@@ -82,12 +84,15 @@ impl App {
             self.extension_host.next_tick = Some(now + TICK_EVERY);
             shared::with(|host| host.tick(now_ms()));
             self.look_for_cookie_changes();
-            self.look_for_download_changes();
+            self.look_for_data_changes(false);
         } else if self.extension_host.cookies_seen.borrow().is_none() {
             // The first look is at once: what happens before it would be
             // missed, and a page that listens has just begun to.
             self.look_for_cookie_changes();
         }
+        // A page that listens has just begun to: its first look is at once
+        // (what happens before it would be missed).
+        self.look_for_data_changes(true);
         for out in shared::take_for_browser() {
             self.do_for_extensions(out);
         }
@@ -631,29 +636,47 @@ fn cookie_changes(
 }
 
 impl App {
-    /// `downloads.onCreated/onChanged/onErased`: while an extension listens,
-    /// the list of downloads is read once a tick and what differs from the
-    /// last look is told.
-    fn look_for_download_changes(&mut self) {
-        if !shared::with(|host| host.wants_download_changes()).unwrap_or(false) {
-            self.extension_host.downloads_seen = None;
-            return;
-        }
-        self.core.db_then(
-            |conn| Ok(crate::extensions::data_api::download_items(conn)),
-            move |app, result| {
-                let Ok(Ok(after)) = result else {
-                    return;
-                };
-                let before = app.extension_host.downloads_seen.replace(after.clone());
-                if let Some(before) = before {
-                    let events = crate::extensions::data_api::download_events(&before, &after);
-                    if !events.is_empty() {
-                        shared::with(|host| host.downloads_changed(&events));
+    /// The events of `downloads`, `history` and `bookmarks`: while an
+    /// extension listens, the data is read once a tick and what differs
+    /// from the last look is told (the database says nothing of changes).
+    fn look_for_data_changes(&mut self, first_only: bool) {
+        type Read = fn(&rusqlite::Connection) -> Result<Vec<serde_json::Value>, String>;
+        type Diff = fn(
+            &[serde_json::Value],
+            &[serde_json::Value],
+        ) -> Vec<(&'static str, Vec<serde_json::Value>)>;
+        use crate::extensions::data_api as api;
+        let spaces: [(&'static str, Read, Diff); 3] = [
+            ("downloads", api::download_items, api::download_events),
+            ("history", api::history_items, api::history_events),
+            ("bookmarks", api::bookmark_items, api::bookmark_events),
+        ];
+        for (space, read, diff) in spaces {
+            if !shared::with(|host| host.wants_changes_of(space)).unwrap_or(false) {
+                self.extension_host.data_seen.remove(space);
+                self.extension_host.data_asked.remove(space);
+                continue;
+            }
+            if first_only && !self.extension_host.data_asked.insert(space) {
+                continue;
+            }
+            self.extension_host.data_asked.insert(space);
+            self.core.db_then(
+                move |conn| Ok(read(conn)),
+                move |app, result| {
+                    let Ok(Ok(after)) = result else {
+                        return;
+                    };
+                    let before = app.extension_host.data_seen.insert(space, after.clone());
+                    if let Some(before) = before {
+                        let events = diff(&before, &after);
+                        if !events.is_empty() {
+                            shared::with(|host| host.data_changed(space, &events));
+                        }
                     }
-                }
-            },
-        );
+                },
+            );
+        }
     }
 
     /// `cookies.onChanged`: while an extension listens, the ordinary
