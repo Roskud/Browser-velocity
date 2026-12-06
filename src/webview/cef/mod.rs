@@ -112,6 +112,9 @@ wrap_app! {
             for switch in SWITCHES {
                 command_line.append_switch(Some(&CefString::from(*switch)));
             }
+            if elevated_for_good() {
+                command_line.append_switch(Some(&CefString::from("do-not-de-elevate")));
+            }
             for switch in self.switches.iter() {
                 let Some(switch) = switch.strip_prefix("--") else {
                     continue;
@@ -125,6 +128,53 @@ wrap_app! {
                 }
             }
         }
+    }
+}
+
+/// Whether this process has an administrator's rights it cannot give up:
+/// elevated, with no limited token beside it (User Account Control is off).
+/// Chromium will not run elevated where it can start itself without the
+/// rights; where it cannot, it runs on with `do-not-de-elevate`, as Chrome
+/// itself does on such a machine.
+pub fn elevated_for_good() -> bool {
+    use windows::Win32::{
+        Foundation::{CloseHandle, HANDLE},
+        Security::{
+            GetTokenInformation, TokenElevation, TokenElevationType, TokenElevationTypeDefault,
+            TOKEN_ELEVATION, TOKEN_ELEVATION_TYPE, TOKEN_QUERY,
+        },
+        System::Threading::{GetCurrentProcess, OpenProcessToken},
+    };
+    let mut token = HANDLE::default();
+    // SAFETY: the token of this process, closed below; the outputs are
+    // values of the sizes given.
+    unsafe {
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut kind = TOKEN_ELEVATION_TYPE::default();
+        let mut size = 0u32;
+        let elevated = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut elevation as *mut _ as *mut _),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut size,
+        )
+        .is_ok()
+            && elevation.TokenIsElevated != 0;
+        let unsplit = GetTokenInformation(
+            token,
+            TokenElevationType,
+            Some(&mut kind as *mut _ as *mut _),
+            std::mem::size_of::<TOKEN_ELEVATION_TYPE>() as u32,
+            &mut size,
+        )
+        .is_ok()
+            && kind == TokenElevationTypeDefault;
+        let _ = CloseHandle(token);
+        elevated && unsplit
     }
 }
 
