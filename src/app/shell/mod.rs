@@ -2592,11 +2592,21 @@ fn start_engine(core: &mut Core) -> Result<(), String> {
         },
         other => other,
     };
-    // The front door (`proxy::front`) would let tabs bound to a proxy go
-    // their own way, but CEF gave it no credentials on Windows: until it
-    // does, the profile's gateway is CEF's proxy, and a tab bound to a
-    // proxy is refused the network (`host_cef`), never sent around it.
-    let network = default_route;
+    // CEF has one proxy for all its pages: with a gateway in front of the
+    // profile, that is the gateway's front door, which sends each page's
+    // connections to the gateway of its network context (`proxy::front`).
+    let network = match default_route {
+        NetworkMode::Gateway { port } => match core.proxy.start_front() {
+            Some(front) => {
+                crate::proxy::front::route(crate::tabs::DEFAULT_CONTEXT, port);
+                NetworkMode::Gateway { port: front }
+            }
+            // Not startable: the gateway itself, as WebView2 has it; tabs
+            // bound to a proxy are then refused the network (`host_cef`).
+            None => NetworkMode::Gateway { port },
+        },
+        other => other,
+    };
     let config = crate::webview::args::default_context_config(&core.settings, network);
     let switches = crate::webview::args::build_browser_args(&config)
         .map(|args| crate::webview::args::split_browser_args(&args))

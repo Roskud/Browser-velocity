@@ -409,6 +409,10 @@ const SWITCHES: &[&str] = &[
     // blocker would drop them unseen. No page ever gets a window of the
     // engine's: the browser opens what it allows as a tab.
     "disable-popup-blocking",
+    // Credentials are asked of the browser (`auth_credentials`): without
+    // this CEF on Chrome's base shows a login prompt of its own instead
+    // (chromiumembedded/cef#3603) - for the gateway's front door too.
+    "disable-chrome-login-prompt",
 ];
 
 wrap_app! {
