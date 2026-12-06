@@ -166,10 +166,14 @@ pub fn modify_headers(load: WebResourceLoad, edits: &[HeaderEdit]) {
         let Ok(value) = HeaderValue::from_str(&format!("{}: {}", edit.name, edit.value)) else {
             continue;
         };
-        let key = match edit.change {
-            HeaderChange::Set => net::request_interceptor::VELOCITY_REQUEST_SET,
-            HeaderChange::Append => net::request_interceptor::VELOCITY_REQUEST_APPEND,
-            HeaderChange::Remove => net::request_interceptor::VELOCITY_REQUEST_REMOVE,
+        use net::request_interceptor as words;
+        let key = match (edit.response, edit.change) {
+            (false, HeaderChange::Set) => words::VELOCITY_REQUEST_SET,
+            (false, HeaderChange::Append) => words::VELOCITY_REQUEST_APPEND,
+            (false, HeaderChange::Remove) => words::VELOCITY_REQUEST_REMOVE,
+            (true, HeaderChange::Set) => words::VELOCITY_RESPONSE_SET,
+            (true, HeaderChange::Append) => words::VELOCITY_RESPONSE_APPEND,
+            (true, HeaderChange::Remove) => words::VELOCITY_RESPONSE_REMOVE,
         };
         headers.append(key, value);
     }

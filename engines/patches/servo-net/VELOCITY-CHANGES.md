@@ -127,4 +127,14 @@
     `content-length`, `connection`, `proxy-authorization`...), не меняются
     никогда. Без заголовка всё как раньше.
 
+14. `velocity_responses.rs` (новый), `request_interceptor.rs`,
+    `http_loader.rs`, `http_network_fetch`: правка заголовков ответа. Тот же
+    ответ встраивающего кода, что в п. 13, может нести
+    `x-velocity-res-set`, `-append`, `-remove`: правки ждут (по виду и
+    адресу, до 2 минут) ответа на этот запрос и делаются в его заголовках
+    сразу, как он получен из сети, до того как их читают cookies, политики
+    страницы и кеш. Ответ, взятый из кеша, не правится. Заголовки, которыми
+    читается тело (`content-length`, `content-encoding`,
+    `transfer-encoding`, `connection`...), не меняются никогда.
+
 Проверка: `engines/servo-netcheck`, workflow `.github/workflows/servo-netcheck.yml`.

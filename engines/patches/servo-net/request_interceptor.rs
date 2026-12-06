@@ -135,6 +135,36 @@ impl RequestInterceptor {
                     request.headers.append(name, value);
                 }
             }
+            // What the response to this request is to be changed by.
+            let mut later = Vec::new();
+            for (key, change) in [
+                (VELOCITY_RESPONSE_SET, crate::velocity_responses::Change::Set),
+                (VELOCITY_RESPONSE_APPEND, crate::velocity_responses::Change::Append),
+                (VELOCITY_RESPONSE_REMOVE, crate::velocity_responses::Change::Remove),
+            ] {
+                for text in changes
+                    .get_all(key)
+                    .iter()
+                    .filter_map(|value| value.to_str().ok())
+                {
+                    let (name, value) = text.split_once(": ").unwrap_or((text, ""));
+                    if let (Ok(name), Ok(value)) = (
+                        http::HeaderName::from_bytes(name.as_bytes()),
+                        http::HeaderValue::from_str(value),
+                    ) {
+                        later.push(crate::velocity_responses::Edit {
+                            name,
+                            change,
+                            value,
+                        });
+                    }
+                }
+            }
+            crate::velocity_responses::plan(
+                request.target_webview_id,
+                request.current_url().as_str(),
+                later,
+            );
             *response = None;
             return;
         }
@@ -176,6 +206,10 @@ pub const VELOCITY_MODIFY_REQUEST: &str = "x-velocity-modify-request";
 pub const VELOCITY_REQUEST_SET: &str = "x-velocity-req-set";
 pub const VELOCITY_REQUEST_APPEND: &str = "x-velocity-req-append";
 pub const VELOCITY_REQUEST_REMOVE: &str = "x-velocity-req-remove";
+/// The same, for the headers of the response to come.
+pub const VELOCITY_RESPONSE_SET: &str = "x-velocity-res-set";
+pub const VELOCITY_RESPONSE_APPEND: &str = "x-velocity-res-append";
+pub const VELOCITY_RESPONSE_REMOVE: &str = "x-velocity-res-remove";
 
 /// Velocity: the headers of a request only the browser sets; no change
 /// reaches them (the same list as the extensions' runtime keeps).

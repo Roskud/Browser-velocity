@@ -13,11 +13,10 @@
 //! A `regexFilter` is RE2's syntax, as Rust's `regex` reads it (the same:
 //! no back-references, no look-around), within a size limit as Chrome's.
 //!
-//! `modifyHeaders` changes the headers of the request (`set`, `append`,
-//! `remove`); every matching rule applies, the higher priority first, and a
-//! header a higher rule set or removed is not touched by a lower one. Not
-//! done (each such rule is counted in [`RuleSet::skipped`], not applied):
-//! `modifyHeaders` on the response (the engine does not give them).
+//! `modifyHeaders` changes the headers of the request and of the response
+//! (`set`, `append`, `remove`); every matching rule applies, the higher
+//! priority first, and a header a higher rule set or removed is not touched
+//! by a lower one. The engine's network layer makes the changes.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -124,6 +123,8 @@ pub enum Action {
 /// One change of a header of a request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeaderEdit {
+    /// Of the response to come, not of the request.
+    pub response: bool,
     /// Lower case.
     pub name: String,
     pub change: HeaderChange,
@@ -165,29 +166,51 @@ pub const FIXED_HEADERS: &[&str] = &[
     "proxy-connection",
 ];
 
+/// The headers of a response no rule may change (what its body is read by).
+pub const FIXED_RESPONSE_HEADERS: &[&str] = &[
+    "content-length",
+    "transfer-encoding",
+    "content-encoding",
+    "connection",
+    "keep-alive",
+    "upgrade",
+    "te",
+    "trailer",
+];
+
 fn header_edits(action: &Value) -> Result<Vec<HeaderEdit>, NotTaken> {
     let invalid = |why: &str| NotTaken::Invalid(why.to_string());
-    if action
-        .get("responseHeaders")
-        .and_then(Value::as_array)
-        .is_some_and(|list| !list.is_empty())
-    {
-        return Err(NotTaken::Unsupported("modifyHeaders"));
+    let lists = |key: &str| {
+        action
+            .get(key)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let (requests, responses) = (lists("requestHeaders"), lists("responseHeaders"));
+    if requests.is_empty() && responses.is_empty() {
+        return Err(invalid(
+            "A modifyHeaders rule needs requestHeaders or responseHeaders.",
+        ));
     }
-    let list = action
-        .get("requestHeaders")
-        .and_then(Value::as_array)
-        .filter(|list| !list.is_empty())
-        .ok_or_else(|| invalid("A modifyHeaders rule needs requestHeaders."))?;
     let mut edits = Vec::new();
-    for each in list {
+    for (response, each) in requests
+        .iter()
+        .map(|each| (false, each))
+        .chain(responses.iter().map(|each| (true, each)))
+    {
         let name = each
             .get("header")
             .and_then(Value::as_str)
             .ok_or_else(|| invalid("A header change needs the header's name."))?
             .to_ascii_lowercase();
         let token = |c: char| c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c);
-        if name.is_empty() || !name.chars().all(token) || FIXED_HEADERS.contains(&name.as_str()) {
+        let fixed = if response {
+            FIXED_RESPONSE_HEADERS
+        } else {
+            FIXED_HEADERS
+        };
+        if name.is_empty() || !name.chars().all(token) || fixed.contains(&name.as_str()) {
             return Err(invalid("A header that cannot be changed."));
         }
         let change = match each.get("operation").and_then(Value::as_str) {
@@ -207,6 +230,7 @@ fn header_edits(action: &Value) -> Result<Vec<HeaderEdit>, NotTaken> {
             return Err(invalid("A set or append needs a value of one line."));
         }
         edits.push(HeaderEdit {
+            response,
             name,
             change,
             value,
@@ -877,7 +901,7 @@ pub fn header_edits_for<'a>(
         }
     }
     rules.sort_by_key(|rule| std::cmp::Reverse(rule.priority));
-    let mut settled: Vec<String> = Vec::new();
+    let mut settled: Vec<(bool, String)> = Vec::new();
     let mut out = Vec::new();
     for rule in rules {
         let Action::ModifyHeaders(edits) = &rule.action else {
@@ -885,11 +909,11 @@ pub fn header_edits_for<'a>(
         };
         let mut here = Vec::new();
         for edit in edits {
-            if settled.contains(&edit.name) {
+            if settled.contains(&(edit.response, edit.name.clone())) {
                 continue;
             }
             if edit.change != HeaderChange::Append {
-                here.push(edit.name.clone());
+                here.push((edit.response, edit.name.clone()));
             }
             out.push(edit.clone());
         }
@@ -1389,12 +1413,11 @@ mod tests {
             {"id": 2, "action": {"type": "allow"}, "condition": {"urlFilter": "||ads.example/ok^"}},
             {"id": 3, "priority": 2, "action": {"type": "block"}, "condition": {"urlFilter": "/ok/strict"}},
             {"id": 4, "action": {"type": "block"}, "condition": {"regexFilter": "ads[0-9]"}},
-            {"id": 5, "action": {"type": "modifyHeaders", "responseHeaders": [{"header": "x", "operation": "remove"}]}, "condition": {}},
+            {"id": 5, "action": {"type": "modifyHeaders"}, "condition": {}},
             {"id": 0, "action": {"type": "block"}, "condition": {}}
         ]));
         assert_eq!(set.len(), 4);
-        assert_eq!(set.skipped.get("modifyHeaders"), Some(&1));
-        assert_eq!(set.invalid, 1);
+        assert_eq!(set.invalid, 2);
         let best_id = |url: &str| {
             let url = url::Url::parse(url).unwrap();
             best(

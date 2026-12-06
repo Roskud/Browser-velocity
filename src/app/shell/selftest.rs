@@ -643,7 +643,7 @@ fn serve(
         "/echo-headers" => (
             "200 OK",
             "text/plain; charset=utf-8",
-            "Cache-Control: no-store\r\n",
+            "Cache-Control: no-store\r\nX-Velocity-Server: yes\r\n",
             header_lines.join("\n").into_bytes(),
         ),
         "/tone.wav" => ("200 OK", "audio/wav", "", tone_wav()),
@@ -4406,7 +4406,10 @@ chrome.declarativeNetRequest.updateDynamicRules({
   removeRuleIds: [777],
   addRules: [{ id: 777, priority: 1, action: { type: "modifyHeaders", requestHeaders: [
     { header: "x-velocity-selftest", operation: "set", value: "changed" },
-    { header: "x-velocity-drop", operation: "remove" } ] },
+    { header: "x-velocity-drop", operation: "remove" }],
+    responseHeaders: [
+    { header: "x-velocity-server", operation: "remove" },
+    { header: "x-velocity-added", operation: "set", value: "yes" }] },
     condition: { urlFilter: "/echo-headers", resourceTypes: ["xmlhttprequest"] } }],
 }).catch(() => {});
 chrome.downloads.onCreated.addListener(() => {});
@@ -4548,10 +4551,11 @@ const HOST_CONTENT: &str = r#"if (location.pathname.startsWith("/host-page")) {
   const tried = { n: 0 };
   const askEcho = () =>
     fetch("/echo-headers", { headers: { "x-velocity-drop": "1" } })
-      .then((reply) => reply.text())
-      .then((text) => {
-        const result = { changed: /x-velocity-selftest: changed/i.test(text), dropped: !/x-velocity-drop/i.test(text) };
-        if ((result.changed && result.dropped) || ++tried.n > 10) set("headers", JSON.stringify(result));
+      .then((reply) => reply.text().then((text) => [reply, text]))
+      .then(([reply, text]) => {
+        const result = { changed: /x-velocity-selftest: changed/i.test(text), dropped: !/x-velocity-drop/i.test(text),
+          answerDropped: reply.headers.get("x-velocity-server") === null, answerAdded: reply.headers.get("x-velocity-added") === "yes" };
+        if ((result.changed && result.dropped && result.answerDropped && result.answerAdded) || ++tried.n > 10) set("headers", JSON.stringify(result));
         else setTimeout(askEcho, 500);
       })
       .catch((error) => set("headers", "error " + error));
@@ -4821,7 +4825,11 @@ fn step_extension_host(test: &mut SelfTest, app: &mut App, first: bool) -> Poll 
                         .as_str()
                         .and_then(|text| serde_json::from_str(text).ok())
                         .unwrap_or_default();
-                    if headers["changed"] != true || headers["dropped"] != true {
+                    if headers["changed"] != true
+                        || headers["dropped"] != true
+                        || headers["answerDropped"] != true
+                        || headers["answerAdded"] != true
+                    {
                         return Poll::Fail(format!(
                             "declarativeNetRequest modifyHeaders did not change the request's headers: {headers} ({})",
                             seen["headers"]
@@ -4829,7 +4837,7 @@ fn step_extension_host(test: &mut SelfTest, app: &mut App, first: bool) -> Poll 
                     }
                     check
                         .notes
-                        .push("a modifyHeaders rule set one header and removed another".into());
+                        .push("a modifyHeaders rule set one request header and removed another, removed one response header and set another".into());
                     let cookies: Value = seen["cookies"]
                         .as_str()
                         .and_then(|text| serde_json::from_str(text).ok())

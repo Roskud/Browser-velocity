@@ -2382,6 +2382,13 @@ async fn http_network_fetch(
         request.url()
     );
     response.headers = response_stream.headers().clone();
+    // Velocity: the changes an extension's network rule asked for to this
+    // response's headers (velocity_responses.rs).
+    crate::velocity_responses::apply(
+        request.target_webview_id,
+        request.url().as_str(),
+        &mut response.headers,
+    );
     response.referrer = request.referrer.to_url().cloned();
     response.referrer_policy = request.referrer_policy;
 
