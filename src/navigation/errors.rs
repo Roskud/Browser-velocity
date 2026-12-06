@@ -163,6 +163,36 @@ pub fn answered_by_the_site(error_status: i32, http_status: i32) -> bool {
         )
 }
 
+/// The `COREWEBVIEW2_WEB_ERROR_STATUS` of a Chromium network error code
+/// (`net::Error`, as CEF reports a failed load), so that the browser reads
+/// both engines' failures alike.
+pub fn web_error_status_of_net_error(code: i32) -> i32 {
+    use web_error_status as s;
+    match code {
+        // ERR_ABORTED: cancelled, a download in the tab's place among them.
+        -3 => s::OPERATION_CANCELED,
+        -7 | -118 => s::TIMEOUT,
+        -100 | -106 => s::DISCONNECTED,
+        -101 => s::CONNECTION_RESET,
+        -102 | -104 | -130 => s::CANNOT_CONNECT,
+        -103 => s::CONNECTION_ABORTED,
+        -105 | -137 => s::HOST_NAME_NOT_RESOLVED,
+        -109 => s::SERVER_UNREACHABLE,
+        -110 => s::CLIENT_CERTIFICATE_CONTAINS_ERRORS,
+        -115 | -127 => s::VALID_PROXY_AUTHENTICATION_REQUIRED,
+        -200 => s::CERTIFICATE_COMMON_NAME_IS_INCORRECT,
+        -201 => s::CERTIFICATE_EXPIRED,
+        -206 => s::CERTIFICATE_REVOKED,
+        -213..=-199 => s::CERTIFICATE_IS_INVALID,
+        -310 => s::REDIRECT_FAILED,
+        -320 | -324 => s::ERROR_HTTP_INVALID_SERVER_RESPONSE,
+        // ERR_HTTP_RESPONSE_CODE_FAILURE: the site answered, with an error
+        // and no document; its HTTP status tells what.
+        -379 => s::UNKNOWN,
+        _ => s::UNEXPECTED_ERROR,
+    }
+}
+
 /// Maps a `COREWEBVIEW2_WEB_ERROR_STATUS` value to a [`NavErrorKind`].
 pub fn classify_web_error(status: i32) -> NavErrorKind {
     use web_error_status as s;
@@ -183,6 +213,31 @@ pub fn classify_web_error(status: i32) -> NavErrorKind {
         s::VALID_AUTHENTICATION_CREDENTIALS_REQUIRED => NavErrorKind::AuthRequired,
         s::VALID_PROXY_AUTHENTICATION_REQUIRED => NavErrorKind::ProxyAuth,
         _ => NavErrorKind::Unknown,
+    }
+}
+
+#[cfg(test)]
+mod net_error_tests {
+    use super::*;
+
+    #[test]
+    fn chromiums_errors_read_as_webview2s() {
+        assert_eq!(
+            classify_web_error(web_error_status_of_net_error(-105)),
+            NavErrorKind::Dns
+        );
+        assert_eq!(
+            classify_web_error(web_error_status_of_net_error(-202)),
+            NavErrorKind::Certificate
+        );
+        assert_eq!(
+            classify_web_error(web_error_status_of_net_error(-3)),
+            NavErrorKind::Cancelled
+        );
+        assert!(answered_by_the_site(
+            web_error_status_of_net_error(-379),
+            404
+        ));
     }
 }
 

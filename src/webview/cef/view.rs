@@ -139,6 +139,8 @@ pub enum ViewEvent {
     Status(String),
     /// The page went into or out of full screen.
     Fullscreen(bool),
+    /// The page took the keyboard focus.
+    Focused,
     /// What a search in the page found (`ContentView::find`).
     FindResult {
         matches: i32,
@@ -309,6 +311,9 @@ pub struct NetPolicy {
     /// The content filter (ads and trackers), if blocking applies here.
     pub filter: Option<Arc<crate::privacy::FilterShared>>,
     pub blocked: Option<BlockedReport>,
+    /// The HTTP status of the page's last main-frame answer (CEF tells a
+    /// failed load without it).
+    pub main_status: std::sync::atomic::AtomicI32,
 }
 
 /// The host of an address, if it has one.
@@ -928,6 +933,23 @@ wrap_resource_request_handler! {
                 ReturnValue::CONTINUE
             }
         }
+
+        fn on_resource_response(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            request: Option<&mut Request>,
+            response: Option<&mut Response>,
+        ) -> ::std::os::raw::c_int {
+            if let (Some(request), Some(response)) = (request, response) {
+                if request.resource_type() == ResourceType::MAIN_FRAME {
+                    self.net
+                        .main_status
+                        .store(response.status(), std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            0
+        }
     }
 }
 
@@ -950,7 +972,6 @@ wrap_request_handler! {
             _request_initiator: Option<&CefString>,
             _disable_default_handling: Option<&mut ::std::os::raw::c_int>,
         ) -> Option<ResourceRequestHandler> {
-            self.net.filter.as_ref()?;
             Some(Resources::new(self.net.clone()))
         }
 
@@ -1092,6 +1113,18 @@ wrap_keyboard_handler! {
     }
 }
 
+wrap_focus_handler! {
+    struct Focus {
+        shared: Rc<Shared>,
+    }
+
+    impl FocusHandler {
+        fn on_got_focus(&self, _browser: Option<&mut Browser>) {
+            self.shared.send(ViewEvent::Focused);
+        }
+    }
+}
+
 wrap_client! {
     struct ViewClient {
         shared: Rc<Shared>,
@@ -1113,6 +1146,10 @@ wrap_client! {
 
         fn dialog_handler(&self) -> Option<DialogHandler> {
             Some(FileDialogs::new(self.shared.clone()))
+        }
+
+        fn focus_handler(&self) -> Option<FocusHandler> {
+            Some(Focus::new(self.shared.clone()))
         }
 
         fn keyboard_handler(&self) -> Option<KeyboardHandler> {
@@ -1655,6 +1692,28 @@ impl ContentView {
                 EditCommand::SelectAll => frame.select_all(),
             }
         });
+    }
+
+    /// The color scheme offered to the page (`prefers-color-scheme`).
+    pub fn set_color_scheme(&self, dark: bool) {
+        let params = serde_json::json!({
+            "features": [{"name": "prefers-color-scheme", "value": if dark { "dark" } else { "light" }}]
+        })
+        .to_string();
+        self.devtools_call("Emulation.setEmulatedMedia", &params, |result| {
+            if let Err(err) = result {
+                tracing::debug!(%err, "the color scheme could not be offered to a page");
+            }
+        });
+    }
+
+    /// The HTTP status of the page's last main-frame answer.
+    pub fn main_status(&self) -> i32 {
+        self.shared
+            .owner
+            .net
+            .main_status
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Searches the page; the result comes as [`ViewEvent::FindResult`].

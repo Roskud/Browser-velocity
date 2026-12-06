@@ -542,6 +542,8 @@ struct TabState {
     /// The page itself, for what the browser runs in it on its own (the
     /// password helper); let go when the page closes.
     page: RefCell<Option<cef_view::ContentView>>,
+    /// The color scheme pages are offered.
+    dark: std::cell::Cell<bool>,
 }
 
 /// A tab's page, on CEF.
@@ -585,6 +587,7 @@ pub fn create_content_view(
         flavor,
     });
     let state = Rc::new(TabState::default());
+    state.dark.set(spec.settings.appearance.dark);
     let scale_hwnd = hwnd_of(parent.window);
 
     let owner = {
@@ -652,6 +655,7 @@ pub fn create_content_view(
                         }
                     }
                 })),
+                ..Default::default()
             }),
         }
     };
@@ -734,7 +738,11 @@ fn tab_event(
         sink.send(ViewEvent::Blocked { url });
     }
     match event {
-        Cef::Created => {}
+        Cef::Created => {
+            if let Some(page) = state.page.borrow().as_ref() {
+                page.set_color_scheme(state.dark.get());
+            }
+        }
         Cef::CreateFailed(err) => {
             tracing::error!(%err, "a tab's page could not be made");
             sink.send(ViewEvent::ProcessFailed {
@@ -819,11 +827,16 @@ fn tab_event(
         }
         Cef::LoadFailed { code, text, url } => {
             tracing::debug!(code, %text, %url, "a tab's page did not load");
+            let http_status = state
+                .page
+                .borrow()
+                .as_ref()
+                .map_or(0, cef_view::ContentView::main_status);
             sink.send(ViewEvent::NavResult {
                 url,
                 success: false,
-                error_status: code,
-                http_status: 0,
+                error_status: crate::navigation::errors::web_error_status_of_net_error(code),
+                http_status,
                 superseded: false,
                 engine_error_page: false,
             });
@@ -966,6 +979,14 @@ fn tab_event(
             }
         }
         Cef::Status(_) => {}
+        Cef::Focused => {
+            // The browser's doing if it asked for the focus a moment ago.
+            let by_browser = shared
+                .focus_requested
+                .take()
+                .is_some_and(|asked| asked.elapsed() < std::time::Duration::from_secs(2));
+            sink.send(ViewEvent::Focused { by_browser });
+        }
         Cef::Closed => {
             state.page.borrow_mut().take();
         }
@@ -1198,9 +1219,11 @@ impl ContentView {
         self.view.eval_with_result(script, done);
     }
 
-    /// The theme reaches pages through the browser's own documents; the
-    /// background before a document renders follows from the next view on.
-    pub fn set_appearance(&self, _appearance: Appearance) {}
+    /// Follows the theme: the color scheme offered to the page.
+    pub fn set_appearance(&self, appearance: Appearance) {
+        self.state.dark.set(appearance.dark);
+        self.view.set_color_scheme(appearance.dark);
+    }
 
     pub fn set_bounds(&self, bounds: Rect) {
         self.view.set_bounds(Pixels::from_layout(
@@ -1395,8 +1418,15 @@ impl ContentView {
 
     fn synthetic_click(&self, x: f64, y: f64, button: &str) -> bool {
         ["mousePressed", "mouseReleased"].iter().all(|kind| {
+            // `buttons`: which are held - without it Chromium takes a right
+            // press for no button at all, and opens no menu.
+            let held = match (*kind, button) {
+                ("mousePressed", "right") => 2,
+                ("mousePressed", _) => 1,
+                _ => 0,
+            };
             let params = serde_json::json!({
-                "type": kind, "x": x, "y": y, "button": button, "clickCount": 1,
+                "type": kind, "x": x, "y": y, "button": button, "buttons": held, "clickCount": 1,
             })
             .to_string();
             self.devtools_blocking("Input.dispatchMouseEvent", &params)

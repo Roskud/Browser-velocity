@@ -230,6 +230,7 @@ pub fn run(report: &Path) -> i32 {
                         BLOCKED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     }
                 })),
+                ..Default::default()
             }),
         }
     };

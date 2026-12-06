@@ -270,7 +270,13 @@ impl Context {
                 let record = cef::Cookie {
                     name: CefString::from(cookie.name.as_str()),
                     value: CefString::from(cookie.value.as_str()),
-                    domain: CefString::from(cookie.host.as_str()),
+                    // A cookie of its host alone has no domain: given one it
+                    // would reach the subdomains too.
+                    domain: if cookie.host.starts_with('.') {
+                        CefString::from(cookie.host.as_str())
+                    } else {
+                        CefString::default()
+                    },
                     path: CefString::from(cookie.path.as_str()),
                     secure: i32::from(cookie.secure),
                     httponly: i32::from(cookie.http_only),

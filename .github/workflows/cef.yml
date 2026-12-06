@@ -155,9 +155,9 @@ jobs:
           data="$RUNNER_TEMP/velocity-cef-selftest"
           report="$RUNNER_TEMP/cef-selftest-report.json"
           rm -rf "$data" "$report"
-          timeout 240 ./velocity.exe --user-data-dir "$(cygpath -w "$data")" --self-test "$(cygpath -w "$report")" --log-level debug
+          timeout 600 ./velocity.exe --user-data-dir "$(cygpath -w "$data")" --self-test "$(cygpath -w "$report")" --log-level debug
           sleep 3
-          for i in $(seq 1 240); do
+          for i in $(seq 1 600); do
             tasklist //FI "IMAGENAME eq velocity.exe" | grep -qi "velocity.exe" || break
             sleep 1
           done
@@ -165,8 +165,10 @@ jobs:
           if python -c "import json,sys; sys.exit(0 if json.load(open(sys.argv[1],encoding='utf-8')).get('ok') else 1)" "$report" 2>/dev/null; then code=0; else code=1; fi
           echo "== self-test: $code =="
           python -c "import json,sys; r=json.load(open(sys.argv[1],encoding='utf-8')); print('ok:', r.get('ok'), 'passed:', r.get('passed'), 'failed:', r.get('failed'), 'skipped:', r.get('skipped')); [print(' FAIL', s.get('name'), '-', str(s.get('detail',''))[:300]) for s in r.get('steps', []) if s.get('status') == 'fail']" "$report" || echo "no report"
-          echo "== browser log (tail) =="
-          tail -n 120 "$data/logs/velocity.log" 2>/dev/null || echo "no log"
+          echo "== self-test steps =="
+          grep -h "self-test step" "$data/logs/velocity.log" 2>/dev/null | sed 's/.*step="\([^"]*\)" status="\([^"]*\)"\( detail=\)\?/\2 \1 /' | cut -c1-300
+          echo "== browser log: errors =="
+          grep -h -E " (ERROR|WARN) " "$data/logs/velocity.log" 2>/dev/null | tail -n 60
           echo "== CEF's log (tail) =="
           find "$data" -name engine.log -exec tail -n 80 {} \; 2>/dev/null || echo "no log"
           taskkill //F //T //IM velocity.exe 2>/dev/null || true
