@@ -403,7 +403,7 @@ fn serve(
             "",
             PAGE1.as_bytes().to_vec(),
         ),
-        "/page2" => (
+        "/page2" | "/private-history-check" => (
             "200 OK",
             "text/html; charset=utf-8",
             "",
@@ -4966,9 +4966,6 @@ fn step_extension(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     };
     use base64::Engine as _;
     type Slot = Arc<std::sync::Mutex<Option<Result<crate::extensions::EngineReport, String>>>>;
-    // Pages the ordinary tabs of earlier steps have visited already: the
-    // step about the private window counts on "/page2" not being in the
-    // history.
     let web_page = test.server.url("/page3");
     let plain_page = test.server.url("/page1");
     let Some(id) = test.first_tab else {
@@ -8473,7 +8470,7 @@ fn step_route_pause(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
 }
 
 fn step_private(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
-    let url = test.server.url("/page2");
+    let url = test.server.url("/private-history-check");
     if first {
         app.core.queue(super::state::AppAction::NewWindow {
             private: true,
@@ -8509,15 +8506,16 @@ fn step_private(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     }
     app.core.db.flush();
     let lookup = url.clone();
-    let recorded = app
+    let visit = app
         .core
         .db
-        .call(move |conn| crate::history::find_url(conn, &lookup))
-        .ok()
-        .flatten()
-        .is_some();
+        .call(move |conn| crate::history::find_url(conn, &lookup));
     app.core
         .queue(super::state::AppAction::ForceCloseWindow(private_id));
+    let recorded = match visit {
+        Ok(row) => row.is_some(),
+        Err(err) => return Poll::Fail(format!("could not read private visit history: {err}")),
+    };
     if recorded {
         Poll::Fail("a page visited in a private window was written to history".into())
     } else {
