@@ -443,6 +443,7 @@ pub enum StartError {
 pub struct Runtime {
     /// When CEF asked for its next turn of work.
     due: Cell<Option<Instant>>,
+    last_pump: Cell<Instant>,
     /// CEF's root folder: every context's folder is in it.
     data_dir: PathBuf,
 }
@@ -482,6 +483,7 @@ impl Runtime {
         scheme::serve_all();
         Ok(Runtime {
             due: Cell::new(Some(Instant::now())),
+            last_pump: Cell::new(Instant::now()),
             data_dir: settings.data_dir.clone(),
         })
     }
@@ -500,17 +502,17 @@ impl Runtime {
     pub fn pump(&self) -> Instant {
         let now = Instant::now();
         if self.due.get().is_some_and(|due| due <= now)
-            || (LIVE_BROWSERS.get() > 0 && self.due.get().is_none())
+            || (LIVE_BROWSERS.get() > 0 && now >= self.last_pump.get() + MAX_PUMP_DELAY)
         {
             self.due.set(None);
+            self.last_pump.set(now);
             do_message_loop_work();
         }
-        let latest = Instant::now()
-            + if LIVE_BROWSERS.get() > 0 {
-                MAX_PUMP_DELAY
-            } else {
-                Duration::from_secs(3600)
-            };
+        let latest = if LIVE_BROWSERS.get() > 0 {
+            self.last_pump.get() + MAX_PUMP_DELAY
+        } else {
+            now + Duration::from_secs(3600)
+        };
         self.due.get().map_or(latest, |due| due.min(latest))
     }
 
