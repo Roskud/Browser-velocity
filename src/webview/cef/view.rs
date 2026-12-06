@@ -77,8 +77,106 @@ pub enum ViewEvent {
         url: String,
     },
     Download(DownloadState),
+    /// The page wants a permission (camera, microphone, location,
+    /// notifications...): answered with [`ContentView::resolve_permission`].
+    /// `kinds` are CEF's bits (`cef_permission_request_types_t`, or
+    /// `cef_media_access_permission_types_t` when `media`).
+    Permission {
+        id: u64,
+        origin: String,
+        kinds: u32,
+        media: bool,
+    },
+    /// `alert`, `confirm`, `prompt` or "leave this page?": answered with
+    /// [`ContentView::answer_dialog`]. Drawn by the browser, never the engine.
+    Dialog {
+        id: u64,
+        kind: DialogKind,
+        origin: String,
+        message: String,
+        default_text: String,
+    },
+    /// A right click: the browser shows its own menu (CEF's is never shown).
+    ContextMenu(MenuTarget),
+    /// The page asks for files: answered with [`ContentView::choose_files`].
+    FileDialog {
+        id: u64,
+        mode: FileDialogKind,
+        title: String,
+        default_path: String,
+        accept: Vec<String>,
+    },
+    /// A certificate error: the load was refused (never continued).
+    CertificateError {
+        url: String,
+        code: i32,
+    },
+    /// The page's renderer process ended.
+    RendererGone {
+        status: i32,
+        code: i32,
+        text: String,
+    },
     /// The browser is gone: the view may be dropped.
     Closed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DialogKind {
+    Alert,
+    Confirm,
+    Prompt,
+    BeforeUnload { reload: bool },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileDialogKind {
+    Open,
+    OpenMultiple,
+    OpenFolder,
+    Save,
+}
+
+/// What a right click was on.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MenuTarget {
+    /// In pixels of the view.
+    pub x: i32,
+    pub y: i32,
+    pub page_url: String,
+    pub link_url: String,
+    pub source_url: String,
+    pub selection: String,
+    pub editable: bool,
+}
+
+/// A navigation about to start, for the browser's policy.
+#[derive(Debug, Clone)]
+pub struct NavigationRequest {
+    pub url: String,
+    pub main_frame: bool,
+    pub user_gesture: bool,
+    pub redirect: bool,
+}
+
+/// An editing command for the focused frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditCommand {
+    Undo,
+    Redo,
+    Cut,
+    Copy,
+    Paste,
+    Delete,
+    SelectAll,
+}
+
+/// A question of the page's that waits for the browser's answer.
+enum Waiting {
+    Permission(PermissionPromptCallback),
+    Media(MediaAccessCallback, u32),
+    Dialog(JsdialogCallback),
+    Files(FileDialogCallback),
 }
 
 /// Where a download stands.
@@ -109,7 +207,12 @@ pub struct Owner {
     pub events: Box<dyn Fn(ViewEvent)>,
     /// The full path to save a download at, or `None` to refuse it.
     pub download_path: DownloadPath,
+    /// Whether a navigation may go ahead; refused ones are not started.
+    pub navigation: NavigationPolicy,
 }
+
+/// The browser's navigation policy.
+pub type NavigationPolicy = Box<dyn Fn(&NavigationRequest) -> bool>;
 
 #[derive(Default)]
 struct Pending {
@@ -127,6 +230,8 @@ type EvalDone = Box<dyn FnOnce(String)>;
 struct Shared {
     owner: Owner,
     evals: RefCell<HashMap<i32, EvalDone>>,
+    waiting: RefCell<HashMap<u64, Waiting>>,
+    next_waiting: Cell<u64>,
     next_eval: Cell<i32>,
     browser: RefCell<Option<Browser>>,
     pending: RefCell<Pending>,
@@ -135,6 +240,31 @@ struct Shared {
 impl Shared {
     fn send(&self, event: ViewEvent) {
         (self.owner.events)(event);
+    }
+
+    /// Keeps a question for the browser's answer; its id.
+    fn wait(&self, waiting: Waiting) -> u64 {
+        let id = self.next_waiting.get();
+        self.next_waiting.set(id + 1);
+        self.waiting.borrow_mut().insert(id, waiting);
+        id
+    }
+
+    /// Every question still open is answered "no" (the page is going).
+    fn refuse_all(&self) {
+        let open: Vec<Waiting> = self.waiting.borrow_mut().drain().map(|(_, w)| w).collect();
+        for waiting in open {
+            refuse(waiting);
+        }
+    }
+}
+
+fn refuse(waiting: Waiting) {
+    match waiting {
+        Waiting::Permission(callback) => callback.cont(PermissionRequestResult::DENY),
+        Waiting::Media(callback, _) => callback.cancel(),
+        Waiting::Dialog(callback) => callback.cont(0, None),
+        Waiting::Files(callback) => callback.cancel(),
     }
 }
 
@@ -263,6 +393,7 @@ wrap_life_span_handler! {
 
         fn on_before_close(&self, _browser: Option<&mut Browser>) {
             self.shared.browser.borrow_mut().take();
+            self.shared.refuse_all();
             // Scripts still waiting get nothing.
             let waiting: Vec<EvalDone> =
                 self.shared.evals.borrow_mut().drain().map(|(_, done)| done).collect();
@@ -348,22 +479,310 @@ wrap_download_handler! {
     }
 }
 
+wrap_permission_handler! {
+    struct Permissions {
+        shared: Rc<Shared>,
+    }
+
+    impl PermissionHandler {
+        fn on_request_media_access_permission(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            requesting_origin: Option<&CefString>,
+            requested_permissions: u32,
+            callback: Option<&mut MediaAccessCallback>,
+        ) -> ::std::os::raw::c_int {
+            let Some(callback) = callback else {
+                return 0;
+            };
+            let id = self
+                .shared
+                .wait(Waiting::Media(callback.clone(), requested_permissions));
+            self.shared.send(ViewEvent::Permission {
+                id,
+                origin: text(requesting_origin),
+                kinds: requested_permissions,
+                media: true,
+            });
+            1
+        }
+
+        fn on_show_permission_prompt(
+            &self,
+            _browser: Option<&mut Browser>,
+            _prompt_id: u64,
+            requesting_origin: Option<&CefString>,
+            requested_permissions: u32,
+            callback: Option<&mut PermissionPromptCallback>,
+        ) -> ::std::os::raw::c_int {
+            let Some(callback) = callback else {
+                return 0;
+            };
+            let id = self.shared.wait(Waiting::Permission(callback.clone()));
+            self.shared.send(ViewEvent::Permission {
+                id,
+                origin: text(requesting_origin),
+                kinds: requested_permissions,
+                media: false,
+            });
+            1
+        }
+    }
+}
+
+wrap_jsdialog_handler! {
+    struct Dialogs {
+        shared: Rc<Shared>,
+    }
+
+    impl JsdialogHandler {
+        fn on_jsdialog(
+            &self,
+            _browser: Option<&mut Browser>,
+            origin_url: Option<&CefString>,
+            dialog_type: JsdialogType,
+            message_text: Option<&CefString>,
+            default_prompt_text: Option<&CefString>,
+            callback: Option<&mut JsdialogCallback>,
+            _suppress_message: Option<&mut ::std::os::raw::c_int>,
+        ) -> ::std::os::raw::c_int {
+            let Some(callback) = callback else {
+                return 0;
+            };
+            let kind = if dialog_type == JsdialogType::CONFIRM {
+                DialogKind::Confirm
+            } else if dialog_type == JsdialogType::PROMPT {
+                DialogKind::Prompt
+            } else {
+                DialogKind::Alert
+            };
+            let id = self.shared.wait(Waiting::Dialog(callback.clone()));
+            self.shared.send(ViewEvent::Dialog {
+                id,
+                kind,
+                origin: text(origin_url),
+                message: text(message_text),
+                default_text: text(default_prompt_text),
+            });
+            1
+        }
+
+        fn on_before_unload_dialog(
+            &self,
+            _browser: Option<&mut Browser>,
+            message_text: Option<&CefString>,
+            is_reload: ::std::os::raw::c_int,
+            callback: Option<&mut JsdialogCallback>,
+        ) -> ::std::os::raw::c_int {
+            let Some(callback) = callback else {
+                return 0;
+            };
+            let id = self.shared.wait(Waiting::Dialog(callback.clone()));
+            self.shared.send(ViewEvent::Dialog {
+                id,
+                kind: DialogKind::BeforeUnload {
+                    reload: is_reload == 1,
+                },
+                origin: String::new(),
+                message: text(message_text),
+                default_text: String::new(),
+            });
+            1
+        }
+
+        fn on_reset_dialog_state(&self, _browser: Option<&mut Browser>) {
+            // The page went on: its open dialogs are answered "no".
+            let dialogs: Vec<u64> = self
+                .shared
+                .waiting
+                .borrow()
+                .iter()
+                .filter(|(_, waiting)| matches!(waiting, Waiting::Dialog(_)))
+                .map(|(id, _)| *id)
+                .collect();
+            for id in dialogs {
+                let waiting = self.shared.waiting.borrow_mut().remove(&id);
+                if let Some(waiting) = waiting {
+                    refuse(waiting);
+                }
+            }
+        }
+    }
+}
+
+wrap_context_menu_handler! {
+    struct Menus {
+        shared: Rc<Shared>,
+    }
+
+    impl ContextMenuHandler {
+        fn run_context_menu(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            params: Option<&mut ContextMenuParams>,
+            _model: Option<&mut MenuModel>,
+            callback: Option<&mut RunContextMenuCallback>,
+        ) -> ::std::os::raw::c_int {
+            // CEF's menu is never shown: the browser draws its own.
+            if let Some(callback) = callback {
+                callback.cancel();
+            }
+            if let Some(params) = params {
+                self.shared.send(ViewEvent::ContextMenu(MenuTarget {
+                    x: params.xcoord(),
+                    y: params.ycoord(),
+                    page_url: CefString::from(&params.page_url()).to_string(),
+                    link_url: CefString::from(&params.link_url()).to_string(),
+                    source_url: CefString::from(&params.source_url()).to_string(),
+                    selection: CefString::from(&params.selection_text()).to_string(),
+                    editable: params.is_editable() == 1,
+                }));
+            }
+            1
+        }
+    }
+}
+
+wrap_dialog_handler! {
+    struct FileDialogs {
+        shared: Rc<Shared>,
+    }
+
+    impl DialogHandler {
+        #[allow(clippy::too_many_arguments)]
+        fn on_file_dialog(
+            &self,
+            _browser: Option<&mut Browser>,
+            mode: FileDialogMode,
+            title: Option<&CefString>,
+            default_file_path: Option<&CefString>,
+            accept_filters: Option<&mut CefStringList>,
+            _accept_extensions: Option<&mut CefStringList>,
+            _accept_descriptions: Option<&mut CefStringList>,
+            callback: Option<&mut FileDialogCallback>,
+        ) -> ::std::os::raw::c_int {
+            let Some(callback) = callback else {
+                return 0;
+            };
+            let mode = if mode == FileDialogMode::OPEN_MULTIPLE {
+                FileDialogKind::OpenMultiple
+            } else if mode == FileDialogMode::OPEN_FOLDER {
+                FileDialogKind::OpenFolder
+            } else if mode == FileDialogMode::SAVE {
+                FileDialogKind::Save
+            } else {
+                FileDialogKind::Open
+            };
+            let accept = accept_filters
+                .map(|list| list.clone().into_iter().collect())
+                .unwrap_or_default();
+            let id = self.shared.wait(Waiting::Files(callback.clone()));
+            self.shared.send(ViewEvent::FileDialog {
+                id,
+                mode,
+                title: text(title),
+                default_path: text(default_file_path),
+                accept,
+            });
+            1
+        }
+    }
+}
+
+wrap_request_handler! {
+    struct Requests {
+        shared: Rc<Shared>,
+    }
+
+    impl RequestHandler {
+        fn on_before_browse(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            request: Option<&mut Request>,
+            user_gesture: ::std::os::raw::c_int,
+            is_redirect: ::std::os::raw::c_int,
+        ) -> ::std::os::raw::c_int {
+            let url = request
+                .map(|request| CefString::from(&request.url()).to_string())
+                .unwrap_or_default();
+            let allowed = (self.shared.owner.navigation)(&NavigationRequest {
+                url,
+                main_frame: is_main(frame),
+                user_gesture: user_gesture == 1,
+                redirect: is_redirect == 1,
+            });
+            // 1 cancels the navigation.
+            i32::from(!allowed)
+        }
+
+        fn on_certificate_error(
+            &self,
+            _browser: Option<&mut Browser>,
+            cert_error: Errorcode,
+            request_url: Option<&CefString>,
+            _ssl_info: Option<&mut Sslinfo>,
+            _callback: Option<&mut Callback>,
+        ) -> ::std::os::raw::c_int {
+            self.shared.send(ViewEvent::CertificateError {
+                url: text(request_url),
+                code: cert_error.get_raw(),
+            });
+            // Never continued: the load fails.
+            0
+        }
+
+        fn on_render_process_terminated(
+            &self,
+            _browser: Option<&mut Browser>,
+            status: TerminationStatus,
+            error_code: ::std::os::raw::c_int,
+            error_string: Option<&CefString>,
+        ) {
+            self.shared.send(ViewEvent::RendererGone {
+                status: status.get_raw(),
+                code: error_code,
+                text: text(error_string),
+            });
+        }
+    }
+}
+
 wrap_client! {
     struct ViewClient {
         shared: Rc<Shared>,
-        display: DisplayHandler,
-        load: LoadHandler,
         life_span: LifeSpanHandler,
-        downloads: DownloadHandler,
     }
 
     impl Client {
+        fn permission_handler(&self) -> Option<PermissionHandler> {
+            Some(Permissions::new(self.shared.clone()))
+        }
+
+        fn jsdialog_handler(&self) -> Option<JsdialogHandler> {
+            Some(Dialogs::new(self.shared.clone()))
+        }
+
+        fn context_menu_handler(&self) -> Option<ContextMenuHandler> {
+            Some(Menus::new(self.shared.clone()))
+        }
+
+        fn dialog_handler(&self) -> Option<DialogHandler> {
+            Some(FileDialogs::new(self.shared.clone()))
+        }
+
+        fn request_handler(&self) -> Option<RequestHandler> {
+            Some(Requests::new(self.shared.clone()))
+        }
+
         fn display_handler(&self) -> Option<DisplayHandler> {
-            Some(self.display.clone())
+            Some(Display::new(self.shared.clone()))
         }
 
         fn load_handler(&self) -> Option<LoadHandler> {
-            Some(self.load.clone())
+            Some(Load::new(self.shared.clone()))
         }
 
         fn life_span_handler(&self) -> Option<LifeSpanHandler> {
@@ -371,7 +790,7 @@ wrap_client! {
         }
 
         fn download_handler(&self) -> Option<DownloadHandler> {
-            Some(self.downloads.clone())
+            Some(Downloads::new(self.shared.clone()))
         }
 
         fn on_process_message_received(
@@ -517,16 +936,13 @@ impl ContentView {
             owner,
             evals: RefCell::default(),
             next_eval: Cell::new(1),
+            waiting: RefCell::default(),
+            next_waiting: Cell::new(1),
             browser: RefCell::new(None),
             pending: RefCell::new(Pending::default()),
         });
-        let mut client = ViewClient::new(
-            shared.clone(),
-            Display::new(shared.clone()),
-            Load::new(shared.clone()),
-            LifeSpan::new(shared.clone()),
-            Downloads::new(shared.clone()),
-        );
+        // The life-span handler is kept: CEF asks for it once and holds it.
+        let mut client = ViewClient::new(shared.clone(), LifeSpan::new(shared.clone()));
         let window_info = WindowInfo {
             runtime_style: RuntimeStyle::ALLOY,
             ..WindowInfo::default()
@@ -641,6 +1057,80 @@ impl ContentView {
         self.with_browser(|browser| {
             if let Some(host) = browser.host() {
                 host.set_zoom_level(level);
+            }
+        });
+    }
+
+    /// The browser's answer to [`ViewEvent::Permission`]: `None` dismisses.
+    pub fn resolve_permission(&self, id: u64, allow: Option<bool>) {
+        let waiting = self.shared.waiting.borrow_mut().remove(&id);
+        match waiting {
+            Some(Waiting::Permission(callback)) => callback.cont(match allow {
+                Some(true) => PermissionRequestResult::ACCEPT,
+                Some(false) => PermissionRequestResult::DENY,
+                None => PermissionRequestResult::DISMISS,
+            }),
+            Some(Waiting::Media(callback, kinds)) => match allow {
+                Some(true) => callback.cont(kinds),
+                _ => callback.cancel(),
+            },
+            Some(other) => {
+                self.shared.waiting.borrow_mut().insert(id, other);
+            }
+            None => {}
+        }
+    }
+
+    /// The browser's answer to [`ViewEvent::Dialog`].
+    pub fn answer_dialog(&self, id: u64, ok: bool, text: Option<&str>) {
+        let waiting = self.shared.waiting.borrow_mut().remove(&id);
+        match waiting {
+            Some(Waiting::Dialog(callback)) => {
+                let text = text.map(CefString::from);
+                callback.cont(i32::from(ok), text.as_ref());
+            }
+            Some(other) => {
+                self.shared.waiting.borrow_mut().insert(id, other);
+            }
+            None => {}
+        }
+    }
+
+    /// The browser's answer to [`ViewEvent::FileDialog`]: `None` cancels.
+    pub fn choose_files(&self, id: u64, files: Option<Vec<PathBuf>>) {
+        let waiting = self.shared.waiting.borrow_mut().remove(&id);
+        match waiting {
+            Some(Waiting::Files(callback)) => match files {
+                Some(files) => {
+                    let mut list = CefStringList::new();
+                    for file in &files {
+                        list.append(&file.to_string_lossy());
+                    }
+                    callback.cont(Some(&mut list));
+                }
+                None => callback.cancel(),
+            },
+            Some(other) => {
+                self.shared.waiting.borrow_mut().insert(id, other);
+            }
+            None => {}
+        }
+    }
+
+    /// An editing command in the focused frame (the browser's menu).
+    pub fn edit(&self, command: EditCommand) {
+        self.with_browser(|browser| {
+            let Some(frame) = browser.focused_frame().or_else(|| browser.main_frame()) else {
+                return;
+            };
+            match command {
+                EditCommand::Undo => frame.undo(),
+                EditCommand::Redo => frame.redo(),
+                EditCommand::Cut => frame.cut(),
+                EditCommand::Copy => frame.copy(),
+                EditCommand::Paste => frame.paste(),
+                EditCommand::Delete => frame.del(),
+                EditCommand::SelectAll => frame.select_all(),
             }
         });
     }

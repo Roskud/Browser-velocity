@@ -114,6 +114,8 @@ struct Found {
     ipc: Option<(String, bool, String)>,
     eval_json: Option<String>,
     internal_title: Option<String>,
+    dialogs: u32,
+    confirm_json: Option<String>,
     events: Vec<String>,
 }
 
@@ -186,6 +188,7 @@ pub fn run(report: &Path) -> i32 {
                     .unwrap_or_else(|| "download".into());
                 Some(downloads.join(name))
             }),
+            navigation: Box::new(|_| true),
         }
     };
     let url = format!("http://127.0.0.1:{port}/page");
@@ -207,6 +210,8 @@ pub fn run(report: &Path) -> i32 {
 
     // Apart from `found`: a script's answer may come while it is borrowed.
     let eval_result: Rc<RefCell<Option<String>>> = Rc::default();
+    let confirm_result: Rc<RefCell<Option<String>>> = Rc::default();
+    let mut dialog_to_answer: Option<u64> = None;
     let mut step = Step::Loading;
     let mut runtime = Some(runtime);
     let mut view = Some(view);
@@ -230,6 +235,10 @@ pub fn run(report: &Path) -> i32 {
             found.events.push(format!("{event:?}"));
             match event {
                 ViewEvent::Created => found.created_ms = Some(ms()),
+                ViewEvent::Dialog { id, message, .. } if message == "velocity: ok?" => {
+                    found.dialogs += 1;
+                    dialog_to_answer = Some(id);
+                }
                 ViewEvent::Ipc {
                     source_url,
                     main_frame,
@@ -252,6 +261,10 @@ pub fn run(report: &Path) -> i32 {
                         view.set_visible(false);
                         view.set_visible(true);
                         view.eval(&format!("document.title = {EVAL_TITLE:?};"));
+                        let answer = confirm_result.clone();
+                        view.eval_with_result("confirm('velocity: ok?')", move |json| {
+                            *answer.borrow_mut() = Some(json);
+                        });
                         let result = eval_result.clone();
                         view.eval_with_result("[6 * 7, location.pathname]", move |json| {
                             *result.borrow_mut() = Some(json);
@@ -300,6 +313,13 @@ pub fn run(report: &Path) -> i32 {
             }
         }
 
+        // Answered outside the borrow of `found`: the answer may come at once.
+        if let (Some(id), Some(view)) = (dialog_to_answer.take(), &view) {
+            view.answer_dialog(id, true, None);
+        }
+        if let Some(json) = confirm_result.borrow_mut().take() {
+            found.borrow_mut().confirm_json = Some(json);
+        }
         if let Some(json) = eval_result.borrow_mut().take() {
             found.borrow_mut().eval_json = Some(json);
         }
@@ -345,6 +365,8 @@ fn write_report(path: &Path, found: &Found, failure: Option<&str>, started: Inst
         "ipc": found.ipc.as_ref().map(|(url, main, body)| json!({"source_url": url, "main_frame": main, "body": body})),
         "eval_json": found.eval_json,
         "internal_title": found.internal_title,
+        "dialogs": found.dialogs,
+        "confirm_json": found.confirm_json,
         "total_ms": started.elapsed().as_millis(),
         "events": found.events,
     });
@@ -364,6 +386,10 @@ fn write_report(path: &Path, found: &Found, failure: Option<&str>, started: Inst
             found.ipc.as_ref().is_some_and(|(url, main, body)| {
                 url.ends_with("/page") && *main && body == "velocity: hello from the page"
             }),
+        ),
+        (
+            "confirm_answered_by_the_browser",
+            found.dialogs == 1 && found.confirm_json.as_deref() == Some("true"),
         ),
         (
             "internal_page_on_its_own_scheme",
