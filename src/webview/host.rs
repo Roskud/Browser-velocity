@@ -444,9 +444,20 @@ fn create_view(
         // asked for by the caller, once the handler is in place.
         let build = |environment| -> Result<WebView> {
             let builder = WebViewBuilder::new().with_environment(environment);
+            // The window thread waits here for the engine to make the view:
+            // what is slow is told, and named in a report of a stall.
+            #[cfg(shell)]
+            crate::app::shell::watchdog::note("waiting for the engine to make a view");
+            let started = std::time::Instant::now();
             let webview = configure(guarded(builder, guard))
                 .with_incognito(private)
                 .build_as_child(parent.window)?;
+            if started.elapsed() > std::time::Duration::from_millis(300) {
+                tracing::warn!(
+                    ms = started.elapsed().as_millis() as u64,
+                    "the engine took long to make a view"
+                );
+            }
             match class {
                 ViewClass::Ui => super::win::attach_bundle(&webview, Bundle::Ui),
                 ViewClass::Content => super::win::attach_bundle(&webview, Bundle::Internal),
