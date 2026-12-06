@@ -1279,6 +1279,20 @@ impl ContentView {
         }
     }
 
+    /// Tries to set a preference through the request context of the made
+    /// browser: whether CEF took it, and its error (an experiment of the
+    /// engine check: preferences of a fresh context were refused).
+    pub fn try_preference(&self, name: &str, text: &str) -> Option<(bool, String)> {
+        let browser = self.shared.browser.borrow().clone()?;
+        let context = browser.host()?.request_context()?;
+        let mut value = value_create()?;
+        value.set_string(Some(&CefString::from(text)));
+        let key = CefString::from(name);
+        let mut error = CefString::default();
+        let took = context.set_preference(Some(&key), Some(&mut value), Some(&mut error)) == 1;
+        Some((took, error.to_string()))
+    }
+
     pub fn is_created(&self) -> bool {
         self.shared.browser.borrow().is_some()
     }

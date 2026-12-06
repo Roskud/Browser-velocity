@@ -128,6 +128,7 @@ struct Found {
     eval_json: Option<String>,
     internal_title: Option<String>,
     dialogs: u32,
+    preference: Option<(bool, String)>,
     find_matches: Option<i32>,
     devtools: Option<Result<String, String>>,
     private_title_ms: Option<u128>,
@@ -290,6 +291,7 @@ pub fn run(report: &Path) -> i32 {
     let confirm_result: Rc<RefCell<Option<String>>> = Rc::default();
     let devtools_result: Rc<RefCell<Option<Result<String, String>>>> = Rc::default();
     let mut dialog_to_answer: Option<u64> = None;
+    let mut preference_wanted = false;
     let mut step = Step::Loading;
     let mut runtime = Some(runtime);
     let mut view = Some(view);
@@ -312,7 +314,10 @@ pub fn run(report: &Path) -> i32 {
             let mut found = found.borrow_mut();
             found.events.push(format!("{event:?}"));
             match event {
-                ViewEvent::Created => found.created_ms = Some(ms()),
+                ViewEvent::Created => {
+                    found.created_ms = Some(ms());
+                    preference_wanted = true;
+                }
                 ViewEvent::CreateFailed(err) => {
                     found.load_error = Some(format!("not made: {err}"));
                     step = Step::Done;
@@ -429,6 +434,13 @@ pub fn run(report: &Path) -> i32 {
             }
         }
 
+        if std::mem::take(&mut preference_wanted) {
+            if let Some(view) = &view {
+                found.borrow_mut().preference =
+                    view.try_preference("webrtc.ip_handling_policy", "disable_non_proxied_udp");
+            }
+        }
+
         // Answered outside the borrow of `found`: the answer may come at once.
         if let (Some(id), Some(view)) = (dialog_to_answer.take(), &view) {
             view.answer_dialog(id, true, None);
@@ -486,6 +498,7 @@ fn write_report(path: &Path, found: &Found, failure: Option<&str>, started: Inst
         "eval_json": found.eval_json,
         "internal_title": found.internal_title,
         "dialogs": found.dialogs,
+        "preference_on_a_made_browser": found.preference,
         "find_matches": found.find_matches,
         "devtools": found.devtools.as_ref().map(|result| match result {
             Ok(text) => json!({"ok": text}),
