@@ -1209,22 +1209,28 @@ impl WebViewDelegate for ViewCore {
                 self.held_blocked.borrow_mut().get_or_insert_with(Vec::new);
             }
             // The extensions' network rules first (declarativeNetRequest).
-            let load = match self.ext_tab.get().filter(|_| shared::installed()) {
+            let (load, edits) = match self.ext_tab.get().filter(|_| shared::installed()) {
                 Some(tab) => {
                     let page = shared.current_url.borrow().clone();
                     let page = (!page.is_empty()).then_some(page);
-                    let Some(load) =
+                    let Some(taken) =
                         crate::filter::by_extensions(load, tab, page.as_deref(), |info| {
                             shared::with(|host| host.net_request(info)).flatten()
                         })
                     else {
                         return;
                     };
-                    load
+                    taken
                 }
-                None => load,
+                None => (load, Vec::new()),
             };
-            let _ = crate::filter::apply(shared, load, |url| self.blocked(url));
+            // The browser's own filter, then (for a request it lets through)
+            // the extensions' changes to its headers.
+            if let Some(load) = crate::filter::apply(shared, load, |url| self.blocked(url)) {
+                if !edits.is_empty() {
+                    crate::filter::modify_headers(load, &edits);
+                }
+            }
         }
     }
 

@@ -13,8 +13,11 @@
 //! A `regexFilter` is RE2's syntax, as Rust's `regex` reads it (the same:
 //! no back-references, no look-around), within a size limit as Chrome's.
 //!
-//! Not done (each such rule is counted in [`RuleSet::skipped`], not
-//! applied): `modifyHeaders`.
+//! `modifyHeaders` changes the headers of the request (`set`, `append`,
+//! `remove`); every matching rule applies, the higher priority first, and a
+//! header a higher rule set or removed is not touched by a lower one. Not
+//! done (each such rule is counted in [`RuleSet::skipped`], not applied):
+//! `modifyHeaders` on the response (the engine does not give them).
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -114,6 +117,102 @@ pub enum Action {
     AllowAllRequests,
     UpgradeScheme,
     Redirect(Redirect),
+    /// Changes of the request's headers.
+    ModifyHeaders(Vec<HeaderEdit>),
+}
+
+/// One change of a header of a request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeaderEdit {
+    /// Lower case.
+    pub name: String,
+    pub change: HeaderChange,
+    /// For `Set` and `Append`.
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeaderChange {
+    Set,
+    Append,
+    Remove,
+}
+
+impl HeaderChange {
+    /// The word `net` messages call it by.
+    pub fn word(self) -> &'static str {
+        match self {
+            HeaderChange::Set => "set",
+            HeaderChange::Append => "append",
+            HeaderChange::Remove => "remove",
+        }
+    }
+}
+
+/// Headers the browser alone sets: no rule may change them (the message's
+/// framing and the connection's, and what authenticates to a proxy).
+pub const FIXED_HEADERS: &[&str] = &[
+    "host",
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "keep-alive",
+    "upgrade",
+    "te",
+    "trailer",
+    "expect",
+    "proxy-authorization",
+    "proxy-connection",
+];
+
+fn header_edits(action: &Value) -> Result<Vec<HeaderEdit>, NotTaken> {
+    let invalid = |why: &str| NotTaken::Invalid(why.to_string());
+    if action
+        .get("responseHeaders")
+        .and_then(Value::as_array)
+        .is_some_and(|list| !list.is_empty())
+    {
+        return Err(NotTaken::Unsupported("modifyHeaders"));
+    }
+    let list = action
+        .get("requestHeaders")
+        .and_then(Value::as_array)
+        .filter(|list| !list.is_empty())
+        .ok_or_else(|| invalid("A modifyHeaders rule needs requestHeaders."))?;
+    let mut edits = Vec::new();
+    for each in list {
+        let name = each
+            .get("header")
+            .and_then(Value::as_str)
+            .ok_or_else(|| invalid("A header change needs the header's name."))?
+            .to_ascii_lowercase();
+        let token = |c: char| c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c);
+        if name.is_empty() || !name.chars().all(token) || FIXED_HEADERS.contains(&name.as_str()) {
+            return Err(invalid("A header that cannot be changed."));
+        }
+        let change = match each.get("operation").and_then(Value::as_str) {
+            Some("set") => HeaderChange::Set,
+            Some("append") => HeaderChange::Append,
+            Some("remove") => HeaderChange::Remove,
+            _ => return Err(invalid("A header change needs an operation.")),
+        };
+        let value = each
+            .get("value")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        if change != HeaderChange::Remove
+            && (each.get("value").is_none() || value.contains(['\r', '\n', '\0']))
+        {
+            return Err(invalid("A set or append needs a value of one line."));
+        }
+        edits.push(HeaderEdit {
+            name,
+            change,
+            value,
+        });
+    }
+    Ok(edits)
 }
 
 impl Action {
@@ -124,6 +223,7 @@ impl Action {
             Action::Block => 1,
             Action::UpgradeScheme => 2,
             Action::Redirect(_) => 3,
+            Action::ModifyHeaders(_) => 4,
         }
     }
 }
@@ -355,7 +455,7 @@ impl Rule {
                     ));
                 }
             }
-            Some("modifyHeaders") => return Err(NotTaken::Unsupported("modifyHeaders")),
+            Some("modifyHeaders") => Action::ModifyHeaders(header_edits(action)?),
             _ => return Err(invalid("Unknown action type.")),
         };
         let filter = match condition.get("urlFilter") {
@@ -747,12 +847,55 @@ pub fn best<'a>(
     let mut chosen: Option<&Rule> = None;
     for set in sets {
         for rule in set.candidates(&host, request.url.as_str()) {
-            if rule.matches(request) {
+            if !matches!(rule.action, Action::ModifyHeaders(_)) && rule.matches(request) {
                 chosen = Some(better(chosen, rule));
             }
         }
     }
     chosen
+}
+
+/// The header changes of the rules of `sets` matching `request` with a
+/// priority above `above` (an allow rule's), in the order they apply: the
+/// highest priority first; a header one set or removed is left alone by the
+/// rest, and appends add up.
+pub fn header_edits_for<'a>(
+    sets: impl Iterator<Item = &'a RuleSet>,
+    request: &RequestInfo,
+    above: Option<i64>,
+) -> Vec<HeaderEdit> {
+    let host = request.url.host_str().unwrap_or("").to_ascii_lowercase();
+    let mut rules: Vec<&Rule> = Vec::new();
+    for set in sets {
+        for rule in set.candidates(&host, request.url.as_str()) {
+            if matches!(rule.action, Action::ModifyHeaders(_))
+                && above.is_none_or(|floor| rule.priority > floor)
+                && rule.matches(request)
+            {
+                rules.push(rule);
+            }
+        }
+    }
+    rules.sort_by_key(|rule| std::cmp::Reverse(rule.priority));
+    let mut settled: Vec<String> = Vec::new();
+    let mut out = Vec::new();
+    for rule in rules {
+        let Action::ModifyHeaders(edits) = &rule.action else {
+            continue;
+        };
+        let mut here = Vec::new();
+        for edit in edits {
+            if settled.contains(&edit.name) {
+                continue;
+            }
+            if edit.change != HeaderChange::Append {
+                here.push(edit.name.clone());
+            }
+            out.push(edit.clone());
+        }
+        settled.extend(here);
+    }
+    out
 }
 
 /// The address a redirect rule sends `url` to; None if it cannot be made
@@ -1194,13 +1337,59 @@ mod tests {
     }
 
     #[test]
+    fn header_changes_apply_by_priority_and_leave_the_fixed_headers() {
+        let set = RuleSet::read(&json!([
+            {"id": 1, "priority": 1, "action": {"type": "modifyHeaders", "requestHeaders": [
+                {"header": "X-Test", "operation": "set", "value": "low"},
+                {"header": "Accept-Language", "operation": "append", "value": "de"}]},
+             "condition": {"urlFilter": "||site.example^"}},
+            {"id": 2, "priority": 2, "action": {"type": "modifyHeaders", "requestHeaders": [
+                {"header": "x-test", "operation": "set", "value": "high"},
+                {"header": "Referer", "operation": "remove"}]},
+             "condition": {"urlFilter": "||site.example^"}},
+            {"id": 3, "priority": 5, "action": {"type": "allow"}, "condition": {"urlFilter": "||site.example/free^"}},
+            {"id": 4, "action": {"type": "modifyHeaders", "requestHeaders": [{"header": "Host", "operation": "set", "value": "x"}]}, "condition": {}},
+            {"id": 5, "action": {"type": "modifyHeaders", "requestHeaders": [{"header": "x-a", "operation": "set"}]}, "condition": {}}
+        ]));
+        // The fixed header and the value-less set are refused.
+        assert_eq!(set.len(), 3);
+        assert_eq!(set.invalid, 2);
+        let url = url::Url::parse("https://site.example/page").unwrap();
+        let info = request(&url, ResourceType::Script, Some("site.example"));
+        assert!(best(std::iter::once(&set), &info).is_none());
+        let edits = header_edits_for(std::iter::once(&set), &info, None);
+        let words: Vec<_> = edits
+            .iter()
+            .map(|edit| (edit.name.as_str(), edit.change.word(), edit.value.as_str()))
+            .collect();
+        // The higher rule's set stands; the lower one's set of the same
+        // header does not; its append stays.
+        assert_eq!(
+            words,
+            [
+                ("x-test", "set", "high"),
+                ("referer", "remove", ""),
+                ("accept-language", "append", "de")
+            ]
+        );
+        // Above an allow rule's priority only.
+        let free = url::Url::parse("https://site.example/free").unwrap();
+        let info = request(&free, ResourceType::Script, Some("site.example"));
+        assert_eq!(
+            best(std::iter::once(&set), &info).map(|rule| rule.id),
+            Some(3)
+        );
+        assert!(header_edits_for(std::iter::once(&set), &info, Some(5)).is_empty());
+    }
+
+    #[test]
     fn the_best_rule_is_the_highest_priority_then_allow_over_block() {
         let set = RuleSet::read(&json!([
             {"id": 1, "action": {"type": "block"}, "condition": {"urlFilter": "||ads.example^"}},
             {"id": 2, "action": {"type": "allow"}, "condition": {"urlFilter": "||ads.example/ok^"}},
             {"id": 3, "priority": 2, "action": {"type": "block"}, "condition": {"urlFilter": "/ok/strict"}},
             {"id": 4, "action": {"type": "block"}, "condition": {"regexFilter": "ads[0-9]"}},
-            {"id": 5, "action": {"type": "modifyHeaders", "requestHeaders": []}, "condition": {}},
+            {"id": 5, "action": {"type": "modifyHeaders", "responseHeaders": [{"header": "x", "operation": "remove"}]}, "condition": {}},
             {"id": 0, "action": {"type": "block"}, "condition": {}}
         ]));
         assert_eq!(set.len(), 4);

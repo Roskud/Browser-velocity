@@ -8,7 +8,7 @@ use servo::{WebResourceLoad, WebResourceResponse};
 use velocity_browser::{
     extensions::runtime::{
         calls::NetAction,
-        dnr::{RequestInfo, ResourceType},
+        dnr::{HeaderChange, HeaderEdit, RequestInfo, ResourceType},
     },
     privacy::verdict::{Purpose, Verdict, verdict},
     webview::host::ContentShared,
@@ -92,7 +92,7 @@ pub fn by_extensions(
     tab: u64,
     page: Option<&str>,
     rules: impl FnOnce(&RequestInfo) -> Option<NetAction>,
-) -> Option<WebResourceLoad> {
+) -> Option<(WebResourceLoad, Vec<HeaderEdit>)> {
     let request = load.request();
     let url = request.url.clone().into_url();
     let page = page.and_then(|page| servo_url::ServoUrl::parse(page).ok());
@@ -124,14 +124,15 @@ pub fn by_extensions(
     // Nothing of the rules' to do: the request goes on - to the browser's
     // own filter too.
     let Some(action) = rules(&info) else {
-        return Some(load);
+        return Some((load, Vec::new()));
     };
     let (status, headers) = match action {
         NetAction::Block => (StatusCode::FORBIDDEN, HeaderMap::new()),
+        NetAction::ModifyHeaders(edits) => return Some((load, edits)),
         NetAction::Redirect(to) => {
             let mut headers = HeaderMap::new();
             let Ok(location) = HeaderValue::from_str(&to) else {
-                return Some(load);
+                return Some((load, Vec::new()));
             };
             headers.insert(http::header::LOCATION, location);
             headers.insert(
@@ -148,6 +149,36 @@ pub fn by_extensions(
     );
     response.finish();
     None
+}
+
+/// Lets `load` go on with its headers changed (what an extension's network
+/// rule asks): the network layer reads this answer for the changes and sends
+/// the request itself (engines/patches/servo-net item 13). Called with what
+/// [`by_extensions`] gave back once the browser's own filter let it through.
+pub fn modify_headers(load: WebResourceLoad, edits: &[HeaderEdit]) {
+    let url = load.request().url.clone().into_url();
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        net::request_interceptor::VELOCITY_MODIFY_REQUEST,
+        HeaderValue::from_static("1"),
+    );
+    for edit in edits {
+        let Ok(value) = HeaderValue::from_str(&format!("{}: {}", edit.name, edit.value)) else {
+            continue;
+        };
+        let key = match edit.change {
+            HeaderChange::Set => net::request_interceptor::VELOCITY_REQUEST_SET,
+            HeaderChange::Append => net::request_interceptor::VELOCITY_REQUEST_APPEND,
+            HeaderChange::Remove => net::request_interceptor::VELOCITY_REQUEST_REMOVE,
+        };
+        headers.append(key, value);
+    }
+    let response = load.intercept(
+        WebResourceResponse::new(url)
+            .status_code(StatusCode::OK)
+            .headers(headers),
+    );
+    response.finish();
 }
 
 /// Is a request to `url` from a page at `page` to another site (its

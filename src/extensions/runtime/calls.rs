@@ -272,6 +272,8 @@ pub enum NetAction {
     Block,
     /// To this address.
     Redirect(String),
+    /// The request goes on with these changes to its headers.
+    ModifyHeaders(Vec<super::dnr::HeaderEdit>),
 }
 
 /// What follows a bridge message.
@@ -2069,7 +2071,7 @@ impl Runtime {
         request: &super::dnr::RequestInfo,
         private: bool,
     ) -> Option<NetAction> {
-        use super::dnr::{best, redirected, Action, ResourceType};
+        use super::dnr::{best, header_edits_for, redirected, Action, ResourceType};
         if !matches!(request.url.scheme(), "http" | "https" | "ws" | "wss") {
             return None;
         }
@@ -2116,7 +2118,7 @@ impl Runtime {
                 }
             }
             let action = match &rule.action {
-                Action::Allow | Action::AllowAllRequests => continue,
+                Action::Allow | Action::AllowAllRequests | Action::ModifyHeaders(_) => continue,
                 Action::Block => (3, NetAction::Block),
                 Action::UpgradeScheme => {
                     let scheme = match request.url.scheme() {
@@ -2145,6 +2147,35 @@ impl Runtime {
             // (the first extension's, of equal ones).
             if outcome.as_ref().is_none_or(|(rank, _)| action.0 > *rank) {
                 outcome = Some(action);
+            }
+        }
+        // A request nothing stops or sends elsewhere goes on with the
+        // header changes of the rules (only for a site the extension has
+        // host access to, as in Chrome).
+        if outcome.is_none() {
+            let mut edits = Vec::new();
+            for ext in self.extensions.values() {
+                let plain = ext.access.has("declarativeNetRequest");
+                if (!plain && !ext.access.has("declarativeNetRequestWithHostAccess"))
+                    || (private && !ext.access.private_allowed)
+                    || !ext.access.may_access(address, request.tab)
+                {
+                    continue;
+                }
+                // Only rules above an allow rule's priority (or above that of
+                // the page an allowAllRequests rule let through) act.
+                let allowed = best(ext.net_rules.applying(), request)
+                    .filter(|rule| matches!(rule.action, Action::Allow | Action::AllowAllRequests))
+                    .map(|rule| rule.priority);
+                let page = request
+                    .tab
+                    .and_then(|tab| self.allowed_pages.get(&(ext.id.clone(), tab)))
+                    .copied();
+                let floor = allowed.max(page);
+                edits.extend(header_edits_for(ext.net_rules.applying(), request, floor));
+            }
+            if !edits.is_empty() {
+                return Some(NetAction::ModifyHeaders(edits));
             }
         }
         outcome.map(|(_, action)| action)

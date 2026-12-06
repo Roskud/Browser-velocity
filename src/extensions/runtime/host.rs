@@ -407,7 +407,7 @@ impl Host {
         let action = self.runtime.net_request(request, private);
         // What goes out is seen by `webRequest` listeners (not what a rule
         // stopped).
-        if action.is_none() {
+        if matches!(action, None | Some(calls::NetAction::ModifyHeaders(_))) {
             self.next_request += 1;
             let effects = self
                 .runtime
@@ -1464,6 +1464,28 @@ mod tests {
             net(&mut host, "https://cdn.ads.example/a.js", Script),
             Some(NetAction::Block)
         );
+        // Header changes: only where the extension has host access, only for
+        // a request nothing else stops.
+        host.message(
+            &background(),
+            "",
+            &json!({"type": "call", "id": 21, "method": "declarativeNetRequest.updateDynamicRules",
+                    "args": [{"addRules": [{"id": 21, "action": {"type": "modifyHeaders", "requestHeaders": [
+                        {"header": "X-Velocity", "operation": "set", "value": "1"}]},
+                        "condition": {"urlFilter": "||example.com/api"}},
+                        {"id": 22, "action": {"type": "modifyHeaders", "requestHeaders": [
+                        {"header": "X-Velocity", "operation": "set", "value": "1"}]},
+                        "condition": {"urlFilter": "||news.example/api"}}]}]}),
+        );
+        taken(&log);
+        match net(&mut host, "https://example.com/api/x", Script) {
+            Some(NetAction::ModifyHeaders(edits)) => {
+                assert_eq!(edits.len(), 1);
+                assert_eq!(edits[0].name, "x-velocity");
+            }
+            other => panic!("header changes expected, got {other:?}"),
+        }
+        assert_eq!(net(&mut host, "https://news.example/api/x", Script), None);
         // Dynamic rules: kept on disk, and the rule sets switched off.
         host.message(
             &background(),

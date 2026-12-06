@@ -481,7 +481,7 @@ fn serve(
     if path == "/page1" {
         if let Ok(mut kept) = navigation_headers.lock() {
             if kept.is_empty() {
-                *kept = header_lines;
+                *kept = header_lines.clone();
             }
         }
     }
@@ -637,6 +637,14 @@ fn serve(
             "text/html; charset=utf-8",
             "",
             MEDIA_PAGE.as_bytes().to_vec(),
+        ),
+        // What the request carried, as text (a network rule's changes to
+        // headers are read from it).
+        "/echo-headers" => (
+            "200 OK",
+            "text/plain; charset=utf-8",
+            "Cache-Control: no-store\r\n",
+            header_lines.join("\n").into_bytes(),
         ),
         "/tone.wav" => ("200 OK", "audio/wav", "", tone_wav()),
         "/fullscreen-page" => (
@@ -4382,7 +4390,7 @@ const HOST_MANIFEST: &str = r#"{
   "manifest_version": 3,
   "name": "Velocity self-test runtime",
   "version": "1.0",
-  "permissions": ["storage", "tabs", "webRequest", "contextMenus", "notifications", "cookies", "history", "bookmarks", "webNavigation", "offscreen", "topSites", "sessions", "downloads"],
+  "permissions": ["storage", "tabs", "webRequest", "contextMenus", "notifications", "cookies", "history", "bookmarks", "webNavigation", "offscreen", "topSites", "sessions", "downloads", "declarativeNetRequest"],
   "host_permissions": ["<all_urls>"],
   "content_scripts": [{ "matches": ["<all_urls>"], "js": ["content.js"] }],
   "background": { "service_worker": "background.js" },
@@ -4394,6 +4402,13 @@ let lastHistory = null;
 let lastDom = null;
 chrome.webNavigation.onHistoryStateUpdated.addListener((details) => { lastHistory = details.url; });
 chrome.webNavigation.onDOMContentLoaded.addListener((details) => { lastDom = details.url; });
+chrome.declarativeNetRequest.updateDynamicRules({
+  removeRuleIds: [777],
+  addRules: [{ id: 777, priority: 1, action: { type: "modifyHeaders", requestHeaders: [
+    { header: "x-velocity-selftest", operation: "set", value: "changed" },
+    { header: "x-velocity-drop", operation: "remove" } ] },
+    condition: { urlFilter: "/echo-headers", resourceTypes: ["xmlhttprequest"] } }],
+}).catch(() => {});
 chrome.downloads.onCreated.addListener(() => {});
 chrome.downloads.onChanged.addListener(() => {});
 chrome.history.onVisited.addListener(() => {});
@@ -4529,6 +4544,18 @@ const HOST_CONTENT: &str = r#"if (location.pathname.startsWith("/host-page")) {
     (error) => set("error", (error && error.message) || error)
   );
 
+  // A network rule of the extension changes the headers of this request.
+  const tried = { n: 0 };
+  const askEcho = () =>
+    fetch("/echo-headers", { headers: { "x-velocity-drop": "1" } })
+      .then((reply) => reply.text())
+      .then((text) => {
+        const result = { changed: /x-velocity-selftest: changed/i.test(text), dropped: !/x-velocity-drop/i.test(text) };
+        if ((result.changed && result.dropped) || ++tried.n > 10) set("headers", JSON.stringify(result));
+        else setTimeout(askEcho, 500);
+      })
+      .catch((error) => set("headers", "error " + error));
+  setTimeout(askEcho, 800);
   chrome.runtime.sendMessage({ offscreen: 1 }).then(
     (answer) => set("offscreen", JSON.stringify(answer)),
     (error) => set("error", (error && error.message) || error)
@@ -4723,6 +4750,7 @@ fn step_extension_host(test: &mut SelfTest, app: &mut App, first: bool) -> Poll 
                         && seen.get("zoom").is_some()
                         && seen.get("menu").is_some()
                         && seen.get("notify").is_some()
+                        && seen.get("headers").is_some()
                         && seen.get("cookies").is_some()
                         && seen.get("data").is_some()
                         && seen.get("history").is_some()
@@ -4789,6 +4817,19 @@ fn step_extension_host(test: &mut SelfTest, app: &mut App, first: bool) -> Poll 
                     check
                         .notes
                         .push("history was searched, added to and deleted from; the bookmarks' tree was read and a bookmark made, renamed and removed".into());
+                    let headers: Value = seen["headers"]
+                        .as_str()
+                        .and_then(|text| serde_json::from_str(text).ok())
+                        .unwrap_or_default();
+                    if headers["changed"] != true || headers["dropped"] != true {
+                        return Poll::Fail(format!(
+                            "declarativeNetRequest modifyHeaders did not change the request's headers: {headers} ({})",
+                            seen["headers"]
+                        ));
+                    }
+                    check
+                        .notes
+                        .push("a modifyHeaders rule set one header and removed another".into());
                     let cookies: Value = seen["cookies"]
                         .as_str()
                         .and_then(|text| serde_json::from_str(text).ok())

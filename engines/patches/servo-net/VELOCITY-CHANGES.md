@@ -117,4 +117,14 @@
     кончается ошибкой, как при любом обрыве. У `tokio` включена функция
     `time`.
 
+13. `request_interceptor.rs`, `intercept_request`: правка заголовков запроса
+    по ответу встраивающего кода. Ответ с заголовком
+    `x-velocity-modify-request` и заголовками `x-velocity-req-set`,
+    `-append`, `-remove` (значение `имя: значение`, сколько правок — столько
+    раз) не отдаётся странице: заголовки запроса меняются, и запрос идёт в
+    сеть сам (правила расширений `declarativeNetRequest` с
+    `modifyHeaders`). Заголовки, которые ставит только браузер (`host`,
+    `content-length`, `connection`, `proxy-authorization`...), не меняются
+    никогда. Без заголовка всё как раньше.
+
 Проверка: `engines/servo-netcheck`, workflow `.github/workflows/servo-netcheck.yml`.

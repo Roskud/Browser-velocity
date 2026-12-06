@@ -87,6 +87,58 @@ impl RequestInterceptor {
             }
         }
 
+        // Velocity: header changes. The embedder answered with the header
+        // `x-velocity-modify-request` and, in `x-velocity-req-set`,
+        // `-append` and `-remove` (each as many times as there are changes,
+        // `name: value`), what an extension's network rule changes in the
+        // request's headers: they are changed here and the request goes on
+        // to the network as itself, the answer is not its response. The
+        // headers only the browser may set are never changed.
+        let changes = response
+            .as_ref()
+            .filter(|answer| answer.headers.contains_key(VELOCITY_MODIFY_REQUEST))
+            .map(|answer| answer.headers.clone());
+        if let Some(changes) = changes {
+            let editable = |name: &http::HeaderName| {
+                !VELOCITY_FIXED_HEADERS.contains(&name.as_str())
+            };
+            let parse = |text: &str| -> Option<(http::HeaderName, http::HeaderValue)> {
+                let (name, value) = text.split_once(": ").unwrap_or((text, ""));
+                let name = http::HeaderName::from_bytes(name.as_bytes()).ok()?;
+                let value = http::HeaderValue::from_str(value).ok()?;
+                editable(&name).then_some((name, value))
+            };
+            for text in changes
+                .get_all(VELOCITY_REQUEST_REMOVE)
+                .iter()
+                .filter_map(|value| value.to_str().ok())
+            {
+                if let Some((name, _)) = parse(text) {
+                    request.headers.remove(name);
+                }
+            }
+            for text in changes
+                .get_all(VELOCITY_REQUEST_SET)
+                .iter()
+                .filter_map(|value| value.to_str().ok())
+            {
+                if let Some((name, value)) = parse(text) {
+                    request.headers.insert(name, value);
+                }
+            }
+            for text in changes
+                .get_all(VELOCITY_REQUEST_APPEND)
+                .iter()
+                .filter_map(|value| value.to_str().ok())
+            {
+                if let Some((name, value)) = parse(text) {
+                    request.headers.append(name, value);
+                }
+            }
+            *response = None;
+            return;
+        }
+
         // Velocity: an internal redirect. The embedder answered with a 307,
         // its `Location` and the header `x-velocity-internal-redirect` (an
         // extension's network rule sends the request elsewhere, as Chrome
@@ -116,3 +168,27 @@ impl RequestInterceptor {
 /// Velocity: the header of an embedder's answer that makes it an internal
 /// redirect (see `intercept_request`).
 pub const VELOCITY_INTERNAL_REDIRECT: &str = "x-velocity-internal-redirect";
+
+/// Velocity: the header of an embedder's answer that makes it a change of
+/// the request's headers, and the ones that carry the changes (see
+/// `intercept_request`).
+pub const VELOCITY_MODIFY_REQUEST: &str = "x-velocity-modify-request";
+pub const VELOCITY_REQUEST_SET: &str = "x-velocity-req-set";
+pub const VELOCITY_REQUEST_APPEND: &str = "x-velocity-req-append";
+pub const VELOCITY_REQUEST_REMOVE: &str = "x-velocity-req-remove";
+
+/// Velocity: the headers of a request only the browser sets; no change
+/// reaches them (the same list as the extensions' runtime keeps).
+const VELOCITY_FIXED_HEADERS: &[&str] = &[
+    "host",
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "keep-alive",
+    "upgrade",
+    "te",
+    "trailer",
+    "expect",
+    "proxy-authorization",
+    "proxy-connection",
+];
