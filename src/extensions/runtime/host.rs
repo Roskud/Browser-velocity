@@ -1381,6 +1381,7 @@ mod tests {
             initiator: Some("news.example"),
             third_party: true,
             tab: Some(7),
+            headers: &[],
         })
     }
 
@@ -1613,8 +1614,15 @@ mod tests {
         taken(&log);
         assert_eq!(net(&mut seeing, "https://example.com/app.js", Script), None);
         let sent = taken(&log);
-        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent.len(), 3, "{sent:?}");
         assert!(sent[0].contains("webRequest.onBeforeRequest"), "{sent:?}");
+        assert!(
+            sent[1].contains("webRequest.onBeforeSendHeaders"),
+            "{sent:?}"
+        );
+        assert!(sent[2].contains("webRequest.onSendHeaders"), "{sent:?}");
+        assert!(sent[1].contains("\"requestHeaders\""), "{sent:?}");
+        assert!(!sent[0].contains("requestHeaders"), "{sent:?}");
         assert!(
             sent[0].contains("\"type\":\"script\"") && sent[0].contains("\"tabId\":7"),
             "{sent:?}"

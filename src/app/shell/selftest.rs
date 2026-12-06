@@ -4128,6 +4128,10 @@ const until = (test, ms) => new Promise((done) => { const started = Date.now(); 
 let lastMenuClick = null;
 chrome.contextMenus.onClicked.addListener((info, tab) => { lastMenuClick = { id: info.menuItemId, page: info.pageUrl, tab: tab && tab.id }; });
 chrome.webRequest.onBeforeRequest.addListener((details) => { seen.push(details); }, { urls: ["<all_urls>"] });
+const sentHeaders = [];
+chrome.webRequest.onBeforeSendHeaders.addListener((details) => { sentHeaders.push(details); }, { urls: ["<all_urls>"] }, ["requestHeaders"]);
+let sentAfter = 0;
+chrome.webRequest.onSendHeaders.addListener((details) => { if (details.url.includes("/host-page")) sentAfter++; }, { urls: ["<all_urls>"] }, ["requestHeaders"]);
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
   if (message && message.offscreenReady) {
     offscreenReady = true;
@@ -4190,7 +4194,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
     return true;
   }
   if (message && message.seen) {
-    respond({ page: seen.filter((d) => d.url.includes("/host-page")).length, other: seen.filter((d) => !d.url.includes("/host-page")).length, type: (seen.find((d) => d.url.includes("/host-page")) || {}).type });
+    respond({ page: seen.filter((d) => d.url.includes("/host-page")).length, other: seen.filter((d) => !d.url.includes("/host-page")).length, type: (seen.find((d) => d.url.includes("/host-page")) || {}).type, before: sentHeaders.filter((d) => d.url.includes("/host-page") && Array.isArray(d.requestHeaders)).length, after: sentAfter });
     return;
   }
   if (message && message.window) {
@@ -4591,9 +4595,17 @@ fn step_extension_host(test: &mut SelfTest, app: &mut App, first: bool) -> Poll 
                             "chrome.webRequest.onBeforeRequest did not see the page: {told}"
                         ));
                     }
-                    check
-                        .notes
-                        .push("webRequest.onBeforeRequest saw its page's request".into());
+                    if told["before"].as_u64().unwrap_or(0) < 1
+                        || told["after"].as_u64().unwrap_or(0) < 1
+                    {
+                        return Poll::Fail(format!(
+                            "webRequest.onBeforeSendHeaders/onSendHeaders did not see the page: {told}"
+                        ));
+                    }
+                    check.notes.push(
+                        "webRequest.onBeforeRequest, onBeforeSendHeaders and onSendHeaders saw its page's request"
+                            .into(),
+                    );
                     let window: Value = seen["window"]
                         .as_str()
                         .and_then(|text| serde_json::from_str(text).ok())

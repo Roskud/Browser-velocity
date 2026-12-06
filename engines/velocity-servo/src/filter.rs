@@ -102,6 +102,13 @@ pub fn by_extensions(
                 .and_then(|page| page.host_str().map(str::to_string))
         })
         .flatten();
+    let headers: Vec<(String, String)> = request
+        .headers
+        .iter()
+        .filter_map(|(name, value)| {
+            Some((name.as_str().to_string(), value.to_str().ok()?.to_string()))
+        })
+        .collect();
     let info = RequestInfo {
         url: &url,
         method: request.method.as_str(),
@@ -112,6 +119,7 @@ pub fn by_extensions(
                 .as_ref()
                 .is_some_and(|page| third_party(&request.url, page)),
         tab: Some(tab),
+        headers: &headers,
     };
     // Nothing of the rules' to do: the request goes on - to the browser's
     // own filter too.

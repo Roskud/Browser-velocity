@@ -1969,8 +1969,18 @@ impl Runtime {
             "timeStamp": self.now(),
             "documentLifecycle": "active",
         });
-        let message =
-            json!({"type": "event", "name": "webRequest.onBeforeRequest", "args": [details]});
+        let headers: Vec<Value> = request
+            .headers
+            .iter()
+            .map(|(name, value)| json!({"name": name, "value": value}))
+            .collect();
+        let mut with_headers = details.clone();
+        with_headers["requestHeaders"] = Value::Array(headers);
+        let messages = [
+            json!({"type": "event", "name": "webRequest.onBeforeRequest", "args": [details]}),
+            json!({"type": "event", "name": "webRequest.onBeforeSendHeaders", "args": [with_headers.clone()]}),
+            json!({"type": "event", "name": "webRequest.onSendHeaders", "args": [with_headers]}),
+        ];
         for ext in self.extensions.values() {
             if !ext.access.has("webRequest")
                 || (private && !ext.access.private_allowed)
@@ -1980,7 +1990,9 @@ impl Runtime {
             }
             for part in self.router.running_of(&ext.id) {
                 if !matches!(part.place, Place::ContentScript { .. }) {
-                    effects.to(&part, message.clone());
+                    for message in &messages {
+                        effects.to(&part, message.clone());
+                    }
                 }
             }
         }

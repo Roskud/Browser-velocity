@@ -125,6 +125,8 @@
     "tabs.onRemoved": event(),
     "tabs.onCreated": event(),
     "webRequest.onBeforeRequest": event(),
+    "webRequest.onBeforeSendHeaders": event(),
+    "webRequest.onSendHeaders": event(),
     // Never fired here: the browser does not swap a tab's contents.
     "tabs.onReplaced": event(),
     "webNavigation.onBeforeNavigate": event(),
@@ -627,6 +629,14 @@
 
   const webRequest = {
     onBeforeRequest: webRequestEvent("webRequest.onBeforeRequest"),
+    // The headers the page's request carries when the engine gives it to the
+    // browser: those the page and the engine set, not the ones the network
+    // layer adds after (cookies, Accept-Encoding...). Only observed.
+    onBeforeSendHeaders: webRequestEvent("webRequest.onBeforeSendHeaders"),
+    onSendHeaders: webRequestEvent("webRequest.onSendHeaders"),
+    // No response events: the engine's layer hears nothing of responses
+    // (onHeadersReceived, onResponseStarted, onBeforeRedirect, onCompleted,
+    // onErrorOccurred), so they do not exist here rather than never come.
   };
 
   const webNavigation = {

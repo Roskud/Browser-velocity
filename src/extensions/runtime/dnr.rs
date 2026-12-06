@@ -101,6 +101,9 @@ pub struct RequestInfo<'a> {
     /// public suffixes; a request without an initiator is first party).
     pub third_party: bool,
     pub tab: Option<u64>,
+    /// The headers the request has as the engine hands it over (name,
+    /// value); `webRequest.onBeforeSendHeaders` tells them.
+    pub headers: &'a [(String, String)],
 }
 
 /// What a rule does.
@@ -1056,6 +1059,7 @@ mod tests {
             initiator,
             third_party: initiator.is_some_and(|i| !url.host_str().unwrap_or("").ends_with(i)),
             tab: Some(1),
+            headers: &[],
         }
     }
 
