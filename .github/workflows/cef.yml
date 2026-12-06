@@ -129,16 +129,25 @@ jobs:
           rm -f "$report"
           timeout 180 ./velocity.exe --cef-check "$report"
           code=$?
-          # Started with an administrator's rights, Chromium starts itself
-          # again without them and exits (code 38); the check runs on in that
-          # process and writes the same report when it is done.
+          # With an administrator's rights (this machine runs everything so)
+          # Chromium will not start (code 38). The check is run again with a
+          # plain user's rights, as Windows' `runas` gives them, and waited for.
           if grep -q '"elevated": true' "$report" 2>/dev/null; then
-            echo "== elevated: waiting for the check Chromium started without the rights =="
+            echo "== elevated: the check again, with a plain user's rights =="
+            rm -f "$report"
+            # What Chromium started again on its own goes first.
+            taskkill //F //T //IM velocity.exe 2>/dev/null || true
+            sleep 2
+            exe=$(cygpath -w "$PWD/velocity.exe")
+            out=$(cygpath -w "$report")
+            printf 'runas /trustlevel:0x20000 "%s --cef-check %s"\r\n' "$exe" "$out" > run-check.cmd
+            cat run-check.cmd
+            cmd //c run-check.cmd
             for i in $(seq 1 180); do
-              tasklist //FI "IMAGENAME eq velocity.exe" | grep -qi "velocity.exe" || break
+              [ -f "$report" ] && ! tasklist //FI "IMAGENAME eq velocity.exe" | grep -qi "velocity.exe" && break
               sleep 1
             done
-            if grep -q '"ok": true' "$report"; then code=0; else code=1; fi
+            if grep -q '"ok": true' "$report" 2>/dev/null; then code=0; else code=1; fi
           fi
           echo "== exit code $code =="
           cat "$report" || echo "no report"
