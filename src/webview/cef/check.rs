@@ -70,7 +70,7 @@ fn serve() -> u16 {
                     "text/html; charset=utf-8",
                     "",
                     format!(
-                        "<!doctype html><html><head><meta charset=\"utf-8\"><title>{TITLE}</title></head><body><p>CEF</p></body></html>"
+                        "<!doctype html><html><head><meta charset=\"utf-8\"><title>{TITLE}</title></head><body><p>CEF</p><script>window.ipc.postMessage('velocity: hello from the page')</script></body></html>"
                     )
                     .into_bytes(),
                 )
@@ -108,6 +108,8 @@ struct Found {
     download_path: Option<PathBuf>,
     download_ms: Option<u128>,
     closed_ms: Option<u128>,
+    ipc: Option<(String, bool, String)>,
+    eval_json: Option<String>,
     events: Vec<String>,
 }
 
@@ -199,6 +201,7 @@ pub fn run(report: &Path) -> i32 {
         return 1;
     };
 
+    let found_for_eval = found.clone();
     let mut step = Step::Loading;
     let mut runtime = Some(runtime);
     let mut view = Some(view);
@@ -222,6 +225,13 @@ pub fn run(report: &Path) -> i32 {
             found.events.push(format!("{event:?}"));
             match event {
                 ViewEvent::Created => found.created_ms = Some(ms()),
+                ViewEvent::Ipc {
+                    source_url,
+                    main_frame,
+                    body,
+                } => {
+                    found.ipc.get_or_insert((source_url, main_frame, body));
+                }
                 ViewEvent::Title(title) if title == TITLE && step == Step::Loading => {
                     found.title_ms = Some(ms());
                     step = Step::Script;
@@ -237,6 +247,10 @@ pub fn run(report: &Path) -> i32 {
                         view.set_visible(false);
                         view.set_visible(true);
                         view.eval(&format!("document.title = {EVAL_TITLE:?};"));
+                        let found = found_for_eval.clone();
+                        view.eval_with_result("[6 * 7, location.pathname]", move |json| {
+                            found.borrow_mut().eval_json = Some(json);
+                        });
                     }
                 }
                 ViewEvent::Title(title) if title == EVAL_TITLE && step == Step::Script => {
@@ -311,6 +325,8 @@ fn write_report(path: &Path, found: &Found, failure: Option<&str>, started: Inst
         "download_is_the_file": saved.as_deref() == Some(FILE),
         "zone_identifier": zone,
         "closed_ms": found.closed_ms,
+        "ipc": found.ipc.as_ref().map(|(url, main, body)| json!({"source_url": url, "main_frame": main, "body": body})),
+        "eval_json": found.eval_json,
         "total_ms": started.elapsed().as_millis(),
         "events": found.events,
     });
@@ -325,6 +341,16 @@ fn write_report(path: &Path, found: &Found, failure: Option<&str>, started: Inst
             report["download_is_the_file"] == true && found.offers == 1,
         ),
         ("browser_closed", found.closed_ms.is_some()),
+        (
+            "ipc_from_the_page_with_its_real_address",
+            found.ipc.as_ref().is_some_and(|(url, main, body)| {
+                url.ends_with("/page") && *main && body == "velocity: hello from the page"
+            }),
+        ),
+        (
+            "script_result_as_json",
+            found.eval_json.as_deref() == Some("[42,\"/page\"]"),
+        ),
     ];
     let ok = failure.is_none() && checks.iter().all(|(_, passed)| *passed);
     report["checks"] = Value::from(

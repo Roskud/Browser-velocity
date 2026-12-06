@@ -11,6 +11,7 @@
 //! the browser draws all of it itself.
 
 pub mod check;
+pub mod ipc;
 pub mod view;
 
 use std::{
@@ -37,7 +38,13 @@ pub fn run_subprocess() -> Option<i32> {
     if cmd_line.has_switch(Some(&CefString::from("type"))) != 1 {
         return None;
     }
-    let code = execute_process(Some(args.as_main_args()), None, std::ptr::null_mut());
+    // The renderers need the browser's part of the app: `window.ipc`.
+    let mut app = SubprocessApp::new();
+    let code = execute_process(
+        Some(args.as_main_args()),
+        Some(&mut app),
+        std::ptr::null_mut(),
+    );
     Some(code.max(0))
 }
 
@@ -73,6 +80,20 @@ wrap_app! {
     impl App {
         fn browser_process_handler(&self) -> Option<BrowserProcessHandler> {
             Some(ProcessHandler::new(self.wake.clone()))
+        }
+
+        fn render_process_handler(&self) -> Option<RenderProcessHandler> {
+            Some(ipc::Renderer::new())
+        }
+    }
+}
+
+wrap_app! {
+    struct SubprocessApp;
+
+    impl App {
+        fn render_process_handler(&self) -> Option<RenderProcessHandler> {
+            Some(ipc::Renderer::new())
         }
     }
 }

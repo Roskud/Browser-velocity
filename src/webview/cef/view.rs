@@ -6,7 +6,12 @@
 //! through [`ViewEvent`]s; downloads go only where the browser says, with
 //! no dialog of the engine's.
 
-use std::{cell::RefCell, path::PathBuf, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    path::PathBuf,
+    rc::Rc,
+};
 
 use cef::*;
 
@@ -40,6 +45,13 @@ impl Pixels {
 pub enum ViewEvent {
     /// CEF made the browser.
     Created,
+    /// A frame's `window.ipc.postMessage`. `source_url` is the frame's
+    /// address as the browser process knows it, not what the page says.
+    Ipc {
+        source_url: String,
+        main_frame: bool,
+        body: String,
+    },
     Address(String),
     Title(String),
     Loading {
@@ -109,8 +121,13 @@ struct Pending {
     close: bool,
 }
 
+/// What is done with a script's result (JSON; empty when it threw).
+type EvalDone = Box<dyn FnOnce(String)>;
+
 struct Shared {
     owner: Owner,
+    evals: RefCell<HashMap<i32, EvalDone>>,
+    next_eval: Cell<i32>,
     browser: RefCell<Option<Browser>>,
     pending: RefCell<Pending>,
 }
@@ -246,6 +263,12 @@ wrap_life_span_handler! {
 
         fn on_before_close(&self, _browser: Option<&mut Browser>) {
             self.shared.browser.borrow_mut().take();
+            // Scripts still waiting get nothing.
+            let waiting: Vec<EvalDone> =
+                self.shared.evals.borrow_mut().drain().map(|(_, done)| done).collect();
+            for done in waiting {
+                done(String::new());
+            }
             self.shared.send(ViewEvent::Closed);
         }
     }
@@ -327,6 +350,7 @@ wrap_download_handler! {
 
 wrap_client! {
     struct ViewClient {
+        shared: Rc<Shared>,
         display: DisplayHandler,
         load: LoadHandler,
         life_span: LifeSpanHandler,
@@ -348,6 +372,41 @@ wrap_client! {
 
         fn download_handler(&self) -> Option<DownloadHandler> {
             Some(self.downloads.clone())
+        }
+
+        fn on_process_message_received(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            _source_process: ProcessId,
+            message: Option<&mut ProcessMessage>,
+        ) -> ::std::os::raw::c_int {
+            let (Some(frame), Some(message)) = (frame, message) else {
+                return 0;
+            };
+            let name = CefString::from(&message.name()).to_string();
+            match name.as_str() {
+                super::ipc::IPC => {
+                    if let Some((_, body)) = super::ipc::read(message, false) {
+                        self.shared.send(ViewEvent::Ipc {
+                            source_url: CefString::from(&frame.url()).to_string(),
+                            main_frame: frame.is_main() == 1,
+                            body,
+                        });
+                    }
+                    1
+                }
+                super::ipc::EVAL_RESULT => {
+                    if let Some((id, json)) = super::ipc::read(message, true) {
+                        let done = self.shared.evals.borrow_mut().remove(&id);
+                        if let Some(done) = done {
+                            done(json);
+                        }
+                    }
+                    1
+                }
+                _ => 0,
+            }
         }
     }
 }
@@ -456,10 +515,13 @@ impl ContentView {
     pub fn create(parent: isize, bounds: Pixels, url: &str, owner: Owner) -> Option<ContentView> {
         let shared = Rc::new(Shared {
             owner,
+            evals: RefCell::default(),
+            next_eval: Cell::new(1),
             browser: RefCell::new(None),
             pending: RefCell::new(Pending::default()),
         });
         let mut client = ViewClient::new(
+            shared.clone(),
             Display::new(shared.clone()),
             Load::new(shared.clone()),
             LifeSpan::new(shared.clone()),
@@ -505,6 +567,23 @@ impl ContentView {
     pub fn eval(&self, script: &str) {
         let script = script.to_string();
         self.ask(|pending| pending.scripts.push(script));
+    }
+
+    /// Runs a script in the page's main frame; `done` gets its value as
+    /// JSON (an empty string when it threw, or when the page went away).
+    pub fn eval_with_result(&self, script: &str, done: impl FnOnce(String) + 'static) {
+        let browser = self.shared.browser.borrow().clone();
+        let frame = browser.and_then(|browser| browser.main_frame());
+        let id = self.shared.next_eval.get();
+        self.shared.next_eval.set(id.wrapping_add(1).max(1));
+        let message = super::ipc::message(super::ipc::EVAL, Some(id), script);
+        match (frame, message) {
+            (Some(frame), Some(mut message)) => {
+                self.shared.evals.borrow_mut().insert(id, Box::new(done));
+                frame.send_process_message(ProcessId::RENDERER, Some(&mut message));
+            }
+            _ => done(String::new()),
+        }
     }
 
     pub fn set_bounds(&self, bounds: Pixels) {
