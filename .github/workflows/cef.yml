@@ -129,17 +129,15 @@ jobs:
           rm -f "$report"
           timeout 180 ./velocity.exe --cef-check "$report"
           code=$?
-          # Elevated, Chromium starts the check again without the rights and
-          # exits (code 38); that process writes the same report when done.
-          if grep -q '"elevated": true' "$report" 2>/dev/null; then
-            echo "== elevated: waiting for the check Chromium started without the rights =="
-            sleep 3
-            for i in $(seq 1 150); do
-              tasklist //FI "IMAGENAME eq velocity.exe" | grep -qi "velocity.exe" || break
-              sleep 1
-            done
-            if grep -q '"ok": true' "$report" 2>/dev/null; then code=0; else code=1; fi
-          fi
+          # With an administrator's rights the browser starts itself again
+          # without them and exits; the copy writes the report. Done when
+          # no velocity.exe is left, and judged by the report alone.
+          sleep 2
+          for i in $(seq 1 180); do
+            tasklist //FI "IMAGENAME eq velocity.exe" | grep -qi "velocity.exe" || break
+            sleep 1
+          done
+          if grep -q '"ok": true' "$report" 2>/dev/null; then code=0; else code=1; fi
           echo "== exit code $code =="
           cat "$report" || echo "no report"
           echo "== CEF's log =="
@@ -158,13 +156,14 @@ jobs:
           report="$RUNNER_TEMP/cef-selftest-report.json"
           rm -rf "$data" "$report"
           timeout 240 ./velocity.exe --user-data-dir "$(cygpath -w "$data")" --self-test "$(cygpath -w "$report")" --log-level debug
-          code=$?
           sleep 3
-          for i in $(seq 1 200); do
+          for i in $(seq 1 240); do
             tasklist //FI "IMAGENAME eq velocity.exe" | grep -qi "velocity.exe" || break
             sleep 1
           done
-          echo "== self-test exit code $code =="
+          # Judged by the report: the process started may be a copy's parent.
+          if python -c "import json,sys; sys.exit(0 if json.load(open(sys.argv[1],encoding='utf-8')).get('ok') else 1)" "$report" 2>/dev/null; then code=0; else code=1; fi
+          echo "== self-test: $code =="
           python -c "import json,sys; r=json.load(open(sys.argv[1],encoding='utf-8')); print('ok:', r.get('ok'), 'passed:', r.get('passed'), 'failed:', r.get('failed'), 'skipped:', r.get('skipped')); [print(' FAIL', s.get('name'), '-', str(s.get('detail',''))[:300]) for s in r.get('steps', []) if s.get('status') == 'fail']" "$report" || echo "no report"
           echo "== browser log (tail) =="
           tail -n 120 "$data/logs/velocity.log" 2>/dev/null || echo "no log"

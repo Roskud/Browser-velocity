@@ -241,6 +241,137 @@ pub fn elevated_for_good() -> bool {
     }
 }
 
+/// Started with an administrator's rights it could give up (User Account
+/// Control on), the browser starts itself again without them - with the
+/// rights of the Windows shell, the user's own - and this process is to
+/// exit at once, as Chrome does: Chromium will not run elevated, and the
+/// copy it would start itself could not take over a browser that has
+/// already begun (its profile is held). True when the copy was started.
+pub fn relaunch_without_rights() -> bool {
+    use windows::{
+        core::PWSTR,
+        Win32::{
+            Foundation::{CloseHandle, HANDLE},
+            Security::{
+                DuplicateTokenEx, SecurityImpersonation, TokenPrimary, TOKEN_ACCESS_MASK,
+                TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY,
+                TOKEN_DUPLICATE, TOKEN_QUERY,
+            },
+            System::{
+                Environment::{FreeEnvironmentStringsW, GetCommandLineW, GetEnvironmentStringsW},
+                Threading::{
+                    CreateProcessWithTokenW, OpenProcess, OpenProcessToken,
+                    CREATE_PROCESS_LOGON_FLAGS, CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION,
+                    PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW,
+                },
+            },
+            UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId},
+        },
+    };
+    if !is_elevated() || elevated_for_good() {
+        return false;
+    }
+    // SAFETY: Win32 calls with handles opened here and closed before return;
+    // the command line and environment are the process's own, valid for
+    // the call.
+    unsafe {
+        let shell = GetShellWindow();
+        if shell.0.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(shell, Some(&mut pid));
+        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut shell_token = HANDLE::default();
+        let opened = OpenProcessToken(process, TOKEN_DUPLICATE, &mut shell_token).is_ok();
+        let _ = CloseHandle(process);
+        if !opened {
+            return false;
+        }
+        let mut token = HANDLE::default();
+        let access = TOKEN_ACCESS_MASK(
+            TOKEN_QUERY.0
+                | TOKEN_ASSIGN_PRIMARY.0
+                | TOKEN_DUPLICATE.0
+                | TOKEN_ADJUST_DEFAULT.0
+                | TOKEN_ADJUST_SESSIONID.0,
+        );
+        let duplicated = DuplicateTokenEx(
+            shell_token,
+            access,
+            None,
+            SecurityImpersonation,
+            TokenPrimary,
+            &mut token,
+        )
+        .is_ok();
+        let _ = CloseHandle(shell_token);
+        if !duplicated {
+            return false;
+        }
+        // The same command line, and this process's environment (the
+        // shell's would lose what the browser was started with).
+        let mut line: Vec<u16> = GetCommandLineW().as_wide().to_vec();
+        line.push(0);
+        let environment = GetEnvironmentStringsW();
+        let startup = STARTUPINFOW {
+            cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+            ..Default::default()
+        };
+        let mut info = PROCESS_INFORMATION::default();
+        let started = CreateProcessWithTokenW(
+            token,
+            CREATE_PROCESS_LOGON_FLAGS(0),
+            None,
+            Some(PWSTR(line.as_mut_ptr())),
+            CREATE_UNICODE_ENVIRONMENT,
+            Some(environment.0 as *const _),
+            None,
+            &startup,
+            &mut info,
+        )
+        .is_ok();
+        let _ = FreeEnvironmentStringsW(environment);
+        let _ = CloseHandle(token);
+        if started {
+            let _ = CloseHandle(info.hThread);
+            let _ = CloseHandle(info.hProcess);
+        }
+        started
+    }
+}
+
+/// Whether this process has an administrator's rights.
+fn is_elevated() -> bool {
+    use windows::Win32::{
+        Foundation::{CloseHandle, HANDLE},
+        Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY},
+        System::Threading::{GetCurrentProcess, OpenProcessToken},
+    };
+    let mut token = HANDLE::default();
+    // SAFETY: this process's token, closed below.
+    unsafe {
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut size = 0u32;
+        let elevated = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut elevation as *mut _ as *mut _),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut size,
+        )
+        .is_ok()
+            && elevation.TokenIsElevated != 0;
+        let _ = CloseHandle(token);
+        elevated
+    }
+}
+
 /// Switches of the browser process.
 const SWITCHES: &[&str] = &[
     // QUIC (UDP) cannot be carried by the gateway: never tried around it.

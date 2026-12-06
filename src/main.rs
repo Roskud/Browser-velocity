@@ -19,6 +19,11 @@ fn main() {
         if let Some(code) = velocity_browser::webview::cef::run_subprocess() {
             std::process::exit(code);
         }
+        // Before anything is taken (the profile above all): the browser goes
+        // on in a copy of itself without an administrator's rights.
+        if velocity_browser::webview::cef::relaunch_without_rights() {
+            std::process::exit(0);
+        }
         // Anywhere on the line: Chromium, starting itself again without an
         // administrator's rights, puts its own switches among ours.
         let raw: Vec<String> = std::env::args().skip(1).collect();
