@@ -497,6 +497,9 @@ fn write_report(path: &Path, found: &Found, failure: Option<&str>, started: Inst
         "proxied_requests": PROXIED.load(std::sync::atomic::Ordering::SeqCst),
         "confirm_json": found.confirm_json,
         "total_ms": started.elapsed().as_millis(),
+        // Chromium will not run elevated: it starts itself again without
+        // the rights (CEF then reports exit code 38).
+        "session": crate::app::shell::platform::session_facts(),
         "events": found.events,
     });
     let checks = [

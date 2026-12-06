@@ -125,10 +125,23 @@ jobs:
         working-directory: target/fastrel
         run: |
           set +e
-          timeout 180 ./velocity.exe --cef-check "$RUNNER_TEMP/cef-check-report.json"
+          report="$RUNNER_TEMP/cef-check-report.json"
+          rm -f "$report"
+          timeout 180 ./velocity.exe --cef-check "$report"
           code=$?
+          # Started with an administrator's rights, Chromium starts itself
+          # again without them and exits (code 38); the check runs on in that
+          # process and writes the same report when it is done.
+          if grep -q '"elevated": true' "$report" 2>/dev/null; then
+            echo "== elevated: waiting for the check Chromium started without the rights =="
+            for i in $(seq 1 180); do
+              tasklist //FI "IMAGENAME eq velocity.exe" | grep -qi "velocity.exe" || break
+              sleep 1
+            done
+            if grep -q '"ok": true' "$report"; then code=0; else code=1; fi
+          fi
           echo "== exit code $code =="
-          cat "$RUNNER_TEMP/cef-check-report.json" || echo "no report"
+          cat "$report" || echo "no report"
           echo "== CEF's log =="
           tail -n 120 "$TEMP"/velocity-cef-check-*/profile/engine.log 2>/dev/null || echo "no log"
           taskkill //F //T //IM velocity.exe 2>/dev/null || true
