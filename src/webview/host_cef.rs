@@ -592,6 +592,10 @@ pub fn create_content_view(
         active_downloads: std::cell::Cell::new(0),
         flavor,
     });
+    // CEF tells how each navigation came about (`on_before_browse`): a
+    // return to an internal page through the history is told from a page's
+    // attempt to get there.
+    shared.attribution.set_kind_reported();
     let state = Rc::new(TabState::default());
     state.dark.set(spec.settings.appearance.dark);
     let scale_hwnd = hwnd_of(parent.window);
@@ -899,6 +903,7 @@ fn tab_event(
             });
         }
         Cef::NewWindow { url, user_gesture } => {
+            tracing::debug!(user_gesture, %url, "a tab's page asks for a window");
             sink.send(ViewEvent::NewWindow { url, user_gesture })
         }
         Cef::DownloadAsk {
