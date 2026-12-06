@@ -931,7 +931,13 @@ pub struct ContentView {
 impl ContentView {
     /// Makes the view in `parent` (a window handle of the browser's) and
     /// starts loading `url`.
-    pub fn create(parent: isize, bounds: Pixels, url: &str, owner: Owner) -> Option<ContentView> {
+    pub fn create(
+        parent: isize,
+        bounds: Pixels,
+        url: &str,
+        context: &super::context::Context,
+        owner: Owner,
+    ) -> Option<ContentView> {
         let shared = Rc::new(Shared {
             owner,
             evals: RefCell::default(),
@@ -955,7 +961,7 @@ impl ContentView {
             Some(&CefString::from(url)),
             Some(&settings),
             None,
-            None,
+            Some(&mut context.inner.clone()),
         );
         (made == 1).then_some(ContentView { shared })
     }

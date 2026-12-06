@@ -39,7 +39,13 @@ const FILE: &[u8] = b"velocity cef check: saved where the browser said\n";
 const INTERNAL_PAGE: &str = "velocity-internal://localhost/pages/about.html";
 const LIMIT: Duration = Duration::from_secs(90);
 
-/// A server for the page and the file.
+/// Requests that came to the server as to a proxy.
+static PROXIED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// A name nothing resolves: a page under it loads only through the proxy.
+const PROXIED_URL: &str = "http://velocity-check.invalid/page";
+
+/// A server for the page and the file (and a proxy for them).
 fn serve() -> u16 {
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("a local port");
     let port = listener.local_addr().expect("its address").port();
@@ -61,6 +67,10 @@ fn serve() -> u16 {
                 }
             }
             let path = line.split_whitespace().nth(1).unwrap_or("/").to_string();
+            // A proxy's request names the whole address.
+            if path.starts_with("http://") {
+                PROXIED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
             let (kind, extra, body): (&str, &str, Vec<u8>) = if path.starts_with("/file") {
                 (
                     "application/octet-stream",
@@ -115,6 +125,8 @@ struct Found {
     eval_json: Option<String>,
     internal_title: Option<String>,
     dialogs: u32,
+    private_title_ms: Option<u128>,
+    private_error: Option<String>,
     confirm_json: Option<String>,
     events: Vec<String>,
 }
@@ -192,10 +204,24 @@ pub fn run(report: &Path) -> i32 {
         }
     };
     let url = format!("http://127.0.0.1:{port}/page");
+    let context = match super::context::Context::new(&super::context::ContextSpec {
+        data_dir: Some(work.join("profile").join("check")),
+        network: crate::webview::args::NetworkMode::Direct,
+        webrtc_policy: Some("disable_non_proxied_udp"),
+        languages: "en-US,en".into(),
+    }) {
+        Ok(context) => context,
+        Err(err) => {
+            write_report(report, &found.borrow(), Some(&err.to_string()), started);
+            runtime.shutdown();
+            return 1;
+        }
+    };
     let Some(view) = ContentView::create(
         window.hwnd(),
         Pixels::from_layout(layout, scale),
         &url,
+        &context,
         owner,
     ) else {
         write_report(
@@ -207,6 +233,42 @@ pub fn run(report: &Path) -> i32 {
         runtime.shutdown();
         return 1;
     };
+
+    // A private context, kept in memory, whose every request goes through
+    // the server as through the gateway.
+    let private_events: Rc<RefCell<Vec<ViewEvent>>> = Rc::default();
+    let private_view = super::context::Context::new(&super::context::ContextSpec {
+        data_dir: None,
+        network: crate::webview::args::NetworkMode::Gateway { port },
+        webrtc_policy: Some("disable_non_proxied_udp"),
+        languages: "en-US,en".into(),
+    })
+    .ok()
+    .and_then(|private| {
+        let events = private_events.clone();
+        let view = ContentView::create(
+            window.hwnd(),
+            Pixels::from_layout(
+                crate::browser::layout::Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 300.0,
+                    height: 40.0,
+                },
+                scale,
+            ),
+            PROXIED_URL,
+            &private,
+            Owner {
+                events: Box::new(move |event| events.borrow_mut().push(event)),
+                download_path: Box::new(|_| None),
+                navigation: Box::new(|_| true),
+            },
+        );
+        view.map(|view| (private, view))
+    });
+    let mut private_view = private_view;
+    let mut private_closed = private_view.is_none();
 
     // Apart from `found`: a script's answer may come while it is borrowed.
     let eval_result: Rc<RefCell<Option<String>>> = Rc::default();
@@ -313,6 +375,26 @@ pub fn run(report: &Path) -> i32 {
             }
         }
 
+        let private_happened: Vec<ViewEvent> = std::mem::take(&mut *private_events.borrow_mut());
+        for event in private_happened {
+            match event {
+                ViewEvent::Title(title) if title == TITLE => {
+                    found.borrow_mut().private_title_ms = Some(ms());
+                    if let Some((_, view)) = &private_view {
+                        view.close();
+                    }
+                }
+                ViewEvent::LoadFailed { code, text, .. } => {
+                    found.borrow_mut().private_error = Some(format!("{code} {text}"));
+                    if let Some((_, view)) = &private_view {
+                        view.close();
+                    }
+                }
+                ViewEvent::Closed => private_closed = true,
+                _ => {}
+            }
+        }
+
         // Answered outside the borrow of `found`: the answer may come at once.
         if let (Some(id), Some(view)) = (dialog_to_answer.take(), &view) {
             view.answer_dialog(id, true, None);
@@ -324,8 +406,9 @@ pub fn run(report: &Path) -> i32 {
             found.borrow_mut().eval_json = Some(json);
         }
         let timed_out = started.elapsed() > LIMIT;
-        if step == Step::Done || timed_out {
+        if (step == Step::Done && private_closed) || timed_out {
             view.take();
+            private_view.take();
             let failure = timed_out.then(|| format!("timed out in step {step:?}"));
             let ok = write_report(&report, &found.borrow(), failure.as_deref(), started);
             if let Some(rt) = runtime.take() {
@@ -366,6 +449,9 @@ fn write_report(path: &Path, found: &Found, failure: Option<&str>, started: Inst
         "eval_json": found.eval_json,
         "internal_title": found.internal_title,
         "dialogs": found.dialogs,
+        "private_title_ms": found.private_title_ms,
+        "private_error": found.private_error,
+        "proxied_requests": PROXIED.load(std::sync::atomic::Ordering::SeqCst),
         "confirm_json": found.confirm_json,
         "total_ms": started.elapsed().as_millis(),
         "events": found.events,
@@ -386,6 +472,11 @@ fn write_report(path: &Path, found: &Found, failure: Option<&str>, started: Inst
             found.ipc.as_ref().is_some_and(|(url, main, body)| {
                 url.ends_with("/page") && *main && body == "velocity: hello from the page"
             }),
+        ),
+        (
+            "private_context_only_through_the_proxy",
+            found.private_title_ms.is_some()
+                && PROXIED.load(std::sync::atomic::Ordering::SeqCst) >= 1,
         ),
         (
             "confirm_answered_by_the_browser",

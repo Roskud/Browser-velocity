@@ -42,6 +42,18 @@ pub(super) fn serve_all() {
     }
 }
 
+/// Serves the schemes in a request context of the browser's own making.
+pub(super) fn serve_on(context: &RequestContext) {
+    for bundle in BUNDLES {
+        let mut factory = Factory::new(bundle);
+        context.register_scheme_handler_factory(
+            Some(&CefString::from(bundle.protocol())),
+            Some(&CefString::from("localhost")),
+            Some(&mut factory),
+        );
+    }
+}
+
 wrap_scheme_handler_factory! {
     struct Factory {
         bundle: Bundle,

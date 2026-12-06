@@ -11,6 +11,7 @@
 //! the browser draws all of it itself.
 
 pub mod check;
+pub mod context;
 pub mod ipc;
 mod scheme;
 pub mod view;
@@ -90,8 +91,31 @@ wrap_app! {
         fn on_register_custom_schemes(&self, registrar: Option<&mut SchemeRegistrar>) {
             scheme::register(registrar);
         }
+
+        fn on_before_command_line_processing(
+            &self,
+            process_type: Option<&CefString>,
+            command_line: Option<&mut CommandLine>,
+        ) {
+            // The browser process only: the rest inherit what it decides.
+            if process_type.is_some_and(|kind| !kind.to_string().is_empty()) {
+                return;
+            }
+            let Some(command_line) = command_line else {
+                return;
+            };
+            for switch in SWITCHES {
+                command_line.append_switch(Some(&CefString::from(*switch)));
+            }
+        }
     }
 }
+
+/// Switches of the browser process.
+const SWITCHES: &[&str] = &[
+    // QUIC (UDP) cannot be carried by the gateway: never tried around it.
+    "disable-quic",
+];
 
 wrap_app! {
     struct SubprocessApp;
