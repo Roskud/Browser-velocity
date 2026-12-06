@@ -32,7 +32,9 @@ pub mod win;
 
 /// Human-readable name of the web engine in use.
 pub fn engine_description() -> &'static str {
-    if cfg!(windows) {
+    if cfg!(all(windows, feature = "cef-engine")) {
+        "Chromium (CEF)"
+    } else if cfg!(windows) {
         "Microsoft Edge WebView2 (Chromium)"
     } else {
         "WebKitGTK (development shell)"
@@ -40,7 +42,18 @@ pub fn engine_description() -> &'static str {
 }
 
 /// Version of the installed web engine, if it can be determined.
-#[cfg(shell)]
+#[cfg(all(shell, windows, feature = "cef-engine"))]
+pub fn engine_version() -> Option<String> {
+    unsafe extern "C" {
+        fn cef_version_info(entry: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    // cef_version_info.h defines entries 4 through 7 as Chromium's major,
+    // minor, build and patch. The linked libcef owns the version data.
+    let [major, minor, build, patch] = [4, 5, 6, 7].map(|entry| unsafe { cef_version_info(entry) });
+    Some(format!("{major}.{minor}.{build}.{patch}"))
+}
+
+#[cfg(all(shell, not(all(windows, feature = "cef-engine"))))]
 pub fn engine_version() -> Option<String> {
     wry::webview_version().ok().filter(|v| !v.is_empty())
 }
