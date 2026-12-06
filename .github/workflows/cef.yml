@@ -81,26 +81,27 @@ jobs:
           if-no-files-found: ignore
 
   engine:
-    name: Velocity on CEF - engine check (windows-latest)
-    runs-on: windows-latest
+    name: Velocity on CEF - engine check (self-hosted Windows)
+    # A machine of the project's own: its build and CEF stay on its disk.
+    runs-on: [self-hosted, Windows, X64]
     timeout-minutes: 90
     defaults:
       run:
         shell: bash
     steps:
       - uses: actions/checkout@v4
-      - name: Rust
-        run: rustup update stable && rustup default stable
-      - name: Ninja (CEF's wrapper library is built with it)
-        run: pip install ninja
-      - name: Cache CEF and the build
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            target
-          key: cef-engine-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}
-          restore-keys: cef-engine-
+      - name: Tools
+        run: |
+          rustc --version
+          cargo --version
+          python --version
+          # CEF's wrapper library is built with CMake and Ninja.
+          python -m pip install --quiet --upgrade cmake ninja
+          python -c "import sysconfig; print(sysconfig.get_path('scripts'))" >> "$GITHUB_PATH"
+      - name: Tools on the path
+        run: |
+          cmake --version | head -n 1
+          ninja --version
       - name: Build
         run: |
           set -o pipefail
