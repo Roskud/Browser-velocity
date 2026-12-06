@@ -1,8 +1,7 @@
 //! The web engine behind the browser, as the rest of the browser sees it.
 //!
 //! Velocity shows pages with one engine per program: WebView2 (the Windows
-//! browser), WebKitGTK (the Linux development shell) and, being built,
-//! Servo (`docs/SERVO.md`, the program of `engines/velocity-servo`).
+//! browser) and WebKitGTK (the Linux development shell).
 //! [`Engine`] says which one runs and what it can do; the traits below are
 //! what each engine's views offer the browser (`super::host` holds the
 //! traits an engine implements to make them). An engine that cannot do something says so - in
@@ -20,8 +19,6 @@ pub enum Engine {
     WebView2,
     /// WebKitGTK through wry: the Linux development shell only.
     WebKitGtk,
-    /// Servo: the engine being brought in, built with `servo-engine`.
-    Servo,
 }
 
 /// What an engine can do, where the browser has to know before asking.
@@ -78,7 +75,6 @@ impl Engine {
         match self {
             Engine::WebView2 => "Microsoft Edge WebView2 (Chromium)",
             Engine::WebKitGtk => "WebKitGTK (development shell)",
-            Engine::Servo => "Servo",
         }
     }
 
@@ -99,16 +95,6 @@ impl Engine {
                 own_processes: true,
                 external_links_by_engine: true,
                 system_proxy: true,
-            },
-            // Servo has no page freezing and no extensions of its own, and
-            // a view of Servo's draws into the window it was made for.
-            Engine::Servo => Capabilities {
-                suspend: false,
-                chrome_extensions: false,
-                move_views: false,
-                own_processes: false,
-                external_links_by_engine: false,
-                system_proxy: false,
             },
         }
     }
@@ -200,11 +186,8 @@ mod tests {
 
     #[test]
     fn only_webview2_suspends_pages_and_runs_chrome_extensions() {
-        for engine in [Engine::WebKitGtk, Engine::Servo] {
-            let can = engine.capabilities();
-            assert!(!can.chrome_extensions, "{engine:?}");
-            assert!(!can.suspend, "{engine:?}");
-        }
+        let shell = Engine::WebKitGtk.capabilities();
+        assert!(!shell.chrome_extensions && !shell.suspend);
         let webview2 = Engine::WebView2.capabilities();
         assert!(webview2.chrome_extensions && webview2.suspend);
     }

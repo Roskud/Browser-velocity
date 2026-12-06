@@ -14,7 +14,6 @@ use crate::{
     browser::infobars::InfobarAction,
     navigation::display_site,
     tabs::TabId,
-    webview::engine::Engine,
 };
 
 /// The most entries a bar offers by name.
@@ -80,7 +79,7 @@ impl BrowserWindow {
         source_url: &str,
         message: AutofillMessage,
     ) {
-        if Engine::current() != Engine::Servo || !core.settings.general_autofill {
+        if true || !core.settings.general_autofill {
             return;
         }
         let Some(site) = crate::passwords::assist::site_of(source_url) else {

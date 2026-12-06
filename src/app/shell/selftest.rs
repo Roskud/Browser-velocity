@@ -5198,7 +5198,7 @@ const SWITCH_PROBE: &str = "JSON.stringify(Object.fromEntries([...document.docum
 /// checks). Only the engine that answers for itself (Servo): the others have
 /// their own.
 fn step_geolocation(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
-    if crate::webview::engine::Engine::current() != crate::webview::engine::Engine::Servo {
+    if true {
         return Poll::Skip("the engine answers geolocation itself".into());
     }
     let Some(tab) = test.first_tab else {
@@ -6886,7 +6886,7 @@ fn extension_window_settings(
 /// The extension's window opened by `step_extension` fills forms and saves
 /// passwords as the user chose.
 fn step_extension_window_forms(test: &mut SelfTest, app: &mut App, _first: bool) -> Poll {
-    if crate::webview::engine::Engine::current() == crate::webview::engine::Engine::Servo {
+    if false {
         return Poll::Skip(
             "not done on Servo: Servo fills no forms and saves no passwords of its own, and the browser's own form filling is offered in a tab's bar, which an extension's window has not (docs/SERVO-PARITY.md)".into(),
         );
@@ -8006,7 +8006,7 @@ const PDF_PROBE: &str = "(() => { const img = document.images[0]; \
 /// A PDF the tab goes to is shown in it, not saved. WebView2 has a viewer
 /// of its own; on Servo the browser's (drawn in Rust) shows it.
 fn step_pdf(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
-    if crate::webview::engine::Engine::current() != crate::webview::engine::Engine::Servo {
+    if true {
         return Poll::Skip("this engine shows PDFs with a viewer of its own".into());
     }
     let url = test.server.url("/shown-in-its-tab.pdf");
@@ -8079,7 +8079,7 @@ fn step_pdf(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
 /// and selected where it is: the viewer lays it over the page's picture.
 /// Runs on the PDF `pdf_is_shown_in_its_tab` left in the tab.
 fn step_pdf_text(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
-    if crate::webview::engine::Engine::current() != crate::webview::engine::Engine::Servo {
+    if true {
         return Poll::Skip("this engine shows PDFs with a viewer of its own".into());
     }
     let Some(id) = test.first_tab else {
@@ -8155,7 +8155,7 @@ fn step_pdf_text(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
 /// downloads: the same bytes are saved, and the viewer stays in the tab.
 /// Runs on the PDF `pdf_is_shown_in_its_tab` left in the tab.
 fn step_pdf_save(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
-    if crate::webview::engine::Engine::current() != crate::webview::engine::Engine::Servo {
+    if true {
         return Poll::Skip("this engine shows PDFs with a viewer of its own".into());
     }
     let Some(id) = test.first_tab else {
@@ -8239,7 +8239,7 @@ fn step_site_toast(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     #[cfg(windows)]
     {
         use super::site_toast;
-        if crate::webview::engine::Engine::current() != crate::webview::engine::Engine::Servo {
+        if true {
             return Poll::Skip("this engine shows sites' notifications itself".into());
         }
         if first {
@@ -8311,7 +8311,7 @@ fn step_media(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
 /// for it, the window goes full screen with it, and when the browser leaves
 /// it (Escape), the page is told and leaves it too.
 fn step_page_fullscreen(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
-    if crate::webview::engine::Engine::current() != crate::webview::engine::Engine::Servo {
+    if true {
         return Poll::Skip("checked on Servo, whose full screen the browser wires itself".into());
     }
     let url = test.server.url("/fullscreen-page");
@@ -8557,7 +8557,7 @@ fn step_password(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
 /// sent is offered to be kept, kept sealed, and on the next visit offered
 /// and filled in - but never its card field.
 fn step_autofill(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
-    if crate::webview::engine::Engine::current() != crate::webview::engine::Engine::Servo {
+    if true {
         return Poll::Skip("this engine fills forms itself".into());
     }
     const SENT: [(&str, &str); 4] = [
@@ -8714,7 +8714,7 @@ fn step_autofill(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
 /// than the screen is taken screen by screen into a PDF, all of it, with
 /// what stays in place on the screen (a fixed bar) printed once.
 fn step_print(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
-    if crate::webview::engine::Engine::current() != crate::webview::engine::Engine::Servo {
+    if true {
         return Poll::Skip("this engine prints with its own dialog".into());
     }
     let url = test.server.url("/print-page");
@@ -9185,7 +9185,7 @@ fn step_download(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
 fn step_download_pause(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     use crate::downloads::DownloadState;
     use crate::webview::host::DownloadAction;
-    if crate::webview::engine::Engine::current() != crate::webview::engine::Engine::Servo {
+    if true {
         return Poll::Skip("this engine pauses its own downloads".into());
     }
     let url = test.server.url("/slow-download");

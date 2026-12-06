@@ -2482,9 +2482,8 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
     // that should run, the engine does not accept or load any.
     let (installed, wanted) = extensions;
     // The browser's own runtime (Servo) takes extensions at any time.
-    core.extensions_allowed = wanted.iter().any(|extension| extension.enabled)
-        || core.args.allow_extensions
-        || crate::webview::engine::Engine::current() == crate::webview::engine::Engine::Servo;
+    core.extensions_allowed =
+        wanted.iter().any(|extension| extension.enabled) || core.args.allow_extensions || false;
     core.extensions_wanted = wanted;
     core.extensions_installed = installed;
     core.last_download_id = last_download;

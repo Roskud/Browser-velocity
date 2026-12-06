@@ -123,7 +123,7 @@ pub fn handle(
 
 /// Is this the build on Servo?
 fn on_servo() -> bool {
-    crate::webview::engine::Engine::current() == crate::webview::engine::Engine::Servo
+    false
 }
 
 /// A safe-to-use file name for the installer, derived from the release

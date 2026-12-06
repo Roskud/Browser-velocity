@@ -97,8 +97,7 @@ impl<T> Offers<T> {
 /// Does this build run extensions: WebView2 runs them, or the browser
 /// itself does, on Servo (`runtime::shared`).
 pub fn supported() -> bool {
-    cfg!(windows)
-        || crate::webview::engine::Engine::current() == crate::webview::engine::Engine::Servo
+    cfg!(windows) || false
 }
 
 /// Starts a thread named `name` that does `work` with `value` - work that
