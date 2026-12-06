@@ -4928,7 +4928,7 @@ impl ExtensionMarks {
 /// pieces, is told what the package is, and says yes - and leaves the
 /// outcome in the title of the page, where the host can read it.
 const EXTENSION_DRIVER: &str = r#"(async () => {
-  const bridge = await import("../js/lib/bridge.js");
+  const bridge = await import(new URL("../js/lib/bridge.js", document.baseURI).href);
   const bytes = Uint8Array.from(atob("__PACKAGE__"), (c) => c.charCodeAt(0));
   const begun = await bridge.call("extensions.upload_begin", { size: bytes.length });
   for (let at = 0; at < bytes.length; at += 700) {
@@ -6980,8 +6980,12 @@ fn step_names_in_net_log(test: &mut SelfTest, app: &mut App, first: bool) -> Pol
     let Some(fixture) = &test.proxy else {
         return Poll::Fail("no proxy fixture".into());
     };
-    let record =
-        crate::webview::net_log::file_for(&test.net_log_dir, &format!("proxy:{}", fixture.id));
+    let context = if cfg!(feature = "cef-engine") {
+        String::from("cef")
+    } else {
+        format!("proxy:{}", fixture.id)
+    };
+    let record = crate::webview::net_log::file_for(&test.net_log_dir, &context);
     let core = &mut app.core;
     let Some(win) =
         main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
