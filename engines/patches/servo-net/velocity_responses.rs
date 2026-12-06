@@ -12,6 +12,7 @@
 //! (cookies, the page's security policies, the cache). A request the cache
 //! answers has no network response and no change is made to it.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -73,6 +74,14 @@ type Observer = Box<dyn Fn(Seen) + Send + Sync>;
 
 static OBSERVER: OnceLock<Observer> = OnceLock::new();
 
+/// Does the browser want to be told (it has an extension to tell)? Until it
+/// says so, a response costs nothing.
+static WANTED: AtomicBool = AtomicBool::new(false);
+
+pub fn set_wanted(wanted: bool) {
+    WANTED.store(wanted, Ordering::Relaxed);
+}
+
 /// The browser's observer of responses; set once. False if one was set.
 pub fn set_observer(observer: impl Fn(Seen) + Send + Sync + 'static) -> bool {
     OBSERVER.set(Box::new(observer)).is_ok()
@@ -85,6 +94,9 @@ pub(crate) fn observe(
     status: u16,
     headers: &HeaderMap,
 ) {
+    if !WANTED.load(Ordering::Relaxed) {
+        return;
+    }
     if let Some(observer) = OBSERVER.get() {
         observer(Seen {
             webview,

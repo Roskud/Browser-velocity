@@ -557,8 +557,10 @@ impl EngineState {
     /// Tells the extensions' host the responses the network layer saw, of
     /// the views that are tabs (`webRequest.onHeadersReceived`...).
     fn pass_responses(self: &Rc<Self>) {
+        let installed = velocity_browser::extensions::runtime::shared::installed();
+        net::velocity_responses::set_wanted(installed);
         let seen: Vec<_> = self.responses_received.try_iter().collect();
-        if seen.is_empty() || !velocity_browser::extensions::runtime::shared::installed() {
+        if seen.is_empty() || !installed {
             return;
         }
         for each in seen {
