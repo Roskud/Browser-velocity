@@ -765,6 +765,19 @@
     removeTree: api("bookmarks.removeTree"),
   };
 
+  // The browser's list of downloads (ordinary windows'): searched, erased from
+  // the list, and the running ones paused, resumed, cancelled. `download`
+  // answers that it is not supported (the engine cannot be made to save what
+  // it would show) and no events come (`onCreated`, `onChanged`, `onErased`).
+  const downloads = {
+    search: api("downloads.search"),
+    erase: api("downloads.erase"),
+    pause: api("downloads.pause"),
+    resume: api("downloads.resume"),
+    cancel: api("downloads.cancel"),
+    download: api("downloads.download"),
+  };
+
   // Whether the user has used the computer lately; the system must say
   // (Windows does). `onStateChanged` is not offered: nothing tells of changes.
   const idle = {
@@ -807,6 +820,9 @@
     },
     get topSites() {
       return has.has("topSites") ? topSites : undefined;
+    },
+    get downloads() {
+      return has.has("downloads") ? downloads : undefined;
     },
     get bookmarks() {
       return has.has("bookmarks") ? bookmarks : undefined;

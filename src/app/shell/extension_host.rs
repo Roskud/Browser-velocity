@@ -318,6 +318,7 @@ impl App {
             Request::Data(call) => {
                 let (call, pending) = (call.clone(), pending.clone());
                 let writes = call.changes_bookmarks();
+                let control = call.control();
                 self.core.db_then(
                     move |conn| Ok(crate::extensions::data_api::answer(conn, &call)),
                     move |app, result| {
@@ -325,6 +326,19 @@ impl App {
                             Ok(answer) => answer,
                             Err(error) => Err(error.to_string()),
                         };
+                        if let (Some((row, action)), true) = (control, result.is_ok()) {
+                            use crate::extensions::data_api::DownloadControl;
+                            use crate::webview::host::DownloadAction;
+                            app.core
+                                .queue(crate::app::shell::state::AppAction::ControlDownload {
+                                    row,
+                                    action: match action {
+                                        DownloadControl::Pause => DownloadAction::Pause,
+                                        DownloadControl::Resume => DownloadAction::Resume,
+                                        DownloadControl::Cancel => DownloadAction::Cancel,
+                                    },
+                                });
+                        }
                         if writes && result.is_ok() {
                             app.core
                                 .queue(crate::app::shell::state::AppAction::BookmarksChanged);

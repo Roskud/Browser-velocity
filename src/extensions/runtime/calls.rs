@@ -1641,7 +1641,11 @@ impl Runtime {
                     _ => fail(format!("{method} is not supported in Velocity yet")),
                 }
             }
-            _ if namespace == "history" || namespace == "bookmarks" || namespace == "topSites" => {
+            _ if namespace == "history"
+                || namespace == "bookmarks"
+                || namespace == "topSites"
+                || namespace == "downloads" =>
+            {
                 if !self.extensions[extension].access.has(namespace) {
                     return fail(format!("The \"{namespace}\" permission is required."));
                 }
@@ -2837,7 +2841,11 @@ mod tests {
         assert_eq!(effects.send[0].1["type"], "error");
         let effects = runtime.from_part(&content, &call(8, "tabs.nothing", json!([])), &tabs);
         assert_eq!(effects.send[0].1["type"], "error");
-        let effects = runtime.from_part(&popup, &call(9, "downloads.search", json!([])), &tabs);
+        let effects = runtime.from_part(
+            &popup,
+            &call(9, "pageCapture.saveAsMHTML", json!([])),
+            &tabs,
+        );
         assert!(effects.send[0].1["message"]
             .as_str()
             .unwrap()
