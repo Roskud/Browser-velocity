@@ -848,7 +848,13 @@ fn tab_event(
             // The engine shows a blank page of its own for it, at an address
             // of its own: the site's is the one that was asked for.
             let url = if empty_error {
-                let asked = state.announced.borrow().clone();
+                let asked = state
+                    .page
+                    .borrow()
+                    .as_ref()
+                    .map(cef_view::ContentView::main_url)
+                    .filter(|url| !url.is_empty())
+                    .unwrap_or_else(|| state.announced.borrow().clone());
                 *shared.current_url.borrow_mut() = asked.clone();
                 sink.send(ViewEvent::UrlChanged { url: asked.clone() });
                 asked

@@ -319,6 +319,8 @@ pub struct NetPolicy {
     /// The page's last main-frame answer was an HTTP error with no body:
     /// what is shown is the engine's own blank page, not the site's.
     pub main_empty_error: std::sync::atomic::AtomicBool,
+    /// The address of the page's last main-frame request.
+    pub main_url: std::sync::Mutex<String>,
 }
 
 /// The host of an address, if it has one.
@@ -1000,6 +1002,9 @@ wrap_resource_request_handler! {
                 return;
             };
             if request.resource_type() == ResourceType::MAIN_FRAME {
+                if let Ok(mut url) = self.net.main_url.lock() {
+                    *url = CefString::from(&request.url()).to_string();
+                }
                 let empty_error = response.status() >= 400 && received_content_length == 0;
                 self.net
                     .main_empty_error
@@ -1787,6 +1792,17 @@ impl ContentView {
             .net
             .main_empty_error
             .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The address of the page's last main-frame request.
+    pub fn main_url(&self) -> String {
+        self.shared
+            .owner
+            .net
+            .main_url
+            .lock()
+            .map(|url| url.clone())
+            .unwrap_or_default()
     }
 
     /// The HTTP status of the page's last main-frame answer.
