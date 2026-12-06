@@ -2075,7 +2075,7 @@ impl DownloadTracker {
                 // updates per second are plenty for the UI - but the last
                 // one, all bytes there, is always told.
                 let all = total > 0 && received >= total;
-                if !all && last_report.get().elapsed() < Duration::from_millis(120) {
+                if !all && last_report.get().elapsed() < Duration::from_millis(250) {
                     return Ok(());
                 }
                 last_report.set(Instant::now());
