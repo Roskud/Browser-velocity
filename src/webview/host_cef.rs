@@ -130,7 +130,7 @@ pub fn create_ui_view(
     let owner = Owner {
         events: Box::new(move |event| ui_event(flavor, &events_sink, event)),
         // The UI saves nothing.
-        download_path: Box::new(|_| None),
+        download_path: Box::new(|_| cef_view::DownloadDecision::Refuse),
         // The UI documents stay on their own origin, always.
         navigation: Box::new(move |request| {
             !request.main_frame || classify_origin(flavor, &request.url) == OriginKind::Ui

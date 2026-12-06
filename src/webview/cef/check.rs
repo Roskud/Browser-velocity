@@ -219,7 +219,7 @@ pub fn run(report: &Path) -> i32 {
                     .file_name()
                     .map(|name| name.to_owned())
                     .unwrap_or_else(|| "download".into());
-                Some(downloads.join(name))
+                super::view::DownloadDecision::Save(downloads.join(name))
             }),
             navigation: Box::new(|_| true),
             shortcuts: Box::new(|_| false),
@@ -278,7 +278,7 @@ pub fn run(report: &Path) -> i32 {
             &private,
             Owner {
                 events: Box::new(move |event| events.borrow_mut().push(event)),
-                download_path: Box::new(|_| None),
+                download_path: Box::new(|_| super::view::DownloadDecision::Refuse),
                 navigation: Box::new(|_| true),
                 shortcuts: Box::new(|_| false),
                 net: Default::default(),

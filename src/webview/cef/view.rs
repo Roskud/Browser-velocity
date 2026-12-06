@@ -75,6 +75,12 @@ pub enum ViewEvent {
         url: String,
         user_gesture: bool,
     },
+    /// Where is this download to be saved? (The browser asks the user.)
+    DownloadAsk {
+        request: u64,
+        url: String,
+        suggested_name: String,
+    },
     /// A download the browser did not let go anywhere.
     DownloadRefused {
         url: String,
@@ -183,6 +189,10 @@ pub struct NavigationRequest {
     pub main_frame: bool,
     pub user_gesture: bool,
     pub redirect: bool,
+    /// A reload (CEF's `TT_RELOAD`).
+    pub reload: bool,
+    /// A step through the history (`TT_FORWARD_BACK_FLAG`).
+    pub back_forward: bool,
 }
 
 /// An editing command for the focused frame.
@@ -204,6 +214,7 @@ enum Waiting {
     Dialog(JsdialogCallback),
     Files(FileDialogCallback),
     Login(AuthCallback),
+    Download(BeforeDownloadCallback),
 }
 
 /// A key pressed in the page, offered to the browser before the page.
@@ -227,10 +238,35 @@ pub struct DownloadState {
     pub id: u32,
     pub url: String,
     pub path: PathBuf,
+    pub mime: String,
     pub received: i64,
     pub total: i64,
     pub complete: bool,
     pub canceled: bool,
+    pub paused: bool,
+    /// Why it stopped, when it was interrupted (CEF's reason code).
+    pub interrupted: Option<i32>,
+}
+
+/// What the browser decides about a download the page started.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DownloadDecision {
+    /// Saved at this full path, with no dialog.
+    Save(PathBuf),
+    /// The browser asks the user where first:
+    /// [`ViewEvent::DownloadAsk`] comes, answered by
+    /// [`ContentView::save_download`].
+    Ask,
+    /// Not downloaded at all.
+    Refuse,
+}
+
+/// What the browser can do with a running download.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadControl {
+    Pause,
+    Resume,
+    Cancel,
 }
 
 /// A download the page started, offered to the browser.
@@ -241,8 +277,8 @@ pub struct DownloadOffer {
     pub mime_type: String,
 }
 
-/// Where a download is saved, or `None` to refuse it.
-pub type DownloadPath = Box<dyn Fn(&DownloadOffer) -> Option<PathBuf>>;
+/// What becomes of a download the page started.
+pub type DownloadPath = Box<dyn Fn(&DownloadOffer) -> DownloadDecision>;
 
 /// The browser's part: where events go and where downloads are saved.
 pub struct Owner {
@@ -338,6 +374,8 @@ struct Shared {
     owner: Owner,
     evals: RefCell<HashMap<i32, EvalDone>>,
     waiting: RefCell<HashMap<u64, Waiting>>,
+    /// What controls each running download (its latest callback).
+    downloads: RefCell<HashMap<u32, DownloadItemCallback>>,
     devtools: RefCell<HashMap<i32, DevtoolsDone>>,
     next_devtools: Cell<i32>,
     /// Held while DevTools answers are wanted.
@@ -377,6 +415,8 @@ fn refuse(waiting: Waiting) {
         Waiting::Dialog(callback) => callback.cont(0, None),
         Waiting::Files(callback) => callback.cancel(),
         Waiting::Login(callback) => callback.cancel(),
+        // Not continued: CEF drops the download.
+        Waiting::Download(_) => {}
     }
 }
 
@@ -585,27 +625,36 @@ wrap_download_handler! {
                 mime_type: CefString::from(&item.mime_type()).to_string(),
             };
             match (self.shared.owner.download_path)(&offer) {
-                Some(path) => {
+                DownloadDecision::Save(path) => {
                     if let Some(callback) = callback {
                         // Saved there, and no dialog of the engine's.
                         let path = CefString::from(path.to_string_lossy().as_ref());
                         callback.cont(Some(&path), 0);
                     }
-                    1
                 }
-                None => {
-                    self.shared.send(ViewEvent::DownloadRefused { url: offer.url });
-                    // Not continued: CEF drops the download.
-                    1
+                DownloadDecision::Ask => {
+                    if let Some(callback) = callback {
+                        let request = self.shared.wait(Waiting::Download(callback.clone()));
+                        self.shared.send(ViewEvent::DownloadAsk {
+                            request,
+                            url: offer.url,
+                            suggested_name: offer.suggested_name,
+                        });
+                    }
+                }
+                // Not continued: CEF drops the download.
+                DownloadDecision::Refuse => {
+                    self.shared.send(ViewEvent::DownloadRefused { url: offer.url })
                 }
             }
+            1
         }
 
         fn on_download_updated(
             &self,
             _browser: Option<&mut Browser>,
             download_item: Option<&mut DownloadItem>,
-            _callback: Option<&mut DownloadItemCallback>,
+            callback: Option<&mut DownloadItemCallback>,
         ) {
             let Some(item) = download_item else {
                 return;
@@ -615,14 +664,27 @@ wrap_download_handler! {
                 // Not given a path yet (or refused).
                 return;
             }
+            let id = item.id();
+            let complete = item.is_complete() == 1;
+            let canceled = item.is_canceled() == 1;
+            let interrupted = item.is_interrupted() == 1;
+            if complete || canceled {
+                self.shared.downloads.borrow_mut().remove(&id);
+            } else if let Some(callback) = callback {
+                self.shared.downloads.borrow_mut().insert(id, callback.clone());
+            }
+            let reason: sys::cef_download_interrupt_reason_t = item.interrupt_reason().into();
             self.shared.send(ViewEvent::Download(DownloadState {
-                id: item.id(),
+                id,
                 url: CefString::from(&item.url()).to_string(),
                 path: PathBuf::from(path),
+                mime: CefString::from(&item.mime_type()).to_string(),
                 received: item.received_bytes(),
                 total: item.total_bytes(),
-                complete: item.is_complete() == 1,
-                canceled: item.is_canceled() == 1,
+                complete,
+                canceled,
+                paused: item.is_paused() == 1,
+                interrupted: interrupted.then_some(reason as i32),
             }));
         }
     }
@@ -900,14 +962,22 @@ wrap_request_handler! {
             user_gesture: ::std::os::raw::c_int,
             is_redirect: ::std::os::raw::c_int,
         ) -> ::std::os::raw::c_int {
-            let url = request
-                .map(|request| CefString::from(&request.url()).to_string())
+            let (url, transition) = request
+                .map(|request| {
+                    let raw: sys::cef_transition_type_t = request.transition_type().into();
+                    (CefString::from(&request.url()).to_string(), raw as i32)
+                })
                 .unwrap_or_default();
+            const TT_RELOAD: i32 = 8;
+            const TT_SOURCE_MASK: i32 = 0xff;
+            const TT_FORWARD_BACK_FLAG: i32 = 0x0100_0000;
             let allowed = (self.shared.owner.navigation)(&NavigationRequest {
                 url,
                 main_frame: is_main(frame),
                 user_gesture: user_gesture == 1,
                 redirect: is_redirect == 1,
+                reload: transition & TT_SOURCE_MASK == TT_RELOAD,
+                back_forward: transition & TT_FORWARD_BACK_FLAG != 0,
             });
             // 1 cancels the navigation.
             i32::from(!allowed)
@@ -1249,6 +1319,7 @@ impl ContentView {
             evals: RefCell::default(),
             next_eval: Cell::new(1),
             waiting: RefCell::default(),
+            downloads: RefCell::default(),
             next_waiting: Cell::new(1),
             devtools: RefCell::default(),
             next_devtools: Cell::new(1),
@@ -1499,6 +1570,44 @@ impl ContentView {
             }
             None => {}
         }
+    }
+
+    /// The browser's answer to [`ViewEvent::DownloadAsk`]: saved at `path`,
+    /// or dropped with `None`.
+    pub fn save_download(&self, request: u64, path: Option<PathBuf>) {
+        let waiting = self.shared.waiting.borrow_mut().remove(&request);
+        match waiting {
+            Some(Waiting::Download(callback)) => {
+                if let Some(path) = path {
+                    let path = CefString::from(path.to_string_lossy().as_ref());
+                    callback.cont(Some(&path), 0);
+                }
+            }
+            Some(other) => {
+                self.shared.waiting.borrow_mut().insert(request, other);
+            }
+            None => {}
+        }
+    }
+
+    /// Pauses, resumes or cancels a running download; false if there is no
+    /// such download (any more).
+    pub fn control_download(&self, id: u32, control: DownloadControl) -> bool {
+        let callback = self.shared.downloads.borrow().get(&id).cloned();
+        let Some(callback) = callback else {
+            return false;
+        };
+        match control {
+            DownloadControl::Pause => callback.pause(),
+            DownloadControl::Resume => callback.resume(),
+            DownloadControl::Cancel => callback.cancel(),
+        }
+        true
+    }
+
+    /// Are downloads of this page still running?
+    pub fn has_active_downloads(&self) -> bool {
+        !self.shared.downloads.borrow().is_empty()
     }
 
     /// The browser's answer to [`ViewEvent::Login`]: `None` cancels.
