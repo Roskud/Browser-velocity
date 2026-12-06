@@ -12,6 +12,7 @@
 
 pub mod check;
 pub mod ipc;
+mod scheme;
 pub mod view;
 
 use std::{
@@ -85,6 +86,10 @@ wrap_app! {
         fn render_process_handler(&self) -> Option<RenderProcessHandler> {
             Some(ipc::Renderer::new())
         }
+
+        fn on_register_custom_schemes(&self, registrar: Option<&mut SchemeRegistrar>) {
+            scheme::register(registrar);
+        }
     }
 }
 
@@ -94,6 +99,10 @@ wrap_app! {
     impl App {
         fn render_process_handler(&self) -> Option<RenderProcessHandler> {
             Some(ipc::Renderer::new())
+        }
+
+        fn on_register_custom_schemes(&self, registrar: Option<&mut SchemeRegistrar>) {
+            scheme::register(registrar);
         }
     }
 }
@@ -146,6 +155,7 @@ impl Runtime {
         {
             return Err(StartError::Initialize(settings.data_dir.clone()));
         }
+        scheme::serve_all();
         Ok(Runtime {
             due: Cell::new(Some(Instant::now())),
         })

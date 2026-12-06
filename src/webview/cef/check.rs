@@ -35,6 +35,8 @@ use super::{
 const TITLE: &str = "Velocity CEF check";
 const EVAL_TITLE: &str = "velocity: the script ran";
 const FILE: &[u8] = b"velocity cef check: saved where the browser said\n";
+/// A page of the browser's own, served on its own scheme.
+const INTERNAL_PAGE: &str = "velocity-internal://localhost/pages/about.html";
 const LIMIT: Duration = Duration::from_secs(90);
 
 /// A server for the page and the file.
@@ -93,6 +95,7 @@ enum Step {
     Loading,
     Script,
     Download,
+    Internal,
     Closing,
     Done,
 }
@@ -110,6 +113,7 @@ struct Found {
     closed_ms: Option<u128>,
     ipc: Option<(String, bool, String)>,
     eval_json: Option<String>,
+    internal_title: Option<String>,
     events: Vec<String>,
 }
 
@@ -201,7 +205,8 @@ pub fn run(report: &Path) -> i32 {
         return 1;
     };
 
-    let found_for_eval = found.clone();
+    // Apart from `found`: a script's answer may come while it is borrowed.
+    let eval_result: Rc<RefCell<Option<String>>> = Rc::default();
     let mut step = Step::Loading;
     let mut runtime = Some(runtime);
     let mut view = Some(view);
@@ -247,9 +252,9 @@ pub fn run(report: &Path) -> i32 {
                         view.set_visible(false);
                         view.set_visible(true);
                         view.eval(&format!("document.title = {EVAL_TITLE:?};"));
-                        let found = found_for_eval.clone();
+                        let result = eval_result.clone();
                         view.eval_with_result("[6 * 7, location.pathname]", move |json| {
-                            found.borrow_mut().eval_json = Some(json);
+                            *result.borrow_mut() = Some(json);
                         });
                     }
                 }
@@ -273,6 +278,15 @@ pub fn run(report: &Path) -> i32 {
                 ViewEvent::Download(state) if state.complete && step == Step::Download => {
                     found.download_path = Some(state.path);
                     found.download_ms = Some(ms());
+                    step = Step::Internal;
+                    if let Some(view) = &view {
+                        view.load_url(INTERNAL_PAGE);
+                    }
+                }
+                ViewEvent::Title(title)
+                    if step == Step::Internal && title.contains("Velocity") && title != TITLE =>
+                {
+                    found.internal_title = Some(title);
                     step = Step::Closing;
                     if let Some(view) = &view {
                         view.close();
@@ -286,6 +300,9 @@ pub fn run(report: &Path) -> i32 {
             }
         }
 
+        if let Some(json) = eval_result.borrow_mut().take() {
+            found.borrow_mut().eval_json = Some(json);
+        }
         let timed_out = started.elapsed() > LIMIT;
         if step == Step::Done || timed_out {
             view.take();
@@ -327,6 +344,7 @@ fn write_report(path: &Path, found: &Found, failure: Option<&str>, started: Inst
         "closed_ms": found.closed_ms,
         "ipc": found.ipc.as_ref().map(|(url, main, body)| json!({"source_url": url, "main_frame": main, "body": body})),
         "eval_json": found.eval_json,
+        "internal_title": found.internal_title,
         "total_ms": started.elapsed().as_millis(),
         "events": found.events,
     });
@@ -346,6 +364,10 @@ fn write_report(path: &Path, found: &Found, failure: Option<&str>, started: Inst
             found.ipc.as_ref().is_some_and(|(url, main, body)| {
                 url.ends_with("/page") && *main && body == "velocity: hello from the page"
             }),
+        ),
+        (
+            "internal_page_on_its_own_scheme",
+            found.internal_title.is_some(),
         ),
         (
             "script_result_as_json",
