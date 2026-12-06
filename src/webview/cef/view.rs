@@ -968,30 +968,6 @@ wrap_request_handler! {
     }
 }
 
-wrap_find_handler! {
-    struct Finds {
-        shared: Rc<Shared>,
-    }
-
-    impl FindHandler {
-        fn on_find_result(
-            &self,
-            _browser: Option<&mut Browser>,
-            _identifier: ::std::os::raw::c_int,
-            count: ::std::os::raw::c_int,
-            _selection_rect: Option<&cef::Rect>,
-            active_match_ordinal: ::std::os::raw::c_int,
-            final_update: ::std::os::raw::c_int,
-        ) {
-            self.shared.send(ViewEvent::FindResult {
-                matches: count,
-                active: active_match_ordinal,
-                last: final_update == 1,
-            });
-        }
-    }
-}
-
 wrap_dev_tools_message_observer! {
     struct DevtoolsAnswers {
         shared: Rc<Shared>,
@@ -1068,10 +1044,6 @@ wrap_client! {
 
         fn keyboard_handler(&self) -> Option<KeyboardHandler> {
             Some(Keys::new(self.shared.clone()))
-        }
-
-        fn find_handler(&self) -> Option<FindHandler> {
-            Some(Finds::new(self.shared.clone()))
         }
 
         fn request_handler(&self) -> Option<RequestHandler> {
@@ -1492,21 +1464,30 @@ impl ContentView {
         });
     }
 
-    /// Searches the page; results come as [`ViewEvent::FindResult`].
+    /// Searches the page; the result comes as [`ViewEvent::FindResult`].
+    /// The browser's own search (`find.js`): CEF's `find` found nothing in
+    /// Alloy-style pages on Windows, whatever the page held.
     pub fn find(&self, text: &str, backwards: bool, next: bool) {
-        self.with_host(|host| {
-            host.find(
-                Some(&CefString::from(text)),
-                i32::from(!backwards),
-                0,
-                i32::from(next),
-            )
-        });
+        self.run_find(serde_json::json!({"text": text, "backwards": backwards, "next": next}));
     }
 
-    /// Ends the search, keeping the found text selected.
+    /// Ends the search and takes its marks away.
     pub fn find_stop(&self) {
-        self.with_host(|host| host.stop_finding(0));
+        self.run_find(serde_json::json!({"stop": true}));
+    }
+
+    fn run_find(&self, command: serde_json::Value) {
+        let script = format!("({})({command})", include_str!("find.js").trim_end());
+        let shared = self.shared.clone();
+        self.eval_with_result(&script, move |json| {
+            let answer: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
+            let number = |key: &str| answer[key].as_i64().unwrap_or(0) as i32;
+            shared.send(ViewEvent::FindResult {
+                matches: number("matches"),
+                active: number("active"),
+                last: true,
+            });
+        });
     }
 
     /// Prints with the system's print dialog.
