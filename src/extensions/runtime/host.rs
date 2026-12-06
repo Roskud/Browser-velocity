@@ -89,6 +89,12 @@ pub struct Host {
     backgrounds: BTreeSet<String>,
     tabs: BTreeMap<u64, TabInfo>,
     focused_window: Option<u64>,
+    /// The tab whose button last opened each extension's window (its
+    /// popup), by extension.
+    popup_tabs: BTreeMap<String, u64>,
+    /// The tab a page of an extension is in, or whose button opened the
+    /// window it is in: its `currentWindow` is that tab's window.
+    page_tabs: BTreeMap<Endpoint, u64>,
     /// Messages to an extension's background held while it starts, as a
     /// service worker is woken for them: by extension, in order.
     held: BTreeMap<String, Vec<Held>>,
@@ -130,6 +136,8 @@ impl Host {
             backgrounds: BTreeSet::new(),
             tabs: BTreeMap::new(),
             focused_window: None,
+            popup_tabs: BTreeMap::new(),
+            page_tabs: BTreeMap::new(),
             held: BTreeMap::new(),
             held_session: BTreeMap::new(),
             background_since: BTreeMap::new(),
@@ -506,13 +514,9 @@ impl Host {
         self.runtime.part_sealed(endpoint);
     }
 
-    /// The page `endpoint` of an extension is shown in tab `tab`.
-    pub fn page_in_tab(&mut self, endpoint: Endpoint, tab: u64) {
-        self.runtime.page_in_tab(endpoint, tab);
-    }
-
     /// A part's page or frame went away.
     pub fn part_stopped(&mut self, endpoint: &Endpoint) {
+        self.page_tabs.remove(endpoint);
         let effects = self.runtime.part_stopped(endpoint);
         self.send(effects);
     }
@@ -581,13 +585,34 @@ impl Host {
         self.runtime.extensions.get(extension)?.action.clone()
     }
 
+    /// Page `part` of an extension is in tab `tab` - or in the window that
+    /// tab's button opened.
+    pub fn page_in_tab(&mut self, part: Endpoint, tab: u64) {
+        if matches!(part.place, Place::Page(_)) {
+            self.page_tabs.insert(part.clone(), tab);
+        }
+        self.runtime.page_in_tab(part, tab);
+    }
+
+    /// The tab whose button last opened `extension`'s window.
+    pub fn popup_tab(&self, extension: &str) -> Option<u64> {
+        self.popup_tabs.get(extension).copied()
+    }
+
     /// The windows `currentWindow` and `lastFocusedWindow` name for a
-    /// part: a content script's is its tab's; the others have none of
-    /// their own and get the one the user is in.
+    /// part: a content script's is its tab's, a page's the window of the
+    /// tab it is in (or whose button opened it), as in Chrome; the
+    /// background has none of its own and gets the one the user is in.
     fn windows_of(&self, part: &Endpoint) -> WindowsOfCaller {
+        let window_of = |tab: &u64| self.tabs.get(tab).map(|info| info.window_id);
         let current = match part.place {
-            Place::ContentScript { tab, .. } => self.tabs.get(&tab).map(|info| info.window_id),
-            Place::Background | Place::Page(_) => self.focused_window,
+            Place::ContentScript { tab, .. } => window_of(&tab),
+            Place::Page(_) => self
+                .page_tabs
+                .get(part)
+                .and_then(window_of)
+                .or(self.focused_window),
+            Place::Background => self.focused_window,
         };
         WindowsOfCaller {
             current,
@@ -604,6 +629,9 @@ impl Host {
         };
         let (click, effects) = self.runtime.button_clicked(extension, &info);
         self.send(effects);
+        if matches!(click, Click::Popup(_)) {
+            self.popup_tabs.insert(extension.to_string(), tab);
+        }
         click
     }
 
@@ -989,6 +1017,33 @@ mod tests {
         // The new document says it is there: its scripts go in.
         host.scripts_for_document(7, 0, "https://example.com/page");
         assert_eq!(taken(&log), vec!["inject 7/0 [\"content.js\"]".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_page_s_current_window_is_the_one_its_tab_is_in() {
+        let dir = temp("current-window");
+        let wanted = extension(&dir, manifest());
+        let (mut host, _log) = host(&dir);
+        host.sync(&[wanted], &|_| false);
+        let mut other = tab(8, "https://example.com/other");
+        other.window_id = 2;
+        host.set_tabs(vec![tab(7, "https://example.com/page"), other]);
+        // The user is in the other window now.
+        host.window_focused(Some(2));
+        let popup = Endpoint {
+            extension: ID.into(),
+            place: Place::Page(1),
+        };
+        host.part_started(popup.clone());
+        assert_eq!(host.windows_of(&popup).current, Some(2));
+        // Opened by the button in tab 7: that tab's window, as in Chrome.
+        host.page_in_tab(popup.clone(), 7);
+        assert_eq!(host.windows_of(&popup).current, Some(1));
+        assert_eq!(host.windows_of(&popup).last_focused, Some(2));
+        assert_eq!(host.windows_of(&background()).current, Some(2));
+        host.part_stopped(&popup);
+        assert!(host.page_tabs.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

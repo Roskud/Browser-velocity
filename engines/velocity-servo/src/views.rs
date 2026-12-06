@@ -355,8 +355,14 @@ impl ViewCore {
                 .get(&extension)
                 .map(|ext| shared::part_data(ext, &language))?;
             host.part_started(endpoint.clone());
-            // A page of the extension's shown in a tab (its options, say).
-            if let (Some(tab), Place::Page(_)) = (self.ext_tab.get(), &endpoint.place) {
+            // Its `currentWindow`: the window of its tab, or of the tab whose
+            // button opened the window it is in.
+            let tab = match &self.kind {
+                Kind::Content { .. } => self.ext_tab.get(),
+                Kind::Popup { extension } => host.popup_tab(extension),
+                Kind::Ui { .. } => None,
+            };
+            if let Some(tab) = tab {
                 host.page_in_tab(endpoint.clone(), tab);
             }
             Some(data)
