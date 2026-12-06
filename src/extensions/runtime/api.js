@@ -176,7 +176,28 @@
     };
   }
 
+  // The policy's store: there is no policy here, so it is empty and read-only
+  // (what Chrome shows for an extension no administrator configured).
+  function managedArea() {
+    const wrap = (work) => (...args) => {
+      const callback = takeCallback(args);
+      return answer(Promise.resolve().then(() => work(...args)), callback);
+    };
+    const readOnly = () => {
+      throw new Error("This is a read-only store.");
+    };
+    return {
+      get: wrap((keys) => (keys && typeof keys === "object" && !Array.isArray(keys) ? { ...keys } : {})),
+      getBytesInUse: wrap(() => 0),
+      set: wrap(readOnly),
+      remove: wrap(readOnly),
+      clear: wrap(readOnly),
+      onChanged: event(),
+    };
+  }
+
   const storage = {
+    managed: managedArea(),
     local: storageArea("local"),
     sync: storageArea("sync"),
     session: storageArea("session"),

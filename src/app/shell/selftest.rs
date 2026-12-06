@@ -4436,7 +4436,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
     Promise.all([chrome.history.search({ text: "", maxResults: 3 }), chrome.bookmarks.getTree(), chrome.topSites.get(), chrome.sessions.getRecentlyClosed({ maxResults: 5 })])
       .then(([pages, tree, top, closed]) => {
         const address = "https://velocity-selftest.example/ext-history";
-        return Promise.all([chrome.downloads.search({}), chrome.downloads.download({ url: "https://velocity-selftest.example/x" }).then(() => "started", (error) => String((error && error.message) || error))]).then(([listed, refused]) => chrome.history.addUrl({ url: address })
+        return Promise.all([chrome.storage.managed.get({ fallback: 1 }).then((got) => chrome.storage.managed.set({ x: 1 }).then(() => "writable", () => got.fallback === 1 ? "read-only" : "wrong"))]).then(([managed]) => Promise.all([chrome.downloads.search({}), chrome.downloads.download({ url: "https://velocity-selftest.example/x" }).then(() => "started", (error) => String((error && error.message) || error))]).then(([listed, refused]) => chrome.history.addUrl({ url: address })
           .then(() => chrome.history.search({ text: "velocity-selftest.example", maxResults: 5 }))
           .then((found) => chrome.history.deleteUrl({ url: address }).then(() => chrome.history.search({ text: "velocity-selftest.example", maxResults: 5 })).then((gone) =>
             chrome.bookmarks.create({ title: "Self-test", url: "https://velocity-selftest.example/mark" })
@@ -4444,7 +4444,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
                 .then((renamed) => chrome.bookmarks.search({ url: "https://velocity-selftest.example/mark" })
                   .then((hits) => chrome.bookmarks.remove(mark.id).then(() => chrome.bookmarks.search({ url: "https://velocity-selftest.example/mark" })
                     .then((after) => respond({ pages: Array.isArray(pages) ? pages.length : -1, top: Array.isArray(top) && Array.isArray(closed), root: tree[0].id, roots: tree[0].children.length,
-                      created: markEvents.length, added: found.length, deleted: gone.length, downloads: Array.isArray(listed) ? listed.length : -1, download: String(refused), renamed: renamed.title, hits: hits.length, after: after.length })))))))));
+                      created: markEvents.length, added: found.length, deleted: gone.length, downloads: Array.isArray(listed) ? listed.length : -1, download: String(refused), renamed: renamed.title, hits: hits.length, after: after.length, managed }))))))))));
       })
       .catch((error) => respond({ error: String((error && error.message) || error) }));
     return true;
@@ -4772,6 +4772,7 @@ fn step_extension_host(test: &mut SelfTest, app: &mut App, first: bool) -> Poll 
                         || data["root"] != "0"
                         || data["roots"].as_u64().unwrap_or(0) < 1
                         || data["pages"].as_i64().unwrap_or(-1) < 0
+                        || data["managed"] != "read-only"
                         || data["created"] != 1
                         || data["added"] != 1
                         || data["deleted"] != 0

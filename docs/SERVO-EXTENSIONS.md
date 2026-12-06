@@ -336,13 +336,15 @@ content scripts), это работа в движке. Это относится
 - Совместимость с Chrome не заявляется без проверки на конкретных расширениях.
   Пакеты расширений для проверки берутся с сервера обновлений Chrome и в
   репозиторий не входят.
-- `webRequest`: есть только `onBeforeRequest` для наблюдения (с фильтром
-  `urls`/`types`/`tabId`; расширение должно иметь разрешение `webRequest` и
-  доступ к адресу; запросы, остановленные правилом declarativeNetRequest, не
-  показываются; `frameId` всегда 0). Слушатель с `blocking` отклоняется, как в
-  Chrome для расширения не по политике. Остальные события `webRequest`
-  (`onHeadersReceived`, `onCompleted`…) не определены: движок не отдаёт
-  ответы. `nativeMessaging`, `debugger`, `identity` — пока нет. В `declarativeNetRequest` нет `modifyHeaders`.
+- `webRequest`: есть `onBeforeRequest`, `onBeforeSendHeaders`, `onSendHeaders`
+  для наблюдения (с фильтром `urls`/`types`/`tabId`; расширение должно иметь
+  разрешение `webRequest` и доступ к адресу; запросы, остановленные правилом
+  declarativeNetRequest, не показываются; `frameId` всегда 0). Слушатель с
+  `blocking` отклоняется, как в Chrome для расширения не по политике. События
+  ответа (`onHeadersReceived`, `onResponseStarted`, `onBeforeRedirect`,
+  `onCompleted`, `onErrorOccurred`) не определены: движок не отдаёт ответы.
+  `nativeMessaging`, `debugger`, `identity` — пока нет. В
+  `declarativeNetRequest` нет `modifyHeaders`.
 - `chrome.windows.create/update/remove` выполняет браузер: страница самого
   расширения открывается в окне системы с одной вкладкой (как у WebView2:
   `src/app/shell/extension_windows.rs`, не больше 8 окон на расширение), сайт —
@@ -354,9 +356,10 @@ content scripts), это работа в движке. Это относится
   выполняет код расширения только в верхнем документе
   (`evaluate_javascript`), а в кадр его пришлось бы вносить через `eval`
   (закрыт CSP страницы) и отвечать кадру нечем без правки Servo.
+- `storage.managed` есть, но пуст и только для чтения (политик нет): `get` отдаёт `{}` или заданные по умолчанию значения, запись — ошибка.
 - Нет вовсе (вызов отвечает «not supported» или `chrome.<имя>` не определён):
-  `downloads`, `sidePanel`, `omnibox`,
-  `tabGroups`, `declarativeContent`, `fontSettings`, `storage.managed`,
+  `downloads.download`, `sidePanel`, `omnibox`,
+  `tabGroups`, `declarativeContent`, `fontSettings`,
   `runtime.getContexts`, `tabs.detectLanguage/group`,
   `windows.onBoundsChanged`, `proxy`, `privacy`, `browsingData`,
   `readingList`, `devtools.*`. Chromium (WebView2) даёт расширениям все
