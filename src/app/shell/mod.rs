@@ -83,7 +83,7 @@ const SESSION_SAVE_DELAY: Duration = Duration::from_millis(1500);
 const HOUSEKEEPING_INTERVAL: Duration = Duration::from_secs(30);
 /// How often the memory of the system is looked at, and again while it is
 /// short (one tab is unloaded each time: see `App::relieve_memory`).
-const MEMORY_CHECK_INTERVAL: Duration = Duration::from_secs(10);
+const MEMORY_CHECK_INTERVAL: Duration = Duration::from_secs(20);
 const MEMORY_SHORT_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 /// The least time between two warnings in the log that the system is short
 /// of memory.
