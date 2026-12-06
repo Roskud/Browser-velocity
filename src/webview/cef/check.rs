@@ -132,6 +132,7 @@ struct Found {
     preference: Option<(bool, String)>,
     find_matches: Option<i32>,
     find_attempts: Vec<String>,
+    page_text: Option<String>,
     devtools: Option<Result<String, String>>,
     private_title_ms: Option<u128>,
     private_error: Option<String>,
@@ -295,6 +296,7 @@ pub fn run(report: &Path) -> i32 {
     let mut dialog_to_answer: Option<u64> = None;
     let mut preference_wanted = false;
     let mut find_at: Option<Instant> = None;
+    let page_text: Rc<RefCell<Option<String>>> = Rc::default();
     let mut find_tries = 0u32;
     let mut step = Step::Loading;
     let mut runtime = Some(runtime);
@@ -464,6 +466,11 @@ pub fn run(report: &Path) -> i32 {
                     view.focus();
                 }
                 view.find("Velocity", false, find_tries >= 3);
+                let text = page_text.clone();
+                view.eval_with_result(
+                    "document.body ? document.body.innerText.slice(0, 300) : 'no body'",
+                    move |json| *text.borrow_mut() = Some(json),
+                );
             }
             // No answer at all is a result too: the next try comes anyway.
             if find_tries < 3 {
@@ -483,6 +490,9 @@ pub fn run(report: &Path) -> i32 {
         }
         if let Some(result) = devtools_result.borrow_mut().take() {
             found.borrow_mut().devtools = Some(result);
+        }
+        if let Some(text) = page_text.borrow_mut().take() {
+            found.borrow_mut().page_text = Some(text);
         }
         if let Some(json) = confirm_result.borrow_mut().take() {
             found.borrow_mut().confirm_json = Some(json);
@@ -537,6 +547,7 @@ fn write_report(path: &Path, found: &Found, failure: Option<&str>, started: Inst
         "preference_on_a_made_browser": found.preference,
         "find_matches": found.find_matches,
         "find_attempts": found.find_attempts,
+        "page_text_when_searched": found.page_text,
         "devtools": found.devtools.as_ref().map(|result| match result {
             Ok(text) => json!({"ok": text}),
             Err(text) => json!({"error": text}),
