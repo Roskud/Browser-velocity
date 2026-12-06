@@ -187,6 +187,11 @@ fn ui_event(flavor: UrlFlavor, sink: &ViewSink, event: cef_view::ViewEvent) {
             sink.send(ViewEvent::Ipc { source_url, body })
         }
         Cef::Title(title) => sink.send(ViewEvent::TitleChanged(title)),
+        Cef::Created => tracing::debug!("a UI page of CEF's was made"),
+        Cef::CreateFailed(err) => tracing::error!(%err, "a UI page could not be made"),
+        Cef::LoadFailed { code, text, url } => {
+            tracing::error!(code, %text, %url, "a UI document did not load")
+        }
         Cef::RendererGone { status, code, text } => {
             tracing::error!(status, code, %text, "the renderer of the browser's UI ended");
         }

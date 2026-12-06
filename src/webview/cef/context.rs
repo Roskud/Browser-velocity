@@ -65,8 +65,9 @@ wrap_request_context_handler! {
                 Some(context) => configure(context, &self.spec).map_err(|err| err.to_string()),
                 None => Err("CEF gave no context".into()),
             };
-            if let Err(err) = &outcome {
-                tracing::error!("a request context could not be set up: {err}");
+            match &outcome {
+                Ok(()) => tracing::debug!("a request context of CEF's is ready"),
+                Err(err) => tracing::error!("a request context could not be set up: {err}"),
             }
             self.state.settle(outcome);
         }

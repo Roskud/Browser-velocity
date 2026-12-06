@@ -168,7 +168,7 @@ jobs:
           echo "== browser log (tail) =="
           tail -n 120 "$data/logs/velocity.log" 2>/dev/null || echo "no log"
           echo "== CEF's log (tail) =="
-          tail -n 80 "$data"/profiles/*/engine/engine.log 2>/dev/null || echo "no log"
+          find "$data" -name engine.log -exec tail -n 80 {} \; 2>/dev/null || echo "no log"
           taskkill //F //T //IM velocity.exe 2>/dev/null || true
           test "$code" = 0
       - name: Keep the report
