@@ -83,10 +83,10 @@ wrap_request_context_handler! {
 /// The browser's settings on a context CEF has readied.
 fn configure(context: &RequestContext, spec: &ContextSpec) -> Result<(), ContextError> {
     super::scheme::serve_on(context);
-    set_network(context, &spec.network)?;
     if let Some(policy) = spec.webrtc_policy {
         set_string(context, "webrtc.ip_handling_policy", policy)?;
     }
+    set_network(context, &spec.network)?;
     Ok(())
 }
 
@@ -173,8 +173,19 @@ fn set_network(context: &RequestContext, network: &NetworkMode) -> Result<(), Co
     }
     let mut value = value_create().ok_or(ContextError::NotMade)?;
     let mut dict = dict;
-    value.set_dictionary(Some(&mut dict));
-    set(context, "proxy", &mut value)?;
+    if value.set_dictionary(Some(&mut dict)) != 1 {
+        return Err(ContextError::Preference {
+            name: "proxy",
+            error: "the value took no dictionary".into(),
+        });
+    }
+    set(context, "proxy", &mut value).map_err(|err| match err {
+        ContextError::Preference { name, error } => ContextError::Preference {
+            name,
+            error: format!("{error}; value type {:?}", value.get_type()),
+        },
+        other => other,
+    })?;
     context.close_all_connections(None);
     Ok(())
 }

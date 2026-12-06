@@ -122,6 +122,8 @@ jobs:
           code=$?
           echo "== exit code $code =="
           cat "$RUNNER_TEMP/cef-check-report.json" || echo "no report"
+          echo "== CEF's log =="
+          tail -n 120 "$TEMP"/velocity-cef-check-*/profile/engine.log 2>/dev/null || echo "no log"
           exit $code
       - name: Keep the report
         if: always()
