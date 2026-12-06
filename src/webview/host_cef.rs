@@ -47,13 +47,13 @@ fn context_of(net: &NetContext) -> Result<Rc<Context>> {
         .ok_or_else(|| HostError::Platform("the web engine is not started".into()))?;
     // Apart from CEF's own `Default` (the global context's): Windows does
     // not tell `default` from it, and two contexts may not share a folder.
-    let folder = root.join("contexts").join(
-        net.data_dir
-            .file_name()
-            .map(|name| name.to_os_string())
-            .unwrap_or_else(|| "default".into()),
-    );
-    // CEF makes no profile in a folder whose parent is missing.
+    // Directly in CEF's root: Chromium makes profiles nowhere deeper.
+    let name = net
+        .data_dir
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "default".into());
+    let folder = root.join(format!("context-{name}"));
     std::fs::create_dir_all(&folder).map_err(|err| HostError::Platform(err.to_string()))?;
     let context = Rc::new(
         Context::new(&ContextSpec {
