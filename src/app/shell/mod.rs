@@ -2581,14 +2581,25 @@ fn start_engine(core: &mut Core) -> Result<(), String> {
     // CEF has one proxy for all its pages. With the gateway in front of the
     // profile, that is the gateway's front door, which sends each page's
     // connections to the gateway of its network context (`proxy::front`).
-    let network = match core.default_network.clone() {
-        crate::webview::args::NetworkMode::Gateway { port } => match core.proxy.start_front() {
+    use crate::webview::args::NetworkMode;
+    let default_route = match core.default_network.clone() {
+        // Browsing directly, the gateway goes in front all the same (it
+        // goes direct for the profile): tabs bound to a proxy have no other
+        // way to their proxy, CEF's one proxy being the front door.
+        NetworkMode::Direct => match core.proxy.context_network(crate::tabs::DEFAULT_CONTEXT) {
+            NetworkMode::Gateway { port } => NetworkMode::Gateway { port },
+            _ => NetworkMode::Direct,
+        },
+        other => other,
+    };
+    let network = match default_route {
+        NetworkMode::Gateway { port } => match core.proxy.start_front() {
             Some(front) => {
                 crate::proxy::front::route(crate::tabs::DEFAULT_CONTEXT, port);
-                crate::webview::args::NetworkMode::Gateway { port: front }
+                NetworkMode::Gateway { port: front }
             }
             // Not startable: the gateway itself, as WebView2 has it.
-            None => crate::webview::args::NetworkMode::Gateway { port },
+            None => NetworkMode::Gateway { port },
         },
         other => other,
     };
