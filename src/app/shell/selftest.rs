@@ -602,6 +602,8 @@ pub struct SelfTest {
     webrtc: Option<WebRtcCheck>,
     /// Start of the idle measurement: when, and the processor time used
     /// until then by the browser process and by the engine (ms).
+    #[cfg(all(windows, feature = "cef-engine"))]
+    idle_cef_pumps: (u64, u64),
     idle_start: Option<(Instant, u64, u64)>,
     /// Progress of the page-menu step, what its menu looked like and which
     /// load of the page was on screen before the engine's refresh.
@@ -1207,6 +1209,8 @@ impl SelfTest {
             net_log_dir,
             names: None,
             webrtc: None,
+            #[cfg(all(windows, feature = "cef-engine"))]
+            idle_cef_pumps: (0, 0),
             idle_start: None,
             menu_phase: 0,
             menu_shape: (0, 0),
@@ -7809,6 +7813,10 @@ fn step_idle(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         let Some(own) = own() else {
             return Poll::Skip("processor time of the process is not available".into());
         };
+        #[cfg(all(windows, feature = "cef-engine"))]
+        {
+            test.idle_cef_pumps = crate::webview::cef::pump_counts();
+        }
         test.idle_start = Some((Instant::now(), own, engine_cpu_ms(app)));
         return Poll::Pending;
     }
@@ -7828,6 +7836,16 @@ fn step_idle(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         own_used as f64 * 100.0 / wall_ms as f64,
         engine_used as f64 * 100.0 / wall_ms as f64,
     );
+    #[cfg(all(windows, feature = "cef-engine"))]
+    let detail = {
+        let (regular, fallback) = crate::webview::cef::pump_counts();
+        let (start_regular, start_fallback) = test.idle_cef_pumps;
+        format!(
+            "{detail}; CEF pump turns: {} requested, {} fallback",
+            regular - start_regular,
+            fallback - start_fallback
+        )
+    };
     // A tenth of a core for an idle window is far more than the event loop
     // and the self-test's own polling can account for.
     if own_used * 10 > wall_ms {

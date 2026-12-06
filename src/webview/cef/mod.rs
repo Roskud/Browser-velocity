@@ -28,6 +28,7 @@ use cef::*;
 thread_local! {
     /// Pages of CEF's that live now (made, not yet closed).
     static LIVE_BROWSERS: Cell<usize> = const { Cell::new(0) };
+    static PUMP_COUNTS: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
     /// CEF as the browser runs it: started once, on the main thread.
     static RUNTIME: std::cell::RefCell<Option<Runtime>> = const { std::cell::RefCell::new(None) };
 }
@@ -79,6 +80,11 @@ pub fn schedule(delay: Duration) {
 /// Does CEF's due work; when the window loop should come back for more.
 pub fn pump() -> Option<Instant> {
     RUNTIME.with_borrow(|runtime| runtime.as_ref().map(Runtime::pump))
+}
+
+/// Requested and fallback turns, for the self-test's idle CPU measurement.
+pub(crate) fn pump_counts() -> (u64, u64) {
+    PUMP_COUNTS.get()
 }
 
 /// Stops CEF, after its pages have closed.
@@ -501,11 +507,15 @@ impl Runtime {
     /// CEF's lives (with none, only when CEF asks: an idle browser sleeps).
     pub fn pump(&self) -> Instant {
         let now = Instant::now();
-        if self.due.get().is_some_and(|due| due <= now)
-            || (LIVE_BROWSERS.get() > 0 && now >= self.last_pump.get() + MAX_PUMP_DELAY)
-        {
+        let requested = self.due.get().is_some_and(|due| due <= now);
+        if requested || (LIVE_BROWSERS.get() > 0 && now >= self.last_pump.get() + MAX_PUMP_DELAY) {
             self.due.set(None);
             self.last_pump.set(now);
+            let (regular, fallback) = PUMP_COUNTS.get();
+            PUMP_COUNTS.set((
+                regular + u64::from(requested),
+                fallback + u64::from(!requested),
+            ));
             do_message_loop_work();
         }
         let latest = if LIVE_BROWSERS.get() > 0 {
