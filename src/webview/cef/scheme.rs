@@ -95,6 +95,17 @@ wrap_scheme_handler_factory! {
     }
 }
 
+/// `text/html; charset=utf-8` -> (`text/html`, `utf-8`).
+fn split_content_type(value: &str) -> (&str, Option<&str>) {
+    let mut parts = value.split(';');
+    let mime = parts.next().unwrap_or_default().trim();
+    let charset = parts
+        .filter_map(|part| part.trim().strip_prefix("charset="))
+        .map(|charset| charset.trim_matches('"'))
+        .next();
+    (mime, charset)
+}
+
 wrap_resource_handler! {
     struct Asset {
         status: u16,
@@ -128,7 +139,13 @@ wrap_resource_handler! {
                 return;
             };
             response.set_status(i32::from(self.status));
-            response.set_mime_type(Some(&CefString::from(self.mime_type)));
+            // CEF takes the type alone: `text/html; charset=utf-8` would be
+            // an unknown type, and the page shown as text.
+            let (mime, charset) = split_content_type(self.mime_type);
+            response.set_mime_type(Some(&CefString::from(mime)));
+            if let Some(charset) = charset {
+                response.set_charset(Some(&CefString::from(charset)));
+            }
             for (name, value) in &self.headers {
                 response.set_header_by_name(
                     Some(&CefString::from(name.as_str())),
@@ -166,5 +183,19 @@ wrap_resource_handler! {
             self.offset.store(at + n, Ordering::SeqCst);
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_content_type;
+
+    #[test]
+    fn the_type_and_its_charset_are_given_apart() {
+        assert_eq!(
+            split_content_type("text/html; charset=utf-8"),
+            ("text/html", Some("utf-8"))
+        );
+        assert_eq!(split_content_type("image/png"), ("image/png", None));
     }
 }
