@@ -6,6 +6,8 @@
 встроенные прокси и VPN-подписки, защита приватности, перенос данных из других
 браузеров и гибкая настройка внешнего вида — в одном окне.
 
+В ветке CEF-Chromium ведётся перенос Windows-версии на Chromium Embedded Framework (CEF). Ход переноса и проверки описаны в [плане CEF](docs/CEF.md). Сборки из этой ветки пока экспериментальные.
+
 Версия 0.1.61. [Скачать последнюю сборку](https://github.com/Roskud/Browser-velocity/releases/latest) ·
 [Сайт браузера](https://roskud.github.io/Browser-velocity/).
 

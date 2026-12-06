@@ -9,7 +9,7 @@
 /// Whether the engine can suspend a page and give it back as it was: WebView2
 /// can (`TrySuspend`); WebKitGTK has no such thing, so there a background
 /// tab is only ever unloaded (see `tabs::lifecycle`).
-pub const CAN_SUSPEND: bool = cfg!(windows);
+pub const CAN_SUSPEND: bool = cfg!(all(windows, not(feature = "cef-engine")));
 
 pub mod args;
 #[cfg(all(windows, feature = "cef-engine"))]
