@@ -325,6 +325,62 @@ impl App {
             Request::Offscreen(_) | Request::ReloadExtension => {
                 Err("An offscreen document is not the browser's to make.".into())
             }
+            Request::Sessions(call) => {
+                let extension = pending.to.extension.clone();
+                let shown = |tab: &crate::tabs::ClosedTab| {
+                    let visible = shared::with(|host| host.url_visible(&extension, &tab.url))
+                        .unwrap_or(false);
+                    let mut value = json!({
+                        "sessionId": tab.closed_at_ms.to_string(),
+                        "index": tab.index,
+                        "pinned": tab.pinned,
+                        "windowId": -1,
+                    });
+                    if visible {
+                        value["url"] = json!(tab.url);
+                        value["title"] = json!(tab.title);
+                    }
+                    json!({ "lastModified": tab.closed_at_ms / 1000, "tab": value })
+                };
+                let Some(id) = self.current_window_id() else {
+                    return Some(Err("No window.".into()));
+                };
+                let core = &mut self.core;
+                let Some(win) = self.windows.get_mut(&id).filter(|win| !win.private) else {
+                    return Some(Err("No window.".into()));
+                };
+                let result = match call {
+                    crate::extensions::runtime::calls::SessionsCall::Recent { max } => {
+                        Ok(serde_json::Value::Array(
+                            win.strip.closed().take(*max).map(shown).collect(),
+                        ))
+                    }
+                    crate::extensions::runtime::calls::SessionsCall::Restore { id } => {
+                        let nth = match id {
+                            None => Some(0),
+                            Some(id) => win
+                                .strip
+                                .closed()
+                                .position(|tab| tab.closed_at_ms.to_string() == *id),
+                        };
+                        match nth {
+                            Some(nth) => {
+                                let restored = win.strip.closed().nth(nth).map(&shown);
+                                win.reopen_closed_tab_at(core, nth);
+                                restored.ok_or_else(|| {
+                                    "There are no recently closed sessions.".to_string()
+                                })
+                            }
+                            None if id.is_none() => {
+                                Err("There are no recently closed sessions.".to_string())
+                            }
+                            None => Err("Invalid session id.".to_string()),
+                        }
+                    }
+                };
+                shared::with(|host| host.done_value(pending, result));
+                return None;
+            }
             Request::Cookies(call) => {
                 self.extension_cookies(pending, call);
                 return None;

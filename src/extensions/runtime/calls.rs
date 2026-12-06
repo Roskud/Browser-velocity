@@ -173,6 +173,18 @@ pub struct Caller {
     pub windows: WindowsOfCaller,
 }
 
+/// `chrome.sessions`: tabs closed lately, and bringing one back.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SessionsCall {
+    Recent {
+        max: usize,
+    },
+    /// A tab by its session id (None: the one closed last).
+    Restore {
+        id: Option<String>,
+    },
+}
+
 /// What an extension asks of its offscreen document.
 #[derive(Debug, Clone, PartialEq)]
 pub enum OffscreenOp {
@@ -212,6 +224,9 @@ pub enum Request {
     /// `tabs.captureVisibleTab`: a picture of the tab's page as a `data:`
     /// address, through [`super::host::Host::done_value`].
     Capture(u64),
+    /// `chrome.sessions`: the browser's closed tabs; answered with
+    /// [`super::host::Host::done_value`].
+    Sessions(SessionsCall),
     /// `runtime.reload`: the host loads the extension again from its files
     /// (`Host::send`), nobody to answer.
     ReloadExtension,
@@ -1462,6 +1477,35 @@ impl Runtime {
                 match crate::extensions::idle::state(interval) {
                     Ok(state) => ok(json!(state)),
                     Err(error) => fail(error),
+                }
+            }
+            _ if namespace == "sessions" => {
+                if !self.extensions[extension].access.has("sessions") {
+                    return fail("The \"sessions\" permission is required.");
+                }
+                match name {
+                    "getRecentlyClosed" => {
+                        let max = arg(0)
+                            .get("maxResults")
+                            .and_then(Value::as_u64)
+                            .map_or(25, |max| max.min(25) as usize);
+                        self.request(
+                            caller,
+                            id,
+                            Request::Sessions(SessionsCall::Recent { max }),
+                            effects,
+                        )
+                    }
+                    "restore" => {
+                        let session = arg(0).as_str().map(str::to_string);
+                        self.request(
+                            caller,
+                            id,
+                            Request::Sessions(SessionsCall::Restore { id: session }),
+                            effects,
+                        )
+                    }
+                    _ => fail(format!("{method} is not supported in Velocity yet")),
                 }
             }
             _ if namespace == "offscreen" => {
@@ -3202,6 +3246,47 @@ mod tests {
             ask("offscreen.closeDocument", json!([])).requests[0].request,
             Request::Offscreen(OffscreenOp::Close)
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sessions_are_asked_of_the_browser_with_the_permission() {
+        let dir = temp("sessions");
+        let manifest = r#"{"manifest_version":3,"name":"S","version":"1","permissions":["sessions"],
+            "background":{"service_worker":"bg.js"}}"#;
+        let mut with_sessions = runtime(manifest, &dir);
+        with_sessions.part_started(part(Place::Background));
+        let bg = caller(Place::Background, &format!("chrome-extension://{ID}/bg.js"));
+        let recent = with_sessions.from_part(
+            &bg,
+            &call(
+                1,
+                "sessions.getRecentlyClosed",
+                json!([{"maxResults": 100}]),
+            ),
+            &[],
+        );
+        assert_eq!(
+            recent.requests[0].request,
+            Request::Sessions(SessionsCall::Recent { max: 25 })
+        );
+        let restore =
+            with_sessions.from_part(&bg, &call(2, "sessions.restore", json!(["17"])), &[]);
+        assert_eq!(
+            restore.requests[0].request,
+            Request::Sessions(SessionsCall::Restore {
+                id: Some("17".into())
+            })
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let dir = temp("sessions-none");
+        let mut plain = runtime(SKIP, &dir);
+        plain.part_started(part(Place::Background));
+        let refused = plain.from_part(&bg, &call(1, "sessions.getRecentlyClosed", json!([])), &[]);
+        assert!(refused.send[0].1["message"]
+            .as_str()
+            .unwrap()
+            .contains("permission"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

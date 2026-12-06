@@ -711,6 +711,14 @@ impl Host {
         }
     }
 
+    /// May `extension` see the address and title of a page at `url`?
+    pub fn url_visible(&self, extension: &str, url: &str) -> bool {
+        self.runtime
+            .extensions
+            .get(extension)
+            .is_some_and(|ext| ext.access.may_see_url(url, None))
+    }
+
     /// May `extension` see this cookie (access to its site)?
     pub fn cookie_visible(&self, extension: &str, cookie: &super::cookies_api::Rec) -> bool {
         self.runtime

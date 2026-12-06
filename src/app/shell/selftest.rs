@@ -4110,7 +4110,7 @@ const HOST_MANIFEST: &str = r#"{
   "manifest_version": 3,
   "name": "Velocity self-test runtime",
   "version": "1.0",
-  "permissions": ["storage", "tabs", "webRequest", "contextMenus", "notifications", "cookies", "history", "bookmarks", "webNavigation", "offscreen", "topSites"],
+  "permissions": ["storage", "tabs", "webRequest", "contextMenus", "notifications", "cookies", "history", "bookmarks", "webNavigation", "offscreen", "topSites", "sessions"],
   "host_permissions": ["<all_urls>"],
   "content_scripts": [{ "matches": ["<all_urls>"], "js": ["content.js"] }],
   "background": { "service_worker": "background.js" },
@@ -4149,8 +4149,8 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
     return;
   }
   if (message && message.data) {
-    Promise.all([chrome.history.search({ text: "", maxResults: 3 }), chrome.bookmarks.getTree(), chrome.topSites.get()])
-      .then(([pages, tree, top]) => respond({ pages: Array.isArray(pages) ? pages.length : -1, top: Array.isArray(top), root: tree[0].id, roots: tree[0].children.length }))
+    Promise.all([chrome.history.search({ text: "", maxResults: 3 }), chrome.bookmarks.getTree(), chrome.topSites.get(), chrome.sessions.getRecentlyClosed({ maxResults: 5 })])
+      .then(([pages, tree, top, closed]) => respond({ pages: Array.isArray(pages) ? pages.length : -1, top: Array.isArray(top) && Array.isArray(closed), root: tree[0].id, roots: tree[0].children.length }))
       .catch((error) => respond({ error: String((error && error.message) || error) }));
     return true;
   }
