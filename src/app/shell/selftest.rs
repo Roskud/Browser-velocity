@@ -513,6 +513,23 @@ fn serve(
         }
         return;
     }
+    if path == "/cached-page" {
+        // A page any cache may keep for an hour: only a load that skips the
+        // cache asks for it again. Each document names itself with a random
+        // number, so that a load from the cache is told from the one before.
+        let mut stream = stream;
+        let body = format!(
+            "<!doctype html><html><head><meta charset=\"utf-8\"><title>Velocity Cached</title></head><body><p>cached</p><script>document.title = 'Velocity Cached {load} ' + Math.random();</script></body></html>"
+        );
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: max-age=3600\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(head.as_bytes());
+        let _ = stream.write_all(body.as_bytes());
+        let _ = stream.flush();
+        return;
+    }
     if path == "/redirect-internal" {
         // A server that answers with a redirect to one of the browser's own
         // pages, with a query string of its choosing.
@@ -845,6 +862,10 @@ pub struct SelfTest {
     upload_file: Option<PathBuf>,
     upload_tab: Option<TabId>,
     color_tab: Option<TabId>,
+    /// The hard reload step's tab, its stage, and the title it last saw.
+    cached_tab: Option<TabId>,
+    cached_stage: u8,
+    cached_title: String,
     /// When the color step clicked the color input, and how often.
     color_clicked: Option<Instant>,
     color_clicks: u32,
@@ -1348,6 +1369,11 @@ impl SelfTest {
                     run: step_color,
                 },
                 Step {
+                    name: "hard_reload_skips_the_cache",
+                    timeout: second(30),
+                    run: step_hard_reload,
+                },
+                Step {
                     name: "popup_document",
                     timeout: second(20),
                     run: step_overlay,
@@ -1637,6 +1663,9 @@ impl SelfTest {
             upload_file: None,
             upload_tab: None,
             color_tab: None,
+            cached_tab: None,
+            cached_stage: 0,
+            cached_title: String::new(),
             color_clicked: None,
             color_clicks: 0,
             theme_phase: 0,
@@ -3033,6 +3062,110 @@ fn step_upload(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
 /// A page's color input: a click opens the system's color dialog (answered
 /// here by a stand-in for the user) at the input's color, and the page gets
 /// the color chosen.
+/// Ctrl+F5: a page the cache keeps comes from the cache when it is loaded
+/// again, and from the server when it is reloaded past the cache.
+fn step_hard_reload(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    let url = test.server.url("/cached-page");
+    let core = &mut app.core;
+    let Some(win) =
+        main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
+    else {
+        return Poll::Fail("no window".into());
+    };
+    if first {
+        test.cached_stage = 0;
+        test.cached_title.clear();
+        test.cached_tab = Some(win.open_tab(
+            core,
+            &url,
+            crate::tabs::InsertAt::End,
+            true,
+            None,
+            crate::tabs::DEFAULT_CONTEXT,
+        ));
+        return Poll::Pending;
+    }
+    let Some(tab_id) = test.cached_tab else {
+        return Poll::Fail("the step was not started".into());
+    };
+    let (loading, title) = win
+        .strip
+        .get(tab_id)
+        .map(|tab| (tab.loading, tab.title.clone()))
+        .unwrap_or_default();
+    // "Velocity Cached <server's count> <random>", of a document not seen yet.
+    let served = title
+        .strip_prefix("Velocity Cached ")
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|count| count.parse::<usize>().ok());
+    let fresh = !loading && served.is_some() && title != test.cached_title;
+    test.progress = Some(format!(
+        "stage {}; loading: {loading}; title: {title:?}",
+        test.cached_stage
+    ));
+    // Its tab goes when the step ends: the steps after it find the window
+    // as it was.
+    fn finish(win: &mut BrowserWindow, core: &mut super::Core, tab: TabId, poll: Poll) -> Poll {
+        win.close_tab(core, tab);
+        poll
+    }
+    if test.step_started.elapsed() > STEP_TAB_PATIENCE {
+        let seen = test.progress.clone().unwrap_or_default();
+        return {
+            test.cached_tab = None;
+            finish(
+                win,
+                core,
+                tab_id,
+                Poll::Fail(format!(
+                    "no answer in {} s; {seen}",
+                    STEP_TAB_PATIENCE.as_secs()
+                )),
+            )
+        };
+    }
+    if !fresh {
+        return Poll::Pending;
+    }
+    let served = served.unwrap_or_default();
+    test.cached_title = title;
+    let ends = !matches!((test.cached_stage, served), (0, 1) | (1, 1));
+    if ends {
+        test.cached_tab = None;
+    }
+    match (test.cached_stage, served) {
+        (0, 1) => {
+            // Loaded again, as by typing its address: from the cache.
+            test.cached_stage = 1;
+            win.navigate_display(core, tab_id, &url, false, false);
+            Poll::Pending
+        }
+        (1, 1) => {
+            test.cached_stage = 2;
+            win.reload_tab(core, tab_id, true);
+            Poll::Pending
+        }
+        (2, 2) => finish(
+            win,
+            core,
+            tab_id,
+            Poll::Pass("loaded again from the cache (the server asked once), then reloaded past it (asked a second time)".into()),
+        ),
+        (1, _) => finish(
+            win,
+            core,
+            tab_id,
+            Poll::Fail(format!("loading the page again asked the server again ({served} times): the cache was not used")),
+        ),
+        (stage, _) => finish(
+            win,
+            core,
+            tab_id,
+            Poll::Fail(format!("stage {stage}: the server was asked {served} times")),
+        ),
+    }
+}
+
 fn step_color(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     use crate::app::shell::platform::{answer_color_dialogs_with, color_dialogs_asked};
     if webview2() || development_shell() {

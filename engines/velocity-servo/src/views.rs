@@ -1619,8 +1619,18 @@ impl ContentBackend for ServoContent {
             .is_some_and(|downloads| downloads.has_active(webview.id()))
     }
 
-    fn reload(&self, _bypass_cache: bool) {
+    fn reload(&self, bypass_cache: bool) {
         self.0.leave_document();
+        if bypass_cache {
+            // Servo reloads through its cache and has no reload past it:
+            // what its HTTP cache keeps goes first, so that the page and
+            // what it loads come from their servers.
+            if let Some(engine) = self.0.engine.upgrade() {
+                if let Some(servo) = engine.servo.borrow().as_ref() {
+                    servo.network_manager().clear_cache();
+                }
+            }
+        }
         if let Some(webview) = self.0.webview() {
             webview.reload();
         }
