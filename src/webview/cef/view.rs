@@ -46,6 +46,8 @@ impl Pixels {
 pub enum ViewEvent {
     /// CEF made the browser.
     Created,
+    /// The page could not be made (its context could not be set up).
+    CreateFailed(String),
     /// A frame's `window.ipc.postMessage`. `source_url` is the frame's
     /// address as the browser process knows it, not what the page says.
     Ipc {
@@ -1118,36 +1120,51 @@ impl ContentView {
         url: &str,
         context: &super::context::Context,
         owner: Owner,
-    ) -> Option<ContentView> {
+    ) -> ContentView {
         let shared = Rc::new(Shared {
             owner,
             evals: RefCell::default(),
             next_eval: Cell::new(1),
             waiting: RefCell::default(),
+            next_waiting: Cell::new(1),
             devtools: RefCell::default(),
             next_devtools: Cell::new(1),
             devtools_observer: RefCell::new(None),
-            next_waiting: Cell::new(1),
             browser: RefCell::new(None),
             pending: RefCell::new(Pending::default()),
         });
-        // The life-span handler is kept: CEF asks for it once and holds it.
-        let mut client = ViewClient::new(shared.clone(), LifeSpan::new(shared.clone()));
-        let window_info = WindowInfo {
-            runtime_style: RuntimeStyle::ALLOY,
-            ..WindowInfo::default()
-        }
-        .set_as_child(sys::HWND(parent as *mut _), &cef_rect(bounds));
-        let settings = BrowserSettings::default();
-        let made = browser_host_create_browser(
-            Some(&window_info),
-            Some(&mut client),
-            Some(&CefString::from(url)),
-            Some(&settings),
-            None,
-            Some(&mut context.inner.clone()),
-        );
-        (made == 1).then_some(ContentView { shared })
+        // Made once the context is set up - its proxy above all - and never
+        // if it could not be: then nothing of the page goes out at all.
+        let made = shared.clone();
+        let mut request_context = context.inner.clone();
+        let url = url.to_string();
+        context.when_ready(move |ready| {
+            if let Err(err) = ready {
+                made.send(ViewEvent::CreateFailed(err));
+                return;
+            }
+            let mut client = ViewClient::new(made.clone(), LifeSpan::new(made.clone()));
+            let window_info = WindowInfo {
+                runtime_style: RuntimeStyle::ALLOY,
+                ..WindowInfo::default()
+            }
+            .set_as_child(sys::HWND(parent as *mut _), &cef_rect(bounds));
+            let settings = BrowserSettings::default();
+            let created = browser_host_create_browser(
+                Some(&window_info),
+                Some(&mut client),
+                Some(&CefString::from(url.as_str())),
+                Some(&settings),
+                None,
+                Some(&mut request_context),
+            );
+            if created != 1 {
+                made.send(ViewEvent::CreateFailed(
+                    "CEF did not make the browser".into(),
+                ));
+            }
+        });
+        ContentView { shared }
     }
 
     fn ask(&self, change: impl FnOnce(&mut Pending)) {

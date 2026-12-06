@@ -230,22 +230,13 @@ pub fn run(report: &Path) -> i32 {
             return 1;
         }
     };
-    let Some(view) = ContentView::create(
+    let view = ContentView::create(
         window.hwnd(),
         Pixels::from_layout(layout, scale),
         &url,
         &context,
         owner,
-    ) else {
-        write_report(
-            report,
-            &found.borrow(),
-            Some("CEF did not make the browser"),
-            started,
-        );
-        runtime.shutdown();
-        return 1;
-    };
+    );
 
     // A private context, kept in memory, whose every request goes through
     // the server as through the gateway.
@@ -257,7 +248,7 @@ pub fn run(report: &Path) -> i32 {
         languages: "en-US,en".into(),
     })
     .ok()
-    .and_then(|private| {
+    .map(|private| {
         let events = private_events.clone();
         let view = ContentView::create(
             window.hwnd(),
@@ -279,7 +270,7 @@ pub fn run(report: &Path) -> i32 {
                 net: Default::default(),
             },
         );
-        view.map(|view| (private, view))
+        (private, view)
     });
     let mut private_view = private_view;
     let mut private_closed = private_view.is_none();
@@ -312,6 +303,10 @@ pub fn run(report: &Path) -> i32 {
             found.events.push(format!("{event:?}"));
             match event {
                 ViewEvent::Created => found.created_ms = Some(ms()),
+                ViewEvent::CreateFailed(err) => {
+                    found.load_error = Some(format!("not made: {err}"));
+                    step = Step::Done;
+                }
                 ViewEvent::Dialog { id, message, .. } if message == "velocity: ok?" => {
                     found.dialogs += 1;
                     dialog_to_answer = Some(id);
@@ -408,6 +403,10 @@ pub fn run(report: &Path) -> i32 {
                     if let Some((_, view)) = &private_view {
                         view.close();
                     }
+                }
+                ViewEvent::CreateFailed(err) => {
+                    found.borrow_mut().private_error = Some(format!("not made: {err}"));
+                    private_closed = true;
                 }
                 ViewEvent::LoadFailed { code, text, .. } => {
                     found.borrow_mut().private_error = Some(format!("{code} {text}"));
