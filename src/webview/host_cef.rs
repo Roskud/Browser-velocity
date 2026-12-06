@@ -548,6 +548,8 @@ struct TabState {
     /// told about.
     denied_seen: std::cell::Cell<u64>,
     loading: std::cell::Cell<bool>,
+    /// The last address CEF announced for the main frame.
+    announced: RefCell<String>,
 }
 
 /// A tab's page, on CEF.
@@ -796,6 +798,7 @@ fn tab_event(
             sink.send(ViewEvent::UrlChanged { url });
         }
         Cef::Address(url) => {
+            *state.announced.borrow_mut() = url.clone();
             if !state.loading.get() && *shared.current_url.borrow() != url {
                 *shared.current_url.borrow_mut() = url.clone();
                 sink.send(ViewEvent::UrlChanged { url });
@@ -838,6 +841,16 @@ fn tab_event(
                 .borrow()
                 .as_ref()
                 .is_some_and(cef_view::ContentView::main_empty_error);
+            // The engine shows a blank page of its own for it, at an address
+            // of its own: the site's is the one that was asked for.
+            let url = if empty_error {
+                let asked = state.announced.borrow().clone();
+                *shared.current_url.borrow_mut() = asked.clone();
+                sink.send(ViewEvent::UrlChanged { url: asked.clone() });
+                asked
+            } else {
+                url
+            };
             sink.send(ViewEvent::NavResult {
                 url,
                 success: !empty_error,
@@ -866,6 +879,15 @@ fn tab_event(
                 crate::navigation::errors::web_error_status::OPERATION_CANCELED
             } else {
                 crate::navigation::errors::web_error_status_of_net_error(code)
+            };
+            // As WebView2 tells it: the address the tab shows, which a
+            // cancelled navigation leaves as it was.
+            let url = if error_status
+                == crate::navigation::errors::web_error_status::OPERATION_CANCELED
+            {
+                shared.current_url.borrow().clone()
+            } else {
+                url
             };
             sink.send(ViewEvent::NavResult {
                 url,
