@@ -4122,6 +4122,9 @@ let lastHistory = null;
 let lastDom = null;
 chrome.webNavigation.onHistoryStateUpdated.addListener((details) => { lastHistory = details.url; });
 chrome.webNavigation.onDOMContentLoaded.addListener((details) => { lastDom = details.url; });
+const cookieEvents = [];
+chrome.cookies.onChanged.addListener((info) => { if (info.cookie.name === "vt") cookieEvents.push(info.removed ? "removed" : "added"); });
+const until = (test, ms) => new Promise((done) => { const started = Date.now(); const poll = () => (test() || Date.now() - started > ms ? done() : setTimeout(poll, 100)); poll(); });
 let lastMenuClick = null;
 chrome.contextMenus.onClicked.addListener((info, tab) => { lastMenuClick = { id: info.menuItemId, page: info.pageUrl, tab: tab && tab.id }; });
 chrome.webRequest.onBeforeRequest.addListener((details) => { seen.push(details); }, { urls: ["<all_urls>"] });
@@ -4158,10 +4161,11 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
     const url = sender.tab.url;
     chrome.cookies.set({ url, name: "vt", value: "1", path: "/" })
       .then(() => chrome.cookies.get({ url, name: "vt" }))
-      .then((got) => chrome.cookies.getAll({ url }).then((all) =>
+      .then((got) => until(() => cookieEvents.includes("added"), 4000).then(() => chrome.cookies.getAll({ url }).then((all) =>
         chrome.cookies.remove({ url, name: "vt" }).then((removed) =>
           chrome.cookies.get({ url, name: "vt" }).then((after) =>
-            respond({ value: got && got.value, listed: all.some((c) => c.name === "vt"), removed: !!removed, after })))))
+            until(() => cookieEvents.includes("removed"), 4000).then(() =>
+              respond({ value: got && got.value, listed: all.some((c) => c.name === "vt"), removed: !!removed, after, events: cookieEvents.join() })))))))
       .catch((error) => respond({ error: String((error && error.message) || error) }));
     return true;
   }
@@ -4493,9 +4497,16 @@ fn step_extension_host(test: &mut SelfTest, app: &mut App, first: bool) -> Poll 
                     {
                         return Poll::Fail(format!("chrome.cookies answered {cookies}"));
                     }
-                    check
-                        .notes
-                        .push("a cookie was set, read, listed and removed".into());
+                    if cookies["events"] != "added,removed" {
+                        return Poll::Fail(format!(
+                            "cookies.onChanged told {} instead of added,removed",
+                            cookies["events"]
+                        ));
+                    }
+                    check.notes.push(
+                        "a cookie was set, read, listed and removed, and onChanged told of both"
+                            .into(),
+                    );
                     let notified: Value = seen["notify"]
                         .as_str()
                         .and_then(|text| serde_json::from_str(text).ok())

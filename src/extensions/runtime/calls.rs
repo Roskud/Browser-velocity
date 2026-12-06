@@ -45,6 +45,8 @@ pub struct Extension {
     pub menus: super::context_menus::Menus,
     /// It has an offscreen document (one at most, as in Chrome).
     offscreen: bool,
+    /// Its pages listen to `cookies.onChanged`.
+    cookie_listener: bool,
     /// Its notifications shown and not cleared, by id (`chrome.notifications`).
     notifications: BTreeMap<String, (String, String)>,
     /// `storage.session.setAccessLevel`: its content scripts may use its
@@ -116,6 +118,7 @@ impl Extension {
             menus: Default::default(),
             notifications: BTreeMap::new(),
             offscreen: false,
+            cookie_listener: false,
             session_for_content_scripts: false,
         }
     }
@@ -778,6 +781,41 @@ impl Runtime {
             for part in self.router.running_of(&ext.id) {
                 if !matches!(part.place, Place::ContentScript { .. }) {
                     effects.to(&part, message.clone());
+                }
+            }
+        }
+        effects
+    }
+
+    /// Does an extension listen to `cookies.onChanged`?
+    pub fn wants_cookie_changes(&self) -> bool {
+        self.extensions
+            .values()
+            .any(|ext| ext.cookie_listener && ext.access.has("cookies"))
+    }
+
+    /// Cookies changed (`removed`: gone; `cause` as `cookies.OnChangedCause`
+    /// words it): each extension that listens and may see the cookie's site
+    /// hears of it.
+    pub fn cookies_changed(
+        &self,
+        changes: &[(super::cookies_api::Rec, bool, &'static str)],
+    ) -> Effects {
+        let mut effects = Effects::default();
+        for ext in self.extensions.values() {
+            if !ext.cookie_listener || !ext.access.has("cookies") {
+                continue;
+            }
+            for (cookie, removed, cause) in changes {
+                if !ext.access.may_access(&cookie.address(), None) {
+                    continue;
+                }
+                let message = json!({"type": "event", "name": "cookies.onChanged",
+                    "args": [{"removed": removed, "cookie": cookie.to_json(), "cause": cause}]});
+                for part in self.router.running_of(&ext.id) {
+                    if !matches!(part.place, Place::ContentScript { .. }) {
+                        effects.to(&part, message.clone());
+                    }
                 }
             }
         }
@@ -1481,6 +1519,19 @@ impl Runtime {
                     "clearAll" => ok(json!(alarms.clear_all())),
                     _ => fail(format!("{method} is not supported in Velocity yet")),
                 }
+            }
+            // Told by `api.js` when a page begins to listen to
+            // `cookies.onChanged` and when none is left to.
+            "cookies.listen" | "cookies.unlisten" => {
+                let ext = self
+                    .extensions
+                    .get_mut(extension)
+                    .expect("checked in from_part");
+                if !ext.access.has("cookies") {
+                    return fail("The \"cookies\" permission is required.");
+                }
+                ext.cookie_listener = method == "cookies.listen";
+                Outcome::Now(Ok(None))
             }
             "cookies.getAllCookieStores" => {
                 if !self.extensions[extension].access.has("cookies") {

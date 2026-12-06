@@ -142,6 +142,7 @@
     "alarms.onAlarm": event(),
     "commands.onCommand": event(),
     "contextMenus.onClicked": event(),
+    "cookies.onChanged": event(),
     "notifications.onClosed": event(),
     "notifications.onClicked": event(),
     "notifications.onButtonClicked": event(),
@@ -705,6 +706,22 @@
     set: api("cookies.set"),
     remove: api("cookies.remove"),
     getAllCookieStores: api("cookies.getAllCookieStores"),
+    // The browser looks at its cookies once a second while a page listens
+    // (the engine says nothing of changes): a change is told within about a
+    // second, with the cause "explicit" (the engine does not say why).
+    onChanged: {
+      addListener(listener) {
+        const had = events["cookies.onChanged"].hasListeners();
+        events["cookies.onChanged"].addListener(listener);
+        if (!had) call("cookies.listen", []).catch(() => {});
+      },
+      removeListener(listener) {
+        events["cookies.onChanged"].removeListener(listener);
+        if (!events["cookies.onChanged"].hasListeners()) call("cookies.unlisten", []).catch(() => {});
+      },
+      hasListener: (listener) => events["cookies.onChanged"].hasListener(listener),
+      hasListeners: () => events["cookies.onChanged"].hasListeners(),
+    },
   };
 
   // The tabs closed lately, and bringing one back.

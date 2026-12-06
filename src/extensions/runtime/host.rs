@@ -716,6 +716,18 @@ impl Host {
         }
     }
 
+    /// Does an extension listen to `cookies.onChanged`?
+    pub fn wants_cookie_changes(&self) -> bool {
+        self.runtime.wants_cookie_changes()
+    }
+
+    /// Cookies changed since the last look (see
+    /// [`Runtime::cookies_changed`]).
+    pub fn cookies_changed(&mut self, changes: &[(super::cookies_api::Rec, bool, &'static str)]) {
+        let effects = self.runtime.cookies_changed(changes);
+        self.send(effects);
+    }
+
     /// May `extension` see the address and title of a page at `url`?
     pub fn url_visible(&self, extension: &str, url: &str) -> bool {
         self.runtime

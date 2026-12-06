@@ -39,6 +39,9 @@ pub struct ExtensionHost {
     icons_sent: HashMap<WindowId, (Option<u64>, String)>,
     /// The pictures may have changed in every tab.
     icons_stale: bool,
+    /// The cookies as the last look found them (none before the first), for
+    /// `cookies.onChanged`.
+    cookies_seen: std::rc::Rc<RefCell<Option<Vec<cookies_api::Rec>>>>,
 }
 
 impl ExtensionHost {
@@ -76,6 +79,11 @@ impl App {
         if self.extension_host.next_tick.is_none_or(|at| now >= at) {
             self.extension_host.next_tick = Some(now + TICK_EVERY);
             shared::with(|host| host.tick(now_ms()));
+            self.look_for_cookie_changes();
+        } else if self.extension_host.cookies_seen.borrow().is_none() {
+            // The first look is at once: what happens before it would be
+            // missed, and a page that listens has just begun to.
+            self.look_for_cookie_changes();
         }
         for out in shared::take_for_browser() {
             self.do_for_extensions(out);
@@ -565,7 +573,79 @@ fn cookie_rec(cookie: &crate::webview::host::StoredCookie) -> cookies_api::Rec {
     }
 }
 
+/// What changed between two looks at the cookies: (cookie, removed, cause).
+fn cookie_changes(
+    before: &[cookies_api::Rec],
+    after: &[cookies_api::Rec],
+    now: f64,
+) -> Vec<(cookies_api::Rec, bool, &'static str)> {
+    let same = |a: &cookies_api::Rec, b: &cookies_api::Rec| {
+        a.name == b.name && a.domain == b.domain && a.path == b.path
+    };
+    let mut changes = Vec::new();
+    for old in before {
+        match after.iter().find(|new| same(old, new)) {
+            None => {
+                let expired = old.expires.is_some_and(|at| at <= now);
+                changes.push((
+                    old.clone(),
+                    true,
+                    if expired { "expired" } else { "explicit" },
+                ));
+            }
+            Some(new) if new != old => {
+                changes.push((old.clone(), true, "overwrite"));
+                changes.push((new.clone(), false, "explicit"));
+            }
+            Some(_) => {}
+        }
+    }
+    for new in after {
+        if !before.iter().any(|old| same(old, new)) {
+            changes.push((new.clone(), false, "explicit"));
+        }
+    }
+    changes
+}
+
 impl App {
+    /// `cookies.onChanged`: while an extension listens, the ordinary
+    /// profile's cookies are looked at once a tick and what differs from the
+    /// last look is told (the engine does not say when a cookie changes).
+    fn look_for_cookie_changes(&mut self) {
+        if !shared::with(|host| host.wants_cookie_changes()).unwrap_or(false) {
+            *self.extension_host.cookies_seen.borrow_mut() = None;
+            return;
+        }
+        let view = self
+            .windows
+            .values()
+            .filter(|win| !win.private)
+            .find_map(|win| {
+                win.strip
+                    .active_id()
+                    .and_then(|id| win.view(id))
+                    .or_else(|| win.strip.tabs().iter().find_map(|tab| win.view(tab.id)))
+            });
+        let Some(view) = view else {
+            return;
+        };
+        let seen = self.extension_host.cookies_seen.clone();
+        view.read_cookies("", move |read| {
+            let Ok(list) = read else {
+                return;
+            };
+            let after: Vec<_> = list.iter().map(cookie_rec).collect();
+            let before = seen.borrow_mut().replace(after.clone());
+            if let Some(before) = before {
+                let changes = cookie_changes(&before, &after, now_ms() / 1000.0);
+                if !changes.is_empty() {
+                    shared::with(|host| host.cookies_changed(&changes));
+                }
+            }
+        });
+    }
+
     /// `chrome.cookies`: reads or changes the ordinary profile's cookies
     /// through a tab's view of it, and answers the call.
     fn extension_cookies(&mut self, pending: &Pending, call: &cookies_api::Call) {
@@ -738,5 +818,59 @@ pub fn permission_answer(number: u64, allowed: bool) {
     };
     if let Some(out) = shared::with(|host| host.permission_decision(&pending, allowed)) {
         shared::for_browser(out);
+    }
+}
+
+#[cfg(test)]
+mod cookie_change_tests {
+    use super::*;
+
+    fn rec(name: &str, value: &str, expires: Option<f64>) -> cookies_api::Rec {
+        cookies_api::Rec {
+            name: name.into(),
+            value: value.into(),
+            domain: ".a.example".into(),
+            path: "/".into(),
+            secure: true,
+            http_only: false,
+            same_site: "lax",
+            expires,
+        }
+    }
+
+    #[test]
+    fn a_look_tells_what_was_added_changed_and_removed() {
+        let before = [
+            rec("a", "1", None),
+            rec("b", "1", Some(10.0)),
+            rec("c", "1", None),
+        ];
+        let after = [
+            rec("a", "2", None),
+            rec("c", "1", None),
+            rec("d", "1", None),
+        ];
+        let changes = cookie_changes(&before, &after, 100.0);
+        let words: Vec<_> = changes
+            .iter()
+            .map(|(cookie, removed, cause)| {
+                (
+                    cookie.name.as_str(),
+                    cookie.value.as_str(),
+                    *removed,
+                    *cause,
+                )
+            })
+            .collect();
+        assert_eq!(
+            words,
+            [
+                ("a", "1", true, "overwrite"),
+                ("a", "2", false, "explicit"),
+                ("b", "1", true, "expired"),
+                ("d", "1", false, "explicit"),
+            ]
+        );
+        assert!(cookie_changes(&after, &after, 0.0).is_empty());
     }
 }
