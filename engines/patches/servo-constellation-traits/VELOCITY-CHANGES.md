@@ -11,3 +11,6 @@
 2. `lib.rs`: `EmbedderToConstellationMessage::VelocitySetAudioVolume(WebViewId, f64)`
    — громкость медиаэлементов WebView, 1 — как играют страницы, до 3
    (`WebView::set_audio_volume`).
+3. `lib.rs`: `EmbedderToConstellationMessage::VelocityStopLoading(WebViewId)`
+   — кнопка «Остановить»: навигации верхнего документа WebView, ещё не
+   пришедшие, прерываются (`WebView::velocity_stop_loading`).
