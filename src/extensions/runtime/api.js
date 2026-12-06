@@ -818,6 +818,15 @@
     removeTree: api("bookmarks.removeTree"),
   };
 
+  // Sign-in through a page the user is shown: it ends when the page goes to
+  // the extension's redirect address (`https://<id>.chromiumapp.org/`), which
+  // is never fetched. Only `interactive: true`: with nobody to ask there is
+  // nothing to try. No Google account functions (`getAuthToken`...).
+  const identity = {
+    getRedirectURL: (path) => `https://${runtime.id}.chromiumapp.org/${String(path || "").replace(/^\/+/, "")}`,
+    launchWebAuthFlow: api("identity.launchWebAuthFlow"),
+  };
+
   // The browser's list of downloads (ordinary windows'): searched, erased from
   // the list, and the running ones paused, resumed, cancelled. `download`
   // answers that it is not supported (the engine cannot be made to save what
@@ -877,6 +886,9 @@
     },
     get topSites() {
       return has.has("topSites") ? topSites : undefined;
+    },
+    get identity() {
+      return has.has("identity") ? identity : undefined;
     },
     get downloads() {
       return has.has("downloads") ? downloads : undefined;

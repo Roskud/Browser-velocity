@@ -207,6 +207,11 @@ pub enum Request {
     CreateTab(Create),
     UpdateTab(u64, Update),
     RemoveTabs(Vec<u64>),
+    /// `identity.launchWebAuthFlow`: the host opens the address in a tab and
+    /// answers when it goes to the extension's redirect address.
+    WebAuth {
+        url: String,
+    },
     ReloadTab {
         tab: u64,
         bypass_cache: bool,
@@ -1579,6 +1584,31 @@ impl Runtime {
                 }
                 ext.cookie_listener = method == "cookies.listen";
                 Outcome::Now(Ok(None))
+            }
+            "identity.launchWebAuthFlow" => {
+                if !self.extensions[extension].access.has("identity") {
+                    return fail("The \"identity\" permission is required.");
+                }
+                let details = arg(0);
+                let Some(url) = details.get("url").and_then(Value::as_str).filter(|url| {
+                    url::Url::parse(url)
+                        .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.has_host())
+                }) else {
+                    return fail("Invalid url.");
+                };
+                // Only a person at the page can sign in: with nobody to ask
+                // there is nothing to try (the page is not opened unseen).
+                if details.get("interactive").and_then(Value::as_bool) != Some(true) {
+                    return fail("User interaction required.");
+                }
+                self.request(
+                    caller,
+                    id,
+                    Request::WebAuth {
+                        url: url.to_string(),
+                    },
+                    effects,
+                )
             }
             "downloads.listen" | "downloads.unlisten" | "history.listen" | "history.unlisten"
             | "bookmarks.listen" | "bookmarks.unlisten" => {

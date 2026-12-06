@@ -105,6 +105,8 @@ pub struct Host {
     background_since: BTreeMap<String, Instant>,
     /// The number of the last request `webRequest` listeners were told of.
     next_request: u64,
+    /// Sign-in pages open for `identity.launchWebAuthFlow`.
+    auth_flows: Vec<AuthFlow>,
     /// The requests extensions were told of lately, to give their responses
     /// the same number: (tab, address, number, type, method).
     recent_requests: std::collections::VecDeque<(u64, String, u64, &'static str, String)>,
@@ -145,6 +147,7 @@ impl Host {
             held_session: BTreeMap::new(),
             background_since: BTreeMap::new(),
             next_request: 0,
+            auth_flows: Vec::new(),
             recent_requests: std::collections::VecDeque::new(),
         }
     }
@@ -270,6 +273,20 @@ impl Host {
     /// private windows). A tab missing from the list closed.
     pub fn set_tabs(&mut self, tabs: Vec<TabInfo>) {
         let now: BTreeSet<u64> = tabs.iter().map(|tab| tab.id).collect();
+        // A sign-in page the user closed: the call fails, as in Chrome.
+        let gone: Vec<AuthFlow> = {
+            let (gone, kept) = std::mem::take(&mut self.auth_flows)
+                .into_iter()
+                .partition(|flow| flow.tab.is_some_and(|tab| !now.contains(&tab)));
+            self.auth_flows = kept;
+            gone
+        };
+        for flow in gone {
+            self.done_value(
+                &flow.pending,
+                Err("The user did not approve access.".into()),
+            );
+        }
         let closed: Vec<u64> = self
             .tabs
             .keys()
@@ -393,6 +410,26 @@ impl Host {
     /// (a redirect or an upgrade to https), or nothing (None). Asked for
     /// every request of a tab's pages, the tab's own page first.
     pub fn net_request(&mut self, request: &super::dnr::RequestInfo) -> Option<calls::NetAction> {
+        // A sign-in page going to the extension's redirect address: the flow
+        // is done with it, the page closed, and the address never fetched.
+        let address = request.url.as_str();
+        if let Some(at) = self.auth_flows.iter().position(|flow| {
+            address.starts_with(&flow.prefix) || address == flow.prefix.trim_end_matches('/')
+        }) {
+            let flow = self.auth_flows.remove(at);
+            self.done_value(&flow.pending, Ok(Value::String(address.to_string())));
+            if let Some(tab) = flow.tab {
+                super::shared::for_browser(ForBrowser {
+                    requests: vec![Pending {
+                        to: flow.pending.to.clone(),
+                        id: AUTH_INTERNAL,
+                        request: Request::RemoveTabs(vec![tab]),
+                    }],
+                    buttons_changed: Vec::new(),
+                });
+            }
+            return Some(calls::NetAction::Block);
+        }
         // The browser's own documents, and what its pages ask for, are not
         // the extensions' to block or send elsewhere.
         let reserved = |url: &str| crate::navigation::internal::targets_reserved_origin(url);
@@ -756,6 +793,26 @@ impl Host {
     /// give back. `Err`: why it could not be done. Call [`Host::set_tabs`]
     /// (and [`Host::set_windows`]) first, so the tab or window is known.
     pub fn done(&mut self, pending: &Pending, result: Result<Option<u64>, String>) {
+        // The tab a sign-in page was opened in: told to its flow, not to the
+        // part (nobody asked for it).
+        if pending.id == AUTH_INTERNAL {
+            let extension = &pending.to.extension;
+            if matches!(pending.request, Request::CreateTab(_)) {
+                let at = self
+                    .auth_flows
+                    .iter()
+                    .position(|flow| flow.tab.is_none() && flow.pending.to.extension == *extension);
+                match (at, result) {
+                    (Some(at), Ok(Some(tab))) => self.auth_flows[at].tab = Some(tab),
+                    (Some(at), Err(error)) => {
+                        let flow = self.auth_flows.remove(at);
+                        self.done_value(&flow.pending, Err(error));
+                    }
+                    _ => {}
+                }
+            }
+            return;
+        }
         let tabs: Vec<TabInfo> = self.tabs.values().cloned().collect();
         let value = match result {
             Err(error) => Err(error),
@@ -870,6 +927,33 @@ impl Host {
         for pending in reloads {
             self.reload(&pending.to.extension);
         }
+        // A sign-in page: opened as a tab; its flow waits for the address.
+        let (auth, mut requests): (Vec<_>, Vec<_>) = requests
+            .into_iter()
+            .partition(|pending| matches!(pending.request, Request::WebAuth { .. }));
+        for pending in auth {
+            let Request::WebAuth { url } = &pending.request else {
+                continue;
+            };
+            let extension = pending.to.extension.clone();
+            self.auth_flows.push(AuthFlow {
+                prefix: format!("https://{extension}.chromiumapp.org/"),
+                tab: None,
+                pending: pending.clone(),
+            });
+            requests.push(Pending {
+                to: pending.to.clone(),
+                id: AUTH_INTERNAL,
+                request: Request::CreateTab(super::tabs::Create {
+                    url: Some(url.clone()),
+                    active: true,
+                    pinned: false,
+                    window_id: None,
+                    index: None,
+                    opener: None,
+                }),
+            });
+        }
         let (offscreen, requests): (Vec<_>, Vec<_>) = requests
             .into_iter()
             .partition(|pending| matches!(pending.request, Request::Offscreen(_)));
@@ -902,6 +986,20 @@ impl Host {
             buttons_changed: Vec::new(),
         }
     }
+}
+
+/// The number of a request the host makes of the browser for itself: its
+/// answer is the host's, not a part's.
+const AUTH_INTERNAL: u64 = u64::MAX;
+
+/// A sign-in page open for `identity.launchWebAuthFlow`.
+struct AuthFlow {
+    /// The call, answered when the page goes to `prefix`.
+    pending: Pending,
+    /// The tab it was opened in, once known.
+    tab: Option<u64>,
+    /// The extension's redirect address.
+    prefix: String,
 }
 
 #[cfg(test)]
@@ -1701,6 +1799,94 @@ mod tests {
             "https://example.com/page",
         );
         assert!(taken(&log)[0].contains("webNavigation.onCompleted"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_sign_in_page_ends_at_the_extension_s_redirect_address() {
+        use super::super::dnr::{RequestInfo, ResourceType::MainFrame};
+        let dir = temp("auth");
+        let mut signing = manifest();
+        signing["permissions"] = json!(["identity"]);
+        let wanted = extension(&dir, signing);
+        let (mut host, log) = host(&dir);
+        host.sync(&[wanted], &|_| false);
+        host.set_tabs(vec![tab(7, "https://example.com/page")]);
+        host.part_started(background());
+        taken(&log);
+        let call = |host: &mut Host, id: u64, args: Value| {
+            host.message(
+                &background(),
+                "",
+                &json!({"type": "call", "id": id, "method": "identity.launchWebAuthFlow", "args": args}),
+            )
+        };
+        // Without the user at the page there is nothing to try.
+        let out = call(&mut host, 1, json!([{"url": "https://login.example/auth"}]));
+        assert!(out.requests.is_empty());
+        assert!(taken(&log)[0].contains("User interaction required"));
+        // A page that is not an address of the web is refused.
+        call(
+            &mut host,
+            2,
+            json!([{"url": "file:///etc/passwd", "interactive": true}]),
+        );
+        assert!(taken(&log)[0].contains("Invalid url"));
+        // The page is opened as a tab; its number is the flow's.
+        let out = call(
+            &mut host,
+            3,
+            json!([{"url": "https://login.example/auth", "interactive": true}]),
+        );
+        assert_eq!(out.requests.len(), 1, "{:?}", out.requests);
+        let opened = out.requests[0].clone();
+        assert!(matches!(&opened.request, Request::CreateTab(create)
+            if create.url.as_deref() == Some("https://login.example/auth") && create.active));
+        host.done(&opened, Ok(Some(9)));
+        assert!(taken(&log).is_empty(), "nobody asked the part for the tab");
+        // The page goes to the redirect address: the call is answered with
+        // it, the tab is closed, the address is never fetched.
+        let to = format!("https://{ID}.chromiumapp.org/cb?code=abc");
+        let target = url::Url::parse(&to).unwrap();
+        let action = host.net_request(&RequestInfo {
+            url: &target,
+            method: "GET",
+            resource_type: MainFrame,
+            initiator: None,
+            third_party: false,
+            tab: Some(9),
+            headers: &[],
+        });
+        assert_eq!(action, Some(calls::NetAction::Block));
+        let told = taken(&log);
+        assert!(
+            told[0].contains("code=abc") && told[0].contains("\"id\":3"),
+            "{told:?}"
+        );
+        let queued = super::super::shared::take_for_browser();
+        assert!(
+            matches!(&queued[..], [out] if matches!(&out.requests[..], [closing]
+                if closing.request == Request::RemoveTabs(vec![9]))),
+            "{queued:?}"
+        );
+        // A page the user closes: the call fails.
+        let out = call(
+            &mut host,
+            4,
+            json!([{"url": "https://login.example/auth", "interactive": true}]),
+        );
+        host.done(&out.requests[0].clone(), Ok(Some(11)));
+        host.set_tabs(vec![
+            tab(7, "https://example.com/page"),
+            tab(11, "https://login.example/auth"),
+        ]);
+        assert!(!taken(&log)
+            .iter()
+            .any(|told| told.contains("did not approve")));
+        host.set_tabs(vec![tab(7, "https://example.com/page")]);
+        assert!(taken(&log)
+            .iter()
+            .any(|told| told.contains("did not approve")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

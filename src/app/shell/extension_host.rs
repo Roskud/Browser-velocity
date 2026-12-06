@@ -357,7 +357,7 @@ impl App {
                 return None;
             }
             // The host and the engine's layer keep these; they never come here.
-            Request::Offscreen(_) | Request::ReloadExtension => {
+            Request::Offscreen(_) | Request::ReloadExtension | Request::WebAuth { .. } => {
                 Err("An offscreen document is not the browser's to make.".into())
             }
             Request::Sessions(call) => {

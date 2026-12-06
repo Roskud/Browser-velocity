@@ -443,6 +443,28 @@ const LISTED_PAGE: &str = "<!doctype html><html><head><title>Velocity Listed Pag
 /// A 1x1 transparent GIF.
 const PIXEL: &[u8] = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;";
 
+/// A query value with its `%XX` written out.
+fn percent_decoded(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] == b'%' && at + 2 < bytes.len() {
+            if let Some(byte) = std::str::from_utf8(&bytes[at + 1..at + 3])
+                .ok()
+                .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+            {
+                out.push(byte);
+                at += 3;
+                continue;
+            }
+        }
+        out.push(bytes[at]);
+        at += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn serve(
     stream: TcpStream,
     internal_url: &str,
@@ -652,6 +674,21 @@ fn serve(
             "Cache-Control: no-store\r\nX-Velocity-Server: yes\r\n",
             header_lines.join("\n").into_bytes(),
         ),
+        // A sign-in page that sends the user back where the query says.
+        "/auth-start" => {
+            let to = request_line
+                .split_whitespace()
+                .nth(1)
+                .and_then(|target| target.split_once("?to="))
+                .map(|(_, to)| percent_decoded(to))
+                .unwrap_or_default();
+            (
+                "302 Found",
+                "text/plain",
+                Box::leak(format!("Location: {to}\r\nCache-Control: no-store\r\n").into_boxed_str()),
+                Vec::new(),
+            )
+        }
         "/tone.wav" => ("200 OK", "audio/wav", "", tone_wav()),
         "/fullscreen-page" => (
             "200 OK",
@@ -4396,7 +4433,7 @@ const HOST_MANIFEST: &str = r#"{
   "manifest_version": 3,
   "name": "Velocity self-test runtime",
   "version": "1.0",
-  "permissions": ["storage", "tabs", "webRequest", "contextMenus", "notifications", "cookies", "history", "bookmarks", "webNavigation", "offscreen", "topSites", "sessions", "downloads", "declarativeNetRequest"],
+  "permissions": ["storage", "tabs", "webRequest", "contextMenus", "notifications", "cookies", "history", "bookmarks", "webNavigation", "offscreen", "topSites", "sessions", "downloads", "declarativeNetRequest", "identity"],
   "host_permissions": ["<all_urls>"],
   "content_scripts": [{ "matches": ["<all_urls>"], "js": ["content.js"] }],
   "background": { "service_worker": "background.js" },
@@ -4485,6 +4522,13 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
             until(() => cookieEvents.includes("removed"), 4000).then(() =>
               respond({ value: got && got.value, listed: all.some((c) => c.name === "vt"), removed: !!removed, after, events: cookieEvents.join() })))))))
       .catch((error) => respond({ error: String((error && error.message) || error) }));
+    return true;
+  }
+  if (message && message.auth) {
+    const origin = new URL(sender.tab.url).origin;
+    const back = chrome.identity.getRedirectURL("cb") + "?code=abc";
+    chrome.identity.launchWebAuthFlow({ url: origin + "/auth-start?to=" + encodeURIComponent(back), interactive: true })
+      .then((got) => respond({ got, redirect: chrome.identity.getRedirectURL() }), (error) => respond({ error: String((error && error.message) || error) }));
     return true;
   }
   if (message && message.notify) {
@@ -4583,6 +4627,10 @@ const HOST_CONTENT: &str = r#"if (location.pathname.startsWith("/host-page")) {
   );
   chrome.runtime.sendMessage({ cookies: 1 }).then(
     (answer) => set("cookies", JSON.stringify(answer)),
+    (error) => set("error", (error && error.message) || error)
+  );
+  chrome.runtime.sendMessage({ auth: 1 }).then(
+    (answer) => set("auth", JSON.stringify(answer)),
     (error) => set("error", (error && error.message) || error)
   );
   chrome.runtime.sendMessage({ notify: 1 }).then(
@@ -4764,6 +4812,7 @@ fn step_extension_host(test: &mut SelfTest, app: &mut App, first: bool) -> Poll 
                         && seen.get("menu").is_some()
                         && seen.get("notify").is_some()
                         && seen.get("headers").is_some()
+                        && seen.get("auth").is_some()
                         && seen.get("cookies").is_some()
                         && seen.get("data").is_some()
                         && seen.get("history").is_some()
@@ -4847,6 +4896,20 @@ fn step_extension_host(test: &mut SelfTest, app: &mut App, first: bool) -> Poll 
                     check
                         .notes
                         .push("a modifyHeaders rule set one request header and removed another, removed one response header and set another".into());
+                    let auth: Value = seen["auth"]
+                        .as_str()
+                        .and_then(|text| serde_json::from_str(text).ok())
+                        .unwrap_or_default();
+                    let wanted = format!("{}cb?code=abc", auth["redirect"].as_str().unwrap_or("?"));
+                    if auth["got"] != wanted.as_str() || !wanted.contains(".chromiumapp.org/") {
+                        return Poll::Fail(format!(
+                            "identity.launchWebAuthFlow answered {auth}, not {wanted}"
+                        ));
+                    }
+                    check.notes.push(
+                        "identity.launchWebAuthFlow opened a page that went to the redirect address, and said so"
+                            .into(),
+                    );
                     let cookies: Value = seen["cookies"]
                         .as_str()
                         .and_then(|text| serde_json::from_str(text).ok())
