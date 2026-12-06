@@ -366,17 +366,9 @@ pub fn run(report: &Path) -> i32 {
                 }
                 ViewEvent::Title(title) if title == EVAL_TITLE && step == Step::Script => {
                     found.script_ms = Some(ms());
-                    step = Step::Download;
-                    if let Some(view) = &view {
-                        let answer = devtools_result.clone();
-                        view.devtools_call(
-                            "Runtime.evaluate",
-                            r#"{"expression":"6 * 7","returnByValue":true}"#,
-                            move |result| *answer.borrow_mut() = Some(result),
-                        );
-                        // The page starts the download, as a link would.
-                        view.eval("location.href = '/file';");
-                    }
+                    // A search in this page's own text first.
+                    step = Step::Finding;
+                    find_at = Some(Instant::now());
                 }
                 ViewEvent::FindResult {
                     matches,
@@ -393,10 +385,17 @@ pub fn run(report: &Path) -> i32 {
                 }
                 ViewEvent::FindResult { matches, last, .. } if last && step == Step::Finding => {
                     found.find_matches = Some(matches);
-                    step = Step::Closing;
+                    step = Step::Download;
                     if let Some(view) = &view {
                         view.find_stop();
-                        view.close();
+                        let answer = devtools_result.clone();
+                        view.devtools_call(
+                            "Runtime.evaluate",
+                            r#"{"expression":"6 * 7","returnByValue":true}"#,
+                            move |result| *answer.borrow_mut() = Some(result),
+                        );
+                        // The page starts the download, as a link would.
+                        view.eval("location.href = '/file';");
                     }
                 }
                 ViewEvent::Loaded(status) => {
@@ -420,10 +419,10 @@ pub fn run(report: &Path) -> i32 {
                     if step == Step::Internal && title.contains("Velocity") && title != TITLE =>
                 {
                     found.internal_title = Some(title);
-                    // The page's script draws its text after the title: the
-                    // search waits a moment for it.
-                    step = Step::Finding;
-                    find_at = Some(Instant::now() + Duration::from_secs(1));
+                    step = Step::Closing;
+                    if let Some(view) = &view {
+                        view.close();
+                    }
                 }
                 ViewEvent::Closed => {
                     found.closed_ms = Some(ms());
@@ -465,7 +464,7 @@ pub fn run(report: &Path) -> i32 {
                 if find_tries >= 2 {
                     view.focus();
                 }
-                view.find("Velocity", false, find_tries >= 3);
+                view.find("CEF", false, find_tries >= 3);
                 let text = page_text.clone();
                 view.eval_with_result(
                     "document.body ? document.body.innerText.slice(0, 300) : 'no body'",
