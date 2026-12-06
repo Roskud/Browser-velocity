@@ -1433,11 +1433,13 @@ impl ContentView {
         self.synthetic_click(x, y, "left")
     }
 
+    /// Sent to the page's input through DevTools, not waited for: the
+    /// window thread does not stop for it.
     fn synthetic_click(&self, x: f64, y: f64, button: &str) -> bool {
-        ["mousePressed", "mouseReleased"].iter().all(|kind| {
+        for kind in ["mousePressed", "mouseReleased"] {
             // `buttons`: which are held - without it Chromium takes a right
             // press for no button at all, and opens no menu.
-            let held = match (*kind, button) {
+            let held = match (kind, button) {
                 ("mousePressed", "right") => 2,
                 ("mousePressed", _) => 1,
                 _ => 0,
@@ -1446,9 +1448,14 @@ impl ContentView {
                 "type": kind, "x": x, "y": y, "button": button, "buttons": held, "clickCount": 1,
             })
             .to_string();
-            self.devtools_blocking("Input.dispatchMouseEvent", &params)
-                .is_ok()
-        })
+            self.view
+                .devtools_call("Input.dispatchMouseEvent", &params, |result| {
+                    if let Err(err) = result {
+                        tracing::warn!(%err, "a synthetic click was not taken");
+                    }
+                });
+        }
+        self.view.is_created()
     }
 
     pub fn clear_origin_storage(&self, origin: &str) -> bool {

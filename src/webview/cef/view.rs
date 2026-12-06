@@ -846,6 +846,7 @@ wrap_context_menu_handler! {
             _model: Option<&mut MenuModel>,
             callback: Option<&mut RunContextMenuCallback>,
         ) -> ::std::os::raw::c_int {
+            tracing::debug!("CEF asks for a page's context menu");
             // CEF's menu is never shown: the browser draws its own.
             if let Some(callback) = callback {
                 callback.cancel();

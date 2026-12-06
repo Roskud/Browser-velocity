@@ -168,7 +168,7 @@ jobs:
           echo "== self-test steps =="
           grep -h "self-test step" "$data/logs/velocity.log" 2>/dev/null | sed 's/.*step="\([^"]*\)" status="\([^"]*\)"\( detail=\)\?/\2 \1 /' | cut -c1-300
           echo "== browser log: CEF's views and navigations =="
-          grep -h -E "webview::host:|navigation failed|NavResult" "$data/logs/velocity.log" 2>/dev/null | cut -c1-260 | tail -n 150
+          grep -h -E "webview::host:|webview::cef|navigation failed|NavResult|context menu" "$data/logs/velocity.log" 2>/dev/null | cut -c1-260 | tail -n 150
           echo "== browser log: errors =="
           grep -h -E " (ERROR|WARN) " "$data/logs/velocity.log" 2>/dev/null | tail -n 60
           echo "== CEF's log (tail) =="
