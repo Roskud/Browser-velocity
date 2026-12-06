@@ -274,6 +274,14 @@ impl UiView {
         }
     }
 
+    pub(crate) fn crash_renderer_for_selftest(&self) {
+        self.view.devtools_call("Page.crash", "{}", |result| {
+            if let Err(err) = result {
+                tracing::debug!(%err, "toolbar renderer crash request ended");
+            }
+        });
+    }
+
     pub fn eval(&self, script: &str) {
         self.view.eval(script);
     }

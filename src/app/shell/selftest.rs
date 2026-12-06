@@ -563,6 +563,8 @@ pub struct SelfTest {
     /// toolbar's view, the active tab, its address and title.
     /// Progress of the minimize step: 0 asked to minimize, 1 asked to restore.
     minimize_phase: u8,
+    #[cfg(all(windows, feature = "cef-engine"))]
+    toolbar_before_crash: Option<(String, TabId, String)>,
     engine_exit: Option<(crate::webview::events::ViewId, TabId, String, String)>,
     finished: bool,
     /// The stand-in upstream proxy of the proxy steps.
@@ -1163,6 +1165,12 @@ impl SelfTest {
                     timeout: second(20),
                     run: step_minimize,
                 },
+                #[cfg(all(windows, feature = "cef-engine"))]
+                Step {
+                    name: "toolbar_recovers_after_renderer_exit",
+                    timeout: second(30),
+                    run: step_toolbar_renderer_exit,
+                },
                 Step {
                     name: "engine_crash_is_recovered_from",
                     timeout: second(60),
@@ -1178,6 +1186,8 @@ impl SelfTest {
             download_dir,
             chrome_height_before: 0.0,
             minimize_phase: 0,
+            #[cfg(all(windows, feature = "cef-engine"))]
+            toolbar_before_crash: None,
             engine_exit: None,
             finished: false,
             proxy: None,
@@ -8565,6 +8575,36 @@ fn step_session(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             }
         }
         None => Poll::Pending,
+    }
+}
+
+#[cfg(all(windows, feature = "cef-engine"))]
+fn step_toolbar_renderer_exit(test: &mut SelfTest, app: &mut App, _first: bool) -> Poll {
+    use crate::browser::window::ViewRole;
+
+    let Some(win) = window(app) else {
+        return Poll::Fail("no browser window".into());
+    };
+    let Some(token) = win.token_of(ViewRole::Chrome) else {
+        return Poll::Pending;
+    };
+    let Some((tab, url, _, loading)) = active_tab(win) else {
+        return Poll::Fail("no active tab".into());
+    };
+    let Some((previous, original_tab, original_url)) = &test.toolbar_before_crash else {
+        test.toolbar_before_crash = Some((token.to_owned(), tab, url));
+        win.chrome_view().crash_renderer_for_selftest();
+        return Poll::Pending;
+    };
+    if previous != token
+        && *original_tab == tab
+        && original_url == &url
+        && !loading
+        && win.active_view().is_some()
+    {
+        Poll::Pass("new toolbar document connected with the original tab open".into())
+    } else {
+        Poll::Pending
     }
 }
 
