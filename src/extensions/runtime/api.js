@@ -745,6 +745,10 @@
   const history = {
     search: api("history.search"),
     getVisits: api("history.getVisits"),
+    addUrl: api("history.addUrl"),
+    deleteUrl: api("history.deleteUrl"),
+    deleteRange: api("history.deleteRange"),
+    deleteAll: api("history.deleteAll"),
   };
   const topSites = {
     get: api("topSites.get"),
@@ -754,6 +758,11 @@
     get: api("bookmarks.get"),
     getChildren: api("bookmarks.getChildren"),
     search: api("bookmarks.search"),
+    create: api("bookmarks.create"),
+    update: api("bookmarks.update"),
+    move: api("bookmarks.move"),
+    remove: api("bookmarks.remove"),
+    removeTree: api("bookmarks.removeTree"),
   };
 
   // Whether the user has used the computer lately; the system must say

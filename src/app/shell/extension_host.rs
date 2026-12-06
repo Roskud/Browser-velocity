@@ -317,13 +317,18 @@ impl App {
             }
             Request::Data(call) => {
                 let (call, pending) = (call.clone(), pending.clone());
+                let writes = call.changes_bookmarks();
                 self.core.db_then(
                     move |conn| Ok(crate::extensions::data_api::answer(conn, &call)),
-                    move |_, result| {
+                    move |app, result| {
                         let result = match result {
                             Ok(answer) => answer,
                             Err(error) => Err(error.to_string()),
                         };
+                        if writes && result.is_ok() {
+                            app.core
+                                .queue(crate::app::shell::state::AppAction::BookmarksChanged);
+                        }
                         shared::with(|host| host.done_value(&pending, result));
                     },
                 );
