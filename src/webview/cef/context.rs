@@ -3,27 +3,22 @@
 //!
 //! A profile has one on disk; a private window has one in memory only (no
 //! cache path: nothing of it is written, and it is gone with its last
-//! page). Each context is given the browser's proxy - the gateway, a PAC
-//! script, the system's or none - and its WebRTC policy; with a fixed proxy
-//! Chromium never falls back to a direct connection.
+//! page). The proxy and the WebRTC policy are the browser process's own
+//! switches (`RuntimeSettings::switches`, the same arguments WebView2 is
+//! given): CEF takes no preference of a context (`set_preference` was
+//! refused on Windows CI, on the UI thread, for every preference tried).
 
 use std::{cell::RefCell, path::PathBuf, rc::Rc};
 
 use cef::*;
 
-use crate::{
-    migration::{Cookie, SameSite},
-    webview::args::NetworkMode,
-};
+use crate::migration::{Cookie, SameSite};
 
 /// How a context is made.
 #[derive(Debug, Clone)]
 pub struct ContextSpec {
     /// The context's folder; `None` for a private context, kept in memory.
     pub data_dir: Option<PathBuf>,
-    pub network: NetworkMode,
-    /// Chromium's `webrtc.ip_handling_policy`, if one is set.
-    pub webrtc_policy: Option<&'static str>,
     /// `Accept-Language`, e.g. `ru-RU,ru,en`.
     pub languages: String,
 }
@@ -33,8 +28,6 @@ pub struct ContextSpec {
 pub enum ContextError {
     #[error("CEF made no request context")]
     NotMade,
-    #[error("preference {name}: {error}")]
-    Preference { name: &'static str, error: String },
 }
 
 /// What happens once the context is ready (or failed).
@@ -82,11 +75,8 @@ wrap_request_context_handler! {
 
 /// The browser's settings on a context CEF has readied.
 fn configure(context: &RequestContext, spec: &ContextSpec) -> Result<(), ContextError> {
+    let _ = spec;
     super::scheme::serve_on(context);
-    if let Some(policy) = spec.webrtc_policy {
-        set_string(context, "webrtc.ip_handling_policy", policy)?;
-    }
-    set_network(context, &spec.network)?;
     Ok(())
 }
 
@@ -95,19 +85,6 @@ pub struct Context {
     pub(super) inner: RequestContext,
     state: Rc<State>,
     pub private: bool,
-}
-
-/// The `proxy` preference for a network mode, as Chromium's proxy
-/// configuration dictionary: `(mode, server or PAC URL)`.
-pub fn proxy_preference(network: &NetworkMode) -> (&'static str, Option<String>) {
-    match network {
-        NetworkMode::Direct => ("direct", None),
-        NetworkMode::System => ("system", None),
-        NetworkMode::Gateway { port } => {
-            ("fixed_servers", Some(format!("http://127.0.0.1:{port}")))
-        }
-        NetworkMode::PacUrl(url) => ("pac_script", Some(url.clone())),
-    }
 }
 
 impl Context {
@@ -143,88 +120,6 @@ impl Context {
             Some(outcome) => ready(outcome),
             None => self.state.waiting.borrow_mut().push(Box::new(ready)),
         }
-    }
-
-    /// Changes how the context reaches the network; connections still open
-    /// are closed so that none goes on the old way.
-    pub fn set_network(&self, network: &NetworkMode) -> Result<(), ContextError> {
-        set_network(&self.inner, network)
-    }
-}
-
-fn set_network(context: &RequestContext, network: &NetworkMode) -> Result<(), ContextError> {
-    let (mode, target) = proxy_preference(network);
-    let dict = dictionary_value_create().ok_or(ContextError::NotMade)?;
-    dict.set_string(Some(&CefString::from("mode")), Some(&CefString::from(mode)));
-    match (network, target) {
-        (NetworkMode::PacUrl(_), Some(url)) => {
-            dict.set_string(
-                Some(&CefString::from("pac_url")),
-                Some(&CefString::from(url.as_str())),
-            );
-        }
-        (_, Some(server)) => {
-            dict.set_string(
-                Some(&CefString::from("server")),
-                Some(&CefString::from(server.as_str())),
-            );
-        }
-        _ => {}
-    }
-    let mut value = value_create().ok_or(ContextError::NotMade)?;
-    let mut dict = dict;
-    if value.set_dictionary(Some(&mut dict)) != 1 {
-        return Err(ContextError::Preference {
-            name: "proxy",
-            error: "the value took no dictionary".into(),
-        });
-    }
-    set(context, "proxy", &mut value).map_err(|err| match err {
-        ContextError::Preference { name, error } => ContextError::Preference {
-            name,
-            error: format!("{error}; value type {:?}", value.get_type()),
-        },
-        other => other,
-    })?;
-    context.close_all_connections(None);
-    Ok(())
-}
-
-fn set_string(
-    context: &RequestContext,
-    name: &'static str,
-    text: &str,
-) -> Result<(), ContextError> {
-    let mut value = value_create().ok_or(ContextError::NotMade)?;
-    value.set_string(Some(&CefString::from(text)));
-    set(context, name, &mut value)
-}
-
-fn set(
-    context: &RequestContext,
-    name: &'static str,
-    value: &mut Value,
-) -> Result<(), ContextError> {
-    let key = CefString::from(name);
-    let mut error = CefString::default();
-    if context.set_preference(Some(&key), Some(value), Some(&mut error)) == 1 {
-        Ok(())
-    } else {
-        Err(ContextError::Preference {
-            name,
-            error: format!(
-                "{} (can be set: {}, known: {}, on CEF's UI thread: {}, readable: {}, global context takes it: {})",
-                error,
-                context.can_set_preference(Some(&key)) == 1,
-                context.has_preference(Some(&key)) == 1,
-                currently_on(ThreadId::UI) == 1,
-                context.preference(Some(&key)).is_some(),
-                request_context_get_global_context().is_some_and(|global| {
-                    let mut copy = value.copy();
-                    global.set_preference(Some(&key), copy.as_mut(), None) == 1
-                }),
-            ),
-        })
     }
 }
 

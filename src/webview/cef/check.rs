@@ -160,6 +160,18 @@ pub fn run(report: &Path) -> i32 {
         &RuntimeSettings {
             data_dir: work.join("profile"),
             locale: "en-US".into(),
+            // As the browser starts the engine in front of its gateway: here
+            // the check's own server is the gateway.
+            switches: crate::webview::args::build_browser_args(
+                &crate::webview::args::BrowserArgsConfig {
+                    network: crate::webview::args::NetworkMode::Gateway { port },
+                    webrtc: crate::settings::WebRtcPolicy::DisableNonProxiedUdp,
+                    kill_switch: true,
+                    hardware_acceleration: true,
+                },
+            )
+            .map(|args| args.split(' ').map(str::to_string).collect())
+            .unwrap_or_default(),
         },
         wake,
     ) {
@@ -220,8 +232,6 @@ pub fn run(report: &Path) -> i32 {
     let url = format!("http://127.0.0.1:{port}/page");
     let context = match super::context::Context::new(&super::context::ContextSpec {
         data_dir: Some(work.join("profile").join("check")),
-        network: crate::webview::args::NetworkMode::Direct,
-        webrtc_policy: Some("disable_non_proxied_udp"),
         languages: "en-US,en".into(),
     }) {
         Ok(context) => context,
@@ -244,8 +254,6 @@ pub fn run(report: &Path) -> i32 {
     let private_events: Rc<RefCell<Vec<ViewEvent>>> = Rc::default();
     let private_view = super::context::Context::new(&super::context::ContextSpec {
         data_dir: None,
-        network: crate::webview::args::NetworkMode::Gateway { port },
-        webrtc_policy: Some("disable_non_proxied_udp"),
         languages: "en-US,en".into(),
     })
     .ok()

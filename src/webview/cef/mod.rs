@@ -56,6 +56,10 @@ pub struct RuntimeSettings {
     pub data_dir: PathBuf,
     /// The language of the engine's own pages and of `Accept-Language`.
     pub locale: String,
+    /// Chromium switches of the browser process, `--name` or
+    /// `--name=value`: the proxy and WebRTC policy of
+    /// [`crate::webview::args::build_browser_args`], as WebView2 gets them.
+    pub switches: Vec<String>,
 }
 
 /// Asks the window loop for a turn of CEF's work: now (`Duration::ZERO`) or
@@ -77,6 +81,7 @@ wrap_browser_process_handler! {
 wrap_app! {
     struct VelocityApp {
         wake: Wake,
+        switches: Arc<Vec<String>>,
     }
 
     impl App {
@@ -106,6 +111,18 @@ wrap_app! {
             };
             for switch in SWITCHES {
                 command_line.append_switch(Some(&CefString::from(*switch)));
+            }
+            for switch in self.switches.iter() {
+                let Some(switch) = switch.strip_prefix("--") else {
+                    continue;
+                };
+                match switch.split_once('=') {
+                    Some((name, value)) => command_line.append_switch_with_value(
+                        Some(&CefString::from(name)),
+                        Some(&CefString::from(value)),
+                    ),
+                    None => command_line.append_switch(Some(&CefString::from(switch))),
+                }
             }
         }
     }
@@ -155,7 +172,7 @@ impl Runtime {
         if args.as_cmd_line().is_none() {
             return Err(StartError::CommandLine);
         }
-        let mut app = VelocityApp::new(wake);
+        let mut app = VelocityApp::new(wake, Arc::new(settings.switches.clone()));
         let cef_settings = Settings {
             // The browser and every sub-process are the same executable; the
             // sandbox needs the bootstrap of CEF's, decided in stage 3.
