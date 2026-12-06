@@ -327,6 +327,20 @@ impl NetPolicy {
     /// Whether a request is stopped. A page the user opens is checked as
     /// such (the filter blocks it only when it is on the list itself).
     pub fn blocks(&self, url: &str, page_url: &str, main_frame: bool) -> bool {
+        let blocked = self.would_block(url, page_url, main_frame);
+        if blocked {
+            if let Some(report) = &self.blocked {
+                report(BlockedRequest {
+                    url: url.to_string(),
+                    page_host: host_of(page_url).unwrap_or_default(),
+                });
+            }
+        }
+        blocked
+    }
+
+    /// [`NetPolicy::blocks`] without telling anyone.
+    pub fn would_block(&self, url: &str, page_url: &str, main_frame: bool) -> bool {
         use crate::privacy::filter::RequestKind;
         let Some(filter) = &self.filter else {
             return false;
@@ -346,16 +360,7 @@ impl NetPolicy {
         } else {
             RequestKind::Subresource
         };
-        let blocked = filter.current().should_block(&host, &page_host, kind);
-        if blocked {
-            if let Some(report) = &self.blocked {
-                report(BlockedRequest {
-                    url: url.to_string(),
-                    page_host,
-                });
-            }
-        }
-        blocked
+        filter.current().should_block(&host, &page_host, kind)
     }
 }
 
@@ -907,6 +912,14 @@ wrap_dialog_handler! {
     }
 }
 
+/// The stand-in of a blocked script, if it is one that has one.
+fn stand_in(request: &Request) -> Option<&'static str> {
+    if request.resource_type() != ResourceType::SCRIPT {
+        return None;
+    }
+    crate::privacy::surrogate::for_url(&CefString::from(&request.url()).to_string())
+}
+
 wrap_resource_request_handler! {
     struct Resources {
         net: Arc<NetPolicy>,
@@ -927,11 +940,31 @@ wrap_resource_request_handler! {
             // The top-level site, as the request itself carries it.
             let page = CefString::from(&request.first_party_for_cookies()).to_string();
             let main_frame = request.resource_type() == ResourceType::MAIN_FRAME;
-            if self.net.blocks(&url, &page, main_frame) {
-                ReturnValue::CANCEL
-            } else {
-                ReturnValue::CONTINUE
+            if !self.net.blocks(&url, &page, main_frame) {
+                return ReturnValue::CONTINUE;
             }
+            // A script the page waits on gets its harmless stand-in (see
+            // `resource_handler`); anything else is refused.
+            if stand_in(request).is_some() {
+                ReturnValue::CONTINUE
+            } else {
+                ReturnValue::CANCEL
+            }
+        }
+
+        fn resource_handler(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            request: Option<&mut Request>,
+        ) -> Option<ResourceHandler> {
+            let request = request?;
+            let url = CefString::from(&request.url()).to_string();
+            let page = CefString::from(&request.first_party_for_cookies()).to_string();
+            if !self.net.would_block(&url, &page, false) {
+                return None;
+            }
+            stand_in(request).map(super::scheme::script_response)
         }
 
         fn on_resource_response(

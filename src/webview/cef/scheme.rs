@@ -106,6 +106,17 @@ fn split_content_type(value: &str) -> (&str, Option<&str>) {
     (mime, charset)
 }
 
+/// A script answered from memory (a blocked tracker's harmless stand-in).
+pub(super) fn script_response(body: &'static str) -> ResourceHandler {
+    Asset::new(
+        200,
+        "text/javascript; charset=utf-8",
+        vec![("Cache-Control".into(), "no-store".into())],
+        Arc::from(body.as_bytes()),
+        Arc::new(AtomicUsize::new(0)),
+    )
+}
+
 wrap_resource_handler! {
     struct Asset {
         status: u16,

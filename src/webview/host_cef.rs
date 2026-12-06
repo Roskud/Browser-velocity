@@ -544,6 +544,9 @@ struct TabState {
     page: RefCell<Option<cef_view::ContentView>>,
     /// The color scheme pages are offered.
     dark: std::cell::Cell<bool>,
+    /// Navigations the policy refused, as many as a failed load has been
+    /// told about.
+    denied_seen: std::cell::Cell<u64>,
 }
 
 /// A tab's page, on CEF.
@@ -816,6 +819,7 @@ fn tab_event(
         }
         Cef::Loaded(status) => {
             let url = shared.current_url.borrow().clone();
+            tracing::debug!(status, %url, "a tab's page loaded");
             sink.send(ViewEvent::NavResult {
                 url,
                 success: true,
@@ -832,10 +836,23 @@ fn tab_event(
                 .borrow()
                 .as_ref()
                 .map_or(0, cef_view::ContentView::main_status);
+            // A navigation the policy refused ends as a failed load on CEF
+            // (blocked by the client): for the browser it was cancelled, as
+            // WebView2 tells it - no error page in place of the tab's page.
+            let denied = shared.denied_navigations.get();
+            let refused = denied > state.denied_seen.replace(denied);
+            const ERR_ABORTED: i32 = -3;
+            const ERR_BLOCKED_BY_CLIENT: i32 = -20;
+            let error_status = if refused && (code == ERR_BLOCKED_BY_CLIENT || code == ERR_ABORTED)
+            {
+                crate::navigation::errors::web_error_status::OPERATION_CANCELED
+            } else {
+                crate::navigation::errors::web_error_status_of_net_error(code)
+            };
             sink.send(ViewEvent::NavResult {
                 url,
                 success: false,
-                error_status: crate::navigation::errors::web_error_status_of_net_error(code),
+                error_status,
                 http_status,
                 superseded: false,
                 engine_error_page: false,
