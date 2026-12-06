@@ -179,7 +179,20 @@ async fn handle(mut client: TcpStream, secret: &str, routes: &Routes) -> std::io
         .read()
         .map(|routes| routes.clone())
         .unwrap_or_default();
-    match decide(head_part, secret, &table) {
+    let decided = decide(head_part, secret, &table);
+    match &decided {
+        Door::Through { context, .. } => {
+            tracing::debug!(context, "the front door lets a connection through")
+        }
+        Door::Challenge => tracing::debug!(
+            credentials = head_part
+                .windows(20)
+                .any(|window| window.eq_ignore_ascii_case(b"proxy-authorization:")),
+            contexts = ?table.keys().collect::<Vec<_>>(),
+            "the front door asks a connection for credentials"
+        ),
+    }
+    match decided {
         Door::Challenge => {
             client.write_all(CHALLENGE).await?;
             client.shutdown().await

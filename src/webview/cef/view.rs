@@ -1089,6 +1089,11 @@ wrap_request_handler! {
             _scheme: Option<&CefString>,
             callback: Option<&mut AuthCallback>,
         ) -> ::std::os::raw::c_int {
+            tracing::debug!(
+                proxy = is_proxy == 1,
+                answered = self.net.proxy_login.as_ref().map(|(user, _)| user.as_str()),
+                "CEF asks for credentials"
+            );
             match (is_proxy == 1, &self.net.proxy_login, callback) {
                 (true, Some((user, secret)), Some(callback)) => {
                     callback.cont(Some(&CefString::from(user.as_str())), Some(&CefString::from(secret.as_str())));
