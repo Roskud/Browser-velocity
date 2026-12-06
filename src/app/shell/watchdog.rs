@@ -181,6 +181,27 @@ pub fn idle() {
     BUSY_SINCE.store(0, Ordering::Release);
 }
 
+/// The name of an enum value's variant (what its `Debug` starts with), read
+/// without writing the rest of it out: some carry whole pages.
+pub fn variant_of(value: &impl std::fmt::Debug) -> String {
+    use std::fmt::Write;
+    struct Head(String);
+    impl Write for Head {
+        fn write_str(&mut self, text: &str) -> std::fmt::Result {
+            for c in text.chars() {
+                if !(c.is_alphanumeric() || c == '_') {
+                    return Err(std::fmt::Error);
+                }
+                self.0.push(c);
+            }
+            Ok(())
+        }
+    }
+    let mut head = Head(String::new());
+    let _ = write!(head, "{value:?}");
+    head.0
+}
+
 /// What the UI thread is busy with, in a few words (a command's name).
 pub fn note(what: &str) {
     if let Ok(mut note) = noted().lock() {

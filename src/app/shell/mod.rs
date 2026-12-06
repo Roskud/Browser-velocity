@@ -579,6 +579,18 @@ impl App {
     }
 
     fn on_user_event(&mut self, event: UserEvent) {
+        // What the UI thread is about to do, in a few words, for the report
+        // of a stall (the commands name themselves in `handlers`).
+        match &event {
+            UserEvent::View { event, .. } => {
+                watchdog::note(&format!("a view event: {}", watchdog::variant_of(event)))
+            }
+            UserEvent::Reply { .. } => watchdog::note("an answer to a page"),
+            UserEvent::Task(_) => watchdog::note("work finished in the background"),
+            UserEvent::Instance(_) => watchdog::note("a later launch of the browser"),
+            UserEvent::Tray(_) => watchdog::note("the tray icon"),
+            UserEvent::Wake => watchdog::note("a deadline"),
+        }
         match event {
             // A tab moved to another window posts its events under the
             // window it was made in: they go where the tab is now.
@@ -1922,7 +1934,9 @@ impl App {
     /// Windows with `--diagnose`; see docs/ARCHITECTURE.md). Anything that
     /// may create or destroy a WebView belongs here.
     fn pump(&mut self, target: &EventLoopWindowTarget<UserEvent>) {
+        watchdog::note("queued actions");
         self.process_actions(target);
+        watchdog::note("windows after the actions");
         self.refocus_after_extension_window();
         {
             let now = Instant::now();
@@ -1934,11 +1948,13 @@ impl App {
                 win.keep_download_lists_apart();
             }
         }
+        watchdog::note("the list of windows");
         self.list_windows();
         let now = Instant::now();
 
         if self.warmup_due.map(|due| now >= due).unwrap_or(false) {
             self.warmup_due = None;
+            watchdog::note("warming up");
             self.core.metrics.mark("warmup_started");
             let ids: Vec<WindowId> = self.windows.keys().copied().collect();
             for id in ids {
@@ -1982,6 +1998,7 @@ impl App {
             }
         }
 
+        watchdog::note("focus, hiding and redrawing views");
         if std::mem::take(&mut self.core.focus_pending) && self.focus_due.is_none() {
             self.focus_due = Some(now + FOCUS_SHOWN_DELAY);
         }
@@ -2013,6 +2030,7 @@ impl App {
             }
         }
 
+        watchdog::note("the content filter");
         if std::mem::take(&mut self.core.filter_work) && self.filters_due.is_none() {
             self.filters_due = Some(now + FILTER_TURN_GAP);
         }
@@ -2048,6 +2066,7 @@ impl App {
         }
         if self.spare_due.is_some_and(|due| now >= due) {
             self.spare_due = None;
+            watchdog::note("making a spare view");
             self.prepare_spare_view();
         }
 
@@ -2064,10 +2083,12 @@ impl App {
 
         if now >= self.next_housekeeping {
             self.next_housekeeping = now + HOUSEKEEPING_INTERVAL;
+            watchdog::note("housekeeping of tabs");
             self.housekeeping();
             self.core.tick();
         }
         if now >= self.next_memory_check {
+            watchdog::note("looking at the memory");
             let short = self.relieve_memory();
             self.next_memory_check = now
                 + if short {
@@ -2078,6 +2099,7 @@ impl App {
         }
         if now >= self.next_subscription_check {
             self.next_subscription_check = now + subscriptions::CHECK_EVERY;
+            watchdog::note("checking the subscriptions");
             self.refresh_due_subscriptions(false);
         }
 
@@ -2085,9 +2107,11 @@ impl App {
             self.session_save_due = Some(now + SESSION_SAVE_DELAY);
         }
         if self.session_save_due.map(|due| now >= due).unwrap_or(false) {
+            watchdog::note("saving the session");
             self.save_session(false);
         }
 
+        watchdog::note("extension popups");
         for win in self.windows.values_mut() {
             win.extension_popup_tick(&self.core, now);
         }
