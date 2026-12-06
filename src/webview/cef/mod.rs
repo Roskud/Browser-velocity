@@ -403,6 +403,12 @@ pub fn on_main_thread(work: impl FnOnce() + Send + 'static) {
 const SWITCHES: &[&str] = &[
     // QUIC (UDP) cannot be carried by the gateway: never tried around it.
     "disable-quic",
+    // Every window a page asks for comes to the browser (`on_before_popup`,
+    // with whether a user's gesture is behind it), which refuses those
+    // without one and tells the user, as under WebView2: Chromium's own
+    // blocker would drop them unseen. No page ever gets a window of the
+    // engine's: the browser opens what it allows as a tab.
+    "disable-popup-blocking",
 ];
 
 wrap_app! {

@@ -56,6 +56,8 @@ pub enum ViewEvent {
         body: String,
     },
     Address(String),
+    /// The main frame began to show a new document at this address.
+    Committed(String),
     Title(String),
     Loading {
         loading: bool,
@@ -314,6 +316,9 @@ pub struct NetPolicy {
     /// The HTTP status of the page's last main-frame answer (CEF tells a
     /// failed load without it).
     pub main_status: std::sync::atomic::AtomicI32,
+    /// The page's last main-frame answer was an HTTP error with no body:
+    /// what is shown is the engine's own blank page, not the site's.
+    pub main_empty_error: std::sync::atomic::AtomicBool,
 }
 
 /// The host of an address, if it has one.
@@ -492,6 +497,19 @@ wrap_load_handler! {
                 can_go_back: can_go_back == 1,
                 can_go_forward: can_go_forward == 1,
             });
+        }
+
+        fn on_load_start(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            _transition_type: TransitionType,
+        ) {
+            let Some(frame) = frame.filter(|frame| frame.is_main() == 1) else {
+                return;
+            };
+            self.shared
+                .send(ViewEvent::Committed(CefString::from(&frame.url()).to_string()));
         }
 
         fn on_load_end(
@@ -966,6 +984,27 @@ wrap_resource_request_handler! {
                 return None;
             }
             stand_in(request).map(super::scheme::script_response)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn on_resource_load_complete(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            request: Option<&mut Request>,
+            response: Option<&mut Response>,
+            _status: UrlrequestStatus,
+            received_content_length: i64,
+        ) {
+            let (Some(request), Some(response)) = (request, response) else {
+                return;
+            };
+            if request.resource_type() == ResourceType::MAIN_FRAME {
+                let empty_error = response.status() >= 400 && received_content_length == 0;
+                self.net
+                    .main_empty_error
+                    .store(empty_error, std::sync::atomic::Ordering::SeqCst);
+            }
         }
 
         fn on_resource_response(
@@ -1739,6 +1778,15 @@ impl ContentView {
                 tracing::debug!(%err, "the color scheme could not be offered to a page");
             }
         });
+    }
+
+    /// Was the page's last main-frame answer an HTTP error with no body?
+    pub fn main_empty_error(&self) -> bool {
+        self.shared
+            .owner
+            .net
+            .main_empty_error
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The HTTP status of the page's last main-frame answer.

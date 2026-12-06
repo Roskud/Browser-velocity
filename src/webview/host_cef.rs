@@ -547,6 +547,7 @@ struct TabState {
     /// Navigations the policy refused, as many as a failed load has been
     /// told about.
     denied_seen: std::cell::Cell<u64>,
+    loading: std::cell::Cell<bool>,
 }
 
 /// A tab's page, on CEF.
@@ -787,9 +788,18 @@ fn tab_event(
             }
             sink.send(ViewEvent::Ipc { source_url, body });
         }
-        Cef::Address(url) => {
+        // The address is the browser's once a document is there (CEF tells
+        // it before, for a navigation that may yet be refused): at a
+        // commit, and within a page while nothing loads (its history API).
+        Cef::Committed(url) => {
             *shared.current_url.borrow_mut() = url.clone();
             sink.send(ViewEvent::UrlChanged { url });
+        }
+        Cef::Address(url) => {
+            if !state.loading.get() && *shared.current_url.borrow() != url {
+                *shared.current_url.borrow_mut() = url.clone();
+                sink.send(ViewEvent::UrlChanged { url });
+            }
         }
         Cef::Title(title) => sink.send(ViewEvent::TitleChanged(title)),
         Cef::Loading {
@@ -797,6 +807,7 @@ fn tab_event(
             can_go_back,
             can_go_forward,
         } => {
+            state.loading.set(loading);
             state.can_go_back.set(can_go_back);
             state.can_go_forward.set(can_go_forward);
             sink.send(ViewEvent::HistoryChanged {
@@ -820,13 +831,20 @@ fn tab_event(
         Cef::Loaded(status) => {
             let url = shared.current_url.borrow().clone();
             tracing::debug!(status, %url, "a tab's page loaded");
+            // An HTTP error with no document: the site's answer, as WebView2
+            // tells it - a failure with the site's status.
+            let empty_error = state
+                .page
+                .borrow()
+                .as_ref()
+                .is_some_and(cef_view::ContentView::main_empty_error);
             sink.send(ViewEvent::NavResult {
                 url,
-                success: true,
+                success: !empty_error,
                 error_status: 0,
                 http_status: status,
                 superseded: false,
-                engine_error_page: false,
+                engine_error_page: empty_error,
             });
         }
         Cef::LoadFailed { code, text, url } => {
