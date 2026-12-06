@@ -1,0 +1,164 @@
+//! The Chromium Embedded Framework as Velocity's engine (docs/CEF.md, stage 1).
+//!
+//! Built only with the `cef-engine` feature, on Windows. CEF runs on the
+//! browser's main thread: it is started with `external_message_pump`, and the
+//! window loop calls [`Runtime::pump`] when CEF asks for it (and at least 30
+//! times a second while there is a browser). Every handler of CEF's therefore
+//! runs on the main thread, the same thread the rest of the shell lives on.
+//!
+//! Browsers are made in the Alloy style: no Chrome interface at all (no
+//! download bubble, menus, permission prompts or dialogs of the engine's);
+//! the browser draws all of it itself.
+
+pub mod check;
+pub mod view;
+
+use std::{
+    cell::Cell,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use cef::*;
+
+/// Longest wait between two turns of CEF's work while it runs (as cefclient
+/// does): CEF does not ask for every turn it needs.
+pub const MAX_PUMP_DELAY: Duration = Duration::from_millis(33);
+
+/// If this process is one of CEF's sub-processes (renderer, GPU, network,
+/// utility), runs it and returns its exit code. Must be the first thing the
+/// program does: such a process has command-line arguments of CEF's, not
+/// the browser's.
+pub fn run_subprocess() -> Option<i32> {
+    let _ = api_hash(sys::CEF_API_VERSION_LAST, 0);
+    let args = cef::args::Args::new();
+    let cmd_line = args.as_cmd_line()?;
+    if cmd_line.has_switch(Some(&CefString::from("type"))) != 1 {
+        return None;
+    }
+    let code = execute_process(Some(args.as_main_args()), None, std::ptr::null_mut());
+    Some(code.max(0))
+}
+
+/// Where and how CEF keeps its data.
+pub struct RuntimeSettings {
+    /// The profile folder: cookies, cache, site data.
+    pub data_dir: PathBuf,
+    /// The language of the engine's own pages and of `Accept-Language`.
+    pub locale: String,
+}
+
+/// Asks the window loop for a turn of CEF's work: now (`Duration::ZERO`) or
+/// after a delay. Called from any thread.
+pub type Wake = Arc<dyn Fn(Duration) + Send + Sync>;
+
+wrap_browser_process_handler! {
+    struct ProcessHandler {
+        wake: Wake,
+    }
+
+    impl BrowserProcessHandler {
+        fn on_schedule_message_pump_work(&self, delay_ms: i64) {
+            (self.wake)(Duration::from_millis(delay_ms.max(0) as u64));
+        }
+    }
+}
+
+wrap_app! {
+    struct VelocityApp {
+        wake: Wake,
+    }
+
+    impl App {
+        fn browser_process_handler(&self) -> Option<BrowserProcessHandler> {
+            Some(ProcessHandler::new(self.wake.clone()))
+        }
+    }
+}
+
+/// Why CEF could not be started.
+#[derive(Debug, thiserror::Error)]
+pub enum StartError {
+    #[error("the command line could not be read")]
+    CommandLine,
+    #[error("CEF did not initialize (data folder {0})")]
+    Initialize(PathBuf),
+}
+
+/// CEF, started in this process. Shut down with [`Runtime::shutdown`] once
+/// every browser has closed.
+pub struct Runtime {
+    /// When CEF asked for its next turn of work.
+    due: Cell<Option<Instant>>,
+}
+
+impl Runtime {
+    /// Starts CEF in the browser process.
+    pub fn start(settings: &RuntimeSettings, wake: Wake) -> Result<Runtime, StartError> {
+        let _ = api_hash(sys::CEF_API_VERSION_LAST, 0);
+        let args = cef::args::Args::new();
+        if args.as_cmd_line().is_none() {
+            return Err(StartError::CommandLine);
+        }
+        let mut app = VelocityApp::new(wake);
+        let cef_settings = Settings {
+            // The browser and every sub-process are the same executable; the
+            // sandbox needs the bootstrap of CEF's, decided in stage 3.
+            no_sandbox: 1,
+            external_message_pump: 1,
+            multi_threaded_message_loop: 0,
+            persist_session_cookies: 1,
+            root_cache_path: cef_path(&settings.data_dir),
+            cache_path: cef_path(&settings.data_dir.join("Default")),
+            locale: CefString::from(settings.locale.as_str()),
+            log_severity: LogSeverity::WARNING,
+            log_file: cef_path(&settings.data_dir.join("engine.log")),
+            ..Default::default()
+        };
+        if initialize(
+            Some(args.as_main_args()),
+            Some(&cef_settings),
+            Some(&mut app),
+            std::ptr::null_mut(),
+        ) != 1
+        {
+            return Err(StartError::Initialize(settings.data_dir.clone()));
+        }
+        Ok(Runtime {
+            due: Cell::new(Some(Instant::now())),
+        })
+    }
+
+    /// CEF asked for a turn of work after `delay`.
+    pub fn schedule(&self, delay: Duration) {
+        let at = Instant::now() + delay;
+        if self.due.get().is_none_or(|due| at < due) {
+            self.due.set(Some(at));
+        }
+    }
+
+    /// Does CEF's work if it is due. Returns when the loop should come back.
+    pub fn pump(&self) -> Instant {
+        let now = Instant::now();
+        if self.due.get().is_none_or(|due| due <= now) {
+            self.due.set(None);
+            do_message_loop_work();
+        }
+        let latest = Instant::now() + MAX_PUMP_DELAY;
+        self.due.get().map_or(latest, |due| due.min(latest))
+    }
+
+    /// Stops CEF: every browser must have closed (`on_before_close`).
+    pub fn shutdown(self) {
+        // What is still queued is done first, as CEF asks.
+        for _ in 0..10 {
+            do_message_loop_work();
+        }
+        shutdown();
+    }
+}
+
+fn cef_path(path: &Path) -> CefString {
+    CefString::from(path.to_string_lossy().as_ref())
+}

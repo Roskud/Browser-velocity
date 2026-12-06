@@ -12,6 +12,8 @@
 pub const CAN_SUSPEND: bool = cfg!(windows);
 
 pub mod args;
+#[cfg(all(windows, feature = "cef-engine"))]
+pub mod cef;
 pub mod events;
 #[cfg(shell)]
 pub mod host;

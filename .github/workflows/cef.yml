@@ -1,7 +1,9 @@
-# Velocity on CEF (docs/CEF.md), stage 0: the probe of engines/cef-probe -
+# Velocity on CEF (docs/CEF.md). Stage 0: the probe of engines/cef-probe -
 # the Chromium Embedded Framework built and started on Windows, a page loaded,
-# its title read and a file downloaded through the program's own handler. Its
-# report is printed and kept. Apart from the stable browser's CI.
+# its title read and a file downloaded through the program's own handler.
+# Stage 1: the browser itself built with CEF (feature cef-engine) and its
+# engine check run (`velocity --cef-check`). Reports are printed and kept.
+# Apart from the stable browser's CI.
 name: CEF
 
 on:
@@ -10,6 +12,10 @@ on:
     branches: [CEF-Chromium]
     paths:
       - "engines/cef-probe/**"
+      - "src/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "build.rs"
       - ".github/workflows/cef.yml"
 
 concurrency:
@@ -72,4 +78,55 @@ jobs:
         with:
           name: cef-probe-report
           path: ${{ runner.temp }}/cef-probe-report.json
+          if-no-files-found: ignore
+
+  engine:
+    name: Velocity on CEF - engine check (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust
+        run: rustup update stable && rustup default stable
+      - name: Ninja (CEF's wrapper library is built with it)
+        run: pip install ninja
+      - name: Cache CEF and the build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: cef-engine-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}
+          restore-keys: cef-engine-
+      - name: Build
+        run: |
+          set -o pipefail
+          cargo build --release --features cef-engine --bin velocity 2>&1 | grep -v "^\s*Compiling " | tail -n 80
+      - name: CEF's files next to the program
+        run: |
+          dll=$(find target -name libcef.dll -not -path "target/release/libcef.dll" | head -n 1)
+          echo "CEF from: $dll"
+          test -n "$dll"
+          from=$(dirname "$dll")
+          find "$from" -maxdepth 1 -type f ! -name "*.exe" -exec cp -f {} target/release/ \;
+          mkdir -p target/release/locales
+          cp -f "$from"/locales/* target/release/locales/
+      - name: Run the engine check
+        working-directory: target/release
+        run: |
+          set +e
+          timeout 180 ./velocity.exe --cef-check "$RUNNER_TEMP/cef-check-report.json"
+          code=$?
+          echo "== exit code $code =="
+          cat "$RUNNER_TEMP/cef-check-report.json" || echo "no report"
+          exit $code
+      - name: Keep the report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cef-check-report
+          path: ${{ runner.temp }}/cef-check-report.json
           if-no-files-found: ignore

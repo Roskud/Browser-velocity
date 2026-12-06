@@ -1,0 +1,614 @@
+//! A page of CEF's in a child window of the browser's.
+//!
+//! [`ContentView`] is made at once; CEF makes its browser a moment later
+//! (`on_after_created`). What is asked of the view before then is kept and
+//! done when the browser is there. Everything the page does is reported
+//! through [`ViewEvent`]s; downloads go only where the browser says, with
+//! no dialog of the engine's.
+
+use std::{cell::RefCell, path::PathBuf, rc::Rc};
+
+use cef::*;
+
+use crate::browser::layout::Rect;
+
+/// A rectangle in physical pixels of the parent window, as CEF takes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Pixels {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl Pixels {
+    /// A rectangle of the layout's (in DIPs) at `scale` pixels per DIP.
+    pub fn from_layout(rect: Rect, scale: f64) -> Pixels {
+        let x = (rect.x * scale).round() as i32;
+        let y = (rect.y * scale).round() as i32;
+        Pixels {
+            x,
+            y,
+            width: ((rect.x + rect.width.max(0.0)) * scale).round() as i32 - x,
+            height: ((rect.y + rect.height.max(0.0)) * scale).round() as i32 - y,
+        }
+    }
+}
+
+/// What a page reports.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ViewEvent {
+    /// CEF made the browser.
+    Created,
+    Address(String),
+    Title(String),
+    Loading {
+        loading: bool,
+        can_go_back: bool,
+        can_go_forward: bool,
+    },
+    /// The main frame finished loading with this HTTP status.
+    Loaded(i32),
+    /// The main frame did not load.
+    LoadFailed {
+        code: i32,
+        text: String,
+        url: String,
+    },
+    /// The page asked for a new window: the browser opens it as it likes.
+    NewWindow {
+        url: String,
+        user_gesture: bool,
+    },
+    /// A download the browser did not let go anywhere.
+    DownloadRefused {
+        url: String,
+    },
+    Download(DownloadState),
+    /// The browser is gone: the view may be dropped.
+    Closed,
+}
+
+/// Where a download stands.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DownloadState {
+    pub id: u32,
+    pub url: String,
+    pub path: PathBuf,
+    pub received: i64,
+    pub total: i64,
+    pub complete: bool,
+    pub canceled: bool,
+}
+
+/// A download the page started, offered to the browser.
+#[derive(Debug, Clone)]
+pub struct DownloadOffer {
+    pub url: String,
+    pub suggested_name: String,
+    pub mime_type: String,
+}
+
+/// Where a download is saved, or `None` to refuse it.
+pub type DownloadPath = Box<dyn Fn(&DownloadOffer) -> Option<PathBuf>>;
+
+/// The browser's part: where events go and where downloads are saved.
+pub struct Owner {
+    pub events: Box<dyn Fn(ViewEvent)>,
+    /// The full path to save a download at, or `None` to refuse it.
+    pub download_path: DownloadPath,
+}
+
+#[derive(Default)]
+struct Pending {
+    url: Option<String>,
+    scripts: Vec<String>,
+    bounds: Option<Pixels>,
+    visible: Option<bool>,
+    focus: bool,
+    close: bool,
+}
+
+struct Shared {
+    owner: Owner,
+    browser: RefCell<Option<Browser>>,
+    pending: RefCell<Pending>,
+}
+
+impl Shared {
+    fn send(&self, event: ViewEvent) {
+        (self.owner.events)(event);
+    }
+}
+
+fn text(value: Option<&CefString>) -> String {
+    value.map(|value| value.to_string()).unwrap_or_default()
+}
+
+/// Whether CEF's frame is the page's own (not one of its iframes).
+fn is_main(frame: Option<&mut Frame>) -> bool {
+    frame.is_some_and(|frame| frame.is_main() == 1)
+}
+
+wrap_display_handler! {
+    struct Display {
+        shared: Rc<Shared>,
+    }
+
+    impl DisplayHandler {
+        fn on_address_change(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            url: Option<&CefString>,
+        ) {
+            if is_main(frame) {
+                self.shared.send(ViewEvent::Address(text(url)));
+            }
+        }
+
+        fn on_title_change(&self, _browser: Option<&mut Browser>, title: Option<&CefString>) {
+            self.shared.send(ViewEvent::Title(text(title)));
+        }
+    }
+}
+
+wrap_load_handler! {
+    struct Load {
+        shared: Rc<Shared>,
+    }
+
+    impl LoadHandler {
+        fn on_loading_state_change(
+            &self,
+            _browser: Option<&mut Browser>,
+            is_loading: ::std::os::raw::c_int,
+            can_go_back: ::std::os::raw::c_int,
+            can_go_forward: ::std::os::raw::c_int,
+        ) {
+            self.shared.send(ViewEvent::Loading {
+                loading: is_loading == 1,
+                can_go_back: can_go_back == 1,
+                can_go_forward: can_go_forward == 1,
+            });
+        }
+
+        fn on_load_end(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            http_status_code: ::std::os::raw::c_int,
+        ) {
+            if is_main(frame) {
+                self.shared.send(ViewEvent::Loaded(http_status_code));
+            }
+        }
+
+        fn on_load_error(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            error_code: Errorcode,
+            error_text: Option<&CefString>,
+            failed_url: Option<&CefString>,
+        ) {
+            if is_main(frame) {
+                self.shared.send(ViewEvent::LoadFailed {
+                    code: error_code.get_raw(),
+                    text: text(error_text),
+                    url: text(failed_url),
+                });
+            }
+        }
+    }
+}
+
+wrap_life_span_handler! {
+    struct LifeSpan {
+        shared: Rc<Shared>,
+    }
+
+    impl LifeSpanHandler {
+        #[allow(clippy::too_many_arguments)]
+        fn on_before_popup(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            _popup_id: ::std::os::raw::c_int,
+            target_url: Option<&CefString>,
+            _target_frame_name: Option<&CefString>,
+            _target_disposition: WindowOpenDisposition,
+            user_gesture: ::std::os::raw::c_int,
+            _popup_features: Option<&PopupFeatures>,
+            _window_info: Option<&mut WindowInfo>,
+            _client: Option<&mut Option<Client>>,
+            _settings: Option<&mut BrowserSettings>,
+            _extra_info: Option<&mut Option<DictionaryValue>>,
+            _no_javascript_access: Option<&mut ::std::os::raw::c_int>,
+        ) -> ::std::os::raw::c_int {
+            // No window of the engine's: the browser opens the page itself.
+            self.shared.send(ViewEvent::NewWindow {
+                url: text(target_url),
+                user_gesture: user_gesture == 1,
+            });
+            1
+        }
+
+        fn on_after_created(&self, browser: Option<&mut Browser>) {
+            let Some(browser) = browser else {
+                return;
+            };
+            *self.shared.browser.borrow_mut() = Some(browser.clone());
+            self.shared.send(ViewEvent::Created);
+            let pending = std::mem::take(&mut *self.shared.pending.borrow_mut());
+            apply(&self.shared, pending);
+        }
+
+        fn on_before_close(&self, _browser: Option<&mut Browser>) {
+            self.shared.browser.borrow_mut().take();
+            self.shared.send(ViewEvent::Closed);
+        }
+    }
+}
+
+wrap_download_handler! {
+    struct Downloads {
+        shared: Rc<Shared>,
+    }
+
+    impl DownloadHandler {
+        fn can_download(
+            &self,
+            _browser: Option<&mut Browser>,
+            _url: Option<&CefString>,
+            _request_method: Option<&CefString>,
+        ) -> ::std::os::raw::c_int {
+            1
+        }
+
+        fn on_before_download(
+            &self,
+            _browser: Option<&mut Browser>,
+            download_item: Option<&mut DownloadItem>,
+            suggested_name: Option<&CefString>,
+            callback: Option<&mut BeforeDownloadCallback>,
+        ) -> ::std::os::raw::c_int {
+            let Some(item) = download_item else {
+                return 0;
+            };
+            let offer = DownloadOffer {
+                url: CefString::from(&item.url()).to_string(),
+                suggested_name: text(suggested_name),
+                mime_type: CefString::from(&item.mime_type()).to_string(),
+            };
+            match (self.shared.owner.download_path)(&offer) {
+                Some(path) => {
+                    if let Some(callback) = callback {
+                        // Saved there, and no dialog of the engine's.
+                        let path = CefString::from(path.to_string_lossy().as_ref());
+                        callback.cont(Some(&path), 0);
+                    }
+                    1
+                }
+                None => {
+                    self.shared.send(ViewEvent::DownloadRefused { url: offer.url });
+                    // Not continued: CEF drops the download.
+                    1
+                }
+            }
+        }
+
+        fn on_download_updated(
+            &self,
+            _browser: Option<&mut Browser>,
+            download_item: Option<&mut DownloadItem>,
+            _callback: Option<&mut DownloadItemCallback>,
+        ) {
+            let Some(item) = download_item else {
+                return;
+            };
+            let path = CefString::from(&item.full_path()).to_string();
+            if path.is_empty() {
+                // Not given a path yet (or refused).
+                return;
+            }
+            self.shared.send(ViewEvent::Download(DownloadState {
+                id: item.id(),
+                url: CefString::from(&item.url()).to_string(),
+                path: PathBuf::from(path),
+                received: item.received_bytes(),
+                total: item.total_bytes(),
+                complete: item.is_complete() == 1,
+                canceled: item.is_canceled() == 1,
+            }));
+        }
+    }
+}
+
+wrap_client! {
+    struct ViewClient {
+        display: DisplayHandler,
+        load: LoadHandler,
+        life_span: LifeSpanHandler,
+        downloads: DownloadHandler,
+    }
+
+    impl Client {
+        fn display_handler(&self) -> Option<DisplayHandler> {
+            Some(self.display.clone())
+        }
+
+        fn load_handler(&self) -> Option<LoadHandler> {
+            Some(self.load.clone())
+        }
+
+        fn life_span_handler(&self) -> Option<LifeSpanHandler> {
+            Some(self.life_span.clone())
+        }
+
+        fn download_handler(&self) -> Option<DownloadHandler> {
+            Some(self.downloads.clone())
+        }
+    }
+}
+
+fn cef_rect(rect: Pixels) -> cef::Rect {
+    cef::Rect {
+        x: rect.x,
+        y: rect.y,
+        width: rect.width.max(0),
+        height: rect.height.max(0),
+    }
+}
+
+/// Does what was asked of a view whose browser is there.
+fn apply(shared: &Shared, pending: Pending) {
+    let browser = shared.browser.borrow().clone();
+    let Some(browser) = browser else {
+        return;
+    };
+    let host = browser.host();
+    if let Some(bounds) = pending.bounds {
+        if let Some(host) = &host {
+            place(host, bounds);
+        }
+    }
+    if let Some(visible) = pending.visible {
+        if let Some(host) = &host {
+            show(host, visible);
+        }
+    }
+    if let Some(url) = pending.url {
+        if let Some(frame) = browser.main_frame() {
+            frame.load_url(Some(&CefString::from(url.as_str())));
+        }
+    }
+    for script in pending.scripts {
+        run_script(&browser, &script);
+    }
+    if pending.focus {
+        if let Some(host) = &host {
+            host.set_focus(1);
+        }
+    }
+    if pending.close {
+        if let Some(host) = &host {
+            host.close_browser(1);
+        }
+    }
+}
+
+fn run_script(browser: &Browser, script: &str) {
+    if let Some(frame) = browser.main_frame() {
+        frame.execute_java_script(Some(&CefString::from(script)), None, 0);
+    }
+}
+
+fn place(host: &BrowserHost, bounds: Pixels) {
+    use windows::Win32::{
+        Foundation::HWND,
+        UI::WindowsAndMessaging::{SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER},
+    };
+    let handle = host.window_handle();
+    let hwnd = HWND(handle.0.cast());
+    let r = cef_rect(bounds);
+    // SAFETY: the window is CEF's child of ours, alive while its browser is.
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            r.x,
+            r.y,
+            r.width,
+            r.height,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+    host.notify_move_or_resize_started();
+    host.was_resized();
+}
+
+fn show(host: &BrowserHost, visible: bool) {
+    use windows::Win32::{
+        Foundation::HWND,
+        UI::WindowsAndMessaging::{ShowWindow, SW_HIDE, SW_SHOWNA},
+    };
+    let handle = host.window_handle();
+    // SAFETY: as in `place`.
+    unsafe {
+        let _ = ShowWindow(
+            HWND(handle.0.cast()),
+            if visible { SW_SHOWNA } else { SW_HIDE },
+        );
+    }
+    // A hidden page is told so: it slows its timers and stops painting.
+    host.was_hidden(if visible { 0 } else { 1 });
+}
+
+/// A page in a child window of the browser's.
+pub struct ContentView {
+    shared: Rc<Shared>,
+}
+
+impl ContentView {
+    /// Makes the view in `parent` (a window handle of the browser's) and
+    /// starts loading `url`.
+    pub fn create(parent: isize, bounds: Pixels, url: &str, owner: Owner) -> Option<ContentView> {
+        let shared = Rc::new(Shared {
+            owner,
+            browser: RefCell::new(None),
+            pending: RefCell::new(Pending::default()),
+        });
+        let mut client = ViewClient::new(
+            Display::new(shared.clone()),
+            Load::new(shared.clone()),
+            LifeSpan::new(shared.clone()),
+            Downloads::new(shared.clone()),
+        );
+        let window_info = WindowInfo {
+            runtime_style: RuntimeStyle::ALLOY,
+            ..WindowInfo::default()
+        }
+        .set_as_child(sys::HWND(parent as *mut _), &cef_rect(bounds));
+        let settings = BrowserSettings::default();
+        let made = browser_host_create_browser(
+            Some(&window_info),
+            Some(&mut client),
+            Some(&CefString::from(url)),
+            Some(&settings),
+            None,
+            None,
+        );
+        (made == 1).then_some(ContentView { shared })
+    }
+
+    fn ask(&self, change: impl FnOnce(&mut Pending)) {
+        let mut pending = Pending::default();
+        if self.shared.browser.borrow().is_some() {
+            change(&mut pending);
+            apply(&self.shared, pending);
+        } else {
+            change(&mut self.shared.pending.borrow_mut());
+        }
+    }
+
+    pub fn is_created(&self) -> bool {
+        self.shared.browser.borrow().is_some()
+    }
+
+    pub fn load_url(&self, url: &str) {
+        let url = url.to_string();
+        self.ask(|pending| pending.url = Some(url));
+    }
+
+    /// Runs a script in the page; its result is not returned.
+    pub fn eval(&self, script: &str) {
+        let script = script.to_string();
+        self.ask(|pending| pending.scripts.push(script));
+    }
+
+    pub fn set_bounds(&self, bounds: Pixels) {
+        self.ask(|pending| pending.bounds = Some(bounds));
+    }
+
+    pub fn set_visible(&self, visible: bool) {
+        self.ask(|pending| pending.visible = Some(visible));
+    }
+
+    pub fn focus(&self) {
+        self.ask(|pending| pending.focus = true);
+    }
+
+    /// Closes the browser; [`ViewEvent::Closed`] follows.
+    pub fn close(&self) {
+        self.ask(|pending| pending.close = true);
+    }
+
+    pub fn url(&self) -> String {
+        self.shared
+            .browser
+            .borrow()
+            .as_ref()
+            .and_then(|browser| browser.main_frame())
+            .map(|frame| CefString::from(&frame.url()).to_string())
+            .unwrap_or_default()
+    }
+
+    fn with_browser(&self, act: impl FnOnce(&Browser)) {
+        if let Some(browser) = self.shared.browser.borrow().as_ref() {
+            act(browser);
+        }
+    }
+
+    pub fn back(&self) {
+        self.with_browser(|browser| browser.go_back());
+    }
+
+    pub fn forward(&self) {
+        self.with_browser(|browser| browser.go_forward());
+    }
+
+    pub fn reload(&self) {
+        self.with_browser(|browser| browser.reload());
+    }
+
+    pub fn stop(&self) {
+        self.with_browser(|browser| browser.stop_load());
+    }
+
+    /// Zoom as a factor (1.0 is 100 %); CEF's level is a power of 1.2.
+    pub fn set_zoom(&self, factor: f64) {
+        let level = factor.max(0.01).ln() / 1.2f64.ln();
+        self.with_browser(|browser| {
+            if let Some(host) = browser.host() {
+                host.set_zoom_level(level);
+            }
+        });
+    }
+
+    /// Asks the browser itself to download `url` (as the download command).
+    pub fn download(&self, url: &str) {
+        self.with_browser(|browser| {
+            if let Some(host) = browser.host() {
+                host.start_download(Some(&CefString::from(url)));
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layout_rectangles_meet_without_gaps_at_fractional_scales() {
+        let left = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 100.5,
+            height: 40.0,
+        };
+        let right = Rect {
+            x: 100.5,
+            y: 0.0,
+            width: 50.0,
+            height: 40.0,
+        };
+        let a = Pixels::from_layout(left, 1.25);
+        let b = Pixels::from_layout(right, 1.25);
+        assert_eq!(a.x + a.width, b.x);
+        assert_eq!(
+            Pixels::from_layout(
+                Rect {
+                    x: 1.0,
+                    y: 2.0,
+                    width: -5.0,
+                    height: 3.0
+                },
+                2.0
+            )
+            .width,
+            0
+        );
+    }
+}

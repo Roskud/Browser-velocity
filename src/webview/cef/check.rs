@@ -1,0 +1,342 @@
+//! `velocity --cef-check <FILE>`: CEF as the browser runs it, checked on
+//! this machine (docs/CEF.md, stage 1).
+//!
+//! A window of the browser's (tao) with a page of CEF's in a child window,
+//! the loop of the browser pumping CEF. The check loads a page from a server
+//! of its own, reads its title, runs a script, lets the page start a
+//! download that is saved where the check says (no dialog), resizes, hides
+//! and shows the page, closes it and shuts CEF down. It writes a JSON report
+//! and exits with 0 when every check passed.
+
+use std::{
+    cell::RefCell,
+    io::{BufRead, BufReader, Write},
+    net::TcpListener,
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use serde_json::{json, Value};
+use tao::{
+    dpi::LogicalSize,
+    event::{Event, StartCause},
+    event_loop::{ControlFlow, EventLoopBuilder},
+    platform::windows::WindowExtWindows,
+    window::WindowBuilder,
+};
+
+use super::{
+    view::{ContentView, DownloadOffer, Owner, Pixels, ViewEvent},
+    Runtime, RuntimeSettings,
+};
+
+const TITLE: &str = "Velocity CEF check";
+const EVAL_TITLE: &str = "velocity: the script ran";
+const FILE: &[u8] = b"velocity cef check: saved where the browser said\n";
+const LIMIT: Duration = Duration::from_secs(90);
+
+/// A server for the page and the file.
+fn serve() -> u16 {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("a local port");
+    let port = listener.local_addr().expect("its address").port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let Ok(clone) = stream.try_clone() else {
+                continue;
+            };
+            let mut reader = BufReader::new(clone);
+            let mut line = String::new();
+            if reader.read_line(&mut line).is_err() {
+                continue;
+            }
+            loop {
+                let mut header = String::new();
+                match reader.read_line(&mut header) {
+                    Ok(n) if n > 2 => continue,
+                    _ => break,
+                }
+            }
+            let path = line.split_whitespace().nth(1).unwrap_or("/").to_string();
+            let (kind, extra, body): (&str, &str, Vec<u8>) = if path.starts_with("/file") {
+                (
+                    "application/octet-stream",
+                    "Content-Disposition: attachment; filename=\"velocity-cef-check.bin\"\r\n",
+                    FILE.to_vec(),
+                )
+            } else {
+                (
+                    "text/html; charset=utf-8",
+                    "",
+                    format!(
+                        "<!doctype html><html><head><meta charset=\"utf-8\"><title>{TITLE}</title></head><body><p>CEF</p></body></html>"
+                    )
+                    .into_bytes(),
+                )
+            };
+            let mut stream = stream;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\n{extra}Content-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(&body);
+        }
+    });
+    port
+}
+
+/// Steps of the check, in order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    Loading,
+    Script,
+    Download,
+    Closing,
+    Done,
+}
+
+#[derive(Default)]
+struct Found {
+    created_ms: Option<u128>,
+    title_ms: Option<u128>,
+    script_ms: Option<u128>,
+    loaded_status: Option<i32>,
+    load_error: Option<String>,
+    offers: u32,
+    download_path: Option<PathBuf>,
+    download_ms: Option<u128>,
+    closed_ms: Option<u128>,
+    events: Vec<String>,
+}
+
+enum Wakeup {
+    Pump(Duration),
+}
+
+/// Runs the check; the exit code of the program.
+pub fn run(report: &Path) -> i32 {
+    let started = Instant::now();
+    let work = std::env::temp_dir().join(format!("velocity-cef-check-{}", std::process::id()));
+    let downloads = work.join("downloads");
+    let _ = std::fs::create_dir_all(&downloads);
+    let port = serve();
+
+    let event_loop = EventLoopBuilder::<Wakeup>::with_user_event().build();
+    let proxy = event_loop.create_proxy();
+    let proxy = std::sync::Mutex::new(proxy);
+    let wake: super::Wake = Arc::new(move |delay| {
+        if let Ok(proxy) = proxy.lock() {
+            let _ = proxy.send_event(Wakeup::Pump(delay));
+        }
+    });
+    let runtime = match Runtime::start(
+        &RuntimeSettings {
+            data_dir: work.join("profile"),
+            locale: "en-US".into(),
+        },
+        wake,
+    ) {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            write_report(report, &Found::default(), Some(&err.to_string()), started);
+            return 1;
+        }
+    };
+
+    let window = match WindowBuilder::new()
+        .with_title(TITLE)
+        .with_inner_size(LogicalSize::new(900.0, 640.0))
+        .build(&event_loop)
+    {
+        Ok(window) => window,
+        Err(err) => {
+            write_report(report, &Found::default(), Some(&err.to_string()), started);
+            return 1;
+        }
+    };
+    let scale = window.scale_factor();
+    let layout = crate::browser::layout::Rect {
+        x: 0.0,
+        y: 40.0,
+        width: 900.0,
+        height: 600.0,
+    };
+
+    let found = Rc::new(RefCell::new(Found::default()));
+    let events: Rc<RefCell<Vec<ViewEvent>>> = Rc::default();
+    let owner = {
+        let events = events.clone();
+        let found = found.clone();
+        let downloads = downloads.clone();
+        Owner {
+            events: Box::new(move |event| events.borrow_mut().push(event)),
+            download_path: Box::new(move |offer: &DownloadOffer| {
+                found.borrow_mut().offers += 1;
+                let name = Path::new(&offer.suggested_name)
+                    .file_name()
+                    .map(|name| name.to_owned())
+                    .unwrap_or_else(|| "download".into());
+                Some(downloads.join(name))
+            }),
+        }
+    };
+    let url = format!("http://127.0.0.1:{port}/page");
+    let Some(view) = ContentView::create(
+        window.hwnd(),
+        Pixels::from_layout(layout, scale),
+        &url,
+        owner,
+    ) else {
+        write_report(
+            report,
+            &found.borrow(),
+            Some("CEF did not make the browser"),
+            started,
+        );
+        runtime.shutdown();
+        return 1;
+    };
+
+    let mut step = Step::Loading;
+    let mut runtime = Some(runtime);
+    let mut view = Some(view);
+    let report = report.to_path_buf();
+    let ms = move || started.elapsed().as_millis();
+    event_loop.run(move |event, _target, control_flow| {
+        let Some(rt) = runtime.as_ref() else {
+            *control_flow = ControlFlow::Exit;
+            return;
+        };
+        match event {
+            Event::UserEvent(Wakeup::Pump(delay)) => rt.schedule(delay),
+            Event::NewEvents(StartCause::Init) => rt.schedule(Duration::ZERO),
+            _ => {}
+        }
+        let next = rt.pump();
+
+        let happened: Vec<ViewEvent> = std::mem::take(&mut *events.borrow_mut());
+        for event in happened {
+            let mut found = found.borrow_mut();
+            found.events.push(format!("{event:?}"));
+            match event {
+                ViewEvent::Created => found.created_ms = Some(ms()),
+                ViewEvent::Title(title) if title == TITLE && step == Step::Loading => {
+                    found.title_ms = Some(ms());
+                    step = Step::Script;
+                    if let Some(view) = &view {
+                        // The page is resized, hidden and shown on the way.
+                        view.set_bounds(Pixels::from_layout(
+                            crate::browser::layout::Rect {
+                                height: 500.0,
+                                ..layout
+                            },
+                            scale,
+                        ));
+                        view.set_visible(false);
+                        view.set_visible(true);
+                        view.eval(&format!("document.title = {EVAL_TITLE:?};"));
+                    }
+                }
+                ViewEvent::Title(title) if title == EVAL_TITLE && step == Step::Script => {
+                    found.script_ms = Some(ms());
+                    step = Step::Download;
+                    if let Some(view) = &view {
+                        // The page starts the download, as a link would.
+                        view.eval("location.href = '/file';");
+                    }
+                }
+                ViewEvent::Loaded(status) => {
+                    found.loaded_status.get_or_insert(status);
+                }
+                ViewEvent::LoadFailed { code, text, url } => {
+                    // A download replaces no page: CEF reports it aborted.
+                    if step != Step::Download {
+                        found.load_error = Some(format!("{code} {text} at {url}"));
+                    }
+                }
+                ViewEvent::Download(state) if state.complete && step == Step::Download => {
+                    found.download_path = Some(state.path);
+                    found.download_ms = Some(ms());
+                    step = Step::Closing;
+                    if let Some(view) = &view {
+                        view.close();
+                    }
+                }
+                ViewEvent::Closed => {
+                    found.closed_ms = Some(ms());
+                    step = Step::Done;
+                }
+                _ => {}
+            }
+        }
+
+        let timed_out = started.elapsed() > LIMIT;
+        if step == Step::Done || timed_out {
+            view.take();
+            let failure = timed_out.then(|| format!("timed out in step {step:?}"));
+            let ok = write_report(&report, &found.borrow(), failure.as_deref(), started);
+            if let Some(rt) = runtime.take() {
+                rt.shutdown();
+            }
+            std::process::exit(if ok { 0 } else { 1 });
+        }
+        *control_flow = ControlFlow::WaitUntil(next);
+    })
+}
+
+/// Reads the mark Windows keeps on files from the internet.
+fn zone_identifier(path: &Path) -> Option<String> {
+    let mut stream = path.as_os_str().to_owned();
+    stream.push(":Zone.Identifier");
+    std::fs::read_to_string(PathBuf::from(stream)).ok()
+}
+
+fn write_report(path: &Path, found: &Found, failure: Option<&str>, started: Instant) -> bool {
+    let saved = found
+        .download_path
+        .as_ref()
+        .and_then(|path| std::fs::read(path).ok());
+    let zone = found.download_path.as_deref().and_then(zone_identifier);
+    let mut report = json!({
+        "created_ms": found.created_ms,
+        "title_ms": found.title_ms,
+        "script_ms": found.script_ms,
+        "loaded_status": found.loaded_status,
+        "load_error": found.load_error,
+        "download_offers": found.offers,
+        "download_path": found.download_path,
+        "download_ms": found.download_ms,
+        "download_is_the_file": saved.as_deref() == Some(FILE),
+        "zone_identifier": zone,
+        "closed_ms": found.closed_ms,
+        "total_ms": started.elapsed().as_millis(),
+        "events": found.events,
+    });
+    let checks = [
+        ("browser_created", found.created_ms.is_some()),
+        ("page_title", found.title_ms.is_some()),
+        ("script_ran", found.script_ms.is_some()),
+        ("page_loaded_200", found.loaded_status == Some(200)),
+        ("no_load_error", found.load_error.is_none()),
+        (
+            "download_saved_where_the_browser_said",
+            report["download_is_the_file"] == true && found.offers == 1,
+        ),
+        ("browser_closed", found.closed_ms.is_some()),
+    ];
+    let ok = failure.is_none() && checks.iter().all(|(_, passed)| *passed);
+    report["checks"] = Value::from(
+        checks
+            .iter()
+            .map(|(name, passed)| json!({"name": name, "passed": passed}))
+            .collect::<Vec<_>>(),
+    );
+    report["failure"] = json!(failure);
+    report["ok"] = json!(ok);
+    let text = serde_json::to_string_pretty(&report).unwrap_or_default();
+    println!("{text}");
+    let _ = std::fs::write(path, text);
+    ok
+}

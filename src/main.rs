@@ -13,6 +13,21 @@ fn main() {
     // Start the clock first: every start-up milestone is measured from here.
     let metrics = Metrics::new();
 
+    // CEF's sub-processes are this executable too, with CEF's arguments.
+    #[cfg(all(windows, feature = "cef-engine"))]
+    {
+        if let Some(code) = velocity_browser::webview::cef::run_subprocess() {
+            std::process::exit(code);
+        }
+        let mut raw = std::env::args().skip(1);
+        if raw.next().as_deref() == Some("--cef-check") {
+            let report = raw.next().unwrap_or_else(|| "cef-check.json".into());
+            std::process::exit(velocity_browser::webview::cef::check::run(
+                std::path::Path::new(&report),
+            ));
+        }
+    }
+
     let args = match Args::parse(std::env::args().skip(1)) {
         Ok(args) => args,
         Err(err) => {

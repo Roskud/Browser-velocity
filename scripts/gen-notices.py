@@ -18,7 +18,8 @@ TARGET = "x86_64-pc-windows-msvc"
 def main() -> None:
     metadata = json.loads(
         subprocess.check_output(
-            ["cargo", "metadata", "--format-version", "1", "--filter-platform", TARGET],
+            ["cargo", "metadata", "--format-version", "1", "--filter-platform", TARGET,
+             "--features", "cef-engine"],
             text=True,
         )
     )
