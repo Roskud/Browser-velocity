@@ -2485,7 +2485,7 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
         let _ = wake.send_event(UserEvent::Wake);
     }));
     #[cfg(feature = "cef-engine")]
-    if let Err(err) = start_engine(&app.core) {
+    if let Err(err) = start_engine(&mut app.core) {
         return fatal(&format!("The web engine could not start: {err}"));
     }
     app.open_startup_windows(&event_loop);
@@ -2577,9 +2577,22 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
 /// Starts CEF in front of the default context's network, as WebView2's
 /// environments are started (`webview::args`).
 #[cfg(feature = "cef-engine")]
-fn start_engine(core: &Core) -> Result<(), String> {
-    let config =
-        crate::webview::args::default_context_config(&core.settings, core.default_network.clone());
+fn start_engine(core: &mut Core) -> Result<(), String> {
+    // CEF has one proxy for all its pages. With the gateway in front of the
+    // profile, that is the gateway's front door, which sends each page's
+    // connections to the gateway of its network context (`proxy::front`).
+    let network = match core.default_network.clone() {
+        crate::webview::args::NetworkMode::Gateway { port } => match core.proxy.start_front() {
+            Some(front) => {
+                crate::proxy::front::route(crate::tabs::DEFAULT_CONTEXT, port);
+                crate::webview::args::NetworkMode::Gateway { port: front }
+            }
+            // Not startable: the gateway itself, as WebView2 has it.
+            None => crate::webview::args::NetworkMode::Gateway { port },
+        },
+        other => other,
+    };
+    let config = crate::webview::args::default_context_config(&core.settings, network);
     let switches = crate::webview::args::build_browser_args(&config)
         .map(|args| crate::webview::args::split_browser_args(&args))
         .map_err(|err| err.to_string())?;

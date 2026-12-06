@@ -818,6 +818,22 @@ impl ProxyService {
 
     /// Network mode of a per-tab proxy context. Always a gateway: a tab
     /// bound to a proxy must never be able to connect any other way.
+    /// Starts the front door in front of the contexts' gateways (an engine
+    /// with one proxy for every page: `proxy::front`). Its port.
+    pub fn start_front(&mut self) -> Option<u16> {
+        let runtime = self.runtime()?.handle().clone();
+        match super::front::start(&runtime) {
+            Ok(port) => {
+                tracing::info!(port, "the gateway's front door started");
+                Some(port)
+            }
+            Err(err) => {
+                tracing::error!(%err, "the gateway's front door could not start");
+                None
+            }
+        }
+    }
+
     pub fn context_network(&mut self, context: &str) -> NetworkMode {
         NetworkMode::Gateway {
             port: self

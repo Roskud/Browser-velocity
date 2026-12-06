@@ -748,6 +748,10 @@ impl Core {
             NetworkMode::Gateway { port } => Some(port),
             _ => None,
         };
+        // Where the front door sends this context's pages (with CEF).
+        if let Some(port) = gateway_port {
+            crate::proxy::front::route(name, port);
+        }
         let data_dir = self.profile_paths.webview_dir(name);
         tracing::info!(
             context = name,

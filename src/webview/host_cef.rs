@@ -612,15 +612,19 @@ pub fn create_content_view(
         let blocked = state.blocked.clone();
         let password_assist = spec.settings.password_assist;
         let private = spec.private;
+        let context_name = context.name.clone();
         Owner {
             events: Box::new(move |event| {
                 tab_event(
                     &events_shared,
                     &events_state,
                     &events_sink,
-                    scale_hwnd,
-                    password_assist,
-                    private,
+                    TabFacts {
+                        scale_hwnd,
+                        password_assist,
+                        private,
+                        context: &context_name,
+                    },
                     event,
                 )
             }),
@@ -727,15 +731,28 @@ fn download_decision(
 }
 
 /// What a tab's page reports, as the browser takes it.
+/// What a tab's events are read with.
+struct TabFacts<'a> {
+    scale_hwnd: isize,
+    password_assist: bool,
+    private: bool,
+    /// The network context the tab belongs to.
+    context: &'a str,
+}
+
 fn tab_event(
     shared: &ContentShared,
     state: &TabState,
     sink: &ViewSink,
-    scale_hwnd: isize,
-    password_assist: bool,
-    private: bool,
+    facts: TabFacts<'_>,
     event: cef_view::ViewEvent,
 ) {
+    let TabFacts {
+        scale_hwnd,
+        password_assist,
+        private,
+        context,
+    } = facts;
     use super::events::DownloadEvent;
     use cef_view::ViewEvent as Cef;
     // What the content filter stopped since the last event.
@@ -1041,9 +1058,18 @@ fn tab_event(
                 ask_for_files(scale_hwnd, page, id, mode, &title);
             }
         }
-        Cef::Login { id, .. } => {
+        Cef::Login { id, proxy, .. } => {
             if let Some(page) = state.page.borrow().as_ref() {
-                page.answer_login(id, None);
+                // The gateway's front door asks which context this is: the
+                // tab's own, with this run's secret. A site's login waits
+                // for the browser's own dialog (stage 2): none is given.
+                let login = proxy.then(|| crate::proxy::front::login(context)).flatten();
+                page.answer_login(
+                    id,
+                    login
+                        .as_ref()
+                        .map(|(user, secret)| (user.as_str(), secret.as_str())),
+                );
             }
         }
         Cef::Status(_) => {}
