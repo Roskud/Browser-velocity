@@ -120,6 +120,19 @@ pub enum ViewEvent {
         code: i32,
         text: String,
     },
+    /// A site asks for a user name and password (HTTP Basic/Digest, or a
+    /// proxy): answered with [`ContentView::answer_login`].
+    Login {
+        id: u64,
+        origin: String,
+        proxy: bool,
+        realm: String,
+        scheme: String,
+    },
+    /// The address under the pointer (a link), or empty.
+    Status(String),
+    /// The page went into or out of full screen.
+    Fullscreen(bool),
     /// What a search in the page found (`ContentView::find`).
     FindResult {
         matches: i32,
@@ -190,7 +203,23 @@ enum Waiting {
     Media(MediaAccessCallback, u32),
     Dialog(JsdialogCallback),
     Files(FileDialogCallback),
+    Login(AuthCallback),
 }
+
+/// A key pressed in the page, offered to the browser before the page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyPress {
+    /// The Windows virtual-key code.
+    pub key_code: i32,
+    /// CEF's `EVENTFLAG_*` bits (Shift, Ctrl, Alt...).
+    pub modifiers: u32,
+    /// The focus is in a field the user types into.
+    pub editable: bool,
+}
+
+/// The browser's shortcuts: true when the key was the browser's (the page
+/// does not get it).
+pub type Shortcuts = Box<dyn Fn(&KeyPress) -> bool>;
 
 /// Where a download stands.
 #[derive(Debug, Clone, PartialEq)]
@@ -222,6 +251,7 @@ pub struct Owner {
     pub download_path: DownloadPath,
     /// Whether a navigation may go ahead; refused ones are not started.
     pub navigation: NavigationPolicy,
+    pub shortcuts: Shortcuts,
     /// The policy of the network thread: the content filter.
     pub net: Arc<NetPolicy>,
 }
@@ -346,6 +376,7 @@ fn refuse(waiting: Waiting) {
         Waiting::Media(callback, _) => callback.cancel(),
         Waiting::Dialog(callback) => callback.cont(0, None),
         Waiting::Files(callback) => callback.cancel(),
+        Waiting::Login(callback) => callback.cancel(),
     }
 }
 
@@ -377,6 +408,18 @@ wrap_display_handler! {
 
         fn on_title_change(&self, _browser: Option<&mut Browser>, title: Option<&CefString>) {
             self.shared.send(ViewEvent::Title(text(title)));
+        }
+
+        fn on_status_message(&self, _browser: Option<&mut Browser>, value: Option<&CefString>) {
+            self.shared.send(ViewEvent::Status(text(value)));
+        }
+
+        fn on_fullscreen_mode_change(
+            &self,
+            _browser: Option<&mut Browser>,
+            fullscreen: ::std::os::raw::c_int,
+        ) {
+            self.shared.send(ViewEvent::Fullscreen(fullscreen == 1));
         }
     }
 }
@@ -851,6 +894,32 @@ wrap_request_handler! {
             i32::from(!allowed)
         }
 
+        #[allow(clippy::too_many_arguments)]
+        fn auth_credentials(
+            &self,
+            _browser: Option<&mut Browser>,
+            origin_url: Option<&CefString>,
+            is_proxy: ::std::os::raw::c_int,
+            _host: Option<&CefString>,
+            _port: ::std::os::raw::c_int,
+            realm: Option<&CefString>,
+            scheme: Option<&CefString>,
+            callback: Option<&mut AuthCallback>,
+        ) -> ::std::os::raw::c_int {
+            let Some(callback) = callback else {
+                return 0;
+            };
+            let id = self.shared.wait(Waiting::Login(callback.clone()));
+            self.shared.send(ViewEvent::Login {
+                id,
+                origin: text(origin_url),
+                proxy: is_proxy == 1,
+                realm: text(realm),
+                scheme: text(scheme),
+            });
+            1
+        }
+
         fn on_certificate_error(
             &self,
             _browser: Option<&mut Browser>,
@@ -929,6 +998,35 @@ wrap_dev_tools_message_observer! {
     }
 }
 
+wrap_keyboard_handler! {
+    struct Keys {
+        shared: Rc<Shared>,
+    }
+
+    impl KeyboardHandler {
+        fn on_pre_key_event(
+            &self,
+            _browser: Option<&mut Browser>,
+            event: Option<&KeyEvent>,
+            _os_event: Option<&mut sys::MSG>,
+            _is_keyboard_shortcut: Option<&mut ::std::os::raw::c_int>,
+        ) -> ::std::os::raw::c_int {
+            let Some(event) = event else {
+                return 0;
+            };
+            if event.type_ != KeyEventType::RAWKEYDOWN {
+                return 0;
+            }
+            let press = KeyPress {
+                key_code: event.windows_key_code,
+                modifiers: event.modifiers,
+                editable: event.focus_on_editable_field == 1,
+            };
+            i32::from((self.shared.owner.shortcuts)(&press))
+        }
+    }
+}
+
 wrap_client! {
     struct ViewClient {
         shared: Rc<Shared>,
@@ -950,6 +1048,10 @@ wrap_client! {
 
         fn dialog_handler(&self) -> Option<DialogHandler> {
             Some(FileDialogs::new(self.shared.clone()))
+        }
+
+        fn keyboard_handler(&self) -> Option<KeyboardHandler> {
+            Some(Keys::new(self.shared.clone()))
         }
 
         fn find_handler(&self) -> Option<FindHandler> {
@@ -1315,6 +1417,24 @@ impl ContentView {
                     }
                     callback.cont(Some(&mut list));
                 }
+                None => callback.cancel(),
+            },
+            Some(other) => {
+                self.shared.waiting.borrow_mut().insert(id, other);
+            }
+            None => {}
+        }
+    }
+
+    /// The browser's answer to [`ViewEvent::Login`]: `None` cancels.
+    pub fn answer_login(&self, id: u64, login: Option<(&str, &str)>) {
+        let waiting = self.shared.waiting.borrow_mut().remove(&id);
+        match waiting {
+            Some(Waiting::Login(callback)) => match login {
+                Some((user, password)) => callback.cont(
+                    Some(&CefString::from(user)),
+                    Some(&CefString::from(password)),
+                ),
                 None => callback.cancel(),
             },
             Some(other) => {

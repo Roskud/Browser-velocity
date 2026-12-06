@@ -206,6 +206,7 @@ pub fn run(report: &Path) -> i32 {
                 Some(downloads.join(name))
             }),
             navigation: Box::new(|_| true),
+            shortcuts: Box::new(|_| false),
             net: Arc::new(super::view::NetPolicy {
                 filter: Some(Arc::new(crate::privacy::FilterShared::default())),
                 blocked: Some(Box::new(|request| {
@@ -267,6 +268,7 @@ pub fn run(report: &Path) -> i32 {
                 events: Box::new(move |event| events.borrow_mut().push(event)),
                 download_path: Box::new(|_| None),
                 navigation: Box::new(|_| true),
+                shortcuts: Box::new(|_| false),
                 net: Default::default(),
             },
         );
