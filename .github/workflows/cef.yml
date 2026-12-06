@@ -43,9 +43,20 @@ jobs:
       - name: Build
         working-directory: engines/cef-probe
         run: cargo build --release 2>&1 | grep -v "^\s*Compiling " | tail -n 80
-      - name: What is next to the program
-        working-directory: engines/cef-probe/target/release
-        run: ls -la | head -n 60
+      - name: CEF's files next to the program
+        working-directory: engines/cef-probe
+        run: |
+          # cef-dll-sys copies them beside the target directory it guesses
+          # from its OUT_DIR, which the build directory of newer cargo moves;
+          # they are taken from where the archive was unpacked instead.
+          dll=$(find target -name libcef.dll -not -path "target/release/libcef.dll" | head -n 1)
+          echo "CEF from: $dll"
+          test -n "$dll"
+          from=$(dirname "$dll")
+          find "$from" -maxdepth 1 -type f ! -name "*.exe" -exec cp -f {} target/release/ \;
+          mkdir -p target/release/locales
+          cp -f "$from"/locales/* target/release/locales/
+          ls -la target/release | head -n 60
       - name: Run the probe
         working-directory: engines/cef-probe/target/release
         run: |
