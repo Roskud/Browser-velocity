@@ -42,6 +42,8 @@ pub struct ExtensionHost {
     /// The cookies as the last look found them (none before the first), for
     /// `cookies.onChanged`.
     cookies_seen: std::rc::Rc<RefCell<Option<Vec<cookies_api::Rec>>>>,
+    /// The downloads as the last look found them, for `downloads.onChanged`.
+    downloads_seen: Option<Vec<serde_json::Value>>,
 }
 
 impl ExtensionHost {
@@ -80,6 +82,7 @@ impl App {
             self.extension_host.next_tick = Some(now + TICK_EVERY);
             shared::with(|host| host.tick(now_ms()));
             self.look_for_cookie_changes();
+            self.look_for_download_changes();
         } else if self.extension_host.cookies_seen.borrow().is_none() {
             // The first look is at once: what happens before it would be
             // missed, and a page that listens has just begun to.
@@ -628,6 +631,31 @@ fn cookie_changes(
 }
 
 impl App {
+    /// `downloads.onCreated/onChanged/onErased`: while an extension listens,
+    /// the list of downloads is read once a tick and what differs from the
+    /// last look is told.
+    fn look_for_download_changes(&mut self) {
+        if !shared::with(|host| host.wants_download_changes()).unwrap_or(false) {
+            self.extension_host.downloads_seen = None;
+            return;
+        }
+        self.core.db_then(
+            |conn| Ok(crate::extensions::data_api::download_items(conn)),
+            move |app, result| {
+                let Ok(Ok(after)) = result else {
+                    return;
+                };
+                let before = app.extension_host.downloads_seen.replace(after.clone());
+                if let Some(before) = before {
+                    let events = crate::extensions::data_api::download_events(&before, &after);
+                    if !events.is_empty() {
+                        shared::with(|host| host.downloads_changed(&events));
+                    }
+                }
+            },
+        );
+    }
+
     /// `cookies.onChanged`: while an extension listens, the ordinary
     /// profile's cookies are looked at once a tick and what differs from the
     /// last look is told (the engine does not say when a cookie changes).

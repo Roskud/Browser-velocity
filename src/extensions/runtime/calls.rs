@@ -47,6 +47,8 @@ pub struct Extension {
     offscreen: bool,
     /// Its pages listen to `cookies.onChanged`.
     cookie_listener: bool,
+    /// Its pages listen to `downloads.onCreated`, `onChanged` or `onErased`.
+    download_listener: bool,
     /// Its notifications shown and not cleared, by id (`chrome.notifications`).
     notifications: BTreeMap<String, (String, String)>,
     /// `storage.session.setAccessLevel`: its content scripts may use its
@@ -119,6 +121,7 @@ impl Extension {
             notifications: BTreeMap::new(),
             offscreen: false,
             cookie_listener: false,
+            download_listener: false,
             session_for_content_scripts: false,
         }
     }
@@ -792,6 +795,32 @@ impl Runtime {
         self.extensions
             .values()
             .any(|ext| ext.cookie_listener && ext.access.has("cookies"))
+    }
+
+    /// Does an extension listen to the downloads' events?
+    pub fn wants_download_changes(&self) -> bool {
+        self.extensions
+            .values()
+            .any(|ext| ext.download_listener && ext.access.has("downloads"))
+    }
+
+    /// Downloads changed: `events` are (event name, its one argument).
+    pub fn downloads_changed(&self, events: &[(&'static str, Value)]) -> Effects {
+        let mut effects = Effects::default();
+        for ext in self.extensions.values() {
+            if !ext.download_listener || !ext.access.has("downloads") {
+                continue;
+            }
+            for (name, argument) in events {
+                let message = json!({"type": "event", "name": name, "args": [argument]});
+                for part in self.router.running_of(&ext.id) {
+                    if !matches!(part.place, Place::ContentScript { .. }) {
+                        effects.to(&part, message.clone());
+                    }
+                }
+            }
+        }
+        effects
     }
 
     /// Cookies changed (`removed`: gone; `cause` as `cookies.OnChangedCause`
@@ -1531,6 +1560,17 @@ impl Runtime {
                     return fail("The \"cookies\" permission is required.");
                 }
                 ext.cookie_listener = method == "cookies.listen";
+                Outcome::Now(Ok(None))
+            }
+            "downloads.listen" | "downloads.unlisten" => {
+                let ext = self
+                    .extensions
+                    .get_mut(extension)
+                    .expect("checked in from_part");
+                if !ext.access.has("downloads") {
+                    return fail("The \"downloads\" permission is required.");
+                }
+                ext.download_listener = method == "downloads.listen";
                 Outcome::Now(Ok(None))
             }
             "cookies.getAllCookieStores" => {

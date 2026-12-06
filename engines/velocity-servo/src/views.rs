@@ -1641,6 +1641,11 @@ impl ContentBackend for ServoContent {
     }
 
     fn stop(&self) {
+        // A page on its way is not the shown document's to stop: the
+        // engine aborts it, and the shown document stops its own loading.
+        if let Some(webview) = self.0.webview() {
+            webview.velocity_stop_loading();
+        }
         self.0.eval("window.stop()");
     }
 

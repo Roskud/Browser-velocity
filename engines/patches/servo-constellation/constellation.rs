@@ -1436,6 +1436,9 @@ where
             EmbedderToConstellationMessage::VelocitySetAudioVolume(webview_id, level) => {
                 self.velocity_set_audio_volume(webview_id, level);
             },
+            EmbedderToConstellationMessage::VelocityStopLoading(webview_id) => {
+                self.velocity_abort_pending_loads(webview_id, BrowsingContextId::from(webview_id));
+            },
             EmbedderToConstellationMessage::MediaSessionAction(action) => {
                 self.handle_media_session_action_msg(action);
             },

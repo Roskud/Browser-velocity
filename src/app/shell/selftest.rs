@@ -298,6 +298,8 @@ const PAINTED: &str = " (painted)";
 /// How long the file and color steps wait for their page before they close
 /// its tab and fail, short of their own timeout.
 const STEP_TAB_PATIENCE: Duration = Duration::from_secs(25);
+/// How long `/slow-page` takes to answer.
+const SLOW_PAGE_DELAY: Duration = Duration::from_secs(3);
 const CLICK_PATIENCE: Duration = Duration::from_millis(2000);
 
 fn hostile_page(internal_url: &str) -> String {
@@ -511,6 +513,21 @@ fn serve(
             let _ = stream.flush();
             thread::sleep(Duration::from_millis(100));
         }
+        return;
+    }
+    if path == "/slow-page" {
+        // A page that answers only after a while: time for the user to
+        // stop its loading.
+        thread::sleep(SLOW_PAGE_DELAY);
+        let mut stream = stream;
+        let body = "<!doctype html><html><head><meta charset=\"utf-8\"><title>Velocity Slow Page</title></head><body><p>slow</p></body></html>";
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(head.as_bytes());
+        let _ = stream.write_all(body.as_bytes());
+        let _ = stream.flush();
         return;
     }
     if path == "/cached-page" {
@@ -866,6 +883,10 @@ pub struct SelfTest {
     cached_tab: Option<TabId>,
     cached_stage: u8,
     cached_title: String,
+    /// The stop step's tab, its stage, and when the stage began.
+    stop_tab: Option<TabId>,
+    stop_stage: u8,
+    stop_at: Option<Instant>,
     /// When the color step clicked the color input, and how often.
     color_clicked: Option<Instant>,
     color_clicks: u32,
@@ -1374,6 +1395,11 @@ impl SelfTest {
                     run: step_hard_reload,
                 },
                 Step {
+                    name: "stop_cancels_a_page_on_its_way",
+                    timeout: second(30),
+                    run: step_stop,
+                },
+                Step {
                     name: "popup_document",
                     timeout: second(20),
                     run: step_overlay,
@@ -1666,6 +1692,9 @@ impl SelfTest {
             cached_tab: None,
             cached_stage: 0,
             cached_title: String::new(),
+            stop_tab: None,
+            stop_stage: 0,
+            stop_at: None,
             color_clicked: None,
             color_clicks: 0,
             theme_phase: 0,
@@ -3166,6 +3195,116 @@ fn step_hard_reload(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     }
 }
 
+/// Stop: a page on its way, asked for but not yet answered, does not come
+/// after the user stopped it, and the page that was there stays.
+fn step_stop(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    let page = test.server.url("/page1");
+    let slow = test.server.url("/slow-page");
+    let core = &mut app.core;
+    let Some(win) =
+        main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
+    else {
+        return Poll::Fail("no window".into());
+    };
+    if first {
+        test.stop_stage = 0;
+        test.stop_at = None;
+        test.stop_tab = Some(win.open_tab(
+            core,
+            &page,
+            crate::tabs::InsertAt::End,
+            true,
+            None,
+            crate::tabs::DEFAULT_CONTEXT,
+        ));
+        return Poll::Pending;
+    }
+    let Some(tab_id) = test.stop_tab else {
+        return Poll::Fail("the step was not started".into());
+    };
+    let (loading, title) = win
+        .strip
+        .get(tab_id)
+        .map(|tab| (tab.loading, tab.title.clone()))
+        .unwrap_or_default();
+    let asked = test.server.requests_for("/slow-page");
+    test.progress = Some(format!(
+        "stage {}; loading: {loading}; title: {title:?}; slow page asked {asked} time(s)",
+        test.stop_stage
+    ));
+    let end = |test: &mut SelfTest, win: &mut BrowserWindow, core: &mut super::Core, poll| {
+        win.close_tab(core, tab_id);
+        test.stop_tab = None;
+        poll
+    };
+    if test.step_started.elapsed() > STEP_TAB_PATIENCE {
+        let seen = test.progress.clone().unwrap_or_default();
+        return end(
+            test,
+            win,
+            core,
+            Poll::Fail(format!(
+                "no answer in {} s; {seen}",
+                STEP_TAB_PATIENCE.as_secs()
+            )),
+        );
+    }
+    let since = test.stop_at.map(|at| at.elapsed()).unwrap_or_default();
+    match test.stop_stage {
+        0 if !loading && title.starts_with("Velocity Test Page 1") => {
+            test.stop_stage = 1;
+            test.stop_at = Some(Instant::now());
+            win.navigate_display(core, tab_id, &slow, false, false);
+            Poll::Pending
+        }
+        // Asked for, and not answered yet: the user stops it.
+        1 if asked > 0 && since < SLOW_PAGE_DELAY / 2 => {
+            test.stop_stage = 2;
+            test.stop_at = Some(Instant::now());
+            win.run_command(core, Command::Stop);
+            Poll::Pending
+        }
+        1 if since >= SLOW_PAGE_DELAY / 2 => end(
+            test,
+            win,
+            core,
+            Poll::Fail(format!(
+                "the slow page was not asked for in {} ms",
+                (SLOW_PAGE_DELAY / 2).as_millis()
+            )),
+        ),
+        2 if title.contains("Slow") => end(
+            test,
+            win,
+            core,
+            Poll::Fail("the page that was stopped came all the same".into()),
+        ),
+        // Well past the time the server answered.
+        2 if since > SLOW_PAGE_DELAY + Duration::from_secs(2) => {
+            if loading || !title.starts_with("Velocity Test Page 1") {
+                let seen = test.progress.clone().unwrap_or_default();
+                return end(
+                    test,
+                    win,
+                    core,
+                    Poll::Fail(format!("after the stop: {seen}")),
+                );
+            }
+            end(
+                test,
+                win,
+                core,
+                Poll::Pass(format!(
+                    "a page on its way was stopped and did not come ({} s after the stop, with its server's answer {} s after it was asked for); the page that was there stayed",
+                    (SLOW_PAGE_DELAY + Duration::from_secs(2)).as_secs(),
+                    SLOW_PAGE_DELAY.as_secs()
+                )),
+            )
+        }
+        _ => Poll::Pending,
+    }
+}
+
 fn step_color(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     use crate::app::shell::platform::{answer_color_dialogs_with, color_dialogs_asked};
     if webview2() || development_shell() {
@@ -4255,6 +4394,8 @@ let lastHistory = null;
 let lastDom = null;
 chrome.webNavigation.onHistoryStateUpdated.addListener((details) => { lastHistory = details.url; });
 chrome.webNavigation.onDOMContentLoaded.addListener((details) => { lastDom = details.url; });
+chrome.downloads.onCreated.addListener(() => {});
+chrome.downloads.onChanged.addListener(() => {});
 const cookieEvents = [];
 chrome.cookies.onChanged.addListener((info) => { if (info.cookie.name === "vt") cookieEvents.push(info.removed ? "removed" : "added"); });
 const until = (test, ms) => new Promise((done) => { const started = Date.now(); const poll = () => (test() || Date.now() - started > ms ? done() : setTimeout(poll, 100)); poll(); });
