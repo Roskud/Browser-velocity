@@ -107,6 +107,11 @@ pub struct ViewCore {
     /// Pages' dialogs waiting for the user's answer, by request.
     dialogs: RefCell<HashMap<u64, SimpleDialog>>,
     next_request: Cell<u64>,
+    /// Made without an address, the view is loading Servo's empty first
+    /// document until it says that document is done; a load asked for
+    /// before then is dropped by Servo, so it waits here and goes then.
+    pub first_blank: Cell<bool>,
+    waiting_load: RefCell<Option<Url>>,
     pub engine: Weak<EngineState>,
 }
 
@@ -144,6 +149,8 @@ impl ViewCore {
             selects: RefCell::new(HashMap::new()),
             dialogs: RefCell::new(HashMap::new()),
             next_request: Cell::new(0),
+            first_blank: Cell::new(false),
+            waiting_load: RefCell::new(None),
             engine,
         }
     }
@@ -171,9 +178,27 @@ impl ViewCore {
             engine.download_target(self, &webview, shared);
         }
         match Url::parse(url) {
+            Ok(url) if self.first_blank.get() => *self.waiting_load.borrow_mut() = Some(url),
             Ok(url) => webview.load(url),
             Err(err) => tracing::warn!(%err, "an address Servo cannot load"),
         }
+    }
+
+    /// Whether what Servo tells is of the empty first document of a view
+    /// made without an address: the browser hears nothing of it. Once that
+    /// document is done, the load that waited for it goes.
+    fn of_first_blank(&self, webview: &WebView, status: Option<LoadStatus>) -> bool {
+        if !self.first_blank.get() {
+            return false;
+        }
+        if matches!(status, Some(LoadStatus::Complete | LoadStatus::Stopped)) {
+            self.first_blank.set(false);
+            if let Some(url) = self.waiting_load.borrow_mut().take() {
+                tracing::debug!("a load waited for the view's first document");
+                webview.load(url);
+            }
+        }
+        true
     }
 
     fn eval(&self, script: &str) {
@@ -217,6 +242,12 @@ impl ViewCore {
     fn set_visible(&self, visible: bool) {
         self.layer.visible.set(visible);
         if let Some(webview) = self.webview() {
+            tracing::debug!(
+                view = ?webview.id(),
+                visible,
+                unpainted = self.unpainted.get(),
+                "view shown or hidden"
+            );
             if visible {
                 webview.show();
                 if self.unpainted.replace(false) {
@@ -851,14 +882,19 @@ impl WebViewDelegate for ViewCore {
         // of its frames meanwhile (a background tab's animation would keep
         // the graphics busy for nothing).
         if !self.layer.visible.get() {
-            self.unpainted.set(true);
+            if !self.unpainted.replace(true) {
+                tracing::debug!(view = ?webview.id(), "a frame of a hidden view is kept for later");
+            }
             return;
         }
         webview.paint();
         self.surface.compose();
     }
 
-    fn notify_url_changed(&self, _webview: WebView, url: Url) {
+    fn notify_url_changed(&self, webview: WebView, url: Url) {
+        if self.of_first_blank(&webview, None) {
+            return;
+        }
         if let Kind::Content { shared } = &self.kind {
             let url = String::from(url);
             *shared.current_url.borrow_mut() = url.clone();
@@ -867,6 +903,9 @@ impl WebViewDelegate for ViewCore {
     }
 
     fn notify_page_title_changed(&self, webview: WebView, title: Option<String>) {
+        if self.of_first_blank(&webview, None) {
+            return;
+        }
         if let (Kind::Content { .. }, Some(failure)) =
             (&self.kind, title.as_deref().and_then(crate::neterror::read))
         {
@@ -914,7 +953,16 @@ impl WebViewDelegate for ViewCore {
     }
 
     fn notify_load_status_changed(&self, webview: WebView, status: LoadStatus) {
+        if self.of_first_blank(&webview, Some(status)) {
+            return;
+        }
         let url = webview.url().map(String::from).unwrap_or_default();
+        tracing::debug!(
+            view = ?webview.id(),
+            ?status,
+            visible = self.layer.visible.get(),
+            "load status"
+        );
         let shared = match &self.kind {
             Kind::Content { shared } => shared,
             // An extension's window is measured, then shown, once its page
@@ -1013,7 +1061,10 @@ impl WebViewDelegate for ViewCore {
         }
     }
 
-    fn notify_history_changed(&self, _webview: WebView, entries: Vec<Url>, current: usize) {
+    fn notify_history_changed(&self, webview: WebView, entries: Vec<Url>, current: usize) {
+        if self.of_first_blank(&webview, None) {
+            return;
+        }
         let history = (current > 0, current + 1 < entries.len());
         if self.history.replace(history) != history {
             if let Kind::Content { .. } = self.kind {

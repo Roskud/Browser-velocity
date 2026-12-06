@@ -510,6 +510,8 @@ impl EngineState {
             .hidpi_scale_factor(Scale::new(surface.scale.get() as f32));
         if let Some(url) = first_url {
             builder = builder.url(url);
+        } else {
+            core.first_blank.set(true);
         }
         let webview = builder.build();
         // Its way to the network, before its first request is sent (one

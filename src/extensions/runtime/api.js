@@ -706,6 +706,13 @@
     getAllCookieStores: api("cookies.getAllCookieStores"),
   };
 
+  // The tabs closed lately, and bringing one back.
+  const sessions = {
+    MAX_SESSION_RESULTS: 25,
+    getRecentlyClosed: api("sessions.getRecentlyClosed"),
+    restore: api("sessions.restore"),
+  };
+
   // History and bookmarks, to read.
   const history = {
     search: api("history.search"),
@@ -757,6 +764,9 @@
     },
     get history() {
       return has.has("history") ? history : undefined;
+    },
+    get sessions() {
+      return has.has("sessions") ? sessions : undefined;
     },
     get topSites() {
       return has.has("topSites") ? topSites : undefined;
