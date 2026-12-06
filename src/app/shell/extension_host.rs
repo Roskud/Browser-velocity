@@ -357,6 +357,45 @@ impl App {
                 return None;
             }
             // The host and the engine's layer keep these; they never come here.
+            Request::Search { text, new_tab, tab } => {
+                let url = self.core.search_engine().search_url(text);
+                let target = tab.and_then(|tab| self.window_of_tab(tab).map(|id| (id, Some(tab))));
+                let (id, tab) = match (new_tab, target) {
+                    (false, Some(found)) => found,
+                    (false, None) if tab.is_some() => {
+                        return Some(Err(format!("No tab with id: {}.", tab.unwrap_or_default())))
+                    }
+                    _ => {
+                        let Some(id) = self.window_for_extension(None) else {
+                            return Some(Err("No window to search in.".into()));
+                        };
+                        let active = self
+                            .windows
+                            .get(&id)
+                            .and_then(|win| win.strip.active_id())
+                            .filter(|_| !new_tab);
+                        (id, active)
+                    }
+                };
+                let core = &mut self.core;
+                let Some(win) = self.windows.get_mut(&id) else {
+                    return Some(Err("No window to search in.".into()));
+                };
+                match tab {
+                    Some(tab) => win.navigate_display(core, tab, &url, false, false),
+                    None => {
+                        win.open_tab(
+                            core,
+                            &url,
+                            crate::tabs::InsertAt::End,
+                            true,
+                            None,
+                            crate::tabs::DEFAULT_CONTEXT,
+                        );
+                    }
+                }
+                Ok(None)
+            }
             Request::Offscreen(_) | Request::ReloadExtension | Request::WebAuth { .. } => {
                 Err("An offscreen document is not the browser's to make.".into())
             }

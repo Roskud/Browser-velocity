@@ -207,6 +207,13 @@ pub enum Request {
     CreateTab(Create),
     UpdateTab(u64, Update),
     RemoveTabs(Vec<u64>),
+    /// `search.query`: the text searched for with the browser's search
+    /// engine, in a new tab or in `tab` (the active one when none).
+    Search {
+        text: String,
+        new_tab: bool,
+        tab: Option<u64>,
+    },
     /// `identity.launchWebAuthFlow`: the host opens the address in a tab and
     /// answers when it goes to the extension's redirect address.
     WebAuth {
@@ -1584,6 +1591,40 @@ impl Runtime {
                 }
                 ext.cookie_listener = method == "cookies.listen";
                 Outcome::Now(Ok(None))
+            }
+            "search.query" => {
+                if !self.extensions[extension].access.has("search") {
+                    return fail("The \"search\" permission is required.");
+                }
+                let details = arg(0);
+                let Some(text) = details
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty() && text.chars().count() <= 2048)
+                else {
+                    return fail("The text to search for is needed.");
+                };
+                let new_tab = match details.get("disposition").and_then(Value::as_str) {
+                    None | Some("CURRENT_TAB") => false,
+                    // A window of its own is a tab here.
+                    Some("NEW_TAB" | "NEW_WINDOW") => true,
+                    Some(_) => return fail("Invalid disposition."),
+                };
+                let tab = details.get("tabId").and_then(Value::as_u64);
+                if new_tab && tab.is_some() {
+                    return fail("A tab cannot be given for a new tab.");
+                }
+                self.request(
+                    caller,
+                    id,
+                    Request::Search {
+                        text: text.to_string(),
+                        new_tab,
+                        tab,
+                    },
+                    effects,
+                )
             }
             "identity.launchWebAuthFlow" => {
                 if !self.extensions[extension].access.has("identity") {

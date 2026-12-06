@@ -1803,6 +1803,54 @@ mod tests {
     }
 
     #[test]
+    fn a_search_goes_to_the_browser_with_the_permission_only() {
+        let dir = temp("search");
+        let mut searching = manifest();
+        searching["permissions"] = json!(["search"]);
+        let wanted = extension(&dir, searching);
+        let (mut host, log) = host(&dir);
+        host.sync(&[wanted], &|_| false);
+        host.part_started(background());
+        taken(&log);
+        let call = |host: &mut Host, id: u64, args: Value| {
+            host.message(
+                &background(),
+                "",
+                &json!({"type": "call", "id": id, "method": "search.query", "args": args}),
+            )
+        };
+        let out = call(
+            &mut host,
+            1,
+            json!([{"text": " rust servo ", "disposition": "NEW_TAB"}]),
+        );
+        assert!(matches!(&out.requests[..], [pending] if pending.request
+            == Request::Search { text: "rust servo".into(), new_tab: true, tab: None }));
+        let out = call(&mut host, 2, json!([{"text": "x", "tabId": 4}]));
+        assert!(matches!(&out.requests[..], [pending] if pending.request
+            == Request::Search { text: "x".into(), new_tab: false, tab: Some(4) }));
+        for bad in [
+            json!([{"text": ""}]),
+            json!([{"text": "x", "disposition": "ELSEWHERE"}]),
+        ] {
+            let out = call(&mut host, 3, bad);
+            assert!(out.requests.is_empty());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        // Without the permission: nothing.
+        let dir = temp("search-none");
+        let wanted = extension(&dir, manifest());
+        let (mut quiet, log) = super::tests::host(&dir);
+        quiet.sync(&[wanted], &|_| false);
+        quiet.part_started(background());
+        taken(&log);
+        let out = call(&mut quiet, 1, json!([{"text": "x"}]));
+        assert!(out.requests.is_empty());
+        assert!(taken(&log)[0].contains("permission is required"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_sign_in_page_ends_at_the_extension_s_redirect_address() {
         use super::super::dnr::{RequestInfo, ResourceType::MainFrame};
         let dir = temp("auth");

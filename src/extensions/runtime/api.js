@@ -818,6 +818,9 @@
     removeTree: api("bookmarks.removeTree"),
   };
 
+  // A search with the browser's search engine, shown in a tab.
+  const search = { query: api("search.query") };
+
   // Sign-in through a page the user is shown: it ends when the page goes to
   // the extension's redirect address (`https://<id>.chromiumapp.org/`), which
   // is never fetched. Only `interactive: true`: with nobody to ask there is
@@ -886,6 +889,9 @@
     },
     get topSites() {
       return has.has("topSites") ? topSites : undefined;
+    },
+    get search() {
+      return has.has("search") ? search : undefined;
     },
     get identity() {
       return has.has("identity") ? identity : undefined;
