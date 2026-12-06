@@ -293,6 +293,8 @@ pub fn run(report: &Path) -> i32 {
     let devtools_result: Rc<RefCell<Option<Result<String, String>>>> = Rc::default();
     let mut dialog_to_answer: Option<u64> = None;
     let mut preference_wanted = false;
+    let mut find_at: Option<Instant> = None;
+    let mut find_tries = 0u32;
     let mut step = Step::Loading;
     let mut runtime = Some(runtime);
     let mut view = Some(view);
@@ -373,6 +375,11 @@ pub fn run(report: &Path) -> i32 {
                         view.eval("location.href = '/file';");
                     }
                 }
+                ViewEvent::FindResult { matches, last, .. }
+                    if last && step == Step::Finding && matches == 0 && find_tries < 3 =>
+                {
+                    find_at = Some(Instant::now() + Duration::from_millis(500));
+                }
                 ViewEvent::FindResult { matches, last, .. } if last && step == Step::Finding => {
                     found.find_matches = Some(matches);
                     step = Step::Closing;
@@ -402,10 +409,10 @@ pub fn run(report: &Path) -> i32 {
                     if step == Step::Internal && title.contains("Velocity") && title != TITLE =>
                 {
                     found.internal_title = Some(title);
+                    // The page's script draws its text after the title: the
+                    // search waits a moment for it.
                     step = Step::Finding;
-                    if let Some(view) = &view {
-                        view.find("Velocity", false, false);
-                    }
+                    find_at = Some(Instant::now() + Duration::from_secs(1));
                 }
                 ViewEvent::Closed => {
                     found.closed_ms = Some(ms());
@@ -439,6 +446,13 @@ pub fn run(report: &Path) -> i32 {
             }
         }
 
+        if find_at.is_some_and(|at| Instant::now() >= at) {
+            find_at = None;
+            find_tries += 1;
+            if let Some(view) = &view {
+                view.find("Velocity", false, false);
+            }
+        }
         if std::mem::take(&mut preference_wanted) {
             if let Some(view) = &view {
                 found.borrow_mut().preference =
@@ -470,7 +484,7 @@ pub fn run(report: &Path) -> i32 {
             }
             std::process::exit(if ok { 0 } else { 1 });
         }
-        *control_flow = ControlFlow::WaitUntil(next);
+        *control_flow = ControlFlow::WaitUntil(find_at.map_or(next, |at| at.min(next)));
     })
 }
 
