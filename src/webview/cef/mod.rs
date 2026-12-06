@@ -57,6 +57,11 @@ pub fn start(settings: &RuntimeSettings, wake: Wake) -> Result<(), StartError> {
     Ok(())
 }
 
+/// CEF's root folder, once started: contexts keep their data in it.
+pub fn data_dir() -> Option<PathBuf> {
+    RUNTIME.with_borrow(|runtime| runtime.as_ref().map(|runtime| runtime.data_dir.clone()))
+}
+
 /// Whether CEF has been started by [`start`].
 pub fn is_started() -> bool {
     RUNTIME.with_borrow(Option::is_some)
@@ -270,6 +275,8 @@ pub enum StartError {
 pub struct Runtime {
     /// When CEF asked for its next turn of work.
     due: Cell<Option<Instant>>,
+    /// CEF's root folder: every context's folder is in it.
+    data_dir: PathBuf,
 }
 
 impl Runtime {
@@ -307,6 +314,7 @@ impl Runtime {
         scheme::serve_all();
         Ok(Runtime {
             due: Cell::new(Some(Instant::now())),
+            data_dir: settings.data_dir.clone(),
         })
     }
 

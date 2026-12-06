@@ -146,10 +146,36 @@ jobs:
           tail -n 120 "$TEMP"/velocity-cef-check-*/profile/engine.log 2>/dev/null || echo "no log"
           taskkill //F //T //IM velocity.exe 2>/dev/null || true
           exit $code
+      - name: The browser's self-test with CEF (informative while the views move)
+        # Stage 1 moves the views to CEF one by one: the self-test tells what
+        # works so far, and does not fail the run yet.
+        continue-on-error: true
+        working-directory: target/fastrel
+        run: |
+          set +e
+          taskkill //F //T //IM velocity.exe 2>/dev/null || true
+          data="$RUNNER_TEMP/velocity-cef-selftest"
+          report="$RUNNER_TEMP/cef-selftest-report.json"
+          rm -rf "$data" "$report"
+          timeout 240 ./velocity.exe --user-data-dir "$(cygpath -w "$data")" --self-test "$(cygpath -w "$report")" --log-level debug
+          code=$?
+          sleep 3
+          for i in $(seq 1 200); do
+            tasklist //FI "IMAGENAME eq velocity.exe" | grep -qi "velocity.exe" || break
+            sleep 1
+          done
+          echo "== self-test exit code $code =="
+          python -c "import json,sys; r=json.load(open(sys.argv[1],encoding='utf-8')); print('ok:', r.get('ok'), 'passed:', r.get('passed'), 'failed:', r.get('failed'), 'skipped:', r.get('skipped')); [print(' FAIL', s.get('name'), '-', str(s.get('detail',''))[:300]) for s in r.get('steps', []) if s.get('status') == 'fail']" "$report" || echo "no report"
+          echo "== browser log (tail) =="
+          tail -n 120 "$data/logs/velocity.log" 2>/dev/null || echo "no log"
+          taskkill //F //T //IM velocity.exe 2>/dev/null || true
+          test "$code" = 0
       - name: Keep the report
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: cef-check-report
-          path: ${{ runner.temp }}/cef-check-report.json
+          path: |
+            ${{ runner.temp }}/cef-check-report.json
+            ${{ runner.temp }}/cef-selftest-report.json
           if-no-files-found: ignore

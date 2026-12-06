@@ -1199,6 +1199,23 @@ fn show(host: &BrowserHost, visible: bool) {
     host.was_hidden(if visible { 0 } else { 1 });
 }
 
+/// How a page's window starts.
+#[derive(Debug, Clone, Copy)]
+pub struct Options {
+    pub visible: bool,
+    /// RGBA painted before the document renders.
+    pub background: (u8, u8, u8, u8),
+}
+
+impl Default for Options {
+    fn default() -> Options {
+        Options {
+            visible: true,
+            background: (255, 255, 255, 255),
+        }
+    }
+}
+
 /// A page in a child window of the browser's.
 pub struct ContentView {
     shared: Rc<Shared>,
@@ -1213,6 +1230,18 @@ impl ContentView {
         url: &str,
         context: &super::context::Context,
         owner: Owner,
+    ) -> ContentView {
+        Self::create_with(parent, bounds, url, context, owner, Options::default())
+    }
+
+    /// [`ContentView::create`] with how the page's window starts.
+    pub fn create_with(
+        parent: isize,
+        bounds: Pixels,
+        url: &str,
+        context: &super::context::Context,
+        owner: Owner,
+        options: Options,
     ) -> ContentView {
         let shared = Rc::new(Shared {
             owner,
@@ -1237,12 +1266,21 @@ impl ContentView {
                 return;
             }
             let mut client = ViewClient::new(made.clone(), LifeSpan::new(made.clone()));
-            let window_info = WindowInfo {
+            let mut window_info = WindowInfo {
                 runtime_style: RuntimeStyle::ALLOY,
                 ..WindowInfo::default()
             }
             .set_as_child(sys::HWND(parent as *mut _), &cef_rect(bounds));
-            let settings = BrowserSettings::default();
+            if !options.visible {
+                // Made hidden: no flash of a page that is not to be seen.
+                window_info.style &= !windows::Win32::UI::WindowsAndMessaging::WS_VISIBLE.0;
+            }
+            let (r, g, b, a) = options.background;
+            let settings = BrowserSettings {
+                // Painted before the document renders: no white flash.
+                background_color: u32::from_be_bytes([a, r, g, b]),
+                ..BrowserSettings::default()
+            };
             let created = browser_host_create_browser(
                 Some(&window_info),
                 Some(&mut client),
@@ -1282,6 +1320,37 @@ impl ContentView {
         let mut error = CefString::default();
         let took = context.set_preference(Some(&key), Some(&mut value), Some(&mut error)) == 1;
         Some((took, error.to_string()))
+    }
+
+    /// The page's own child window, once CEF has made it.
+    pub fn hwnd(&self) -> Option<isize> {
+        let browser = self.shared.browser.borrow().clone()?;
+        let handle = browser.host()?.window_handle();
+        Some(handle.0 as isize)
+    }
+
+    /// Puts the page's window above its siblings.
+    pub fn raise(&self) {
+        use windows::Win32::{
+            Foundation::HWND,
+            UI::WindowsAndMessaging::{
+                SetWindowPos, HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+            },
+        };
+        if let Some(hwnd) = self.hwnd() {
+            // SAFETY: CEF's live child window of this page.
+            unsafe {
+                let _ = SetWindowPos(
+                    HWND(hwnd as *mut _),
+                    Some(HWND_TOP),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+        }
     }
 
     pub fn is_created(&self) -> bool {

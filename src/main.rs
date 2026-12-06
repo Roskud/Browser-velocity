@@ -34,7 +34,12 @@ fn main() {
         }
     }
 
-    let args = match Args::parse(std::env::args().skip(1)) {
+    // Chromium, starting the browser again without an administrator's
+    // rights, adds a switch of its own: not the browser's to read.
+    let raw = std::env::args()
+        .skip(1)
+        .filter(|arg| !(cfg!(feature = "cef-engine") && arg == "--do-not-de-elevate"));
+    let args = match Args::parse(raw) {
         Ok(args) => args,
         Err(err) => {
             eprintln!("{PRODUCT_NAME}: {err}\n\n{USAGE}");

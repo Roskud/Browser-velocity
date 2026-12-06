@@ -54,12 +54,12 @@ pub const LIGHT_BACKGROUND: (u8, u8, u8, u8) = (232, 234, 240, 255);
 /// rectangle WebView2 otherwise gives it does not show a sharp corner past
 /// the page's own rounded border.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) const POPUP_RADIUS_DIP: f64 = 10.0;
+pub const POPUP_RADIUS_DIP: f64 = 10.0;
 
 /// A CSS radius, in the document's own DPI-independent pixels, as the
 /// physical pixels a window-clipping API needs at `dpi` (96 = 100%).
 #[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn physical_radius_px(radius_dip: f64, dpi: u32) -> i32 {
+pub fn physical_radius_px(radius_dip: f64, dpi: u32) -> i32 {
     (radius_dip * dpi as f64 / 96.0).round().max(0.0) as i32
 }
 
