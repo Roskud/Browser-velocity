@@ -91,6 +91,9 @@ jobs:
         shell: C:\PROGRA~1\Git\bin\bash.exe --noprofile --norc -e -o pipefail {0}
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The build and CEF stay between runs (target/ is not cleaned).
+          clean: false
       - name: Tools
         run: |
           rustc --version
