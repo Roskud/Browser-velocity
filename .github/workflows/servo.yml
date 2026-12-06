@@ -231,7 +231,7 @@ jobs:
             # exception (an NTSTATUS such as 0xC0000005) as 127.
             EXE="$(cygpath -w "$exe")" DATA="$(cygpath -w "$data")" REPORT="$(cygpath -w "$report")" \
               pwsh -NoProfile -Command '
-                # Servo's own warnings and errors, to a file of their own:
+                # The warnings and errors of Servo itself, to a file of their own:
                 # a stall of the engine may be told there and nowhere else.
                 $env:VELOCITY_SERVO_LOG = "1"
                 $env:RUST_LOG = "warn"
