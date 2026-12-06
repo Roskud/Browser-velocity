@@ -190,7 +190,13 @@ function out(text) { document.title = "Velocity Media: " + text; }
       var told = function () { if (isFinite(audio.duration)) done(audio.duration); };
       audio.onloadedmetadata = told;
       audio.ondurationchange = told;
-      audio.oncanplaythrough = function () { done(audio.duration); };
+      // GStreamer may still say Infinity when everything is loaded, and tell
+      // the length a moment later (`durationchange`, handled above): the
+      // page waits for that, and says what the element says only after 5 s.
+      audio.oncanplaythrough = function () {
+        if (isFinite(audio.duration)) done(audio.duration);
+        else setTimeout(function () { done(audio.duration); }, 5000);
+      };
       audio.onerror = function () { failed("the element could not open it (" + (audio.error && audio.error.code) + ")"); };
       audio.src = "/tone.wav";
       audio.load();
