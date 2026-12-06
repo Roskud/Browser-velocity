@@ -45,11 +45,14 @@ fn context_of(net: &NetContext) -> Result<Rc<Context>> {
     }
     let root = super::cef::data_dir()
         .ok_or_else(|| HostError::Platform("the web engine is not started".into()))?;
-    let folder = net
-        .data_dir
-        .file_name()
-        .map(|name| root.join(name))
-        .unwrap_or_else(|| root.join("default"));
+    // Apart from CEF's own `Default` (the global context's): Windows does
+    // not tell `default` from it, and two contexts may not share a folder.
+    let folder = root.join("contexts").join(
+        net.data_dir
+            .file_name()
+            .map(|name| name.to_os_string())
+            .unwrap_or_else(|| "default".into()),
+    );
     let context = Rc::new(
         Context::new(&ContextSpec {
             data_dir: Some(folder),
