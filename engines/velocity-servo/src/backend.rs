@@ -1016,6 +1016,7 @@ impl EngineState {
                 surface.compose();
             }
             WindowEvent::Destroyed => {
+                surface.set_gone();
                 self.surfaces.borrow_mut().remove(&id);
                 self.input.borrow_mut().remove(&id);
             }

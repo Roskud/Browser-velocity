@@ -68,6 +68,14 @@ pub struct Surface {
     pub background: Cell<(u8, u8, u8, u8)>,
     /// The views, bottom first.
     layers: RefCell<Vec<Weak<Layer>>>,
+    /// The window was destroyed (`WindowEvent::Destroyed`).
+    gone: Cell<bool>,
+}
+
+#[cfg(windows)]
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn IsWindow(hwnd: isize) -> i32;
 }
 
 impl Surface {
@@ -90,6 +98,7 @@ impl Surface {
             scale: Cell::new(window.scale_factor()),
             background: Cell::new(velocity_browser::webview::host::BACKGROUND),
             layers: RefCell::new(Vec::new()),
+            gone: Cell::new(false),
         })
     }
 
@@ -150,8 +159,35 @@ impl Surface {
         }
     }
 
+    /// The window is destroyed: nothing is drawn into it any more.
+    pub fn set_gone(&self) {
+        self.gone.set(true);
+    }
+
+    /// Can the window still be drawn into? A view of a closed window may
+    /// outlive it for a while (a callback of Servo's holds it), and its
+    /// frames still come: drawing then went to a window the system had
+    /// destroyed, and ANGLE ended the process (an unreachable state in
+    /// SurfaceD3D::checkForOutOfDateSwapChain, 0xC0000005 - Windows CI).
+    /// The system is asked too, for the time between the window's
+    /// destruction and its `Destroyed` event.
+    pub fn alive(&self) -> bool {
+        if self.gone.get() {
+            return false;
+        }
+        #[cfg(windows)]
+        if self.native != 0 {
+            // SAFETY: IsWindow only reads whether the handle names a window.
+            return unsafe { IsWindow(self.native) } != 0;
+        }
+        true
+    }
+
     /// Puts the window together from the views' pictures and shows it.
     pub fn compose(&self) {
+        if !self.alive() {
+            return;
+        }
         if let Err(err) = self.context.make_current() {
             tracing::warn!(?err, "the window's rendering context cannot be used");
             return;
