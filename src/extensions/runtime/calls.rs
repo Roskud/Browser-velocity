@@ -349,6 +349,9 @@ pub struct Runtime {
     /// The browser's windows, and the one the user is in.
     windows: Vec<super::windows_api::WindowInfo>,
     focused_window: Option<u64>,
+    /// The tab each page of an extension that is shown in one has
+    /// (`tabs.getCurrent`).
+    page_tabs: BTreeMap<Endpoint, u64>,
     /// Code given the engine to run, by its token, until it reports.
     executions: BTreeMap<u64, Running>,
     next_token: u64,
@@ -636,6 +639,7 @@ impl Runtime {
     /// A part stopped: its ports close at their other ends.
     pub fn part_stopped(&mut self, endpoint: &Endpoint) -> Effects {
         self.sealed.remove(endpoint);
+        self.page_tabs.remove(endpoint);
         let mut effects = Effects::default();
         for (port, other) in self.router.stopped(endpoint) {
             effects.to(&other, json!({"type": "port.closed", "port": port.id}));
@@ -778,6 +782,11 @@ impl Runtime {
             }
         }
         effects
+    }
+
+    /// The page `endpoint` is shown in tab `tab`.
+    pub fn page_in_tab(&mut self, endpoint: Endpoint, tab: u64) {
+        self.page_tabs.insert(endpoint, tab);
     }
 
     /// The engine could not make an offscreen document: there is none.
@@ -1286,6 +1295,24 @@ impl Runtime {
                     return fail("Either the '<all_urls>' or 'activeTab' permission is required.");
                 }
                 self.request(caller, id, Request::Capture(target.id), effects)
+            }
+            "tabs.getCurrent" => {
+                // The tab of a page of the extension shown in one; nothing
+                // for its background, its windows and its popup.
+                let found = self
+                    .page_tabs
+                    .get(&caller.endpoint)
+                    .and_then(|tab| self.visible_tab(extension, *tab, tabs));
+                match found {
+                    Some(tab) => {
+                        let ext = &self.extensions[extension];
+                        ok(tab_json(
+                            tab,
+                            ext.access.may_see_url(&tab.url, Some(tab.id)),
+                        ))
+                    }
+                    None => Outcome::Now(Ok(None)),
+                }
             }
             "tabs.getZoom" => {
                 let tab = arg(0).as_u64().or_else(|| self.active_tab(caller, tabs));
@@ -3287,6 +3314,41 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("permission"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_page_shown_in_a_tab_knows_its_tab() {
+        let dir = temp("get-current");
+        let mut runtime = runtime(SKIP, &dir);
+        let background = part(Place::Background);
+        let options = part(Place::Page(9));
+        runtime.part_started(background.clone());
+        runtime.part_started(options.clone());
+        runtime.page_in_tab(options.clone(), 3);
+        let tabs = vec![tab(
+            3,
+            "chrome-extension://abcdefghijklmnopabcdefghijklmnop/options.html",
+            true,
+            false,
+        )];
+        let asked = |runtime: &mut Runtime, who: Place| {
+            let caller = caller(who, &format!("chrome-extension://{ID}/options.html"));
+            runtime.from_part(&caller, &call(1, "tabs.getCurrent", json!([])), &tabs)
+        };
+        assert_eq!(
+            asked(&mut runtime, Place::Page(9)).send[0].1["value"]["id"],
+            3
+        );
+        // Its background and popup have none: undefined.
+        let none = asked(&mut runtime, Place::Background);
+        assert_eq!(none.send[0].1, json!({"type": "result", "id": 1}));
+        // The page goes: the tab is forgotten.
+        runtime.part_stopped(&options);
+        assert_eq!(
+            asked(&mut runtime, Place::Page(9)).send[0].1,
+            json!({"type": "result", "id": 1})
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

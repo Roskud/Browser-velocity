@@ -506,6 +506,11 @@ impl Host {
         self.runtime.part_sealed(endpoint);
     }
 
+    /// The page `endpoint` of an extension is shown in tab `tab`.
+    pub fn page_in_tab(&mut self, endpoint: Endpoint, tab: u64) {
+        self.runtime.page_in_tab(endpoint, tab);
+    }
+
     /// A part's page or frame went away.
     pub fn part_stopped(&mut self, endpoint: &Endpoint) {
         let effects = self.runtime.part_stopped(endpoint);
