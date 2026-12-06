@@ -37,12 +37,39 @@ pub(super) fn message(name: &str, id: Option<i32>, text: &str) -> Option<Process
     Some(message)
 }
 
-/// The script around the browser's, so that its value comes back as JSON.
-pub(super) fn wrap_for_result(script: &str) -> String {
-    let literal = serde_json::to_string(script).unwrap_or_else(|_| "\"\"".into());
-    format!(
-        "(function(){{var v=(0,eval)({literal});var j=JSON.stringify(v);return j===undefined?'null':j;}})()"
-    )
+/// Runs the browser's script in a frame's context and gives its value as
+/// JSON (`null` for what JSON has no word for; empty when it threw). V8
+/// compiles the script itself: no `eval` of the page's, which the
+/// Content-Security-Policy of the browser's own pages forbids.
+fn evaluate(context: &V8Context, script: &str) -> String {
+    if context.enter() != 1 {
+        return String::new();
+    }
+    let mut json = String::new();
+    let mut value = None;
+    let mut thrown = None;
+    if context.eval(
+        Some(&cef(script)),
+        None,
+        0,
+        Some(&mut value),
+        Some(&mut thrown),
+    ) == 1
+    {
+        json = "null".into();
+        let stringify = context
+            .global()
+            .and_then(|global| global.value_bykey(Some(&cef("JSON"))))
+            .and_then(|mut json_object| {
+                let function = json_object.value_bykey(Some(&cef("stringify")))?;
+                function.execute_function(Some(&mut json_object), Some(&[value]))
+            });
+        if let Some(text) = stringify.filter(|text| text.is_string() == 1) {
+            json = CefString::from(&text.string_value()).to_string();
+        }
+    }
+    context.exit();
+    json
 }
 
 wrap_v8_handler! {
@@ -123,20 +150,10 @@ wrap_render_process_handler! {
             };
             let id = args.int(0);
             let script = CefString::from(&args.string(1)).to_string();
-            let mut json = String::new();
-            if let Some(context) = frame.v8_context() {
-                if context.enter() == 1 {
-                    let mut value = None;
-                    let mut thrown = None;
-                    let code = cef(&wrap_for_result(&script));
-                    if context.eval(Some(&code), None, 0, Some(&mut value), Some(&mut thrown)) == 1 {
-                        if let Some(value) = value.filter(|value| value.is_string() == 1) {
-                            json = CefString::from(&value.string_value()).to_string();
-                        }
-                    }
-                    context.exit();
-                }
-            }
+            let json = frame
+                .v8_context()
+                .map(|context| evaluate(&context, &script))
+                .unwrap_or_default();
             if let Some(mut answer) = message_with_id(EVAL_RESULT, id, &json) {
                 frame.send_process_message(ProcessId::BROWSER, Some(&mut answer));
             }
