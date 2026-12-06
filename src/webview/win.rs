@@ -2667,6 +2667,7 @@ fn attach_context_menu(
                         com_string(|v| about.SelectionText(v)),
                     ),
                     choice_list: false,
+                    is_editable: com_bool(|v| about.IsEditable(v)),
                 };
                 // Raw pixels from the view's corner; the browser lays out in
                 // logical pixels.
