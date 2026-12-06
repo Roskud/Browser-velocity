@@ -125,6 +125,8 @@ struct Found {
     eval_json: Option<String>,
     internal_title: Option<String>,
     dialogs: u32,
+    find_matches: Option<i32>,
+    devtools: Option<Result<String, String>>,
     private_title_ms: Option<u128>,
     private_error: Option<String>,
     confirm_json: Option<String>,
@@ -273,6 +275,7 @@ pub fn run(report: &Path) -> i32 {
     // Apart from `found`: a script's answer may come while it is borrowed.
     let eval_result: Rc<RefCell<Option<String>>> = Rc::default();
     let confirm_result: Rc<RefCell<Option<String>>> = Rc::default();
+    let devtools_result: Rc<RefCell<Option<Result<String, String>>>> = Rc::default();
     let mut dialog_to_answer: Option<u64> = None;
     let mut step = Step::Loading;
     let mut runtime = Some(runtime);
@@ -337,9 +340,19 @@ pub fn run(report: &Path) -> i32 {
                     found.script_ms = Some(ms());
                     step = Step::Download;
                     if let Some(view) = &view {
+                        view.find("CEF", false, false);
+                        let answer = devtools_result.clone();
+                        view.devtools_call(
+                            "Runtime.evaluate",
+                            r#"{"expression":"6 * 7","returnByValue":true}"#,
+                            move |result| *answer.borrow_mut() = Some(result),
+                        );
                         // The page starts the download, as a link would.
                         view.eval("location.href = '/file';");
                     }
+                }
+                ViewEvent::FindResult { matches, last, .. } if last => {
+                    found.find_matches.get_or_insert(matches);
                 }
                 ViewEvent::Loaded(status) => {
                     found.loaded_status.get_or_insert(status);
@@ -399,6 +412,9 @@ pub fn run(report: &Path) -> i32 {
         if let (Some(id), Some(view)) = (dialog_to_answer.take(), &view) {
             view.answer_dialog(id, true, None);
         }
+        if let Some(result) = devtools_result.borrow_mut().take() {
+            found.borrow_mut().devtools = Some(result);
+        }
         if let Some(json) = confirm_result.borrow_mut().take() {
             found.borrow_mut().confirm_json = Some(json);
         }
@@ -449,6 +465,11 @@ fn write_report(path: &Path, found: &Found, failure: Option<&str>, started: Inst
         "eval_json": found.eval_json,
         "internal_title": found.internal_title,
         "dialogs": found.dialogs,
+        "find_matches": found.find_matches,
+        "devtools": found.devtools.as_ref().map(|result| match result {
+            Ok(text) => json!({"ok": text}),
+            Err(text) => json!({"error": text}),
+        }),
         "private_title_ms": found.private_title_ms,
         "private_error": found.private_error,
         "proxied_requests": PROXIED.load(std::sync::atomic::Ordering::SeqCst),
@@ -477,6 +498,14 @@ fn write_report(path: &Path, found: &Found, failure: Option<&str>, started: Inst
             "private_context_only_through_the_proxy",
             found.private_title_ms.is_some()
                 && PROXIED.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+        ),
+        ("find_in_page", found.find_matches.is_some_and(|n| n >= 1)),
+        (
+            "devtools_method",
+            found
+                .devtools
+                .as_ref()
+                .is_some_and(|result| result.as_ref().is_ok_and(|text| text.contains("42"))),
         ),
         (
             "confirm_answered_by_the_browser",

@@ -117,9 +117,19 @@ pub enum ViewEvent {
         code: i32,
         text: String,
     },
+    /// What a search in the page found (`ContentView::find`).
+    FindResult {
+        matches: i32,
+        active: i32,
+        last: bool,
+    },
     /// The browser is gone: the view may be dropped.
     Closed,
 }
+
+/// What is done with the answer of a DevTools method: its JSON result, or
+/// the error's.
+type DevtoolsDone = Box<dyn FnOnce(Result<String, String>)>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DialogKind {
@@ -231,6 +241,10 @@ struct Shared {
     owner: Owner,
     evals: RefCell<HashMap<i32, EvalDone>>,
     waiting: RefCell<HashMap<u64, Waiting>>,
+    devtools: RefCell<HashMap<i32, DevtoolsDone>>,
+    next_devtools: Cell<i32>,
+    /// Held while DevTools answers are wanted.
+    devtools_observer: RefCell<Option<Registration>>,
     next_waiting: Cell<u64>,
     next_eval: Cell<i32>,
     browser: RefCell<Option<Browser>>,
@@ -394,6 +408,12 @@ wrap_life_span_handler! {
         fn on_before_close(&self, _browser: Option<&mut Browser>) {
             self.shared.browser.borrow_mut().take();
             self.shared.refuse_all();
+            self.shared.devtools_observer.borrow_mut().take();
+            let calls: Vec<DevtoolsDone> =
+                self.shared.devtools.borrow_mut().drain().map(|(_, done)| done).collect();
+            for done in calls {
+                done(Err("the page closed".into()));
+            }
             // Scripts still waiting get nothing.
             let waiting: Vec<EvalDone> =
                 self.shared.evals.borrow_mut().drain().map(|(_, done)| done).collect();
@@ -750,6 +770,52 @@ wrap_request_handler! {
     }
 }
 
+wrap_find_handler! {
+    struct Finds {
+        shared: Rc<Shared>,
+    }
+
+    impl FindHandler {
+        fn on_find_result(
+            &self,
+            _browser: Option<&mut Browser>,
+            _identifier: ::std::os::raw::c_int,
+            count: ::std::os::raw::c_int,
+            _selection_rect: Option<&cef::Rect>,
+            active_match_ordinal: ::std::os::raw::c_int,
+            final_update: ::std::os::raw::c_int,
+        ) {
+            self.shared.send(ViewEvent::FindResult {
+                matches: count,
+                active: active_match_ordinal,
+                last: final_update == 1,
+            });
+        }
+    }
+}
+
+wrap_dev_tools_message_observer! {
+    struct DevtoolsAnswers {
+        shared: Rc<Shared>,
+    }
+
+    impl DevToolsMessageObserver {
+        fn on_dev_tools_method_result(
+            &self,
+            _browser: Option<&mut Browser>,
+            message_id: ::std::os::raw::c_int,
+            success: ::std::os::raw::c_int,
+            result: Option<&[u8]>,
+        ) {
+            let done = self.shared.devtools.borrow_mut().remove(&message_id);
+            if let Some(done) = done {
+                let text = String::from_utf8_lossy(result.unwrap_or_default()).into_owned();
+                done(if success == 1 { Ok(text) } else { Err(text) });
+            }
+        }
+    }
+}
+
 wrap_client! {
     struct ViewClient {
         shared: Rc<Shared>,
@@ -771,6 +837,10 @@ wrap_client! {
 
         fn dialog_handler(&self) -> Option<DialogHandler> {
             Some(FileDialogs::new(self.shared.clone()))
+        }
+
+        fn find_handler(&self) -> Option<FindHandler> {
+            Some(Finds::new(self.shared.clone()))
         }
 
         fn request_handler(&self) -> Option<RequestHandler> {
@@ -943,6 +1013,9 @@ impl ContentView {
             evals: RefCell::default(),
             next_eval: Cell::new(1),
             waiting: RefCell::default(),
+            devtools: RefCell::default(),
+            next_devtools: Cell::new(1),
+            devtools_observer: RefCell::new(None),
             next_waiting: Cell::new(1),
             browser: RefCell::new(None),
             pending: RefCell::new(Pending::default()),
@@ -1137,6 +1210,85 @@ impl ContentView {
                 EditCommand::Paste => frame.paste(),
                 EditCommand::Delete => frame.del(),
                 EditCommand::SelectAll => frame.select_all(),
+            }
+        });
+    }
+
+    /// Searches the page; results come as [`ViewEvent::FindResult`].
+    pub fn find(&self, text: &str, backwards: bool, next: bool) {
+        self.with_host(|host| {
+            host.find(
+                Some(&CefString::from(text)),
+                i32::from(!backwards),
+                0,
+                i32::from(next),
+            )
+        });
+    }
+
+    /// Ends the search, keeping the found text selected.
+    pub fn find_stop(&self) {
+        self.with_host(|host| host.stop_finding(0));
+    }
+
+    /// Prints with the system's print dialog.
+    pub fn print(&self) {
+        self.with_host(|host| host.print());
+    }
+
+    pub fn set_muted(&self, muted: bool) {
+        self.with_host(|host| host.set_audio_muted(i32::from(muted)));
+    }
+
+    /// Opens DevTools in a window of their own.
+    pub fn open_devtools(&self) {
+        self.with_host(|host| {
+            let window_info = WindowInfo::default();
+            host.show_dev_tools(Some(&window_info), None, None, None);
+        });
+    }
+
+    /// Calls a method of the DevTools protocol (`params` is a JSON object);
+    /// `done` gets the JSON result or the error.
+    pub fn devtools_call(
+        &self,
+        method: &str,
+        params: &str,
+        done: impl FnOnce(Result<String, String>) + 'static,
+    ) {
+        let browser = self.shared.browser.borrow().clone();
+        let Some(host) = browser.and_then(|browser| browser.host()) else {
+            done(Err("no page".into()));
+            return;
+        };
+        let params: serde_json::Value = match serde_json::from_str(params) {
+            Ok(params @ serde_json::Value::Object(_)) => params,
+            _ => {
+                done(Err("params must be a JSON object".into()));
+                return;
+            }
+        };
+        if self.shared.devtools_observer.borrow().is_none() {
+            let mut observer = DevtoolsAnswers::new(self.shared.clone());
+            *self.shared.devtools_observer.borrow_mut() =
+                host.add_dev_tools_message_observer(Some(&mut observer));
+        }
+        let id = self.shared.next_devtools.get();
+        self.shared.next_devtools.set(id.wrapping_add(1).max(1));
+        let message = serde_json::json!({"id": id, "method": method, "params": params}).to_string();
+        self.shared.devtools.borrow_mut().insert(id, Box::new(done));
+        if host.send_dev_tools_message(Some(message.as_bytes())) != 1 {
+            let done = self.shared.devtools.borrow_mut().remove(&id);
+            if let Some(done) = done {
+                done(Err("CEF did not take the message".into()));
+            }
+        }
+    }
+
+    fn with_host(&self, act: impl FnOnce(&BrowserHost)) {
+        self.with_browser(|browser| {
+            if let Some(host) = browser.host() {
+                act(&host);
             }
         });
     }
