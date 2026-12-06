@@ -1311,6 +1311,13 @@ impl SelfTest {
             Poll::Skip(detail) => ("skip", detail),
         };
         tracing::info!(step = name, status, detail = %detail, "self-test step");
+        // The engine's downloads window opens over the page as a download
+        // starts: it is not left over the page for the next step.
+        for win in app.windows.values() {
+            for view in win.views.values() {
+                view.close_download_dialog();
+            }
+        }
         if status == "fail" {
             // Whatever the step left behind must not fail the next ones: a
             // popup on screen, a proxy mode that holds tabs back, a private
@@ -6415,8 +6422,8 @@ fn step_program_download(test: &mut SelfTest, app: &mut App, first: bool) -> Pol
                             .into(),
                     );
                 }
-                // The other way round: the browser's list opened (its
-                // button pressed) closes the engine's window.
+                // The downloads button (and Ctrl+J) shows the engine's
+                // window, not a list of the browser's over it.
                 win.open_overlay(
                     core,
                     "downloads",
@@ -6429,13 +6436,15 @@ fn step_program_download(test: &mut SelfTest, app: &mut App, first: bool) -> Pol
                 test.extension_since = Some(Instant::now());
                 return Poll::Pending;
             }
-            if open == Some(true) {
-                if since.elapsed() < Duration::from_secs(3) {
-                    return Poll::Pending;
-                }
+            if win.overlay_kind() == Some("downloads") {
+                return Poll::Fail(
+                    "the downloads button opened a list of the browser's, not the engine's window"
+                        .into(),
+                );
+            }
+            if open != Some(true) {
                 return Poll::Fail(format!(
-                    "the browser's list of downloads opened over the engine's window, which stayed open (the browser's popup now: {:?})",
-                    win.overlay_kind()
+                    "the downloads button did not leave the engine's window open ({open:?})"
                 ));
             }
             win.close_overlay(core, "the self-test has seen it");
@@ -6451,7 +6460,7 @@ fn step_program_download(test: &mut SelfTest, app: &mut App, first: bool) -> Pol
                 view.close_download_dialog();
             }
             Poll::Pass(format!(
-                "the engine held it for the user's decision with all {} bytes there; its downloads window, where that is decided, was opened for it with no list of the browser's under it, and closed when that list was opened; the files of it in the folder: {files:?}; cancelled",
+                "the engine held it for the user's decision with all {} bytes there; its downloads window, where that is decided, was opened for it with no list of the browser's over it, and the downloads button shows that window; the files of it in the folder: {files:?}; cancelled",
                 row.total_bytes
             ))
         }

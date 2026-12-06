@@ -1997,6 +1997,19 @@ impl ContentView {
         done(Err("pictures of a page are taken by WebView2 only".into()));
     }
 
+    /// Shows the engine's own downloads window over this view, the list of
+    /// downloads. False where the engine has none.
+    pub fn open_download_dialog(&self) -> bool {
+        #[cfg(windows)]
+        {
+            super::win::open_download_dialog(&self.webview)
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
     /// Closes the engine's own downloads window over this view: the
     /// browser's list of downloads opens in its place.
     pub fn close_download_dialog(&self) {

@@ -1089,10 +1089,7 @@ pub fn download_dialog_open(webview: &WebView) -> Option<bool> {
 }
 
 /// Closes the engine's own downloads window over `webview`, if it is open.
-/// The browser no longer asks for it: should it still be opening (asked
-/// for a moment ago), it is closed as it opens (see `DIALOG_ASKED`).
 pub fn close_download_dialog(webview: &WebView) {
-    DIALOG_ASKED.with(|asked| asked.set(false));
     // SAFETY: a plain call on a live WebView.
     unsafe {
         if let Ok(core) = webview.webview().cast::<ICoreWebView2_9>() {
@@ -1101,42 +1098,22 @@ pub fn close_download_dialog(webview: &WebView) {
     }
 }
 
-thread_local! {
-    /// The browser asked for the engine's own downloads window (the user's
-    /// "Review"): the one time it opens, it stays. Opened by the engine of
-    /// itself, as a program it holds for a decision starts downloading, it
-    /// is closed at once - the browser's own downloads list is shown then,
-    /// and two lists of downloads over each other were the result.
-    static DIALOG_ASKED: Cell<bool> = const { Cell::new(false) };
-}
-
-/// Keeps the engine's own downloads window to the times the browser asks
-/// for it (see `DIALOG_ASKED`).
-fn keep_download_dialog_to_asked(webview: &ICoreWebView2) {
-    // SAFETY: registering an event handler on a live WebView.
+/// Puts the engine's own downloads window where the browser's downloads
+/// button is: the top right corner of the page, a little below its edge.
+/// It is the browser's only list of downloads (WebView2 holds the decisions
+/// about programs it distrusts there, and the browser has no other way to
+/// ask the user them).
+fn place_download_dialog(webview: &ICoreWebView2) {
+    // SAFETY: plain property setters on a live WebView.
     unsafe {
         let Ok(core) = webview.cast::<ICoreWebView2_9>() else {
             return;
         };
-        let mut token = 0i64;
-        let _ = core.add_IsDefaultDownloadDialogOpenChanged(
-            &IsDefaultDownloadDialogOpenChangedEventHandler::create(Box::new(|sender, _| {
-                let Some(sender) = sender else {
-                    return Ok(());
-                };
-                let Ok(core) = sender.cast::<ICoreWebView2_9>() else {
-                    return Ok(());
-                };
-                let open = com_bool(|v| core.IsDefaultDownloadDialogOpen(v));
-                if !open {
-                    DIALOG_ASKED.with(|asked| asked.set(false));
-                } else if !DIALOG_ASKED.with(Cell::get) {
-                    let _ = core.CloseDefaultDownloadDialog();
-                }
-                Ok(())
-            })),
-            &mut token,
+        let _ = core.SetDefaultDownloadDialogCornerAlignment(
+            COREWEBVIEW2_DEFAULT_DOWNLOAD_DIALOG_CORNER_ALIGNMENT_TOP_RIGHT,
         );
+        let _ =
+            core.SetDefaultDownloadDialogMargin(windows::Win32::Foundation::POINT { x: 12, y: 6 });
     }
 }
 
@@ -1194,7 +1171,6 @@ pub fn capture_png(
 /// Opens the engine's own downloads window over `webview` (see
 /// `DownloadAction::Review`). False if this engine has none.
 pub fn open_download_dialog(webview: &WebView) -> bool {
-    DIALOG_ASKED.with(|asked| asked.set(true));
     // SAFETY: a plain call on a live WebView.
     unsafe {
         webview
@@ -2052,9 +2028,11 @@ impl DownloadTracker {
         let mut total = -1i64;
         let _ = operation.TotalBytesToReceive(&mut total);
         args.SetResultFilePath(&HSTRING::from(path.as_os_str()))?;
-        // The browser has its own downloads UI - but see above.
-        let held = crate::downloads::engine_may_hold(&path.to_string_lossy());
-        args.SetHandled(!held)?;
+        // The engine's own downloads window is the list of downloads: it
+        // opens by itself as a download starts and holds the user's
+        // decisions about programs (SmartScreen); the browser keeps the
+        // records, the folder, and the pause, resume and cancel.
+        args.SetHandled(false)?;
 
         let key = self.next_key.get();
         self.next_key.set(key + 1);
@@ -2199,7 +2177,7 @@ fn attach_downloads(
     pending: PendingSaves,
 ) -> WinResult<()> {
     let core4 = webview.webview().cast::<ICoreWebView2_4>()?;
-    keep_download_dialog_to_asked(&webview.webview());
+    place_download_dialog(&webview.webview());
     let tracker = Rc::new(DownloadTracker {
         sink: sink.clone(),
         operations,

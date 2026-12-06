@@ -2165,6 +2165,18 @@ impl BrowserWindow {
         if !anchor.is_finite() {
             return;
         }
+        // The list of downloads is the engine's own window where the engine
+        // has one (WebView2): the downloads button, Ctrl+J and the menu show
+        // that, and the browser makes no second list over it.
+        if kind == "downloads" && request.is_none() {
+            let shown = self
+                .active_view()
+                .is_some_and(|view| view.open_download_dialog());
+            if shown {
+                self.close_overlay(core, "the engine's downloads window opens");
+                return;
+            }
+        }
         // Clicking the button of the popup that is already open closes it.
         if self.overlay_open.as_ref().map(|o| o.kind.as_str()) == Some(kind) && request.is_none() {
             self.close_overlay(core, "its button was pressed again");
