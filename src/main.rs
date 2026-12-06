@@ -19,9 +19,15 @@ fn main() {
         if let Some(code) = velocity_browser::webview::cef::run_subprocess() {
             std::process::exit(code);
         }
-        let mut raw = std::env::args().skip(1);
-        if raw.next().as_deref() == Some("--cef-check") {
-            let report = raw.next().unwrap_or_else(|| "cef-check.json".into());
+        // Anywhere on the line: Chromium, starting itself again without an
+        // administrator's rights, puts its own switches among ours.
+        let raw: Vec<String> = std::env::args().skip(1).collect();
+        if raw.iter().any(|arg| arg == "--cef-check") {
+            let report = raw
+                .iter()
+                .find(|arg| !arg.starts_with("--"))
+                .cloned()
+                .unwrap_or_else(|| "cef-check.json".into());
             std::process::exit(velocity_browser::webview::cef::check::run(
                 std::path::Path::new(&report),
             ));
