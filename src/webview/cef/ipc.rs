@@ -108,17 +108,67 @@ fn readonly() -> V8Propertyattribute {
     V8Propertyattribute::from(sys::cef_v8_propertyattribute_t::V8_PROPERTY_ATTRIBUTE_READONLY)
 }
 
+/// The key of the scripts a page runs at the start of each document, in
+/// the browser's `extra_info` for it.
+pub(super) const DOCUMENT_SCRIPTS: &str = "velocity.document_scripts";
+
+thread_local! {
+    /// The scripts each page of this renderer runs at the start of every
+    /// document, before the document's own (by browser id).
+    static SCRIPTS: std::cell::RefCell<std::collections::HashMap<i32, Vec<String>>> =
+        std::cell::RefCell::default();
+}
+
 wrap_render_process_handler! {
     pub(super) struct Renderer;
 
     impl RenderProcessHandler {
+        fn on_browser_created(
+            &self,
+            browser: Option<&mut Browser>,
+            extra_info: Option<&mut DictionaryValue>,
+        ) {
+            let (Some(browser), Some(extra_info)) = (browser, extra_info) else {
+                return;
+            };
+            let Some(list) = extra_info.list(Some(&cef(DOCUMENT_SCRIPTS))) else {
+                return;
+            };
+            let scripts: Vec<String> = (0..list.size())
+                .map(|index| CefString::from(&list.string(index)).to_string())
+                .filter(|script| !script.is_empty())
+                .collect();
+            if !scripts.is_empty() {
+                SCRIPTS.with_borrow_mut(|all| all.insert(browser.identifier(), scripts));
+            }
+        }
+
+        fn on_browser_destroyed(&self, browser: Option<&mut Browser>) {
+            if let Some(browser) = browser {
+                SCRIPTS.with_borrow_mut(|all| all.remove(&browser.identifier()));
+            }
+        }
+
         fn on_context_created(
             &self,
-            _browser: Option<&mut Browser>,
+            browser: Option<&mut Browser>,
             _frame: Option<&mut Frame>,
             context: Option<&mut V8Context>,
         ) {
-            let Some(global) = context.and_then(|context| context.global()) else {
+            let Some(context) = context else {
+                return;
+            };
+            // The page's scripts for every document, before its own run (as
+            // WebView2's scripts on document creation).
+            let scripts = browser
+                .and_then(|browser| SCRIPTS.with_borrow(|all| all.get(&browser.identifier()).cloned()))
+                .unwrap_or_default();
+            for script in &scripts {
+                let mut value = None;
+                let mut thrown = None;
+                context.eval(Some(&cef(script)), None, 0, Some(&mut value), Some(&mut thrown));
+            }
+            let Some(global) = context.global() else {
                 return;
             };
             let mut handler = PostMessage::new();

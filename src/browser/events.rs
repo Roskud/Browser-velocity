@@ -1023,6 +1023,7 @@ impl BrowserWindow {
                 } else {
                     Transition::Link
                 };
+                tracing::debug!(tab = id, len = url.len(), "a visit goes into the history");
                 core.db.execute("record history visit", move |conn| {
                     history::record_visit(conn, &url, &title, now_ms(), transition).map(|_| ())
                 });

@@ -1388,12 +1388,33 @@ fn show(host: &BrowserHost, visible: bool) {
     host.was_hidden(if visible { 0 } else { 1 });
 }
 
+/// The renderer's part of a page: its scripts for every document.
+fn document_scripts(scripts: &[String]) -> Option<DictionaryValue> {
+    if scripts.is_empty() {
+        return None;
+    }
+    let list = list_value_create()?;
+    list.set_size(scripts.len());
+    for (index, script) in scripts.iter().enumerate() {
+        list.set_string(index, Some(&CefString::from(script.as_str())));
+    }
+    let extra = dictionary_value_create()?;
+    let mut list = list;
+    extra.set_list(
+        Some(&CefString::from(super::ipc::DOCUMENT_SCRIPTS)),
+        Some(&mut list),
+    );
+    Some(extra)
+}
+
 /// How a page's window starts.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Options {
     pub visible: bool,
     /// RGBA painted before the document renders.
     pub background: (u8, u8, u8, u8),
+    /// Scripts run at the start of every document, before its own.
+    pub document_scripts: Vec<String>,
 }
 
 impl Default for Options {
@@ -1401,6 +1422,7 @@ impl Default for Options {
         Options {
             visible: true,
             background: (255, 255, 255, 255),
+            document_scripts: Vec::new(),
         }
     }
 }
@@ -1472,12 +1494,13 @@ impl ContentView {
                 background_color: u32::from_be_bytes([a, r, g, b]),
                 ..BrowserSettings::default()
             };
+            let mut extra = document_scripts(&options.document_scripts);
             let created = browser_host_create_browser(
                 Some(&window_info),
                 Some(&mut client),
                 Some(&CefString::from(url.as_str())),
                 Some(&settings),
-                None,
+                extra.as_mut(),
                 Some(&mut request_context),
             );
             if created != 1 {

@@ -195,6 +195,7 @@ pub fn create_ui_view(
         Options {
             visible: spec.visible,
             background: spec.appearance.background(),
+            document_scripts: Vec::new(),
         },
     );
     let _ = spec.devtools;
@@ -606,19 +607,13 @@ pub fn create_content_view(
         let dl_sink = sink.clone();
         let keys_sink = sink.clone();
         let blocked = state.blocked.clone();
-        let password_assist = spec.settings.password_assist;
-        let private = spec.private;
         Owner {
             events: Box::new(move |event| {
                 tab_event(
                     &events_shared,
                     &events_state,
                     &events_sink,
-                    TabFacts {
-                        scale_hwnd,
-                        password_assist,
-                        private,
-                    },
+                    scale_hwnd,
                     event,
                 )
             }),
@@ -683,6 +678,20 @@ pub fn create_content_view(
         Options {
             visible: spec.visible,
             background: spec.settings.appearance.background(),
+            document_scripts: {
+                let mut scripts = Vec::new();
+                // WebRTC kept to the proxy where the context promises it
+                // (the engine's switch is the profile's, one for all).
+                if context.webrtc_guarded {
+                    scripts.push(WEBRTC_GUARD.to_string());
+                }
+                // The password helper, from the document's start: it checks
+                // itself that it runs once, in a web page's top frame.
+                if spec.settings.password_assist {
+                    scripts.push(crate::passwords::assist::page_script(!spec.private));
+                }
+                scripts
+            },
         },
     );
     *state.page.borrow_mut() = Some(view.clone());
@@ -731,25 +740,13 @@ fn download_decision(
 }
 
 /// What a tab's page reports, as the browser takes it.
-/// What a tab's events are read with.
-struct TabFacts {
-    scale_hwnd: isize,
-    password_assist: bool,
-    private: bool,
-}
-
 fn tab_event(
     shared: &ContentShared,
     state: &TabState,
     sink: &ViewSink,
-    facts: TabFacts,
+    scale_hwnd: isize,
     event: cef_view::ViewEvent,
 ) {
-    let TabFacts {
-        scale_hwnd,
-        password_assist,
-        private,
-    } = facts;
     use super::events::DownloadEvent;
     use cef_view::ViewEvent as Cef;
     // What the content filter stopped since the last event.
@@ -839,13 +836,6 @@ fn tab_event(
             if loading {
                 sink.send(ViewEvent::LoadStarted { url });
             } else {
-                // The password helper's script, in web pages (it checks for
-                // itself that it runs once, in the top frame).
-                if password_assist && crate::navigation::is_web_url(&url) {
-                    if let Some(page) = state.page.borrow().as_ref() {
-                        page.eval(&crate::passwords::assist::page_script(!private));
-                    }
-                }
                 sink.send(ViewEvent::LoadFinished { url });
             }
         }
