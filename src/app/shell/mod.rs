@@ -75,6 +75,9 @@ pub enum UserEvent {
     Tray(tray::TrayCommand),
     /// A deadline of the application has been reached (see `waker`).
     Wake,
+    /// CEF asks for a turn of its work after this delay.
+    #[cfg(feature = "cef-engine")]
+    Engine(Duration),
 }
 
 /// How long tab changes are batched before the session file is rewritten.
@@ -594,6 +597,8 @@ impl App {
             UserEvent::Instance(_) => watchdog::note("a later launch of the browser"),
             UserEvent::Tray(_) => watchdog::note("the tray icon"),
             UserEvent::Wake => watchdog::note("a deadline"),
+            #[cfg(feature = "cef-engine")]
+            UserEvent::Engine(_) => watchdog::note("the engine's work"),
         }
         match event {
             // A tab moved to another window posts its events under the
@@ -718,6 +723,8 @@ impl App {
             UserEvent::Tray(tray::TrayCommand::Show) => self.show_from_tray(),
             UserEvent::Tray(tray::TrayCommand::Quit) => self.core.queue(AppAction::Quit),
             UserEvent::Tray(tray::TrayCommand::Shutdown) => self.begin_exit(0),
+            #[cfg(feature = "cef-engine")]
+            UserEvent::Engine(delay) => crate::webview::cef::schedule(delay),
         }
     }
 
@@ -2477,6 +2484,10 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
     app.waker = Some(waker::Waker::start(move || {
         let _ = wake.send_event(UserEvent::Wake);
     }));
+    #[cfg(feature = "cef-engine")]
+    if let Err(err) = start_engine(&app.core) {
+        return fatal(&format!("The web engine could not start: {err}"));
+    }
     app.open_startup_windows(&event_loop);
     if let Some(win) = app
         .current_window_id()
@@ -2542,15 +2553,52 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
                     app.begin_exit(0);
                 }
                 tracing::info!("exiting");
+                // CEF last, its pages gone with the windows.
+                #[cfg(feature = "cef-engine")]
+                crate::webview::cef::stop();
             }
             _ => {}
         }
         watchdog::idle();
         *control_flow = app.control_flow();
+        // CEF's work, on this thread, and when it wants to be back.
+        #[cfg(feature = "cef-engine")]
+        if let (Some(engine_due), ControlFlow::WaitUntil(due)) =
+            (crate::webview::cef::pump(), *control_flow)
+        {
+            *control_flow = ControlFlow::WaitUntil(due.min(engine_due));
+        }
         if let (ControlFlow::WaitUntil(deadline), Some(waker)) = (*control_flow, &app.waker) {
             waker.arm(deadline);
         }
     })
+}
+
+/// Starts CEF in front of the default context's network, as WebView2's
+/// environments are started (`webview::args`).
+#[cfg(feature = "cef-engine")]
+fn start_engine(core: &Core) -> Result<(), String> {
+    let config =
+        crate::webview::args::default_context_config(&core.settings, core.default_network.clone());
+    let switches = crate::webview::args::build_browser_args(&config)
+        .map(|args| crate::webview::args::split_browser_args(&args))
+        .map_err(|err| err.to_string())?;
+    let events = std::sync::Mutex::new(core.events.clone());
+    let wake: crate::webview::cef::Wake = std::sync::Arc::new(move |delay| {
+        if let Ok(events) = events.lock() {
+            let _ = events.send_event(UserEvent::Engine(delay));
+        }
+    });
+    let settings = crate::webview::cef::RuntimeSettings {
+        data_dir: core.profile_paths.dir().join("engine"),
+        // CEF's own pages and Accept-Language: the system's when "auto".
+        locale: match core.settings.language.as_str() {
+            "auto" => String::new(),
+            language => language.to_string(),
+        },
+        switches,
+    };
+    crate::webview::cef::start(&settings, wake).map_err(|err| err.to_string())
 }
 
 #[cfg(test)]

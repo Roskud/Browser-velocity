@@ -510,6 +510,7 @@ wrap_life_span_handler! {
                 return;
             };
             *self.shared.browser.borrow_mut() = Some(browser.clone());
+            super::browser_made();
             self.shared.send(ViewEvent::Created);
             let pending = std::mem::take(&mut *self.shared.pending.borrow_mut());
             apply(&self.shared, pending);
@@ -532,7 +533,9 @@ wrap_life_span_handler! {
         }
 
         fn on_before_close(&self, _browser: Option<&mut Browser>) {
-            self.shared.browser.borrow_mut().take();
+            if self.shared.browser.borrow_mut().take().is_some() {
+                super::browser_gone();
+            }
             self.shared.refuse_all();
             self.shared.devtools_observer.borrow_mut().take();
             let calls: Vec<DevtoolsDone> =

@@ -25,6 +25,64 @@ use std::{
 
 use cef::*;
 
+thread_local! {
+    /// Pages of CEF's that live now (made, not yet closed).
+    static LIVE_BROWSERS: Cell<usize> = const { Cell::new(0) };
+    /// CEF as the browser runs it: started once, on the main thread.
+    static RUNTIME: std::cell::RefCell<Option<Runtime>> = const { std::cell::RefCell::new(None) };
+}
+
+/// A page of CEF's was made (`on_after_created`).
+pub(crate) fn browser_made() {
+    LIVE_BROWSERS.set(LIVE_BROWSERS.get() + 1);
+}
+
+/// A page of CEF's is gone (`on_before_close`).
+pub(crate) fn browser_gone() {
+    LIVE_BROWSERS.set(LIVE_BROWSERS.get().saturating_sub(1));
+}
+
+/// How many pages of CEF's live now.
+pub fn live_browsers() -> usize {
+    LIVE_BROWSERS.get()
+}
+
+/// Starts CEF for the browser (once; later calls change nothing).
+pub fn start(settings: &RuntimeSettings, wake: Wake) -> Result<(), StartError> {
+    if RUNTIME.with_borrow(Option::is_some) {
+        return Ok(());
+    }
+    let runtime = Runtime::start(settings, wake)?;
+    RUNTIME.set(Some(runtime));
+    Ok(())
+}
+
+/// Whether CEF has been started by [`start`].
+pub fn is_started() -> bool {
+    RUNTIME.with_borrow(Option::is_some)
+}
+
+/// CEF asked for a turn of work after `delay` (see [`Wake`]).
+pub fn schedule(delay: Duration) {
+    RUNTIME.with_borrow(|runtime| {
+        if let Some(runtime) = runtime {
+            runtime.schedule(delay);
+        }
+    });
+}
+
+/// Does CEF's due work; when the window loop should come back for more.
+pub fn pump() -> Option<Instant> {
+    RUNTIME.with_borrow(|runtime| runtime.as_ref().map(Runtime::pump))
+}
+
+/// Stops CEF, after its pages have closed.
+pub fn stop() {
+    if let Some(runtime) = RUNTIME.take() {
+        runtime.shutdown();
+    }
+}
+
 /// Longest wait between two turns of CEF's work while it runs (as cefclient
 /// does): CEF does not ask for every turn it needs.
 pub const MAX_PUMP_DELAY: Duration = Duration::from_millis(33);
@@ -260,14 +318,23 @@ impl Runtime {
         }
     }
 
-    /// Does CEF's work if it is due. Returns when the loop should come back.
+    /// Does CEF's work if it is due. Returns when the loop should come back:
+    /// when CEF asked, and at least every [`MAX_PUMP_DELAY`] while a page of
+    /// CEF's lives (with none, only when CEF asks: an idle browser sleeps).
     pub fn pump(&self) -> Instant {
         let now = Instant::now();
-        if self.due.get().is_none_or(|due| due <= now) {
+        if self.due.get().is_some_and(|due| due <= now)
+            || (LIVE_BROWSERS.get() > 0 && self.due.get().is_none())
+        {
             self.due.set(None);
             do_message_loop_work();
         }
-        let latest = Instant::now() + MAX_PUMP_DELAY;
+        let latest = Instant::now()
+            + if LIVE_BROWSERS.get() > 0 {
+                MAX_PUMP_DELAY
+            } else {
+                Duration::from_secs(3600)
+            };
         self.due.get().map_or(latest, |due| due.min(latest))
     }
 
