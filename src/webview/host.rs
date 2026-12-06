@@ -161,7 +161,7 @@ pub struct NetContext {
     /// Loopback port of the Velocity gateway serving this context, if any.
     pub gateway_port: Option<u16>,
     /// Number of tab views that currently live in this context.
-    live: Rc<Cell<usize>>,
+    pub(super) live: Rc<Cell<usize>>,
     /// The engine of this context is started with extensions allowed.
     pub extensions: bool,
     /// WebRTC must not send UDP around the proxy here: every document of
@@ -1101,7 +1101,7 @@ pub struct ContentShared {
 impl ContentShared {
     /// The navigation policy, applied when the engine announces a top-level
     /// navigation. Returns whether it may proceed.
-    fn on_navigation(&self, sink: &ViewSink, target: String) -> bool {
+    pub(super) fn on_navigation(&self, sink: &ViewSink, target: String) -> bool {
         match self.attribution.begin(&target) {
             Verdict::Decide { browser_initiated } => self.decide(sink, target, browser_initiated),
             // The engine tells how this navigation came about, but only to
@@ -1201,10 +1201,10 @@ pub struct ContentSpec {
 }
 
 /// Counts a tab view in its network context for as long as the view exists.
-struct LiveView(Rc<Cell<usize>>);
+pub(super) struct LiveView(Rc<Cell<usize>>);
 
 impl LiveView {
-    fn new(counter: &Rc<Cell<usize>>) -> LiveView {
+    pub(super) fn new(counter: &Rc<Cell<usize>>) -> LiveView {
         counter.set(counter.get() + 1);
         LiveView(counter.clone())
     }
