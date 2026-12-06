@@ -2524,39 +2524,46 @@ impl BrowserWindow {
         let events = core.events.clone();
         let window = self.id();
         view.capture_png(move |picture| {
-            let saved = picture.and_then(|bytes| {
-                if bytes.is_empty() {
-                    return Err("the engine gave an empty picture".to_string());
-                }
-                std::fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
-                let path =
-                    crate::downloads::reserve_unique_path(&dir, &format!("Screenshot {site}.png"));
-                let written = std::fs::write(&path, &bytes).map_err(|err| err.to_string());
-                crate::downloads::release_path(&path);
-                written.map(|()| path)
+            // The file is written on a thread of its own: a large picture on
+            // a slow or network disk would hold the window still.
+            std::thread::spawn(move || {
+                let saved = picture.and_then(|bytes| {
+                    if bytes.is_empty() {
+                        return Err("the engine gave an empty picture".to_string());
+                    }
+                    std::fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
+                    let path = crate::downloads::reserve_unique_path(
+                        &dir,
+                        &format!("Screenshot {site}.png"),
+                    );
+                    let written = std::fs::write(&path, &bytes).map_err(|err| err.to_string());
+                    crate::downloads::release_path(&path);
+                    written.map(|()| path)
+                });
+                let _ =
+                    events.send_event(crate::app::shell::UserEvent::Task(Box::new(move |app| {
+                        let Some(win) = app.windows.get(&window) else {
+                            return;
+                        };
+                        match saved {
+                            Ok(path) => {
+                                let name = path
+                                    .file_name()
+                                    .map(|name| name.to_string_lossy().into_owned())
+                                    .unwrap_or_default();
+                                win.toast(
+                                    "info",
+                                    "toast.capture_saved",
+                                    serde_json::json!({ "name": name }),
+                                );
+                            }
+                            Err(err) => {
+                                tracing::warn!(%err, "the page's picture could not be saved");
+                                win.toast("danger", "toast.capture_failed", serde_json::json!({}));
+                            }
+                        }
+                    })));
             });
-            let _ = events.send_event(crate::app::shell::UserEvent::Task(Box::new(move |app| {
-                let Some(win) = app.windows.get(&window) else {
-                    return;
-                };
-                match saved {
-                    Ok(path) => {
-                        let name = path
-                            .file_name()
-                            .map(|name| name.to_string_lossy().into_owned())
-                            .unwrap_or_default();
-                        win.toast(
-                            "info",
-                            "toast.capture_saved",
-                            serde_json::json!({ "name": name }),
-                        );
-                    }
-                    Err(err) => {
-                        tracing::warn!(%err, "the page's picture could not be saved");
-                        win.toast("danger", "toast.capture_failed", serde_json::json!({}));
-                    }
-                }
-            })));
         });
     }
 }
