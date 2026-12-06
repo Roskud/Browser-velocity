@@ -336,13 +336,15 @@ content scripts), это работа в движке. Это относится
 - Совместимость с Chrome не заявляется без проверки на конкретных расширениях.
   Пакеты расширений для проверки берутся с сервера обновлений Chrome и в
   репозиторий не входят.
-- `webRequest`: есть `onBeforeRequest`, `onBeforeSendHeaders`, `onSendHeaders`
-  для наблюдения (с фильтром `urls`/`types`/`tabId`; расширение должно иметь
+- `webRequest`: есть `onBeforeRequest`, `onBeforeSendHeaders`, `onSendHeaders`,
+  `onHeadersReceived`, `onResponseStarted`, `onBeforeRedirect` для наблюдения (с фильтром `urls`/`types`/`tabId`; расширение должно иметь
   разрешение `webRequest` и доступ к адресу; запросы, остановленные правилом
   declarativeNetRequest, не показываются; `frameId` всегда 0). Слушатель с
-  `blocking` отклоняется, как в Chrome для расширения не по политике. События
-  ответа (`onHeadersReceived`, `onResponseStarted`, `onBeforeRedirect`,
-  `onCompleted`, `onErrorOccurred`) не определены: движок не отдаёт ответы.
+  `blocking` отклоняется, как в Chrome для расширения не по политике. Ответные события
+  (с заголовками ответа и `statusLine`) приходят, когда сеть Servo получила
+  заголовки ответа (не из кеша), с тем же `requestId`, что у запроса;
+  `onCompleted` и `onErrorOccurred` не определены: сеть не говорит, когда
+  кончилось тело или запрос не удался.
   `nativeMessaging`, `debugger`, `identity` — пока нет. В
   `declarativeNetRequest` `modifyHeaders` не меняет ответ, взятый из кеша.
 - `chrome.windows.create/update/remove` выполняет браузер: страница самого

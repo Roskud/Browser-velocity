@@ -137,4 +137,10 @@
     читается тело (`content-length`, `content-encoding`,
     `transfer-encoding`, `connection`...), не меняются никогда.
 
+15. `velocity_responses.rs` (`set_observer`, `Seen`), `http_loader.rs`:
+    наблюдатель ответов. Каждый ответ, полученный из сети (после правок п.
+    14): вид, адрес, метод, статус и заголовки. Браузер строит из них
+    события `webRequest` (`onHeadersReceived`, `onResponseStarted`,
+    `onBeforeRedirect`). Ответ из кеша наблюдателю не приходит.
+
 Проверка: `engines/servo-netcheck`, workflow `.github/workflows/servo-netcheck.yml`.

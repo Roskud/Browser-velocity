@@ -127,6 +127,9 @@
     "webRequest.onBeforeRequest": event(),
     "webRequest.onBeforeSendHeaders": event(),
     "webRequest.onSendHeaders": event(),
+    "webRequest.onHeadersReceived": event(),
+    "webRequest.onResponseStarted": event(),
+    "webRequest.onBeforeRedirect": event(),
     // Never fired here: the browser does not swap a tab's contents.
     "tabs.onReplaced": event(),
     "webNavigation.onBeforeNavigate": event(),
@@ -665,9 +668,12 @@
     // layer adds after (cookies, Accept-Encoding...). Only observed.
     onBeforeSendHeaders: webRequestEvent("webRequest.onBeforeSendHeaders"),
     onSendHeaders: webRequestEvent("webRequest.onSendHeaders"),
-    // No response events: the engine's layer hears nothing of responses
-    // (onHeadersReceived, onResponseStarted, onBeforeRedirect, onCompleted,
-    // onErrorOccurred), so they do not exist here rather than never come.
+    // The response's headers, when the network layer has them (before the
+    // body): observed only. `onCompleted` and `onErrorOccurred` do not exist
+    // here: the layer says nothing of when a body ends or a request fails.
+    onHeadersReceived: webRequestEvent("webRequest.onHeadersReceived"),
+    onResponseStarted: webRequestEvent("webRequest.onResponseStarted"),
+    onBeforeRedirect: webRequestEvent("webRequest.onBeforeRedirect"),
   };
 
   const webNavigation = {

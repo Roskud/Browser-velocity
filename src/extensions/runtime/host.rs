@@ -105,6 +105,9 @@ pub struct Host {
     background_since: BTreeMap<String, Instant>,
     /// The number of the last request `webRequest` listeners were told of.
     next_request: u64,
+    /// The requests extensions were told of lately, to give their responses
+    /// the same number: (tab, address, number, type, method).
+    recent_requests: std::collections::VecDeque<(u64, String, u64, &'static str, String)>,
 }
 
 /// A message held until its extension's background listens.
@@ -142,6 +145,7 @@ impl Host {
             held_session: BTreeMap::new(),
             background_since: BTreeMap::new(),
             next_request: 0,
+            recent_requests: std::collections::VecDeque::new(),
         }
     }
 
@@ -409,6 +413,18 @@ impl Host {
         // stopped).
         if matches!(action, None | Some(calls::NetAction::ModifyHeaders(_))) {
             self.next_request += 1;
+            if let Some(tab) = request.tab {
+                self.recent_requests.push_back((
+                    tab,
+                    request.url.as_str().to_string(),
+                    self.next_request,
+                    request.resource_type.as_str(),
+                    request.method.to_string(),
+                ));
+                if self.recent_requests.len() > 256 {
+                    self.recent_requests.pop_front();
+                }
+            }
             let effects = self
                 .runtime
                 .web_request_seen(request, self.next_request, private);
@@ -417,6 +433,45 @@ impl Host {
             }
         }
         action
+    }
+
+    /// A response to a request of tab `tab` came from the network: extensions
+    /// with `webRequest` hear `onHeadersReceived`, `onResponseStarted` and,
+    /// for a redirect, `onBeforeRedirect` (to observe).
+    pub fn response_seen(
+        &mut self,
+        tab: u64,
+        url: &str,
+        method: &str,
+        status: u16,
+        headers: &[(String, String)],
+    ) {
+        let private = self.tabs.get(&tab).is_some_and(|info| info.private);
+        let page_is_reserved = self
+            .tabs
+            .get(&tab)
+            .is_some_and(|info| crate::navigation::internal::targets_reserved_origin(&info.url));
+        if page_is_reserved || crate::navigation::internal::targets_reserved_origin(url) {
+            return;
+        }
+        // The number and type the request had when it went out.
+        let known = self
+            .recent_requests
+            .iter()
+            .rposition(|(was_tab, was_url, ..)| *was_tab == tab && was_url == url);
+        let (id, kind, method) = match known.and_then(|at| self.recent_requests.remove(at)) {
+            Some((_, _, id, kind, method)) => (id, kind, method),
+            None => {
+                self.next_request += 1;
+                (self.next_request, "other", method.to_string())
+            }
+        };
+        let effects = self
+            .runtime
+            .web_response_seen(tab, url, &method, id, kind, status, headers, private);
+        if !effects.send.is_empty() {
+            self.send(effects);
+        }
     }
 
     /// The window the user is in now (None: none of the browser's).

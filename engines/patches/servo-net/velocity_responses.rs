@@ -12,7 +12,7 @@
 //! (cookies, the page's security policies, the cache). A request the cache
 //! answers has no network response and no change is made to it.
 
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use http::{HeaderMap, HeaderName, HeaderValue};
@@ -57,6 +57,44 @@ static PLANS: Mutex<Vec<Plan>> = Mutex::new(Vec::new());
 
 /// How long a plan waits for its response.
 const FOR: Duration = Duration::from_secs(120);
+
+/// A response as it came from the network (after the changes asked for), told
+/// to the browser: what `webRequest.onHeadersReceived` and its kin speak of.
+#[derive(Debug, Clone)]
+pub struct Seen {
+    pub webview: Option<WebViewId>,
+    pub url: String,
+    pub method: String,
+    pub status: u16,
+    pub headers: HeaderMap,
+}
+
+type Observer = Box<dyn Fn(Seen) + Send + Sync>;
+
+static OBSERVER: OnceLock<Observer> = OnceLock::new();
+
+/// The browser's observer of responses; set once. False if one was set.
+pub fn set_observer(observer: impl Fn(Seen) + Send + Sync + 'static) -> bool {
+    OBSERVER.set(Box::new(observer)).is_ok()
+}
+
+pub(crate) fn observe(
+    webview: Option<WebViewId>,
+    url: &str,
+    method: &str,
+    status: u16,
+    headers: &HeaderMap,
+) {
+    if let Some(observer) = OBSERVER.get() {
+        observer(Seen {
+            webview,
+            url: url.to_string(),
+            method: method.to_string(),
+            status,
+            headers: headers.clone(),
+        });
+    }
+}
 
 /// The changes to make to the response to the request of `webview` for
 /// `url`.

@@ -2066,6 +2066,80 @@ impl Runtime {
         effects
     }
 
+    /// A response came (see [`Host::response_seen`](super::host::Host)):
+    /// told to the extensions with `webRequest` that may see its address.
+    #[allow(clippy::too_many_arguments)]
+    pub fn web_response_seen(
+        &self,
+        tab: u64,
+        url: &str,
+        method: &str,
+        id: u64,
+        kind: &str,
+        status: u16,
+        headers: &[(String, String)],
+        private: bool,
+    ) -> Effects {
+        let mut effects = Effects::default();
+        if !url.starts_with("http") && !url.starts_with("ws") {
+            return effects;
+        }
+        let reason = http::StatusCode::from_u16(status)
+            .ok()
+            .and_then(|code| code.canonical_reason())
+            .unwrap_or("");
+        let details = json!({
+            "requestId": id.to_string(),
+            "url": url,
+            "method": method,
+            "frameId": 0,
+            "parentFrameId": -1,
+            "tabId": tab,
+            "type": kind,
+            "timeStamp": self.now(),
+            "statusCode": status,
+            "statusLine": format!("HTTP/1.1 {status} {reason}").trim_end().to_string(),
+            "responseHeaders": headers
+                .iter()
+                .map(|(name, value)| json!({"name": name, "value": value}))
+                .collect::<Vec<_>>(),
+            "fromCache": false,
+        });
+        let mut messages = vec![
+            json!({"type": "event", "name": "webRequest.onHeadersReceived", "args": [details.clone()]}),
+            json!({"type": "event", "name": "webRequest.onResponseStarted", "args": [details.clone()]}),
+        ];
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            let location = headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("location"))
+                .and_then(|(_, value)| url::Url::parse(url).ok()?.join(value).ok());
+            if let Some(location) = location {
+                let mut redirect = details.clone();
+                redirect["redirectUrl"] = json!(location.as_str());
+                messages.push(
+                    json!({"type": "event", "name": "webRequest.onBeforeRedirect", "args": [redirect]}),
+                );
+            }
+        }
+        for ext in self.extensions.values() {
+            if !ext.access.has("webRequest")
+                || (private && !ext.access.private_allowed)
+                || !ext.access.may_access(url, Some(tab))
+            {
+                continue;
+            }
+            for part in self.router.running_of(&ext.id) {
+                if !matches!(part.place, Place::ContentScript { .. }) {
+                    for message in &messages {
+                        effects.to(&part, message.clone());
+                    }
+                }
+            }
+        }
+        effects
+    }
+
     pub fn net_request(
         &mut self,
         request: &super::dnr::RequestInfo,

@@ -2389,6 +2389,13 @@ async fn http_network_fetch(
         request.url().as_str(),
         &mut response.headers,
     );
+    crate::velocity_responses::observe(
+        request.target_webview_id,
+        request.url().as_str(),
+        request.method.as_str(),
+        response_stream.status().as_u16(),
+        &response.headers,
+    );
     response.referrer = request.referrer.to_url().cloned();
     response.referrer_policy = request.referrer_policy;
 

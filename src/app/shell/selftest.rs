@@ -4425,6 +4425,8 @@ chrome.contextMenus.onClicked.addListener((info, tab) => { lastMenuClick = { id:
 chrome.webRequest.onBeforeRequest.addListener((details) => { seen.push(details); }, { urls: ["<all_urls>"] });
 const sentHeaders = [];
 chrome.webRequest.onBeforeSendHeaders.addListener((details) => { sentHeaders.push(details); }, { urls: ["<all_urls>"] }, ["requestHeaders"]);
+const received = [];
+chrome.webRequest.onHeadersReceived.addListener((details) => { received.push(details); }, { urls: ["<all_urls>"] }, ["responseHeaders"]);
 let sentAfter = 0;
 chrome.webRequest.onSendHeaders.addListener((details) => { if (details.url.includes("/host-page")) sentAfter++; }, { urls: ["<all_urls>"] }, ["requestHeaders"]);
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
@@ -4500,7 +4502,8 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
     return true;
   }
   if (message && message.seen) {
-    respond({ page: seen.filter((d) => d.url.includes("/host-page")).length, other: seen.filter((d) => !d.url.includes("/host-page")).length, type: (seen.find((d) => d.url.includes("/host-page")) || {}).type, before: sentHeaders.filter((d) => d.url.includes("/host-page") && Array.isArray(d.requestHeaders)).length, after: sentAfter });
+    respond({ page: seen.filter((d) => d.url.includes("/host-page")).length, other: seen.filter((d) => !d.url.includes("/host-page")).length, type: (seen.find((d) => d.url.includes("/host-page")) || {}).type, before: sentHeaders.filter((d) => d.url.includes("/host-page") && Array.isArray(d.requestHeaders)).length, after: sentAfter,
+      got: received.filter((d) => d.url.includes("/host-page") && d.statusCode === 200 && Array.isArray(d.responseHeaders) && d.responseHeaders.some((h) => h.name.toLowerCase() === "content-type") && /^HTTP\/1\.1 200/.test(d.statusLine)).length });
     return;
   }
   if (message && message.window) {
@@ -4945,13 +4948,14 @@ fn step_extension_host(test: &mut SelfTest, app: &mut App, first: bool) -> Poll 
                     }
                     if told["before"].as_u64().unwrap_or(0) < 1
                         || told["after"].as_u64().unwrap_or(0) < 1
+                        || told["got"].as_u64().unwrap_or(0) < 1
                     {
                         return Poll::Fail(format!(
                             "webRequest.onBeforeSendHeaders/onSendHeaders did not see the page: {told}"
                         ));
                     }
                     check.notes.push(
-                        "webRequest.onBeforeRequest, onBeforeSendHeaders and onSendHeaders saw its page's request"
+                        "webRequest.onBeforeRequest, onBeforeSendHeaders, onSendHeaders and onHeadersReceived saw its page's request"
                             .into(),
                     );
                     let window: Value = seen["window"]

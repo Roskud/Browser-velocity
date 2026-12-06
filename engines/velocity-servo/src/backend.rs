@@ -85,6 +85,10 @@ pub struct EngineState {
     /// run on the browser's thread at Servo's next turn.
     pub(crate) later: std::sync::mpsc::Sender<(servo::WebViewId, String)>,
     later_received: std::sync::mpsc::Receiver<(servo::WebViewId, String)>,
+    /// Responses the network layer saw, for the extensions' `webRequest`
+    /// events, taken on the browser's thread at Servo's next turn.
+    responses: std::sync::mpsc::Sender<net::velocity_responses::Seen>,
+    responses_received: std::sync::mpsc::Receiver<net::velocity_responses::Seen>,
     /// Events other threads have for views (printing's end), handed to
     /// them on the browser's thread at Servo's next turn.
     pub(crate) later_events: std::sync::mpsc::Sender<(servo::WebViewId, ViewEvent)>,
@@ -194,6 +198,18 @@ impl EngineState {
             // PDFs' pages are drawn off this thread, and handed out here.
             if let Some(wake) = &wake {
                 crate::pdf::set_wake(wake.clone());
+            }
+            // The responses extensions' `webRequest` listeners hear of.
+            let seen_wake = wake.clone();
+            let seen_to = self.responses.clone();
+            if !net::velocity_responses::set_observer(move |seen| {
+                if seen_to.send(seen).is_ok() {
+                    if let Some(wake) = &seen_wake {
+                        wake();
+                    }
+                }
+            }) {
+                tracing::error!("Servo's response observer was taken already");
             }
             let downloads = crate::downloads::Downloads::install(events, move || {
                 if let Some(wake) = &wake {
@@ -536,6 +552,33 @@ impl EngineState {
         views.push(Rc::downgrade(&core));
         drop(views);
         Ok(core)
+    }
+
+    /// Tells the extensions' host the responses the network layer saw, of
+    /// the views that are tabs (`webRequest.onHeadersReceived`...).
+    fn pass_responses(self: &Rc<Self>) {
+        let seen: Vec<_> = self.responses_received.try_iter().collect();
+        if seen.is_empty() || !velocity_browser::extensions::runtime::shared::installed() {
+            return;
+        }
+        for each in seen {
+            let Some(webview) = each.webview else {
+                continue;
+            };
+            let Some(tab) = self.view_of(webview).and_then(|core| core.ext_tab.get()) else {
+                continue;
+            };
+            let headers: Vec<(String, String)> = each
+                .headers
+                .iter()
+                .filter_map(|(name, value)| {
+                    Some((name.as_str().to_string(), value.to_str().ok()?.to_string()))
+                })
+                .collect();
+            velocity_browser::extensions::runtime::shared::with(|host| {
+                host.response_seen(tab, &each.url, &each.method, each.status, &headers)
+            });
+        }
     }
 
     /// Does what the extensions' host asked of the engine (`ext.rs`).
@@ -1265,6 +1308,7 @@ pub struct ServoBackend(Rc<EngineState>);
 impl ServoBackend {
     pub fn new() -> ServoBackend {
         let (later, later_received) = std::sync::mpsc::channel();
+        let (responses, responses_received) = std::sync::mpsc::channel();
         let (later_events, later_events_received) = std::sync::mpsc::channel();
         let (to_print, to_print_received) = std::sync::mpsc::channel();
         ServoBackend(Rc::new(EngineState {
@@ -1287,6 +1331,8 @@ impl ServoBackend {
             default_route: RefCell::new(None),
             later,
             later_received,
+            responses,
+            responses_received,
             later_events,
             later_events_received,
             to_print,
@@ -1453,6 +1499,7 @@ impl Backend for ServoBackend {
             locator.pass();
         }
         self.0.pass_extension_work();
+        self.0.pass_responses();
         self.0.pass_printing();
         // What other threads have for views.
         let later: Vec<_> = self.0.later_received.try_iter().collect();
