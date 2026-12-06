@@ -1,0 +1,64 @@
+# Velocity on CEF (docs/CEF.md), stage 0: the probe of engines/cef-probe -
+# the Chromium Embedded Framework built and started on Windows, a page loaded,
+# its title read and a file downloaded through the program's own handler. Its
+# report is printed and kept. Apart from the stable browser's CI.
+name: CEF
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [CEF-Chromium]
+    paths:
+      - "engines/cef-probe/**"
+      - ".github/workflows/cef.yml"
+
+concurrency:
+  group: cef-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: CEF probe (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust
+        run: rustup update stable && rustup default stable
+      - name: Ninja (CEF's wrapper library is built with it)
+        run: pip install ninja
+      - name: Cache CEF and the build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            engines/cef-probe/target
+          key: cef-probe-${{ hashFiles('engines/cef-probe/Cargo.toml', 'engines/cef-probe/Cargo.lock') }}
+      - name: Build
+        working-directory: engines/cef-probe
+        run: cargo build --release 2>&1 | grep -v "^\s*Compiling " | tail -n 80
+      - name: What is next to the program
+        working-directory: engines/cef-probe/target/release
+        run: ls -la | head -n 60
+      - name: Run the probe
+        working-directory: engines/cef-probe/target/release
+        run: |
+          set +e
+          timeout 120 ./cef-probe.exe "$RUNNER_TEMP/cef-probe-report.json"
+          code=$?
+          echo "== exit code $code =="
+          cat "$RUNNER_TEMP/cef-probe-report.json" || echo "no report"
+          exit $code
+      - name: Keep the report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cef-probe-report
+          path: ${{ runner.temp }}/cef-probe-report.json
+          if-no-files-found: ignore
