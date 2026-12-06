@@ -355,6 +355,10 @@ impl ViewCore {
                 .get(&extension)
                 .map(|ext| shared::part_data(ext, &language))?;
             host.part_started(endpoint.clone());
+            // A page of the extension's shown in a tab (its options, say).
+            if let (Some(tab), Place::Page(_)) = (self.ext_tab.get(), &endpoint.place) {
+                host.page_in_tab(endpoint.clone(), tab);
+            }
             Some(data)
         })??;
         self.ext_parts.borrow_mut().push(endpoint);
