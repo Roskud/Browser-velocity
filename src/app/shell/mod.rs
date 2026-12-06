@@ -129,6 +129,9 @@ pub struct App {
     /// When to look again for VPN subscriptions that are due an update.
     next_subscription_check: Instant,
     warmup_due: Option<Instant>,
+    /// Which part of the warm-up is next: the popup views first, the rest a
+    /// moment later (each turn of the loop has its own stall to answer for).
+    warmup_stage: u8,
     /// When to prepare the spare WebView of the window in use.
     spare_due: Option<Instant>,
     /// When to register the next portion of request filters.
@@ -182,6 +185,7 @@ impl App {
             next_memory_check: Instant::now() + MEMORY_CHECK_INTERVAL,
             next_subscription_check: Instant::now() + subscriptions::CHECK_EVERY,
             warmup_due: Some(Instant::now() + WARMUP_DELAY),
+            warmup_stage: 0,
             spare_due: Some(Instant::now() + SPARE_VIEW_STARTUP_DELAY),
             filters_due: None,
             translate_follow_due: None,
@@ -1955,46 +1959,54 @@ impl App {
         if self.warmup_due.map(|due| now >= due).unwrap_or(false) {
             self.warmup_due = None;
             watchdog::note("warming up");
-            self.core.metrics.mark("warmup_started");
-            let ids: Vec<WindowId> = self.windows.keys().copied().collect();
-            for id in ids {
-                if let Some(win) = self.windows.get_mut(&id) {
-                    win.ensure_overlay(&mut self.core);
-                }
-            }
-            // The site icons first: the database does its work in order, and
-            // the bookmarks bar takes its icons from them.
-            self.core.load_startup_caches();
-            self.refresh_bookmarks();
-            // VPN subscriptions bring their current keys at every start.
-            self.refresh_due_subscriptions(true);
-            self.core.metrics.mark("warmup_done");
-            // Once per run, quietly ask whether a newer version was published.
-            if self.core.settings.update_notifications_enabled && !self.core.update_checked {
-                self.start_update_check();
-            }
-            // After a run that did not end as it should, an error report is
-            // offered - not during the self-test either.
-            if self.previous_run_unclean
-                && self.core.settings.crash_reports_ask
-                && self.core.args.self_test.is_none()
-            {
-                self.offer_crash_report();
-            }
-            // And whether Velocity is the default browser - not during the
-            // self-test, whose windows a bar of this kind would change.
-            if self.core.settings.default_browser_prompt
-                && crate::app::default_browser::supported()
-                && self.core.args.self_test.is_none()
-            {
-                let events = self.core.events.clone();
-                platform::ask_default_browser(move |is_default| {
-                    if is_default == Some(false) {
-                        let _ = events.send_event(UserEvent::Task(Box::new(|app: &mut App| {
-                            app.offer_default_browser()
-                        })));
+            if self.warmup_stage == 0 {
+                self.core.metrics.mark("warmup_started");
+                let ids: Vec<WindowId> = self.windows.keys().copied().collect();
+                for id in ids {
+                    if let Some(win) = self.windows.get_mut(&id) {
+                        win.ensure_overlay(&mut self.core);
                     }
-                });
+                }
+                // The rest in a turn of its own: making a popup's view waits
+                // for the engine, and the two together made a long stall.
+                self.warmup_stage = 1;
+                self.warmup_due = Some(Instant::now() + Duration::from_millis(100));
+            } else {
+                // The site icons first: the database does its work in order, and
+                // the bookmarks bar takes its icons from them.
+                self.core.load_startup_caches();
+                self.refresh_bookmarks();
+                // VPN subscriptions bring their current keys at every start.
+                self.refresh_due_subscriptions(true);
+                self.core.metrics.mark("warmup_done");
+                // Once per run, quietly ask whether a newer version was published.
+                if self.core.settings.update_notifications_enabled && !self.core.update_checked {
+                    self.start_update_check();
+                }
+                // After a run that did not end as it should, an error report is
+                // offered - not during the self-test either.
+                if self.previous_run_unclean
+                    && self.core.settings.crash_reports_ask
+                    && self.core.args.self_test.is_none()
+                {
+                    self.offer_crash_report();
+                }
+                // And whether Velocity is the default browser - not during the
+                // self-test, whose windows a bar of this kind would change.
+                if self.core.settings.default_browser_prompt
+                    && crate::app::default_browser::supported()
+                    && self.core.args.self_test.is_none()
+                {
+                    let events = self.core.events.clone();
+                    platform::ask_default_browser(move |is_default| {
+                        if is_default == Some(false) {
+                            let _ =
+                                events.send_event(UserEvent::Task(Box::new(|app: &mut App| {
+                                    app.offer_default_browser()
+                                })));
+                        }
+                    });
+                }
             }
         }
 
