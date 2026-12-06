@@ -131,14 +131,46 @@ LangString MsgKeepData ${LANG_ENGLISH} "Also delete your browsing data (profiles
     ${EndIf}
 !macroend
 
+; Pass /DCEF_ENGINE when BIN_DIR contains the staged Chromium runtime.
+!ifdef CEF_ENGINE
+!macro CefRuntimeFiles action
+  !insertmacro ${action} "libcef.dll"
+  !insertmacro ${action} "chrome_elf.dll"
+  !insertmacro ${action} "d3dcompiler_47.dll"
+  !insertmacro ${action} "dxcompiler.dll"
+  !insertmacro ${action} "vk_swiftshader.dll"
+  !insertmacro ${action} "vulkan-1.dll"
+  !insertmacro ${action} "vk_swiftshader_icd.json"
+  !insertmacro ${action} "chrome_100_percent.pak"
+  !insertmacro ${action} "chrome_200_percent.pak"
+  !insertmacro ${action} "resources.pak"
+  !insertmacro ${action} "icudtl.dat"
+  !insertmacro ${action} "v8_context_snapshot.bin"
+  !insertmacro ${action} "CREDITS.html"
+!macroend
+!macro InstallRuntimeFile name
+  File "${BIN_DIR}\${name}"
+!macroend
+!macro RemoveRuntimeFile name
+  Delete "$INSTDIR\${name}"
+!macroend
+!endif
+
 Section "Install"
   SetOutPath "$INSTDIR"
   !insertmacro WaitForBrowserExit
 
   File "${BIN_DIR}\${EXE}"
+  !ifdef CEF_ENGINE
+    !insertmacro CefRuntimeFiles InstallRuntimeFile
+    SetOutPath "$INSTDIR\locales"
+    File "${BIN_DIR}\locales\*.pak"
+    SetOutPath "$INSTDIR"
+  !else
   ; Only GNU-toolchain builds have the loader as a separate file.
   !if /FileExists "${BIN_DIR}\WebView2Loader.dll"
     File "${BIN_DIR}\WebView2Loader.dll"
+  !endif
   !endif
   File /oname=LICENSES-THIRD-PARTY.txt "..\THIRD-PARTY-NOTICES.md"
   WriteUninstaller "$INSTDIR\uninstall.exe"
@@ -185,6 +217,7 @@ Section "Install"
   System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
 SectionEnd
 
+!ifndef CEF_ENGINE
 Section "WebView2 Runtime"
   !insertmacro DetectWebView2
   ${If} $0 != ""
@@ -223,6 +256,8 @@ Section "WebView2 Runtime"
   ${EndIf}
 SectionEnd
 
+!endif
+
 Function .onInit
   InitPluginsDir
 FunctionEnd
@@ -230,7 +265,13 @@ FunctionEnd
 Section "Uninstall"
   !insertmacro WaitForBrowserExit
   Delete "$INSTDIR\${EXE}"
-  Delete "$INSTDIR\WebView2Loader.dll"
+  !ifdef CEF_ENGINE
+    !insertmacro CefRuntimeFiles RemoveRuntimeFile
+    Delete "$INSTDIR\locales\*.pak"
+    RMDir "$INSTDIR\locales"
+  !else
+    Delete "$INSTDIR\WebView2Loader.dll"
+  !endif
   Delete "$INSTDIR\LICENSES-THIRD-PARTY.txt"
   Delete "$INSTDIR\uninstall.exe"
   RMDir "$INSTDIR"
