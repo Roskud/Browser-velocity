@@ -250,7 +250,7 @@ impl ViewCore {
             );
             if visible {
                 webview.show();
-                if self.unpainted.replace(false) {
+                if self.surface.alive() && self.unpainted.replace(false) {
                     webview.paint();
                 }
             } else if !self.kind.is_browser_popup() {
@@ -885,6 +885,10 @@ impl WebViewDelegate for ViewCore {
             if !self.unpainted.replace(true) {
                 tracing::debug!(view = ?webview.id(), "a frame of a hidden view is kept for later");
             }
+            return;
+        }
+        // Its window is gone: a picture for it is drawn nowhere.
+        if !self.surface.alive() {
             return;
         }
         webview.paint();
