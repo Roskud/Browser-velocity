@@ -237,14 +237,6 @@ impl App {
             return;
         };
         let private = origin.private;
-        // Form filling the browser does itself (an engine without its own).
-        if kinds.autofill && !private {
-            self.core.autofill = None;
-            let path = crate::autofill::Store::path(self.core.profile_paths.dir());
-            if let Err(err) = crate::autofill::Store::clear(&path, self.core.vault.as_ref()) {
-                tracing::warn!(%err, "the form-filling entries could not be deleted");
-            }
-        }
         let (folders, busy) = if unused_stores && !private {
             let stores = self.core.unused_proxy_stores();
             let wanted = stores.len();

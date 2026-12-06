@@ -256,38 +256,6 @@ fn worker_script(original: &str, module: bool) -> String {
     }
 }
 
-/// The extension's own background worker, when `worker` (a path in the
-/// extension at `dir`) is the script of Velocity's that starts it through
-/// the shim ([`worker_script`]); None for any other script.
-pub fn original_worker(dir: &Path, worker: &str) -> Option<String> {
-    if !is_plain_path(worker) {
-        return None;
-    }
-    let text = fs::read_to_string(dir.join(worker.trim_start_matches('/'))).ok()?;
-    let mut lines = text.lines();
-    if lines.next()? != WRAPPER_HEADER {
-        return None;
-    }
-    let line = lines.next()?;
-    let shim = format!("\"/{SHIM_FILE}\"");
-    let original = if let Some(module) = line.strip_prefix("import ") {
-        // `import "/velocity/windows.js";` and then `import "<original>";`.
-        if module != format!("{shim};") {
-            return None;
-        }
-        serde_json::from_str::<String>(lines.next()?.strip_prefix("import ")?.strip_suffix(';')?)
-            .ok()?
-    } else {
-        let args = line.strip_prefix("importScripts(")?.strip_suffix(");")?;
-        let list: Vec<String> = serde_json::from_str(&format!("[{args}]")).ok()?;
-        match list.as_slice() {
-            [first, original] if *first == format!("/{SHIM_FILE}") => original.clone(),
-            _ => return None,
-        }
-    };
-    is_plain_path(&original).then_some(original)
-}
-
 fn write_if_changed(path: &Path, content: &[u8]) -> io::Result<()> {
     if fs::read(path).is_ok_and(|old| old == content) {
         return Ok(());
@@ -821,10 +789,6 @@ mod tests {
             "{worker}"
         );
         assert_eq!(
-            original_worker(dir.path(), "/velocity-background.js").as_deref(),
-            Some("/background.js")
-        );
-        assert_eq!(
             fs::read_to_string(dir.path().join(SHIM_FILE)).unwrap(),
             SHIM
         );
@@ -919,12 +883,6 @@ mod tests {
         let shim = worker.find("import \"/velocity/windows.js\";").unwrap();
         let own = worker.find("import \"/js/main.js\";").unwrap();
         assert!(shim < own, "{worker}");
-        // The runtime of Servo starts the extension's own instead.
-        assert_eq!(
-            original_worker(dir.path(), "js/velocity-background.js").as_deref(),
-            Some("/js/main.js")
-        );
-        assert_eq!(original_worker(dir.path(), "js/main.js"), None);
     }
 
     #[test]

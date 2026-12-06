@@ -11,8 +11,3 @@ Thumbs.db
 /.vscode/
 /.idea/
 /target-*/
-/engines/servo-probe/target
-/engines/servo-netcheck/target
-/engines/velocity-servo/target
-/engines/servo-extcheck/target
-/engines/velocity-webauthn/target

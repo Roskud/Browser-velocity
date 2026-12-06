@@ -7,49 +7,18 @@ license expression and source repository, plus the non-crate components the
 product uses.
 
 Usage: python3 scripts/gen-notices.py
-       python3 scripts/gen-notices.py --servo
-           the build on Servo (engines/velocity-servo): its own crates, and
-           engines/velocity-servo/THIRD-PARTY-NOTICES.md
 """
 import json
-import pathlib
 import subprocess
-import sys
 from collections import Counter
 
 TARGET = "x86_64-pc-windows-msvc"
 
 
-# The build on Servo: what it adds to the components that are not crates,
-# and the crates it builds from modified copies (engines/patches).
-SERVO_COMPONENTS = [
-    "| Servo (crate `servo` 0.8.0 and its crates) | Web engine of the build on Servo, compiled in. | Mozilla Public License 2.0 (MPL-2.0); the crates are listed below. |",
-    "| SpiderMonkey (crate `mozjs`, part of Servo) | JavaScript engine, compiled in. | Mozilla Public License 2.0 (MPL-2.0) |",
-    "| ANGLE (crate `mozangle`) | OpenGL ES on Direct3D on Windows: `libEGL.dll` and `libGLESv2.dll` next to the program. | BSD-3-Clause (Copyright The ANGLE Project Authors) |",
-    "| GStreamer, its plugins and the libraries they use (FFmpeg's `libav*` through gst-libav, GLib, libvpx, Opus, Vorbis, Theora, Ogg, libnice and others) | Video and sound of the build on Servo on Windows: unmodified DLLs next to the program, only those the program and the plugins Servo loads need (`scripts/gstreamer-windows.sh`). Source: https://gstreamer.freedesktop.org/src/ | GStreamer and FFmpeg: GNU Lesser General Public License 2.1 or later (LGPL-2.1-or-later); the other libraries under their own licenses (BSD-style, LGPL), as listed in GStreamer's Windows packages. |",
-    "| Microsoft Visual C++ runtime (`vcruntime140*.dll`, `msvcp140*.dll`, `concrt140.dll`) | Needed by the program and GStreamer's libraries; shipped unmodified next to the program from Visual Studio's redistributable folder, so that nothing else has to be installed (`scripts/servo-package-windows.sh`). | Microsoft Visual Studio license terms: redistributable code (\"Distributable Code\"), may be shipped with an application. |",
-    "| Servo's resources (`engines/velocity-servo/resources/servo`) | Pages and lists Servo reads (public suffix list, HSTS preload list, its internal pages), unchanged. | Mozilla Public License 2.0 (MPL-2.0); the public suffix list: MPL-2.0 |",
-]
-SERVO_MODIFIED = [
-    "Servo's crates are built from modified copies in `engines/patches` where Velocity "
-    "changes them; each copy stays under the crate's license (MPL-2.0, sea-query-rusqlite "
-    "MIT OR Apache-2.0), with the crate's file headers kept, and its "
-    "`VELOCITY-CHANGES.md` describes every change. The source of these files, as "
-    "built, is in the Velocity Browser repository under `engines/patches`:",
-    "",
-    "- `servo`, `servo-constellation`, `servo-constellation-traits`, "
-    "`servo-embedder-traits`, `servo-media-gstreamer`, `servo-net`, "
-    "`servo-net-traits`, `servo-storage`, `servo-url`: 0.8.0, MPL-2.0;",
-    "- `sea-query-rusqlite`: the SQLite of the browser (rusqlite 0.43), MIT OR Apache-2.0.",
-]
-
-
 def main() -> None:
-    servo = "--servo" in sys.argv[1:]
-    manifest = ["--manifest-path", "engines/velocity-servo/Cargo.toml"] if servo else []
     metadata = json.loads(
         subprocess.check_output(
-            ["cargo", "metadata", "--format-version", "1", "--filter-platform", TARGET, *manifest],
+            ["cargo", "metadata", "--format-version", "1", "--filter-platform", TARGET],
             text=True,
         )
     )
@@ -93,7 +62,6 @@ def main() -> None:
         "| WebView2 loader (`WebView2Loader`) | Locates the runtime. Linked statically in MSVC builds; shipped as `WebView2Loader.dll` next to the executable in GNU-toolchain builds. Comes from the WebView2 SDK inside the `webview2-com-sys` crate. | BSD-3-Clause style license of the Microsoft WebView2 SDK (Copyright (C) Microsoft Corporation) |",
         "| SQLite | Embedded database (compiled in through `libsqlite3-sys`). | Public domain |",
         "| IANA TLD list | `src/navigation/tld_data.rs`, used to tell host names from search queries. | Published by IANA for unrestricted use |",
-        *(SERVO_COMPONENTS if servo else []),
         "",
         "## Rust crates",
         "",
@@ -109,19 +77,14 @@ def main() -> None:
     for license, count in sorted(licenses.items(), key=lambda item: (-item[1], item[0])):
         out.append(f"- `{license}`: {count}")
     out += ["", "Modified:", ""] + modified
-    if servo:
-        out += [""] + SERVO_MODIFIED
     out += ["", "| Crate | Version | License | Source |", "| --- | --- | --- | --- |"]
     for name, version, license, repository in rows:
         out.append(f"| {name} | {version} | {license} | {repository} |")
     out.append("")
 
-    if servo:
-        out[0] = "# Third-party notices - Velocity Browser on Servo"
-    target = pathlib.Path("engines/velocity-servo/THIRD-PARTY-NOTICES.md" if servo else "THIRD-PARTY-NOTICES.md")
-    with open(target, "w", encoding="utf-8") as handle:
+    with open("THIRD-PARTY-NOTICES.md", "w", encoding="utf-8") as handle:
         handle.write("\n".join(out))
-    print(f"wrote {target} ({len(rows)} crates)")
+    print(f"wrote THIRD-PARTY-NOTICES.md ({len(rows)} crates)")
 
 
 if __name__ == "__main__":

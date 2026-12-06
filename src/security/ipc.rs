@@ -112,8 +112,6 @@ const CAPABILITIES: &[(&str, &[Who])] = &[
     ("find.", &[Who::Chrome]),
     ("infobar.", &[Who::Chrome]),
     ("contextmenu.", &[Who::Overlay]),
-    // A page's dialog shown by the browser (an engine without its own).
-    ("page_dialog.", &[Who::Overlay]),
     ("permission.", &[Who::Chrome, Who::Overlay]),
     // --- tabs and navigation -------------------------------------------------
     ("tabs.open", &[Who::Chrome, Who::Overlay, Who::AnyPage]),
@@ -409,7 +407,6 @@ mod tests {
         "error.info",
         "find.start",
         "contextmenu.select",
-        "page_dialog.answer",
     ];
 
     #[test]

@@ -575,50 +575,6 @@ const views = {
     return menu(items);
   },
 
-  // A page's simple dialog - alert(), confirm(), prompt() - for an engine
-  // that has the browser show them. The page's words are text, never markup;
-  // the site it comes from is named above them, so that it is not taken for
-  // the browser's own question.
-  async page_dialog(data) {
-    let answered = false;
-    const answer = (ok) => {
-      if (answered) return;
-      answered = true;
-      const value = data.kind === "prompt" && ok ? input.value : null;
-      send("page_dialog.answer", { request_id: data.request_id, ok, value });
-    };
-    const input =
-      data.kind === "prompt"
-        ? h("input.input", { type: "text", value: data.default || "", spellcheck: false, attrs: { "aria-label": data.message || "" } })
-        : null;
-    const ok = h("button.btn.small.primary", { text: t("page_dialog.ok"), onclick: () => answer(true) });
-    const cancel =
-      data.kind === "alert" ? null : h("button.btn.small", { text: t("common.cancel"), onclick: () => answer(false) });
-    const keys = (event) => {
-      if (event.key === "Enter" && !event.shiftKey) {
-        event.preventDefault();
-        answer(true);
-      }
-    };
-    (input || ok).addEventListener("keydown", keys);
-    setTimeout(() => {
-      if (input) {
-        input.focus();
-        input.select();
-      } else {
-        ok.focus();
-      }
-    }, 0);
-    return h(
-      "div.bubble.page-dialog",
-      { attrs: { role: data.kind === "alert" ? "alertdialog" : "dialog" } },
-      h("div.bubble-title", { text: data.origin ? t("page_dialog.says", { site: data.origin }) : t("page_dialog.page_says") }),
-      h("div.page-dialog-message", { text: data.message || "" }),
-      input,
-      h("div.bubble-actions", cancel, ok)
-    );
-  },
-
   // The window's tabs, searched by their titles and addresses
   // (Ctrl+Shift+A): typed words narrow the list, the arrows choose, Enter
   // or a click switches to the tab.

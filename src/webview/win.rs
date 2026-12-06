@@ -1089,62 +1089,13 @@ pub fn download_dialog_open(webview: &WebView) -> Option<bool> {
 }
 
 /// Closes the engine's own downloads window over `webview`, if it is open.
-/// The browser no longer asks for it: should it still be opening (asked
-/// for a moment ago), it is closed as it opens (see `DIALOG_ASKED`).
 pub fn close_download_dialog(webview: &WebView) {
-    DIALOG_ASKED.with(|asked| asked.set(false));
     // SAFETY: a plain call on a live WebView.
     unsafe {
         if let Ok(core) = webview.webview().cast::<ICoreWebView2_9>() {
-            let was = com_bool(|v| core.IsDefaultDownloadDialogOpen(v));
-            let result = core.CloseDefaultDownloadDialog();
-            if was {
-                note_dialog(format!(
-                    "close asked: {}",
-                    result.map_or_else(|err| err.message(), |()| "ok".into())
-                ));
-            }
+            let _ = core.CloseDefaultDownloadDialog();
         }
     }
-}
-
-/// What became of the engine's downloads window: since when, and each
-/// thing with when it first happened and how many times in a row.
-type DialogTrace = (Option<std::time::Instant>, Vec<(u128, String, u32)>);
-
-thread_local! {
-    /// What became of the engine's downloads window lately: asked open,
-    /// asked closed, reported open or closed. For the self-test's report
-    /// when that window does not do as asked.
-    static DIALOG_TRACE: RefCell<DialogTrace> = const { RefCell::new((None, Vec::new())) };
-}
-
-fn note_dialog(what: String) {
-    DIALOG_TRACE.with(|trace| {
-        let mut trace = trace.borrow_mut();
-        let start = *trace.0.get_or_insert_with(std::time::Instant::now);
-        if let Some(last) = trace.1.last_mut().filter(|last| last.1 == what) {
-            last.2 += 1;
-            return;
-        }
-        if trace.1.len() >= 24 {
-            trace.1.remove(0);
-        }
-        trace.1.push((start.elapsed().as_millis(), what, 1));
-    });
-}
-
-/// The latest of what became of the engine's downloads window (see
-/// `DIALOG_TRACE`).
-pub fn download_dialog_trace() -> Vec<String> {
-    DIALOG_TRACE.with(|trace| {
-        trace
-            .borrow()
-            .1
-            .iter()
-            .map(|(at, what, times)| format!("{at} ms {what} x{times}"))
-            .collect()
-    })
 }
 
 thread_local! {
@@ -1174,11 +1125,6 @@ fn keep_download_dialog_to_asked(webview: &ICoreWebView2) {
                     return Ok(());
                 };
                 let open = com_bool(|v| core.IsDefaultDownloadDialogOpen(v));
-                note_dialog(format!(
-                    "reported {}, asked for: {}",
-                    if open { "open" } else { "closed" },
-                    DIALOG_ASKED.with(Cell::get)
-                ));
                 if !open {
                     DIALOG_ASKED.with(|asked| asked.set(false));
                 } else if !DIALOG_ASKED.with(Cell::get) {
@@ -1246,7 +1192,6 @@ pub fn capture_png(
 /// `DownloadAction::Review`). False if this engine has none.
 pub fn open_download_dialog(webview: &WebView) -> bool {
     DIALOG_ASKED.with(|asked| asked.set(true));
-    note_dialog("open asked".into());
     // SAFETY: a plain call on a live WebView.
     unsafe {
         webview
@@ -2504,8 +2449,7 @@ fn friendly_protocol_app_name(scheme: &str) -> Option<String> {
     (!name.is_empty() && !generic.iter().any(|g| name.eq_ignore_ascii_case(g))).then_some(name)
 }
 
-/// The name of the program that opens `scheme`'s links, as the user knows it.
-pub(crate) fn resolve_protocol_app_name(scheme: &str) -> String {
+fn resolve_protocol_app_name(scheme: &str) -> String {
     if let Some(name) = friendly_protocol_app_name(scheme) {
         return name;
     }
@@ -2666,8 +2610,6 @@ fn attach_context_menu(
                         com_bool(|v| about.HasSelection(v)),
                         com_string(|v| about.SelectionText(v)),
                     ),
-                    choice_list: false,
-                    is_editable: com_bool(|v| about.IsEditable(v)),
                 };
                 // Raw pixels from the view's corner; the browser lays out in
                 // logical pixels.

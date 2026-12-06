@@ -17,15 +17,12 @@
 #[cfg(shell)]
 pub mod commands;
 pub mod crx;
-pub mod data_api;
 #[cfg(shell)]
 pub mod engine;
 pub mod id;
-pub mod idle;
 pub mod manifest;
 pub mod package;
 pub mod permissions;
-pub mod runtime;
 pub mod store;
 pub mod toolbar;
 pub mod webstore;
@@ -92,12 +89,6 @@ impl<T> Offers<T> {
     fn bytes(&self) -> u64 {
         self.waiting.iter().map(|(_, _, bytes)| bytes).sum()
     }
-}
-
-/// Does this build run extensions: WebView2 runs them, or the browser
-/// itself does, on Servo (`runtime::shared`).
-pub fn supported() -> bool {
-    cfg!(windows) || false
 }
 
 /// Starts a thread named `name` that does `work` with `value` - work that

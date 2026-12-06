@@ -587,6 +587,7 @@ fn announce_progress(app: &mut App, stage: &'static str) {
     }
 }
 
+#[cfg(any(windows, test))]
 fn normalized_same_site(same_site: super::SameSite, secure: bool) -> super::SameSite {
     match same_site {
         super::SameSite::Strict => super::SameSite::Strict,
@@ -595,6 +596,7 @@ fn normalized_same_site(same_site: super::SameSite, secure: bool) -> super::Same
     }
 }
 
+#[cfg(any(windows, test))]
 fn same_stored_cookie(cookie: &super::Cookie, stored: &crate::webview::host::StoredCookie) -> bool {
     let path = if cookie.path.starts_with('/') {
         cookie.path.as_str()
@@ -670,8 +672,7 @@ pub fn put_cookies(
             // starts meanwhile.
             app.core.migration_running = true;
             announce_progress(app, "signing_in");
-            // What the engine has already is not written again (an engine
-            // that cannot say what it has gets them all).
+            #[cfg(windows)]
             if !set.cookies.is_empty() {
                 if let Some(view) = app
                     .windows

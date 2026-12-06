@@ -5,8 +5,7 @@
 //! The tab goes as it is: its page is not loaded again. Its WebView is
 //! given to the other window (`ContentView::reparent`), with what the
 //! window kept of it - its navigation, the bridge token of an internal
-//! page, its running downloads. An engine that cannot do that (Servo) has
-//! the page loaded again in the other window. What its page was asking the user in the
+//! page, its running downloads. What its page was asking the user in the
 //! old window (a permission, a password to save) is answered "no", as when
 //! a tab closes: the question was asked over that window. A tab moves only
 //! between windows of the same kind: a private tab's engine is another one,
@@ -41,7 +40,6 @@ impl BrowserWindow {
         // What its page was asking in this window goes, answered "no".
         self.forget_tab_requests(id);
         self.forget_tab_logins(id);
-        self.forget_tab_forms(id);
         let outcome = self.strip.take(id)?;
         let view = self.views.remove(&id);
         if let Some(view) = &view {
@@ -116,40 +114,25 @@ impl BrowserWindow {
         // Not made active here: `activate_tab` below switches to it from
         // the tab that was active, and hides that one's view.
         self.strip.insert(tab, at, false);
-        // An engine that cannot give the view to this window (Servo's
-        // draws into the window it was made for) lets it go: the tab gets a
-        // view of this window when it is shown, and its page is loaded
-        // again there.
-        let view = view.filter(|view| {
-            let moved = view.reparent(&self.parent());
-            if !moved {
-                tracing::info!(
-                    "a moved tab's view cannot be given to its new window: its page is loaded again"
-                );
-            }
-            moved
-        });
-        let kept = view.is_some();
         if let Some(view) = view {
+            if !view.reparent(&self.parent()) {
+                tracing::warn!("a moved tab's view could not be given to its new window");
+            }
             // Its events go to this window from now on.
             core.view_windows.insert(view.id, self.id());
             self.view_tabs.insert(view.id, id);
-            view.set_tab(id);
             self.views.insert(id, view);
         }
-        // What was kept of the view goes with it.
-        if kept {
-            if let Some(nav) = nav {
-                self.nav.insert(id, nav);
-            }
-            if let Some(token) = token {
-                self.page_tokens.insert(id, token);
-            }
-            self.downloads.extend(downloads);
+        if let Some(nav) = nav {
+            self.nav.insert(id, nav);
+        }
+        if let Some(token) = token {
+            self.page_tokens.insert(id, token);
         }
         if let Some(times) = popup_times {
             self.popup_times.insert(id, times);
         }
+        self.downloads.extend(downloads);
         self.layout();
         self.activate_tab(core, id);
         self.session_dirty = true;

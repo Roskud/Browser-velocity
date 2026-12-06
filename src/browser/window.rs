@@ -37,9 +37,7 @@ use crate::{
     },
 };
 
-mod autofill;
 pub(crate) mod extension_popup;
-mod held_downloads;
 mod passwords;
 pub mod recovery;
 mod tab_move;
@@ -47,10 +45,6 @@ pub use tab_move::MovingTab;
 
 /// The least time between two states sent to the toolbar.
 const STATE_GAP: std::time::Duration = std::time::Duration::from_millis(33);
-
-/// The side, in pixels, of an extension's button picture on the toolbar
-/// (16 at twice the density).
-const BUTTON_ICON_PIXELS: u32 = 32;
 
 /// The toolbar's height as the window follows it: the latest height its
 /// document reported, and the number of the state snapshot it was measured
@@ -264,9 +258,6 @@ pub struct BrowserWindow {
     /// The browser's own actions offered by the page menu that is open, and
     /// the request and tab they belong to.
     pub(super) page_menu: Option<PageMenuState>,
-    /// A page's dialog on screen (`ViewEvent::Dialog`): the tab and its
-    /// request, until answered.
-    pub(super) page_dialog: Option<(TabId, u64)>,
     pub strip: TabStrip,
     pub(crate) views: HashMap<TabId, ContentView>,
     pub(super) view_tabs: HashMap<ViewId, TabId>,
@@ -319,11 +310,6 @@ pub struct BrowserWindow {
     /// Sites whose saved accounts the user asked not to be offered in this
     /// window.
     password_fill_declined: std::collections::HashSet<String>,
-    /// Form filling (`autofill`): what a tab's page was offered or may
-    /// have kept, and the sites where the user asked for no offers.
-    autofill_offers: HashMap<TabId, autofill::FillOffer>,
-    autofill_pending: HashMap<TabId, autofill::PendingForm>,
-    autofill_declined: std::collections::HashSet<String>,
     pub nav: HashMap<TabId, NavMeta>,
     chrome_height: ChromeHeight,
     /// Number of the last state snapshot sent to the toolbar.
@@ -352,9 +338,6 @@ pub struct BrowserWindow {
     /// when the engine's window for the user's decision is to be opened
     /// for them if they still have not (`decide_held_downloads`).
     pub(crate) held_downloads: Vec<(i64, std::time::Instant)>,
-    /// Held programs whose engine's window was opened once already: they
-    /// are not looked at again (their "Review" in the list is there).
-    pub(crate) held_shown: std::collections::HashSet<i64>,
     /// Downloads waiting for the "Save as" dialog, one dialog at a time:
     /// (view, request, suggested path).
     pub(crate) save_queue: std::collections::VecDeque<(ViewId, u64, std::path::PathBuf)>,
@@ -507,7 +490,6 @@ impl BrowserWindow {
             extension_popup_closed: None,
             detached_extension_popup: None,
             page_menu: None,
-            page_dialog: None,
             strip: TabStrip::new(),
             views: HashMap::new(),
             view_tabs: HashMap::new(),
@@ -531,9 +513,6 @@ impl BrowserWindow {
             fill_offers: HashMap::new(),
             new_password_offers: HashMap::new(),
             password_fill_declined: Default::default(),
-            autofill_offers: HashMap::new(),
-            autofill_pending: HashMap::new(),
-            autofill_declined: Default::default(),
             nav: HashMap::new(),
             // A guess until the toolbar reports: it does with its first
             // state.
@@ -555,7 +534,6 @@ impl BrowserWindow {
             session_dirty: false,
             downloads: HashMap::new(),
             held_downloads: Vec::new(),
-            held_shown: std::collections::HashSet::new(),
             save_queue: std::collections::VecDeque::new(),
             save_dialog_open: false,
             closing: false,
@@ -965,7 +943,6 @@ impl BrowserWindow {
             let _ = view.set_muted(true);
         }
         self.view_tabs.insert(view.id, id);
-        view.set_tab(id);
         self.views.insert(id, view);
         let meta = self.nav.entry(id).or_default();
         meta.started = Some(Instant::now());
@@ -1072,7 +1049,6 @@ impl BrowserWindow {
     pub(super) fn remove_view(&mut self, id: TabId) {
         self.forget_tab_requests(id);
         self.forget_tab_logins(id);
-        self.forget_tab_forms(id);
         if let Some(view) = self.views.remove(&id) {
             self.view_tabs.remove(&view.id);
             view.set_visible(false);
@@ -1110,7 +1086,6 @@ impl BrowserWindow {
         }
         self.blocked_popups.remove(&id);
         self.forget_fill_offer(id);
-        self.autofill_offers.remove(&id);
         if !keep_external {
             self.pending_logins.remove(&id);
         }
@@ -1468,8 +1443,10 @@ impl BrowserWindow {
         self.tab_changed();
     }
 
-    pub fn duplicate_tab(&mut self, core: &mut Core, id: TabId) -> Option<TabId> {
-        let tab = self.strip.get(id)?;
+    pub fn duplicate_tab(&mut self, core: &mut Core, id: TabId) {
+        let Some(tab) = self.strip.get(id) else {
+            return;
+        };
         let (url, context, pinned) = (tab.url.clone(), tab.context.clone(), tab.pinned);
         let new_id = self.open_tab(
             core,
@@ -1482,7 +1459,6 @@ impl BrowserWindow {
         if pinned {
             self.strip.set_pinned(new_id, true);
         }
-        Some(new_id)
     }
 
     /// Moves a tab into another network context (proxy container). The tab's
@@ -1865,34 +1841,6 @@ impl BrowserWindow {
     }
 
     /// The state snapshot the toolbar renders.
-    /// The toolbar's extensions: where the browser runs them itself
-    /// (Servo), each button as its extension set it for the active tab.
-    pub fn toolbar_extensions(&self, core: &Core) -> Value {
-        let mut bar = crate::extensions::toolbar::toolbar(
-            &core.extensions_installed,
-            &core.extension_problems,
-            core.extension_state(),
-            self.private,
-        );
-        let tab = self.strip.active_id();
-        crate::extensions::runtime::shared::with(|host| {
-            crate::extensions::toolbar::with_buttons(&mut bar, &|id| host.button(id, tab));
-        });
-        bar
-    }
-
-    /// The icons of the toolbar's extensions, as they are in the active
-    /// tab (see `extensions::toolbar::icons`).
-    pub fn extension_icons(&self, core: &Core) -> Value {
-        let tab = self.strip.active_id();
-        crate::extensions::runtime::shared::with(|host| {
-            crate::extensions::toolbar::icons_with_buttons(&core.extensions_installed, &|id| {
-                host.button_icon(id, tab, BUTTON_ICON_PIXELS)
-            })
-        })
-        .unwrap_or_else(|| crate::extensions::toolbar::icons(&core.extensions_installed))
-    }
-
     pub fn snapshot(&self, core: &Core) -> Value {
         let tabs: Vec<Value> = self
             .strip
@@ -1961,7 +1909,12 @@ impl BrowserWindow {
             "privacy": { "protection": protection },
             "downloads": core.downloads_summary(self.private),
             "profile": { "name": core.profile.name, "color": core.profile.color },
-            "extensions": self.toolbar_extensions(core),
+            "extensions": crate::extensions::toolbar::toolbar(
+                &core.extensions_installed,
+                &core.extension_problems,
+                core.extension_state(),
+                self.private,
+            ),
             "infobars": self
                 .infobars
                 .iter()
@@ -2215,7 +2168,14 @@ impl BrowserWindow {
         self.close_overlay(core, "another popup takes its place");
         self.close_extension_popup("a popup opens", false);
         if kind == "downloads" {
-            self.downloads_list_opens();
+            // The browser's list of downloads and the engine's own window
+            // are never over each other: the engine's goes, and a program
+            // held for a decision keeps its "Review" in the list to bring
+            // it back.
+            for view in self.views.values() {
+                view.close_download_dialog();
+            }
+            self.held_downloads.clear();
         }
         self.ensure_overlay(core);
         self.overlay_generation += 1;
@@ -2388,78 +2348,6 @@ impl BrowserWindow {
         }
     }
 
-    /// Shows a page's dialog, over the top of its tab. Only the tab on
-    /// screen shows one; a dialog of another is answered with Cancel, as is
-    /// one that a newer one replaces.
-    pub(super) fn open_page_dialog(
-        &mut self,
-        core: &mut Core,
-        tab: TabId,
-        request: u64,
-        kind: &str,
-        message: &str,
-        default_value: &str,
-    ) {
-        if self.strip.active_id() != Some(tab) || !matches!(kind, "alert" | "confirm" | "prompt") {
-            if let Some(view) = self.views.get(&tab) {
-                view.answer_dialog(request, false, None);
-            }
-            return;
-        }
-        let origin = self
-            .strip
-            .get(tab)
-            .map(|tab| navigation::host_of(&tab.url))
-            .unwrap_or_default();
-        // The page's own words, limited so that a page cannot fill the
-        // window with them.
-        let message: String = message.chars().take(4000).collect();
-        let default_value: String = default_value.chars().take(1000).collect();
-        let (width, _) = self.logical_size();
-        let top = self.chrome_height() + 12.0;
-        self.close_overlay(core, "a page's dialog takes its place");
-        self.page_dialog = Some((tab, request));
-        self.open_overlay(
-            core,
-            "page_dialog",
-            Rect::new(width / 2.0, top, 0.0, 0.0),
-            PopupAlign::Center,
-            json!({
-                "request_id": request,
-                "kind": kind,
-                "message": message,
-                "default": default_value,
-                "origin": origin,
-            }),
-            Some(request),
-        );
-    }
-
-    /// The answer to the page's dialog on screen.
-    pub fn answer_page_dialog(
-        &mut self,
-        core: &mut Core,
-        request: u64,
-        ok: bool,
-        value: Option<String>,
-    ) {
-        let Some((tab, pending)) = self.page_dialog else {
-            return;
-        };
-        if pending != request || self.overlay_request() != Some(request) {
-            return;
-        }
-        self.page_dialog = None;
-        if let Some(view) = self.views.get(&tab) {
-            view.answer_dialog(
-                request,
-                ok,
-                value.map(|value| value.chars().take(10_000).collect()),
-            );
-        }
-        self.close_overlay(core, "the page's dialog was answered");
-    }
-
     /// Runs one of the browser's own page-menu actions. The action is looked
     /// up by index in what the host itself put into the menu, so the popup
     /// can only choose among what it was offered.
@@ -2504,18 +2392,6 @@ impl BrowserWindow {
                 self.open_tab(core, &url, at, false, opener, &format!("proxy:{proxy}"));
             }
             ContextAction::CapturePage => self.capture_page(core),
-            ContextAction::Extension(choice) => {
-                // The extension hears of the click in the tab the menu was
-                // opened on.
-                if let Some(tab) = opener {
-                    let out = crate::extensions::runtime::shared::with(|host| {
-                        host.menu_clicked(&choice.extension, &choice.item, &choice.target, tab)
-                    });
-                    if let Some(out) = out {
-                        crate::extensions::runtime::shared::for_browser(out);
-                    }
-                }
-            }
             ContextAction::Search(query) => {
                 let url = core.search_engine().search_url(&query);
                 let at = opener.map(InsertAt::AfterOpener).unwrap_or(InsertAt::End);
@@ -2549,15 +2425,6 @@ impl BrowserWindow {
     ) -> Option<(String, Option<u64>)> {
         let open = self.overlay_open.take()?;
         tracing::debug!(kind = %open.kind, shown = open.shown, why, "popup closed");
-        if open.kind == "page_dialog" {
-            // Closed without an answer (Escape, a click elsewhere, another
-            // popup): the dialog was cancelled.
-            if let Some((tab, request)) = self.page_dialog.take() {
-                if let Some(view) = self.views.get(&tab) {
-                    view.answer_dialog(request, false, None);
-                }
-            }
-        }
         if open.kind == "page_menu" {
             // The engine is waiting for the menu's outcome. If it was already
             // answered this does nothing; otherwise the menu was dismissed.
@@ -2600,12 +2467,6 @@ impl BrowserWindow {
             return;
         }
         self.page_fullscreen = on;
-        if !on {
-            // The page leaves it too, when the browser was the one to leave.
-            if let Some(view) = self.active_view() {
-                view.leave_fullscreen();
-            }
-        }
         self.apply_fullscreen();
     }
 

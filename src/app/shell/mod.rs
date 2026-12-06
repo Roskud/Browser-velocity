@@ -2,13 +2,11 @@
 
 pub mod data;
 mod diagnose;
-pub(crate) mod extension_host;
 mod extension_windows;
 pub(crate) mod jump_list;
 pub mod platform;
 mod selftest;
 pub mod services;
-pub(crate) mod site_toast;
 pub mod state;
 mod subscriptions;
 mod tray;
@@ -77,9 +75,6 @@ pub enum UserEvent {
     Tray(tray::TrayCommand),
     /// A deadline of the application has been reached (see `waker`).
     Wake,
-    /// The web engine asks for its turn on the UI thread
-    /// (`webview::host::Backend::spin`).
-    Engine,
 }
 
 /// How long tab changes are batched before the session file is rewritten.
@@ -125,8 +120,6 @@ pub struct App {
     pub windows: HashMap<WindowId, BrowserWindow>,
     /// Windows in focus order, most recent last.
     focus_order: Vec<WindowId>,
-    /// The extensions' runtime, where the browser runs them (Servo).
-    pub(crate) extension_host: extension_host::ExtensionHost,
     _instance: Option<InstanceGuard>,
     exit_code: Option<i32>,
     session_save_due: Option<Instant>,
@@ -150,8 +143,6 @@ pub struct App {
     focus_due: Option<Instant>,
     /// Wakes the event loop at the nearest deadline.
     waker: Option<waker::Waker>,
-    /// A turn of the web engine is asked for and not taken yet.
-    engine_wake_pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Session of the previous run, offered for restore after a crash.
     previous_session: Option<Session>,
     /// The previous run did not end as it should: an error report is
@@ -184,7 +175,6 @@ impl App {
             core,
             windows: HashMap::new(),
             focus_order: Vec::new(),
-            extension_host: Default::default(),
             _instance: Some(instance),
             exit_code: None,
             session_save_due: None,
@@ -199,7 +189,6 @@ impl App {
             redraw_due: None,
             focus_due: None,
             waker: None,
-            engine_wake_pending: Default::default(),
             previous_run_unclean: previous_session.as_ref().is_some_and(|s| !s.clean_exit),
             previous_session,
             self_test: None,
@@ -708,11 +697,6 @@ impl App {
                 if let Some(waker) = &self.waker {
                     waker.fired();
                 }
-            }
-            UserEvent::Engine => {
-                self.engine_wake_pending
-                    .store(false, std::sync::atomic::Ordering::Release);
-                crate::webview::host::backend().spin();
             }
             UserEvent::Instance(request) => self.on_instance_request(request),
             UserEvent::Tray(tray::TrayCommand::Show) => self.show_from_tray(),
@@ -1470,8 +1454,6 @@ impl App {
                 downloads::forget_private(conn, false).map(|_| ())
             });
             self.core.queue(AppAction::DownloadsChanged);
-            // And what the engine kept of the private session.
-            crate::webview::host::backend().forget_private();
         }
         self.save_session(false);
     }
@@ -1770,7 +1752,7 @@ impl App {
         LifecyclePolicy {
             sleep_minutes: self.core.settings.tab_sleep_minutes,
             discard_minutes: self.core.settings.tab_discard_minutes,
-            can_suspend: crate::webview::can_suspend(),
+            can_suspend: crate::webview::CAN_SUSPEND,
         }
     }
 
@@ -1941,7 +1923,6 @@ impl App {
     /// may create or destroy a WebView belongs here.
     fn pump(&mut self, target: &EventLoopWindowTarget<UserEvent>) {
         self.process_actions(target);
-        self.extensions_turn();
         self.refocus_after_extension_window();
         {
             let now = Instant::now();
@@ -1950,7 +1931,6 @@ impl App {
                 if win.held_download_due().is_some_and(|due| now >= due) {
                     win.decide_held_downloads(core);
                 }
-                win.keep_download_lists_apart();
             }
         }
         self.list_windows();
@@ -2281,15 +2261,8 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
         // while the event loop does. This covers everything else - above
         // all a web engine that never finishes starting.
         let marks = metrics.clone();
-        // Read here, on the UI thread: the engine is that thread's, and the
-        // watchdog's own thread would see the built-in one.
-        let engine = (
-            crate::webview::engine_description(),
-            crate::webview::engine_version(),
-        );
         watchdog::arm(selftest::WATCHDOG_LIMIT, move |stage, running| {
-            selftest::write_stuck_report(&report, stage, running, &marks, &engine);
-            selftest::write_stuck_dump(&report);
+            selftest::write_stuck_report(&report, stage, running, &marks);
             std::process::exit(4);
         });
     }
@@ -2298,10 +2271,8 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
         platform::wait_for_process_exit(pid, Duration::from_secs(10));
     }
 
-    // The WebView2 Runtime is needed by the build on WebView2 only: the
-    // build on Servo starts without it.
     #[cfg(windows)]
-    if crate::webview::engine::Engine::current() == crate::webview::engine::Engine::WebView2 {
+    {
         match crate::webview::win::runtime_version() {
             Some(version) => tracing::info!(%version, "WebView2 Runtime found"),
             None => {
@@ -2353,30 +2324,6 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
 
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
-    // The web engine's own threads ask for its turn on this one: one
-    // request in the queue at a time, however often they ask.
-    let engine_wake_pending = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    {
-        let proxy = proxy.clone();
-        let pending = engine_wake_pending.clone();
-        crate::webview::host::backend().start(std::sync::Arc::new(move || {
-            if !pending.swap(true, std::sync::atomic::Ordering::AcqRel) {
-                let _ = proxy.send_event(UserEvent::Engine);
-            }
-        }));
-    }
-
-    // The extensions' runtime, where the browser runs them: what it leaves
-    // for the browser is done at the browser's next turn.
-    {
-        let proxy = proxy.clone();
-        let pending = engine_wake_pending.clone();
-        crate::extensions::runtime::shared::set_wake(move || {
-            if !pending.swap(true, std::sync::atomic::Ordering::AcqRel) {
-                let _ = proxy.send_event(UserEvent::Engine);
-            }
-        });
-    }
 
     let instance = {
         let instance_proxy = proxy.clone();
@@ -2481,16 +2428,14 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
     // Decided once: the engine cannot be told later. Without an extension
     // that should run, the engine does not accept or load any.
     let (installed, wanted) = extensions;
-    // The browser's own runtime (Servo) takes extensions at any time.
     core.extensions_allowed =
-        wanted.iter().any(|extension| extension.enabled) || core.args.allow_extensions || false;
+        wanted.iter().any(|extension| extension.enabled) || core.args.allow_extensions;
     core.extensions_wanted = wanted;
     core.extensions_installed = installed;
     core.last_download_id = last_download;
     core.start_services();
     core.sweep_proxy_stores();
     let mut app = App::new(core, instance, last_session);
-    app.engine_wake_pending = engine_wake_pending;
     let wake = app.core.events.clone();
     app.waker = Some(waker::Waker::start(move || {
         let _ = wake.send_event(UserEvent::Wake);
@@ -2532,7 +2477,6 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
                 window_id, event, ..
             } => {
                 watchdog::note("a window event");
-                crate::webview::host::backend().window_event(window_id, &event);
                 app.on_window_event(window_id, event);
                 app.pump(target);
             }
@@ -2544,10 +2488,6 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
             Event::MainEventsCleared => {
                 watchdog::note("sending the toolbar its state");
                 app.flush_windows()
-            }
-            Event::RedrawRequested(window_id) => {
-                watchdog::note("drawing a window");
-                crate::webview::host::backend().redraw(window_id);
             }
             Event::LoopDestroyed => {
                 // Not asked for by the browser: Windows ends the session
@@ -2564,7 +2504,6 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
                     tracing::info!("the Windows session is ending: the browser closes in order");
                     app.begin_exit(0);
                 }
-                crate::webview::host::backend().shut_down();
                 tracing::info!("exiting");
             }
             _ => {}

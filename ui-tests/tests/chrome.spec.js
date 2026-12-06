@@ -1256,31 +1256,6 @@ test("pinned extensions sit before the puzzle button, which opens the menu of th
   expect(errors).toEqual([]);
 });
 
-test("a button shows what its extension set for the tab: title, badge and its colours, off", async ({ page }) => {
-  const errors = await open(page);
-  const pins = page.locator("#ext-pins .ext-pin");
-  const show = (extensions) => page.evaluate((state) => window.__mock.emit("state", state), withExtensions(extensions));
-  const base = { id: UBLOCK, name: "uBlock Origin Lite", pinned: true, popup: true, options: true, problem: false };
-  await show({ items: [{ ...base, title: "3 blocked here", badge: "3", badge_background: "rgba(255, 0, 0, 1.000)", badge_color: null, enabled: true }] });
-  const pin = pins.first();
-  await expect(pin).toHaveAttribute("title", "3 blocked here");
-  await expect(pin.locator(".ext-badge")).toHaveText("3");
-  expect(await pin.locator(".ext-badge").evaluate((node) => getComputedStyle(node).backgroundColor)).toBe("rgb(255, 0, 0)");
-  await expect(pin).not.toHaveClass(/dim/);
-  // A longer badge is cut as Chrome cuts it; a picture that comes keeps it.
-  await show({ items: [{ ...base, badge: "12345", enabled: true }] });
-  await expect(pin.locator(".ext-badge")).toHaveText("1234");
-  await page.evaluate((icon) => window.__mock.emit("extension_icons", { icons: { ddkjiahejlhfcafbddmgiahcphecmpfh: icon } }), OTHER_PIXEL);
-  await expect(pin.locator("img.favicon")).toHaveAttribute("src", OTHER_PIXEL);
-  await expect(pin.locator(".ext-badge")).toHaveText("1234");
-  // No badge, and off in this tab: dimmed, its name as its title.
-  await show({ items: [{ ...base, badge: "", enabled: false }] });
-  await expect(pin.locator(".ext-badge")).toHaveCount(0);
-  await expect(pin).toHaveClass(/dim/);
-  await expect(pin).toHaveAttribute("title", "uBlock Origin Lite");
-  expect(errors).toEqual([]);
-});
-
 test("the toolbar's extensions follow the host: hidden where there are none, dimmed while they cannot run", async ({ page }) => {
   const errors = await open(page);
   const pins = page.locator("#ext-pins .ext-pin");

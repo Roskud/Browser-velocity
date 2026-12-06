@@ -4,7 +4,6 @@ pub mod filter;
 pub mod permissions;
 pub mod plan;
 pub mod surrogate;
-pub mod verdict;
 
 #[cfg(shell)]
 pub mod commands;

@@ -84,44 +84,6 @@ pub fn toolbar(
     })
 }
 
-/// Where the browser runs extensions itself (Servo): each item of a
-/// [`toolbar`] gets what its extension set for its button in the active
-/// tab - its title, badge and colours, and whether it is on there.
-/// `shown`: the button of an extension (`runtime::host::Host::button`).
-pub fn with_buttons(
-    toolbar: &mut Value,
-    shown: &dyn Fn(&str) -> Option<crate::extensions::runtime::action::Shown>,
-) {
-    let Some(items) = toolbar.get_mut("items").and_then(Value::as_array_mut) else {
-        return;
-    };
-    let color = |color: Option<[u8; 4]>| {
-        color.map(|[r, g, b, a]| format!("rgba({r}, {g}, {b}, {:.3})", f64::from(a) / 255.0))
-    };
-    for item in items {
-        let Some(id) = item.get("id").and_then(Value::as_str) else {
-            continue;
-        };
-        let Some(button) = shown(id) else {
-            continue;
-        };
-        let Some(fields) = item.as_object_mut() else {
-            continue;
-        };
-        if !button.title.is_empty() {
-            fields.insert("title".into(), Value::String(button.title));
-        }
-        fields.insert("badge".into(), Value::String(button.badge_text));
-        fields.insert(
-            "badge_background".into(),
-            json!(color(button.badge_background)),
-        );
-        fields.insert("badge_color".into(), json!(color(button.badge_text_color)));
-        fields.insert("enabled".into(), Value::Bool(button.enabled));
-        fields.insert("popup".into(), Value::Bool(button.popup.is_some()));
-    }
-}
-
 /// The icons of the extensions the toolbar shows, by identifier.
 pub fn icons(installed: &[Installed]) -> Value {
     let icons: Map<String, Value> = offered(installed)
@@ -133,26 +95,6 @@ pub fn icons(installed: &[Installed]) -> Value {
         })
         .collect();
     Value::Object(icons)
-}
-
-/// [`icons`], where the browser runs extensions itself (Servo): the
-/// picture each extension set for its button in the active tab, where it
-/// set one. `picture`: `runtime::host::Host::button_icon`.
-pub fn icons_with_buttons(
-    installed: &[Installed],
-    picture: &dyn Fn(&str) -> Option<String>,
-) -> Value {
-    let mut icons = icons(installed);
-    if let Some(map) = icons.as_object_mut() {
-        for extension in offered(installed) {
-            if let Some(image) =
-                picture(&extension.id).filter(|image| image.starts_with("data:image/"))
-            {
-                map.insert(extension.id.clone(), Value::String(image));
-            }
-        }
-    }
-    icons
 }
 
 fn item(extension: &Installed, problems: &HashMap<String, String>) -> Value {
@@ -245,41 +187,6 @@ mod tests {
             running: true,
             ..Default::default()
         }
-    }
-
-    #[test]
-    fn where_the_browser_runs_extensions_the_button_shows_what_they_set() {
-        use crate::extensions::runtime::action::ActionState;
-        let installed = [
-            extension("a", "Notes", true, true),
-            extension("b", "Plain", true, true),
-        ];
-        let mut bar = toolbar(&installed, &HashMap::new(), running(), false);
-        let document =
-            serde_json::from_value(json!({"action": {"default_title": "Notes"}})).unwrap();
-        let mut action = ActionState::of(&document).unwrap();
-        action
-            .call("setBadgeText", &[json!({"text": "12"})])
-            .unwrap();
-        action
-            .call(
-                "setBadgeBackgroundColor",
-                &[json!({"color": [255, 0, 0, 255]})],
-            )
-            .unwrap();
-        action.call("disable", &[json!(7)]).unwrap();
-        let notes = "a".repeat(32);
-        with_buttons(&mut bar, &|id| (id == notes).then(|| action.shown(Some(7))));
-        let items = bar["items"].as_array().unwrap();
-        assert_eq!(items[0]["title"], "Notes");
-        assert_eq!(items[0]["badge"], "12");
-        assert_eq!(items[0]["badge_background"], "rgba(255, 0, 0, 1.000)");
-        assert_eq!(items[0]["badge_color"], Value::Null);
-        assert_eq!(items[0]["enabled"], false);
-        assert_eq!(items[0]["popup"], false);
-        // An extension the runtime has no button for keeps what it had.
-        assert_eq!(items[1].get("badge"), None);
-        assert_eq!(items[1]["popup"], true);
     }
 
     #[test]

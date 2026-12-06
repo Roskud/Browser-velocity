@@ -573,28 +573,6 @@ body.chrome {
 .ext-pin {
   flex: none;
 }
-/* The badge an extension sets on its button, in the lower right corner. */
-.ext-pin {
-  position: relative;
-}
-.ext-badge {
-  position: absolute;
-  right: -2px;
-  bottom: 0;
-  min-width: 12px;
-  height: 12px;
-  padding: 0 2px;
-  border-radius: calc(4px * var(--round));
-  background: var(--accent);
-  box-shadow: 0 0 0 1.5px var(--bg-1);
-  color: var(--text-on-accent);
-  font-size: 9px;
-  font-weight: 700;
-  line-height: 12px;
-  text-align: center;
-  white-space: nowrap;
-  pointer-events: none;
-}
 /* Not running now: dimmed, and still a button - its menu says why. */
 .ext-pin.dim .favicon {
   opacity: 0.45;

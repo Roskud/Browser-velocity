@@ -225,44 +225,4 @@ pub enum ViewEvent {
     },
     /// A newer WebView2 Runtime is installed and will be used after restart.
     RuntimeUpdated,
-    /// A page asked for one of its simple dialogs - `alert()` ("alert"),
-    /// `confirm()` ("confirm") or `prompt()` ("prompt", with the text it
-    /// offers) - for an engine that has the browser show them (Servo);
-    /// answered with `answer_dialog`. WebView2 shows its own.
-    Dialog {
-        request: u64,
-        kind: String,
-        message: String,
-        default_value: String,
-    },
-    /// The mouse pointer over the view is to look like this CSS `cursor`
-    /// keyword (`pointer`, `text`, `none`...). Reported by an engine that
-    /// draws into the browser's window itself (Servo); WebView2 sets the
-    /// pointer of its own windows.
-    Cursor {
-        name: String,
-    },
-    /// The form-filling page script of a web page reported something
-    /// (`autofill`: an engine without form filling of its own).
-    Autofill {
-        source_url: String,
-        message: crate::autofill::AutofillMessage,
-    },
-    /// The browser's own printing of the page (an engine that cannot print,
-    /// Servo: `print`) ended: how many pages were printed, or why none.
-    /// `file`: the PDF written instead of printing (no printer dialog on
-    /// this system). `cut_short`: only the top of a very long page was
-    /// taken (`print::MAX_HEIGHT`).
-    Printed {
-        pages: Result<usize, String>,
-        file: Option<std::path::PathBuf>,
-        cut_short: bool,
-    },
-    /// The page shows a notification (`new Notification(...)`), its site
-    /// having been allowed to. Reported by an engine that does not show
-    /// them itself (Servo).
-    SiteNotification {
-        title: String,
-        body: String,
-    },
 }

@@ -94,9 +94,7 @@ pub fn handle_ipc(
     let namespace = request.cmd.split('.').next().unwrap_or("");
     let handled = match namespace {
         "chrome" | "window" | "overlay" | "command" | "find" | "infobar" | "permission"
-        | "contextmenu" | "page_dialog" | "ui" => {
-            ui::handle(win, core, &caller, &request.cmd, &request.args)
-        }
+        | "contextmenu" | "ui" => ui::handle(win, core, &caller, &request.cmd, &request.args),
         "tabs" | "nav" | "omnibox" => {
             tabs::handle(win, core, &caller, &request.cmd, &request.args, responder)
         }

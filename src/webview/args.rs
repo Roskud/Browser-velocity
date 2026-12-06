@@ -26,31 +26,6 @@ impl NetworkMode {
     pub fn is_proxied(&self) -> bool {
         matches!(self, NetworkMode::Gateway { .. } | NetworkMode::PacUrl(_))
     }
-
-    /// The way an engine that follows no system proxy and runs no PAC
-    /// script of its own (Servo) reaches the network in this mode. The
-    /// system's proxy and a PAC script are WebView2's to apply: such an
-    /// engine would connect directly where the user asked for a proxy, so
-    /// its views are refused every connection instead.
-    pub fn engine_route(&self) -> EngineRoute {
-        match self {
-            NetworkMode::Direct => EngineRoute::Direct,
-            NetworkMode::Gateway { port } => EngineRoute::Proxy(format!("http://127.0.0.1:{port}")),
-            NetworkMode::System | NetworkMode::PacUrl(_) => EngineRoute::Refused,
-        }
-    }
-}
-
-/// How the views of a network context connect, for an engine that is told
-/// a route per view (see [`NetworkMode::engine_route`]).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum EngineRoute {
-    /// Straight to the site.
-    Direct,
-    /// Through this HTTP proxy (Velocity's gateway on loopback).
-    Proxy(String),
-    /// Not at all: every request fails, none is sent around the proxy.
-    Refused,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -283,22 +258,6 @@ pub fn build_browser_args(config: &BrowserArgsConfig) -> Result<String, ArgsErro
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn an_engine_without_a_resolver_never_goes_around_the_proxy() {
-        assert_eq!(NetworkMode::Direct.engine_route(), EngineRoute::Direct);
-        assert_eq!(
-            NetworkMode::Gateway { port: 41234 }.engine_route(),
-            EngineRoute::Proxy("http://127.0.0.1:41234".into())
-        );
-        // The system's proxy and PAC scripts are WebView2's: an engine
-        // that cannot apply them gets no connection, not a direct one.
-        assert_eq!(NetworkMode::System.engine_route(), EngineRoute::Refused);
-        assert_eq!(
-            NetworkMode::PacUrl("https://config.example/proxy.pac".into()).engine_route(),
-            EngineRoute::Refused
-        );
-    }
 
     fn config(network: NetworkMode) -> BrowserArgsConfig {
         BrowserArgsConfig {

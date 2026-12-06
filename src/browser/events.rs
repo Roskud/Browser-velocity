@@ -102,9 +102,6 @@ impl BrowserWindow {
         let Some(role) = self.role_of(view) else {
             return;
         };
-        if let ViewEvent::Cursor { name } = &event {
-            return self.set_pointer(name);
-        }
         if role == ViewRole::ExtensionPopup {
             // It has no bridge, and its keys, focus and links mean what they
             // mean for it alone.
@@ -253,11 +250,8 @@ impl BrowserWindow {
                 }
                 // A tab made louder stays louder on its next page; the page
                 // starts playing with a click of its own, and is louder then.
-                // An engine that sets the volume itself keeps it.
                 if let (Some(percent), Some(view)) = (louder, self.views.get(&id)) {
-                    if !view.set_volume(percent) {
-                        view.eval(&super::volume::script(percent));
-                    }
+                    view.eval(&super::volume::script(percent));
                 }
                 self.refresh_history_buttons(id);
                 self.offer_translation(core, id);
@@ -638,44 +632,6 @@ impl BrowserWindow {
                 config.web_page = self.strip.get(id).is_some_and(|tab| {
                     tab.url.starts_with("http://") || tab.url.starts_with("https://")
                 });
-                // What extensions add, where the browser runs them (a web
-                // page's menu only).
-                if config.web_page && crate::extensions::runtime::shared::installed() {
-                    let context_target = crate::extensions::runtime::context_menus::Target {
-                        page_url: self
-                            .strip
-                            .get(id)
-                            .map(|tab| tab.url.clone())
-                            .unwrap_or_default(),
-                        link_url: target.link_url.clone(),
-                        source_url: target.source_url.clone(),
-                        is_image: target.is_image,
-                        selection: target.selection.clone(),
-                        is_editable: target.is_editable,
-                    };
-                    let private = self.private;
-                    let installed = &core.extensions_installed;
-                    let groups = crate::extensions::runtime::shared::with(|host| {
-                        host.menus_for(&context_target, private, &|extension| {
-                            installed
-                                .iter()
-                                .find(|each| each.id == extension)
-                                .map(|each| each.name.clone())
-                        })
-                    })
-                    .unwrap_or_default();
-                    config.extensions = groups
-                        .into_iter()
-                        .map(
-                            |(extension, name, entries)| super::context_menu::ExtensionMenu {
-                                extension,
-                                name,
-                                target: context_target.clone(),
-                                entries,
-                            },
-                        )
-                        .collect();
-                }
                 let menu = super::context_menu::build(&target, &config, &items);
                 tracing::debug!(
                     request,
@@ -693,12 +649,6 @@ impl BrowserWindow {
                     self.open_page_menu(core, id, request, (x, y), menu);
                 }
             }
-            ViewEvent::Dialog {
-                request,
-                kind,
-                message,
-                default_value,
-            } => self.open_page_dialog(core, id, request, &kind, &message, &default_value),
             ViewEvent::FindResult { active, matches } => {
                 // Only the tab whose page the find bar searches.
                 if is_active && self.find.open {
@@ -734,122 +684,11 @@ impl BrowserWindow {
                 self.nav.entry(id).or_default().cert_error_host = Some(navigation::host_of(&url));
                 self.mark_dirty();
             }
-            ViewEvent::Printed {
-                pages,
-                file,
-                cut_short,
-            } => self.on_printed(pages, file, cut_short),
-            ViewEvent::SiteNotification { title, body } => {
-                let site = self
-                    .strip
-                    .get(id)
-                    .map(|tab| navigation::host_of(&tab.url))
-                    .unwrap_or_default();
-                let _ = self.show_site_notification(core, Some(id), &site, &title, &body);
-            }
-            ViewEvent::Autofill {
-                source_url,
-                message,
-            } => self.on_autofill_message(core, id, &source_url, message),
             ViewEvent::Ipc { .. }
             | ViewEvent::Command(_)
             | ViewEvent::Download(_)
             | ViewEvent::RuntimeUpdated
-            | ViewEvent::Cursor { .. }
             | ViewEvent::FileDialogOpening => {}
-        }
-    }
-
-    /// Shows a site's notification in the window's notice, with the site's
-    /// name first: the page cannot pass it off as the browser's own.
-    /// Shows a site's (or an extension's) notification; the tag of the
-    /// toast when Windows took it, `None` when the window shows it.
-    pub(crate) fn show_site_notification(
-        &self,
-        core: &Core,
-        tab: Option<TabId>,
-        site: &str,
-        title: &str,
-        body: &str,
-    ) -> Option<String> {
-        let (title, body) = site_notification_text(title, body);
-        if title.is_empty() && body.is_empty() {
-            return None;
-        }
-        // Windows shows it, as it does the build on WebView2's; a click on
-        // it brings the window back, and the tab (`tab`) if a page sent it. Where Windows refuses, the browser's
-        // window shows it.
-        #[cfg(windows)]
-        {
-            use crate::app::shell::site_toast;
-            let window = self.id();
-            let events = std::sync::Mutex::new(core.events.clone());
-            let clicked = Box::new(move || {
-                let Ok(events) = events.lock() else {
-                    return;
-                };
-                let _ =
-                    events.send_event(crate::app::shell::UserEvent::Task(Box::new(move |app| {
-                        if let Some(win) = app.windows.get_mut(&window) {
-                            if let Some(tab) = tab {
-                                win.activate_tab(&mut app.core, tab);
-                            }
-                            win.window.set_minimized(false);
-                            win.window.set_focus();
-                        }
-                    })));
-            });
-            let (toast_title, toast_body) = if title.is_empty() {
-                (body.as_str(), "")
-            } else {
-                (title.as_str(), body.as_str())
-            };
-            let tag = site_toast::new_tag();
-            match site_toast::show(&tag, site, toast_title, toast_body, clicked) {
-                Ok(()) => return Some(tag),
-                Err(err) => tracing::warn!("a site's notification is shown in the window: {err}"),
-            }
-        }
-        #[cfg(not(windows))]
-        let _ = (core, tab);
-        self.toast(
-            "info",
-            "toast.site_notification",
-            json!({ "site": site, "title": title, "body": body }),
-        );
-        None
-    }
-
-    /// Tells the user how the browser's own printing of a page ended.
-    fn on_printed(
-        &mut self,
-        pages: Result<usize, String>,
-        file: Option<std::path::PathBuf>,
-        cut_short: bool,
-    ) {
-        match (pages, file) {
-            (Ok(pages), None) => self.toast(
-                "info",
-                if cut_short {
-                    "toast.printed_cut_short"
-                } else {
-                    "toast.printed"
-                },
-                json!({ "pages": pages }),
-            ),
-            (Ok(pages), Some(file)) => self.toast(
-                "info",
-                if cut_short {
-                    "toast.printed_pdf_cut_short"
-                } else {
-                    "toast.printed_pdf"
-                },
-                json!({ "pages": pages, "path": file.display().to_string() }),
-            ),
-            (Err(error), _) => {
-                tracing::warn!(%error, "the page was not printed");
-                self.toast("error", "toast.print_failed", json!({ "error": error }));
-            }
         }
     }
 
@@ -1312,8 +1151,18 @@ impl BrowserWindow {
                 let Some((row, name)) = self.downloads.get(&(view, key)).cloned() else {
                     return;
                 };
-                if !paused {
-                    self.note_download_progress(row, &name, received_bytes, total_bytes);
+                // Every byte there, not ended: a program the engine may be
+                // holding for the user's decision (SmartScreen). Looked at
+                // again in a moment (a download that just ends passes
+                // through this).
+                if !paused
+                    && total_bytes > 0
+                    && received_bytes >= total_bytes
+                    && downloads::engine_may_hold(&name)
+                    && !self.held_downloads.iter().any(|(held, _)| *held == row)
+                {
+                    self.held_downloads
+                        .push((row, Instant::now() + HELD_DOWNLOAD_PATIENCE));
                 }
                 core.downloads_live.insert(
                     row,
@@ -1352,7 +1201,7 @@ impl BrowserWindow {
                 let Some((row, name)) = self.downloads.remove(&(view, key)) else {
                     return;
                 };
-                self.forget_held_download(row);
+                self.held_downloads.retain(|(held, _)| *held != row);
                 core.downloads_live.remove(&row);
                 let state = if success {
                     DownloadState::Completed
@@ -2487,11 +2336,6 @@ impl BrowserWindow {
         let Some(view) = self.views.get(&id) else {
             return;
         };
-        // The engine plays the tab's sound at the volume itself (Servo):
-        // every page, no click needed, nothing asked of the page.
-        if view.set_volume(percent) {
-            return;
-        }
         let window = self.id();
         let events = core.events.clone();
         view.eval_with_result(&super::volume::script(percent), move |answer| {
@@ -2516,24 +2360,14 @@ impl BrowserWindow {
     /// Changes the zoom of the active tab: "in", "out", "reset" or "none".
     /// Returns the resulting factor.
     pub fn zoom_active(&mut self, core: &mut Core, direction: &str) -> f64 {
-        let Some(tab) = self.strip.active() else {
+        let Some(tab) = self.strip.active_mut() else {
             return 1.0;
         };
-        let (id, current) = (tab.id, tab.zoom);
         let zoom = match direction {
-            "in" => next_zoom(current, true),
-            "out" => next_zoom(current, false),
+            "in" => next_zoom(tab.zoom, true),
+            "out" => next_zoom(tab.zoom, false),
             "reset" => 1.0,
-            _ => current,
-        };
-        self.set_tab_zoom(core, id, zoom);
-        zoom
-    }
-
-    /// Sets the zoom factor of tab `id` (as the user's change of it).
-    pub fn set_tab_zoom(&mut self, core: &mut Core, id: TabId, zoom: f64) {
-        let Some(tab) = self.strip.get_mut(id) else {
-            return;
+            _ => tab.zoom,
         };
         if (zoom - tab.zoom).abs() > 0.001 {
             tab.zoom = zoom;
@@ -2570,6 +2404,7 @@ impl BrowserWindow {
             self.mark_dirty();
             self.session_dirty = true;
         }
+        zoom
     }
 
     // ------------------------------------------------------------------ find --
@@ -2663,6 +2498,47 @@ fn unique_download_path(suggested: &std::path::Path) -> std::path::PathBuf {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "download".to_string());
     crate::downloads::reserve_unique_path(dir, &name)
+}
+
+/// How long a program's download is let be with every byte there and not
+/// ended before the engine's window for the user's decision is opened.
+const HELD_DOWNLOAD_PATIENCE: std::time::Duration = std::time::Duration::from_millis(1500);
+
+impl BrowserWindow {
+    /// When a held program is next to be looked at.
+    pub fn held_download_due(&self) -> Option<Instant> {
+        self.held_downloads.iter().map(|(_, due)| *due).min()
+    }
+
+    /// The programs the engine still holds once their moment has passed:
+    /// the engine's own window, where the user decides (keep or delete),
+    /// is opened for them, and the browser's list of downloads closes so
+    /// that the two are never over each other. Without it the download
+    /// waited for a decision nobody was asked for.
+    pub fn decide_held_downloads(&mut self, core: &mut Core) {
+        let now = Instant::now();
+        let (due, waiting): (Vec<_>, Vec<_>) = self
+            .held_downloads
+            .drain(..)
+            .partition(|(_, at)| now >= *at);
+        self.held_downloads = waiting;
+        let mut asked = false;
+        for (row, _) in due {
+            if !core.downloads_live.contains_key(&row) {
+                continue;
+            }
+            if !asked {
+                asked = true;
+                core.queue(AppAction::ControlDownload {
+                    row,
+                    action: crate::webview::host::DownloadAction::Review,
+                });
+            }
+        }
+        if asked && self.overlay_kind() == Some("downloads") {
+            self.close_overlay(core, "the engine's window for a held download opens");
+        }
+    }
 }
 
 impl BrowserWindow {
@@ -2791,108 +2667,5 @@ mod tests {
             "https://example.com/get",
             "https://example.com.attacker.test/get",
         ));
-    }
-}
-
-/// The window's mouse pointer for a CSS `cursor` keyword; `None` for one
-/// the system has no pointer for.
-fn cursor_icon(name: &str) -> Option<tao::window::CursorIcon> {
-    use tao::window::CursorIcon as C;
-    Some(match name {
-        "default" | "auto" => C::Default,
-        "pointer" => C::Hand,
-        "context-menu" => C::ContextMenu,
-        "help" => C::Help,
-        "progress" => C::Progress,
-        "wait" => C::Wait,
-        "cell" => C::Cell,
-        "crosshair" => C::Crosshair,
-        "text" => C::Text,
-        "vertical-text" => C::VerticalText,
-        "alias" => C::Alias,
-        "copy" => C::Copy,
-        "move" => C::Move,
-        "no-drop" => C::NoDrop,
-        "not-allowed" => C::NotAllowed,
-        "grab" => C::Grab,
-        "grabbing" => C::Grabbing,
-        "e-resize" => C::EResize,
-        "n-resize" => C::NResize,
-        "ne-resize" => C::NeResize,
-        "nw-resize" => C::NwResize,
-        "s-resize" => C::SResize,
-        "se-resize" => C::SeResize,
-        "sw-resize" => C::SwResize,
-        "w-resize" => C::WResize,
-        "ew-resize" => C::EwResize,
-        "ns-resize" => C::NsResize,
-        "nesw-resize" => C::NeswResize,
-        "nwse-resize" => C::NwseResize,
-        "col-resize" => C::ColResize,
-        "row-resize" => C::RowResize,
-        "all-scroll" => C::AllScroll,
-        "zoom-in" => C::ZoomIn,
-        "zoom-out" => C::ZoomOut,
-        _ => return None,
-    })
-}
-
-impl BrowserWindow {
-    /// Shows the mouse pointer a view asked for (`ViewEvent::Cursor`).
-    fn set_pointer(&self, name: &str) {
-        if name == "none" {
-            self.window.set_cursor_visible(false);
-            return;
-        }
-        self.window.set_cursor_visible(true);
-        self.window
-            .set_cursor_icon(cursor_icon(name).unwrap_or(tao::window::CursorIcon::Default));
-    }
-}
-
-#[cfg(test)]
-mod pointer_tests {
-    use super::cursor_icon;
-
-    #[test]
-    fn css_cursor_keywords_have_pointers() {
-        assert_eq!(cursor_icon("pointer"), Some(tao::window::CursorIcon::Hand));
-        assert_eq!(cursor_icon("text"), Some(tao::window::CursorIcon::Text));
-        assert_eq!(
-            cursor_icon("nesw-resize"),
-            Some(tao::window::CursorIcon::NeswResize)
-        );
-        assert_eq!(cursor_icon("something-else"), None);
-    }
-}
-
-/// A site notification's title and text as the notice shows them: one line
-/// each, at most [`SITE_NOTIFICATION_CHARS`] characters.
-fn site_notification_text(title: &str, body: &str) -> (String, String) {
-    fn line(text: &str) -> String {
-        let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        if flat.chars().count() <= SITE_NOTIFICATION_CHARS {
-            return flat;
-        }
-        let mut cut: String = flat.chars().take(SITE_NOTIFICATION_CHARS - 1).collect();
-        cut.push('…');
-        cut
-    }
-    (line(title), line(body))
-}
-
-/// The longest title or text of a site's notification shown.
-const SITE_NOTIFICATION_CHARS: usize = 120;
-
-#[cfg(test)]
-mod site_notification_tests {
-    use super::*;
-
-    #[test]
-    fn a_site_notification_is_one_short_line_each() {
-        let (title, body) = site_notification_text("  New\nmessage ", &"x".repeat(500));
-        assert_eq!(title, "New message");
-        assert_eq!(body.chars().count(), SITE_NOTIFICATION_CHARS);
-        assert!(body.ends_with('…'));
     }
 }

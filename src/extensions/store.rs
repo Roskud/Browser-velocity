@@ -342,31 +342,11 @@ pub fn stage(
     })
 }
 
-/// Whether this program's engine runs extensions with WebView2's
-/// windows shim. The browser's own runtime (Servo) gives extensions
-/// chrome.windows itself; the shim starts the background with
-/// importScripts, which a background page there does not have.
-fn engine_takes_the_windows_shim() -> bool {
-    #[cfg(shell)]
-    {
-        crate::webview::engine::Engine::current()
-            .capabilities()
-            .chrome_extensions
-    }
-    #[cfg(not(shell))]
-    {
-        true
-    }
-}
-
 /// Gives the extension at `dir` windows of its own if its code opens any
 /// (`super::windows::equip`). An extension that cannot be given them is
 /// installed all the same, as it was before.
 fn equip_for_windows(id: &str, dir: &Path) -> bool {
     use super::windows::Equipped;
-    if !engine_takes_the_windows_shim() {
-        return false;
-    }
     match super::windows::equip(dir) {
         Ok(Equipped::Yes) => {
             tracing::info!(id, "the extension gets windows of its own");
@@ -899,12 +879,7 @@ mod tests {
         let package = Package::from_bytes(&bytes, &["en"]).unwrap();
         let installed = install(&mut conn, &root, &package, "").unwrap();
         let path = root.join(&installed.id).join(&installed.directory);
-        // An engine without the shim (the browser's runtime gives windows
-        // itself) installs the extension's files as they are.
-        assert_eq!(
-            path.join(super::super::windows::BRIDGE_PAGE).is_file(),
-            super::engine_takes_the_windows_shim()
-        );
+        assert!(path.join(super::super::windows::BRIDGE_PAGE).is_file());
         // Nothing to do for it after.
         assert!(equip_installed(&conn, &root).unwrap().is_empty());
     }
@@ -921,14 +896,6 @@ mod tests {
         fs::write(old.join("worker.js"), "chrome.windows.getCurrent();").unwrap();
         let _ = fs::remove_file(root.join(WINDOWS_CHECKED));
         let manifest_before = fs::read(old.join("manifest.json")).unwrap();
-        if !super::engine_takes_the_windows_shim() {
-            // Nothing is copied or changed for an engine without the shim.
-            assert!(equip_installed(&conn, &root).unwrap().is_empty());
-            let now = get(&conn, &installed.id).unwrap().unwrap();
-            assert_eq!(now.directory, installed.directory);
-            assert!(!old.join(super::super::windows::DIR).exists());
-            return;
-        }
         assert_eq!(
             equip_installed(&conn, &root).unwrap(),
             std::slice::from_ref(&installed.id)

@@ -83,14 +83,6 @@ pub enum Kind {
     Theme,
 }
 
-impl Manifest {
-    /// The whole manifest as written (the engine-independent runtime reads
-    /// what it needs of it, such as `content_scripts`).
-    pub fn document(&self) -> &Map<String, Value> {
-        &self.document
-    }
-}
-
 /// One-line text from somebody else's file, fit to be shown.
 fn shown(text: &str) -> String {
     let spaced: String = text
@@ -136,7 +128,7 @@ pub fn is_host_pattern(permission: &str) -> bool {
 
 /// A path inside the extension as the manifest gives it, if it is one: not
 /// absolute, not leading out of the directory, no query.
-pub(crate) fn inner_path(value: Option<&Value>) -> Option<String> {
+fn inner_path(value: Option<&Value>) -> Option<String> {
     let text = value?.as_str()?.trim();
     let path = text.split(['?', '#']).next().unwrap_or("");
     let path = path.trim_start_matches('/');

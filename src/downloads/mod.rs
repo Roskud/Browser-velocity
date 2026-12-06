@@ -2,17 +2,9 @@
 //! policy for opening downloaded files.
 //!
 //! The transfer itself is performed by WebView2 (which also applies
-//! SmartScreen reputation checks and the Mark of the Web), or, for an
-//! engine with no downloads of its own (Servo), by the browser
-//! ([`transfer`], which writes the Mark of the Web itself). This module tracks
+//! SmartScreen reputation checks and the Mark of the Web). This module tracks
 //! the downloads and decides what the browser is willing to do with the
 //! resulting files.
-
-pub mod transfer;
-
-/// Links marked `download` on an engine that does not mark them (Servo):
-/// the page's side, over the engine layer's `__velocityDownloadTransport`.
-pub const DOWNLOAD_LINKS_SCRIPT: &str = include_str!("download_links.js");
 
 use std::path::{Path, PathBuf};
 

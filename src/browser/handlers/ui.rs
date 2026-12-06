@@ -98,7 +98,8 @@ pub fn handle(
             snapshot["favicons"] = Value::Object(favicons);
             // The icons of the extensions on the toolbar travel apart from
             // the state, which is sent often.
-            snapshot["extension_icons"] = win.extension_icons(core);
+            snapshot["extension_icons"] =
+                crate::extensions::toolbar::icons(&core.extensions_installed);
             Some(Ok(snapshot))
         }
         "chrome.layout" => {
@@ -147,15 +148,10 @@ pub fn handle(
                 Ok(v) => v,
                 Err(err) => return Some(Err(err)),
             };
-            if let Some(stroke) = KeyStroke::from_vk(key.vk, key.ctrl, key.shift, key.alt) {
-                match shortcuts::resolve(stroke) {
-                    Some(command) => win.run_command(core, command),
-                    // An extension's keyboard command, where the browser
-                    // runs them (Servo).
-                    None => {
-                        crate::extensions::runtime::shared::key_command(stroke);
-                    }
-                }
+            if let Some(command) = KeyStroke::from_vk(key.vk, key.ctrl, key.shift, key.alt)
+                .and_then(shortcuts::resolve)
+            {
+                win.run_command(core, command);
             }
             done()
         }
@@ -321,25 +317,6 @@ pub fn handle(
         }
 
         // ---- page context menu -------------------------------------------
-        "page_dialog.answer" => {
-            // Only the popup document answers a page's dialog.
-            if caller.role != ViewRole::Overlay {
-                return Some(Err(CmdError::forbidden()));
-            }
-            #[derive(Deserialize)]
-            struct Answer {
-                request_id: u64,
-                ok: bool,
-                #[serde(default)]
-                value: Option<String>,
-            }
-            let answer: Answer = match args(raw) {
-                Ok(v) => v,
-                Err(err) => return Some(Err(err)),
-            };
-            win.answer_page_dialog(core, answer.request_id, answer.ok, answer.value);
-            done()
-        }
         "contextmenu.select" => {
             #[derive(Deserialize)]
             struct Select {
@@ -422,12 +399,6 @@ fn infobar_action(win: &mut BrowserWindow, core: &mut Core, id: u64, action: &st
         return;
     };
     let tag = bar.tag.as_str();
-    // An extension's request for more access (the browser runs it):
-    // dismissed, it is not given.
-    if tag.starts_with("ext-permission:") {
-        crate::app::shell::extension_host::permission_answer(id, action == "allow");
-        return;
-    }
     if tag.starts_with("permission:") {
         // Dismissed, it is refused this time and nothing is remembered; the
         // answer is remembered for the site's origin, not for the name the
@@ -517,9 +488,6 @@ fn infobar_action(win: &mut BrowserWindow, core: &mut Core, id: u64, action: &st
         return;
     }
     if win.password_bar_action(core, tag, action) {
-        return;
-    }
-    if win.autofill_bar_action(core, tag, action) {
         return;
     }
     if tag == "export-passwords" {

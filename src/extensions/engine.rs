@@ -44,7 +44,7 @@ impl Core {
     /// How extensions stand in this run, as the toolbar and its menu say.
     pub fn extension_state(&self) -> super::toolbar::EngineState {
         super::toolbar::EngineState {
-            supported: super::supported(),
+            supported: cfg!(windows),
             running: self.extensions_allowed,
             held: self.extensions_held(),
             restart_needed: !self.extensions_allowed
@@ -122,9 +122,6 @@ impl App {
         let fingerprint = hasher.finish();
         let icons_changed = fingerprint != self.core.extension_icons_sent;
         self.core.extension_icons_sent = fingerprint;
-        // Where the browser runs them itself, a button's picture can differ
-        // by tab: those are worked out at the extensions' next turn.
-        self.extension_host.icons_stale();
         let core = &mut self.core;
         for win in self.windows.values_mut() {
             win.mark_dirty();

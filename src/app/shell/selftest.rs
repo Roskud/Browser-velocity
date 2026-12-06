@@ -9,11 +9,9 @@
 //! with an explicit `--user-data-dir` so it can never touch a real profile.
 
 use std::{
-    cell::RefCell,
     io::{BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     path::PathBuf,
-    rc::Rc,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
@@ -87,31 +85,6 @@ const POPUP_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><ti
 <script>window.open("/page2");</script>
 <script>requestAnimationFrame(function () { requestAnimationFrame(function () { setTimeout(function () { document.title += " (painted)"; }, 50); }); });</script></body></html>"#;
 
-/// A page with a color input across its top: the color it is given goes
-/// into its title.
-const COLOR_PAGE: &str = r##"<!doctype html><html><head><meta charset="utf-8"><title>Velocity Color Page</title></head>
-<body><input type="color" id="color" value="#336699" style="position:fixed;left:0;top:0;width:100%;height:40%;display:block">
-<script>
-document.getElementById("color").addEventListener("change", function () { document.title = "Velocity Color: " + this.value; });
-requestAnimationFrame(function () { requestAnimationFrame(function () { setTimeout(function () { document.title += " (painted)"; }, 50); }); });
-</script></body></html>"##;
-
-/// A page with a file input across its top: what the page reads of the
-/// chosen files goes into its title.
-const UPLOAD_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Velocity Upload Page</title></head>
-<body><input type="file" id="files" accept=".txt,image/png" multiple style="position:fixed;left:0;top:0;width:100%;height:40%;display:block">
-<script>
-document.getElementById("files").addEventListener("change", function () {
-  var files = this.files;
-  if (!files.length) { document.title = "Velocity Upload: none"; return; }
-  var reader = new FileReader();
-  reader.onload = function () { document.title = "Velocity Upload: " + files.length + " " + files[0].name + " " + reader.result; };
-  reader.onerror = function () { document.title = "Velocity Upload: unreadable"; };
-  reader.readAsText(files[0]);
-});
-requestAnimationFrame(function () { requestAnimationFrame(function () { setTimeout(function () { document.title += " (painted)"; }, 50); }); });
-</script></body></html>"#;
-
 /// A page whose title says which color scheme the engine offers it, and
 /// keeps saying it when that changes.
 const SCHEME_PAGE_TITLE: &str = "Velocity Scheme Page: ";
@@ -161,127 +134,9 @@ fn many_page(number: &str) -> String {
 const IDLE_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Velocity Idle Page</title></head>
 <body><form><input name="q" value="filled in by the site"></form></body></html>"#;
 
-/// A page that plays a short tone through the engine's media: decoded and
-/// rendered by Web Audio (no sound device needed), and opened by an
-/// `<audio>` element. Its title says what came of it.
-const MEDIA_PAGE_TITLE: &str = "Velocity Media: ";
-const MEDIA_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Velocity Media Page</title></head>
-<body><p>media</p><script>
-function out(text) { document.title = "Velocity Media: " + text; }
-(async function () {
-  try {
-    var data = await (await fetch("/tone.wav")).arrayBuffer();
-    var context = new OfflineAudioContext(1, 8000, 8000);
-    var buffer = await context.decodeAudioData(data);
-    var source = context.createBufferSource();
-    source.buffer = buffer;
-    source.connect(context.destination);
-    source.start();
-    var rendered = await context.startRendering();
-    var samples = rendered.getChannelData(0), peak = 0;
-    for (var i = 0; i < samples.length; i++) peak = Math.max(peak, Math.abs(samples[i]));
-    var audio = document.createElement("audio");
-    audio.muted = true;
-    audio.preload = "auto";
-    var length = await new Promise(function (done, failed) {
-      // The length may be told after the metadata (GStreamer says Infinity
-      // first, now and then): the first finite one counts, or what the
-      // element says once it has all of it.
-      var told = function () { if (isFinite(audio.duration)) done(audio.duration); };
-      audio.onloadedmetadata = told;
-      audio.ondurationchange = told;
-      // GStreamer may still say Infinity when everything is loaded, and tell
-      // the length a moment later (`durationchange`, handled above): the
-      // page waits for that, and says what the element says only after 5 s.
-      audio.oncanplaythrough = function () {
-        if (isFinite(audio.duration)) done(audio.duration);
-        else setTimeout(function () { done(audio.duration); }, 5000);
-      };
-      audio.onerror = function () { failed("the element could not open it (" + (audio.error && audio.error.code) + ")"); };
-      audio.src = "/tone.wav";
-      audio.load();
-    });
-    out("decoded " + buffer.duration.toFixed(2) + " s, peak " + peak.toFixed(2) + ", element " + length.toFixed(2) + " s");
-  } catch (e) {
-    out("error " + e);
-  }
-})();
-</script></body></html>"#;
-
-/// A page that asks for full screen when clicked; its title says what
-/// came of it.
-const FULLSCREEN_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Velocity Fullscreen Page</title></head>
-<body style="margin:0"><button id="go" style="position:fixed;left:0;top:0;width:100%;height:40%">full screen</button>
-<script>
-document.getElementById("go").addEventListener("click", function () {
-  document.documentElement.requestFullscreen().then(function () {}, function (e) { document.title = "Velocity Fullscreen: refused " + e; });
-});
-document.addEventListener("fullscreenchange", function () {
-  document.title = "Velocity Fullscreen: " + (document.fullscreenElement ? "in" : "out");
-});
-requestAnimationFrame(function () { requestAnimationFrame(function () { setTimeout(function () { document.title += " (painted)"; }, 50); }); });
-</script></body></html>"#;
-
-/// A page that plays the tone once, by itself (muted, so that it may).
-const PLAYING_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Velocity Playing Page</title></head>
-<body><audio src="/tone.wav" autoplay muted></audio></body></html>"#;
-
-/// One second of a 440 Hz tone at half the full scale: 8 kHz, mono,
-/// 16-bit PCM in a WAV file.
-fn tone_wav() -> Vec<u8> {
-    const RATE: u32 = 8000;
-    let samples: Vec<i16> = (0..RATE)
-        .map(|n| {
-            let phase = 2.0 * std::f64::consts::PI * 440.0 * f64::from(n) / f64::from(RATE);
-            (phase.sin() * 16384.0) as i16
-        })
-        .collect();
-    let data_len = (samples.len() * 2) as u32;
-    let mut wav = Vec::with_capacity(44 + data_len as usize);
-    wav.extend_from_slice(b"RIFF");
-    wav.extend_from_slice(&(36 + data_len).to_le_bytes());
-    wav.extend_from_slice(b"WAVEfmt ");
-    wav.extend_from_slice(&16u32.to_le_bytes());
-    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
-    wav.extend_from_slice(&1u16.to_le_bytes()); // mono
-    wav.extend_from_slice(&RATE.to_le_bytes());
-    wav.extend_from_slice(&(RATE * 2).to_le_bytes());
-    wav.extend_from_slice(&2u16.to_le_bytes());
-    wav.extend_from_slice(&16u16.to_le_bytes());
-    wav.extend_from_slice(b"data");
-    wav.extend_from_slice(&data_len.to_le_bytes());
-    for sample in samples {
-        wav.extend_from_slice(&sample.to_le_bytes());
-    }
-    wav
-}
-
 /// A page with three matches of one word, for the find bar.
 const FIND_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Velocity Find Page</title></head>
 <body><p>needle one</p><p>needle two</p><p>and the third needle</p></body></html>"#;
-
-/// A page to print, taller than a screen: a fixed green bar at the top, a
-/// red block under it, a blue one at the very end.
-const PRINT_TITLE: &str = "Velocity Print Page";
-const PRINT_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Velocity Print Page</title>
-<style>html,body{margin:0;background:#fff}#bar{position:fixed;top:0;left:0;right:0;height:40px;background:#00c000}
-#top{height:200px;margin-top:60px;background:#e00000}#gap{height:2600px}#end{height:200px;background:#0000e0}</style></head>
-<body><div id="bar"></div><div id="top"></div><div id="gap"></div><div id="end"></div></body></html>"#;
-
-/// A sign-in form that stays on its page when sent.
-const LOGIN_TITLE: &str = "Velocity Login Page";
-const LOGIN_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Velocity Login Page</title></head>
-<body><form id="f" onsubmit="event.preventDefault(); document.title = 'Velocity Login Sent';">
-<input id="u" name="user" autocomplete="username"><input id="p" name="pass" type="password" autocomplete="current-password">
-<button id="go" type="submit">Sign in</button></form></body></html>"#;
-
-/// A contact form, with a card field and a hidden one that are never read.
-const FORM_TITLE: &str = "Velocity Form Page";
-const FORM_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Velocity Form Page</title></head>
-<body><form id="f" onsubmit="event.preventDefault(); document.title = 'Velocity Form Sent';">
-<input id="name" autocomplete="name"><input id="email" type="email"><input id="phone" name="phone">
-<input id="city" name="city"><input id="card" autocomplete="cc-number"><input id="secret" type="hidden" name="email2">
-<button id="go" type="submit">Send</button></form></body></html>"#;
 
 /// A page to translate: text around bold, code, a repeated text.
 const TRANSLATE_PAGE: &str = r#"<!doctype html><html lang="de"><head><meta charset="utf-8"><title>Velocity Translate Page</title></head>
@@ -301,11 +156,6 @@ const TOO_MANY_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8">
 /// title says this - and repeats a click that still got no answer.
 const PAINTED: &str = " (painted)";
 /// How long a click may go unanswered before it is repeated.
-/// How long the file and color steps wait for their page before they close
-/// its tab and fail, short of their own timeout.
-const STEP_TAB_PATIENCE: Duration = Duration::from_secs(25);
-/// How long `/slow-page` takes to answer.
-const SLOW_PAGE_DELAY: Duration = Duration::from_secs(3);
 const CLICK_PATIENCE: Duration = Duration::from_millis(2000);
 
 fn hostile_page(internal_url: &str) -> String {
@@ -320,10 +170,6 @@ setTimeout(function () {{ location.href = {}; }}, 150);
 }
 
 const DOWNLOAD_BODY: &[u8] = b"velocity download test payload\n";
-/// A download sent slowly (`/slow-download`): this many parts of 16 KiB,
-/// one every 100 ms; part n is all bytes n.
-const SLOW_PARTS: usize = 40;
-const SLOW_PART: usize = 16 * 1024;
 /// A file of a type that can run programs (it runs nothing: these bytes
 /// are no program).
 const EXE_DOWNLOAD_BODY: &[u8] = b"MZ velocity self-test: not a program\n";
@@ -443,28 +289,6 @@ const LISTED_PAGE: &str = "<!doctype html><html><head><title>Velocity Listed Pag
 /// A 1x1 transparent GIF.
 const PIXEL: &[u8] = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;";
 
-/// A query value with its `%XX` written out.
-fn percent_decoded(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = Vec::new();
-    let mut at = 0;
-    while at < bytes.len() {
-        if bytes[at] == b'%' && at + 2 < bytes.len() {
-            if let Some(byte) = std::str::from_utf8(&bytes[at + 1..at + 3])
-                .ok()
-                .and_then(|hex| u8::from_str_radix(hex, 16).ok())
-            {
-                out.push(byte);
-                at += 3;
-                continue;
-            }
-        }
-        out.push(bytes[at]);
-        at += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 fn serve(
     stream: TcpStream,
     internal_url: &str,
@@ -509,7 +333,7 @@ fn serve(
     if path == "/page1" {
         if let Ok(mut kept) = navigation_headers.lock() {
             if kept.is_empty() {
-                *kept = header_lines.clone();
+                *kept = header_lines;
             }
         }
     }
@@ -523,57 +347,6 @@ fn serve(
             path.to_string()
         });
         load = seen.iter().filter(|seen| seen.as_str() == path).count();
-    }
-    if path == "/slow-download" {
-        // A file sent slowly, to pause and resume while it comes.
-        let mut stream = stream;
-        let head = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"velocity-selftest-slow.bin\"\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-            SLOW_PARTS * SLOW_PART
-        );
-        if stream.write_all(head.as_bytes()).is_err() {
-            return;
-        }
-        for part in 0..SLOW_PARTS {
-            if stream.write_all(&[part as u8; SLOW_PART]).is_err() {
-                return;
-            }
-            let _ = stream.flush();
-            thread::sleep(Duration::from_millis(100));
-        }
-        return;
-    }
-    if path == "/slow-page" {
-        // A page that answers only after a while: time for the user to
-        // stop its loading.
-        thread::sleep(SLOW_PAGE_DELAY);
-        let mut stream = stream;
-        let body = "<!doctype html><html><head><meta charset=\"utf-8\"><title>Velocity Slow Page</title></head><body><p>slow</p></body></html>";
-        let head = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-            body.len()
-        );
-        let _ = stream.write_all(head.as_bytes());
-        let _ = stream.write_all(body.as_bytes());
-        let _ = stream.flush();
-        return;
-    }
-    if path == "/cached-page" {
-        // A page any cache may keep for an hour: only a load that skips the
-        // cache asks for it again. Each document names itself with a random
-        // number, so that a load from the cache is told from the one before.
-        let mut stream = stream;
-        let body = format!(
-            "<!doctype html><html><head><meta charset=\"utf-8\"><title>Velocity Cached</title></head><body><p>cached</p><script>document.title = 'Velocity Cached {load} ' + Math.random();</script></body></html>"
-        );
-        let head = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: max-age=3600\r\nConnection: close\r\n\r\n",
-            body.len()
-        );
-        let _ = stream.write_all(head.as_bytes());
-        let _ = stream.write_all(body.as_bytes());
-        let _ = stream.flush();
-        return;
     }
     if path == "/redirect-internal" {
         // A server that answers with a redirect to one of the browser's own
@@ -660,72 +433,11 @@ fn serve(
             "",
             SURROGATE_PAGE.as_bytes().to_vec(),
         ),
-        "/media-page" => (
-            "200 OK",
-            "text/html; charset=utf-8",
-            "",
-            MEDIA_PAGE.as_bytes().to_vec(),
-        ),
-        // What the request carried, as text (a network rule's changes to
-        // headers are read from it).
-        "/echo-headers" => (
-            "200 OK",
-            "text/plain; charset=utf-8",
-            "Cache-Control: no-store\r\nX-Velocity-Server: yes\r\n",
-            header_lines.join("\n").into_bytes(),
-        ),
-        // A sign-in page that sends the user back where the query says.
-        "/auth-start" => {
-            let to = request_line
-                .split_whitespace()
-                .nth(1)
-                .and_then(|target| target.split_once("?to="))
-                .map(|(_, to)| percent_decoded(to))
-                .unwrap_or_default();
-            (
-                "302 Found",
-                "text/plain",
-                Box::leak(format!("Location: {to}\r\nCache-Control: no-store\r\n").into_boxed_str()),
-                Vec::new(),
-            )
-        }
-        "/tone.wav" => ("200 OK", "audio/wav", "", tone_wav()),
-        "/fullscreen-page" => (
-            "200 OK",
-            "text/html; charset=utf-8",
-            "",
-            FULLSCREEN_PAGE.as_bytes().to_vec(),
-        ),
-        "/playing-page" => (
-            "200 OK",
-            "text/html; charset=utf-8",
-            "",
-            PLAYING_PAGE.as_bytes().to_vec(),
-        ),
-        "/shown-in-its-tab.pdf" => ("200 OK", "application/pdf", "", square_pdf()),
         "/find-page" => (
             "200 OK",
             "text/html; charset=utf-8",
             "",
             FIND_PAGE.as_bytes().to_vec(),
-        ),
-        "/form-page" => (
-            "200 OK",
-            "text/html; charset=utf-8",
-            "",
-            FORM_PAGE.as_bytes().to_vec(),
-        ),
-        "/login-page" => (
-            "200 OK",
-            "text/html; charset=utf-8",
-            "",
-            LOGIN_PAGE.as_bytes().to_vec(),
-        ),
-        "/print-page" => (
-            "200 OK",
-            "text/html; charset=utf-8",
-            "",
-            PRINT_PAGE.as_bytes().to_vec(),
         ),
         "/draft-page" => (
             "200 OK",
@@ -777,18 +489,6 @@ fn serve(
             TOO_MANY_PAGE.as_bytes().to_vec(),
         ),
         "/no-document" => ("404 Not Found", "text/html; charset=utf-8", "", Vec::new()),
-        "/color-page" => (
-            "200 OK",
-            "text/html; charset=utf-8",
-            "",
-            COLOR_PAGE.as_bytes().to_vec(),
-        ),
-        "/upload-page" => (
-            "200 OK",
-            "text/html; charset=utf-8",
-            "",
-            UPLOAD_PAGE.as_bytes().to_vec(),
-        ),
         "/popup-page" => (
             "200 OK",
             "text/html; charset=utf-8",
@@ -800,12 +500,6 @@ fn serve(
             "text/html; charset=utf-8",
             "",
             hostile_page(internal_url).into_bytes(),
-        ),
-        "/host-page" => (
-            "200 OK",
-            "text/html; charset=utf-8",
-            "",
-            b"<!doctype html><html><head><meta charset=\"utf-8\"><title>Host page</title></head><body><p>A page an extension's content script is for.</p></body></html>".to_vec(),
         ),
         "/switch-page" => (
             "200 OK",
@@ -897,9 +591,6 @@ pub struct SelfTest {
     webauthn: Option<WebAuthnCheck>,
     /// Progress of `step_site_switch`.
     site_switch: Option<SwitchCheck>,
-    extension_host: Option<SwitchCheck>,
-    /// Progress of `step_geolocation`.
-    geolocation: Option<SwitchCheck>,
     /// Where the engine writes its record of its network activity for the
     /// network contexts created during the test (see `webview::net_log`).
     net_log_dir: PathBuf,
@@ -910,8 +601,6 @@ pub struct SelfTest {
     /// Start of the idle measurement: when, and the processor time used
     /// until then by the browser process and by the engine (ms).
     idle_start: Option<(Instant, u64, u64)>,
-    /// The browser's threads when the idle measurement started.
-    idle_threads: Vec<crate::performance::ThreadCpu>,
     /// Progress of the page-menu step, what its menu looked like and which
     /// load of the page was on screen before the engine's refresh.
     menu_phase: u8,
@@ -923,48 +612,12 @@ pub struct SelfTest {
     /// When the popup step clicked the link, and how often.
     popup_clicked: Option<Instant>,
     popup_clicks: u32,
-    /// When the upload step clicked the file input, how often, and the
-    /// file its stand-in for the user chose.
-    upload_clicked: Option<Instant>,
-    upload_clicks: u32,
-    upload_file: Option<PathBuf>,
-    upload_tab: Option<TabId>,
-    color_tab: Option<TabId>,
-    /// The hard reload step's tab, its stage, and the title it last saw.
-    cached_tab: Option<TabId>,
-    cached_stage: u8,
-    cached_title: String,
-    /// The stop step's tab, its stage, and when the stage began.
-    stop_tab: Option<TabId>,
-    stop_stage: u8,
-    stop_at: Option<Instant>,
-    /// When the color step clicked the color input, and how often.
-    color_clicked: Option<Instant>,
-    color_clicks: u32,
     /// Progress of the theme step.
     theme_phase: u8,
     /// Progress of the translation step, and the engine's last answer to
     /// one of its scripts.
     translate_phase: u8,
     translate_answer: Arc<std::sync::Mutex<Option<String>>>,
-    /// Progress of the password step, and the engine's last answer to one
-    /// of its scripts.
-    password_phase: u8,
-    password_answer: Arc<std::sync::Mutex<Option<String>>>,
-    /// Progress of the pause step: its phase, since when, and the size of
-    /// the file being written then.
-    held_phase: u8,
-    held_since: Option<Instant>,
-    held_size: u64,
-    /// The print step's PDF, once written: its pages, or why not.
-    printed: Rc<RefCell<Option<Result<usize, String>>>>,
-    print_asked: bool,
-    /// What the PDF viewer's page said of its first page's picture.
-    pdf_answer: Arc<std::sync::Mutex<Option<String>>>,
-    pdf_asked: Option<Instant>,
-    /// The toast of `site_notification_is_shown_by_windows`, once shown.
-    #[cfg_attr(not(windows), allow(dead_code))]
-    toast_tag: Option<String>,
     /// Progress of the find step, and the selected match it saw first.
     find_phase: u8,
     find_first: u32,
@@ -1000,9 +653,6 @@ pub struct SelfTest {
     import_before: Vec<(PathBuf, Vec<u8>)>,
     import_cookie: Arc<std::sync::Mutex<Option<CookiesRead>>>,
     import_cookie_checked: Option<String>,
-    /// The engine takes cookies (WebView2, Servo): the import's are read
-    /// back from it.
-    import_cookie_taken: bool,
     /// The id the made-up profile was listed under, and what an import
     /// said while that browser kept its cookie database to itself.
     import_source: String,
@@ -1042,9 +692,6 @@ pub struct SelfTest {
     extension_closed: Option<Instant>,
     /// What was seen of the extension's window, for the report.
     extension_window: String,
-    /// What the engine had of the extension's window's forms: (filled,
-    /// passwords saved), once `step_extension` read it.
-    extension_window_forms: Option<(bool, bool)>,
     /// Progress of the content-filter step.
     blocking_phase: u8,
     /// Whether the first check of that step ran before the per-host
@@ -1134,30 +781,14 @@ async function call(Connection) {
   }
   return { state, candidates };
 }
-// A fresh frame's window: an engine may give it only once the frame's
-// first document is there.
-async function frameWindow() {
+(async () => {
+  const page = await call(window.RTCPeerConnection);
   const frame = document.createElement("iframe");
   document.body.appendChild(frame);
-  for (let waited = 0; !frame.contentWindow && waited < 5000; waited += 50) {
-    await new Promise((resolve) => setTimeout(resolve, 50));
-  }
-  return frame.contentWindow;
-}
-(async () => {
-  try {
-    const page = await call(window.RTCPeerConnection);
-    const inFrame = await frameWindow();
-    const fromFrame = inFrame
-      ? await call(inFrame.RTCPeerConnection)
-      : { state: "error: the frame has no window", candidates: [] };
-    // An engine built without WebRTC has no RTCPeerConnection at all.
-    const available = typeof window.RTCPeerConnection === "function"
-      || (inFrame ? typeof inFrame.RTCPeerConnection === "function" : null);
-    window.__webrtc = { available, state: page.state, candidates: page.candidates, frame: fromFrame };
-  } catch (error) {
-    window.__webrtc = { error: String(error) };
-  }
+  const fromFrame = await call(frame.contentWindow.RTCPeerConnection);
+  // An engine built without WebRTC has no RTCPeerConnection at all.
+  const available = typeof window.RTCPeerConnection === "function" || typeof frame.contentWindow.RTCPeerConnection === "function";
+  window.__webrtc = { available, state: page.state, candidates: page.candidates, frame: fromFrame };
   document.title = "Velocity WebRTC done";
 })();
 </script></body></html>"#;
@@ -1199,61 +830,6 @@ pub const POLL_INTERVAL: Duration = Duration::from_millis(40);
 /// scenario's own step timeouts add up to less.
 pub const WATCHDOG_LIMIT: Duration = Duration::from_secs(150);
 
-/// A small dump of the stuck process beside the report (`<report>.dmp`):
-/// every thread's stack, so the place the UI thread waits in can be read
-/// (CI prints it with cdb). Windows only; elsewhere nothing is written.
-pub fn write_stuck_dump(report_path: &std::path::Path) {
-    #[cfg(windows)]
-    {
-        use windows::core::HSTRING;
-        use windows::Win32::{
-            Foundation::{CloseHandle, GENERIC_WRITE},
-            Storage::FileSystem::{
-                CreateFileW, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_NONE,
-            },
-            System::{
-                Diagnostics::Debug::{MiniDumpNormal, MiniDumpWriteDump},
-                Threading::{GetCurrentProcess, GetCurrentProcessId},
-            },
-        };
-        let mut path = report_path.as_os_str().to_owned();
-        path.push(".dmp");
-        // SAFETY: the file is created, written by MiniDumpWriteDump with
-        // this process's pseudo-handle, and closed here.
-        unsafe {
-            let file = match CreateFileW(
-                &HSTRING::from(path.as_os_str()),
-                GENERIC_WRITE.0,
-                FILE_SHARE_NONE,
-                None,
-                CREATE_ALWAYS,
-                FILE_ATTRIBUTE_NORMAL,
-                None,
-            ) {
-                Ok(file) => file,
-                Err(err) => {
-                    tracing::error!(%err, "cannot create the dump of the stuck run");
-                    return;
-                }
-            };
-            if let Err(err) = MiniDumpWriteDump(
-                GetCurrentProcess(),
-                GetCurrentProcessId(),
-                file,
-                MiniDumpNormal,
-                None,
-                None,
-                None,
-            ) {
-                tracing::error!(%err, "cannot write the dump of the stuck run");
-            }
-            let _ = CloseHandle(file);
-        }
-    }
-    #[cfg(not(windows))]
-    let _ = report_path;
-}
-
 /// Written by the watchdog when the run did not finish: the scenario could
 /// not report for itself because the UI thread is stuck.
 pub fn write_stuck_report(
@@ -1261,7 +837,6 @@ pub fn write_stuck_report(
     stage: &str,
     running: Duration,
     metrics: &crate::performance::Metrics,
-    engine: &(&str, Option<String>),
 ) {
     let report = json!({
         "ok": false,
@@ -1276,8 +851,8 @@ pub fn write_stuck_report(
             "version": crate::VERSION,
             "os": super::platform::os_description(),
             "session": super::platform::session_facts(),
-            "engine": engine.0,
-            "engine_version": engine.1,
+            "engine": crate::webview::engine_description(),
+            "engine_version": crate::webview::engine_version(),
         },
     });
     let text = serde_json::to_string_pretty(&report).unwrap_or_default();
@@ -1307,18 +882,6 @@ pub fn write_missing_runtime_report(report_path: &std::path::Path) {
     if let Err(err) = std::fs::write(report_path, text) {
         tracing::error!(%err, "cannot write the self-test report");
     }
-}
-
-/// The Linux development shell's engine (WebKitGTK), on which some of the
-/// browser's features are not wired.
-fn development_shell() -> bool {
-    crate::webview::engine::Engine::current() == crate::webview::engine::Engine::WebKitGtk
-}
-
-/// WebView2: the engine whose own tools (its network log, its virtual
-/// authenticator, its processes) some steps look into.
-fn webview2() -> bool {
-    crate::webview::engine::Engine::current() == crate::webview::engine::Engine::WebView2
 }
 
 fn window(app: &mut App) -> Option<&mut BrowserWindow> {
@@ -1431,26 +994,6 @@ impl SelfTest {
                     run: step_popups,
                 },
                 Step {
-                    name: "file_chosen_reaches_the_page",
-                    timeout: second(30),
-                    run: step_upload,
-                },
-                Step {
-                    name: "color_chosen_reaches_the_page",
-                    timeout: second(30),
-                    run: step_color,
-                },
-                Step {
-                    name: "hard_reload_skips_the_cache",
-                    timeout: second(30),
-                    run: step_hard_reload,
-                },
-                Step {
-                    name: "stop_cancels_a_page_on_its_way",
-                    timeout: second(30),
-                    run: step_stop,
-                },
-                Step {
                     name: "popup_document",
                     timeout: second(20),
                     run: step_overlay,
@@ -1481,56 +1024,6 @@ impl SelfTest {
                     run: step_find,
                 },
                 Step {
-                    name: "pdf_is_shown_in_its_tab",
-                    timeout: second(30),
-                    run: step_pdf,
-                },
-                Step {
-                    name: "pdf_text_is_found_and_selected",
-                    timeout: second(20),
-                    run: step_pdf_text,
-                },
-                Step {
-                    name: "pdf_is_saved_from_its_viewer",
-                    timeout: second(20),
-                    run: step_pdf_save,
-                },
-                Step {
-                    name: "site_notification_is_shown_by_windows",
-                    timeout: second(20),
-                    run: step_site_toast,
-                },
-                Step {
-                    name: "sound_is_decoded_and_played_by_the_engine",
-                    timeout: second(30),
-                    run: step_media,
-                },
-                Step {
-                    name: "page_fullscreen_is_entered_and_left",
-                    timeout: second(20),
-                    run: step_page_fullscreen,
-                },
-                Step {
-                    name: "tab_shows_that_it_plays",
-                    timeout: second(20),
-                    run: step_playing,
-                },
-                Step {
-                    name: "password_is_saved_and_filled",
-                    timeout: second(40),
-                    run: step_password,
-                },
-                Step {
-                    name: "form_is_kept_and_filled",
-                    timeout: second(40),
-                    run: step_autofill,
-                },
-                Step {
-                    name: "page_is_printed_to_pdf",
-                    timeout: second(60),
-                    run: step_print,
-                },
-                Step {
                     name: "page_is_translated_in_place",
                     timeout: second(20),
                     run: step_translate,
@@ -1554,11 +1047,6 @@ impl SelfTest {
                     name: "download",
                     timeout: second(30),
                     run: step_download,
-                },
-                Step {
-                    name: "download_pauses_and_resumes",
-                    timeout: second(40),
-                    run: step_download_pause,
                 },
                 Step {
                     name: "program_download_ends_or_waits_for_a_decision",
@@ -1636,11 +1124,6 @@ impl SelfTest {
                     run: step_extension,
                 },
                 Step {
-                    name: "extension_window_fills_forms_as_chosen",
-                    timeout: second(5),
-                    run: step_extension_window_forms,
-                },
-                Step {
                     name: "webauthn_signs_in_with_a_passkey_in_a_tab",
                     timeout: second(60),
                     run: step_webauthn,
@@ -1664,16 +1147,6 @@ impl SelfTest {
                     name: "extension_site_switch_reaches_open_tabs",
                     timeout: second(60),
                     run: step_site_switch,
-                },
-                Step {
-                    name: "page_asks_where_the_device_is",
-                    timeout: second(40),
-                    run: step_geolocation,
-                },
-                Step {
-                    name: "extension_runs_on_the_browsers_runtime",
-                    timeout: second(60),
-                    run: step_extension_host,
                 },
                 Step {
                     name: "private_window_leaves_no_history",
@@ -1721,13 +1194,10 @@ impl SelfTest {
             tab_move: None,
             webauthn: None,
             site_switch: None,
-            extension_host: None,
-            geolocation: None,
             net_log_dir,
             names: None,
             webrtc: None,
             idle_start: None,
-            idle_threads: Vec::new(),
             menu_phase: 0,
             menu_shape: (0, 0),
             menu_load: 0,
@@ -1735,33 +1205,10 @@ impl SelfTest {
             menu_clicked: None,
             popup_clicked: None,
             popup_clicks: 0,
-            upload_clicked: None,
-            upload_clicks: 0,
-            upload_file: None,
-            upload_tab: None,
-            color_tab: None,
-            cached_tab: None,
-            cached_stage: 0,
-            cached_title: String::new(),
-            stop_tab: None,
-            stop_stage: 0,
-            stop_at: None,
-            color_clicked: None,
-            color_clicks: 0,
             theme_phase: 0,
             translate_phase: 0,
             translate_answer: Arc::new(std::sync::Mutex::new(None)),
-            password_phase: 0,
-            password_answer: Arc::new(std::sync::Mutex::new(None)),
-            held_phase: 0,
-            held_since: None,
-            held_size: 0,
-            printed: Rc::new(RefCell::new(None)),
-            print_asked: false,
             surrogate_tab: None,
-            pdf_answer: Arc::default(),
-            pdf_asked: None,
-            toast_tag: None,
             find_phase: 0,
             find_first: 0,
             language_phase: 0,
@@ -1780,7 +1227,6 @@ impl SelfTest {
             import_before: Vec::new(),
             import_cookie: Arc::new(std::sync::Mutex::new(None)),
             import_cookie_checked: None,
-            import_cookie_taken: false,
             import_source: String::new(),
             import_locked: None,
             #[cfg(windows)]
@@ -1803,7 +1249,6 @@ impl SelfTest {
             extension_ui_asked: None,
             extension_closed: None,
             extension_window: String::new(),
-            extension_window_forms: None,
             blocking_phase: 0,
             blocking_under_catch_all: false,
             clear_phase: 0,
@@ -2482,12 +1927,12 @@ fn step_typed_input(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             let policy = LifecyclePolicy {
                 sleep_minutes: 15,
                 discard_minutes: 120,
-                can_suspend: crate::webview::can_suspend(),
+                can_suspend: crate::webview::CAN_SUSPEND,
             };
             let later = crate::storage::now_ms() + 24 * 3_600_000;
             let decision = |id: TabId| {
                 let mut tab = win.strip.get(id)?.clone();
-                if crate::webview::can_suspend() {
+                if crate::webview::CAN_SUSPEND {
                     tab.state = TabState::Sleeping;
                 }
                 Some(lifecycle::decide(
@@ -2656,8 +2101,8 @@ fn step_prepared_view(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
 /// browser's entries; an engine command ("refresh") and a browser entry
 /// ("open link in new tab") both do what they say.
 fn step_page_menu(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
-    if development_shell() {
-        return Poll::Skip("the page context menu is not wired for the development shell".into());
+    if !cfg!(windows) {
+        return Poll::Skip("the page context menu is wired for WebView2 only".into());
     }
     let url = test.server.url("/menu-page");
     let link = test.server.url("/page2");
@@ -2889,10 +2334,9 @@ fn step_page_menu(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
 /// A window a page opens by itself is not opened: the user is told and
 /// offered it. A window opened by the user's click becomes a tab.
 fn step_popups(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
-    if development_shell() {
+    if !cfg!(windows) {
         return Poll::Skip(
-            "the development shell does not report whether a user gesture is behind a new window"
-                .into(),
+            "whether a user gesture is behind a new window is reported by WebView2 only".into(),
         );
     }
     let url = test.server.url("/popup-page");
@@ -3015,441 +2459,6 @@ fn step_popups(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             ))
         }
     }
-}
-
-/// A page's file input: a click opens the system's "Open" dialog (answered
-/// here by a stand-in for the user), with the types the page accepts, and
-/// the page reads the file chosen.
-fn step_upload(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
-    use crate::app::shell::platform::{answer_open_dialogs_with, open_dialogs_asked};
-    if webview2() || development_shell() {
-        return Poll::Skip(
-            "the engine shows its own file dialog, which the self-test cannot answer".into(),
-        );
-    }
-    const CONTENT: &str = "velocity-upload-content";
-    let url = test.server.url("/upload-page");
-    let core = &mut app.core;
-    let Some(win) =
-        main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
-    else {
-        return Poll::Fail("no window".into());
-    };
-    if first {
-        let file = std::env::temp_dir().join(format!(
-            "velocity-selftest-upload-{}.txt",
-            std::process::id()
-        ));
-        if let Err(err) = std::fs::write(&file, CONTENT) {
-            return Poll::Fail(format!("the file to choose could not be written: {err}"));
-        }
-        answer_open_dialogs_with(Some(vec![file.clone()]));
-        test.upload_file = Some(file);
-        test.upload_clicks = 0;
-        test.upload_clicked = None;
-        // A tab of its own, closed when done: the steps after it find the
-        // window as it was.
-        test.upload_tab = Some(win.open_tab(
-            core,
-            &url,
-            crate::tabs::InsertAt::End,
-            true,
-            None,
-            crate::tabs::DEFAULT_CONTEXT,
-        ));
-        return Poll::Pending;
-    }
-    let Some(tab_id) = test.upload_tab else {
-        return Poll::Fail("the step was not started".into());
-    };
-    let title = win
-        .strip
-        .get(tab_id)
-        .map(|tab| (tab.loading, tab.title.clone()))
-        .unwrap_or_default();
-    let painted = !title.0 && title.1.strip_suffix(PAINTED) == Some("Velocity Upload Page");
-    let asked = open_dialogs_asked();
-    test.progress = Some(format!(
-        "clicks sent: {}; loading: {}; title: {:?}; dialogs asked: {asked:?}",
-        test.upload_clicks, title.0, title.1
-    ));
-    let read = title
-        .1
-        .strip_prefix("Velocity Upload: ")
-        .map(|read| read.trim_end_matches(PAINTED).to_string());
-    if let Some(read) = read {
-        let asked = answer_open_dialogs_with(None);
-        win.close_tab(core, tab_id);
-        test.upload_tab = None;
-        if let Some(file) = test.upload_file.take() {
-            let _ = std::fs::remove_file(file);
-        }
-        let name = format!("velocity-selftest-upload-{}.txt", std::process::id());
-        if read != format!("1 {name} {CONTENT}") {
-            return Poll::Fail(format!("the page read {read:?}"));
-        }
-        let Some((pattern, multiple)) = asked.first() else {
-            return Poll::Fail("the page got a file without the dialog being asked".into());
-        };
-        let pattern = pattern.clone().unwrap_or_default();
-        if !pattern.split(';').any(|one| one == "*.txt")
-            || !pattern.split(';').any(|one| one == "*.png")
-            || !multiple
-        {
-            return Poll::Fail(format!(
-                "the dialog was asked for {pattern:?}, several: {multiple}"
-            ));
-        }
-        return Poll::Pass(format!(
-            "a click on the file input asked the dialog for {pattern} (several allowed); the page read the chosen file's name and content"
-        ));
-    }
-    // Short of the step's time: its tab goes, so that the steps after
-    // it find the window as it was, and the failure says what was seen.
-    if test.step_started.elapsed() > STEP_TAB_PATIENCE {
-        answer_open_dialogs_with(None);
-        win.close_tab(core, tab_id);
-        test.upload_tab = None;
-        let tabs = win.strip.len();
-        return Poll::Fail(format!(
-            "no answer in {} s; {}; {tabs} tab(s) left",
-            STEP_TAB_PATIENCE.as_secs(),
-            test.progress.clone().unwrap_or_default()
-        ));
-    }
-    if !painted && test.upload_clicks == 0 {
-        return Poll::Pending;
-    }
-    // A click the engine dropped gets no answer; repeat it.
-    let due = asked.is_empty()
-        && test
-            .upload_clicked
-            .is_none_or(|at| at.elapsed() > CLICK_PATIENCE);
-    if due {
-        let page_height = (win.logical_size().1 - win.chrome_height()).max(100.0);
-        let clicked = win
-            .view(tab_id)
-            .is_some_and(|view| view.synthetic_left_click(80.0, page_height * 0.2));
-        if !clicked {
-            return Poll::Fail("the click could not be sent".into());
-        }
-        test.upload_clicks += 1;
-        test.upload_clicked = Some(Instant::now());
-    }
-    Poll::Pending
-}
-
-/// A page's color input: a click opens the system's color dialog (answered
-/// here by a stand-in for the user) at the input's color, and the page gets
-/// the color chosen.
-/// Ctrl+F5: a page the cache keeps comes from the cache when it is loaded
-/// again, and from the server when it is reloaded past the cache.
-fn step_hard_reload(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
-    let url = test.server.url("/cached-page");
-    let core = &mut app.core;
-    let Some(win) =
-        main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
-    else {
-        return Poll::Fail("no window".into());
-    };
-    if first {
-        test.cached_stage = 0;
-        test.cached_title.clear();
-        test.cached_tab = Some(win.open_tab(
-            core,
-            &url,
-            crate::tabs::InsertAt::End,
-            true,
-            None,
-            crate::tabs::DEFAULT_CONTEXT,
-        ));
-        return Poll::Pending;
-    }
-    let Some(tab_id) = test.cached_tab else {
-        return Poll::Fail("the step was not started".into());
-    };
-    let (loading, title) = win
-        .strip
-        .get(tab_id)
-        .map(|tab| (tab.loading, tab.title.clone()))
-        .unwrap_or_default();
-    // "Velocity Cached <server's count> <random>", of a document not seen yet.
-    let served = title
-        .strip_prefix("Velocity Cached ")
-        .and_then(|rest| rest.split_whitespace().next())
-        .and_then(|count| count.parse::<usize>().ok());
-    let fresh = !loading && served.is_some() && title != test.cached_title;
-    test.progress = Some(format!(
-        "stage {}; loading: {loading}; title: {title:?}",
-        test.cached_stage
-    ));
-    // Its tab goes when the step ends: the steps after it find the window
-    // as it was.
-    fn finish(win: &mut BrowserWindow, core: &mut super::Core, tab: TabId, poll: Poll) -> Poll {
-        win.close_tab(core, tab);
-        poll
-    }
-    if test.step_started.elapsed() > STEP_TAB_PATIENCE {
-        let seen = test.progress.clone().unwrap_or_default();
-        return {
-            test.cached_tab = None;
-            finish(
-                win,
-                core,
-                tab_id,
-                Poll::Fail(format!(
-                    "no answer in {} s; {seen}",
-                    STEP_TAB_PATIENCE.as_secs()
-                )),
-            )
-        };
-    }
-    if !fresh {
-        return Poll::Pending;
-    }
-    let served = served.unwrap_or_default();
-    test.cached_title = title;
-    let ends = !matches!((test.cached_stage, served), (0, 1) | (1, 1));
-    if ends {
-        test.cached_tab = None;
-    }
-    match (test.cached_stage, served) {
-        (0, 1) => {
-            // Loaded again, as by typing its address: from the cache.
-            test.cached_stage = 1;
-            win.navigate_display(core, tab_id, &url, false, false);
-            Poll::Pending
-        }
-        (1, 1) => {
-            test.cached_stage = 2;
-            win.reload_tab(core, tab_id, true);
-            Poll::Pending
-        }
-        (2, 2) => finish(
-            win,
-            core,
-            tab_id,
-            Poll::Pass("loaded again from the cache (the server asked once), then reloaded past it (asked a second time)".into()),
-        ),
-        (1, _) => finish(
-            win,
-            core,
-            tab_id,
-            Poll::Fail(format!("loading the page again asked the server again ({served} times): the cache was not used")),
-        ),
-        (stage, _) => finish(
-            win,
-            core,
-            tab_id,
-            Poll::Fail(format!("stage {stage}: the server was asked {served} times")),
-        ),
-    }
-}
-
-/// Stop: a page on its way, asked for but not yet answered, does not come
-/// after the user stopped it, and the page that was there stays.
-fn step_stop(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
-    let page = test.server.url("/page1");
-    let slow = test.server.url("/slow-page");
-    let core = &mut app.core;
-    let Some(win) =
-        main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
-    else {
-        return Poll::Fail("no window".into());
-    };
-    if first {
-        test.stop_stage = 0;
-        test.stop_at = None;
-        test.stop_tab = Some(win.open_tab(
-            core,
-            &page,
-            crate::tabs::InsertAt::End,
-            true,
-            None,
-            crate::tabs::DEFAULT_CONTEXT,
-        ));
-        return Poll::Pending;
-    }
-    let Some(tab_id) = test.stop_tab else {
-        return Poll::Fail("the step was not started".into());
-    };
-    let (loading, title) = win
-        .strip
-        .get(tab_id)
-        .map(|tab| (tab.loading, tab.title.clone()))
-        .unwrap_or_default();
-    let asked = test.server.requests_for("/slow-page");
-    test.progress = Some(format!(
-        "stage {}; loading: {loading}; title: {title:?}; slow page asked {asked} time(s)",
-        test.stop_stage
-    ));
-    let end = |test: &mut SelfTest, win: &mut BrowserWindow, core: &mut super::Core, poll| {
-        win.close_tab(core, tab_id);
-        test.stop_tab = None;
-        poll
-    };
-    if test.step_started.elapsed() > STEP_TAB_PATIENCE {
-        let seen = test.progress.clone().unwrap_or_default();
-        return end(
-            test,
-            win,
-            core,
-            Poll::Fail(format!(
-                "no answer in {} s; {seen}",
-                STEP_TAB_PATIENCE.as_secs()
-            )),
-        );
-    }
-    let since = test.stop_at.map(|at| at.elapsed()).unwrap_or_default();
-    match test.stop_stage {
-        0 if !loading && title.starts_with("Velocity Test Page 1") => {
-            test.stop_stage = 1;
-            test.stop_at = Some(Instant::now());
-            win.navigate_display(core, tab_id, &slow, false, false);
-            Poll::Pending
-        }
-        // Asked for, and not answered yet: the user stops it.
-        1 if asked > 0 && since < SLOW_PAGE_DELAY / 2 => {
-            test.stop_stage = 2;
-            test.stop_at = Some(Instant::now());
-            win.run_command(core, Command::Stop);
-            Poll::Pending
-        }
-        1 if since >= SLOW_PAGE_DELAY / 2 => end(
-            test,
-            win,
-            core,
-            Poll::Fail(format!(
-                "the slow page was not asked for in {} ms",
-                (SLOW_PAGE_DELAY / 2).as_millis()
-            )),
-        ),
-        2 if title.contains("Slow") => end(
-            test,
-            win,
-            core,
-            Poll::Fail("the page that was stopped came all the same".into()),
-        ),
-        // Well past the time the server answered.
-        2 if since > SLOW_PAGE_DELAY + Duration::from_secs(2) => {
-            if loading || !title.starts_with("Velocity Test Page 1") {
-                let seen = test.progress.clone().unwrap_or_default();
-                return end(
-                    test,
-                    win,
-                    core,
-                    Poll::Fail(format!("after the stop: {seen}")),
-                );
-            }
-            end(
-                test,
-                win,
-                core,
-                Poll::Pass(format!(
-                    "a page on its way was stopped and did not come ({} s after the stop, with its server's answer {} s after it was asked for); the page that was there stayed",
-                    (SLOW_PAGE_DELAY + Duration::from_secs(2)).as_secs(),
-                    SLOW_PAGE_DELAY.as_secs()
-                )),
-            )
-        }
-        _ => Poll::Pending,
-    }
-}
-
-fn step_color(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
-    use crate::app::shell::platform::{answer_color_dialogs_with, color_dialogs_asked};
-    if webview2() || development_shell() {
-        return Poll::Skip(
-            "the engine shows its own color dialog, which the self-test cannot answer".into(),
-        );
-    }
-    let url = test.server.url("/color-page");
-    let core = &mut app.core;
-    let Some(win) =
-        main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
-    else {
-        return Poll::Fail("no window".into());
-    };
-    if first {
-        answer_color_dialogs_with(Some((0x12, 0xab, 0xef)));
-        test.color_clicks = 0;
-        test.color_clicked = None;
-        // A tab of its own, closed when done: the steps after it find the
-        // window as it was.
-        test.color_tab = Some(win.open_tab(
-            core,
-            &url,
-            crate::tabs::InsertAt::End,
-            true,
-            None,
-            crate::tabs::DEFAULT_CONTEXT,
-        ));
-        return Poll::Pending;
-    }
-    let Some(tab_id) = test.color_tab else {
-        return Poll::Fail("the step was not started".into());
-    };
-    let title = win
-        .strip
-        .get(tab_id)
-        .map(|tab| (tab.loading, tab.title.clone()))
-        .unwrap_or_default();
-    let painted = !title.0 && title.1.strip_suffix(PAINTED) == Some("Velocity Color Page");
-    let asked = color_dialogs_asked();
-    test.progress = Some(format!(
-        "clicks sent: {}; loading: {}; title: {:?}; dialogs asked: {asked:?}",
-        test.color_clicks, title.0, title.1
-    ));
-    if let Some(read) = title.1.strip_prefix("Velocity Color: ") {
-        let read = read.trim_end_matches(PAINTED).to_string();
-        let asked = answer_color_dialogs_with(None);
-        win.close_tab(core, tab_id);
-        test.color_tab = None;
-        if read != "#12abef" {
-            return Poll::Fail(format!("the page got {read:?}"));
-        }
-        if asked.first() != Some(&Some((0x33, 0x66, 0x99))) {
-            return Poll::Fail(format!(
-                "the dialog did not start at the input's color: {asked:?}"
-            ));
-        }
-        return Poll::Pass(
-            "a click on the color input opened the dialog at the input's color (#336699), and the page got the color chosen (#12abef)".into(),
-        );
-    }
-    // Short of the step's time: its tab goes, so that the steps after
-    // it find the window as it was, and the failure says what was seen.
-    if test.step_started.elapsed() > STEP_TAB_PATIENCE {
-        answer_color_dialogs_with(None);
-        win.close_tab(core, tab_id);
-        test.color_tab = None;
-        let tabs = win.strip.len();
-        return Poll::Fail(format!(
-            "no answer in {} s; {}; {tabs} tab(s) left",
-            STEP_TAB_PATIENCE.as_secs(),
-            test.progress.clone().unwrap_or_default()
-        ));
-    }
-    if !painted && test.color_clicks == 0 {
-        return Poll::Pending;
-    }
-    // A click the engine dropped gets no answer; repeat it.
-    let due = asked.is_empty()
-        && test
-            .color_clicked
-            .is_none_or(|at| at.elapsed() > CLICK_PATIENCE);
-    if due {
-        let page_height = (win.logical_size().1 - win.chrome_height()).max(100.0);
-        let clicked = win
-            .view(tab_id)
-            .is_some_and(|view| view.synthetic_left_click(80.0, page_height * 0.2));
-        if !clicked {
-            return Poll::Fail("the click could not be sent".into());
-        }
-        test.color_clicks += 1;
-        test.color_clicked = Some(Instant::now());
-    }
-    Poll::Pending
 }
 
 fn step_overlay(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
@@ -3952,12 +2961,10 @@ fn step_import(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             if left != 0 {
                 return Poll::Fail(format!("{left} copy(ies) left in {}", scratch.display()));
             }
-            // The cookie: taken by the engine (WebView2, Servo), which is
-            // then asked for it back; the development shell's engine has no
-            // way in.
+            // The cookie: taken by the engine on Windows, which is then
+            // asked for it back; elsewhere the engine has no way in.
             let cookies = report.cookies.clone().unwrap_or_default();
-            test.import_cookie_taken = !cookies.unsupported;
-            if cfg!(windows) || test.import_cookie_taken {
+            if cfg!(windows) {
                 // All three decrypted; the engine may refuse "__Host-".
                 if cookies.imported + cookies.skipped != 3
                     || cookies.imported < 2
@@ -3982,7 +2989,7 @@ fn step_import(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             Poll::Pending
         }
         // The cookie is where the sites of ordinary tabs will look for it.
-        2 if test.import_cookie_taken && test.import_cookie_checked.is_none() => {
+        2 if cfg!(windows) && test.import_cookie_checked.is_none() => {
             let Some(read) = test
                 .import_cookie
                 .lock()
@@ -4309,15 +3316,6 @@ fn step_import(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                         test.import_cookie_checked.clone().unwrap_or_default(),
                         test.import_locked.clone().unwrap_or_default()
                     )
-                } else if test.import_cookie_taken {
-                    format!(
-                        "a profile in the layout of Chrome was found, its bookmarks and history were read while its database was held open and locked, its cookies went into the engine and were read back from it ({}){}; the bookmarks bar showed what was on that browser's bar, and nothing of that browser's was changed or left copied",
-                        test.import_cookie_checked.clone().unwrap_or_default(),
-                        test.import_locked
-                            .as_deref()
-                            .map(|locked| format!("; {locked}"))
-                            .unwrap_or_default()
-                    )
                 } else {
                     "a profile in the layout of Chrome was found, its bookmarks and history were read while its database was held open and locked, its cookie was read (this engine takes none), the bookmarks bar showed what was on that browser's bar, and nothing of that browser's was changed or left copied"
                         .into()
@@ -4429,887 +3427,8 @@ const SWITCH_POPUP_SCRIPT: &str = r#"(async () => {
   document.documentElement.setAttribute("data-switch-popup", JSON.stringify(out));
 })();
 "#;
-const HOST_MANIFEST: &str = r#"{
-  "manifest_version": 3,
-  "name": "Velocity self-test runtime",
-  "version": "1.0",
-  "permissions": ["storage", "tabs", "webRequest", "contextMenus", "notifications", "cookies", "history", "bookmarks", "webNavigation", "offscreen", "topSites", "sessions", "downloads", "declarativeNetRequest", "identity"],
-  "host_permissions": ["<all_urls>"],
-  "content_scripts": [{ "matches": ["<all_urls>"], "js": ["content.js"] }],
-  "background": { "service_worker": "background.js" },
-  "action": { "default_popup": "popup.html" }
-}"#;
-const HOST_BACKGROUND: &str = r#"const seen = [];
-let offscreenReady = false;
-let lastHistory = null;
-let lastDom = null;
-chrome.webNavigation.onHistoryStateUpdated.addListener((details) => { lastHistory = details.url; });
-chrome.webNavigation.onDOMContentLoaded.addListener((details) => { lastDom = details.url; });
-chrome.declarativeNetRequest.updateDynamicRules({
-  removeRuleIds: [777],
-  addRules: [{ id: 777, priority: 1, action: { type: "modifyHeaders", requestHeaders: [
-    { header: "x-velocity-selftest", operation: "set", value: "changed" },
-    { header: "x-velocity-drop", operation: "remove" }],
-    responseHeaders: [
-    { header: "x-velocity-server", operation: "remove" },
-    { header: "x-velocity-added", operation: "set", value: "yes" }] },
-    condition: { urlFilter: "/echo-headers", resourceTypes: ["xmlhttprequest"] } }],
-}).catch(() => {});
-chrome.downloads.onCreated.addListener(() => {});
-chrome.downloads.onChanged.addListener(() => {});
-chrome.history.onVisited.addListener(() => {});
-const markEvents = [];
-chrome.bookmarks.onCreated.addListener((id, mark) => { if (mark.url === "https://velocity-selftest.example/mark") markEvents.push(id); });
-const cookieEvents = [];
-chrome.cookies.onChanged.addListener((info) => { if (info.cookie.name === "vt") cookieEvents.push(info.removed ? "removed" : "added"); });
-const until = (test, ms) => new Promise((done) => { const started = Date.now(); const poll = () => (test() || Date.now() - started > ms ? done() : setTimeout(poll, 100)); poll(); });
-let lastMenuClick = null;
-chrome.contextMenus.onClicked.addListener((info, tab) => { lastMenuClick = { id: info.menuItemId, page: info.pageUrl, tab: tab && tab.id }; });
-chrome.webRequest.onBeforeRequest.addListener((details) => { seen.push(details); }, { urls: ["<all_urls>"] });
-const sentHeaders = [];
-chrome.webRequest.onBeforeSendHeaders.addListener((details) => { sentHeaders.push(details); }, { urls: ["<all_urls>"] }, ["requestHeaders"]);
-const received = [];
-chrome.webRequest.onHeadersReceived.addListener((details) => { received.push(details); }, { urls: ["<all_urls>"] }, ["responseHeaders"]);
-let sentAfter = 0;
-chrome.webRequest.onSendHeaders.addListener((details) => { if (details.url.includes("/host-page")) sentAfter++; }, { urls: ["<all_urls>"] }, ["requestHeaders"]);
-chrome.runtime.onMessage.addListener((message, sender, respond) => {
-  if (message && message.offscreenReady) {
-    offscreenReady = true;
-    return;
-  }
-  if (message && message.offscreen) {
-    chrome.offscreen.createDocument({ url: "offscreen.html", reasons: ["TESTING"], justification: "self-test" })
-      .then(() => new Promise((done) => { const started = Date.now(); const poll = () => (offscreenReady || Date.now() - started > 8000 ? done() : setTimeout(poll, 100)); poll(); }))
-      .then(() => chrome.offscreen.closeDocument())
-      .then(() => respond({ ready: offscreenReady, closed: true }))
-      .catch((error) => respond({ error: String((error && error.message) || error) }));
-    return true;
-  }
-  if (message && message.capture) {
-    chrome.tabs.captureVisibleTab()
-      .then((url) => respond({ prefix: url.slice(0, 22), size: url.length }))
-      .catch((error) => respond({ error: String((error && error.message) || error) }));
-    return true;
-  }
-  if (message && message.history) {
-    respond({ history: lastHistory, dom: lastDom });
-    return;
-  }
-  if (message && message.data) {
-    Promise.all([chrome.history.search({ text: "", maxResults: 3 }), chrome.bookmarks.getTree(), chrome.topSites.get(), chrome.sessions.getRecentlyClosed({ maxResults: 5 })])
-      .then(([pages, tree, top, closed]) => {
-        const address = "https://velocity-selftest.example/ext-history";
-        return Promise.all([chrome.storage.managed.get({ fallback: 1 }).then((got) => chrome.storage.managed.set({ x: 1 }).then(() => "writable", () => got.fallback === 1 ? "read-only" : "wrong"))]).then(([managed]) => Promise.all([chrome.downloads.search({}), chrome.downloads.download({ url: "https://velocity-selftest.example/x" }).then(() => "started", (error) => String((error && error.message) || error))]).then(([listed, refused]) => chrome.history.addUrl({ url: address })
-          .then(() => chrome.history.search({ text: "velocity-selftest.example", maxResults: 5 }))
-          .then((found) => chrome.history.deleteUrl({ url: address }).then(() => chrome.history.search({ text: "velocity-selftest.example", maxResults: 5 })).then((gone) =>
-            chrome.bookmarks.create({ title: "Self-test", url: "https://velocity-selftest.example/mark" })
-              .then((mark) => until(() => markEvents.length > 0, 4000).then(() => chrome.bookmarks.update(mark.id, { title: "Self-test 2" }))
-                .then((renamed) => chrome.bookmarks.search({ url: "https://velocity-selftest.example/mark" })
-                  .then((hits) => chrome.bookmarks.remove(mark.id).then(() => chrome.bookmarks.search({ url: "https://velocity-selftest.example/mark" })
-                    .then((after) => respond({ pages: Array.isArray(pages) ? pages.length : -1, top: Array.isArray(top) && Array.isArray(closed), root: tree[0].id, roots: tree[0].children.length,
-                      created: markEvents.length, added: found.length, deleted: gone.length, downloads: Array.isArray(listed) ? listed.length : -1, download: String(refused), renamed: renamed.title, hits: hits.length, after: after.length, managed }))))))))));
-      })
-      .catch((error) => respond({ error: String((error && error.message) || error) }));
-    return true;
-  }
-  if (message && message.cookies) {
-    const url = sender.tab.url;
-    chrome.cookies.set({ url, name: "vt", value: "1", path: "/" })
-      .then(() => chrome.cookies.get({ url, name: "vt" }))
-      .then((got) => until(() => cookieEvents.includes("added"), 4000).then(() => chrome.cookies.getAll({ url }).then((all) =>
-        chrome.cookies.remove({ url, name: "vt" }).then((removed) =>
-          chrome.cookies.get({ url, name: "vt" }).then((after) =>
-            until(() => cookieEvents.includes("removed"), 4000).then(() =>
-              respond({ value: got && got.value, listed: all.some((c) => c.name === "vt"), removed: !!removed, after, events: cookieEvents.join() })))))))
-      .catch((error) => respond({ error: String((error && error.message) || error) }));
-    return true;
-  }
-  if (message && message.auth) {
-    const origin = new URL(sender.tab.url).origin;
-    const back = chrome.identity.getRedirectURL("cb") + "?code=abc";
-    chrome.identity.launchWebAuthFlow({ url: origin + "/auth-start?to=" + encodeURIComponent(back), interactive: true })
-      .then((got) => respond({ got, redirect: chrome.identity.getRedirectURL() }), (error) => respond({ error: String((error && error.message) || error) }));
-    return true;
-  }
-  if (message && message.notify) {
-    chrome.notifications
-      .create({ type: "basic", title: "Self-test", message: "hello", iconUrl: "icon.png" })
-      .then((id) => chrome.notifications.getAll().then((all) => chrome.notifications.clear(id).then((cleared) => respond({ id, listed: !!all[id], cleared }))));
-    return true;
-  }
-  if (message && message.menu) {
-    chrome.contextMenus.create({ id: "selftest-entry", title: "Self-test entry", contexts: ["all"] }, () => respond({ created: !chrome.runtime.lastError }));
-    return true;
-  }
-  if (message && message.menuclick) {
-    respond({ clicked: lastMenuClick });
-    return;
-  }
-  if (message && message.zoom) {
-    chrome.tabs.setZoom(sender.tab.id, 1.5)
-      .then(() => chrome.tabs.getZoom(sender.tab.id))
-      .then((zoom) => chrome.management.getSelf().then((me) => respond({ zoom, name: me.name })));
-    return true;
-  }
-  if (message && message.seen) {
-    respond({ page: seen.filter((d) => d.url.includes("/host-page")).length, other: seen.filter((d) => !d.url.includes("/host-page")).length, type: (seen.find((d) => d.url.includes("/host-page")) || {}).type, before: sentHeaders.filter((d) => d.url.includes("/host-page") && Array.isArray(d.requestHeaders)).length, after: sentAfter,
-      got: received.filter((d) => d.url.includes("/host-page") && d.statusCode === 200 && Array.isArray(d.responseHeaders) && d.responseHeaders.some((h) => h.name.toLowerCase() === "content-type") && /^HTTP\/1\.1 200/.test(d.statusLine)).length });
-    return;
-  }
-  if (message && message.window) {
-    chrome.windows
-      .create({ url: "popup.html", type: "popup", width: 320, height: 240 })
-      .then((made) => respond({ type: made.type, tabs: made.tabs ? made.tabs.length : 0 }), (error) => respond({ error: String(error && error.message || error) }));
-    return true;
-  }
-  if (!message || message.hello === undefined) return;
-  chrome.storage.local
-    .set({ hello: message.hello })
-    .then(() => chrome.action.setBadgeText({ text: "7", tabId: sender.tab.id }))
-    .then(() => chrome.storage.local.get("hello"))
-    .then((got) => respond({ stored: got.hello, tab: sender.tab ? sender.tab.id : null }));
-  return true;
-});
-"#;
-const HOST_CONTENT: &str = r#"if (location.pathname.startsWith("/host-page")) {
-  const set = (name, value) => document.documentElement.setAttribute("data-host-" + name, String(value));
-  set("ready", 1);
-  chrome.runtime.sendMessage({ hello: 7 }).then(
-    (answer) => {
-      set("answer", JSON.stringify(answer));
-      // Its background listens now: a step of the page is heard.
-    history.pushState({}, "", "/host-page?pushed");
-    // The step of the page reaches the background a moment later: asked
-    // until it has heard.
-    const asked = Date.now();
-    const askHistory = () =>
-      chrome.runtime.sendMessage({ history: 1 }).then(
-        (answer) => {
-          if (answer && answer.history || Date.now() - asked > 8000) set("history", JSON.stringify(answer));
-          else setTimeout(askHistory, 200);
-        },
-        (error) => set("error", (error && error.message) || error)
-      );
-    setTimeout(askHistory, 200);
-      // Its background listens now: a request of the page's own is seen.
-      return fetch("/host-page?second")
-        .catch(() => {})
-        .then(() => chrome.runtime.sendMessage({ seen: 1 }))
-        .then((seen) => set("seen", JSON.stringify(seen)));
-    },
-    (error) => set("error", (error && error.message) || error)
-  );
-
-  // A network rule of the extension changes the headers of this request.
-  const tried = { n: 0 };
-  const askEcho = () =>
-    fetch("/echo-headers", { headers: { "x-velocity-drop": "1" } })
-      .then((reply) => reply.text().then((text) => [reply, text]))
-      .then(([reply, text]) => {
-        const result = { changed: /x-velocity-selftest: changed/i.test(text), dropped: !/x-velocity-drop/i.test(text),
-          answerDropped: reply.headers.get("x-velocity-server") === null, answerAdded: reply.headers.get("x-velocity-added") === "yes" };
-        if ((result.changed && result.dropped && result.answerDropped && result.answerAdded) || ++tried.n > 10) set("headers", JSON.stringify(result));
-        else setTimeout(askEcho, 500);
-      })
-      .catch((error) => set("headers", "error " + error));
-  setTimeout(askEcho, 800);
-  chrome.runtime.sendMessage({ offscreen: 1 }).then(
-    (answer) => set("offscreen", JSON.stringify(answer)),
-    (error) => set("error", (error && error.message) || error)
-  );
-  chrome.runtime.sendMessage({ capture: 1 }).then(
-    (answer) => set("capture", JSON.stringify(answer)),
-    (error) => set("error", (error && error.message) || error)
-  );
-  chrome.runtime.sendMessage({ data: 1 }).then(
-    (answer) => set("data", JSON.stringify(answer)),
-    (error) => set("error", (error && error.message) || error)
-  );
-  chrome.runtime.sendMessage({ cookies: 1 }).then(
-    (answer) => set("cookies", JSON.stringify(answer)),
-    (error) => set("error", (error && error.message) || error)
-  );
-  chrome.runtime.sendMessage({ auth: 1 }).then(
-    (answer) => set("auth", JSON.stringify(answer)),
-    (error) => set("error", (error && error.message) || error)
-  );
-  chrome.runtime.sendMessage({ notify: 1 }).then(
-    (answer) => set("notify", JSON.stringify(answer)),
-    (error) => set("error", (error && error.message) || error)
-  );
-  chrome.runtime.sendMessage({ menu: 1 }).then(
-    (answer) => set("menu", JSON.stringify(answer)),
-    (error) => set("error", (error && error.message) || error)
-  );
-  chrome.runtime.sendMessage({ zoom: 1 }).then(
-    (answer) => set("zoom", JSON.stringify(answer)),
-    (error) => set("error", (error && error.message) || error)
-  );
-  chrome.runtime.sendMessage({ window: 1 }).then(
-    (answer) => set("window", JSON.stringify(answer)),
-    (error) => set("error", (error && error.message) || error)
-  );
-}
-"#;
-const HOST_POPUP: &str = r#"<!doctype html><html><head><meta charset="utf-8"><script src="popup.js"></script></head><body>popup</body></html>"#;
-const HOST_OFFSCREEN: &str = r#"<!doctype html><html><head><meta charset="utf-8"><script src="offscreen.js"></script></head><body>offscreen</body></html>"#;
-const HOST_OFFSCREEN_SCRIPT: &str = "chrome.runtime.sendMessage({ offscreenReady: true });\n";
-const HOST_POPUP_SCRIPT: &str = r#"chrome.runtime.sendMessage({ menuclick: 1 }).then(
-  (answer) => document.documentElement.setAttribute("data-host-click", JSON.stringify(answer)),
-  (error) => document.documentElement.setAttribute("data-host-error", String((error && error.message) || error))
-);
-chrome.tabs.query({ active: true, currentWindow: true }).then(
-  (tabs) => document.documentElement.setAttribute("data-host-popup", JSON.stringify(tabs.map((tab) => tab.url || ""))),
-  (error) => document.documentElement.setAttribute("data-host-error", String((error && error.message) || error))
-);
-"#;
-/// Where a probe's answer goes.
-type Answered = Box<dyn Fn(String) + Send>;
-const HOST_PROBE: &str = "JSON.stringify(Object.fromEntries([...document.documentElement.attributes].filter((a) => a.name.startsWith('data-host-')).map((a) => [a.name.slice(10), a.value])))";
-
-/// An extension runs on the browser's own runtime (an engine with no
-/// extensions of its own: Servo): its background starts, its content script
-/// is put into a site's page and its message reaches the background, which
-/// keeps it in `chrome.storage`, sets its button's badge in that tab and
-/// answers with the tab it came from; the toolbar shows the badge; its
-/// window (popup) asks for the active tab and is given the site's. Then it
-/// is turned off.
-fn step_extension_host(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
-    use crate::extensions::{
-        package::Package,
-        store,
-        zip::testkit::{archive, File},
-    };
-    if !crate::extensions::runtime::shared::installed() {
-        return Poll::Skip(
-            "the engine runs extensions of its own (or none): no runtime of the browser's".into(),
-        );
-    }
-    let Some(tab) = test.first_tab else {
-        return Poll::Fail("no tab".into());
-    };
-    let root = store::root_of(app.core.profile_paths.dir());
-    type Slot = Arc<std::sync::Mutex<Option<Result<crate::extensions::EngineReport, String>>>>;
-    fn sync(app: &mut App, slot: Slot) {
-        app.sync_extensions(Box::new(move |_, report| {
-            if let Ok(mut slot) = slot.lock() {
-                *slot = Some(Ok(report.clone()));
-            }
-        }));
-    }
-    if first {
-        let package = archive(&[
-            File::new("manifest.json", HOST_MANIFEST.as_bytes()),
-            File::new("content.js", HOST_CONTENT.as_bytes()),
-            File::new("background.js", HOST_BACKGROUND.as_bytes()),
-            File::new("popup.html", HOST_POPUP.as_bytes()),
-            File::new("popup.js", HOST_POPUP_SCRIPT.as_bytes()),
-            File::new("offscreen.html", HOST_OFFSCREEN.as_bytes()),
-            File::new("offscreen.js", HOST_OFFSCREEN_SCRIPT.as_bytes()),
-        ]);
-        let package = match Package::from_bytes(&package, &["en"]) {
-            Ok(package) => package,
-            Err(err) => return Poll::Fail(format!("the package of the test is not one: {err}")),
-        };
-        let check = SwitchCheck {
-            id: package.id.clone(),
-            ..Default::default()
-        };
-        let slot = check.report.clone();
-        test.extension_host = Some(check);
-        app.core.db_then(
-            move |conn| Ok(store::install(conn, &root, &package, "").map_err(|err| err.to_string())),
-            move |app, installed| match installed {
-                Ok(Ok(_)) => sync(app, slot),
-                other => {
-                    let err = match other {
-                        Ok(Err(err)) => err,
-                        Err(err) => err.to_string(),
-                        Ok(Ok(_)) => String::new(),
-                    };
-                    if let Ok(mut slot) = slot.lock() {
-                        *slot = Some(Err(format!("it could not be installed: {err}")));
-                    }
-                }
-            },
-        );
-        return Poll::Pending;
-    }
-    let page = test.server.url("/host-page");
-    let Some(check) = test.extension_host.as_mut() else {
-        return Poll::Fail("the step was not started".into());
-    };
-    let id = check.id.clone();
-    let report = check.report.lock().ok().and_then(|mut slot| slot.take());
-    let answer = check.answer.lock().ok().and_then(|mut slot| slot.take());
-    let seen = answer
-        .as_deref()
-        .and_then(|answer| serde_json::from_str::<Value>(answer).ok())
-        .and_then(|answer| answer.as_str().map(str::to_string))
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok());
-    let ask = |check: &mut SwitchCheck, eval: Option<&dyn Fn(Answered)>| {
-        if check
-            .asked
-            .is_some_and(|asked| asked.elapsed() < Duration::from_millis(300))
-        {
-            return;
-        }
-        if let Some(eval) = eval {
-            let slot = check.answer.clone();
-            eval(Box::new(move |answer| {
-                if let Ok(mut slot) = slot.lock() {
-                    *slot = Some(answer);
-                }
-            }));
-            check.asked = Some(Instant::now());
-        }
-    };
-    let waited = |check: &SwitchCheck, ms: u64| {
-        check
-            .since
-            .is_some_and(|since| since.elapsed() >= Duration::from_millis(ms))
-    };
-    test.progress = Some(format!("phase {}; seen {seen:?}", check.phase));
-    match check.phase {
-        0 => {
-            let Some(report) = report else {
-                return Poll::Pending;
-            };
-            let report = match report {
-                Ok(report) => report,
-                Err(err) => return Poll::Fail(err),
-            };
-            if !report
-                .present
-                .iter()
-                .any(|(present, running)| *present == id && *running)
-            {
-                return Poll::Fail(format!(
-                    "the runtime does not run the extension: {:?}, refused {:?}",
-                    report.present, report.refused
-                ));
-            }
-            let core = &mut app.core;
-            if let Some(win) = app
-                .windows
-                .values_mut()
-                .find(|win| win.strip.get(tab).is_some())
-            {
-                win.navigate_display(core, tab, &page, true, false);
-            }
-            check.phase = 1;
-            check.since = Some(Instant::now());
-            Poll::Pending
-        }
-        // The content script's message went to the background and back.
-        1 => {
-            match seen {
-                Some(seen)
-                    if seen.get("answer").is_some()
-                        && seen.get("window").is_some()
-                        && seen.get("seen").is_some()
-                        && seen.get("zoom").is_some()
-                        && seen.get("menu").is_some()
-                        && seen.get("notify").is_some()
-                        && seen.get("headers").is_some()
-                        && seen.get("auth").is_some()
-                        && seen.get("cookies").is_some()
-                        && seen.get("data").is_some()
-                        && seen.get("history").is_some()
-                        && seen.get("capture").is_some()
-                        && seen.get("offscreen").is_some() =>
-                {
-                    let offscreen: Value = seen["offscreen"]
-                        .as_str()
-                        .and_then(|text| serde_json::from_str(text).ok())
-                        .unwrap_or_default();
-                    if offscreen["ready"] != true || offscreen["closed"] != true {
-                        return Poll::Fail(format!("chrome.offscreen answered {offscreen}"));
-                    }
-                    check
-                        .notes
-                        .push("its offscreen document ran, spoke and was closed".into());
-                    let capture: Value = seen["capture"]
-                        .as_str()
-                        .and_then(|text| serde_json::from_str(text).ok())
-                        .unwrap_or_default();
-                    if capture["prefix"] != "data:image/png;base64," {
-                        return Poll::Fail(format!("tabs.captureVisibleTab answered {capture}"));
-                    }
-                    check
-                        .notes
-                        .push("tabs.captureVisibleTab gave a picture of the page".into());
-                    let moved: Value = seen["history"]
-                        .as_str()
-                        .and_then(|text| serde_json::from_str(text).ok())
-                        .unwrap_or_default();
-                    if !moved["history"]
-                        .as_str()
-                        .is_some_and(|url| url.ends_with("/host-page?pushed"))
-                    {
-                        return Poll::Fail(format!(
-                            "webNavigation.onHistoryStateUpdated did not hear the page's pushState: {moved}"
-                        ));
-                    }
-                    check
-                        .notes
-                        .push("webNavigation heard the page's pushState".into());
-                    let data: Value = seen["data"]
-                        .as_str()
-                        .and_then(|text| serde_json::from_str(text).ok())
-                        .unwrap_or_default();
-                    if data["top"] != true
-                        || data["root"] != "0"
-                        || data["roots"].as_u64().unwrap_or(0) < 1
-                        || data["pages"].as_i64().unwrap_or(-1) < 0
-                        || data["managed"] != "read-only"
-                        || data["created"] != 1
-                        || data["added"] != 1
-                        || data["deleted"] != 0
-                        || data["renamed"] != "Self-test 2"
-                        || data["hits"] != 1
-                        || data["after"] != 0
-                        || data["downloads"].as_i64().unwrap_or(-1) < 0
-                        || !data["download"]
-                            .as_str()
-                            .is_some_and(|said| said.contains("not supported"))
-                    {
-                        return Poll::Fail(format!("chrome.history/bookmarks answered {data}"));
-                    }
-                    check
-                        .notes
-                        .push("history was searched, added to and deleted from; the bookmarks' tree was read and a bookmark made, renamed and removed".into());
-                    let headers: Value = seen["headers"]
-                        .as_str()
-                        .and_then(|text| serde_json::from_str(text).ok())
-                        .unwrap_or_default();
-                    if headers["changed"] != true
-                        || headers["dropped"] != true
-                        || headers["answerDropped"] != true
-                        || headers["answerAdded"] != true
-                    {
-                        return Poll::Fail(format!(
-                            "declarativeNetRequest modifyHeaders did not change the request's headers: {headers} ({})",
-                            seen["headers"]
-                        ));
-                    }
-                    check
-                        .notes
-                        .push("a modifyHeaders rule set one request header and removed another, removed one response header and set another".into());
-                    let auth: Value = seen["auth"]
-                        .as_str()
-                        .and_then(|text| serde_json::from_str(text).ok())
-                        .unwrap_or_default();
-                    let wanted = format!("{}cb?code=abc", auth["redirect"].as_str().unwrap_or("?"));
-                    if auth["got"] != wanted.as_str() || !wanted.contains(".chromiumapp.org/") {
-                        return Poll::Fail(format!(
-                            "identity.launchWebAuthFlow answered {auth}, not {wanted}"
-                        ));
-                    }
-                    check.notes.push(
-                        "identity.launchWebAuthFlow opened a page that went to the redirect address, and said so"
-                            .into(),
-                    );
-                    let cookies: Value = seen["cookies"]
-                        .as_str()
-                        .and_then(|text| serde_json::from_str(text).ok())
-                        .unwrap_or_default();
-                    if cookies["value"] != "1"
-                        || cookies["listed"] != true
-                        || cookies["removed"] != true
-                        || !cookies["after"].is_null()
-                    {
-                        return Poll::Fail(format!("chrome.cookies answered {cookies}"));
-                    }
-                    if cookies["events"] != "added,removed" {
-                        return Poll::Fail(format!(
-                            "cookies.onChanged told {} instead of added,removed",
-                            cookies["events"]
-                        ));
-                    }
-                    check.notes.push(
-                        "a cookie was set, read, listed and removed, and onChanged told of both"
-                            .into(),
-                    );
-                    let notified: Value = seen["notify"]
-                        .as_str()
-                        .and_then(|text| serde_json::from_str(text).ok())
-                        .unwrap_or_default();
-                    if notified["listed"] != true
-                        || notified["cleared"] != true
-                        || !notified["id"].is_string()
-                    {
-                        return Poll::Fail(format!("chrome.notifications answered {notified}"));
-                    }
-                    check
-                        .notes
-                        .push("a notification was shown, listed and cleared".into());
-                    // The page menu offers the extension's entry, and a
-                    // choice of it reaches the extension.
-                    let page_url = app
-                        .windows
-                        .values()
-                        .find_map(|win| win.strip.get(tab).map(|tab| tab.url.clone()))
-                        .unwrap_or_default();
-                    let on_page = crate::extensions::runtime::context_menus::Target {
-                        page_url,
-                        ..Default::default()
-                    };
-                    let groups = crate::extensions::runtime::shared::with(|host| {
-                        host.menus_for(&on_page, false, &|_| None)
-                    })
-                    .unwrap_or_default();
-                    let offered = groups
-                        .iter()
-                        .flat_map(|(_, _, entries)| entries.iter())
-                        .any(|entry| {
-                            entry.id == "selftest-entry" && entry.label == "Self-test entry"
-                        });
-                    if !offered {
-                        return Poll::Fail(format!(
-                            "the page menu does not offer the entry: {groups:?}"
-                        ));
-                    }
-                    if let Some(out) = crate::extensions::runtime::shared::with(|host| {
-                        host.menu_clicked(&id, "selftest-entry", &on_page, tab)
-                    }) {
-                        crate::extensions::runtime::shared::for_browser(out);
-                    }
-                    check
-                        .notes
-                        .push("its entry is in the page menu and its click reached it".into());
-                    let zoom: Value = seen["zoom"]
-                        .as_str()
-                        .and_then(|text| serde_json::from_str(text).ok())
-                        .unwrap_or_default();
-                    let applied = app
-                        .windows
-                        .values()
-                        .find_map(|win| win.strip.get(tab).map(|tab| tab.zoom));
-                    if zoom["zoom"] != 1.5
-                        || applied != Some(1.5)
-                        || zoom["name"] != "Velocity self-test runtime"
-                    {
-                        return Poll::Fail(format!(
-                            "tabs.setZoom/getZoom answered {zoom}, the tab's zoom is {applied:?}"
-                        ));
-                    }
-                    // Back to 100 %, for the steps after this one.
-                    let core = &mut app.core;
-                    if let Some(win) = app
-                        .windows
-                        .values_mut()
-                        .find(|win| win.strip.get(tab).is_some())
-                    {
-                        win.set_tab_zoom(core, tab, 1.0);
-                    }
-                    check
-                        .notes
-                        .push("tabs.setZoom changed the page's zoom, getZoom told it".into());
-                    let told: Value = seen["seen"]
-                        .as_str()
-                        .and_then(|text| serde_json::from_str(text).ok())
-                        .unwrap_or_default();
-                    if told["page"].as_u64().unwrap_or(0) < 1 || told["type"] != "xmlhttprequest" {
-                        return Poll::Fail(format!(
-                            "chrome.webRequest.onBeforeRequest did not see the page: {told}"
-                        ));
-                    }
-                    if told["before"].as_u64().unwrap_or(0) < 1
-                        || told["after"].as_u64().unwrap_or(0) < 1
-                        || told["got"].as_u64().unwrap_or(0) < 1
-                    {
-                        return Poll::Fail(format!(
-                            "webRequest.onBeforeSendHeaders/onSendHeaders did not see the page: {told}"
-                        ));
-                    }
-                    check.notes.push(
-                        "webRequest.onBeforeRequest, onBeforeSendHeaders, onSendHeaders and onHeadersReceived saw its page's request"
-                            .into(),
-                    );
-                    let window: Value = seen["window"]
-                        .as_str()
-                        .and_then(|text| serde_json::from_str(text).ok())
-                        .unwrap_or_default();
-                    if window["type"] != "popup" || window["tabs"] != 1 {
-                        return Poll::Fail(format!("chrome.windows.create answered {window}"));
-                    }
-                    if app.extension_windows.open_windows().is_empty() {
-                        return Poll::Fail("the extension's window was not opened".into());
-                    }
-                    check
-                        .notes
-                        .push("it opened a window of its own with one tab".into());
-                    let answer: Value = seen["answer"]
-                        .as_str()
-                        .and_then(|text| serde_json::from_str(text).ok())
-                        .unwrap_or_default();
-                    if answer["stored"] != 7 || answer["tab"] != tab {
-                        return Poll::Fail(format!("the background answered {answer} (tab {tab})"));
-                    }
-                    check
-                        .notes
-                        .push(format!("the background kept and answered {answer}"));
-                    let core = &mut app.core;
-                    let Some(win) = app
-                        .windows
-                        .values_mut()
-                        .find(|win| win.strip.get(tab).is_some())
-                    else {
-                        return Poll::Fail("no window".into());
-                    };
-                    // Its button shows the badge it set in this tab.
-                    let bar = win.toolbar_extensions(core);
-                    let button = bar["items"]
-                        .as_array()
-                        .and_then(|items| items.iter().find(|item| item["id"] == id.as_str()))
-                        .cloned()
-                        .unwrap_or_default();
-                    if button["badge"] != "7" || button["popup"] != true {
-                        return Poll::Fail(format!("its toolbar button is {button}"));
-                    }
-                    check.notes.push("its button shows the badge it set".into());
-                    let anchor = crate::browser::layout::Rect::new(0.0, 0.0, 32.0, 32.0);
-                    if let Err(err) = win.open_extension_popup(core, &id, anchor) {
-                        return Poll::Fail(format!(
-                            "the extension's window could not be opened: {err:?}"
-                        ));
-                    }
-                    check.phase = 2;
-                    check.since = Some(Instant::now());
-                    check.asked = None;
-                }
-                Some(seen) if seen.get("error").is_some() => {
-                    return Poll::Fail(format!("the content script's message failed: {seen}"));
-                }
-                Some(seen) if waited(check, 20_000) => {
-                    return Poll::Fail(format!("the content script did not hear back: {seen}"));
-                }
-                _ => {
-                    let view = app.windows.values().find_map(|win| win.view(tab));
-                    let eval = view.map(|view| {
-                        move |done: Box<dyn Fn(String) + Send>| {
-                            view.eval_with_result(HOST_PROBE, done)
-                        }
-                    });
-                    ask(check, eval.as_ref().map(|eval| eval as &dyn Fn(_)));
-                }
-            }
-            Poll::Pending
-        }
-        // The window asked for the active tab.
-        2 => {
-            let popup = seen
-                .as_ref()
-                .and_then(|seen| seen["popup"].as_str().map(str::to_string));
-            let clicked = seen
-                .as_ref()
-                .and_then(|seen| seen["click"].as_str().map(str::to_string));
-            match popup.filter(|_| clicked.is_some()) {
-                Some(popup) => {
-                    let clicked: Value = clicked
-                        .as_deref()
-                        .and_then(|text| serde_json::from_str(text).ok())
-                        .unwrap_or_default();
-                    if clicked["clicked"]["id"] != "selftest-entry" {
-                        return Poll::Fail(format!(
-                            "the extension heard {clicked} of the menu click"
-                        ));
-                    }
-                    if !popup.contains("/host-page") {
-                        return Poll::Fail(format!("the window was given the tabs {popup}"));
-                    }
-                    check
-                        .notes
-                        .push(format!("its window found the active tab {popup}"));
-                    let core = &mut app.core;
-                    if let Some(win) = app
-                        .windows
-                        .values_mut()
-                        .find(|win| win.strip.get(tab).is_some())
-                    {
-                        win.close_extension_popup("self-test", false);
-                        let _ = core;
-                    }
-                    let id = id.clone();
-                    let slot = check.report.clone();
-                    app.core.db_then(
-                        move |conn| {
-                            Ok(store::set_enabled(conn, &id, false).map_err(|err| err.to_string()))
-                        },
-                        move |app, _| sync(app, slot),
-                    );
-                    check.phase = 3;
-                }
-                None if waited(check, 20_000) => {
-                    return Poll::Fail(format!("the extension's window did not answer: {seen:?}"));
-                }
-                None => {
-                    let win = app
-                        .windows
-                        .values()
-                        .find(|win| win.strip.get(tab).is_some());
-                    let view = win.and_then(|win| win.extension_popup_view());
-                    let eval = view.map(|view| {
-                        move |done: Box<dyn Fn(String) + Send>| {
-                            view.eval_with_result(HOST_PROBE, done);
-                        }
-                    });
-                    ask(check, eval.as_ref().map(|eval| eval as &dyn Fn(_)));
-                }
-            }
-            Poll::Pending
-        }
-        // Turned off: it runs no more.
-        _ => {
-            let Some(report) = report else {
-                return Poll::Pending;
-            };
-            let running = report.ok().is_some_and(|report| {
-                report
-                    .present
-                    .iter()
-                    .any(|(present, running)| *present == id && *running)
-            });
-            if running {
-                return Poll::Fail("the extension still runs once turned off".into());
-            }
-            if !app.extension_windows.open_windows().is_empty() {
-                return Poll::Fail(
-                    "a window of the extension stayed open once it was turned off".into(),
-                );
-            }
-            Poll::Pass(format!(
-                "its background started; {}; turned off, it runs no more, and its window closed",
-                check.notes.join("; ")
-            ))
-        }
-    }
-}
-
 /// What the host asks the page: what the extension's parts left on it.
 const SWITCH_PROBE: &str = "JSON.stringify(Object.fromEntries([...document.documentElement.attributes].filter((a) => a.name.startsWith('data-switch-')).map((a) => [a.name.slice(12), a.value])))";
-
-/// A page that asks where the device is (`navigator.geolocation`) is told
-/// the truth about the system's location service: a position within the
-/// globe's range, or - where the user turned location off in Windows, or the
-/// system has no service - the error that says so, never a made-up position.
-/// The site is allowed first (the browser's own prompt is not what this
-/// checks). Only the engine that answers for itself (Servo): the others have
-/// their own.
-fn step_geolocation(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
-    if true {
-        return Poll::Skip("the engine answers geolocation itself".into());
-    }
-    let Some(tab) = test.first_tab else {
-        return Poll::Fail("no tab".into());
-    };
-    let page = test.server.url("/find-page");
-    let site = crate::navigation::origin_of(&page).unwrap_or_default();
-    if first {
-        app.core.remember_permission(&site, "geolocation", true);
-        let core = &mut app.core;
-        if let Some(win) = app
-            .windows
-            .values_mut()
-            .find(|win| win.strip.get(tab).is_some())
-        {
-            win.activate_tab(core, tab);
-            win.navigate_display(core, tab, &page, true, false);
-        }
-        test.geolocation = Some(SwitchCheck::default());
-        return Poll::Pending;
-    }
-    let Some(check) = test.geolocation.as_mut() else {
-        return Poll::Fail("the step was not started".into());
-    };
-    let view = app.windows.values().find_map(|win| win.view(tab));
-    let loaded = app.windows.values().any(|win| {
-        win.strip
-            .get(tab)
-            .is_some_and(|tab| !tab.loading && tab.url.contains("/find-page"))
-    });
-    let forget = |app: &mut App| app.core.forget_permission(&site, Some("geolocation"));
-    let answer = check.answer.lock().ok().and_then(|mut slot| slot.take());
-    let eval = |check: &mut SwitchCheck, script: &'static str| {
-        if check
-            .asked
-            .is_some_and(|asked| asked.elapsed() < Duration::from_millis(300))
-        {
-            return;
-        }
-        if let Some(view) = &view {
-            let slot = check.answer.clone();
-            view.eval_with_result(
-                script,
-                Box::new(move |answer| {
-                    if let Ok(mut slot) = slot.lock() {
-                        *slot = Some(answer);
-                    }
-                }),
-            );
-            check.asked = Some(Instant::now());
-        }
-    };
-    test.progress = Some(format!(
-        "phase {}, loaded {loaded}, answer {answer:?}",
-        check.phase
-    ));
-    match check.phase {
-        0 => {
-            if loaded {
-                eval(
-                    check,
-                    "navigator.geolocation.getCurrentPosition((p) => { window.__geo = { lat: p.coords.latitude, lon: p.coords.longitude, accuracy: p.coords.accuracy }; }, (e) => { window.__geo = { error: e.code }; }, { timeout: 25000 }); 'asked'",
-                );
-                if answer.is_some() {
-                    check.phase = 1;
-                    check.asked = None;
-                }
-            }
-            Poll::Pending
-        }
-        _ => {
-            let told = answer
-                .as_deref()
-                .and_then(|answer| serde_json::from_str::<Value>(answer).ok())
-                .and_then(|value| value.as_str().map(str::to_string))
-                .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-                .filter(|value| !value.is_null());
-            let Some(told) = told else {
-                eval(check, "JSON.stringify(window.__geo || null)");
-                return Poll::Pending;
-            };
-            forget(app);
-            // The position itself is the user's: it is not written down.
-            if let (Some(lat), Some(lon), Some(accuracy)) = (
-                told["lat"].as_f64(),
-                told["lon"].as_f64(),
-                told["accuracy"].as_f64(),
-            ) {
-                return if (-90.0..=90.0).contains(&lat)
-                    && (-180.0..=180.0).contains(&lon)
-                    && accuracy >= 0.0
-                {
-                    Poll::Pass("the page was given the system's position (not logged)".into())
-                } else {
-                    Poll::Fail("the position the page was given is out of range".into())
-                };
-            }
-            match told["error"].as_u64() {
-                Some(1) => Poll::Pass(
-                    "the page was told the permission was denied (location is off in the system)"
-                        .into(),
-                ),
-                Some(2) => Poll::Pass(
-                    "the page was told the position is unavailable (no location service answered)"
-                        .into(),
-                ),
-                other => Poll::Fail(format!("the page was told {other:?} ({told})")),
-            }
-        }
-    }
-}
 
 /// Progress of `step_site_switch`.
 #[derive(Default)]
@@ -5341,7 +3460,7 @@ fn step_site_switch(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         store,
         zip::testkit::{archive, File},
     };
-    if !cfg!(windows) && !crate::extensions::runtime::shared::installed() {
+    if !cfg!(windows) {
         return Poll::Skip("extensions run in WebView2 only".into());
     }
     if !app.core.extensions_allowed {
@@ -5596,16 +3715,10 @@ fn step_site_switch(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             }
             Poll::Pending
         }
-        // Loaded again: the switch is still on. A page that still carries
-        // what reached it before is the document before the reload, not
-        // yet replaced: it is asked again.
+        // Loaded again: the switch is still on.
         4 => {
             match seen {
-                Some(seen)
-                    if seen["ready"] == "1"
-                        && seen.get("stored").is_some()
-                        && seen.get("changed").is_none() =>
-                {
+                Some(seen) if seen["ready"] == "1" && seen.get("stored").is_some() => {
                     if seen["stored"] != "true" {
                         return Poll::Fail(format!(
                             "the switch flipped on was not kept: the page loaded again found {seen}"
@@ -5729,7 +3842,7 @@ struct WebAuthnCheck {
 /// hardware (a security key, Windows Hello) is not there to test with; the
 /// browser's part, the engine's WebAuthn in a tab, is what is tested.
 fn step_webauthn(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
-    if !webview2() {
+    if !cfg!(windows) {
         return Poll::Skip("the engine's virtual authenticator is WebView2's".into());
     }
     let url = format!("http://localhost:{}/webauthn", test.server.port);
@@ -5875,8 +3988,7 @@ struct TabMoveCheck {
     tab: TabId,
     home: tao::window::WindowId,
     view: crate::webview::events::ViewId,
-    /// The last answer of the page, with the view that gave it.
-    loaded_at: Arc<std::sync::Mutex<Option<(crate::webview::events::ViewId, String)>>>,
+    loaded_at: Arc<std::sync::Mutex<Option<String>>>,
     first_answer: String,
     since: Instant,
 }
@@ -5887,11 +3999,6 @@ struct TabMoveCheck {
 /// for it and, emptied, closed again.
 fn step_tab_move(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     use super::state::{AppAction, TabDestination};
-    // Does the engine give the tab's view to the other window, or load
-    // its page again there?
-    let moves_views = crate::webview::engine::Engine::current()
-        .capabilities()
-        .move_views;
     let url = test.server.url("/move-page");
     let requests = |test: &SelfTest| {
         test.server
@@ -5931,26 +4038,10 @@ fn step_tab_move(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         return Poll::Pending;
     }
     let hits = requests(test);
-    // What a time-out reports: where the step was waiting.
-    if let Some(check) = test.tab_move.as_ref() {
-        let tab = app.windows.iter().find_map(|(id, win)| {
-            win.strip.get(check.tab).map(|tab| {
-                (
-                    *id == check.home,
-                    tab.loading,
-                    win.view(check.tab).map(|view| view.id),
-                )
-            })
-        });
-        test.progress = Some(format!(
-            "phase {}; the tab (in its first window, loading, view): {tab:?}; {} window(s); {hits} request(s) for the page",
-            check.phase,
-            app.windows.len(),
-        ));
-    }
     let Some(check) = test.tab_move.as_mut() else {
         return Poll::Fail("the step was not started".into());
     };
+    let answer = check.loaded_at.lock().ok().and_then(|mut slot| slot.take());
     // Where the tab is, and its view.
     let place = app.windows.iter().find_map(|(id, win)| {
         win.strip.get(check.tab).map(|tab| {
@@ -5962,24 +4053,13 @@ fn step_tab_move(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             )
         })
     });
-    // An answer is the tab's view's of now: one a view the tab has left
-    // gave late (asked before the move) says nothing of the page now.
-    let current_view = place.and_then(|(_, _, view, _)| view);
-    let answer = check
-        .loaded_at
-        .lock()
-        .ok()
-        .and_then(|mut slot| slot.take())
-        .filter(|(view, _)| Some(*view) == current_view)
-        .map(|(_, answer)| answer);
     let ask = |app: &App, check: &TabMoveCheck| {
         let view = app.windows.values().find_map(|win| win.view(check.tab));
         if let Some(view) = view {
             let slot = check.loaded_at.clone();
-            let id = view.id;
             view.eval_with_result("String(window.__loadedAt)", move |answer| {
                 if let Ok(mut slot) = slot.lock() {
-                    *slot = Some((id, answer));
+                    *slot = Some(answer);
                 }
             });
         }
@@ -6018,50 +4098,20 @@ fn step_tab_move(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             if window == check.home {
                 return Poll::Pending;
             }
-            if count != 1 || app.windows.len() < 2 {
+            if view != Some(check.view) || count != 1 || app.windows.len() < 2 {
                 return Poll::Fail(format!(
-                    "moved to a new window, the window has {count} tab(s), the browser {} window(s)",
+                    "moved to a new window, the tab has view {view:?} (was {}), the window {count} tab(s), the browser {} window(s)",
+                    check.view,
                     app.windows.len()
                 ));
             }
-            if moves_views && view != Some(check.view) {
-                return Poll::Fail(format!(
-                    "moved to a new window, the tab has view {view:?} (was {})",
-                    check.view
-                ));
-            }
-            if !moves_views && (view.is_none() || view == Some(check.view)) {
-                // A view of the new window's own, once there is one.
-                if view == Some(check.view) {
-                    return Poll::Fail("the moved tab kept a view of its first window".into());
-                }
-                return Poll::Pending;
-            }
             match answer {
                 Some(answer) => {
-                    if moves_views && (answer != check.first_answer || hits != 1) {
+                    if answer != check.first_answer || hits != 1 {
                         return Poll::Fail(format!(
                             "the page was loaded again: it says {answer} (was {}), {hits} request(s) for it",
                             check.first_answer
                         ));
-                    }
-                    if !moves_views {
-                        // Loaded again, in the new window's view: once its
-                        // page has said when it loaded.
-                        if answer.trim_matches('"').parse::<f64>().is_err() {
-                            ask(app, check);
-                            return Poll::Pending;
-                        }
-                        if answer == check.first_answer || hits != 2 {
-                            return Poll::Fail(format!(
-                                "in the new window the page says {answer} (was {}), {hits} request(s) for it",
-                                check.first_answer
-                            ));
-                        }
-                        check.first_answer = answer;
-                        if let Some(view) = view {
-                            check.view = view;
-                        }
                     }
                     app.core.queue(AppAction::MoveTab {
                         from: window,
@@ -6085,37 +4135,14 @@ fn step_tab_move(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             if window != check.home || app.windows.len() != 1 {
                 return Poll::Pending;
             }
-            if moves_views && view != Some(check.view) {
+            if view != Some(check.view) {
                 return Poll::Fail(format!(
                     "back home, the tab has view {view:?}, not {}",
                     check.view
                 ));
             }
-            if !moves_views && (view.is_none() || view == Some(check.view)) {
-                if view == Some(check.view) {
-                    return Poll::Fail("back home, the tab kept the new window's view".into());
-                }
-                return Poll::Pending;
-            }
-            // Loaded once, or - by an engine that cannot move a view - once
-            // in each window.
-            let loads = if moves_views { 1 } else { 3 };
             match answer {
-                Some(answer) if moves_views && answer == check.first_answer && hits == loads => {
-                    check.phase = 3;
-                    check.since = Instant::now();
-                    Poll::Pending
-                }
-                Some(answer)
-                    if !moves_views && answer.trim_matches('"').parse::<f64>().is_err() =>
-                {
-                    ask(app, check);
-                    Poll::Pending
-                }
-                Some(answer) if !moves_views && answer != check.first_answer && hits == loads => {
-                    if let Some(view) = view {
-                        check.view = view;
-                    }
+                Some(answer) if answer == check.first_answer && hits == 1 => {
                     check.phase = 3;
                     check.since = Instant::now();
                     Poll::Pending
@@ -6149,11 +4176,6 @@ fn step_tab_move(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             let core = &mut app.core;
             if let Some(win) = app.windows.get_mut(&check.home) {
                 win.close_tab(core, check.tab);
-            }
-            if !moves_views {
-                return Poll::Pass(
-                    "moved to a new window and back onto the first window's tabs; this engine cannot give a view to another window, so the page was loaded again in each and answered there; the window made for it closed when it was emptied, and no other tab of the first window was left shown under it".into(),
-                );
             }
             Poll::Pass(format!(
                 "moved to a new window and back onto the first window's tabs with its view {} - the page loaded once and answered in both windows; the window made for it closed when it was emptied, and no other tab of the first window was left shown under it",
@@ -6367,20 +4389,6 @@ fn step_extension_windows(test: &mut SelfTest, app: &mut App, first: bool) -> Po
     }
     if !app.core.extensions_allowed {
         return Poll::Skip("the engine of this run runs no extensions".into());
-    }
-    // What this step checks is WebView2's: the windows Velocity gives an
-    // extension the engine runs itself, through its bridge page. Where the
-    // browser runs extensions itself (Servo), chrome.windows is the
-    // runtime's, and opening windows is not done yet there
-    // (docs/SERVO-EXTENSIONS.md).
-    if !crate::webview::engine::Engine::current()
-        .capabilities()
-        .chrome_extensions
-    {
-        return Poll::Skip(
-            "this step drives WebView2's bridge for windows; on Servo the browser's own runtime opens them, checked by extension_runs_on_the_browsers_runtime (docs/SERVO-EXTENSIONS.md)"
-                .into(),
-        );
     }
     let Some(tab) = test.first_tab else {
         return Poll::Fail("no tab".into());
@@ -6849,66 +4857,37 @@ fn extension_window_on_screen(
 }
 
 /// What the engine has of the extension window's settings, against what the
-/// browser gives it: white behind a page that paints no background and no
-/// drag regions of the window declared by its page. Its forms (filled and
-/// saved as the user chose) are kept in `forms` for
-/// `step_extension_window_forms`.
+/// browser gives it: white behind a page that paints no background, no drag
+/// regions of the window declared by its page, and forms as the user chose.
 #[cfg(windows)]
-fn extension_window_settings(
-    win: &BrowserWindow,
-    forms: &mut Option<(bool, bool)>,
-) -> Result<String, String> {
+fn extension_window_settings(win: &BrowserWindow, core: &super::Core) -> Result<String, String> {
     let Some(seen) = win
         .extension_popup_view()
         .and_then(|view| view.engine_settings())
     else {
         return Err("the engine did not say how the extension's window is set up".into());
     };
-    *forms = Some((seen.general_autofill, seen.password_autosave));
-    let wanted = (crate::webview::host::EXTENSION_BACKGROUND, false);
-    if (seen.background, seen.drag_regions) != wanted {
+    let wanted = crate::webview::win::PopupSettings {
+        background: crate::webview::host::EXTENSION_BACKGROUND,
+        drag_regions: false,
+        general_autofill: core.settings.general_autofill,
+        password_autosave: core.settings.password_autosave,
+    };
+    if seen != wanted {
         return Err(format!(
-            "the engine has the extension's window set up as {seen:?}, expected background {:?} and no drag regions",
-            wanted.0
+            "the engine has the extension's window set up as {seen:?}, expected {wanted:?}"
         ));
     }
-    Ok("the engine has white behind its page and no drag regions of the window for it".into())
+    Ok(format!(
+        "the engine has white behind its page, no drag regions of the window for it, and form filling {} and password saving {} as chosen",
+        if seen.general_autofill { "on" } else { "off" },
+        if seen.password_autosave { "on" } else { "off" }
+    ))
 }
 
 #[cfg(not(windows))]
-fn extension_window_settings(
-    _win: &BrowserWindow,
-    _forms: &mut Option<(bool, bool)>,
-) -> Result<String, String> {
+fn extension_window_settings(_win: &BrowserWindow, _core: &super::Core) -> Result<String, String> {
     Err("extension windows are WebView2's".into())
-}
-
-/// The extension's window opened by `step_extension` fills forms and saves
-/// passwords as the user chose.
-fn step_extension_window_forms(test: &mut SelfTest, app: &mut App, _first: bool) -> Poll {
-    if false {
-        return Poll::Skip(
-            "not done on Servo: Servo fills no forms and saves no passwords of its own, and the browser's own form filling is offered in a tab's bar, which an extension's window has not (docs/SERVO-PARITY.md)".into(),
-        );
-    }
-    let Some((general_autofill, password_autosave)) = test.extension_window_forms else {
-        return Poll::Skip(
-            "the extension's window was not opened in this run (extension_installed_and_kept_to_websites)".into(),
-        );
-    };
-    let settings = &app.core.settings;
-    let wanted = (settings.general_autofill, settings.password_autosave);
-    if (general_autofill, password_autosave) != wanted {
-        return Poll::Fail(format!(
-            "the engine has form filling {general_autofill} and password saving {password_autosave} in the extension's window, expected {} and {}",
-            wanted.0, wanted.1
-        ));
-    }
-    Poll::Pass(format!(
-        "the engine has form filling {} and password saving {} in the extension's window, as chosen",
-        if general_autofill { "on" } else { "off" },
-        if password_autosave { "on" } else { "off" }
-    ))
 }
 
 /// What a document answered to `EXTENSION_PROBE`.
@@ -7615,7 +5594,7 @@ fn step_extension(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                 Ok(seen) => seen,
                 Err(why) => return Poll::Fail(why),
             };
-            let set_up = match extension_window_settings(win, &mut test.extension_window_forms) {
+            let set_up = match extension_window_settings(win, &app.core) {
                 Ok(seen) => seen,
                 Err(why) => return Poll::Fail(why),
             };
@@ -7848,9 +5827,7 @@ fn step_extension(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             if listed != 0 {
                 return Poll::Fail(format!("{listed} extension(s) left after removing the one installed"));
             }
-            Poll::Pass(if crate::extensions::runtime::shared::installed() {
-                "the extensions page sent a package to the host in pieces, was told what it asks for, and installed it; the browser runs extensions itself here, and what they do is checked by extension_runs_on_the_browsers_runtime; the extension was removed again".into()
-            } else if cfg!(windows) {
+            Poll::Pass(if cfg!(windows) {
                 "the extensions page sent a package to the host in pieces, was told what it asks for, and installed it; the engine was started without extensions (none was installed before, and --allow-extensions was not given), so the page said a restart is needed; the extension was removed again".into()
             } else {
                 "the extensions page sent a package to the host in pieces, was told what it asks for, and installed it; extensions are run by WebView2 only, so the page said it does not run here; the extension was removed again".into()
@@ -7900,8 +5877,8 @@ fn step_zoom(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
 /// The find bar finds with the engine's own find: the number of matches
 /// and which one is selected come back, and "next" moves on.
 fn step_find(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
-    if development_shell() {
-        return Poll::Skip("the development shell's find counts nothing".into());
+    if !cfg!(windows) {
+        return Poll::Skip("the engine's find is WebView2's".into());
     }
     let url = test.server.url("/find-page");
     let Some(id) = test.first_tab else {
@@ -7956,860 +5933,6 @@ fn step_find(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         }
         _ => Poll::Pending,
     }
-}
-
-/// A one-page PDF (200 x 300 points) with a black square on it, and two
-/// lines of text with a needle in each.
-fn square_pdf() -> Vec<u8> {
-    let content = "0 0 0 rg 50 50 100 100 re f \
-                   BT /F1 12 Tf 20 250 Td (A needle here) Tj 0 -20 Td (and a needle there) Tj ET";
-    let objects = [
-        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
-        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
-        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] /Contents 4 0 R \
-         /Resources << /Font << /F1 5 0 R >> >> >>"
-            .to_string(),
-        format!(
-            "<< /Length {} >>\nstream\n{content}\nendstream",
-            content.len()
-        ),
-        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
-    ];
-    let mut pdf = b"%PDF-1.4\n".to_vec();
-    let mut offsets = Vec::new();
-    for (index, object) in objects.iter().enumerate() {
-        offsets.push(pdf.len());
-        pdf.extend_from_slice(format!("{} 0 obj\n{object}\nendobj\n", index + 1).as_bytes());
-    }
-    let xref = pdf.len();
-    pdf.extend_from_slice(
-        format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
-    );
-    for offset in offsets {
-        pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
-    }
-    pdf.extend_from_slice(
-        format!(
-            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
-            objects.len() + 1
-        )
-        .as_bytes(),
-    );
-    pdf
-}
-
-/// What the PDF viewer shows of its first page: the picture's size, once
-/// drawn and loaded.
-const PDF_PROBE: &str = "(() => { const img = document.images[0]; \
-    return img && img.complete ? img.naturalWidth + 'x' + img.naturalHeight : ''; })()";
-
-/// A PDF the tab goes to is shown in it, not saved. WebView2 has a viewer
-/// of its own; on Servo the browser's (drawn in Rust) shows it.
-fn step_pdf(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
-    if true {
-        return Poll::Skip("this engine shows PDFs with a viewer of its own".into());
-    }
-    let url = test.server.url("/shown-in-its-tab.pdf");
-    let Some(id) = test.first_tab else {
-        return Poll::Fail("no tab".into());
-    };
-    let core = &mut app.core;
-    let Some(win) =
-        main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
-    else {
-        return Poll::Fail("no window".into());
-    };
-    if first {
-        test.pdf_asked = None;
-        if let Ok(mut slot) = test.pdf_answer.lock() {
-            *slot = None;
-        }
-        win.activate_tab(core, id);
-        win.navigate_display(core, id, &url, true, false);
-        return Poll::Pending;
-    }
-    let shown = win.strip.get(id).is_some_and(|tab| {
-        tab.url.starts_with("https://velocity-pdf.localhost/")
-            && tab.title == "shown-in-its-tab.pdf"
-            && !tab.loading
-    });
-    if !shown {
-        return Poll::Pending;
-    }
-    let answer = test.pdf_answer.lock().ok().and_then(|mut slot| slot.take());
-    match answer.as_deref().map(|answer| answer.trim_matches('"')) {
-        // Drawn at 2 pixels a point.
-        Some("400x600") => {
-            let saved = core
-                .db
-                .call(|conn| crate::downloads::list(conn, "shown-in-its-tab", 5, 0, false))
-                .unwrap_or_default();
-            return if saved.is_empty() {
-                Poll::Pass(
-                    "the PDF opened in its tab, its page drawn (400 x 600 pixels), not saved"
-                        .into(),
-                )
-            } else {
-                Poll::Fail("the PDF was shown, and saved as a download too".into())
-            };
-        }
-        Some(other) if !other.is_empty() => {
-            return Poll::Fail(format!("the page's picture is {other}, not 400x600"))
-        }
-        _ => {}
-    }
-    if test
-        .pdf_asked
-        .is_none_or(|asked| asked.elapsed() > Duration::from_millis(300))
-    {
-        if let Some(view) = win.view(id) {
-            let slot = test.pdf_answer.clone();
-            view.eval_with_result(PDF_PROBE, move |answer| {
-                if let Ok(mut slot) = slot.lock() {
-                    *slot = Some(answer);
-                }
-            });
-            test.pdf_asked = Some(Instant::now());
-        }
-    }
-    Poll::Pending
-}
-
-/// The text of a PDF in its tab is the browser's find's to count and show,
-/// and selected where it is: the viewer lays it over the page's picture.
-/// Runs on the PDF `pdf_is_shown_in_its_tab` left in the tab.
-fn step_pdf_text(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
-    if true {
-        return Poll::Skip("this engine shows PDFs with a viewer of its own".into());
-    }
-    let Some(id) = test.first_tab else {
-        return Poll::Fail("no tab".into());
-    };
-    let Some(win) =
-        main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
-    else {
-        return Poll::Fail("no window".into());
-    };
-    let shown = win.strip.get(id).is_some_and(|tab| {
-        tab.url.starts_with("https://velocity-pdf.localhost/")
-            && tab.title == "shown-in-its-tab.pdf"
-    });
-    if !shown {
-        return Poll::Fail("the PDF is not in the tab (pdf_is_shown_in_its_tab)".into());
-    }
-    if first {
-        test.find_phase = 0;
-        test.pdf_asked = None;
-        if let Ok(mut slot) = test.pdf_answer.lock() {
-            *slot = None;
-        }
-    }
-    test.progress = Some(format!(
-        "phase {}: counted {}, {} of {}",
-        test.find_phase, win.find.counted, win.find.active, win.find.matches
-    ));
-    match test.find_phase {
-        0 => {
-            win.open_find();
-            win.find_in_page("needle", false);
-            test.find_phase = 1;
-            Poll::Pending
-        }
-        1 if win.find.counted && win.find.matches == 2 && win.find.active > 0 => {
-            test.find_phase = 2;
-            Poll::Pending
-        }
-        1 if win.find.counted && win.find.matches != 2 => {
-            win.close_find();
-            Poll::Fail(format!("{} matches of \"needle\", not 2", win.find.matches))
-        }
-        2 => {
-            let answer = test.pdf_answer.lock().ok().and_then(|mut slot| slot.take());
-            if let Some(answer) = answer {
-                win.close_find();
-                let selected = answer.trim_matches('"');
-                return if selected.eq_ignore_ascii_case("needle") {
-                    Poll::Pass("2 matches in the PDF's text, the active one selected".into())
-                } else {
-                    Poll::Fail(format!("the selection is {selected:?}, not the match"))
-                };
-            }
-            if test.pdf_asked.is_none() {
-                if let Some(view) = win.view(id) {
-                    let slot = test.pdf_answer.clone();
-                    view.eval_with_result("String(window.getSelection())", move |answer| {
-                        if let Ok(mut slot) = slot.lock() {
-                            *slot = Some(answer);
-                        }
-                    });
-                    test.pdf_asked = Some(Instant::now());
-                }
-            }
-            Poll::Pending
-        }
-        _ => Poll::Pending,
-    }
-}
-
-/// The PDF viewer's save button hands the document to the browser's
-/// downloads: the same bytes are saved, and the viewer stays in the tab.
-/// Runs on the PDF `pdf_is_shown_in_its_tab` left in the tab.
-fn step_pdf_save(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
-    if true {
-        return Poll::Skip("this engine shows PDFs with a viewer of its own".into());
-    }
-    let Some(id) = test.first_tab else {
-        return Poll::Fail("no tab".into());
-    };
-    let core = &mut app.core;
-    let Some(win) =
-        main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
-    else {
-        return Poll::Fail("no window".into());
-    };
-    let on_viewer = |win: &BrowserWindow| {
-        win.strip.get(id).is_some_and(|tab| {
-            tab.url.starts_with("https://velocity-pdf.localhost/")
-                && tab.title == "shown-in-its-tab.pdf"
-        })
-    };
-    if !on_viewer(win) {
-        return Poll::Fail("the PDF's viewer is not in the tab".into());
-    }
-    let dir = test.download_dir.clone();
-    if first {
-        if let Err(err) = crate::browser::handlers::set_setting(
-            win,
-            core,
-            "download_dir",
-            json!(dir.to_string_lossy()),
-        ) {
-            return Poll::Fail(err.to_string());
-        }
-        for (_, view) in win.views() {
-            view.set_download_dir(dir.clone());
-        }
-        let Some(view) = win.view(id) else {
-            return Poll::Fail("no view".into());
-        };
-        view.eval("document.getElementById('save').click()");
-        return Poll::Pending;
-    }
-    let rows = core
-        .db
-        .call(|conn| crate::downloads::list(conn, "shown-in-its-tab", 5, 0, false))
-        .unwrap_or_default();
-    let Some(row) = rows.first() else {
-        return Poll::Pending;
-    };
-    match row.state {
-        crate::downloads::DownloadState::Completed
-            if !PathBuf::from(&row.path).starts_with(&dir) =>
-        {
-            Poll::Fail(format!("saved outside the download folder: {}", row.path))
-        }
-        crate::downloads::DownloadState::Completed => match std::fs::read(&row.path) {
-            Ok(bytes) if bytes == square_pdf() => Poll::Pass(format!(
-                "saved as {} ({} bytes, the document's own), the viewer still shown",
-                PathBuf::from(&row.path)
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
-                bytes.len()
-            )),
-            Ok(bytes) => Poll::Fail(format!("saved {} bytes, not the document's", bytes.len())),
-            Err(err) => Poll::Fail(format!("cannot read the saved file: {err}")),
-        },
-        crate::downloads::DownloadState::InProgress | crate::downloads::DownloadState::Paused => {
-            Poll::Pending
-        }
-        other => Poll::Fail(format!("the save ended as {other:?}: {:?}", row.error)),
-    }
-}
-
-/// A site's notification goes to Windows, as WebView2's do: the toast is
-/// handed over and turns up in the notification centre, and is taken out
-/// of it again.
-fn step_site_toast(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
-    #[cfg(not(windows))]
-    {
-        let _ = (test, app, first);
-        Poll::Skip("toasts are Windows'".into())
-    }
-    #[cfg(windows)]
-    {
-        use super::site_toast;
-        if true {
-            return Poll::Skip("this engine shows sites' notifications itself".into());
-        }
-        if first {
-            let Some(win) =
-                main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get(&id))
-            else {
-                return Poll::Fail("no window".into());
-            };
-            test.toast_tag = win.show_site_notification(
-                &app.core,
-                test.first_tab,
-                "selftest.example",
-                "Velocity self-test",
-                "A site's notification, shown by Windows",
-            );
-            if test.toast_tag.is_none() {
-                return Poll::Fail("Windows refused the toast (see the log)".into());
-            }
-            return Poll::Pending;
-        }
-        let Some(tag) = test.toast_tag.clone() else {
-            return Poll::Fail("no toast".into());
-        };
-        match site_toast::delivered(&tag) {
-            Ok(true) => match site_toast::remove(&tag) {
-                Ok(()) => Poll::Pass("shown in the notification centre and taken out".into()),
-                Err(err) => Poll::Fail(err),
-            },
-            Ok(false) => Poll::Pending,
-            Err(err) => Poll::Fail(err),
-        }
-    }
-}
-
-/// The engine's media: a page decodes a tone and renders it with Web Audio,
-/// and an `<audio>` element opens it. On Servo this is GStreamer's work.
-fn step_media(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
-    if development_shell() {
-        return Poll::Skip("the development shell plays what the machine's own plugins can".into());
-    }
-    let url = test.server.url("/media-page");
-    let Some(id) = test.first_tab else {
-        return Poll::Fail("no tab".into());
-    };
-    let core = &mut app.core;
-    let Some(win) =
-        main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
-    else {
-        return Poll::Fail("no window".into());
-    };
-    if first {
-        win.activate_tab(core, id);
-        win.navigate_display(core, id, &url, true, false);
-        return Poll::Pending;
-    }
-    let Some(said) = win
-        .strip
-        .get(id)
-        .filter(|tab| tab.url == url)
-        .and_then(|tab| tab.title.strip_prefix(MEDIA_PAGE_TITLE))
-        .map(str::to_string)
-    else {
-        return Poll::Pending;
-    };
-    media_verdict(&said)
-}
-
-/// A page's own full screen (a video's button): a click on the page asks
-/// for it, the window goes full screen with it, and when the browser leaves
-/// it (Escape), the page is told and leaves it too.
-fn step_page_fullscreen(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
-    if true {
-        return Poll::Skip("checked on Servo, whose full screen the browser wires itself".into());
-    }
-    let url = test.server.url("/fullscreen-page");
-    let Some(id) = test.first_tab else {
-        return Poll::Fail("no tab".into());
-    };
-    let core = &mut app.core;
-    let Some(win) =
-        main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
-    else {
-        return Poll::Fail("no window".into());
-    };
-    if first {
-        test.find_phase = 0;
-        test.upload_clicks = 0;
-        test.upload_clicked = None;
-        win.activate_tab(core, id);
-        win.navigate_display(core, id, &url, true, false);
-        return Poll::Pending;
-    }
-    let Some(title) = win
-        .strip
-        .get(id)
-        .filter(|tab| !tab.loading && tab.url == url)
-        .map(|tab| tab.title.clone())
-    else {
-        return Poll::Pending;
-    };
-    let window_full = win.window.fullscreen().is_some();
-    test.progress = Some(format!(
-        "phase {}; clicks sent: {}; title: {title:?}; window full screen: {window_full}",
-        test.find_phase, test.upload_clicks
-    ));
-    match test.find_phase {
-        0 if title.starts_with("Velocity Fullscreen: refused") => Poll::Fail(title),
-        0 if win.page_fullscreen && window_full && title == "Velocity Fullscreen: in" => {
-            // Escape, as the browser handles it.
-            win.set_page_fullscreen(false);
-            test.find_phase = 1;
-            Poll::Pending
-        }
-        0 => {
-            if title.ends_with(PAINTED)
-                && test
-                    .upload_clicked
-                    .is_none_or(|at| at.elapsed() > CLICK_PATIENCE)
-            {
-                let page_height = (win.logical_size().1 - win.chrome_height()).max(100.0);
-                let clicked = win
-                    .view(id)
-                    .is_some_and(|view| view.synthetic_left_click(80.0, page_height * 0.2));
-                if !clicked {
-                    return Poll::Fail("the click could not be sent".into());
-                }
-                test.upload_clicks += 1;
-                test.upload_clicked = Some(Instant::now());
-            }
-            Poll::Pending
-        }
-        1 if title == "Velocity Fullscreen: out" && !window_full && !win.page_fullscreen => {
-            Poll::Pass(format!(
-                "a click took the page and the window full screen ({} click(s)); Escape took both out",
-                test.upload_clicks
-            ))
-        }
-        _ => Poll::Pending,
-    }
-}
-
-/// A tab whose page plays sound says so (its sound icon), from the
-/// engine: on Servo, the page's media session playing.
-fn step_playing(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
-    if development_shell() {
-        return Poll::Skip("the development shell plays what the machine's own plugins can".into());
-    }
-    let url = test.server.url("/playing-page");
-    let Some(id) = test.first_tab else {
-        return Poll::Fail("no tab".into());
-    };
-    let core = &mut app.core;
-    let Some(win) =
-        main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
-    else {
-        return Poll::Fail("no window".into());
-    };
-    if first {
-        if let Some(tab) = win.strip.get_mut(id) {
-            tab.audible = false;
-        }
-        win.activate_tab(core, id);
-        win.navigate_display(core, id, &url, true, false);
-        return Poll::Pending;
-    }
-    let Some(tab) = win.strip.get(id).filter(|tab| tab.url == url) else {
-        return Poll::Pending;
-    };
-    if tab.audible {
-        Poll::Pass("the tab said it plays".into())
-    } else {
-        Poll::Pending
-    }
-}
-
-/// What the media page's title says, judged: a second of tone decoded, a
-/// sound rendered from it, and the element's length a second too.
-fn media_verdict(said: &str) -> Poll {
-    let number = |label: &str| -> Option<f64> {
-        let rest = said.split(label).nth(1)?;
-        rest.trim_start()
-            .split(|c: char| !(c.is_ascii_digit() || c == '.'))
-            .next()?
-            .parse()
-            .ok()
-    };
-    match (number("decoded"), number("peak"), number("element")) {
-        (Some(decoded), Some(peak), Some(element))
-            if (0.9..=1.1).contains(&decoded) && peak > 0.2 && (0.9..=1.1).contains(&element) =>
-        {
-            Poll::Pass(format!("a second of tone: {said}"))
-        }
-        _ => Poll::Fail(said.to_string()),
-    }
-}
-
-/// The browser's own password keeping, through the engine: a sign-in form
-/// sent is offered to be saved, saved, and on the next visit the account is
-/// offered and put into the form.
-fn step_password(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
-    const USER: &str = "anna";
-    const PASSWORD: &str = "Velocity-s3cret";
-    let url = test.server.url("/login-page");
-    let Some(id) = test.first_tab else {
-        return Poll::Fail("no tab".into());
-    };
-    let core = &mut app.core;
-    let Some(win) =
-        main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
-    else {
-        return Poll::Fail("no window".into());
-    };
-    if first {
-        test.password_phase = 0;
-        if let Ok(mut slot) = test.password_answer.lock() {
-            *slot = None;
-        }
-        if !core.settings.password_offer_save || !core.settings.password_autofill {
-            return Poll::Fail("saving or filling passwords is off in the settings".into());
-        }
-        win.activate_tab(core, id);
-        win.navigate_display(core, id, &url, true, false);
-        return Poll::Pending;
-    }
-    let shown = |win: &crate::browser::window::BrowserWindow, title: &str| {
-        win.strip
-            .get(id)
-            .is_some_and(|tab| !tab.loading && tab.url == url && tab.title == title)
-    };
-    // The bar of the tab whose tag starts so, and its actions.
-    let bar = |win: &crate::browser::window::BrowserWindow, tag: &str| {
-        win.infobars
-            .iter()
-            .find(|bar| bar.tab == Some(id) && bar.tag.starts_with(tag))
-            .map(|bar| (bar.id, bar.tag.clone(), bar.actions.clone()))
-    };
-    let slot = test.password_answer.clone();
-    let answer = move |text: String| {
-        if let Ok(mut slot) = slot.lock() {
-            *slot = Some(text);
-        }
-    };
-    let answered = test.password_answer.lock().ok().and_then(|mut a| a.take());
-    test.progress = Some(format!("phase {}", test.password_phase));
-    match test.password_phase {
-        0 if shown(win, LOGIN_TITLE) => {
-            let Some(view) = win.active_view() else {
-                return Poll::Pending;
-            };
-            view.eval(&format!(
-                "document.getElementById('u').value = {USER:?};                  document.getElementById('p').value = {PASSWORD:?};                  document.getElementById('go').click();"
-            ));
-            test.password_phase = 1;
-            Poll::Pending
-        }
-        1 => {
-            // As the user's click on the bar's "save".
-            let Some((bar_id, tag, _)) = bar(win, "password-save:") else {
-                return Poll::Pending;
-            };
-            win.remove_infobar(bar_id);
-            win.password_bar_action(core, &tag, "save");
-            win.navigate_display(core, id, &url, true, false);
-            test.password_phase = 2;
-            Poll::Pending
-        }
-        2 if shown(win, LOGIN_TITLE) => {
-            let Some((bar_id, tag, actions)) = bar(win, "password-fill:") else {
-                return Poll::Pending;
-            };
-            let Some(fill) = actions.iter().find(|action| action.id.starts_with("fill:")) else {
-                return Poll::Fail(format!(
-                    "the account was offered without a way to fill it: {tag}"
-                ));
-            };
-            win.remove_infobar(bar_id);
-            win.password_bar_action(core, &tag, &fill.id);
-            test.password_phase = 3;
-            Poll::Pending
-        }
-        3 => {
-            if let Some(view) = win.active_view() {
-                view.eval_with_result(
-                    "document.getElementById('u').value + '|' + document.getElementById('p').value",
-                    answer,
-                );
-            }
-            test.password_phase = 4;
-            Poll::Pending
-        }
-        4 => {
-            let Some(text) = answered else {
-                return Poll::Pending;
-            };
-            let filled = serde_json::from_str::<String>(&text).unwrap_or(text);
-            if filled == format!("{USER}|{PASSWORD}") {
-                Poll::Pass(
-                    "a sent sign-in was offered to be saved and saved; on the next visit the \
-                     account was offered and filled in"
-                        .into(),
-                )
-            } else if filled == "|" {
-                // Not filled yet (the password is read from the store first).
-                test.password_phase = 3;
-                Poll::Pending
-            } else {
-                Poll::Fail(format!("the form holds {filled:?} after filling"))
-            }
-        }
-        _ => Poll::Pending,
-    }
-}
-
-/// The browser's own form filling (Servo, which has none): a contact form
-/// sent is offered to be kept, kept sealed, and on the next visit offered
-/// and filled in - but never its card field.
-fn step_autofill(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
-    if true {
-        return Poll::Skip("this engine fills forms itself".into());
-    }
-    const SENT: [(&str, &str); 4] = [
-        ("name", "Anna Petrova"),
-        ("email", "anna@example.com"),
-        ("phone", "+371 2000 0000"),
-        ("city", "Riga"),
-    ];
-    let url = test.server.url("/form-page");
-    let Some(id) = test.first_tab else {
-        return Poll::Fail("no tab".into());
-    };
-    let core = &mut app.core;
-    let Some(win) =
-        main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
-    else {
-        return Poll::Fail("no window".into());
-    };
-    if first {
-        test.password_phase = 0;
-        if let Ok(mut slot) = test.password_answer.lock() {
-            *slot = None;
-        }
-        if !core.settings.general_autofill {
-            return Poll::Fail("form filling is off in the settings".into());
-        }
-        win.activate_tab(core, id);
-        win.navigate_display(core, id, &url, true, false);
-        return Poll::Pending;
-    }
-    let shown = |win: &crate::browser::window::BrowserWindow| {
-        win.strip
-            .get(id)
-            .is_some_and(|tab| !tab.loading && tab.url == url && tab.title == FORM_TITLE)
-    };
-    let bar = |win: &crate::browser::window::BrowserWindow, tag: &str| {
-        win.infobars
-            .iter()
-            .find(|bar| bar.tab == Some(id) && bar.tag.starts_with(tag))
-            .map(|bar| (bar.id, bar.tag.clone(), bar.actions.clone()))
-    };
-    let slot = test.password_answer.clone();
-    let answer = move |text: String| {
-        if let Ok(mut slot) = slot.lock() {
-            *slot = Some(text);
-        }
-    };
-    let answered = test.password_answer.lock().ok().and_then(|mut a| a.take());
-    test.progress = Some(format!("phase {}", test.password_phase));
-    match test.password_phase {
-        0 if shown(win) => {
-            let Some(view) = win.active_view() else {
-                return Poll::Pending;
-            };
-            let mut script = String::new();
-            for (field, value) in SENT {
-                script.push_str(&format!(
-                    "document.getElementById({field:?}).value = {value:?};"
-                ));
-            }
-            script.push_str(
-                "document.getElementById('card').value = '4111111111111111';\
-                 document.getElementById('go').click();",
-            );
-            view.eval(&script);
-            test.password_phase = 1;
-            Poll::Pending
-        }
-        1 => {
-            let Some((bar_id, tag, _)) = bar(win, "autofill-save:") else {
-                return Poll::Pending;
-            };
-            win.remove_infobar(bar_id);
-            win.autofill_bar_action(core, &tag, "save");
-            let path = crate::autofill::Store::path(core.profile_paths.dir());
-            let sealed = std::fs::read(&path).unwrap_or_default();
-            if sealed.is_empty() {
-                return Poll::Fail(format!("nothing was written to {}", path.display()));
-            }
-            if String::from_utf8_lossy(&sealed).contains("anna@example.com") {
-                return Poll::Fail("the kept form data lies in its file unsealed".into());
-            }
-            let kept = core
-                .autofill
-                .as_ref()
-                .map(|store| store.entries.clone())
-                .unwrap_or_default();
-            if kept
-                .iter()
-                .any(|entry| entry.values.values().any(|value| value.contains("4111")))
-            {
-                return Poll::Fail("the card number was kept".into());
-            }
-            win.navigate_display(core, id, &url, true, false);
-            test.password_phase = 2;
-            Poll::Pending
-        }
-        2 if shown(win) => {
-            let Some((bar_id, tag, actions)) = bar(win, "autofill-fill:") else {
-                return Poll::Pending;
-            };
-            let Some(fill) = actions.iter().find(|action| action.id.starts_with("fill:")) else {
-                return Poll::Fail(format!(
-                    "the entry was offered without a way to fill it: {tag}"
-                ));
-            };
-            win.remove_infobar(bar_id);
-            win.autofill_bar_action(core, &tag, &fill.id);
-            test.password_phase = 3;
-            Poll::Pending
-        }
-        3 => {
-            if let Some(view) = win.active_view() {
-                view.eval_with_result(
-                    "['name','email','phone','city','card'].map((id) => document.getElementById(id).value).join('|')",
-                    answer,
-                );
-            }
-            test.password_phase = 4;
-            Poll::Pending
-        }
-        4 => {
-            let Some(text) = answered else {
-                return Poll::Pending;
-            };
-            let filled = serde_json::from_str::<String>(&text).unwrap_or(text);
-            let wanted = format!(
-                "{}|",
-                SENT.iter()
-                    .map(|(_, value)| *value)
-                    .collect::<Vec<_>>()
-                    .join("|")
-            );
-            if filled == wanted {
-                Poll::Pass(
-                    "a sent contact form was offered to be kept and kept sealed, without its card \
-                     number; on the next visit it was offered and filled in"
-                        .into(),
-                )
-            } else if filled == "||||" {
-                test.password_phase = 3;
-                Poll::Pending
-            } else {
-                Poll::Fail(format!(
-                    "the form holds {filled:?} after filling, not {wanted:?}"
-                ))
-            }
-        }
-        _ => Poll::Pending,
-    }
-}
-
-/// The browser's own printing (Servo, which cannot print): a page taller
-/// than the screen is taken screen by screen into a PDF, all of it, with
-/// what stays in place on the screen (a fixed bar) printed once.
-fn step_print(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
-    if true {
-        return Poll::Skip("this engine prints with its own dialog".into());
-    }
-    let url = test.server.url("/print-page");
-    let path = test.download_dir.join("velocity-selftest-print.pdf");
-    let Some(id) = test.first_tab else {
-        return Poll::Fail("no tab".into());
-    };
-    let core = &mut app.core;
-    let Some(win) =
-        main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
-    else {
-        return Poll::Fail("no window".into());
-    };
-    if first {
-        test.print_asked = false;
-        *test.printed.borrow_mut() = None;
-        let _ = std::fs::remove_file(&path);
-        win.activate_tab(core, id);
-        win.navigate_display(core, id, &url, true, false);
-        return Poll::Pending;
-    }
-    let loaded = win
-        .strip
-        .get(id)
-        .is_some_and(|tab| !tab.loading && tab.url == url && tab.title == PRINT_TITLE);
-    let Some(view) = win.active_view().filter(|_| loaded) else {
-        return Poll::Pending;
-    };
-    if !test.print_asked {
-        test.print_asked = true;
-        let slot = test.printed.clone();
-        view.print_to_pdf(
-            path,
-            Box::new(move |pages| *slot.borrow_mut() = Some(pages)),
-        );
-        return Poll::Pending;
-    }
-    let Some(pages) = test.printed.borrow_mut().take() else {
-        return Poll::Pending;
-    };
-    let pages = match pages {
-        Ok(pages) => pages,
-        Err(err) => return Poll::Fail(format!("no PDF: {err}")),
-    };
-    let file = match std::fs::read(&path) {
-        Ok(file) => file,
-        Err(err) => return Poll::Fail(format!("{}: {err}", path.display())),
-    };
-    let pictures = crate::print::pdf::pictures(&file);
-    if pictures.len() != pages || pages < 2 {
-        return Poll::Fail(format!(
-            "{pages} page(s) told, {} in the file; the page is taller than one",
-            pictures.len()
-        ));
-    }
-    // Rows of each page that hold a colour, mostly.
-    let rows_of = |rgb: &[u8], width: u32, test: fn(&[u8]) -> bool| {
-        rgb.chunks_exact(width as usize * 3)
-            .filter(|row| {
-                let hits = row
-                    .as_chunks::<3>()
-                    .0
-                    .iter()
-                    .filter(|pixel| test(&pixel[..]))
-                    .count();
-                hits * 2 > width as usize
-            })
-            .count()
-    };
-    let green = |p: &[u8]| p[1] > 150 && p[0] < 80 && p[2] < 80;
-    let red = |p: &[u8]| p[0] > 150 && p[1] < 80 && p[2] < 80;
-    let blue = |p: &[u8]| p[2] > 150 && p[0] < 80 && p[1] < 80;
-    let count = |test: fn(&[u8]) -> bool| -> Vec<usize> {
-        pictures
-            .iter()
-            .map(|(width, _, rgb)| rows_of(rgb, *width, test))
-            .collect()
-    };
-    let (greens, reds, blues) = (count(green), count(red), count(blue));
-    let last = pictures.len() - 1;
-    let seen = format!("rows of green {greens:?}, red {reds:?}, blue {blues:?} by page");
-    let on_first_only = |rows: &[usize]| rows[0] > 0 && rows[1..].iter().all(|&n| n == 0);
-    if !on_first_only(&greens) || !on_first_only(&reds) || blues[last] == 0 {
-        return Poll::Fail(format!(
-            "the fixed bar and the red block belong on the first page only, the blue block on the last: {seen}"
-        ));
-    }
-    // The blocks are 200 CSS pixels high, the bar 40: whole, not cut off
-    // or printed twice.
-    let (red_rows, blue_rows): (usize, usize) = (reds.iter().sum(), blues.iter().sum());
-    let ratio = blue_rows as f64 / red_rows.max(1) as f64;
-    if !(0.95..=1.05).contains(&ratio) || greens[0] * 4 > red_rows {
-        return Poll::Fail(format!("blocks of the same height came out unlike: {seen}"));
-    }
-    Poll::Pass(format!("{pages} pages of {} bytes; {seen}", file.len()))
 }
 
 /// The page's text is read for translating, a translation put back into
@@ -9072,7 +6195,7 @@ fn step_site_errors(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             if test.error_seen.get_or_insert_with(Instant::now).elapsed() < SETTLED {
                 return Poll::Pending;
             }
-            if !webview2() {
+            if !cfg!(windows) {
                 return Poll::Pass(
                     "a document sent with status 429 stayed on screen as the site sent it (an answer without a document is told apart on WebView2 only)".into(),
                 );
@@ -9115,10 +6238,10 @@ fn step_site_errors(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
 }
 
 fn step_download(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
-    if development_shell() {
+    if !cfg!(windows) {
         // wry's WebKitGTK backend does not turn attachment responses into
-        // downloads.
-        return Poll::Skip("downloads are not wired for the development shell".into());
+        // downloads; the download manager is exercised on WebView2 only.
+        return Poll::Skip("downloads are only wired for WebView2".into());
     }
     let url = test.server.url("/download");
     let dir = test.download_dir.clone();
@@ -9179,123 +6302,6 @@ fn step_download(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     }
 }
 
-/// A download is paused while it comes: what is written of it stops
-/// growing, and the browser shows it as paused; resumed, it ends whole.
-/// Servo's downloads are the browser's own (WebView2 pauses its own).
-fn step_download_pause(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
-    use crate::downloads::DownloadState;
-    use crate::webview::host::DownloadAction;
-    if true {
-        return Poll::Skip("this engine pauses its own downloads".into());
-    }
-    let url = test.server.url("/slow-download");
-    let dir = test.download_dir.clone();
-    let name = "velocity-selftest-slow.bin";
-    let part = dir.join(format!("{name}{}", crate::downloads::transfer::PART_SUFFIX));
-    let Some(id) = test.first_tab else {
-        return Poll::Fail("no tab".into());
-    };
-    let core = &mut app.core;
-    let Some(win) =
-        main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
-    else {
-        return Poll::Fail("no window".into());
-    };
-    if first {
-        test.held_phase = 0;
-        test.held_since = None;
-        win.navigate_input(core, id, &url, false);
-        return Poll::Pending;
-    }
-    let rows = core
-        .db
-        .call(|conn| crate::downloads::list(conn, "velocity-selftest-slow", 5, 0, false))
-        .unwrap_or_default();
-    let Some(row) = rows.first() else {
-        return Poll::Pending;
-    };
-    let size = std::fs::metadata(&part).map_or(0, |meta| meta.len());
-    let total = (SLOW_PARTS * SLOW_PART) as u64;
-    test.progress = Some(format!(
-        "phase {}: {:?}, {} bytes recorded, {size} written",
-        test.held_phase, row.state, row.received_bytes
-    ));
-    let control = |core: &mut super::Core, action| {
-        core.queue(super::state::AppAction::ControlDownload {
-            row: row.id,
-            action,
-        })
-    };
-    match test.held_phase {
-        // Under way: paused.
-        0 if row.state == DownloadState::InProgress && size > 0 => {
-            if size >= total {
-                return Poll::Fail("the download was whole before it could be paused".into());
-            }
-            control(core, DownloadAction::Pause);
-            test.held_phase = 1;
-            Poll::Pending
-        }
-        // Shown as paused; what was under way when it was paused is
-        // written within a moment.
-        1 if row.state == DownloadState::Paused => {
-            test.held_since = Some(Instant::now());
-            test.held_size = size;
-            test.held_phase = 2;
-            Poll::Pending
-        }
-        2 => {
-            let since = test.held_since.map_or(Duration::ZERO, |at| at.elapsed());
-            if since < Duration::from_millis(500) {
-                test.held_size = size;
-                return Poll::Pending;
-            }
-            if size != test.held_size {
-                return Poll::Fail(format!(
-                    "paused, the file still grew from {} to {size} bytes",
-                    test.held_size
-                ));
-            }
-            if since < Duration::from_millis(1500) {
-                return Poll::Pending;
-            }
-            if row.state != DownloadState::Paused || size >= total {
-                return Poll::Fail(format!("paused, it is {:?} with {size} bytes", row.state));
-            }
-            control(core, DownloadAction::Resume);
-            test.held_phase = 3;
-            Poll::Pending
-        }
-        3 => match row.state {
-            DownloadState::Completed => {
-                let bytes = match std::fs::read(&row.path) {
-                    Ok(bytes) => bytes,
-                    Err(err) => return Poll::Fail(format!("{}: {err}", row.path)),
-                };
-                let whole = bytes.len() as u64 == total
-                    && bytes
-                        .chunks(SLOW_PART)
-                        .enumerate()
-                        .all(|(n, part)| part.iter().all(|&byte| byte == n as u8));
-                if whole {
-                    Poll::Pass(format!(
-                        "paused with {} of {total} bytes written, nothing more was written for a second, and once resumed it ended whole",
-                        test.held_size
-                    ))
-                } else {
-                    Poll::Fail(format!(
-                        "resumed, it ended with {} bytes not as sent",
-                        bytes.len()
-                    ))
-                }
-            }
-            DownloadState::InProgress | DownloadState::Paused => Poll::Pending,
-            other => Poll::Fail(format!("resumed, it ended as {other:?}: {:?}", row.error)),
-        },
-        _ => Poll::Pending,
-    }
-}
-
 /// A file that can run programs is downloaded: it is saved under its own
 /// name - no empty file left at it, no "(1)" - or, when the engine holds it
 /// for the user's decision (its check of the file's type, SmartScreen), the
@@ -9303,8 +6309,8 @@ fn step_download_pause(test: &mut SelfTest, app: &mut App, first: bool) -> Poll 
 /// is made, and the download is shown as waiting for it rather than as
 /// still downloading. The held download is then cancelled.
 fn step_program_download(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
-    if development_shell() {
-        return Poll::Skip("downloads are not wired for the development shell".into());
+    if !cfg!(windows) {
+        return Poll::Skip("downloads are only wired for WebView2".into());
     }
     let url = test.server.url("/tool.exe");
     let dir = test.download_dir.clone();
@@ -9427,14 +6433,10 @@ fn step_program_download(test: &mut SelfTest, app: &mut App, first: bool) -> Pol
                 if since.elapsed() < Duration::from_secs(3) {
                     return Poll::Pending;
                 }
-                #[cfg(windows)]
-                let trace = crate::webview::win::download_dialog_trace();
-                #[cfg(not(windows))]
-                let trace: Vec<String> = Vec::new();
-                return Poll::Fail(format!(
-                    "the browser's list of downloads opened over the engine's window, which stayed open (the browser's popup now: {:?}; that window lately: {trace:?})",
-                    win.overlay_kind()
-                ));
+                return Poll::Fail(
+                    "the browser's list of downloads opened over the engine's window, which stayed open"
+                        .into(),
+                );
             }
             win.close_overlay(core, "the self-test has seen it");
             let files = leftovers();
@@ -9466,8 +6468,8 @@ fn step_program_download(test: &mut SelfTest, app: &mut App, first: bool) -> Pol
 /// (`privacy::surrogate`), so a page waiting on its callback goes on - and
 /// nothing reaches the tag manager's host (the answer is the browser's own).
 fn step_surrogate(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
-    if development_shell() {
-        return Poll::Skip("request blocking is not wired for the development shell".into());
+    if !cfg!(windows) {
+        return Poll::Skip("request blocking is wired for WebView2 only".into());
     }
     let core = &mut app.core;
     let Some(win) =
@@ -9508,8 +6510,8 @@ fn step_surrogate(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
 }
 
 fn step_blocking(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
-    if development_shell() {
-        return Poll::Skip("request blocking is not wired for the development shell".into());
+    if !cfg!(windows) {
+        return Poll::Skip("request blocking is wired for WebView2 only".into());
     }
     let port = test.server.port;
     let core = &mut app.core;
@@ -9841,11 +6843,12 @@ const NAME_RECORD_WAIT: Duration = Duration::from_secs(15);
 /// own host. The record has to show the page's own request: a record that
 /// does not cannot tell anything.
 fn step_names_through_proxy(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
-    #[cfg(windows)]
-    if webview2() {
-        return step_names_in_net_log(test, app, first);
+    #[cfg(not(windows))]
+    {
+        step_names_recorded(test, app, first)
     }
-    step_names_recorded(test, app, first)
+    #[cfg(windows)]
+    step_names_in_net_log(test, app, first)
 }
 
 /// The check of `step_names_through_proxy` where the engine keeps no record
@@ -9855,6 +6858,7 @@ fn step_names_through_proxy(test: &mut SelfTest, app: &mut App, first: bool) -> 
 /// names its file in `VELOCITY_SELFTEST_DNS_LOG`). An ordinary tab loads a
 /// page with a picture of a name of its own as well: that name must be in
 /// the file, or the recording sees nothing and the check proves nothing.
+#[cfg(not(windows))]
 fn step_names_recorded(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     let Some(log) = std::env::var_os("VELOCITY_SELFTEST_DNS_LOG").map(PathBuf::from) else {
         return Poll::Skip(
@@ -10176,8 +7180,7 @@ struct WebRtcCheck {
     /// and the packets that reached the stand-in.
     control: Option<(Vec<String>, usize)>,
     answer: Arc<std::sync::Mutex<Option<String>>>,
-    /// When the page was last asked for the call's result.
-    asked: Option<Instant>,
+    asked: bool,
 }
 
 impl WebRtcCheck {
@@ -10262,7 +7265,7 @@ fn step_webrtc_through_proxy(test: &mut SelfTest, app: &mut App, first: bool) ->
             control_tab: Some(control_tab),
             control: None,
             answer: Arc::new(std::sync::Mutex::new(None)),
-            asked: None,
+            asked: false,
         });
         return Poll::Pending;
     }
@@ -10273,32 +7276,17 @@ fn step_webrtc_through_proxy(test: &mut SelfTest, app: &mut App, first: bool) ->
         0 => check.control_tab.unwrap_or(fixture.tab),
         _ => fixture.tab,
     };
-    let seen = win
+    let done = win
         .strip
         .get(tab)
-        .map(|tab| (tab.loading, tab.title.clone()));
-    // What a timeout reports.
-    test.progress = Some(format!(
-        "phase {}; the tab of the call: {seen:?}; its result asked for {}",
-        check.phase,
-        match check.asked {
-            Some(at) => format!("{} ms ago", at.elapsed().as_millis()),
-            None => "not yet".into(),
-        }
-    ));
-    let done = seen.is_some_and(|(loading, title)| !loading && title == "Velocity WebRTC done");
+        .is_some_and(|tab| !tab.loading && tab.title == "Velocity WebRTC done");
     if !done {
         return Poll::Pending;
     }
     // The call has finished gathering: what did the page see?
     let answer = check.answer.lock().ok().and_then(|mut slot| slot.take());
     let Some(answer) = answer else {
-        // Asked again when no answer came: an evaluation the engine
-        // dropped (the document was still settling) is not waited for.
-        if check
-            .asked
-            .is_none_or(|at| at.elapsed() >= Duration::from_secs(3))
-        {
+        if !check.asked {
             let Some(view) = win.view(tab) else {
                 return Poll::Fail("the tab of the call has no view".into());
             };
@@ -10308,11 +7296,11 @@ fn step_webrtc_through_proxy(test: &mut SelfTest, app: &mut App, first: bool) ->
                     *slot = Some(answer);
                 }
             });
-            check.asked = Some(Instant::now());
+            check.asked = true;
         }
         return Poll::Pending;
     };
-    check.asked = None;
+    check.asked = false;
     // The engine answers with a JSON string holding the JSON of the result.
     let result = serde_json::from_str::<String>(&answer)
         .ok()
@@ -10320,11 +7308,6 @@ fn step_webrtc_through_proxy(test: &mut SelfTest, app: &mut App, first: bool) ->
     let Some(result) = result else {
         return Poll::Fail(format!("the call's result could not be read: {answer:?}"));
     };
-    if let Some(error) = result["error"].as_str() {
-        return Poll::Fail(format!(
-            "the page's call failed before it finished: {error}"
-        ));
-    }
     let listed = |value: &Value| -> Vec<String> {
         value
             .as_array()
@@ -10538,24 +7521,13 @@ fn step_clear_data(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
 
 /// How long the idle measurement lasts.
 const IDLE_WINDOW: Duration = Duration::from_secs(3);
-/// How long the window is left to settle before it is measured idling.
-const IDLE_SETTLE: Duration = Duration::from_secs(1);
 
 /// How many tabs `step_many_tabs` opens.
 const MANY_TABS: usize = 20;
 /// How long memory is left to settle after each change before it is read.
 const MANY_SETTLE: Duration = Duration::from_secs(3);
 
-/// Whether the engine runs pages in processes of its own (WebView2), or in
-/// the browser's process (Servo).
-fn engine_has_own_processes() -> bool {
-    crate::webview::engine::Engine::current()
-        .capabilities()
-        .own_processes
-}
-
-/// The engine's processes at one moment, summed; for an engine in the
-/// browser's process, that process.
+/// The engine's processes at one moment, summed.
 #[derive(Clone, Copy, Debug, Default)]
 struct EngineSnapshot {
     working_set: u64,
@@ -10566,17 +7538,6 @@ struct EngineSnapshot {
 
 impl EngineSnapshot {
     fn of(app: &App) -> EngineSnapshot {
-        // An engine in the browser's own process (Servo) costs what that
-        // process costs: it is read there, with no processes of its own.
-        if !engine_has_own_processes() {
-            let usage = crate::performance::current_process_usage();
-            return EngineSnapshot {
-                working_set: usage.as_ref().map_or(0, |usage| usage.working_set),
-                private_bytes: usage.as_ref().map_or(0, |usage| usage.private_bytes),
-                processes: 0,
-                renderers: 0,
-            };
-        }
         let processes = app.core.engine_processes();
         EngineSnapshot {
             working_set: processes.iter().map(|p| p.usage.working_set).sum(),
@@ -10765,21 +7726,10 @@ fn step_many_tabs(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             let (loaded_ws, loaded_private) = many.loaded.above(&many.base);
             let (asleep_ws, asleep_private) = many.asleep.above(&many.base);
             let (unloaded_ws, unloaded_private) = many.unloaded.above(&many.base);
-            let measured = if engine_has_own_processes() {
-                format!(
-                    "engine processes {} -> {}, of them renderers {} -> {}",
-                    many.base.processes,
-                    many.loaded.processes,
-                    many.base.renderers,
-                    many.loaded.renderers,
-                )
-            } else {
-                "the browser's process, where the engine runs".to_string()
-            };
             let detail = format!(
                 "{MANY_TABS} background tabs opened in {:.0} ms of the window's thread ({:.1} ms each); \
                  engine memory above the start (working set / private, MB): loaded {:.0} / {:.0} \
-                 ({:.1} / {:.1} per tab; {measured}), \
+                 ({:.1} / {:.1} per tab; engine processes {} -> {}, of them renderers {} -> {}), \
                  asleep ({} of {MANY_TABS} asked to sleep; the engine suspended {}, refused {}) \
                  {:.0} / {:.0}, unloaded {:.0} / {:.0} (renderer processes {}); an unloaded tab \
                  was back with its page in {:.0} ms",
@@ -10789,6 +7739,10 @@ fn step_many_tabs(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                 loaded_private,
                 loaded_ws / tabs,
                 loaded_private / tabs,
+                many.base.processes,
+                many.loaded.processes,
+                many.base.renderers,
+                many.loaded.renderers,
                 many.slept,
                 many.answers.0,
                 many.answers.1,
@@ -10832,22 +7786,14 @@ fn engine_cpu_ms(app: &App) -> u64 {
 fn step_idle(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     let own = || crate::performance::current_process_usage().map(|usage| usage.cpu_ms);
     if first {
-        test.idle_start = None;
-        return Poll::Pending;
-    }
-    // The window settles first: what the step before left moving (a notice
-    // going, the toolbar's height easing back) is not idling. An engine
-    // drawing in software (Servo) spends a good part of a second on that.
-    if test.step_started.elapsed() < IDLE_SETTLE {
-        return Poll::Pending;
-    }
-    let Some((started, own_before, engine_before)) = test.idle_start else {
         let Some(own) = own() else {
             return Poll::Skip("processor time of the process is not available".into());
         };
-        test.idle_threads = crate::performance::current_threads_cpu();
         test.idle_start = Some((Instant::now(), own, engine_cpu_ms(app)));
         return Poll::Pending;
+    }
+    let Some((started, own_before, engine_before)) = test.idle_start else {
+        return Poll::Fail("the measurement was not started".into());
     };
     let elapsed = started.elapsed();
     if elapsed < IDLE_WINDOW {
@@ -10856,30 +7802,11 @@ fn step_idle(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     let own_used = own().unwrap_or(own_before).saturating_sub(own_before);
     let engine_used = engine_cpu_ms(app).saturating_sub(engine_before);
     let wall_ms = elapsed.as_millis() as u64;
-    let engine = if engine_has_own_processes() {
-        format!(
-            "the web engine {engine_used} ms ({:.1} %)",
-            engine_used as f64 * 100.0 / wall_ms as f64
-        )
-    } else {
-        "the web engine's share included (it runs in that process)".to_string()
-    };
-    // Which of the process's threads used the time: with the engine in the
-    // process (Servo), which part of it.
-    let busiest = crate::performance::busiest_threads(
-        &test.idle_threads,
-        &crate::performance::current_threads_cpu(),
-        5,
-    );
-    let busiest = if busiest.is_empty() {
-        String::new()
-    } else {
-        format!("; busiest threads: {}", busiest.join(", "))
-    };
     let detail = format!(
-        "over {:.1} s of idling the browser process used {own_used} ms of processor time ({:.1} % of one core), {engine}{busiest}",
+        "over {:.1} s of idling the browser process used {own_used} ms of processor time ({:.1} % of one core), the web engine {engine_used} ms ({:.1} %)",
         elapsed.as_secs_f64(),
         own_used as f64 * 100.0 / wall_ms as f64,
+        engine_used as f64 * 100.0 / wall_ms as f64,
     );
     // A tenth of a core for an idle window is far more than the event loop
     // and the self-test's own polling can account for.
@@ -11123,7 +8050,7 @@ fn step_memory_short(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             app.core.memory_stand_in = Some(MEMORY_SHORT);
             // Where the engine cannot suspend a page, nothing sleeps first:
             // the pages go straight to being unloaded.
-            check.phase = if crate::webview::can_suspend() { 1 } else { 2 };
+            check.phase = if crate::webview::CAN_SUSPEND { 1 } else { 2 };
             Poll::Pending
         }
         // Passes until the three old pages are asleep: each is asked about
@@ -11223,7 +8150,7 @@ fn step_memory_short(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                 }
             }
             ended(app, &tabs);
-            let slept = if crate::webview::can_suspend() {
+            let slept = if crate::webview::CAN_SUSPEND {
                 "slept (the engine suspended 3 of 3)"
             } else {
                 "went without sleeping (this engine cannot suspend a page)"
@@ -11244,7 +8171,7 @@ fn step_memory_short(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                     "{detail} - expected the page left 20 minutes ago first ({expected:?})"
                 ));
             }
-            let kept_as = if crate::webview::can_suspend() {
+            let kept_as = if crate::webview::CAN_SUSPEND {
                 TabState::Sleeping
             } else {
                 TabState::Live
@@ -11533,9 +8460,7 @@ fn step_route_pause(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
 }
 
 fn step_private(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
-    // An address no ordinary tab of the self-test visits (the server reads
-    // the path only): only the private window could have recorded it.
-    let url = test.server.url("/page2?private-window");
+    let url = test.server.url("/page2");
     if first {
         app.core.queue(super::state::AppAction::NewWindow {
             private: true,
@@ -11637,10 +8562,8 @@ fn step_session(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
 /// toolbar, the tab on screen with its page loaded again, and a word to the
 /// user - instead of staying black until the browser is restarted.
 fn step_engine_exit(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
-    if !webview2() {
-        return Poll::Skip(
-            "the engine's processes are WebView2's (Servo runs in the browser's own)".into(),
-        );
+    if !cfg!(windows) {
+        return Poll::Skip("the engine's processes are WebView2's".into());
     }
     if first {
         let pid = app
@@ -11761,34 +8684,5 @@ fn step_minimize(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     #[cfg(not(windows))]
     {
         Poll::Pass("minimized and restored".into())
-    }
-}
-
-#[cfg(test)]
-mod media_tests {
-    use super::*;
-
-    #[test]
-    fn the_tone_is_a_second_of_wav() {
-        let wav = tone_wav();
-        assert_eq!(&wav[..4], b"RIFF");
-        assert_eq!(&wav[8..16], b"WAVEfmt ");
-        assert_eq!(wav.len(), 44 + 16000);
-    }
-
-    #[test]
-    fn the_media_page_passes_only_with_a_second_decoded_and_heard() {
-        assert!(matches!(
-            media_verdict("decoded 1.00 s, peak 0.50, element 1.00 s"),
-            Poll::Pass(_)
-        ));
-        assert!(matches!(
-            media_verdict("decoded 1.00 s, peak 0.00, element 1.00 s"),
-            Poll::Fail(_)
-        ));
-        assert!(matches!(
-            media_verdict("error NotSupportedError"),
-            Poll::Fail(_)
-        ));
     }
 }

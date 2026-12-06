@@ -12,7 +12,6 @@
 //! * [`router`] - which route a connection takes: rules, rotation, failover
 //!   and the kill switch.
 //! * [`gateway`] - the loopback proxy the browser engine is pointed at.
-//! * [`system`] - the system's proxy and PAC scripts, for the gateway.
 //! * [`tester`] - proxy checks.
 //! * [`service`] - the facade the rest of the browser uses.
 
@@ -33,7 +32,6 @@ pub mod service;
 pub mod store;
 pub mod subformat;
 pub mod subscriptions;
-pub mod system;
 pub mod tester;
 #[doc(hidden)]
 pub mod testkit;

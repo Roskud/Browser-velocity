@@ -642,12 +642,9 @@ function renderExtensions() {
       pinNodes.set(item.id, node);
     }
     const name = item.name || item.id;
-    // Where the browser runs extensions itself, the button says what the
-    // extension set for it in this tab: its title, a badge, on or off.
-    const label = item.title || name;
-    if (node.title !== label) {
-      node.title = label;
-      node.setAttribute("aria-label", label);
+    if (node.title !== name) {
+      node.title = name;
+      node.setAttribute("aria-label", name);
     }
     // Only a data: image is shown (favicon() checks); else the first letter.
     const face = extensionIcons[item.id] || "";
@@ -655,23 +652,8 @@ function renderExtensions() {
       node.face = face;
       node.faceName = name;
       mount(node, favicon(face, name));
-      node.badge = null;
     }
-    const badge = typeof item.badge === "string" ? item.badge.slice(0, 4) : "";
-    if (badge && !node.badge) {
-      node.badge = h("span.ext-badge");
-      node.append(node.badge);
-    } else if (!badge && node.badge) {
-      node.badge.remove();
-      node.badge = null;
-    }
-    if (node.badge) {
-      node.badge.textContent = badge;
-      // Colours as the browser wrote them (rgba(...)), or the theme's.
-      node.badge.style.background = typeof item.badge_background === "string" ? item.badge_background : "";
-      node.badge.style.color = typeof item.badge_color === "string" ? item.badge_color : "";
-    }
-    node.classList.toggle("dim", stopped || !!item.problem || item.enabled === false);
+    node.classList.toggle("dim", stopped || !!item.problem);
     const expected = previous ? previous.nextSibling : els.extPins.firstChild;
     if (node !== expected) els.extPins.insertBefore(node, expected);
     previous = node;

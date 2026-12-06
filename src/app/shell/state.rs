@@ -202,9 +202,6 @@ pub struct Core {
     /// run did not get to exit cleanly. Cleared before the first tab of this
     /// run is created.
     pub pending_exit_clear: Option<crate::webview::host::DataKinds>,
-    /// The form-filling entries of the profile (`autofill`), read from
-    /// their file when first needed.
-    pub autofill: Option<crate::autofill::Store>,
     /// Running downloads: row id -> bytes so far and in all, and whether a
     /// private window made it.
     pub downloads_live: HashMap<i64, LiveDownload>,
@@ -366,7 +363,7 @@ impl Core {
             db,
             global_db,
             settings,
-            flavor: crate::webview::host::backend().url_flavor(),
+            flavor: UrlFlavor::current(),
             vault: crate::security::platform_vault(),
             metrics,
             contexts: HashMap::new(),
@@ -389,7 +386,6 @@ impl Core {
             filter_work: false,
             spare_wanted: false,
             pending_exit_clear: None,
-            autofill: None,
             downloads_live: HashMap::new(),
             permissions: HashMap::new(),
             filter: Arc::new(crate::privacy::FilterShared::default()),
@@ -685,7 +681,6 @@ impl Core {
             private_window: true,
             new_window: true,
             web_page: false,
-            extensions: Vec::new(),
         }
     }
 
@@ -749,6 +744,10 @@ impl Core {
             browser_args.push(' ');
             browser_args.push_str(&crate::webview::net_log::switch(&file));
         }
+        let gateway_port = match network {
+            NetworkMode::Gateway { port } => Some(port),
+            _ => None,
+        };
         let data_dir = self.profile_paths.webview_dir(name);
         tracing::info!(
             context = name,
@@ -759,7 +758,7 @@ impl Core {
             name,
             data_dir,
             browser_args,
-            network,
+            gateway_port,
             self.extensions_allowed,
         );
         context.webrtc_guarded = crate::webview::args::webrtc_is_guarded(&config);
