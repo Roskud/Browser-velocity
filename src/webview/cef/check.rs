@@ -109,6 +109,7 @@ enum Step {
     Script,
     Download,
     Internal,
+    Finding,
     Closing,
     Done,
 }
@@ -362,7 +363,6 @@ pub fn run(report: &Path) -> i32 {
                     found.script_ms = Some(ms());
                     step = Step::Download;
                     if let Some(view) = &view {
-                        view.find("CEF", false, false);
                         let answer = devtools_result.clone();
                         view.devtools_call(
                             "Runtime.evaluate",
@@ -373,8 +373,13 @@ pub fn run(report: &Path) -> i32 {
                         view.eval("location.href = '/file';");
                     }
                 }
-                ViewEvent::FindResult { matches, last, .. } if last => {
-                    found.find_matches.get_or_insert(matches);
+                ViewEvent::FindResult { matches, last, .. } if last && step == Step::Finding => {
+                    found.find_matches = Some(matches);
+                    step = Step::Closing;
+                    if let Some(view) = &view {
+                        view.find_stop();
+                        view.close();
+                    }
                 }
                 ViewEvent::Loaded(status) => {
                     found.loaded_status.get_or_insert(status);
@@ -397,9 +402,9 @@ pub fn run(report: &Path) -> i32 {
                     if step == Step::Internal && title.contains("Velocity") && title != TITLE =>
                 {
                     found.internal_title = Some(title);
-                    step = Step::Closing;
+                    step = Step::Finding;
                     if let Some(view) = &view {
-                        view.close();
+                        view.find("Velocity", false, false);
                     }
                 }
                 ViewEvent::Closed => {

@@ -515,6 +515,22 @@ wrap_life_span_handler! {
             apply(&self.shared, pending);
         }
 
+        fn do_close(&self, browser: Option<&mut Browser>) -> ::std::os::raw::c_int {
+            // A page closes, not the browser's window: its own child window
+            // is taken down here, and CEF goes on to `on_before_close`
+            // (returning 0 would send WM_CLOSE to the browser's window).
+            if let Some(host) = browser.and_then(|browser| browser.host()) {
+                use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::DestroyWindow};
+                let handle = host.window_handle();
+                // SAFETY: CEF's child window of this browser, on the thread
+                // that made it (CEF's UI thread is the browser's main one).
+                unsafe {
+                    let _ = DestroyWindow(HWND(handle.0.cast()));
+                }
+            }
+            1
+        }
+
         fn on_before_close(&self, _browser: Option<&mut Browser>) {
             self.shared.browser.borrow_mut().take();
             self.shared.refuse_all();
