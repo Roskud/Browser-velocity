@@ -15,8 +15,17 @@ pub mod args;
 #[cfg(all(windows, feature = "cef-engine"))]
 pub mod cef;
 pub mod events;
-#[cfg(shell)]
+#[cfg(all(shell, not(feature = "cef-engine")))]
 pub mod host;
+/// With CEF: the views on CEF, behind the interface of `host.rs`, which is
+/// kept as `host_wv` for what does not depend on the engine.
+#[cfg(all(windows, feature = "cef-engine"))]
+#[path = "host_cef.rs"]
+pub mod host;
+#[cfg(all(windows, feature = "cef-engine"))]
+#[path = "host.rs"]
+#[allow(dead_code)]
+pub mod host_wv;
 pub mod net_log;
 #[cfg(windows)]
 pub mod win;
