@@ -4243,7 +4243,7 @@ const HOST_MANIFEST: &str = r#"{
   "manifest_version": 3,
   "name": "Velocity self-test runtime",
   "version": "1.0",
-  "permissions": ["storage", "tabs", "webRequest", "contextMenus", "notifications", "cookies", "history", "bookmarks", "webNavigation", "offscreen", "topSites", "sessions"],
+  "permissions": ["storage", "tabs", "webRequest", "contextMenus", "notifications", "cookies", "history", "bookmarks", "webNavigation", "offscreen", "topSites", "sessions", "downloads"],
   "host_permissions": ["<all_urls>"],
   "content_scripts": [{ "matches": ["<all_urls>"], "js": ["content.js"] }],
   "background": { "service_worker": "background.js" },
@@ -4290,7 +4290,18 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
   }
   if (message && message.data) {
     Promise.all([chrome.history.search({ text: "", maxResults: 3 }), chrome.bookmarks.getTree(), chrome.topSites.get(), chrome.sessions.getRecentlyClosed({ maxResults: 5 })])
-      .then(([pages, tree, top, closed]) => respond({ pages: Array.isArray(pages) ? pages.length : -1, top: Array.isArray(top) && Array.isArray(closed), root: tree[0].id, roots: tree[0].children.length }))
+      .then(([pages, tree, top, closed]) => {
+        const address = "https://velocity-selftest.example/ext-history";
+        return Promise.all([chrome.downloads.search({}), chrome.downloads.download({ url: "https://velocity-selftest.example/x" }).then(() => "started", (error) => String((error && error.message) || error))]).then(([listed, refused]) => chrome.history.addUrl({ url: address })
+          .then(() => chrome.history.search({ text: "velocity-selftest.example", maxResults: 5 }))
+          .then((found) => chrome.history.deleteUrl({ url: address }).then(() => chrome.history.search({ text: "velocity-selftest.example", maxResults: 5 })).then((gone) =>
+            chrome.bookmarks.create({ title: "Self-test", url: "https://velocity-selftest.example/mark" })
+              .then((mark) => chrome.bookmarks.update(mark.id, { title: "Self-test 2" })
+                .then((renamed) => chrome.bookmarks.search({ url: "https://velocity-selftest.example/mark" })
+                  .then((hits) => chrome.bookmarks.remove(mark.id).then(() => chrome.bookmarks.search({ url: "https://velocity-selftest.example/mark" })
+                    .then((after) => respond({ pages: Array.isArray(pages) ? pages.length : -1, top: Array.isArray(top) && Array.isArray(closed), root: tree[0].id, roots: tree[0].children.length,
+                      added: found.length, deleted: gone.length, downloads: Array.isArray(listed) ? listed.length : -1, download: String(refused), renamed: renamed.title, hits: hits.length, after: after.length })))))))));
+      })
       .catch((error) => respond({ error: String((error && error.message) || error) }));
     return true;
   }
@@ -4617,12 +4628,21 @@ fn step_extension_host(test: &mut SelfTest, app: &mut App, first: bool) -> Poll 
                         || data["root"] != "0"
                         || data["roots"].as_u64().unwrap_or(0) < 1
                         || data["pages"].as_i64().unwrap_or(-1) < 0
+                        || data["added"] != 1
+                        || data["deleted"] != 0
+                        || data["renamed"] != "Self-test 2"
+                        || data["hits"] != 1
+                        || data["after"] != 0
+                        || data["downloads"].as_i64().unwrap_or(-1) < 0
+                        || !data["download"]
+                            .as_str()
+                            .is_some_and(|said| said.contains("not supported"))
                     {
                         return Poll::Fail(format!("chrome.history/bookmarks answered {data}"));
                     }
                     check
                         .notes
-                        .push("history was searched and the bookmarks' tree read".into());
+                        .push("history was searched, added to and deleted from; the bookmarks' tree was read and a bookmark made, renamed and removed".into());
                     let cookies: Value = seen["cookies"]
                         .as_str()
                         .and_then(|text| serde_json::from_str(text).ok())
