@@ -737,6 +737,16 @@ impl WebView {
             ));
     }
 
+    /// Velocity: stops this [`WebView`]'s loading the way the user's Stop
+    /// does: a navigation of its top-level document still on its way is
+    /// aborted. The document that is shown is stopped by its own
+    /// `window.stop()`.
+    pub fn velocity_stop_loading(&self) {
+        self.servo()
+            .constellation_proxy()
+            .send(EmbedderToConstellationMessage::VelocityStopLoading(self.id()));
+    }
+
     /// Toggle the given [`WebRenderDebugOption`] from its current state.
     ///
     /// Note that this method toggles the debugging options globally i.e., it affects

@@ -67,6 +67,7 @@ mod from_embedder {
                 Self::ExitFullScreen(_) => target!("ExitFullScreen"),
                 Self::VelocitySetAudioMuted(..) => target!("VelocitySetAudioMuted"),
                 Self::VelocitySetAudioVolume(..) => target!("VelocitySetAudioVolume"),
+                Self::VelocityStopLoading(..) => target!("VelocityStopLoading"),
                 Self::MediaSessionAction(_) => target!("MediaSessionAction"),
                 Self::SetWebViewHidden(_, _) => target!("SetWebViewHidden"),
                 Self::SetScrollStates(..) => target!("SetScrollStates"),
