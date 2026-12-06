@@ -131,6 +131,7 @@ struct Found {
     dialogs: u32,
     preference: Option<(bool, String)>,
     find_matches: Option<i32>,
+    find_attempts: Vec<String>,
     devtools: Option<Result<String, String>>,
     private_title_ms: Option<u128>,
     private_error: Option<String>,
@@ -375,9 +376,17 @@ pub fn run(report: &Path) -> i32 {
                         view.eval("location.href = '/file';");
                     }
                 }
-                ViewEvent::FindResult { matches, last, .. }
-                    if last && step == Step::Finding && matches == 0 && find_tries < 3 =>
-                {
+                ViewEvent::FindResult {
+                    matches,
+                    active,
+                    last,
+                } if step == Step::Finding && (!last || (matches == 0 && find_tries < 3)) => {
+                    found
+                        .find_attempts
+                        .push(format!("try {find_tries}: {matches} {active} {last}"));
+                    if !last {
+                        continue;
+                    }
                     find_at = Some(Instant::now() + Duration::from_millis(500));
                 }
                 ViewEvent::FindResult { matches, last, .. } if last && step == Step::Finding => {
@@ -450,7 +459,15 @@ pub fn run(report: &Path) -> i32 {
             find_at = None;
             find_tries += 1;
             if let Some(view) = &view {
-                view.find("Velocity", false, false);
+                // Try 1 as is; 2 with the page focused; 3 as a "next".
+                if find_tries >= 2 {
+                    view.focus();
+                }
+                view.find("Velocity", false, find_tries >= 3);
+            }
+            // No answer at all is a result too: the next try comes anyway.
+            if find_tries < 3 {
+                find_at = Some(Instant::now() + Duration::from_secs(2));
             }
         }
         if std::mem::take(&mut preference_wanted) {
@@ -519,6 +536,7 @@ fn write_report(path: &Path, found: &Found, failure: Option<&str>, started: Inst
         "dialogs": found.dialogs,
         "preference_on_a_made_browser": found.preference,
         "find_matches": found.find_matches,
+        "find_attempts": found.find_attempts,
         "devtools": found.devtools.as_ref().map(|result| match result {
             Ok(text) => json!({"ok": text}),
             Err(text) => json!({"error": text}),
