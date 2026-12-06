@@ -213,10 +213,16 @@ fn set(
         Err(ContextError::Preference {
             name,
             error: format!(
-                "{} (can be set: {}, known: {})",
+                "{} (can be set: {}, known: {}, on CEF's UI thread: {}, readable: {}, global context takes it: {})",
                 error,
                 context.can_set_preference(Some(&key)) == 1,
-                context.has_preference(Some(&key)) == 1
+                context.has_preference(Some(&key)) == 1,
+                currently_on(ThreadId::UI) == 1,
+                context.preference(Some(&key)).is_some(),
+                request_context_get_global_context().is_some_and(|global| {
+                    let mut copy = value.copy();
+                    global.set_preference(Some(&key), copy.as_mut(), None) == 1
+                }),
             ),
         })
     }
