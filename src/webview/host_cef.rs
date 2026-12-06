@@ -664,6 +664,11 @@ pub fn create_content_view(
                     }
                 })),
                 proxy_login: crate::proxy::front::login(&context.name),
+                // A tab bound to a proxy: CEF has one proxy, the profile's
+                // gateway (see `start_engine`), so the tab's requests are
+                // refused rather than sent around its proxy.
+                refuse_network: context.name != crate::tabs::DEFAULT_CONTEXT
+                    && !crate::proxy::front::is_started(),
                 ..Default::default()
             }),
         }

@@ -314,6 +314,9 @@ pub struct NetPolicy {
     /// The credentials the page answers the browser's proxy with (the
     /// gateway's front door: its context and this run's secret).
     pub proxy_login: Option<(String, String)>,
+    /// Every network request of the page is refused (it belongs to a route
+    /// CEF cannot take: nothing of it may go any other way).
+    pub refuse_network: bool,
 }
 
 /// The host of an address, if it has one.
@@ -953,6 +956,12 @@ wrap_resource_request_handler! {
             // The top-level site, as the request itself carries it.
             let page = CefString::from(&request.first_party_for_cookies()).to_string();
             let main_frame = request.resource_type() == ResourceType::MAIN_FRAME;
+            let networked = ["http:", "https:", "ws:", "wss:", "ftp:"]
+                .iter()
+                .any(|scheme| url.get(..scheme.len()).is_some_and(|start| start.eq_ignore_ascii_case(scheme)));
+            if self.net.refuse_network && networked {
+                return ReturnValue::CANCEL;
+            }
             if !self.net.blocks(&url, &page, main_frame) {
                 return ReturnValue::CONTINUE;
             }
