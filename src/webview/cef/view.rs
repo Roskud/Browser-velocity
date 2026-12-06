@@ -1502,6 +1502,17 @@ impl ContentView {
         self.with_browser(|browser| browser.reload());
     }
 
+    pub fn reload_ignoring_cache(&self) {
+        self.with_browser(|browser| browser.reload_ignore_cache());
+    }
+
+    /// The request context the page lives in.
+    pub fn context(&self) -> Option<super::context::Context> {
+        let browser = self.shared.browser.borrow().clone()?;
+        let inner = browser.host()?.request_context()?;
+        Some(super::context::Context::from_request_context(inner))
+    }
+
     pub fn stop(&self) {
         self.with_browser(|browser| browser.stop_load());
     }

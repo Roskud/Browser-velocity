@@ -372,6 +372,33 @@ fn is_elevated() -> bool {
     }
 }
 
+/// Work for the main thread.
+type MainWork = Box<dyn FnOnce() + Send>;
+
+wrap_task! {
+    struct MainTask {
+        work: std::sync::Arc<std::sync::Mutex<Option<MainWork>>>,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            let work = self.work.lock().ok().and_then(|mut work| work.take());
+            if let Some(work) = work {
+                work();
+            }
+        }
+    }
+}
+
+/// Runs `work` on the browser's main thread (CEF's UI thread), from any
+/// thread: in a turn of CEF's work.
+pub fn on_main_thread(work: impl FnOnce() + Send + 'static) {
+    let mut task = MainTask::new(std::sync::Arc::new(std::sync::Mutex::new(Some(Box::new(
+        work,
+    )))));
+    post_task(ThreadId::UI, Some(&mut task));
+}
+
 /// Switches of the browser process.
 const SWITCHES: &[&str] = &[
     // QUIC (UDP) cannot be carried by the gateway: never tried around it.

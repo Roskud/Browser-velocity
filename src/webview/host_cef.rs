@@ -9,11 +9,10 @@
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 pub use super::host_wv::{
-    create_content_view, create_extension_popup_view, physical_radius_px, Appearance,
-    ContentSettings, ContentShared, ContentSpec, ContentView, DataKinds, DownloadAction,
-    ExtensionOrder, ExtensionPlan, ExtensionPopupSpec, ExtensionPopupView, HostError, NetContext,
-    Parent, Result, StoredCookie, UiSpec, ViewSink, BACKGROUND, EXTENSION_BACKGROUND,
-    LIGHT_BACKGROUND, WEBRTC_GUARD,
+    create_extension_popup_view, physical_radius_px, Appearance, ContentSettings, ContentShared,
+    ContentSpec, DataKinds, DownloadAction, ExtensionOrder, ExtensionPlan, ExtensionPopupSpec,
+    ExtensionPopupView, HostError, NetContext, Parent, Result, StoredCookie, UiSpec, ViewSink,
+    BACKGROUND, EXTENSION_BACKGROUND, LIGHT_BACKGROUND, WEBRTC_GUARD,
 };
 
 use super::{
@@ -35,34 +34,71 @@ use crate::{
 thread_local! {
     /// CEF's request context of each network context of the browser's.
     static CONTEXTS: RefCell<HashMap<String, Rc<Context>>> = RefCell::default();
+    /// Private tabs alive now: with the last one, the private contexts go,
+    /// and the next private window starts with nothing.
+    static PRIVATE_TABS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts a private tab for as long as it lives.
+struct PrivateTab;
+
+impl PrivateTab {
+    fn new() -> PrivateTab {
+        PRIVATE_TABS.set(PRIVATE_TABS.get() + 1);
+        PrivateTab
+    }
+}
+
+impl Drop for PrivateTab {
+    fn drop(&mut self) {
+        let left = PRIVATE_TABS.get().saturating_sub(1);
+        PRIVATE_TABS.set(left);
+        if left == 0 {
+            CONTEXTS
+                .with_borrow_mut(|contexts| contexts.retain(|key, _| !key.ends_with("#private")));
+        }
+    }
 }
 
 /// The CEF request context of a network context: its folder is the
-/// context's own inside CEF's root folder.
-fn context_of(net: &NetContext) -> Result<Rc<Context>> {
-    if let Some(context) = CONTEXTS.with_borrow(|contexts| contexts.get(&net.name).cloned()) {
+/// context's own inside CEF's root folder. A private one is kept in memory
+/// only, apart from the ordinary one: nothing of it is written, and it
+/// shares no cookie or storage with it.
+fn context_of(net: &NetContext, private: bool) -> Result<Rc<Context>> {
+    let key = if private {
+        format!("{}#private", net.name)
+    } else {
+        net.name.clone()
+    };
+    if let Some(context) = CONTEXTS.with_borrow(|contexts| contexts.get(&key).cloned()) {
         return Ok(context);
     }
-    let root = super::cef::data_dir()
-        .ok_or_else(|| HostError::Platform("the web engine is not started".into()))?;
-    // Apart from CEF's own `Default` (the global context's): Windows does
-    // not tell `default` from it, and two contexts may not share a folder.
-    // Directly in CEF's root: Chromium makes profiles nowhere deeper.
-    let name = net
-        .data_dir
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "default".into());
-    let folder = root.join(format!("context-{name}"));
-    std::fs::create_dir_all(&folder).map_err(|err| HostError::Platform(err.to_string()))?;
+    let data_dir = if private {
+        None
+    } else {
+        let root = super::cef::data_dir()
+            .ok_or_else(|| HostError::Platform("the web engine is not started".into()))?;
+        // Apart from CEF's own `Default` (the global context's): Windows
+        // does not tell `default` from it, and two contexts may not share a
+        // folder. Directly in CEF's root: Chromium makes profiles nowhere
+        // deeper.
+        let name = net
+            .data_dir
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "default".into());
+        let folder = root.join(format!("context-{name}"));
+        std::fs::create_dir_all(&folder).map_err(|err| HostError::Platform(err.to_string()))?;
+        Some(folder)
+    };
     let context = Rc::new(
         Context::new(&ContextSpec {
-            data_dir: Some(folder),
+            data_dir,
             languages: String::new(),
         })
         .map_err(|err| HostError::Platform(err.to_string()))?,
     );
-    CONTEXTS.with_borrow_mut(|contexts| contexts.insert(net.name.clone(), context.clone()));
+    CONTEXTS.with_borrow_mut(|contexts| contexts.insert(key, context.clone()));
     Ok(context)
 }
 
@@ -154,7 +190,7 @@ pub fn create_ui_view(
         hwnd_of(parent.window),
         pixels(parent.window, spec.bounds),
         &url,
-        &*context_of(context)?,
+        &*context_of(context, false)?,
         owner,
         Options {
             visible: spec.visible,
@@ -482,5 +518,1305 @@ mod tests {
                 "http://example.com"
             ]
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tabs
+// ---------------------------------------------------------------------------
+
+/// What a tab's page has told so far that the browser asks about later.
+#[derive(Default)]
+struct TabState {
+    can_go_back: std::cell::Cell<bool>,
+    can_go_forward: std::cell::Cell<bool>,
+    muted: std::cell::Cell<bool>,
+    /// Right clicks waiting for the browser's choice from its menu.
+    menus: RefCell<HashMap<u64, cef_view::MenuTarget>>,
+    next_menu: std::cell::Cell<u64>,
+    /// Downloads reported as started.
+    downloads: RefCell<std::collections::HashSet<u32>>,
+    /// Requests the content filter stopped (from CEF's IO thread), for the
+    /// browser's count; handed over with the page's next event.
+    blocked: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    /// The page itself, for what the browser runs in it on its own (the
+    /// password helper); let go when the page closes.
+    page: RefCell<Option<cef_view::ContentView>>,
+}
+
+/// A tab's page, on CEF.
+pub struct ContentView {
+    pub id: ViewId,
+    view: cef_view::ContentView,
+    pub shared: Rc<ContentShared>,
+    _live: super::host_wv::LiveView,
+    state: Rc<TabState>,
+    visible: std::cell::Cell<bool>,
+    layout_epoch: std::cell::Cell<u64>,
+    parent_hwnd: std::cell::Cell<isize>,
+    _private: Option<PrivateTab>,
+}
+
+pub fn create_content_view(
+    parent: &Parent<'_>,
+    context: &mut NetContext,
+    spec: ContentSpec,
+    sink: ViewSink,
+) -> Result<ContentView> {
+    use crate::security::attribution::Attribution;
+    let flavor = spec.flavor;
+    let shared = Rc::new(ContentShared {
+        current_url: RefCell::new(String::new()),
+        pending_url: RefCell::new(String::new()),
+        frame_navigations: crate::privacy::FrameNavigations::default(),
+        filter: spec.settings.filter.clone(),
+        attribution: Attribution::new(flavor, spec.url.as_deref()),
+        latest_navigation: std::cell::Cell::new(0),
+        shown_content: std::cell::Cell::new((0, false)),
+        // CEF hands external protocols to the browser (never launches them).
+        external_policy: std::cell::Cell::new(false),
+        focus_requested: std::cell::Cell::new(None),
+        file_urls_enabled: std::cell::Cell::new(spec.settings.file_urls),
+        rejected_messages: std::cell::Cell::new(0),
+        denied_navigations: std::cell::Cell::new(0),
+        download_dir: Rc::new(RefCell::new(spec.settings.download_dir.clone())),
+        ask_download_location: Rc::new(std::cell::Cell::new(spec.settings.ask_download_location)),
+        active_downloads: std::cell::Cell::new(0),
+        flavor,
+    });
+    let state = Rc::new(TabState::default());
+    let scale_hwnd = hwnd_of(parent.window);
+
+    let owner = {
+        let events_shared = shared.clone();
+        let events_state = state.clone();
+        let events_sink = sink.clone();
+        let nav_shared = shared.clone();
+        let nav_sink = sink.clone();
+        let dl_shared = shared.clone();
+        let dl_sink = sink.clone();
+        let keys_sink = sink.clone();
+        let blocked = state.blocked.clone();
+        let password_assist = spec.settings.password_assist;
+        let private = spec.private;
+        Owner {
+            events: Box::new(move |event| {
+                tab_event(
+                    &events_shared,
+                    &events_state,
+                    &events_sink,
+                    scale_hwnd,
+                    password_assist,
+                    private,
+                    event,
+                )
+            }),
+            download_path: Box::new(move |offer| download_decision(&dl_shared, &dl_sink, offer)),
+            navigation: Box::new(move |request| {
+                if !request.main_frame {
+                    return true;
+                }
+                use crate::security::attribution::NavKind;
+                // The policy of WebView2's tabs, with what CEF tells about
+                // the navigation at once.
+                if !nav_shared.on_navigation(&nav_sink, request.url.clone()) {
+                    return false;
+                }
+                let kind = if request.back_forward {
+                    NavKind::BackOrForward
+                } else if request.reload {
+                    NavKind::Reload
+                } else {
+                    NavKind::NewDocument
+                };
+                nav_shared.confirm(&nav_sink, &request.url, kind, request.redirect)
+            }),
+            shortcuts: Box::new(move |press| {
+                let Some(stroke) = shortcut_of(press) else {
+                    return false;
+                };
+                match crate::browser::shortcuts::resolve(stroke) {
+                    Some(command) => {
+                        keys_sink.send(ViewEvent::Command(command));
+                        true
+                    }
+                    None => false,
+                }
+            }),
+            net: std::sync::Arc::new(cef_view::NetPolicy {
+                filter: Some(spec.settings.filter.clone()),
+                blocked: Some(Box::new(move |request| {
+                    if let Ok(mut blocked) = blocked.lock() {
+                        if blocked.len() < 1000 {
+                            blocked.push(request.url);
+                        }
+                    }
+                })),
+            }),
+        }
+    };
+    let url = spec.url.clone().unwrap_or_else(|| "about:blank".into());
+    let view = cef_view::ContentView::create_with(
+        hwnd_of(parent.window),
+        pixels(parent.window, spec.bounds),
+        &url,
+        &*context_of(context, spec.private)?,
+        owner,
+        Options {
+            visible: spec.visible,
+            background: spec.settings.appearance.background(),
+        },
+    );
+    *state.page.borrow_mut() = Some(view.clone());
+    Ok(ContentView {
+        id: spec.id,
+        view,
+        shared,
+        _live: super::host_wv::LiveView::new(&context.live),
+        state,
+        visible: std::cell::Cell::new(spec.visible),
+        layout_epoch: std::cell::Cell::new(0),
+        parent_hwnd: std::cell::Cell::new(hwnd_of(parent.window)),
+        _private: spec.private.then(PrivateTab::new),
+    })
+}
+
+/// Where a download goes: a store's extension package goes to the
+/// browser, otherwise the folder (or the user's choice) decides.
+fn download_decision(
+    shared: &ContentShared,
+    sink: &ViewSink,
+    offer: &cef_view::DownloadOffer,
+) -> cef_view::DownloadDecision {
+    use super::events::DownloadEvent;
+    let page = shared.current_url.borrow().clone();
+    if let Some(package) =
+        crate::extensions::webstore::store_package(&offer.url, &offer.suggested_name, &page)
+    {
+        sink.send(ViewEvent::Download(DownloadEvent::StorePackage {
+            id: package.id,
+            store: package.store,
+        }));
+        return cef_view::DownloadDecision::Refuse;
+    }
+    if shared.ask_download_location.get() {
+        return cef_view::DownloadDecision::Ask;
+    }
+    let dir = shared.download_dir.borrow().clone();
+    let _ = std::fs::create_dir_all(&dir);
+    let name = if offer.suggested_name.is_empty() {
+        "download".to_string()
+    } else {
+        offer.suggested_name.clone()
+    };
+    cef_view::DownloadDecision::Save(crate::downloads::reserve_unique_path(&dir, &name))
+}
+
+/// What a tab's page reports, as the browser takes it.
+fn tab_event(
+    shared: &ContentShared,
+    state: &TabState,
+    sink: &ViewSink,
+    scale_hwnd: isize,
+    password_assist: bool,
+    private: bool,
+    event: cef_view::ViewEvent,
+) {
+    use super::events::DownloadEvent;
+    use cef_view::ViewEvent as Cef;
+    // What the content filter stopped since the last event.
+    let blocked: Vec<String> = state
+        .blocked
+        .lock()
+        .map(|mut blocked| std::mem::take(&mut *blocked))
+        .unwrap_or_default();
+    for url in blocked {
+        sink.send(ViewEvent::Blocked { url });
+    }
+    match event {
+        Cef::Created => {}
+        Cef::CreateFailed(err) => {
+            tracing::error!(%err, "a tab's page could not be made");
+            sink.send(ViewEvent::ProcessFailed {
+                kind: "not made".into(),
+            });
+        }
+        Cef::Ipc {
+            source_url,
+            main_frame,
+            body,
+        } => {
+            // The rule of WebView2's tabs: an internal page the browser
+            // itself put into this view, in the main frame, may talk to it.
+            let trusted = main_frame
+                && matches!(
+                    classify_origin(shared.flavor, &source_url),
+                    OriginKind::Internal(Some(_))
+                )
+                && shared.attribution.opened_by_browser(&source_url);
+            if !trusted
+                && crate::passwords::assist::is_login_message(&body)
+                && crate::navigation::is_web_url(&source_url)
+            {
+                if let Some(message) = crate::passwords::assist::parse(&body) {
+                    sink.send(ViewEvent::Login {
+                        source_url,
+                        message,
+                    });
+                }
+                let mut body = body;
+                zeroize::Zeroize::zeroize(&mut body);
+                return;
+            }
+            if !trusted || body.len() > MAX_MESSAGE_BYTES {
+                shared
+                    .rejected_messages
+                    .set(shared.rejected_messages.get() + 1);
+                return;
+            }
+            sink.send(ViewEvent::Ipc { source_url, body });
+        }
+        Cef::Address(url) => {
+            *shared.current_url.borrow_mut() = url.clone();
+            sink.send(ViewEvent::UrlChanged { url });
+        }
+        Cef::Title(title) => sink.send(ViewEvent::TitleChanged(title)),
+        Cef::Loading {
+            loading,
+            can_go_back,
+            can_go_forward,
+        } => {
+            state.can_go_back.set(can_go_back);
+            state.can_go_forward.set(can_go_forward);
+            sink.send(ViewEvent::HistoryChanged {
+                can_go_back,
+                can_go_forward,
+            });
+            let url = shared.current_url.borrow().clone();
+            if loading {
+                sink.send(ViewEvent::LoadStarted { url });
+            } else {
+                // The password helper's script, in web pages (it checks for
+                // itself that it runs once, in the top frame).
+                if password_assist && crate::navigation::is_web_url(&url) {
+                    if let Some(page) = state.page.borrow().as_ref() {
+                        page.eval(&crate::passwords::assist::page_script(!private));
+                    }
+                }
+                sink.send(ViewEvent::LoadFinished { url });
+            }
+        }
+        Cef::Loaded(status) => {
+            let url = shared.current_url.borrow().clone();
+            sink.send(ViewEvent::NavResult {
+                url,
+                success: true,
+                error_status: 0,
+                http_status: status,
+                superseded: false,
+                engine_error_page: false,
+            });
+        }
+        Cef::LoadFailed { code, text, url } => {
+            tracing::debug!(code, %text, %url, "a tab's page did not load");
+            sink.send(ViewEvent::NavResult {
+                url,
+                success: false,
+                error_status: code,
+                http_status: 0,
+                superseded: false,
+                engine_error_page: false,
+            });
+        }
+        Cef::NewWindow { url, user_gesture } => {
+            sink.send(ViewEvent::NewWindow { url, user_gesture })
+        }
+        Cef::DownloadAsk {
+            request,
+            suggested_name,
+            ..
+        } => {
+            let dir = shared.download_dir.borrow().clone();
+            sink.send(ViewEvent::Download(DownloadEvent::ChoosePath {
+                request,
+                suggested: dir.join(if suggested_name.is_empty() {
+                    "download".into()
+                } else {
+                    suggested_name
+                }),
+            }));
+        }
+        Cef::DownloadRefused { .. } => {}
+        Cef::Download(download) => {
+            let key = u64::from(download.id);
+            let path = download.path.to_string_lossy().into_owned();
+            if state.downloads.borrow_mut().insert(download.id) {
+                shared
+                    .active_downloads
+                    .set(shared.active_downloads.get() + 1);
+                sink.send(ViewEvent::Download(DownloadEvent::Started {
+                    key,
+                    url: download.url.clone(),
+                    path: path.clone(),
+                    mime: download.mime.clone(),
+                    total_bytes: download.total,
+                }));
+            }
+            let interrupted = download
+                .interrupted
+                .map(|reason| format!("interrupted ({reason})"));
+            if download.complete || download.canceled {
+                state.downloads.borrow_mut().remove(&download.id);
+                shared
+                    .active_downloads
+                    .set(shared.active_downloads.get().saturating_sub(1));
+                crate::downloads::release_path(&download.path);
+                sink.send(ViewEvent::Download(DownloadEvent::Finished {
+                    key,
+                    path: Some(path),
+                    success: download.complete,
+                    cancelled: download.canceled,
+                    error: (!download.complete && !download.canceled)
+                        .then(|| interrupted.clone().unwrap_or_else(|| "failed".into())),
+                    received_bytes: download.received,
+                    total_bytes: download.total,
+                }));
+            } else {
+                sink.send(ViewEvent::Download(DownloadEvent::Progress {
+                    key,
+                    received_bytes: download.received,
+                    total_bytes: download.total,
+                    paused: download.paused,
+                    interrupted,
+                }));
+            }
+        }
+        Cef::Permission {
+            id,
+            origin,
+            kinds,
+            media,
+        } => sink.send(ViewEvent::Permission {
+            request: id,
+            origin,
+            kind: permission_kind(kinds, media),
+            user_initiated: false,
+        }),
+        Cef::ContextMenu(target) => {
+            let request = state.next_menu.get() + 1;
+            state.next_menu.set(request);
+            let scale = scale_of(scale_hwnd);
+            let items = menu_items(&target, state);
+            let context_target = crate::browser::context_menu::ContextTarget {
+                link_url: (!target.link_url.is_empty()).then(|| target.link_url.clone()),
+                link_text: None,
+                source_url: (!target.source_url.is_empty()).then(|| target.source_url.clone()),
+                is_image: !target.source_url.is_empty(),
+                selection: (!target.selection.is_empty()).then(|| target.selection.clone()),
+            };
+            let (x, y) = (f64::from(target.x) / scale, f64::from(target.y) / scale);
+            state.menus.borrow_mut().insert(request, target);
+            sink.send(ViewEvent::ContextMenu {
+                request,
+                x,
+                y,
+                items,
+                target: context_target,
+            });
+        }
+        Cef::FindResult {
+            matches, active, ..
+        } => sink.send(ViewEvent::FindResult {
+            active: u32::try_from(active).unwrap_or(0),
+            matches: u32::try_from(matches).unwrap_or(0),
+        }),
+        Cef::CertificateError { url, .. } => sink.send(ViewEvent::CertificateError { url }),
+        Cef::RendererGone { status, code, text } => {
+            tracing::warn!(status, code, %text, "a tab's renderer ended");
+            sink.send(ViewEvent::ProcessFailed {
+                kind: format!("renderer ({status})"),
+            });
+        }
+        Cef::Fullscreen(on) => sink.send(ViewEvent::Fullscreen { on }),
+        // Until the browser's own dialogs come (docs/CEF.md, stage 2): the
+        // system's message box and file dialog, on a thread of their own,
+        // the answer back on this one. A login is not asked for yet: the
+        // site gets none.
+        Cef::Dialog {
+            id,
+            kind,
+            origin,
+            message,
+            ..
+        } => {
+            if let Some(page) = state.page.borrow().clone() {
+                ask_in_message_box(scale_hwnd, page, id, kind, &origin, &message);
+            }
+        }
+        Cef::FileDialog {
+            id, mode, title, ..
+        } => {
+            if let Some(page) = state.page.borrow().clone() {
+                ask_for_files(scale_hwnd, page, id, mode, &title);
+            }
+        }
+        Cef::Login { id, .. } => {
+            if let Some(page) = state.page.borrow().as_ref() {
+                page.answer_login(id, None);
+            }
+        }
+        Cef::Status(_) => {}
+        Cef::Closed => {
+            state.page.borrow_mut().take();
+        }
+    }
+}
+
+/// The browser's name of a permission CEF asks for.
+fn permission_kind(kinds: u32, media: bool) -> String {
+    if media {
+        // CEF_MEDIA_PERMISSION_DEVICE_AUDIO_CAPTURE = 1, _VIDEO_CAPTURE = 2,
+        // desktop capture 4 and 8.
+        return match (kinds & 1 != 0, kinds & 2 != 0, kinds & 12 != 0) {
+            (_, _, true) => "screen",
+            (true, true, _) => "camera_and_microphone",
+            (false, true, _) => "camera",
+            _ => "microphone",
+        }
+        .into();
+    }
+    // cef_permission_request_types_t.
+    const KINDS: &[(u32, &str)] = &[
+        (1 << 1, "ar"),
+        (1 << 2, "camera_pan_tilt_zoom"),
+        (1 << 3, "camera"),
+        (1 << 4, "captured_surface_control"),
+        (1 << 5, "clipboard_read"),
+        (1 << 6, "local_fonts"),
+        (1 << 7, "file_access"),
+        (1 << 8, "geolocation"),
+        (1 << 9, "hand_tracking"),
+        (1 << 10, "identity_provider"),
+        (1 << 11, "idle_detection"),
+        (1 << 12, "microphone"),
+        (1 << 13, "midi_sysex"),
+        (1 << 14, "multiple_downloads"),
+        (1 << 15, "notifications"),
+        (1 << 16, "keyboard_lock"),
+        (1 << 17, "pointer_lock"),
+        (1 << 18, "protected_media"),
+        (1 << 19, "registers_protocol"),
+        (1 << 20, "storage_access"),
+        (1 << 21, "vr"),
+        (1 << 22, "window_management"),
+    ];
+    KINDS
+        .iter()
+        .find(|(bit, _)| kinds & bit != 0)
+        .map(|(_, name)| (*name).to_string())
+        .unwrap_or_else(|| "other".into())
+}
+
+/// The engine's part of a page's menu, by the stable names the browser's
+/// menu knows (`browser::context_menu`).
+fn menu_items(
+    target: &cef_view::MenuTarget,
+    state: &TabState,
+) -> Vec<super::events::ContextMenuItem> {
+    let item = |id: i32, name: &str, label: &str, enabled: bool| super::events::ContextMenuItem {
+        id,
+        name: name.into(),
+        label: label.into(),
+        kind: "command".into(),
+        enabled,
+        checked: false,
+        shortcut: String::new(),
+    };
+    let mut items = Vec::new();
+    if target.editable {
+        items.push(item(MENU_CUT, "cut", "Cut", !target.selection.is_empty()));
+        items.push(item(
+            MENU_COPY,
+            "copy",
+            "Copy",
+            !target.selection.is_empty(),
+        ));
+        items.push(item(MENU_PASTE, "paste", "Paste", true));
+        items.push(item(MENU_SELECT_ALL, "selectAll", "Select all", true));
+    } else if !target.selection.is_empty() {
+        items.push(item(MENU_COPY, "copy", "Copy", true));
+    }
+    if !target.link_url.is_empty() {
+        items.push(item(
+            MENU_COPY_LINK,
+            "copyLinkLocation",
+            "Copy link address",
+            true,
+        ));
+    }
+    if !target.source_url.is_empty() {
+        items.push(item(
+            MENU_COPY_IMAGE_LINK,
+            "copyImageLocation",
+            "Copy image address",
+            true,
+        ));
+    }
+    if items.is_empty() {
+        items.push(item(MENU_BACK, "back", "Back", state.can_go_back.get()));
+        items.push(item(
+            MENU_FORWARD,
+            "forward",
+            "Forward",
+            state.can_go_forward.get(),
+        ));
+        items.push(item(MENU_RELOAD, "reload", "Reload", true));
+        items.push(item(MENU_PRINT, "print", "Print", true));
+    }
+    items.push(item(MENU_INSPECT, "inspectElement", "Inspect", true));
+    items
+}
+
+const MENU_BACK: i32 = 1;
+const MENU_FORWARD: i32 = 2;
+const MENU_RELOAD: i32 = 3;
+const MENU_PRINT: i32 = 4;
+const MENU_CUT: i32 = 10;
+const MENU_COPY: i32 = 11;
+const MENU_PASTE: i32 = 12;
+const MENU_SELECT_ALL: i32 = 13;
+const MENU_COPY_LINK: i32 = 20;
+const MENU_COPY_IMAGE_LINK: i32 = 21;
+const MENU_INSPECT: i32 = 30;
+
+/// Puts text on the system clipboard (the menu's "copy ... address").
+fn copy_text(text: &str) {
+    use windows::Win32::{
+        Foundation::{GlobalFree, HANDLE, HGLOBAL},
+        System::{
+            DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
+            Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE},
+        },
+    };
+    const CF_UNICODETEXT: u32 = 13;
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: the clipboard is opened, written and closed here; the memory
+    // is the clipboard's once it took it, freed here otherwise.
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            tracing::warn!("the clipboard could not be opened");
+            return;
+        }
+        let _ = EmptyClipboard();
+        if let Ok(memory) = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2) {
+            let target = GlobalLock(memory) as *mut u16;
+            if !target.is_null() {
+                std::ptr::copy_nonoverlapping(wide.as_ptr(), target, wide.len());
+                let _ = GlobalUnlock(memory);
+                if SetClipboardData(CF_UNICODETEXT, Some(HANDLE(memory.0))).is_err() {
+                    let _ = GlobalFree(Some(HGLOBAL(memory.0)));
+                }
+            } else {
+                let _ = GlobalFree(Some(memory));
+            }
+        }
+        let _ = CloseClipboard();
+    }
+}
+
+impl ContentView {
+    /// Extensions on CEF are not in place yet (docs/CEF.md, stage 2).
+    pub fn apply_extension_plan(&self, _context: &mut NetContext) {}
+
+    /// Navigates as the browser (address bar, bookmark, restore...).
+    pub fn navigate(&self, platform_url: &str) {
+        self.shared.attribution.expect(platform_url);
+        self.view.load_url(platform_url);
+    }
+
+    /// Navigates by replacing the current history entry.
+    pub fn navigate_replacing(&self, platform_url: &str) {
+        self.shared.attribution.expect(platform_url);
+        match serde_json::to_string(platform_url) {
+            Ok(literal) => self.eval(&format!("location.replace({literal})")),
+            Err(_) => self.navigate(platform_url),
+        }
+    }
+
+    /// Leaves the view with nothing but its downloads.
+    pub fn park(&self) {
+        self.set_muted(true);
+        self.navigate("about:blank");
+    }
+
+    pub fn has_active_downloads(&self) -> bool {
+        self.view.has_active_downloads()
+    }
+
+    pub fn reload(&self, bypass_cache: bool) {
+        let url = self.shared.current_url.borrow().clone();
+        self.shared.attribution.expect(&url);
+        if bypass_cache {
+            self.view.reload_ignoring_cache();
+        } else {
+            self.view.reload();
+        }
+    }
+
+    pub fn stop(&self) {
+        self.view.stop();
+    }
+
+    pub fn go_back(&self) {
+        self.shared.attribution.expect_history_step();
+        self.view.back();
+    }
+
+    pub fn go_forward(&self) {
+        self.shared.attribution.expect_history_step();
+        self.view.forward();
+    }
+
+    pub fn can_go_back(&self) -> bool {
+        self.state.can_go_back.get()
+    }
+
+    pub fn can_go_forward(&self) -> bool {
+        self.state.can_go_forward.get()
+    }
+
+    pub fn url(&self) -> String {
+        self.view.url()
+    }
+
+    pub fn eval(&self, script: &str) {
+        self.view.eval(script);
+    }
+
+    /// Runs a script and passes its value as JSON to `done`.
+    pub fn eval_with_result(&self, script: &str, done: impl Fn(String) + Send + 'static) {
+        self.view.eval_with_result(script, done);
+    }
+
+    /// The theme reaches pages through the browser's own documents; the
+    /// background before a document renders follows from the next view on.
+    pub fn set_appearance(&self, _appearance: Appearance) {}
+
+    pub fn set_bounds(&self, bounds: Rect) {
+        self.view.set_bounds(Pixels::from_layout(
+            bounds,
+            scale_of(self.parent_hwnd.get()),
+        ));
+    }
+
+    pub fn set_visible(&self, visible: bool) {
+        if self.visible.replace(visible) != visible {
+            self.view.set_visible(visible);
+        }
+    }
+
+    /// Places the view for the window layout numbered `epoch`, unless done.
+    pub fn place(&self, bounds: Rect, epoch: u64) -> bool {
+        if self.layout_epoch.replace(epoch) == epoch {
+            return false;
+        }
+        self.set_bounds(bounds);
+        true
+    }
+
+    pub fn raise(&self) {
+        self.view.raise();
+    }
+
+    pub fn focus(&self) {
+        self.shared
+            .focus_requested
+            .set(Some(std::time::Instant::now()));
+        self.view.focus();
+    }
+
+    pub fn zoom(&self, factor: f64) {
+        self.view.set_zoom(factor.clamp(0.25, 5.0));
+    }
+
+    pub fn print(&self) {
+        self.view.print();
+    }
+
+    pub fn open_devtools(&self) {
+        self.view.open_devtools();
+    }
+
+    pub fn set_file_urls_enabled(&self, enabled: bool) {
+        self.shared.file_urls_enabled.set(enabled);
+    }
+
+    pub fn set_download_dir(&self, dir: std::path::PathBuf) {
+        *self.shared.download_dir.borrow_mut() = dir;
+    }
+
+    pub fn set_ask_download_location(&self, ask: bool) {
+        self.shared.ask_download_location.set(ask);
+    }
+
+    /// Settles a download that waits for the user's choice of where.
+    pub fn resolve_download_path(&self, request: u64, path: Option<std::path::PathBuf>) {
+        self.view.save_download(request, path);
+    }
+
+    pub fn rejected_messages(&self) -> u64 {
+        self.shared.rejected_messages.get()
+    }
+
+    pub fn denied_navigations(&self) -> u64 {
+        self.shared.denied_navigations.get()
+    }
+
+    pub fn set_muted(&self, muted: bool) -> bool {
+        self.state.muted.set(muted);
+        self.view.set_muted(muted);
+        true
+    }
+
+    /// CEF cannot suspend a page and give it back as it was: the browser
+    /// unloads a background tab instead (see `tabs::lifecycle`).
+    pub fn suspend(&self, _answered: impl FnOnce(bool) + 'static) -> bool {
+        false
+    }
+
+    pub fn resume(&self) {}
+
+    /// A hidden page already runs at the background's pace on CEF.
+    pub fn set_low_memory(&self, _low: bool) {}
+
+    /// The content filter of CEF's tabs reads the whole list on every
+    /// request (on CEF's network thread): nothing to register.
+    pub fn watch_domains(&self, _domains: &[String]) {}
+
+    pub fn start_filters(&self) {}
+
+    pub fn pump_filters(&self, _budget: usize) -> usize {
+        0
+    }
+
+    pub fn filters_settled(&self) -> bool {
+        true
+    }
+
+    /// Chromium has no tracking prevention levels of Edge's; the content
+    /// filter does that work.
+    pub fn set_tracking_prevention(&self, _level: crate::settings::TrackingLevel) {}
+
+    /// Every cookie of this view's profile (read through DevTools, CEF
+    /// pumped while it answers).
+    pub fn cookies(&self) -> Vec<wry::cookie::Cookie<'static>> {
+        let answer = self.devtools_blocking("Network.getAllCookies", "{}");
+        let value: serde_json::Value = answer
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default();
+        value["cookies"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|cookie| {
+                let mut built = wry::cookie::Cookie::new(
+                    cookie["name"].as_str()?.to_string(),
+                    cookie["value"].as_str().unwrap_or_default().to_string(),
+                );
+                built.set_domain(cookie["domain"].as_str().unwrap_or_default().to_string());
+                built.set_path(cookie["path"].as_str().unwrap_or("/").to_string());
+                built.set_secure(cookie["secure"].as_bool());
+                built.set_http_only(cookie["httpOnly"].as_bool());
+                Some(built)
+            })
+            .collect()
+    }
+
+    pub fn delete_cookie(&self, cookie: &wry::cookie::Cookie<'_>) {
+        let params = serde_json::json!({
+            "name": cookie.name(),
+            "domain": cookie.domain().unwrap_or_default(),
+            "path": cookie.path().unwrap_or("/"),
+        })
+        .to_string();
+        let _ = self.devtools_blocking("Network.deleteCookies", &params);
+    }
+
+    /// A DevTools call answered before returning (CEF is pumped meanwhile).
+    fn devtools_blocking(&self, method: &str, params: &str) -> std::result::Result<String, String> {
+        let answer: Rc<RefCell<Option<std::result::Result<String, String>>>> = Rc::default();
+        let slot = answer.clone();
+        self.view.devtools_call(method, params, move |result| {
+            *slot.borrow_mut() = Some(result)
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while answer.borrow().is_none() && std::time::Instant::now() < deadline {
+            super::cef::schedule(std::time::Duration::ZERO);
+            let _ = super::cef::pump();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let result = answer.borrow_mut().take();
+        result.unwrap_or_else(|| Err(format!("{method}: no answer in time")))
+    }
+
+    pub fn clear_browsing_data(
+        &self,
+        kinds: DataKinds,
+        done: impl FnOnce(std::result::Result<(), String>) + 'static,
+    ) {
+        clear_data(&self.view, kinds, done);
+    }
+
+    pub fn clear_browsing_data_blocking(&self, kinds: DataKinds, timeout: std::time::Duration) {
+        let finished = Rc::new(std::cell::Cell::new(false));
+        let flag = finished.clone();
+        clear_data(&self.view, kinds, move |result| {
+            if let Err(err) = result {
+                tracing::warn!(%err, "clearing browsing data failed");
+            }
+            flag.set(true);
+        });
+        let deadline = std::time::Instant::now() + timeout;
+        while !finished.get() && std::time::Instant::now() < deadline {
+            super::cef::schedule(std::time::Duration::ZERO);
+            let _ = super::cef::pump();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    pub fn synthetic_right_click(&self, x: f64, y: f64) -> bool {
+        self.synthetic_click(x, y, "right")
+    }
+
+    pub fn synthetic_left_click(&self, x: f64, y: f64) -> bool {
+        self.synthetic_click(x, y, "left")
+    }
+
+    fn synthetic_click(&self, x: f64, y: f64, button: &str) -> bool {
+        ["mousePressed", "mouseReleased"].iter().all(|kind| {
+            let params = serde_json::json!({
+                "type": kind, "x": x, "y": y, "button": button, "clickCount": 1,
+            })
+            .to_string();
+            self.devtools_blocking("Input.dispatchMouseEvent", &params)
+                .is_ok()
+        })
+    }
+
+    pub fn clear_origin_storage(&self, origin: &str) -> bool {
+        let params = serde_json::json!({"origin": origin, "storageTypes": "all"}).to_string();
+        self.view
+            .devtools_call("Storage.clearDataForOrigin", &params, |result| {
+                if let Err(err) = result {
+                    tracing::warn!(%err, "a site's storage could not be cleared");
+                }
+            });
+        true
+    }
+
+    pub fn clear_all_browsing_data(&self) {
+        clear_data(
+            &self.view,
+            DataKinds {
+                cookies: true,
+                cache: true,
+                site_storage: true,
+                saved_passwords: false,
+                autofill: false,
+            },
+            |_| {},
+        );
+    }
+
+    pub fn geometry(
+        &self,
+        parent: windows::Win32::Foundation::HWND,
+    ) -> Option<super::win::Geometry> {
+        geometry(self.view.hwnd()?, parent)
+    }
+
+    pub fn is_shown(&self) -> bool {
+        self.view.hwnd().is_some_and(is_shown)
+    }
+
+    /// Searches the page (the browser's own search, `cef/find.js`).
+    pub fn find(&self, text: &str, backwards: bool) {
+        self.view.find(text, backwards, true);
+    }
+
+    /// A new document: the next search starts afresh.
+    pub fn find_forget(&self) {}
+
+    pub fn find_stop(&self) {
+        self.view.find_stop();
+    }
+
+    /// Puts cookies another browser had into this view's profile.
+    pub fn add_cookies(&self, cookies: &[crate::migration::Cookie]) -> Option<(usize, usize)> {
+        let context = self.view.context()?;
+        let added = context.add_cookies(cookies);
+        Some((added, cookies.len().saturating_sub(added)))
+    }
+
+    /// The cookies this view's profile would send to `uri` (or all of them).
+    pub fn read_cookies(
+        &self,
+        uri: &str,
+        done: impl FnOnce(std::result::Result<Vec<StoredCookie>, String>) + 'static,
+    ) {
+        let params = if uri.is_empty() {
+            "{}".to_string()
+        } else {
+            serde_json::json!({"urls": [uri]}).to_string()
+        };
+        let method = if uri.is_empty() {
+            "Network.getAllCookies"
+        } else {
+            "Network.getCookies"
+        };
+        self.view.devtools_call(method, &params, move |answer| {
+            done(answer.map(|text| stored_cookies(&text)));
+        });
+    }
+
+    pub fn resolve_permission(&self, request: u64, allow: Option<bool>) {
+        self.view.resolve_permission(request, allow);
+    }
+
+    /// Does what the user chose from the browser's menu for a right click.
+    pub fn select_context_menu_item(&self, request: u64, item: Option<i32>) {
+        let target = self.state.menus.borrow_mut().remove(&request);
+        let (Some(target), Some(item)) = (target, item) else {
+            return;
+        };
+        use cef_view::EditCommand;
+        match item {
+            MENU_BACK => self.go_back(),
+            MENU_FORWARD => self.go_forward(),
+            MENU_RELOAD => self.reload(false),
+            MENU_PRINT => self.print(),
+            MENU_CUT => self.view.edit(EditCommand::Cut),
+            MENU_COPY => self.view.edit(EditCommand::Copy),
+            MENU_PASTE => self.view.edit(EditCommand::Paste),
+            MENU_SELECT_ALL => self.view.edit(EditCommand::SelectAll),
+            MENU_COPY_LINK => copy_text(&target.link_url),
+            MENU_COPY_IMAGE_LINK => copy_text(&target.source_url),
+            MENU_INSPECT => self.open_devtools(),
+            _ => {}
+        }
+    }
+
+    /// Gives the view to another window of the browser.
+    pub fn reparent(&self, parent: &Parent<'_>) -> bool {
+        use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::SetParent};
+        let Some(hwnd) = self.view.hwnd() else {
+            return false;
+        };
+        let new_parent = hwnd_of(parent.window);
+        // SAFETY: both are live windows of this process.
+        let moved =
+            unsafe { SetParent(HWND(hwnd as *mut _), Some(HWND(new_parent as *mut _))).is_ok() };
+        if moved {
+            self.parent_hwnd.set(new_parent);
+            self.layout_epoch.set(0);
+        }
+        moved
+    }
+
+    /// A DevTools method in this view; `done` gets its JSON result.
+    pub fn devtools_call(
+        &self,
+        method: &str,
+        params: &str,
+        done: impl FnOnce(std::result::Result<String, String>) + 'static,
+    ) {
+        self.view.devtools_call(method, params, done);
+    }
+
+    /// A picture of what this view shows, as PNG.
+    pub fn capture_png(&self, done: impl FnOnce(std::result::Result<Vec<u8>, String>) + 'static) {
+        self.view.devtools_call(
+            "Page.captureScreenshot",
+            r#"{"format":"png"}"#,
+            move |answer| {
+                done(answer.and_then(|text| {
+                    let value: serde_json::Value =
+                        serde_json::from_str(&text).map_err(|err| err.to_string())?;
+                    let data = value["data"].as_str().ok_or("no picture")?;
+                    use base64::Engine;
+                    base64::engine::general_purpose::STANDARD
+                        .decode(data)
+                        .map_err(|err| err.to_string())
+                }))
+            },
+        );
+    }
+
+    /// CEF has no downloads window of its own: the browser's list is it.
+    pub fn open_download_dialog(&self) -> bool {
+        false
+    }
+
+    pub fn close_download_dialog(&self) {}
+
+    pub fn download_dialog_open(&self) -> Option<bool> {
+        None
+    }
+
+    pub fn control_download(&self, key: u64, action: DownloadAction) -> bool {
+        let Ok(id) = u32::try_from(key) else {
+            return false;
+        };
+        let control = match action {
+            DownloadAction::Pause => cef_view::DownloadControl::Pause,
+            DownloadAction::Resume => cef_view::DownloadControl::Resume,
+            DownloadAction::Cancel => cef_view::DownloadControl::Cancel,
+            // Nothing is held for a decision: CEF has no window of Edge's
+            // for it, and the file carries the mark of the internet, which
+            // Windows' SmartScreen checks when it is opened.
+            DownloadAction::Review => return false,
+        };
+        self.view.control_download(id, control)
+    }
+}
+
+impl Drop for ContentView {
+    /// The tab is gone: so is its page (WebView2's went with its object).
+    fn drop(&mut self) {
+        self.view.close();
+    }
+}
+
+impl Drop for UiView {
+    fn drop(&mut self) {
+        self.view.close();
+    }
+}
+
+/// Cookies as DevTools gives them, as the browser keeps them.
+fn stored_cookies(answer: &str) -> Vec<StoredCookie> {
+    let value: serde_json::Value = serde_json::from_str(answer).unwrap_or_default();
+    value["cookies"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|cookie| {
+            let session = cookie["session"].as_bool().unwrap_or(false);
+            let same_site = match cookie["sameSite"].as_str() {
+                Some("Strict") => crate::migration::SameSite::Strict,
+                Some("Lax") => crate::migration::SameSite::Lax,
+                Some("None") => crate::migration::SameSite::None,
+                _ => crate::migration::SameSite::Unspecified,
+            };
+            Some(StoredCookie {
+                name: cookie["name"].as_str()?.to_string(),
+                value: cookie["value"].as_str().unwrap_or_default().to_string(),
+                domain: cookie["domain"].as_str().unwrap_or_default().to_string(),
+                path: cookie["path"].as_str().unwrap_or("/").to_string(),
+                expires_unix_s: (!session)
+                    .then(|| cookie["expires"].as_f64())
+                    .flatten()
+                    .map(|expires| expires as i64),
+                is_session: session,
+                secure: cookie["secure"].as_bool().unwrap_or(false),
+                http_only: cookie["httpOnly"].as_bool().unwrap_or(false),
+                same_site,
+            })
+        })
+        .collect()
+}
+
+thread_local! {
+    /// Pages waiting for an answer from a system dialog on another thread.
+    static ASKING: RefCell<HashMap<u64, cef_view::ContentView>> = RefCell::default();
+    static NEXT_ASK: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
+}
+
+/// Keeps a page until its dialog is answered; the key to find it by.
+fn keep_asking(page: cef_view::ContentView) -> u64 {
+    let key = NEXT_ASK.get();
+    NEXT_ASK.set(key + 1);
+    ASKING.with_borrow_mut(|asking| asking.insert(key, page));
+    key
+}
+
+fn take_asking(key: u64) -> Option<cef_view::ContentView> {
+    ASKING.with_borrow_mut(|asking| asking.remove(&key))
+}
+
+/// `alert`, `confirm` or "leave this page?" in the system's message box.
+/// A `prompt` is answered "cancelled": a message box takes no text.
+fn ask_in_message_box(
+    owner: isize,
+    page: cef_view::ContentView,
+    id: u64,
+    kind: cef_view::DialogKind,
+    origin: &str,
+    message: &str,
+) {
+    use cef_view::DialogKind;
+    if kind == DialogKind::Prompt {
+        page.answer_dialog(id, false, None);
+        return;
+    }
+    let key = keep_asking(page);
+    let title = if origin.is_empty() {
+        crate::PRODUCT_NAME.to_string()
+    } else {
+        origin.to_string()
+    };
+    let text = match kind {
+        DialogKind::BeforeUnload { .. } => {
+            "Leave this page? Changes you made may not be saved.".to_string()
+        }
+        _ => message.to_string(),
+    };
+    let with_cancel = !matches!(kind, DialogKind::Alert);
+    let spawned = std::thread::Builder::new()
+        .name("velocity-page-dialog".into())
+        .spawn(move || {
+            use windows::{
+                core::HSTRING,
+                Win32::{
+                    Foundation::HWND,
+                    UI::WindowsAndMessaging::{
+                        MessageBoxW, IDOK, MB_ICONINFORMATION, MB_OK, MB_OKCANCEL, MB_SETFOREGROUND,
+                    },
+                },
+            };
+            let style = if with_cancel { MB_OKCANCEL } else { MB_OK };
+            // SAFETY: a modal message box owned by the browser's window.
+            let answer = unsafe {
+                MessageBoxW(
+                    Some(HWND(owner as *mut _)),
+                    &HSTRING::from(text.as_str()),
+                    &HSTRING::from(title.as_str()),
+                    style | MB_ICONINFORMATION | MB_SETFOREGROUND,
+                )
+            };
+            let ok = answer == IDOK;
+            super::cef::on_main_thread(move || {
+                if let Some(page) = take_asking(key) {
+                    page.answer_dialog(id, ok, None);
+                }
+            });
+        });
+    if spawned.is_err() {
+        if let Some(page) = take_asking(key) {
+            page.answer_dialog(id, false, None);
+        }
+    }
+}
+
+/// The page asks for files: the system's dialog, on a thread of its own.
+fn ask_for_files(
+    owner: isize,
+    page: cef_view::ContentView,
+    id: u64,
+    mode: cef_view::FileDialogKind,
+    title: &str,
+) {
+    let key = keep_asking(page);
+    let title = title.to_string();
+    let spawned = std::thread::Builder::new()
+        .name("velocity-file-dialog".into())
+        .spawn(move || {
+            use windows::Win32::System::Com::{
+                CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+            };
+            // SAFETY: COM is prepared for this thread and released by it.
+            let prepared =
+                unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) }
+                    .is_ok();
+            let chosen = pick_files(owner, mode, &title).unwrap_or_else(|err| {
+                tracing::warn!(%err, "the file dialog failed");
+                None
+            });
+            if prepared {
+                // SAFETY: pairs the successful CoInitializeEx above.
+                unsafe { CoUninitialize() };
+            }
+            super::cef::on_main_thread(move || {
+                if let Some(page) = take_asking(key) {
+                    page.choose_files(id, chosen);
+                }
+            });
+        });
+    if spawned.is_err() {
+        if let Some(page) = take_asking(key) {
+            page.choose_files(id, None);
+        }
+    }
+}
+
+/// The system's open (or save) dialog; the files chosen, `None` if none.
+fn pick_files(
+    owner: isize,
+    mode: cef_view::FileDialogKind,
+    title: &str,
+) -> windows::core::Result<Option<Vec<std::path::PathBuf>>> {
+    use cef_view::FileDialogKind;
+    use std::os::windows::ffi::OsStringExt;
+    use windows::{
+        core::HSTRING,
+        Win32::{
+            Foundation::{ERROR_CANCELLED, HWND},
+            System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER},
+            UI::Shell::{
+                FileOpenDialog, FileSaveDialog, IFileDialog, IFileOpenDialog, IFileSaveDialog,
+                IShellItem, FOS_ALLOWMULTISELECT, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS,
+                SIGDN_FILESYSPATH,
+            },
+        },
+    };
+    let path_of = |item: &IShellItem| -> windows::core::Result<std::path::PathBuf> {
+        // SAFETY: the string the shell allocates is freed once copied.
+        unsafe {
+            let name = item.GetDisplayName(SIGDN_FILESYSPATH)?;
+            let path = std::ffi::OsString::from_wide(name.as_wide());
+            CoTaskMemFree(Some(name.0 as *const _));
+            Ok(std::path::PathBuf::from(path))
+        }
+    };
+    let owner = (owner != 0).then_some(HWND(owner as *mut _));
+    // SAFETY: COM objects used on the thread that made them (COM prepared).
+    unsafe {
+        if mode == FileDialogKind::Save {
+            let dialog: IFileSaveDialog =
+                CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)?;
+            if !title.is_empty() {
+                dialog.SetTitle(&HSTRING::from(title))?;
+            }
+            match dialog.Show(owner) {
+                Ok(()) => {}
+                Err(err) if err.code() == ERROR_CANCELLED.to_hresult() => return Ok(None),
+                Err(err) => return Err(err),
+            }
+            return Ok(Some(vec![path_of(&dialog.GetResult()?)?]));
+        }
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+        let mut options = dialog.GetOptions()? | FOS_FORCEFILESYSTEM;
+        match mode {
+            FileDialogKind::OpenMultiple => options |= FOS_ALLOWMULTISELECT,
+            FileDialogKind::OpenFolder => options |= FOS_PICKFOLDERS,
+            _ => {}
+        }
+        dialog.SetOptions(options)?;
+        if !title.is_empty() {
+            IFileDialog::SetTitle(&dialog, &HSTRING::from(title))?;
+        }
+        match dialog.Show(owner) {
+            Ok(()) => {}
+            Err(err) if err.code() == ERROR_CANCELLED.to_hresult() => return Ok(None),
+            Err(err) => return Err(err),
+        }
+        let items = dialog.GetResults()?;
+        let mut paths = Vec::new();
+        for index in 0..items.GetCount()? {
+            paths.push(path_of(&items.GetItemAt(index)?)?);
+        }
+        Ok(Some(paths))
     }
 }

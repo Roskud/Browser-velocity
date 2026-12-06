@@ -113,6 +113,17 @@ impl Context {
         })
     }
 
+    /// The context a made page lives in (it is set up already).
+    pub(super) fn from_request_context(inner: RequestContext) -> Context {
+        let state = Rc::new(State::default());
+        state.settle(Ok(()));
+        Context {
+            inner,
+            state,
+            private: false,
+        }
+    }
+
     /// Runs `ready` once the context is set up (at once if it is), with the
     /// error if it could not be: then nothing may be loaded in it.
     pub fn when_ready(&self, ready: impl FnOnce(Result<(), String>) + 'static) {
