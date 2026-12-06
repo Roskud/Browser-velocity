@@ -11,6 +11,7 @@ use std::{
     collections::HashMap,
     path::PathBuf,
     rc::Rc,
+    sync::Arc,
 };
 
 use cef::*;
@@ -219,6 +220,70 @@ pub struct Owner {
     pub download_path: DownloadPath,
     /// Whether a navigation may go ahead; refused ones are not started.
     pub navigation: NavigationPolicy,
+    /// The policy of the network thread: the content filter.
+    pub net: Arc<NetPolicy>,
+}
+
+/// A request the content filter stopped (reported from CEF's IO thread).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockedRequest {
+    pub url: String,
+    pub page_host: String,
+}
+
+/// What reports a blocked request; called on CEF's IO thread.
+pub type BlockedReport = Box<dyn Fn(BlockedRequest) + Send + Sync>;
+
+/// The part of the browser's policy that runs on CEF's IO thread: only
+/// things that may be shared between threads.
+#[derive(Default)]
+pub struct NetPolicy {
+    /// The content filter (ads and trackers), if blocking applies here.
+    pub filter: Option<Arc<crate::privacy::FilterShared>>,
+    pub blocked: Option<BlockedReport>,
+}
+
+/// The host of an address, if it has one.
+fn host_of(url: &str) -> Option<String> {
+    url::Url::parse(url)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
+}
+
+impl NetPolicy {
+    /// Whether a request is stopped. A page the user opens is checked as
+    /// such (the filter blocks it only when it is on the list itself).
+    pub fn blocks(&self, url: &str, page_url: &str, main_frame: bool) -> bool {
+        use crate::privacy::filter::RequestKind;
+        let Some(filter) = &self.filter else {
+            return false;
+        };
+        if !filter.is_enabled() {
+            return false;
+        }
+        let Some(host) = host_of(url) else {
+            return false;
+        };
+        let page_host = host_of(page_url).unwrap_or_else(|| host.clone());
+        if !filter.protects(&page_host) {
+            return false;
+        }
+        let kind = if main_frame {
+            RequestKind::MainFrame
+        } else {
+            RequestKind::Subresource
+        };
+        let blocked = filter.current().should_block(&host, &page_host, kind);
+        if blocked {
+            if let Some(report) = &self.blocked {
+                report(BlockedRequest {
+                    url: url.to_string(),
+                    page_host,
+                });
+            }
+        }
+        blocked
+    }
 }
 
 /// The browser's navigation policy.
@@ -711,12 +776,58 @@ wrap_dialog_handler! {
     }
 }
 
+wrap_resource_request_handler! {
+    struct Resources {
+        net: Arc<NetPolicy>,
+    }
+
+    impl ResourceRequestHandler {
+        fn on_before_resource_load(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            request: Option<&mut Request>,
+            _callback: Option<&mut Callback>,
+        ) -> ReturnValue {
+            let Some(request) = request else {
+                return ReturnValue::CONTINUE;
+            };
+            let url = CefString::from(&request.url()).to_string();
+            // The top-level site, as the request itself carries it.
+            let page = CefString::from(&request.first_party_for_cookies()).to_string();
+            let main_frame = request.resource_type() == ResourceType::MAIN_FRAME;
+            if self.net.blocks(&url, &page, main_frame) {
+                ReturnValue::CANCEL
+            } else {
+                ReturnValue::CONTINUE
+            }
+        }
+    }
+}
+
 wrap_request_handler! {
     struct Requests {
         shared: Rc<Shared>,
+        net: Arc<NetPolicy>,
     }
 
     impl RequestHandler {
+        // Called on CEF's IO thread: only `net` is touched here.
+        #[allow(clippy::too_many_arguments)]
+        fn resource_request_handler(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            _request: Option<&mut Request>,
+            _is_navigation: ::std::os::raw::c_int,
+            _is_download: ::std::os::raw::c_int,
+            _request_initiator: Option<&CefString>,
+            _disable_default_handling: Option<&mut ::std::os::raw::c_int>,
+        ) -> Option<ResourceRequestHandler> {
+            self.net.filter.as_ref()?;
+            Some(Resources::new(self.net.clone()))
+        }
+
         fn on_before_browse(
             &self,
             _browser: Option<&mut Browser>,
@@ -844,7 +955,7 @@ wrap_client! {
         }
 
         fn request_handler(&self) -> Option<RequestHandler> {
-            Some(Requests::new(self.shared.clone()))
+            Some(Requests::new(self.shared.clone(), self.shared.owner.net.clone()))
         }
 
         fn display_handler(&self) -> Option<DisplayHandler> {

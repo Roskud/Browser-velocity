@@ -42,6 +42,9 @@ const LIMIT: Duration = Duration::from_secs(90);
 /// Requests that came to the server as to a proxy.
 static PROXIED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+/// Requests the content filter stopped.
+static BLOCKED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 /// A name nothing resolves: a page under it loads only through the proxy.
 const PROXIED_URL: &str = "http://velocity-check.invalid/page";
 
@@ -82,7 +85,7 @@ fn serve() -> u16 {
                     "text/html; charset=utf-8",
                     "",
                     format!(
-                        "<!doctype html><html><head><meta charset=\"utf-8\"><title>{TITLE}</title></head><body><p>CEF</p><script>window.ipc.postMessage('velocity: hello from the page')</script></body></html>"
+                        "<!doctype html><html><head><meta charset=\"utf-8\"><title>{TITLE}</title></head><body><p>CEF</p><img src=\"http://ad.doubleclick.net/velocity-check.gif\" alt=\"\"><script>window.ipc.postMessage('velocity: hello from the page')</script></body></html>"
                     )
                     .into_bytes(),
                 )
@@ -203,6 +206,14 @@ pub fn run(report: &Path) -> i32 {
                 Some(downloads.join(name))
             }),
             navigation: Box::new(|_| true),
+            net: Arc::new(super::view::NetPolicy {
+                filter: Some(Arc::new(crate::privacy::FilterShared::default())),
+                blocked: Some(Box::new(|request| {
+                    if request.url.contains("doubleclick.net") {
+                        BLOCKED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                })),
+            }),
         }
     };
     let url = format!("http://127.0.0.1:{port}/page");
@@ -265,6 +276,7 @@ pub fn run(report: &Path) -> i32 {
                 events: Box::new(move |event| events.borrow_mut().push(event)),
                 download_path: Box::new(|_| None),
                 navigation: Box::new(|_| true),
+                net: Default::default(),
             },
         );
         view.map(|view| (private, view))
@@ -472,6 +484,7 @@ fn write_report(path: &Path, found: &Found, failure: Option<&str>, started: Inst
         }),
         "private_title_ms": found.private_title_ms,
         "private_error": found.private_error,
+    "blocked_requests": BLOCKED.load(std::sync::atomic::Ordering::SeqCst),
         "proxied_requests": PROXIED.load(std::sync::atomic::Ordering::SeqCst),
         "confirm_json": found.confirm_json,
         "total_ms": started.elapsed().as_millis(),
@@ -498,6 +511,10 @@ fn write_report(path: &Path, found: &Found, failure: Option<&str>, started: Inst
             "private_context_only_through_the_proxy",
             found.private_title_ms.is_some()
                 && PROXIED.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+        ),
+        (
+            "ad_request_blocked",
+            BLOCKED.load(std::sync::atomic::Ordering::SeqCst) >= 1,
         ),
         ("find_in_page", found.find_matches.is_some_and(|n| n >= 1)),
         (
