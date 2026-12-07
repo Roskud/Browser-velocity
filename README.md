@@ -22,7 +22,7 @@ Chromium Embedded Framework (CEF). Установка Edge WebView2 Runtime дл
 проверки. [Отчёт самотеста](https://github.com/Roskud/Browser-velocity/actions/runs/47746685034) ·
 [План переноса](docs/CEF.md).
 
-Версия 0.1.61. [Скачать последнюю сборку](https://github.com/Roskud/Browser-velocity/releases/latest) ·
+Версия 0.1.62. Предварительная сборка CEF доступна выше. [Скачать стабильную сборку](https://github.com/Roskud/Browser-velocity/releases/latest) ·
 [Сайт браузера](https://roskud.github.io/Browser-velocity/).
 
 ![Вкладки и адресная строка Velocity Browser, тёмная тема](docs/screenshot-chrome.png)
