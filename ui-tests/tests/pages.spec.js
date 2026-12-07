@@ -96,21 +96,30 @@ test("settings: About Velocity shows a newer version, installs it and turns the 
   expect(errors).toEqual([]);
 });
 
-test("settings: About Velocity says the browser is up to date and checks on demand", async ({ page }) => {
-  const errors = await open(page, "settings", { "page.init": { ...require("../mock-host").defaults["page.init"], section: "about" } });
-  await expect(page.locator(".about-status")).toHaveText("Velocity is up to date");
-  await expect(page.locator(".about-hero")).toContainText("Version 0.1.0 (official build), 64-bit");
-  await expect(page.locator(".about-hero")).toContainText("Microsoft Edge WebView2 (Chromium) · 157.0.4341.60");
-  await page.locator('[data-action="check-update"]').click();
-  expect(await count(page, "update.check")).toBe(1);
-  // Support details are in words, not internal names.
-  const details = page.locator(".section", { hasText: "Support details" });
-  await expect(details).toContainText("Through Velocity's proxy");
-  await expect(details).toContainText("Encrypted for your Windows account");
-  await expect(details).not.toContainText("Gateway");
-  await expect(details).not.toContainText("DPAPI");
-  expect(errors).toEqual([]);
-});
+for (const [engine, version] of [
+  ["Microsoft Edge WebView2 (Chromium)", "157.0.4341.60"],
+  ["Chromium (CEF)", "158.0.8127.108"],
+]) {
+  test(`settings: About Velocity shows ${engine} and checks for updates on demand`, async ({ page }) => {
+    const { defaults } = require("../mock-host");
+    const errors = await open(page, "settings", {
+      "page.init": { ...defaults["page.init"], section: "about" },
+      "app.info": { ...defaults["app.info"], engine, engine_version: version },
+    });
+    await expect(page.locator(".about-status")).toHaveText("Velocity is up to date");
+    await expect(page.locator(".about-hero")).toContainText("Version 0.1.0 (official build), 64-bit");
+    await expect(page.locator(".about-hero")).toContainText(`${engine} · ${version}`);
+    await page.locator('[data-action="check-update"]').click();
+    expect(await count(page, "update.check")).toBe(1);
+    // Support details are in words, not internal names.
+    const details = page.locator(".section", { hasText: "Support details" });
+    await expect(details).toContainText("Through Velocity's proxy");
+    await expect(details).toContainText("Encrypted for your Windows account");
+    await expect(details).not.toContainText("Gateway");
+    await expect(details).not.toContainText("DPAPI");
+    expect(errors).toEqual([]);
+  });
+}
 
 test("settings: a pending restart is announced and reset asks first", async ({ page }) => {
   const { defaults } = require("../mock-host");
