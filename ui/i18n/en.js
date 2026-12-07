@@ -1014,7 +1014,7 @@ export default {
   "set.protection": "Protection",
   "set.network": "Network",
   "set.tracking": "Tracking prevention",
-  "set.tracking.desc": "Blocks known trackers.",
+  "set.tracking.desc": "Blocks known trackers; Strict also blocks third-party cookies and asks sites not to track.",
   "set.tracking.off": "Off",
   "set.tracking.basic": "Basic",
   "set.tracking.balanced": "Balanced",

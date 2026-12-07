@@ -1016,7 +1016,7 @@ export default {
   "set.protection": "Защита",
   "set.network": "Сеть",
   "set.tracking": "Защита от отслеживания",
-  "set.tracking.desc": "Блокирует известные трекеры.",
+  "set.tracking.desc": "Блокирует известные трекеры; строгая — ещё и сторонние cookie, и просит сайты не следить.",
   "set.tracking.off": "Выключена",
   "set.tracking.basic": "Базовая",
   "set.tracking.balanced": "Сбалансированная",

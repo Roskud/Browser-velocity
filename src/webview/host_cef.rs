@@ -110,6 +110,34 @@ pub fn stray_pages() -> Vec<(String, String)> {
         .collect()
 }
 
+/// What a level of tracking prevention asks of Chromium itself, besides the
+/// content filter's blocking of known trackers: Strict refuses third-party
+/// cookies and asks pages not to track (`DNT` - only then: a header few
+/// browsers send makes the user stand out).
+fn apply_tracking(context: &Context, level: crate::settings::TrackingLevel) {
+    use crate::settings::TrackingLevel;
+    let wanted = [
+        (
+            "enable_do_not_track",
+            serde_json::json!(level == TrackingLevel::Strict),
+        ),
+        (
+            // Chromium's cookie controls: 0 allows, 1 blocks third-party
+            // cookies.
+            "profile.cookie_controls_mode",
+            serde_json::json!(i32::from(level == TrackingLevel::Strict)),
+        ),
+    ];
+    for (name, value) in wanted {
+        if context.preference(name).as_ref() == Some(&value) {
+            continue;
+        }
+        if let Err(err) = context.set_preference(name, &value) {
+            tracing::debug!(name, %err, "a preference of tracking prevention could not be set");
+        }
+    }
+}
+
 /// What the engine saves without asking Velocity (an extension's downloads,
 /// which no page of Velocity's has) goes to Velocity's download folder too.
 fn downloads_go_to(context: &Rc<Context>, dir: &std::path::Path) {
@@ -960,6 +988,12 @@ fn create_page_view(
     let url = spec.url.clone().unwrap_or_else(|| "about:blank".into());
     let request_context = context_of(context, spec.private)?;
     downloads_go_to(&request_context, &spec.settings.download_dir);
+    let (target, level) = (request_context.clone(), spec.settings.tracking);
+    request_context.when_ready(move |ready| {
+        if ready.is_ok() {
+            apply_tracking(&target, level);
+        }
+    });
     let view = cef_view::ContentView::create_with(
         hwnd_of(parent.window),
         pixels(parent.window, spec.bounds),
@@ -1753,9 +1787,13 @@ impl ContentView {
         true
     }
 
-    /// Chromium has no tracking prevention levels of Edge's; the content
-    /// filter does that work.
-    pub fn set_tracking_prevention(&self, _level: crate::settings::TrackingLevel) {}
+    /// Known trackers are the content filter's to block; the level also
+    /// sets what Chromium does itself (see [`apply_tracking`]).
+    pub fn set_tracking_prevention(&self, level: crate::settings::TrackingLevel) {
+        if let Some(context) = self.view.context() {
+            apply_tracking(&context, level);
+        }
+    }
 
     /// Every cookie of this view's profile (read through DevTools, CEF
     /// pumped while it answers).
