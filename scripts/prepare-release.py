@@ -21,6 +21,8 @@ import pathlib
 import re
 import shutil
 import sys
+import zipfile
+import zlib
 
 
 def fail(message: str) -> None:
@@ -126,17 +128,50 @@ def main() -> None:
             f"not for {version}"
         )
 
+    built_engine = built.get("environment", {}).get("engine", "")
+    installed_engine = installed.get("environment", {}).get("engine", "")
+    cef = "CEF" in built_engine
+    if cef != ("CEF" in installed_engine):
+        fail("the built and installed copies used different engines")
+    portable = f"VelocityBrowser-{version}-windows-x64.zip" if cef else "velocity.exe"
     setup = f"VelocityBrowser-{version}-setup.exe"
-    for name in (setup, "velocity.exe"):
+    for name in (setup, portable, "velocity.exe"):
         if not (dist / name).is_file():
             fail(f"{name} is not in the build")
 
+    if cef:
+        # Never publish a CEF executable without its runtime, or a ZIP
+        # carrying a different executable from the tested and signed one.
+        try:
+            with zipfile.ZipFile(dist / portable) as archive:
+                required = {"velocity.exe", "libcef.dll", "chrome_elf.dll", "resources.pak",
+                            "chrome_100_percent.pak", "chrome_200_percent.pak", "icudtl.dat",
+                            "v8_context_snapshot.bin", "vk_swiftshader_icd.json", "CREDITS.html",
+                            "LICENSES-THIRD-PARTY.txt", "d3dcompiler_47.dll", "dxcompiler.dll",
+                            "vk_swiftshader.dll", "vulkan-1.dll"}
+                missing = required - set(archive.namelist())
+                locales = [entry for entry in archive.infolist()
+                           if entry.filename.startswith("locales/") and entry.filename.endswith(".pak")]
+                if missing or not locales:
+                    fail(f"the CEF portable ZIP lacks runtime files: {sorted(missing)}")
+                if any(archive.getinfo(name).file_size == 0 for name in required) or any(
+                    entry.file_size == 0 for entry in locales
+                ):
+                    fail("the CEF portable ZIP contains an empty required file")
+                damaged = archive.testzip()
+                if damaged is not None:
+                    fail(f"the CEF portable ZIP contains a damaged file: {damaged}")
+                if archive.read("velocity.exe") != (dist / "velocity.exe").read_bytes():
+                    fail("the portable CEF executable differs from the tested build")
+        except (OSError, zipfile.BadZipFile, KeyError, RuntimeError, zlib.error) as error:
+            fail(f"the CEF portable ZIP could not be verified: {error}")
+
     out.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(dist / setup, out / setup)
-    shutil.copyfile(dist / "velocity.exe", out / "velocity.exe")
+    shutil.copyfile(dist / portable, out / portable)
     shutil.copyfile(root / "THIRD-PARTY-NOTICES.md", out / "LICENSES-THIRD-PARTY.txt")
 
-    names = [setup, "velocity.exe", "LICENSES-THIRD-PARTY.txt"]
+    names = [setup, portable, "LICENSES-THIRD-PARTY.txt"]
     sums = []
     for name in names:
         digest = hashlib.sha256((out / name).read_bytes()).hexdigest()
@@ -157,7 +192,7 @@ def main() -> None:
     )
     where = ", ".join(part for part in (environment.get("os"), engine) if part)
     where = f" ({where})" if where else ""
-    exe_size, setup_size = size("velocity.exe"), size(setup)
+    exe_size, setup_size = size(portable), size(setup)
     built_steps, installed_steps = steps(built), steps(installed)
     checksums = "\n".join(sums)
     signature = signing_note(signing(dist))
@@ -168,6 +203,15 @@ def main() -> None:
         changes = unwrapped(changelog_section(changelog.read_text(encoding="utf-8"), version))
     changes = f"## Что в этой версии\n\n{changes}\n\n" if changes else ""
 
+    engine_name = "Chromium/CEF" if cef else "WebView2"
+    portable_description = (
+        "Браузер вместе с Chromium/CEF: распакуйте весь архив и запустите velocity.exe."
+        if cef else "Браузер одним файлом: запускается без установки."
+    )
+    runtime_note = (
+        "Chromium/CEF включён в установщик и ZIP. WebView2 Runtime не требуется."
+        if cef else "Нужен Microsoft Edge WebView2 Runtime. В Windows 11 он есть изначально; если его нет, установщик предложит скачать его с сайта Microsoft."
+    )
     notes = f"""Velocity Browser {version} для Windows 10 и 11 (x64).
 
 ## Что скачать
@@ -175,13 +219,13 @@ def main() -> None:
 | Файл | Что это |
 | --- | --- |
 | `{setup}` ({setup_size}) | Установщик. Права администратора не нужны: ставит программу для текущего пользователя и создаёт ярлыки. |
-| `velocity.exe` ({exe_size}) | Браузер одним файлом: запускается без установки. |
+| `{portable}` ({exe_size}) | {portable_description} |
 | `LICENSES-THIRD-PARTY.txt` | Лицензии сторонних компонентов. |
 | `SHA256SUMS.txt` | Контрольные суммы файлов. |
 
 ## Перед запуском
 
-- Нужен Microsoft Edge WebView2 Runtime. В Windows 11 он есть изначально; если его нет, установщик предложит скачать его с сайта Microsoft.
+- {runtime_note}
 {signature}
 - Обновление: начиная с 0.1.7 браузер сам сообщает о новой версии и ставит её по кнопке «Обновить» (Настройки → «Основные» → «Обновления»). Можно и вручную — запустить установщик поверх прежней версии; данные сохраняются.
 - Установка, обновление и удаление: [docs/INSTALL.md]({blob}/docs/INSTALL.md).
@@ -190,7 +234,7 @@ def main() -> None:
 
 Именно эти файлы собраны и проверены в [одном запуске CI]({run_url}){where}:
 
-- сквозной самотест на настоящем WebView2 — пройдено шагов: {built_steps}. Среди них навигация и вкладки, загрузка файла, блокировка трекера и всплывающих окон, вкладка через прокси с паролем из защищённого хранилища, отказ прокси без перехода на прямое соединение, очистка данных, приватное окно, недоступность команд браузера и внутренних страниц для сайтов;
+- сквозной самотест на настоящем {engine_name} — пройдено шагов: {built_steps}. Среди них навигация и вкладки, загрузка файла, блокировка трекера и всплывающих окон, вкладка через прокси с паролем из защищённого хранилища, отказ прокси без перехода на прямое соединение, очистка данных, приватное окно, недоступность команд браузера и внутренних страниц для сайтов;
 - установщик: тихая установка, тот же самотест для установленной копии (пройдено шагов: {installed_steps}), удаление с сохранением данных пользователя;
 - модульные и интеграционные тесты на Windows и Linux, тесты интерфейса.
 

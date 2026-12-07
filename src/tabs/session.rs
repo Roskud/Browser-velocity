@@ -211,6 +211,22 @@ pub fn rotate_at_startup(conn: &Connection) -> storage::Result<Option<Session>> 
     Ok(last)
 }
 
+/// A supervisor can restart us before the first new session is saved.
+/// Keep `current` intact during startup, including an empty private-only
+/// session; retrying must neither lose tabs nor resurrect an older run.
+pub fn begin_supervised_run(
+    conn: &Connection,
+    recovering: bool,
+) -> storage::Result<Option<Session>> {
+    let last = load(conn, "current")?;
+    if !recovering {
+        if let Some(session) = last.as_ref().filter(|session| !session.is_empty()) {
+            save(conn, "previous", session)?;
+        }
+    }
+    Ok(last)
+}
+
 pub fn save_closed_tabs(conn: &mut Connection, strip: &TabStrip) -> storage::Result<()> {
     let tx = conn.transaction()?;
     tx.execute("DELETE FROM closed_tabs", [])?;
@@ -332,6 +348,35 @@ mod tests {
         // A second start-up with no session must not wipe `previous`.
         assert_eq!(rotate_at_startup(&conn).unwrap(), None);
         assert!(load(&conn, "previous").unwrap().is_some());
+    }
+
+    #[test]
+    fn a_crash_before_ready_keeps_the_session_for_another_attempt() {
+        let conn = open_memory_connection(&PROFILE_SCHEMA).unwrap();
+        let session = Session {
+            windows: vec![snapshot_window(&sample_strip(), None)],
+            clean_exit: false,
+            ..Default::default()
+        };
+        save(&conn, "current", &session).unwrap();
+        assert_eq!(
+            begin_supervised_run(&conn, false).unwrap(),
+            Some(session.clone())
+        );
+        for _ in 0..3 {
+            assert_eq!(
+                begin_supervised_run(&conn, true).unwrap(),
+                Some(session.clone())
+            );
+            assert_eq!(load(&conn, "current").unwrap(), Some(session.clone()));
+        }
+        assert_eq!(load(&conn, "previous").unwrap(), Some(session.clone()));
+        // A private-only run saved no windows. Its retry must not resurrect
+        // the normal windows still present in the older `previous` record.
+        let empty = Session::default();
+        save(&conn, "current", &empty).unwrap();
+        assert_eq!(begin_supervised_run(&conn, true).unwrap(), Some(empty));
+        assert_eq!(load(&conn, "previous").unwrap(), Some(session));
     }
 
     #[test]

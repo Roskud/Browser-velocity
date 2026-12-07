@@ -60,6 +60,11 @@ fn main() {
         return;
     }
 
+    #[cfg(all(windows, target_arch = "x86_64", feature = "cef-engine"))]
+    if let Some(code) = velocity_browser::app::supervisor::bootstrap(&args) {
+        std::process::exit(code);
+    }
+
     #[cfg(shell)]
     {
         let code = velocity_browser::app::shell::run(args, metrics);

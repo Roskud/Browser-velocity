@@ -628,7 +628,10 @@ pub struct SelfTest {
     toolbar_before_crash: Option<(String, TabId, String)>,
     #[cfg(all(windows, feature = "cef-engine"))]
     tab_before_crash: Option<(TabId, String, String, crate::webview::events::ViewId, bool)>,
+    #[cfg(not(all(windows, target_arch = "x86_64", feature = "cef-engine")))]
     engine_exit: Option<(crate::webview::events::ViewId, TabId, String, String)>,
+    #[cfg(all(windows, target_arch = "x86_64", feature = "cef-engine"))]
+    cef_engine_exit: Option<super::recovery_probe::RecoveryCheck>,
     finished: bool,
     /// The stand-in upstream proxy of the proxy steps.
     proxy: Option<ProxyFixture>,
@@ -1301,7 +1304,10 @@ impl SelfTest {
             toolbar_before_crash: None,
             #[cfg(all(windows, feature = "cef-engine"))]
             tab_before_crash: None,
+            #[cfg(not(all(windows, target_arch = "x86_64", feature = "cef-engine")))]
             engine_exit: None,
+            #[cfg(all(windows, target_arch = "x86_64", feature = "cef-engine"))]
+            cef_engine_exit: None,
             finished: false,
             proxy: None,
             blocking_tab: None,
@@ -9292,6 +9298,37 @@ fn step_toolbar_renderer_exit(test: &mut SelfTest, app: &mut App, _first: bool) 
 /// system would end it). The window must come back by itself - a new
 /// toolbar, the tab on screen with its page loaded again, and a word to the
 /// user - instead of staying black until the browser is restarted.
+#[cfg(all(windows, target_arch = "x86_64", feature = "cef-engine"))]
+fn step_engine_exit(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    if first {
+        let root = app.core.paths.root().join(format!(
+            "selftest-cef-recovery-{}-{}",
+            std::process::id(),
+            crate::storage::now_ms()
+        ));
+        let urls = vec![test.server.url("/page1"), test.server.url("/page2")];
+        match super::recovery_probe::RecoveryCheck::start(root, urls) {
+            Ok(check) => test.cef_engine_exit = Some(check),
+            Err(error) => return Poll::Fail(error),
+        }
+    }
+    let Some(check) = test.cef_engine_exit.as_mut() else {
+        return Poll::Fail("the recovery fixture was not started".into());
+    };
+    match check.poll() {
+        Ok(Some(detail)) => {
+            test.cef_engine_exit.take();
+            Poll::Pass(detail)
+        }
+        Ok(None) => Poll::Pending,
+        Err(error) => {
+            test.cef_engine_exit.take();
+            Poll::Fail(error)
+        }
+    }
+}
+
+#[cfg(not(all(windows, target_arch = "x86_64", feature = "cef-engine")))]
 fn step_engine_exit(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     if !cfg!(windows) {
         return Poll::Skip("the engine's processes are WebView2's".into());

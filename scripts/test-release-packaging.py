@@ -1,0 +1,118 @@
+"""Release gates, exercised with small synthetic artifacts, never published."""
+
+import json
+import pathlib
+import subprocess
+import sys
+import tempfile
+import unittest
+import zipfile
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+VERSION = "0.1.63"
+RUNTIME = {
+    "libcef.dll", "chrome_elf.dll", "resources.pak", "chrome_100_percent.pak",
+    "chrome_200_percent.pak", "icudtl.dat", "v8_context_snapshot.bin",
+    "vk_swiftshader_icd.json", "CREDITS.html", "LICENSES-THIRD-PARTY.txt",
+    "d3dcompiler_47.dll", "dxcompiler.dll", "vk_swiftshader.dll", "vulkan-1.dll",
+    "locales/ru.pak",
+}
+
+
+class ReleaseGates(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = pathlib.Path(self.temporary.name)
+        self.dist = self.root / "dist"
+        self.dist.mkdir()
+        self.out = self.root / "release"
+        (self.dist / "velocity.exe").write_bytes(b"the tested executable")
+        (self.dist / f"VelocityBrowser-{VERSION}-setup.exe").write_bytes(b"installer fixture")
+        self.report("Chromium (CEF)")
+        self.archive()
+
+    def report(self, engine, *, installed_engine=None, ok=True):
+        for name, value in (("default", engine), ("installed", installed_engine or engine)):
+            data = {"ok": ok, "failed": 0 if ok else 1, "passed": 1,
+                    "version": VERSION, "environment": {"engine": value}}
+            (self.dist / f"selftest-report-{name}.json").write_text(json.dumps(data))
+
+    def archive(self, *, omit=None, executable=b"the tested executable", empty=None):
+        with zipfile.ZipFile(self.dist / f"VelocityBrowser-{VERSION}-windows-x64.zip", "w") as archive:
+            for name in RUNTIME - set(omit or ()):
+                archive.writestr(name, b"" if name == empty else b"runtime fixture")
+            archive.writestr("velocity.exe", executable)
+
+    def run_prepare(self):
+        return subprocess.run(
+            [sys.executable, "-X", "utf8", str(ROOT / "scripts/prepare-release.py"),
+             VERSION, "example/browser", "abc123", "https://example.test/ci", str(self.dist), str(self.out)],
+            capture_output=True, text=True, encoding="utf-8", check=False,
+        )
+
+    def assert_refused(self, text):
+        result = self.run_prepare()
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn(text, result.stdout)
+        self.assertFalse(self.out.exists())
+
+    def test_cef_publishes_zip_and_accurate_runtime_notes(self):
+        result = self.run_prepare()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse((self.out / "velocity.exe").exists())
+        self.assertTrue((self.out / f"VelocityBrowser-{VERSION}-windows-x64.zip").is_file())
+        notes = pathlib.Path(str(self.out) + ".notes.md").read_text(encoding="utf-8")
+        self.assertIn("WebView2 Runtime не требуется", notes)
+        self.assertIn("Chromium/CEF", notes)
+        self.assertNotIn("Нужен Microsoft Edge WebView2 Runtime", notes)
+
+    def test_webview2_keeps_its_standalone_download(self):
+        self.report("WebView2")
+        result = self.run_prepare()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue((self.out / "velocity.exe").is_file())
+        notes = pathlib.Path(str(self.out) + ".notes.md").read_text(encoding="utf-8")
+        self.assertIn("Нужен Microsoft Edge WebView2 Runtime", notes)
+
+    def test_cef_without_a_zip_is_refused(self):
+        (self.dist / f"VelocityBrowser-{VERSION}-windows-x64.zip").unlink()
+        self.assert_refused("is not in the build")
+
+    def test_incomplete_runtime_is_refused(self):
+        self.archive(omit={"libcef.dll"})
+        self.assert_refused("lacks runtime files")
+
+    def test_missing_locales_are_refused(self):
+        self.archive(omit={"locales/ru.pak"})
+        self.assert_refused("lacks runtime files")
+
+    def test_empty_runtime_file_is_refused(self):
+        self.archive(empty="resources.pak")
+        self.assert_refused("empty required file")
+
+    def test_empty_locale_is_refused(self):
+        self.archive(empty="locales/ru.pak")
+        self.assert_refused("empty required file")
+
+    def test_corrupt_runtime_data_is_refused(self):
+        path = self.dist / f"VelocityBrowser-{VERSION}-windows-x64.zip"
+        data = path.read_bytes()
+        path.write_bytes(data.replace(b"runtime fixture", b"damaged fixture", 1))
+        self.assert_refused("damaged file")
+
+    def test_different_executable_is_refused(self):
+        self.archive(executable=b"an untested executable")
+        self.assert_refused("differs from the tested build")
+
+    def test_different_engines_are_refused(self):
+        self.report("Chromium (CEF)", installed_engine="WebView2")
+        self.assert_refused("different engines")
+
+    def test_failed_browser_report_is_refused(self):
+        self.report("Chromium (CEF)", ok=False)
+        self.assert_refused("self-test did not pass")
+
+
+if __name__ == "__main__":
+    unittest.main()
