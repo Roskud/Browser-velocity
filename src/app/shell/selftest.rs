@@ -5994,7 +5994,7 @@ fn packages_of(root: &std::path::Path) -> Vec<Result<Vec<u8>, String>> {
                     .map_err(std::io::Error::other)?
                     .to_string_lossy()
                     .replace('\\', "/");
-                out.push(File::stored(&name, &std::fs::read(&path)?));
+                out.push(File::new(&name, &std::fs::read(&path)?));
             }
         }
         Ok(())

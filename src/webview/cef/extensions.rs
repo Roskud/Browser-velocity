@@ -65,6 +65,20 @@ enum Task {
     Report,
 }
 
+impl Task {
+    fn name(&self) -> String {
+        match self {
+            Task::List => "list".into(),
+            Task::Remove(id) => format!("remove {id}"),
+            Task::Install(wanted) => {
+                format!("install {} from {}", wanted.id, wanted.path.display())
+            }
+            Task::SetEnabled(id, on) => format!("set {id} enabled={on}"),
+            Task::Report => "report".into(),
+        }
+    }
+}
+
 /// Who hears what the engine did.
 type Done = Box<dyn FnOnce(EngineReport)>;
 
@@ -91,6 +105,16 @@ struct Job {
     /// the page that gives them to the profile first (see `prime`).
     proxy_login: Option<(String, String)>,
     primer: RefCell<Option<ContentView>>,
+    /// Its number among the jobs of this run (see `JOBS`), and whether it
+    /// has answered.
+    number: u64,
+    finished: Cell<bool>,
+}
+
+thread_local! {
+    /// The jobs under way, for the time limit to reach them by number.
+    static JOBS: RefCell<std::collections::HashMap<u64, std::rc::Weak<Job>>> = RefCell::default();
+    static NEXT_JOB: Cell<u64> = const { Cell::new(1) };
 }
 
 /// A page of an extension opened for it to remove itself.
@@ -141,7 +165,36 @@ pub fn carry_out(
         removal: RefCell::new(None),
         proxy_login,
         primer: RefCell::new(None),
+        number: NEXT_JOB.replace(NEXT_JOB.get() + 1),
+        finished: Cell::new(false),
     });
+    let number = job.number;
+    JOBS.with_borrow_mut(|jobs| jobs.insert(number, Rc::downgrade(&job)));
+    tracing::debug!(
+        job = number,
+        "extensions of a CEF profile: an order is carried out"
+    );
+    // An answer of the engine's that never comes - a page that is never
+    // made or loaded, a DevTools call that is never answered - ends the
+    // order at the time limit, reported as such.
+    let timer = std::thread::Builder::new()
+        .name("velocity-extensions-limit".into())
+        .spawn(move || {
+            std::thread::sleep(TIME_LIMIT);
+            super::on_main_thread(move || {
+                let job =
+                    JOBS.with_borrow(|jobs| jobs.get(&number).and_then(std::rc::Weak::upgrade));
+                if let Some(job) = job {
+                    job.fail(format!(
+                        "the engine did not answer within {} s",
+                        TIME_LIMIT.as_secs()
+                    ));
+                }
+            });
+        });
+    if let Err(err) = timer {
+        tracing::warn!(%err, "no time limit for an order of extensions");
+    }
     let ready = job.clone();
     context.when_ready(move |outcome| {
         if let Err(err) = outcome {
@@ -249,6 +302,20 @@ impl Job {
     }
 
     fn on_event(self: &Rc<Self>, event: ViewEvent) {
+        match &event {
+            ViewEvent::Created
+            | ViewEvent::Loaded(_)
+            | ViewEvent::CreateFailed(_)
+            | ViewEvent::LoadFailed { .. }
+            | ViewEvent::RendererGone { .. }
+            | ViewEvent::FileDialog { .. }
+            | ViewEvent::Closed => tracing::debug!(
+                job = self.number,
+                ?event,
+                "extensions of a CEF profile: the manager page"
+            ),
+            _ => {}
+        }
         match event {
             ViewEvent::Loaded(_) if !self.loaded.replace(true) => self.next(),
             ViewEvent::CreateFailed(err) => self.fail(format!("the manager page: {err}")),
@@ -286,16 +353,28 @@ impl Job {
         })
         .to_string();
         view.devtools_call("Runtime.evaluate", &params, move |answer| {
-            then(&job, outcome(answer));
+            let answer = outcome(answer);
+            if let Err(err) = &answer {
+                tracing::debug!(job = job.number, %err, "extensions of a CEF profile: the page answered");
+            }
+            then(&job, answer);
         });
     }
 
     /// The next task, or the end.
     fn next(self: &Rc<Self>) {
+        if self.finished.get() {
+            return;
+        }
         if self.started.elapsed() > TIME_LIMIT {
             return self.fail("the engine took too long".into());
         }
         let task = self.tasks.borrow_mut().pop_front();
+        tracing::debug!(
+            job = self.number,
+            task = task.as_ref().map(Task::name),
+            "extensions of a CEF profile: next"
+        );
         match task {
             None => self.finish(),
             Some(Task::List) => self.evaluate(script(LIST), |job, answer| {
@@ -541,12 +620,24 @@ impl Job {
     }
 
     fn fail(self: &Rc<Self>, why: String) {
-        tracing::warn!(%why, "extensions of a CEF profile");
+        if self.finished.get() {
+            return;
+        }
+        tracing::warn!(job = self.number, %why, "extensions of a CEF profile");
         self.report.borrow_mut().unavailable = Some(why);
         self.finish();
     }
 
     fn finish(self: &Rc<Self>) {
+        if self.finished.replace(true) {
+            return;
+        }
+        JOBS.with_borrow_mut(|jobs| jobs.remove(&self.number));
+        tracing::debug!(
+            job = self.number,
+            report = ?self.report.borrow(),
+            "extensions of a CEF profile: done"
+        );
         if let Some(primer) = self.primer.borrow_mut().take() {
             primer.close();
         }

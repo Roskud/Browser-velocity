@@ -142,6 +142,20 @@ fn carry_out_extension_plan(parent: isize, net: &mut NetContext) {
     }
 }
 
+/// A cookie of a view's profile, as far as the browser removes it again.
+pub struct SiteCookie {
+    pub name: String,
+    pub domain: String,
+    pub path: String,
+}
+
+impl SiteCookie {
+    /// The domain it is sent to (as `cookie::Cookie` has it under WebView2).
+    pub fn domain(&self) -> Option<&str> {
+        Some(self.domain.as_str())
+    }
+}
+
 impl NetContext {
     /// The roles of the engine's processes: CEF's are the browser's own,
     /// not one group per context, and are not told per context.
@@ -1566,7 +1580,7 @@ impl ContentView {
 
     /// Every cookie of this view's profile (read through DevTools, CEF
     /// pumped while it answers).
-    pub fn cookies(&self) -> Vec<wry::cookie::Cookie<'static>> {
+    pub fn cookies(&self) -> Vec<SiteCookie> {
         let answer = self.devtools_blocking("Network.getAllCookies", "{}");
         let value: serde_json::Value = answer
             .ok()
@@ -1577,24 +1591,20 @@ impl ContentView {
             .into_iter()
             .flatten()
             .filter_map(|cookie| {
-                let mut built = wry::cookie::Cookie::new(
-                    cookie["name"].as_str()?.to_string(),
-                    cookie["value"].as_str().unwrap_or_default().to_string(),
-                );
-                built.set_domain(cookie["domain"].as_str().unwrap_or_default().to_string());
-                built.set_path(cookie["path"].as_str().unwrap_or("/").to_string());
-                built.set_secure(cookie["secure"].as_bool());
-                built.set_http_only(cookie["httpOnly"].as_bool());
-                Some(built)
+                Some(SiteCookie {
+                    name: cookie["name"].as_str()?.to_string(),
+                    domain: cookie["domain"].as_str().unwrap_or_default().to_string(),
+                    path: cookie["path"].as_str().unwrap_or("/").to_string(),
+                })
             })
             .collect()
     }
 
-    pub fn delete_cookie(&self, cookie: &wry::cookie::Cookie<'_>) {
+    pub fn delete_cookie(&self, cookie: &SiteCookie) {
         let params = serde_json::json!({
-            "name": cookie.name(),
-            "domain": cookie.domain().unwrap_or_default(),
-            "path": cookie.path().unwrap_or("/"),
+            "name": cookie.name,
+            "domain": cookie.domain,
+            "path": cookie.path,
         })
         .to_string();
         let _ = self.devtools_blocking("Network.deleteCookies", &params);
