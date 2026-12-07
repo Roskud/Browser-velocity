@@ -27,6 +27,8 @@ function focusSearchOnSlash(event) {
   if (event.key !== "/" || event.ctrlKey || event.altKey || event.metaKey || event.defaultPrevented) return;
   const target = event.target;
   if (target && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName))) return;
+  // Under an open dialog the page's own field is not the user's to type in.
+  if (document.querySelector('[aria-modal="true"]')) return;
   const field = [...document.querySelectorAll('input[type="search"]')].find((input) => input.offsetParent !== null);
   if (!field) return;
   event.preventDefault();

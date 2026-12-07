@@ -2081,6 +2081,14 @@ test("a rest of the pointer on a tab shows its card, the next tab's at once, and
   await expect.poll(cards).toEqual([2, 3, 4]);
   await tabs.nth(3).click();
   await expect.poll(async () => (await closes()).length).toBe(2);
+
+  // The card of a tab closed under it (from the keyboard, say) goes with it.
+  await tabs.nth(2).hover();
+  await expect.poll(cards).toEqual([2, 3, 4, 3]);
+  const next = JSON.parse(JSON.stringify(snapshot));
+  next.tabs = next.tabs.filter((tab) => tab.id !== 3);
+  await page.evaluate((state) => window.__mock.emit("state", state), next);
+  await expect.poll(async () => (await closes()).length).toBe(3);
   expect(errors).toEqual([]);
 });
 

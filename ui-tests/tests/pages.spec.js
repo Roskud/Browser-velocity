@@ -1155,5 +1155,15 @@ test("a slash puts the cursor in the page's search field, and is typed as is in 
   await expect(search).toHaveValue("");
   await page.keyboard.type("a/b");
   await expect(search).toHaveValue("a/b");
+
+  // Under an open dialog it is not the page's.
+  await search.blur();
+  await page.evaluate(() => {
+    const box = document.createElement("div");
+    box.setAttribute("aria-modal", "true");
+    document.body.append(box);
+  });
+  await page.keyboard.press("/");
+  await expect(search).not.toBeFocused();
   expect(errors).toEqual([]);
 });

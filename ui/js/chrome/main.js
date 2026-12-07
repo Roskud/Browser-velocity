@@ -270,6 +270,8 @@ function renderTabs() {
     if (node !== expected) els.tabs.insertBefore(node, expected);
     previous = node;
   }
+  // The card of a tab that is gone goes with it.
+  if (tabCard.id !== null && !seen.has(tabCard.id)) hideTabCard();
   for (const [id, node] of tabNodes) {
     if (!seen.has(id)) {
       tabNodes.delete(id);
