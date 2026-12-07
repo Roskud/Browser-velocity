@@ -670,6 +670,7 @@ pub struct SelfTest {
     /// until then by the browser process and by the engine (ms).
     #[cfg(all(windows, feature = "cef-engine"))]
     idle_cef_pumps: (u64, u64),
+    idle_settle: Option<Instant>,
     idle_start: Option<(Instant, u64, u64)>,
     /// Progress of the page-menu step, what its menu looked like and which
     /// load of the page was on screen before the engine's refresh.
@@ -1331,6 +1332,7 @@ impl SelfTest {
             webrtc: None,
             #[cfg(all(windows, feature = "cef-engine"))]
             idle_cef_pumps: (0, 0),
+            idle_settle: None,
             idle_start: None,
             menu_phase: 0,
             menu_shape: (0, 0),
@@ -8183,6 +8185,9 @@ fn step_clear_data(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     }
 }
 
+/// How long the closed tab from the preceding step is left to settle before
+/// the idle window begins.
+const IDLE_SETTLE: Duration = Duration::from_secs(1);
 /// How long the idle measurement lasts.
 const IDLE_WINDOW: Duration = Duration::from_secs(3);
 
@@ -8450,6 +8455,20 @@ fn engine_cpu_ms(app: &App) -> u64 {
 fn step_idle(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     let own = || crate::performance::current_process_usage().map(|usage| usage.cpu_ms);
     if first {
+        if own().is_none() {
+            return Poll::Skip("processor time of the process is not available".into());
+        }
+        test.idle_settle = Some(Instant::now());
+        test.idle_start = None;
+        return Poll::Pending;
+    }
+    if test.idle_start.is_none() {
+        if !test
+            .idle_settle
+            .is_some_and(|at| at.elapsed() >= IDLE_SETTLE)
+        {
+            return Poll::Pending;
+        }
         let Some(own) = own() else {
             return Poll::Skip("processor time of the process is not available".into());
         };

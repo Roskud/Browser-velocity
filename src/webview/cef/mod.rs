@@ -124,7 +124,7 @@ pub const IDLE_PUMP_DELAY: Duration = Duration::from_millis(250);
 
 /// How long CEF counts as busy after it asked for work, or a page of its
 /// was made or went.
-pub const BUSY_FOR: Duration = Duration::from_secs(2);
+pub const BUSY_FOR: Duration = Duration::from_millis(500);
 
 /// The longest wait before the next turn, as busy as CEF is at `now`.
 fn fallback_delay(now: Instant, last_activity: Option<Instant>) -> Duration {
