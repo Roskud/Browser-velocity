@@ -82,6 +82,10 @@ var answer = prompt("Velocity asks: your name?", "Ann");
 document.title = "Velocity Dialog: " + (confirm("Velocity asks: sure?") ? "yes" : "no") + " " + answer;
 </script></body></html>"#;
 
+/// A page that asks one question at once, and waits for it.
+const ALERT_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Velocity Alert Page</title></head>
+<body><p>alert</p><script>alert("Velocity says: hello");</script></body></html>"#;
+
 const PAGE3: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Velocity Test Page 3</title></head>
 <body><p>page three</p></body></html>"#;
 
@@ -445,6 +449,12 @@ fn serve(
             "text/html; charset=utf-8",
             "",
             PAGE2.as_bytes().to_vec(),
+        ),
+        "/alert-page" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            "",
+            ALERT_PAGE.as_bytes().to_vec(),
         ),
         "/dialog-page" => (
             "200 OK",
@@ -6050,7 +6060,7 @@ fn step_page_dialog_left(test: &mut SelfTest, app: &mut App, first: bool) -> Pol
         return Poll::Skip("WebView2 shows a page's dialogs itself".into());
     }
     let mut state = test.dialog_left;
-    let poll = question_left(test, app, first, "/dialog-page", "dialog:", &mut state);
+    let poll = question_left(test, app, first, "/alert-page", "dialog:", &mut state);
     test.dialog_left = state;
     poll
 }
@@ -6104,6 +6114,7 @@ fn question_left(
         .any(|bar| bar.tag.starts_with(tag));
     if !sent_on {
         if asked {
+            tracing::debug!(tag, "self-test: the page asks; it is sent elsewhere");
             let url = test.server.url("/page2");
             win.navigate_input(core, tab, &url, true);
             *state = Some((tab, true));
@@ -6115,11 +6126,17 @@ fn question_left(
         .get(tab)
         .map(|tab| tab.title.clone())
         .unwrap_or_default();
-    if title == "Velocity Test Page 2" && !asked {
+    if title == "Velocity Test Page 2" {
         win.close_tab(core, tab);
-        return Poll::Pass(format!(
-            "the page went on and its question ({tag}) left the tab"
-        ));
+        return if asked {
+            Poll::Fail(format!(
+                "the page went on, but its question ({tag}) stayed in the tab"
+            ))
+        } else {
+            Poll::Pass(format!(
+                "the page went on and its question ({tag}) left the tab"
+            ))
+        };
     }
     Poll::Pending
 }

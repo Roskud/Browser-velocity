@@ -531,6 +531,25 @@ wrap_load_handler! {
             let Some(frame) = frame.filter(|frame| frame.is_main() == 1) else {
                 return;
             };
+            // A document comes, so the request a login was asked for is over
+            // (a login answered first is no longer waiting): the question
+            // goes. Taken back only now - refused while the page was being
+            // left, it would end that request with its own answer instead.
+            let logins: Vec<u64> = self
+                .shared
+                .waiting
+                .borrow()
+                .iter()
+                .filter(|(_, waiting)| matches!(waiting, Waiting::Login(_)))
+                .map(|(id, _)| *id)
+                .collect();
+            for id in logins {
+                let waiting = self.shared.waiting.borrow_mut().remove(&id);
+                if let Some(waiting) = waiting {
+                    refuse(waiting);
+                    self.shared.send(ViewEvent::LoginGone { id });
+                }
+            }
             self.shared
                 .send(ViewEvent::Committed(CefString::from(&frame.url()).to_string()));
         }
@@ -1137,34 +1156,14 @@ wrap_request_handler! {
             const TT_RELOAD: i32 = 8;
             const TT_SOURCE_MASK: i32 = 0xff;
             const TT_FORWARD_BACK_FLAG: i32 = 0x0100_0000;
-            let main_frame = is_main(frame);
             let allowed = (self.shared.owner.navigation)(&NavigationRequest {
                 url,
-                main_frame,
+                main_frame: is_main(frame),
                 user_gesture: user_gesture == 1,
                 redirect: is_redirect == 1,
                 reload: transition & TT_SOURCE_MASK == TT_RELOAD,
                 back_forward: transition & TT_FORWARD_BACK_FLAG != 0,
             });
-            // The page goes elsewhere: a login it asked for is not to be
-            // given any more (the engine dropped that request).
-            if allowed && main_frame && is_redirect == 0 {
-                let logins: Vec<u64> = self
-                    .shared
-                    .waiting
-                    .borrow()
-                    .iter()
-                    .filter(|(_, waiting)| matches!(waiting, Waiting::Login(_)))
-                    .map(|(id, _)| *id)
-                    .collect();
-                for id in logins {
-                    let waiting = self.shared.waiting.borrow_mut().remove(&id);
-                    if let Some(waiting) = waiting {
-                        refuse(waiting);
-                        self.shared.send(ViewEvent::LoginGone { id });
-                    }
-                }
-            }
             // 1 cancels the navigation.
             i32::from(!allowed)
         }
