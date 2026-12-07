@@ -565,6 +565,7 @@ html[data-surfaces="on"] .popup {
   gap: 10px;
   padding: 8px 10px;
   border-radius: calc(8px * var(--round));
+  transition: background var(--fast) var(--ease);
 }
 .dl-item:hover {
   background: var(--bg-3);
