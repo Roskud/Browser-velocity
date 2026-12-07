@@ -807,6 +807,9 @@ pub struct SelfTest {
 }
 
 struct ProxyFixture {
+    // Only the proxy reaches this origin. Ordinary tabs and preconnects
+    // must not contaminate the strict raw TCP counter during its failure.
+    server: TestServer,
     mock: crate::proxy::testkit::MockProxy,
     /// Id of the proxy profile pointing at `mock`.
     id: i64,
@@ -7344,9 +7347,24 @@ fn step_tab_proxy(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         let Some(handle) = app.core.proxy.runtime_handle() else {
             return Poll::Fail("the network runtime did not start".into());
         };
+        let server = match TestServer::start(
+            app.core
+                .internal_page_url(crate::navigation::InternalPage::Settings, false),
+            crate::navigation::internal::error_page_url(
+                app.core.flavor,
+                FORGED_FAILED_URL,
+                "dns",
+                "",
+            ),
+        ) {
+            Ok(server) => server,
+            Err(error) => {
+                return Poll::Fail(format!("cannot start the proxy's own origin: {error}"))
+            }
+        };
         let mock = handle.block_on(MockProxy::http(ProxyBehavior {
             credentials: Some((PROXY_USER.into(), PROXY_PASSWORD.into())),
-            map_all_to: Some(test.server.port),
+            map_all_to: Some(server.port),
             ..ProxyBehavior::default()
         }));
         let draft = match (ProxyInput {
@@ -7400,6 +7418,7 @@ fn step_tab_proxy(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             &format!("proxy:{id}"),
         );
         test.proxy = Some(ProxyFixture {
+            server,
             mock,
             id,
             tab,
@@ -8045,14 +8064,17 @@ fn step_clear_data(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     else {
         return Poll::Fail("the tabs of the earlier steps are missing".into());
     };
-    let requests = |test: &SelfTest, path: &str| {
+    let requests = |server: &TestServer, path: &str| {
         (
-            test.server.requests_for(path),
-            test.server.requests_for(&format!("{path}{WITH_COOKIE}")),
+            server.requests_for(path),
+            server.requests_for(&format!("{path}{WITH_COOKIE}")),
         )
     };
-    let (main_plain, main_cookie) = requests(test, "/cookie-main");
-    let (proxy_plain, proxy_cookie) = requests(test, "/cookie-proxy");
+    let (main_plain, main_cookie) = requests(&test.server, "/cookie-main");
+    let (proxy_plain, proxy_cookie) = requests(
+        &test.proxy.as_ref().expect("proxy checked above").server,
+        "/cookie-proxy",
+    );
     let Some(window) = app.windows.keys().next().copied() else {
         return Poll::Fail("no window".into());
     };
@@ -8888,10 +8910,10 @@ fn step_error_report(_test: &mut SelfTest, app: &mut App, _first: bool) -> Poll 
 /// The tab's proxy stops working: the tab must show an error, and the test
 /// server must not be contacted any other way.
 fn step_tab_proxy_down(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
-    let hits = test.server.hits.load(Ordering::Relaxed);
     let Some(fixture) = &mut test.proxy else {
         return Poll::Fail("no proxy fixture".into());
     };
+    let hits = fixture.server.hits.load(Ordering::Relaxed);
     let core = &mut app.core;
     let Some(win) =
         main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
@@ -8901,7 +8923,7 @@ fn step_tab_proxy_down(test: &mut SelfTest, app: &mut App, first: bool) -> Poll 
     if first {
         fixture.mock.set_failing(true);
         fixture.hits_before_failure = hits;
-        fixture.paths_before_failure = test.server.paths.lock().map(|p| p.len()).unwrap_or(0);
+        fixture.paths_before_failure = fixture.server.paths.lock().map(|p| p.len()).unwrap_or(0);
         win.navigate_display(
             core,
             fixture.tab,
@@ -8936,7 +8958,7 @@ fn step_tab_proxy_down(test: &mut SelfTest, app: &mut App, first: bool) -> Poll 
         ));
     }
     if hits != fixture.hits_before_failure {
-        let requested: Vec<String> = test
+        let requested: Vec<String> = fixture
             .server
             .paths
             .lock()
