@@ -107,7 +107,7 @@
     "dl.changes": "What's new",
     "dl.github": "Source code",
     "dl.s1.t": "Download the installer",
-    "dl.s1.d": "Windows 10 or 11 (x64) is needed. WebView2 comes with Windows 11; if it is missing, the installer offers to get it from Microsoft.",
+    "dl.s1.d": "Windows 10 or 11 (x64) is needed. The Chromium engine comes with the browser: nothing else to install.",
     "dl.s2.t": "Confirm the start",
     "dl.s2.d": "The files are not signed with a certificate, so SmartScreen warns about an unknown publisher: “More info” → “Run anyway”.",
     "dl.s3.t": "Take the short setup",
@@ -127,10 +127,10 @@
     "faq.q5": "How does the browser update?",
     "faq.a5": "Velocity tells you about a new version and updates with “Update now”. You can also install a new version over the old one — your profile stays.",
     "faq.q6": "Is there a macOS or Linux version?",
-    "faq.a6": "Not yet: Velocity is built on the WebView2 engine and runs on Windows 10 and 11 (x64).",
+    "faq.a6": "Not yet: Velocity runs on Windows 10 and 11 (x64) on its own engine, a bundled Chromium.",
     "faq.q7": "Does Velocity collect data about me?",
     "faq.a7":
-      "No: the browser has no telemetry and no usage statistics. On its own it only goes online to look for a new version on GitHub and to refresh your subscriptions; page translation, leak checks, extension stores and an error report — only when you ask, and you see the whole report before it goes. The WebView2 engine by Microsoft checks dangerous sites and files with SmartScreen.",
+      "No: the browser has no telemetry and no usage statistics. On its own it only goes online to look for a new version on GitHub and to refresh your subscriptions; page translation, leak checks, extension stores and an error report — only when you ask, and you see the whole report before it goes. The background services of Chromium that go online on their own are turned off in Velocity.",
     "faq.q8": "Do DNS lookups or WebRTC leak around the VPN?",
     "faq.a8":
       "Not with the mandatory proxy: the proxy resolves site names, the engine may not ask DNS itself, and WebRTC calls go only through the proxy without revealing your real address. This is checked on the real engine in every build. You can check your own connection on the browser's Privacy page.",

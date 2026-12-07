@@ -138,7 +138,7 @@ impl Report {
         for (label, value) in [
             ("Версия", self.version.as_str()),
             ("Система", self.os.as_str()),
-            ("WebView2", self.engine.as_str()),
+            ("Движок", self.engine.as_str()),
             (
                 "Что случилось",
                 match self.kind {
@@ -645,7 +645,7 @@ PANIC unix_ms=1764666000000 thread=main at src/browser/window.rs:1234:5: index o
             Report::new(&sources(Kind::Crash)).with_comment("Нажал @alice и #12 ```взорвалось```");
         let text = report.markdown();
         assert!(text.contains("| Версия | 0.1.52 |"));
-        assert!(text.contains("| WebView2 | 157.0.4341.60 |"));
+        assert!(text.contains("| Движок | 157.0.4341.60 |"));
         assert!(text.contains("**Сбой**"));
         // The user's words are fenced with more backticks than they hold.
         assert!(text.contains("````text\nНажал @alice и #12 ```взорвалось```\n````"));
