@@ -193,6 +193,7 @@ pub fn create_ui_view(
         &*context_of(context, false)?,
         owner,
         Options {
+            chrome_style: false,
             visible: spec.visible,
             background: spec.appearance.background(),
             document_scripts: Vec::new(),
@@ -231,6 +232,9 @@ fn ui_event(flavor: UrlFlavor, sink: &ViewSink, event: cef_view::ViewEvent) {
         }
         Cef::RendererGone { status, code, text } => {
             tracing::error!(status, code, %text, "the renderer of the browser's UI ended");
+            sink.send(ViewEvent::ProcessFailed {
+                kind: "renderer".into(),
+            });
         }
         // No dialog, menu or permission of the engine's in the UI.
         _ => {}
@@ -269,6 +273,14 @@ impl UiView {
         if !finished.get() {
             tracing::warn!("clearing browsing data did not finish in time");
         }
+    }
+
+    pub(crate) fn crash_renderer_for_selftest(&self) {
+        self.view.devtools_call("Page.crash", "{}", |result| {
+            if let Err(err) = result {
+                tracing::debug!(%err, "toolbar renderer crash request ended");
+            }
+        });
     }
 
     pub fn eval(&self, script: &str) {
@@ -676,6 +688,7 @@ pub fn create_content_view(
         &*context_of(context, spec.private)?,
         owner,
         Options {
+            chrome_style: false,
             visible: spec.visible,
             background: spec.settings.appearance.background(),
             document_scripts: {
@@ -1019,7 +1032,7 @@ fn tab_event(
         Cef::RendererGone { status, code, text } => {
             tracing::warn!(status, code, %text, "a tab's renderer ended");
             sink.send(ViewEvent::ProcessFailed {
-                kind: format!("renderer ({status})"),
+                kind: "renderer".into(),
             });
         }
         Cef::Fullscreen(on) => sink.send(ViewEvent::Fullscreen { on }),

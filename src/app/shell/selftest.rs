@@ -403,7 +403,7 @@ fn serve(
             "",
             PAGE1.as_bytes().to_vec(),
         ),
-        "/page2" => (
+        "/page2" | "/private-history-check" => (
             "200 OK",
             "text/html; charset=utf-8",
             "",
@@ -563,6 +563,10 @@ pub struct SelfTest {
     /// toolbar's view, the active tab, its address and title.
     /// Progress of the minimize step: 0 asked to minimize, 1 asked to restore.
     minimize_phase: u8,
+    #[cfg(all(windows, feature = "cef-engine"))]
+    toolbar_before_crash: Option<(String, TabId, String)>,
+    #[cfg(all(windows, feature = "cef-engine"))]
+    tab_before_crash: Option<(TabId, String, String, crate::webview::events::ViewId, bool)>,
     engine_exit: Option<(crate::webview::events::ViewId, TabId, String, String)>,
     finished: bool,
     /// The stand-in upstream proxy of the proxy steps.
@@ -600,6 +604,8 @@ pub struct SelfTest {
     webrtc: Option<WebRtcCheck>,
     /// Start of the idle measurement: when, and the processor time used
     /// until then by the browser process and by the engine (ms).
+    #[cfg(all(windows, feature = "cef-engine"))]
+    idle_cef_pumps: (u64, u64),
     idle_start: Option<(Instant, u64, u64)>,
     /// Progress of the page-menu step, what its menu looked like and which
     /// load of the page was on screen before the engine's refresh.
@@ -864,7 +870,7 @@ pub fn write_stuck_report(
 
 /// The report of a run that could not start because the web engine is not
 /// installed.
-#[cfg(windows)]
+#[cfg(all(windows, not(feature = "cef-engine")))]
 pub fn write_missing_runtime_report(report_path: &std::path::Path) {
     let report = json!({
         "ok": false,
@@ -1163,6 +1169,18 @@ impl SelfTest {
                     timeout: second(20),
                     run: step_minimize,
                 },
+                #[cfg(all(windows, feature = "cef-engine"))]
+                Step {
+                    name: "toolbar_recovers_after_renderer_exit",
+                    timeout: second(30),
+                    run: step_toolbar_renderer_exit,
+                },
+                #[cfg(all(windows, feature = "cef-engine"))]
+                Step {
+                    name: "crashed_tab_reloads_in_a_new_renderer",
+                    timeout: second(30),
+                    run: step_tab_renderer_exit,
+                },
                 Step {
                     name: "engine_crash_is_recovered_from",
                     timeout: second(60),
@@ -1178,6 +1196,10 @@ impl SelfTest {
             download_dir,
             chrome_height_before: 0.0,
             minimize_phase: 0,
+            #[cfg(all(windows, feature = "cef-engine"))]
+            toolbar_before_crash: None,
+            #[cfg(all(windows, feature = "cef-engine"))]
+            tab_before_crash: None,
             engine_exit: None,
             finished: false,
             proxy: None,
@@ -1197,6 +1219,8 @@ impl SelfTest {
             net_log_dir,
             names: None,
             webrtc: None,
+            #[cfg(all(windows, feature = "cef-engine"))]
+            idle_cef_pumps: (0, 0),
             idle_start: None,
             menu_phase: 0,
             menu_shape: (0, 0),
@@ -4928,7 +4952,7 @@ impl ExtensionMarks {
 /// pieces, is told what the package is, and says yes - and leaves the
 /// outcome in the title of the page, where the host can read it.
 const EXTENSION_DRIVER: &str = r#"(async () => {
-  const bridge = await import("../js/lib/bridge.js");
+  const bridge = await import(new URL("../js/lib/bridge.js", document.baseURI).href);
   const bytes = Uint8Array.from(atob("__PACKAGE__"), (c) => c.charCodeAt(0));
   const begun = await bridge.call("extensions.upload_begin", { size: bytes.length });
   for (let at = 0; at < bytes.length; at += 700) {
@@ -4966,9 +4990,6 @@ fn step_extension(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     };
     use base64::Engine as _;
     type Slot = Arc<std::sync::Mutex<Option<Result<crate::extensions::EngineReport, String>>>>;
-    // Pages the ordinary tabs of earlier steps have visited already: the
-    // step about the private window counts on "/page2" not being in the
-    // history.
     let web_page = test.server.url("/page3");
     let plain_page = test.server.url("/page1");
     let Some(id) = test.first_tab else {
@@ -6980,8 +7001,12 @@ fn step_names_in_net_log(test: &mut SelfTest, app: &mut App, first: bool) -> Pol
     let Some(fixture) = &test.proxy else {
         return Poll::Fail("no proxy fixture".into());
     };
-    let record =
-        crate::webview::net_log::file_for(&test.net_log_dir, &format!("proxy:{}", fixture.id));
+    let context = if cfg!(feature = "cef-engine") {
+        String::from("cef")
+    } else {
+        format!("proxy:{}", fixture.id)
+    };
+    let record = crate::webview::net_log::file_for(&test.net_log_dir, &context);
     let core = &mut app.core;
     let Some(win) =
         main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
@@ -7798,6 +7823,10 @@ fn step_idle(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         let Some(own) = own() else {
             return Poll::Skip("processor time of the process is not available".into());
         };
+        #[cfg(all(windows, feature = "cef-engine"))]
+        {
+            test.idle_cef_pumps = crate::webview::cef::pump_counts();
+        }
         test.idle_start = Some((Instant::now(), own, engine_cpu_ms(app)));
         return Poll::Pending;
     }
@@ -7817,6 +7846,16 @@ fn step_idle(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         own_used as f64 * 100.0 / wall_ms as f64,
         engine_used as f64 * 100.0 / wall_ms as f64,
     );
+    #[cfg(all(windows, feature = "cef-engine"))]
+    let detail = {
+        let (regular, fallback) = crate::webview::cef::pump_counts();
+        let (start_regular, start_fallback) = test.idle_cef_pumps;
+        format!(
+            "{detail}; CEF pump turns: {} requested, {} fallback",
+            regular - start_regular,
+            fallback - start_fallback
+        )
+    };
     // A tenth of a core for an idle window is far more than the event loop
     // and the self-test's own polling can account for.
     if own_used * 10 > wall_ms {
@@ -8469,7 +8508,7 @@ fn step_route_pause(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
 }
 
 fn step_private(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
-    let url = test.server.url("/page2");
+    let url = test.server.url("/private-history-check");
     if first {
         app.core.queue(super::state::AppAction::NewWindow {
             private: true,
@@ -8505,15 +8544,16 @@ fn step_private(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     }
     app.core.db.flush();
     let lookup = url.clone();
-    let recorded = app
+    let visit = app
         .core
         .db
-        .call(move |conn| crate::history::find_url(conn, &lookup))
-        .ok()
-        .flatten()
-        .is_some();
+        .call(move |conn| crate::history::find_url(conn, &lookup));
     app.core
         .queue(super::state::AppAction::ForceCloseWindow(private_id));
+    let recorded = match visit {
+        Ok(row) => row.is_some(),
+        Err(err) => return Poll::Fail(format!("could not read private visit history: {err}")),
+    };
     if recorded {
         Poll::Fail("a page visited in a private window was written to history".into())
     } else {
@@ -8563,6 +8603,86 @@ fn step_session(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             }
         }
         None => Poll::Pending,
+    }
+}
+
+#[cfg(all(windows, feature = "cef-engine"))]
+fn step_tab_renderer_exit(test: &mut SelfTest, app: &mut App, _first: bool) -> Poll {
+    let Some(id) = app.current_window_id() else {
+        return Poll::Fail("no browser window".into());
+    };
+    let Some(win) = app.windows.get_mut(&id) else {
+        return Poll::Fail("browser window disappeared".into());
+    };
+    if test.tab_before_crash.is_none() {
+        let Some((tab, url, title, loading)) = active_tab(win) else {
+            return Poll::Fail("no active tab".into());
+        };
+        if loading || title.is_empty() {
+            return Poll::Pending;
+        }
+        let Some(view) = win.active_view() else {
+            return Poll::Fail("no active page view".into());
+        };
+        test.tab_before_crash = Some((tab, url, title, view.id, false));
+        view.devtools_call("Page.crash", "{}", |_| {});
+        return Poll::Pending;
+    }
+    let Some((tab, url, title, old_view, reloading)) = &mut test.tab_before_crash else {
+        return Poll::Pending;
+    };
+    let Some(shown) = win.strip.get(*tab) else {
+        return Poll::Fail("crashed tab disappeared".into());
+    };
+    if !*reloading {
+        if shown.state == TabState::Crashed {
+            *reloading = true;
+            win.reload_tab(&mut app.core, *tab, false);
+        }
+        return Poll::Pending;
+    }
+    if shown.state == TabState::Live
+        && !shown.loading
+        && shown.url == *url
+        && shown.title == *title
+        && win.active_view().is_some_and(|view| view.id != *old_view)
+        && win.chrome_ready()
+    {
+        Poll::Pass(
+            "crashed tab reloaded its original page in a new view with the toolbar ready".into(),
+        )
+    } else {
+        Poll::Pending
+    }
+}
+
+#[cfg(all(windows, feature = "cef-engine"))]
+fn step_toolbar_renderer_exit(test: &mut SelfTest, app: &mut App, _first: bool) -> Poll {
+    use crate::browser::window::ViewRole;
+
+    let Some(win) = window(app) else {
+        return Poll::Fail("no browser window".into());
+    };
+    let Some(token) = win.token_of(ViewRole::Chrome) else {
+        return Poll::Pending;
+    };
+    let Some((tab, url, _, loading)) = active_tab(win) else {
+        return Poll::Fail("no active tab".into());
+    };
+    let Some((previous, original_tab, original_url)) = &test.toolbar_before_crash else {
+        test.toolbar_before_crash = Some((token.to_owned(), tab, url));
+        win.chrome_view().crash_renderer_for_selftest();
+        return Poll::Pending;
+    };
+    if previous != token
+        && *original_tab == tab
+        && original_url == &url
+        && !loading
+        && win.active_view().is_some()
+    {
+        Poll::Pass("new toolbar document connected with the original tab open".into())
+    } else {
+        Poll::Pending
     }
 }
 

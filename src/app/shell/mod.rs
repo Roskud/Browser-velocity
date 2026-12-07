@@ -2315,7 +2315,7 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
         platform::wait_for_process_exit(pid, Duration::from_secs(10));
     }
 
-    #[cfg(windows)]
+    #[cfg(all(windows, not(feature = "cef-engine")))]
     {
         match crate::webview::win::runtime_version() {
             Some(version) => tracing::info!(%version, "WebView2 Runtime found"),
@@ -2608,9 +2608,15 @@ fn start_engine(core: &mut Core) -> Result<(), String> {
         other => other,
     };
     let config = crate::webview::args::default_context_config(&core.settings, network);
-    let switches = crate::webview::args::build_browser_args(&config)
+    let mut switches = crate::webview::args::build_browser_args(&config)
         .map(|args| crate::webview::args::split_browser_args(&args))
         .map_err(|err| err.to_string())?;
+    if core.args.self_test.is_some() {
+        let dir = core.paths.root().join("selftest-netlog");
+        std::fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
+        let file = crate::webview::net_log::file_for(&dir, "cef");
+        switches.push(format!("--log-net-log={}", file.display()));
+    }
     let events = std::sync::Mutex::new(core.events.clone());
     let wake: crate::webview::cef::Wake = std::sync::Arc::new(move |delay| {
         if let Ok(events) = events.lock() {

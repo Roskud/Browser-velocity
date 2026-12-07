@@ -6,7 +6,23 @@
 встроенные прокси и VPN-подписки, защита приватности, перенос данных из других
 браузеров и гибкая настройка внешнего вида — в одном окне.
 
-Версия 0.1.61. [Скачать последнюю сборку](https://github.com/Roskud/Browser-velocity/releases/latest) ·
+В ветке `CEF-Chromium` Windows-версия использует комплектный Chromium через
+Chromium Embedded Framework (CEF). Установка Edge WebView2 Runtime для запуска
+этой сборки не требуется. Установщик собирается с параметром `CEF_ENGINE` и
+включает файлы Chromium, ресурсы и локализации.
+
+Предварительный переносимый комплект Windows x64 доступен в [CEF preview 1](https://github.com/Roskud/Browser-velocity/releases/tag/v0.1.62-cef.1).
+Распакуйте архив целиком и запустите `velocity.exe`.
+
+Сборки CEF пока экспериментальные. Windows-самотест подтвердил работу прокси
+вкладок, защиту WebRTC, приватную историю, выгрузку фоновых вкладок и
+восстановление панели после сбоя её renderer. Установка пакета расширения
+проходит проверку, выполнение расширений в CEF ещё переносится. Восстановление
+после завершения основного процесса и установка на чистой Windows ещё требуют
+проверки. [Отчёт самотеста](https://github.com/Roskud/Browser-velocity/actions/runs/47746685034) ·
+[План переноса](docs/CEF.md).
+
+Версия 0.1.62. Предварительная сборка CEF доступна выше. [Скачать стабильную сборку](https://github.com/Roskud/Browser-velocity/releases/latest) ·
 [Сайт браузера](https://roskud.github.io/Browser-velocity/).
 
 ![Вкладки и адресная строка Velocity Browser, тёмная тема](docs/screenshot-chrome.png)

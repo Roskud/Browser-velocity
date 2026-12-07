@@ -57,7 +57,7 @@ pub fn run(args: &Args) -> i32 {
     });
     tracing::info!(facts = %facts, "diagnose");
 
-    #[cfg(windows)]
+    #[cfg(all(windows, not(feature = "cef-engine")))]
     if crate::webview::win::runtime_version().is_none() {
         tracing::error!("the WebView2 Runtime is not installed");
         write_report(
@@ -74,7 +74,12 @@ pub fn run(args: &Args) -> i32 {
 
     let report_dir = root.clone();
     let stuck_facts = facts.clone();
-    watchdog::arm(Duration::from_secs(60), move |stage, running| {
+    let timeout = if cfg!(all(windows, feature = "cef-engine")) {
+        Duration::from_secs(120)
+    } else {
+        Duration::from_secs(60)
+    };
+    watchdog::arm(timeout, move |stage, running| {
         write_report(
             &report_dir,
             &json!({
@@ -90,6 +95,14 @@ pub fn run(args: &Args) -> i32 {
     probe(&mode, &root, facts)
 }
 
+#[cfg(all(windows, feature = "cef-engine"))]
+fn probe(_mode: &str, root: &Path, _facts: Value) -> i32 {
+    // The outer watchdog remains armed if initialization or the UI loop
+    // stalls before the CEF check can enforce its own 90-second deadline.
+    watchdog::stage("cef_diagnose");
+    crate::webview::cef::check::run(&root.join("diagnose.json"))
+}
+
 #[cfg(not(windows))]
 fn probe(_mode: &str, root: &Path, facts: Value) -> i32 {
     // The engine probe is specific to WebView2; elsewhere report the facts.
@@ -101,7 +114,7 @@ fn probe(_mode: &str, root: &Path, facts: Value) -> i32 {
     0
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, not(feature = "cef-engine")))]
 fn probe(mode: &str, root: &Path, facts: Value) -> i32 {
     use std::time::Instant;
     use tao::{

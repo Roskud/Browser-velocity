@@ -1,9 +1,9 @@
 [package]
 name = "velocity-browser"
-version = "0.1.61"
+version = "0.1.62"
 edition = "2021"
 rust-version = "1.89"
-description = "Velocity Browser - a fast, privacy-focused Windows browser built on WebView2"
+description = "Velocity Browser - a privacy-focused Windows browser with a bundled Chromium engine"
 authors = ["Velocity Browser contributors"]
 publish = false
 build = "build.rs"
