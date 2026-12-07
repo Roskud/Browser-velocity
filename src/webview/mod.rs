@@ -7,9 +7,9 @@
 //! WebView2 and only exists with `cfg(shell)`.
 
 /// Whether the engine can suspend a page and give it back as it was: WebView2
-/// can (`TrySuspend`); WebKitGTK has no such thing, so there a background
-/// tab is only ever unloaded (see `tabs::lifecycle`).
-pub const CAN_SUSPEND: bool = cfg!(windows);
+/// can (`TrySuspend`); WebKitGTK and CEF have no such thing, so there a
+/// background tab is only ever unloaded (see `tabs::lifecycle`).
+pub const CAN_SUSPEND: bool = cfg!(windows) && !cfg!(feature = "cef-engine");
 
 pub mod args;
 #[cfg(all(windows, feature = "cef-engine"))]
@@ -32,7 +32,9 @@ pub mod win;
 
 /// Human-readable name of the web engine in use.
 pub fn engine_description() -> &'static str {
-    if cfg!(windows) {
+    if cfg!(feature = "cef-engine") {
+        "Chromium Embedded Framework (Chromium)"
+    } else if cfg!(windows) {
         "Microsoft Edge WebView2 (Chromium)"
     } else {
         "WebKitGTK (development shell)"
@@ -40,9 +42,20 @@ pub fn engine_description() -> &'static str {
 }
 
 /// Version of the installed web engine, if it can be determined.
-#[cfg(shell)]
+#[cfg(all(shell, not(all(windows, feature = "cef-engine"))))]
 pub fn engine_version() -> Option<String> {
     wry::webview_version().ok().filter(|v| !v.is_empty())
+}
+
+/// The Chromium of the CEF the browser is built with.
+#[cfg(all(windows, feature = "cef-engine"))]
+pub fn engine_version() -> Option<String> {
+    use ::cef::sys::{
+        CHROME_VERSION_BUILD, CHROME_VERSION_MAJOR, CHROME_VERSION_MINOR, CHROME_VERSION_PATCH,
+    };
+    Some(format!(
+        "{CHROME_VERSION_MAJOR}.{CHROME_VERSION_MINOR}.{CHROME_VERSION_BUILD}.{CHROME_VERSION_PATCH}"
+    ))
 }
 
 #[cfg(not(shell))]
