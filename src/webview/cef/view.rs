@@ -422,6 +422,8 @@ struct Shared {
     /// Commands that can tear it down wait for the next UI task.
     commands_ready: Cell<bool>,
     pending: RefCell<Pending>,
+    /// Whether the page is to be seen, as last asked (`apply`).
+    visible: Cell<bool>,
 }
 
 impl Shared {
@@ -609,11 +611,18 @@ wrap_load_handler! {
 
         fn on_load_end(
             &self,
-            _browser: Option<&mut Browser>,
+            browser: Option<&mut Browser>,
             frame: Option<&mut Frame>,
             http_status_code: ::std::os::raw::c_int,
         ) {
             if is_main(frame) {
+                // Should CEF have shown a page that is to be hidden (a page
+                // of Chrome's runtime is shown when it is made), it goes.
+                if !self.shared.visible.get() {
+                    if let Some(host) = browser.as_ref().and_then(|browser| browser.host()) {
+                        show(&host, false);
+                    }
+                }
                 self.shared.send(ViewEvent::Loaded(http_status_code));
             }
         }
@@ -1487,6 +1496,7 @@ fn apply(shared: &Shared, pending: Pending) {
         }
     }
     if let Some(visible) = pending.visible {
+        shared.visible.set(visible);
         if let Some(host) = &host {
             show(host, visible);
         }
@@ -1641,7 +1651,15 @@ impl ContentView {
             browser: RefCell::new(None),
             commands_ready: Cell::new(false),
             pending: RefCell::new(Pending::default()),
+            visible: Cell::new(options.visible),
         });
+        // A page of Chrome's runtime is shown by CEF once it is made, however
+        // its window was made: one made hidden is hidden again then (unless
+        // it is shown before), or it stays over the window where it was put,
+        // a dark box, until it is next placed.
+        if !options.visible {
+            shared.pending.borrow_mut().visible = Some(false);
+        }
         // Made once the context is set up - its proxy above all - and never
         // if it could not be: then nothing of the page goes out at all.
         let made = shared.clone();
