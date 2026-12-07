@@ -57,7 +57,7 @@ pub fn run(args: &Args) -> i32 {
     });
     tracing::info!(facts = %facts, "diagnose");
 
-    #[cfg(windows)]
+    #[cfg(all(windows, not(feature = "cef-engine")))]
     if crate::webview::win::runtime_version().is_none() {
         tracing::error!("the WebView2 Runtime is not installed");
         write_report(
@@ -90,6 +90,14 @@ pub fn run(args: &Args) -> i32 {
     probe(&mode, &root, facts)
 }
 
+#[cfg(all(windows, feature = "cef-engine"))]
+fn probe(_mode: &str, root: &Path, _facts: Value) -> i32 {
+    // The CEF check owns its event loop and writes its result before exiting.
+    // It exercises the bundled runtime without consulting Edge's registry.
+    watchdog::disarm();
+    crate::webview::cef::check::run(&root.join("diagnose.json"))
+}
+
 #[cfg(not(windows))]
 fn probe(_mode: &str, root: &Path, facts: Value) -> i32 {
     // The engine probe is specific to WebView2; elsewhere report the facts.
@@ -101,7 +109,7 @@ fn probe(_mode: &str, root: &Path, facts: Value) -> i32 {
     0
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, not(feature = "cef-engine")))]
 fn probe(mode: &str, root: &Path, facts: Value) -> i32 {
     use std::time::Instant;
     use tao::{

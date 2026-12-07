@@ -100,7 +100,7 @@ test("settings: About Velocity says the browser is up to date and checks on dema
   const errors = await open(page, "settings", { "page.init": { ...require("../mock-host").defaults["page.init"], section: "about" } });
   await expect(page.locator(".about-status")).toHaveText("Velocity is up to date");
   await expect(page.locator(".about-hero")).toContainText("Version 0.1.0 (official build), 64-bit");
-  await expect(page.locator(".about-hero")).toContainText("Microsoft Edge WebView2: 157.0.4341.60");
+  await expect(page.locator(".about-hero")).toContainText("Microsoft Edge WebView2 (Chromium) · 157.0.4341.60");
   await page.locator('[data-action="check-update"]').click();
   expect(await count(page, "update.check")).toBe(1);
   // Support details are in words, not internal names.

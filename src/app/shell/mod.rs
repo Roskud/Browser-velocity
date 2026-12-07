@@ -2315,7 +2315,7 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
         platform::wait_for_process_exit(pid, Duration::from_secs(10));
     }
 
-    #[cfg(windows)]
+    #[cfg(all(windows, not(feature = "cef-engine")))]
     {
         match crate::webview::win::runtime_version() {
             Some(version) => tracing::info!(%version, "WebView2 Runtime found"),
