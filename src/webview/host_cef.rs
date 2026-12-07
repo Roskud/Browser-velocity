@@ -8,12 +8,12 @@
 
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
-pub use super::host_wv::{
+pub use super::common::{
     physical_radius_px, Appearance, ContentSettings, ContentShared, ContentSpec, DataKinds,
-    DownloadAction, ExtensionOrder, ExtensionPlan, ExtensionPopupSpec, HostError, NetContext,
-    Parent, Result, StoredCookie, UiSpec, ViewSink, BACKGROUND, EXTENSION_BACKGROUND,
-    LIGHT_BACKGROUND, WEBRTC_GUARD,
+    DownloadAction, ExtensionOrder, ExtensionPlan, ExtensionPopupSpec, Parent, StoredCookie,
+    UiSpec, ViewSink, BACKGROUND, EXTENSION_BACKGROUND, LIGHT_BACKGROUND, WEBRTC_GUARD,
 };
+pub use super::host_wv::{HostError, NetContext, Result};
 
 #[path = "cef/extension_popup.rs"]
 mod extension_popup;
@@ -355,7 +355,7 @@ impl UiView {
         // A region fits one size: clipped again at every new size.
         if self.rounded {
             if let Some(hwnd) = self.view.hwnd() {
-                round_corners(hwnd, super::host_wv::POPUP_RADIUS_DIP);
+                round_corners(hwnd, super::common::POPUP_RADIUS_DIP);
             }
         }
     }
@@ -609,7 +609,7 @@ pub struct ContentView {
     pub id: ViewId,
     view: cef_view::ContentView,
     pub shared: Rc<ContentShared>,
-    _live: super::host_wv::LiveView,
+    _live: super::common::LiveView,
     state: Rc<TabState>,
     visible: std::cell::Cell<bool>,
     layout_epoch: std::cell::Cell<u64>,
@@ -806,7 +806,7 @@ fn create_page_view(
         id: spec.id,
         view,
         shared,
-        _live: super::host_wv::LiveView::new(&context.live),
+        _live: super::common::LiveView::new(&context.live),
         state,
         visible: std::cell::Cell::new(spec.visible),
         layout_epoch: std::cell::Cell::new(0),
