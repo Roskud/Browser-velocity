@@ -894,11 +894,12 @@ fn create_page_view(
         &*context_of(context, spec.private)?,
         owner,
         Options {
-            // Chrome's runtime for an extension's window, and for the tabs
-            // of a profile that runs extensions: chrome.tabs, sendMessage
-            // and the rest of what an extension asks about tabs know only
-            // pages of Chrome's runtime. A private tab runs none.
-            chrome_style: extension.is_some() || (context.extensions && !spec.private),
+            // Chrome's runtime for an extension's window only. Tabs stay
+            // Alloy: in Chrome's runtime the engine fetches a page's icon and
+            // looks names up by itself, past the browser's checks - around a
+            // tab's proxy (found by the self-test). Extensions run in Alloy
+            // tabs; what they ask of chrome.tabs does not see them.
+            chrome_style: extension.is_some(),
             visible: spec.visible,
             background: if extension.is_some() {
                 EXTENSION_BACKGROUND
