@@ -932,6 +932,30 @@ fn read_cookies(source: &Source, own_dir: &Path) -> Result<CookieSet, ImportErro
     })
 }
 
+/// The cookies of the profile a WebView2 user data folder holds - that of
+/// the browser itself before it ran on its own engine - read from a copy
+/// in `own_dir`, for the browser to keep its user signed in to sites when
+/// it moves to its own engine. Expired and unusable ones are left out.
+pub fn read_webview2_cookies(user_data: &Path, own_dir: &Path) -> Result<Vec<Cookie>, ImportError> {
+    let engine = user_data.join("EBWebView");
+    let profile = engine.join("Default");
+    let file = [
+        profile.join("Network").join("Cookies"),
+        profile.join("Cookies"),
+    ]
+    .into_iter()
+    .find(|file| file.is_file())
+    .ok_or(ImportError::Missing(Part::Cookies))?;
+    let key = files::read_limited(&engine.join("Local State"), cookies::MAX_LOCAL_STATE_BYTES)
+        .ok()
+        .and_then(|bytes| cookies::os_crypt_key(&bytes));
+    let now = now_ms() / 1000;
+    read_copy(&file, own_dir, Part::Cookies, |conn| {
+        cookies::read_chromium(conn, key.as_deref(), now)
+    })
+    .map(|set| set.cookies)
+}
+
 /// [`gather`] and [`write`] in one go.
 pub fn run_import(
     conn: &mut Connection,

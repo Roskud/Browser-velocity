@@ -2915,3 +2915,30 @@ fn multiple_edge_and_chrome_profiles_separate_v10_v20_and_locked_errors() {
         ));
     }
 }
+
+#[test]
+fn the_cookies_of_the_browsers_own_webview2_profile_are_read() {
+    use super::testkit::{write_chromium_cookies, FixtureCookie};
+    let dir = tempfile::tempdir().unwrap();
+    let user_data = dir.path().join("webview").join("default");
+    let profile = user_data.join("EBWebView").join("Default");
+    std::fs::create_dir_all(&profile).unwrap();
+    write_chromium_cookies(
+        &profile,
+        &[FixtureCookie {
+            expires_unix_s: 4_000_000_000,
+            ..FixtureCookie::new(".example.com", "sid", "signed-in")
+        }],
+    )
+    .unwrap();
+    let own = dir.path().join("copies");
+    std::fs::create_dir_all(&own).unwrap();
+    let cookies = super::read_webview2_cookies(&user_data, &own).unwrap();
+    assert_eq!(cookies.len(), 1);
+    assert_eq!(
+        (cookies[0].name.as_str(), cookies[0].value.as_str()),
+        ("sid", "signed-in")
+    );
+    // No profile there: nothing to move.
+    assert!(super::read_webview2_cookies(&dir.path().join("none"), &own).is_err());
+}

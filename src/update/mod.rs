@@ -65,12 +65,13 @@ impl UpdateError {
     }
 }
 
-/// How long the whole install download may take.
-pub const INSTALL_TIMEOUT: Duration = Duration::from_secs(180);
+/// How long the whole install download may take: the installer of the
+/// browser on its own engine (CEF) is over 100 MB.
+pub const INSTALL_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 /// How long a check for a newer version may take.
 pub const CHECK_TIMEOUT: Duration = Duration::from_secs(25);
-/// The largest installer downloaded.
-pub const MAX_INSTALLER_BYTES: usize = 64 * 1024 * 1024;
+/// The largest installer downloaded (the browser with CEF is over 100 MB).
+pub const MAX_INSTALLER_BYTES: usize = 400 * 1024 * 1024;
 
 /// Fetches the latest release, its installer and its checksums, and returns
 /// the installer's name and bytes once they match the published checksum -

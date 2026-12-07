@@ -16,10 +16,14 @@ const listeners = new Map();
 // Promise - and whatever UI controls are waiting on it, e.g. a dialog's
 // footer buttons - stuck forever. Well above every command's own known
 // worst case on the host side (the slowest, an extension or update
-// install, is 180s: src/extensions/webstore.rs's PACKAGE_TIMEOUT and
-// src/update/mod.rs's INSTALL_TIMEOUT), so this only ever fires for a
+// install, is 180s: src/extensions/webstore.rs's PACKAGE_TIMEOUT; an update's
+// install, src/update/mod.rs's INSTALL_TIMEOUT, has a limit of its own in
+// LONG_CALLS), so this only ever fires for a
 // command that was never going to answer, not one still working.
 const CALL_TIMEOUT_MS = 240_000;
+// Commands whose own worst case is longer: an update's installer (over
+// 100 MB with the browser's engine) may take 20 minutes to download.
+const LONG_CALLS = { "update.install": 21 * 60_000 };
 
 function receive(message) {
   if (!message || typeof message !== "object") return;
@@ -89,7 +93,7 @@ export function call(cmd, args) {
         error.code = "timeout";
         reject(error);
       }
-    }, CALL_TIMEOUT_MS);
+    }, LONG_CALLS[cmd] || CALL_TIMEOUT_MS);
     const outcome = post({ id, cmd, args: args === undefined ? {} : args, t: token });
     if (outcome !== "sent") {
       pending.delete(id);

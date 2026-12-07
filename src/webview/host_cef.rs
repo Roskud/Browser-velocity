@@ -90,8 +90,76 @@ fn context_of(net: &NetContext, private: bool) -> Result<Rc<Context>> {
         })
         .map_err(|err| HostError::Platform(err.to_string()))?,
     );
-    CONTEXTS.with_borrow_mut(|contexts| contexts.insert(key, context.clone()));
+    CONTEXTS.with_borrow_mut(|contexts| contexts.insert(key.clone(), context.clone()));
+    if !private {
+        if let Ok(folder) = folder_of(net) {
+            move_webview2_cookies(&net.data_dir, &folder, key);
+        }
+    }
     Ok(context)
+}
+
+/// Marks a CEF profile that has been given the cookies of the WebView2
+/// profile before it (see [`move_webview2_cookies`]).
+const COOKIES_MOVED: &str = "velocity-webview2-cookies-moved";
+
+/// Once for each profile: the cookies of the WebView2 profile the browser
+/// ran on before it had its own engine go into the CEF profile that takes
+/// its place, so that the user stays signed in to sites. Read from a copy
+/// on a thread of its own; put in once CEF's profile is ready. A profile
+/// with no WebView2 profile before it is marked done as well; one whose
+/// cookies could not be read (WebView2 still running, say) is tried again
+/// at the next start.
+fn move_webview2_cookies(webview2_dir: &std::path::Path, folder: &std::path::Path, key: String) {
+    let marker = folder.join(COOKIES_MOVED);
+    if marker.exists() {
+        return;
+    }
+    let (from, copies) = (
+        webview2_dir.to_path_buf(),
+        folder.join("velocity-cookie-copies"),
+    );
+    let spawned = std::thread::Builder::new()
+        .name("velocity-cookies-move".into())
+        .spawn(move || {
+            let _ = std::fs::create_dir_all(&copies);
+            let read = crate::migration::read_webview2_cookies(&from, &copies);
+            let _ = std::fs::remove_dir_all(&copies);
+            let cookies = match read {
+                Ok(cookies) => cookies,
+                Err(crate::migration::ImportError::Missing(_)) => {
+                    let _ = std::fs::write(&marker, b"");
+                    return;
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "the cookies of the WebView2 profile could not be read");
+                    return;
+                }
+            };
+            super::cef::on_main_thread(move || {
+                let Some(context) = CONTEXTS.with_borrow(|contexts| contexts.get(&key).cloned())
+                else {
+                    return;
+                };
+                let ready = context.clone();
+                context.when_ready(move |outcome| {
+                    if outcome.is_err() {
+                        return;
+                    }
+                    let added = ready.add_cookies(&cookies);
+                    ready.flush_cookies();
+                    tracing::info!(
+                        read = cookies.len(),
+                        added,
+                        "the cookies of the WebView2 profile went into CEF's"
+                    );
+                    let _ = std::fs::write(&marker, b"");
+                });
+            });
+        });
+    if let Err(err) = spawned {
+        tracing::warn!(%err, "no thread to move the cookies of the WebView2 profile");
+    }
 }
 
 /// The folder of a network context's ordinary profile in CEF: apart from
