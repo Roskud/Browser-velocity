@@ -1769,7 +1769,8 @@ test("a zoom notice lasts two seconds", async ({ page }) => {
   await expect(page.locator("#toast")).toHaveText("Zoom: 110%");
   await page.clock.runFor(1800);
   await expect(page.locator("#toast")).toBeVisible();
-  await page.clock.runFor(300);
+  // Gone at two seconds, after a short fade.
+  await page.clock.runFor(400);
   await expect(page.locator("#toast")).toBeHidden({ timeout: 500 });
   expect(errors).toEqual([]);
 });
@@ -2037,6 +2038,34 @@ test("the shield keeps its glyph while the state comes again, so a click with a 
 
 test.describe("tab animations", () => {
   test.use({ reducedMotion: "no-preference" });
+
+  test("a dropped tab glides from where it was let go into its new place, and tabs moved otherwise glide too", async ({ page }) => {
+    const errors = await open(page);
+    const second = page.locator('.tab[data-id="2"]');
+    const fourth = page.locator('.tab[data-id="4"]');
+    const from = await second.boundingBox();
+    const to = await fourth.boundingBox();
+    await page.mouse.move(from.x + from.width / 2, from.y + from.height / 2);
+    await page.mouse.down();
+    // Let go off the middle of its new place: it has a way to go.
+    await page.mouse.move(to.x + to.width * 0.25, to.y + to.height / 2, { steps: 8 });
+    await page.mouse.up();
+    // Until the host's new order comes, it stays where it was let go.
+    expect(await second.getAttribute("style")).toMatch(/translateX/);
+    const next = JSON.parse(JSON.stringify(snapshot));
+    const [moved] = next.tabs.splice(1, 1);
+    next.tabs.splice(3, 0, moved);
+    await page.evaluate((state) => window.__mock.emit("state", state), next);
+    await expect(second).toHaveClass(/settling/);
+    await expect(second).not.toHaveClass(/settling/);
+    expect(await second.getAttribute("style") || "").not.toMatch(/translate/);
+    // A move told by the host alone (a menu, the keyboard): it glides too.
+    const back = JSON.parse(JSON.stringify(snapshot));
+    await page.evaluate((state) => window.__mock.emit("state", state), back);
+    await expect(second).toHaveClass(/settling/);
+    await expect(second).not.toHaveClass(/settling/);
+    expect(errors).toEqual([]);
+  });
 
   test("a tab opened later opens out; the tabs of the start and a strip with the animation off do not", async ({ page }) => {
     const errors = await open(page);

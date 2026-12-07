@@ -82,6 +82,10 @@
   --font-size-l: 15px;
 
   --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+  /* A little past the end and back: for things that land or pop in. */
+  --ease-spring: cubic-bezier(0.34, 1.4, 0.64, 1);
+  /* For things that go: they speed up as they leave. */
+  --ease-in: cubic-bezier(0.4, 0, 1, 1);
   --fast: 120ms;
   --medium: 200ms;
 

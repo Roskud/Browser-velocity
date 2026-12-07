@@ -242,6 +242,11 @@ body.chrome {
 .tab.shifting {
   transition: transform var(--medium) var(--ease);
 }
+/* Dropped, or moved otherwise: it glides from where it was into its place. */
+.tab.settling {
+  z-index: 5;
+  transition: transform calc(var(--medium) * 1.2) var(--ease-spring);
+}
 .tab-icon {
   position: relative;
   display: flex;
@@ -944,6 +949,15 @@ body.chrome {
 .toast.ok .icon {
   color: var(--ok);
 }
+.toast.leaving {
+  animation: toast-out 160ms var(--ease-in) forwards;
+}
+@keyframes toast-out {
+  to {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.98);
+  }
+}
 @keyframes toast-in {
   from {
     opacity: 0;
@@ -1012,6 +1026,21 @@ html[data-animations="on"] .infobar {
 }
 html[data-animations="on"] .icon-btn:active {
   background: var(--bg-4);
+}
+/* Bookmarked: the star pops, a turn of its points and back. */
+@keyframes star-pop {
+  0% {
+    transform: scale(1) rotate(0);
+  }
+  40% {
+    transform: scale(1.35) rotate(-18deg);
+  }
+  100% {
+    transform: scale(1) rotate(0);
+  }
+}
+html[data-animations="on"] #btn-star.pop .icon {
+  animation: star-pop 420ms var(--ease-spring);
 }
 
 /* ---- Tab animations (Settings > Appearance > Tab animations) ---------- */

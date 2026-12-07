@@ -209,6 +209,13 @@ function internalIcon(url) {
 }
 
 function renderTabs() {
+  let flip = settling;
+  settling = null;
+  if (!flip && tabsShown && !drag && tabMotionOn() && tabOrderChanges()) {
+    flip = new Map(
+      Array.from(els.tabs.querySelectorAll(".tab:not(.leaving)")).map((node) => [node, node.getBoundingClientRect().left])
+    );
+  }
   const seen = new Set();
   let previous = null;
   for (const tab of state.tabs) {
@@ -280,6 +287,7 @@ function renderTabs() {
     }
   }
   tabsShown = true;
+  if (flip) settleTabs(flip);
   fitTabScroll();
   // Only a tab made active, or one opened or closed, moves the strip: a
   // title that changes elsewhere leaves it where the user scrolled it.
@@ -557,6 +565,72 @@ function dragTabTo(clientX) {
   });
 }
 
+function tabMotionOn() {
+  const motion = document.documentElement.dataset;
+  return motion.animations === "on" && motion.tabMotion === "on";
+}
+
+// Where each tab was shown when the order was last changed by a drop, for
+// the tabs to glide from there into the new order.
+let settling = null;
+
+function holdTabsForSettling(nodes) {
+  settling = new Map(nodes.map((node) => [node, node.getBoundingClientRect().left]));
+  const held = settling;
+  // No new order (the host kept the old one): the tabs go back.
+  setTimeout(() => {
+    if (settling !== held) return;
+    settling = null;
+    for (const node of held.keys()) node.style.transform = "";
+  }, 500);
+}
+
+// FLIP: each tab is put back where it was seen, then moves to its place.
+function settleTabs(from) {
+  const moving = [];
+  for (const [node, left] of from) {
+    if (!node.isConnected) continue;
+    node.style.transition = "none";
+    node.style.transform = "";
+    moving.push([node, left]);
+  }
+  const shifts = moving.map(([node, left]) => [node, left - node.getBoundingClientRect().left]);
+  for (const [node, dx] of shifts) {
+    if (Math.abs(dx) >= 1) node.style.transform = `translateX(${dx}px)`;
+  }
+  // The positions above are drawn first, then the move.
+  void els.tabs.offsetWidth;
+  for (const [node, dx] of shifts) {
+    node.style.transition = "";
+    if (Math.abs(dx) < 1) continue;
+    node.classList.add("settling");
+    node.style.transform = "";
+    const done = (event) => {
+      if (event && event.target !== node) return;
+      node.classList.remove("settling");
+      node.removeEventListener("transitionend", done);
+    };
+    node.addEventListener("transitionend", done);
+    setTimeout(done, 400);
+  }
+}
+
+// Tabs that change places otherwise (the keyboard, a menu, another window)
+// glide too: measured before the order changes.
+function tabOrderChanges() {
+  const shown = Array.from(els.tabs.children).filter(
+    (node) => node.classList.contains("tab") && !node.classList.contains("leaving")
+  );
+  if (shown.length !== state.tabs.length) return false;
+  let changed = false;
+  for (let i = 0; i < shown.length; i++) {
+    const node = tabNodes.get(state.tabs[i].id);
+    if (!node) return false;
+    if (node !== shown[i]) changed = true;
+  }
+  return changed;
+}
+
 function endTabPointer(event) {
   if (!drag) return;
   const { node, id, moved, from, to, siblings, pointerId, frame, detached, ghost } = drag;
@@ -570,10 +644,14 @@ function endTabPointer(event) {
   document.removeEventListener("visibilitychange", cancelTabPointer);
   if (node.hasPointerCapture(pointerId)) node.releasePointerCapture(pointerId);
   const away = detached && event && event.type === "pointerup";
+  // Dropped at another place: the tabs stay where they are shown until the
+  // host's new order comes, then glide into it (settleTabs).
+  const reordering = !detached && moved && from !== to && tabMotionOn();
+  if (reordering) holdTabsForSettling(siblings);
   for (const other of siblings) {
     if (away && other === node) continue;
     other.classList.remove("shifting", "dragging");
-    other.style.transform = "";
+    if (!reordering) other.style.transform = "";
   }
   drag = null;
   if (detached) send("tabs.drag_card", { id: null });
@@ -724,7 +802,14 @@ function renderToolbar() {
   els.zoom.classList.toggle("hidden", zoomPercent === 100);
   els.zoom.textContent = zoomPercent + "%";
 
-  els.star.classList.toggle("on", !!nav.bookmarked);
+  // Bookmarked just now: the star pops.
+  const starred = !!nav.bookmarked;
+  if (starred && els.star.dataset.icon === "star" && document.documentElement.dataset.animations === "on") {
+    els.star.classList.remove("pop");
+    void els.star.offsetWidth;
+    els.star.classList.add("pop");
+  }
+  els.star.classList.toggle("on", starred);
   els.star.title = t(nav.bookmarked ? "chrome.bookmark_edit" : "chrome.bookmark");
   const starIcon = nav.bookmarked ? "star-on" : "star";
   if (els.star.dataset.icon !== starIcon) {
@@ -1177,9 +1262,26 @@ function toastDuration(toast) {
   return toast.kind === "warn" || toast.kind === "danger" ? 4000 : 3000;
 }
 
-function hideToast() {
+// The user's click or key ends a notice at once; one whose time is up
+// fades up and away (at once without animations).
+function hideToast(event) {
   clearTimeout(toastTimer);
-  els.toast.classList.add("hidden");
+  if (els.toast.classList.contains("hidden")) return;
+  const fade =
+    !event &&
+    document.documentElement.dataset.animations === "on" &&
+    !matchMedia("(prefers-reduced-motion: reduce)").matches;
+  if (!fade) {
+    els.toast.classList.remove("leaving");
+    els.toast.classList.add("hidden");
+    return;
+  }
+  if (els.toast.classList.contains("leaving")) return;
+  els.toast.classList.add("leaving");
+  toastTimer = setTimeout(() => {
+    els.toast.classList.remove("leaving");
+    els.toast.classList.add("hidden");
+  }, 160);
 }
 
 function showToast(toast) {
@@ -1193,7 +1295,7 @@ function showToast(toast) {
   // One line; a long name ends in an ellipsis.
   mount(els.toast, icon(iconName), h("span", { text }));
   placeToast();
-  toastTimer = setTimeout(hideToast, toastDuration(toast));
+  toastTimer = setTimeout(() => hideToast(), toastDuration(toast));
 }
 
 // The free stretches of the toolbar's rows, in the order a notice takes
