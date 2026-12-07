@@ -100,6 +100,9 @@ pub const FORBIDDEN_DISABLED_FEATURES: &[&str] = &[
     "CertificateTransparencyEnforcement",
 ];
 
+/// Chromium features turned off for every engine (see `build_browser_args`).
+pub const ENGINE_SERVICES_OFF: &str = "MediaRouter,OptimizationHints,AutofillServerCommunication";
+
 /// Verifies that a browser-argument string contains nothing forbidden.
 pub fn check_args_are_safe(args: &str) -> Result<(), ArgsError> {
     for token in args.split_whitespace() {
@@ -218,10 +221,11 @@ pub fn args_for_log(args: &str) -> String {
 
 /// Builds the additional browser arguments for an environment.
 pub fn build_browser_args(config: &BrowserArgsConfig) -> Result<String, ArgsError> {
-    // wry's default also disables SmartScreen (`msSmartScreenProtection`);
-    // a browser must keep reputation checks on, so only the two cosmetic
-    // Edge UI features are disabled here.
-    let mut args = vec!["--disable-features=msWebOOUI,msPdfOOUI".to_string()];
+    // Services of Chromium's that work in the background and reach out on
+    // their own: Cast discovery (mDNS and SSDP on the local network, around
+    // any proxy), Google's optimization hints, and form signatures sent to
+    // Google's autofill servers. None of them is part of what Velocity offers.
+    let mut args = vec![format!("--disable-features={ENGINE_SERVICES_OFF}")];
 
     match &config.network {
         NetworkMode::Direct => args.push("--no-proxy-server".into()),
@@ -282,11 +286,11 @@ mod tests {
     fn direct_and_system() {
         assert_eq!(
             build_browser_args(&config(NetworkMode::Direct)).unwrap(),
-            "--disable-features=msWebOOUI,msPdfOOUI --no-proxy-server"
+            "--disable-features=MediaRouter,OptimizationHints,AutofillServerCommunication --no-proxy-server"
         );
         assert_eq!(
             build_browser_args(&config(NetworkMode::System)).unwrap(),
-            "--disable-features=msWebOOUI,msPdfOOUI"
+            "--disable-features=MediaRouter,OptimizationHints,AutofillServerCommunication"
         );
     }
 
@@ -434,7 +438,7 @@ mod tests {
         assert!(!logged.contains("proxy.pac"), "{logged}");
         assert!(logged.contains("--proxy-pac-url=<script on pac.example.com>"));
         // Everything else is logged as it is.
-        assert!(logged.contains("--disable-features=msWebOOUI,msPdfOOUI"));
+        assert!(logged.contains("--disable-features=MediaRouter,OptimizationHints,AutofillServerCommunication"));
         let plain = build_browser_args(&config(NetworkMode::Gateway { port: 4321 })).unwrap();
         assert_eq!(args_for_log(&plain), plain);
     }
@@ -498,7 +502,7 @@ mod tests {
         )));
         assert_eq!(
             ok.unwrap(),
-            "--disable-features=msWebOOUI,msPdfOOUI --proxy-pac-url=https://pac.example/proxy.pac"
+            "--disable-features=MediaRouter,OptimizationHints,AutofillServerCommunication --proxy-pac-url=https://pac.example/proxy.pac"
         );
         for hostile in [
             "https://pac.example/x --no-sandbox",
@@ -569,7 +573,7 @@ mod tests {
             "--proxy-server=http://127.0.0.1:1 --disable-web-security",
             "--IGNORE-CERTIFICATE-ERRORS",
             "--remote-debugging-port=9222",
-            "--disable-features=msWebOOUI,IsolateOrigins",
+            "--disable-features=MediaRouter,IsolateOrigins",
             "--disable-features=msSmartScreenProtection",
             "--disable-features=\"site-per-process\"",
             "--user-data-dir=C:\\x",
@@ -577,7 +581,7 @@ mod tests {
         ] {
             assert!(check_args_are_safe(args).is_err(), "{args}");
         }
-        check_args_are_safe("--disable-features=msWebOOUI,msPdfOOUI --disable-gpu").unwrap();
+        check_args_are_safe("--disable-features=MediaRouter,OptimizationHints,AutofillServerCommunication --disable-gpu").unwrap();
     }
 
     #[cfg(all(windows, feature = "cef-engine"))]

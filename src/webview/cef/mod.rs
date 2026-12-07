@@ -642,6 +642,14 @@ const SWITCHES: &[&str] = &[
     // Velocity ships Chromium updates with the browser; stop background
     // component-updater lookups to clients2.google.com / update.googleapis.com.
     "disable-component-update",
+    // Nor does the engine reach out on its own otherwise: field trials,
+    // extension update checks (Velocity installs and updates extensions
+    // itself), Google's reports on how its domains load.
+    "disable-background-networking",
+    "disable-domain-reliability",
+    // Chrome's first-run and default-browser prompts are Velocity's to make.
+    "no-first-run",
+    "no-default-browser-check",
 ];
 
 wrap_app! {
