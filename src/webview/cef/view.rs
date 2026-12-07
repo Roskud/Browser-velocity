@@ -456,6 +456,12 @@ fn text(value: Option<&CefString>) -> String {
     value.map(|value| value.to_string()).unwrap_or_default()
 }
 
+/// Chromium's Windows download target must use native separators, even
+/// when the selected directory came from a command line with forward slashes.
+fn download_target(path: &std::path::Path) -> CefString {
+    CefString::from(path.to_string_lossy().replace('/', "\\").as_str())
+}
+
 thread_local! {
     /// The pages of this process by CEF's browser id, for what CEF asks on
     /// other threads and the main thread answers (a site's login).
@@ -704,7 +710,7 @@ wrap_download_handler! {
                 DownloadDecision::Save(path) => {
                     if let Some(callback) = callback {
                         // Saved there, and no dialog of the engine's.
-                        let path = CefString::from(path.to_string_lossy().as_ref());
+                        let path = download_target(&path);
                         callback.cont(Some(&path), 0);
                     }
                 }
@@ -1877,7 +1883,7 @@ impl ContentView {
         match waiting {
             Some(Waiting::Download(callback)) => {
                 if let Some(path) = path {
-                    let path = CefString::from(path.to_string_lossy().as_ref());
+                    let path = download_target(&path);
                     callback.cont(Some(&path), 0);
                 }
             }

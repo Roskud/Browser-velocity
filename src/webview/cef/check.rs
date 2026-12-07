@@ -220,7 +220,10 @@ pub fn run(report: &Path) -> i32 {
                     .file_name()
                     .map(|name| name.to_owned())
                     .unwrap_or_else(|| "download".into());
-                super::view::DownloadDecision::Save(downloads.join(name))
+                // A folder selected through CLI/settings may use forward
+                // slashes. Exercise that boundary with the real CEF download.
+                let path = downloads.join(name).to_string_lossy().replace('\\', "/");
+                super::view::DownloadDecision::Save(PathBuf::from(path))
             }),
             navigation: Box::new(|_| true),
             shortcuts: Box::new(|_| false),
