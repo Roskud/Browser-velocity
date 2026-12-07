@@ -2,8 +2,8 @@
 //!
 //! Built only with the `cef-engine` feature, on Windows. CEF runs on the
 //! browser's main thread: it is started with `external_message_pump`, and the
-//! window loop calls [`Runtime::pump`] when CEF asks for it (and at least 30
-//! times a second while there is a browser). Every handler of CEF's therefore
+//! window loop calls [`Runtime::pump`] when CEF asks for it, with frequent
+//! fallback turns around browser creation and closure. Every handler of CEF's therefore
 //! runs on the main thread, the same thread the rest of the shell lives on.
 //!
 //! Browsers are made in the Alloy style: no Chrome interface at all (no
@@ -592,7 +592,9 @@ impl Runtime {
 
     /// CEF asked for a turn of work after `delay`.
     pub fn schedule(&self, delay: Duration) {
-        active();
+        // Scheduling a maintenance timer is not browser lifecycle activity.
+        // Keep its exact deadline without extending the busy fallback: CEF
+        // schedules future work even while every page is idle.
         let at = Instant::now() + delay;
         if self.due.get().is_none_or(|due| at < due) {
             self.due.set(Some(at));
@@ -663,6 +665,23 @@ fn cef_path(path: &Path) -> CefString {
 #[cfg(test)]
 mod pump_tests {
     use super::*;
+
+    #[test]
+    fn a_maintenance_timer_does_not_keep_the_fallback_busy() {
+        let now = Instant::now();
+        let previous = LAST_ACTIVITY.replace(Some(now - BUSY_FOR - Duration::from_secs(1)));
+        let runtime = Runtime {
+            due: Cell::new(None),
+            last_pump: Cell::new(now),
+            data_dir: PathBuf::new(),
+        };
+        runtime.schedule(Duration::from_secs(60));
+        let delay = fallback_delay(Instant::now(), LAST_ACTIVITY.get());
+        let scheduled = runtime.due.get();
+        LAST_ACTIVITY.set(previous);
+        assert_eq!(delay, IDLE_PUMP_DELAY);
+        assert!(scheduled.is_some_and(|at| at >= now + Duration::from_secs(60)));
+    }
 
     #[test]
     fn the_loop_comes_back_often_only_while_cef_is_busy() {
