@@ -348,14 +348,14 @@ jobs:
             [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
             [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr window, StringBuilder name, int size);
             [DllImport("user32.dll")] static extern IntPtr SendMessageTimeoutW(IntPtr window, uint message, IntPtr wparam, IntPtr lparam, uint flags, uint timeout, out IntPtr result);
-            public static List<IntPtr> Targets(uint processId) {
+            public static List<IntPtr> Targets(uint[] processIds) {
               var found = new List<IntPtr>();
               EnumWindows((window, data) => {
                 uint owner;
                 GetWindowThreadProcessId(window, out owner);
                 var name = new StringBuilder(256);
                 GetClassNameW(window, name, name.Capacity);
-                if (owner == processId && name.ToString() == "Tao Thread Event Target") found.Add(window);
+                if (Array.IndexOf(processIds, owner) >= 0 && name.ToString() == "Tao Thread Event Target") found.Add(window);
                 return true;
               }, IntPtr.Zero);
               return found;
@@ -376,11 +376,18 @@ jobs:
           # What the browser does in its first seconds (the spare view, the
           # filters) is over.
           Start-Sleep -Seconds 10
-          $targets = [EndOfSession]::Targets([uint32]$process.Id)
+          # Under CEF the launched process supervises the UI child process, so
+          # "Tao Thread Event Target" belongs to either $process.Id or its child.
+          $childIds = @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $($process.Id)" -ErrorAction SilentlyContinue | ForEach-Object { [uint32]$_.ProcessId })
+          $processIds = [uint32[]]@([uint32]$process.Id) + $childIds
+          $targets = [EndOfSession]::Targets($processIds)
           Write-Host "windows that hear of the end of the session: $($targets.Count)"
           foreach ($window in $targets) { [EndOfSession]::Send($window) }
           $finished = $process.WaitForExit(30000)
-          if (-not $finished) { $process.Kill(); $process.WaitForExit() }
+          if (-not $finished) {
+            $process.Kill(); $process.WaitForExit()
+            foreach ($pidToStop in $childIds) { Stop-Process -Id $pidToStop -Force -ErrorAction SilentlyContinue }
+          }
           Write-Host "===== finished=$finished exit=$($process.ExitCode) ====="
           python scripts\session-state.py $data --ended-in-order
           $clean = $LASTEXITCODE -eq 0
