@@ -465,8 +465,12 @@ impl App {
                 at.1 - (16.0 * scale) as i32,
             ));
         win.window.set_focus();
-        let _ = win.window.drag_window();
-        self.torn_off = window;
+        // Only while the button is still down: let go already, Windows would
+        // move the window with the pointer until the next click.
+        if pointer_state().is_some_and(|(down, _)| down) {
+            let _ = win.window.drag_window();
+            self.torn_off = window;
+        }
     }
 
     /// While a torn-off tab's window follows the pointer, the window whose

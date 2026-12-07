@@ -4222,10 +4222,18 @@ fn step_tab_move(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                 Some(answer) if answer.trim_matches('"').parse::<f64>().is_ok() => {
                     check.first_answer = answer;
                     check.view = view;
-                    app.core.queue(AppAction::MoveTab {
+                    // Torn off its strip as by a drag, let go over the
+                    // window's page (not its tabs): a window of its own.
+                    let at = app
+                        .windows
+                        .get(&check.home)
+                        .and_then(|win| win.window.inner_position().ok())
+                        .map(|position| (position.x + 300, position.y + 300))
+                        .unwrap_or((300, 300));
+                    app.core.queue(AppAction::TearOffTab {
                         from: check.home,
                         tab: check.tab,
-                        to: TabDestination::NewWindow { at: None },
+                        at,
                     });
                     check.phase = 1;
                     check.since = Instant::now();
