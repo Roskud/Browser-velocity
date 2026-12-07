@@ -939,3 +939,24 @@ html[data-theme="light"] .nt-site-icon.lettered .favicon.letter {
   color: var(--text-1);
   font-variant-numeric: tabular-nums;
 }
+
+/* The page comes in: the clock, the search and the sites rise one after
+   another. The hero is built once, so this plays once a page. */
+@keyframes nt-rise {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+}
+html[data-animations="on"][data-page-motion="on"] .nt-hero > * {
+  animation: nt-rise 0.5s var(--ease) both;
+}
+html[data-animations="on"][data-page-motion="on"] .nt-hero > :nth-child(2) {
+  animation-delay: 0.06s;
+}
+html[data-animations="on"][data-page-motion="on"] .nt-hero > :nth-child(3) {
+  animation-delay: 0.12s;
+}
+html[data-animations="on"][data-page-motion="on"] .nt-hero > :nth-child(n + 4) {
+  animation-delay: 0.18s;
+}
