@@ -5,8 +5,8 @@
 //! cache path: nothing of it is written, and it is gone with its last
 //! page). The proxy and the WebRTC policy are the browser process's own
 //! switches (`RuntimeSettings::switches`, the same arguments WebView2 is
-//! given): CEF takes no preference of a context (`set_preference` was
-//! refused on Windows CI, on the UI thread, for every preference tried).
+//! given). Context preferences are available on the UI thread after
+//! initialization; writing them requires a non-null CEF error buffer.
 
 use std::{cell::RefCell, path::PathBuf, rc::Rc};
 
@@ -133,6 +133,52 @@ impl Context {
             None => self.state.waiting.borrow_mut().push(Box::new(ready)),
         }
     }
+
+    /// Reads a registered preference of this profile, on CEF's UI thread.
+    pub fn preference(&self, name: &str) -> Option<serde_json::Value> {
+        read_preference(&self.inner, name)
+    }
+
+    /// Changes a typed preference and verifies its effective value. A
+    /// managed or unknown setting is an error, never a successful no-op.
+    pub fn set_preference(&self, name: &str, value: &serde_json::Value) -> Result<(), String> {
+        set_preference(&self.inner, name, value)
+    }
+}
+
+fn read_preference(context: &RequestContext, name: &str) -> Option<serde_json::Value> {
+    let mut value = context.preference(Some(&CefString::from(name)))?;
+    let text =
+        CefString::from(&write_json(Some(&mut value), JsonWriterOptions::DEFAULT)).to_string();
+    serde_json::from_str(&text).ok()
+}
+
+pub(super) fn set_preference(
+    context: &RequestContext,
+    name: &str,
+    wanted: &serde_json::Value,
+) -> Result<(), String> {
+    let key = CefString::from(name);
+    let mut value = parse_json(
+        Some(&CefString::from(wanted.to_string().as_str())),
+        JsonParserOptions::RFC,
+    )
+    .ok_or_else(|| "CEF could not create the preference value".to_string())?;
+    // Default CEF strings are null pointers. SetPreference's mandatory
+    // output parameter must instead point to an allocated string structure.
+    let mut error = CefString::from("");
+    if context.set_preference(Some(&key), Some(&mut value), Some(&mut error)) != 1 {
+        let error = error.to_string();
+        return Err(if error.is_empty() {
+            "CEF did not accept the preference".into()
+        } else {
+            error
+        });
+    }
+    if read_preference(context, name).as_ref() != Some(wanted) {
+        return Err("CEF's effective preference differs from the requested value".into());
+    }
+    Ok(())
 }
 
 /// Microseconds from 1601-01-01 (CEF's time) to the Unix epoch.

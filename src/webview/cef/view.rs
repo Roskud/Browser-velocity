@@ -1645,17 +1645,44 @@ impl ContentView {
     }
 
     /// Tries to set a preference through the request context of the made
-    /// browser: whether CEF took it, and its error (an experiment of the
-    /// engine check: preferences of a fresh context were refused).
+    /// browser, then verifies its value through the same context.
     pub fn try_preference(&self, name: &str, text: &str) -> Option<(bool, String)> {
         let browser = self.shared.browser.borrow().clone()?;
         let context = browser.host()?.request_context()?;
-        let mut value = value_create()?;
-        value.set_string(Some(&CefString::from(text)));
+        let result = super::context::set_preference(&context, name, &serde_json::json!(text));
+        Some(match result {
+            Ok(()) => (true, String::new()),
+            Err(error) => (false, error),
+        })
+    }
+
+    /// Method availability and thread facts only: no preference values or
+    /// browsing data are included in this diagnostic.
+    pub(super) fn preference_facts(&self, name: &str) -> Option<serde_json::Value> {
+        let browser = self.shared.browser.borrow().clone()?;
+        let context = browser.host()?.request_context()?;
+        let raw = ImplRequestContext::get_raw(&context);
+        // SAFETY: the live context owns this CEF method table; only its
+        // inherited preference-manager prefix is inspected, without calls.
+        let (get, set, size) = unsafe {
+            (
+                (*raw).base.get_preference.is_some(),
+                (*raw).base.set_preference.is_some(),
+                (*raw).base.base.size,
+            )
+        };
         let key = CefString::from(name);
-        let mut error = CefString::default();
-        let took = context.set_preference(Some(&key), Some(&mut value), Some(&mut error)) == 1;
-        Some((took, error.to_string()))
+        Some(serde_json::json!({
+            "on_ui_thread": currently_on(ThreadId::UI) == 1,
+            "getter_available": get,
+            "setter_available": set,
+            "context_struct_size": size,
+            "binding_struct_size": std::mem::size_of::<sys::cef_request_context_t>(),
+            "has_preference": context.has_preference(Some(&key)) == 1,
+            "can_set_preference": context.can_set_preference(Some(&key)) == 1,
+            "preference_count": context.all_preferences(1).map(|preferences| preferences.size()),
+            "has_cache_path": !CefString::from(&context.cache_path()).to_string().is_empty(),
+        }))
     }
 
     /// The page's own child window, once CEF has made it.

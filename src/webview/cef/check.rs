@@ -130,6 +130,8 @@ struct Found {
     internal_title: Option<String>,
     dialogs: u32,
     preference: Option<(bool, String)>,
+    preference_facts: Option<Value>,
+    preference_isolation: Option<Result<(), String>>,
     find_matches: Option<i32>,
     find_attempts: Vec<String>,
     page_text: Option<String>,
@@ -255,6 +257,16 @@ pub fn run(report: &Path) -> i32 {
             return 1;
         }
     };
+    let preference_peer = super::context::Context::new(&super::context::ContextSpec {
+        data_dir: Some(work.join("profile").join("preference-peer")),
+        languages: "en-US,en".into(),
+    })
+    .ok();
+    let preference_peer_ready = Rc::new(std::cell::Cell::new(false));
+    if let Some(peer) = &preference_peer {
+        let ready = preference_peer_ready.clone();
+        peer.when_ready(move |_| ready.set(true));
+    }
     let view = ContentView::create_with(
         window.hwnd(),
         Pixels::from_layout(layout, scale),
@@ -564,6 +576,14 @@ pub fn run(report: &Path) -> i32 {
             if let Some(view) = &view {
                 found.borrow_mut().preference =
                     view.try_preference("webrtc.ip_handling_policy", "disable_non_proxied_udp");
+                found.borrow_mut().preference_facts = view.preference_facts("webrtc.ip_handling_policy");
+                match &preference_peer {
+                    Some(peer) if preference_peer_ready.get() => {
+                        found.borrow_mut().preference_isolation = Some(check_preference_isolation(&context, peer));
+                    }
+                    Some(_) => preference_wanted = true,
+                    None => found.borrow_mut().preference_isolation = Some(Err("the second request context was not made".into())),
+                }
             }
         }
 
@@ -600,6 +620,34 @@ pub fn run(report: &Path) -> i32 {
     })
 }
 
+/// A real extension-management setting changes in one profile, is read
+/// back there, and leaves a second profile's effective setting untouched.
+fn check_preference_isolation(
+    context: &super::context::Context,
+    peer: &super::context::Context,
+) -> Result<(), String> {
+    const KEY: &str = "extensions.ui.developer_mode";
+    let original = context
+        .preference(KEY)
+        .ok_or("the first profile has no extension developer setting")?;
+    let enabled = original
+        .as_bool()
+        .ok_or("extension developer mode is not a boolean")?;
+    let other = peer
+        .preference(KEY)
+        .ok_or("the second profile has no extension developer setting")?;
+    if !other.is_boolean() {
+        return Err("the second profile's extension developer mode is not a boolean".into());
+    }
+    context.set_preference(KEY, &json!(!enabled))?;
+    let isolated = peer.preference(KEY).as_ref() == Some(&other);
+    let restored = context.set_preference(KEY, &original);
+    if !isolated {
+        return Err("changing one profile altered the other profile's setting".into());
+    }
+    restored
+}
+
 /// Reads the mark Windows keeps on files from the internet.
 fn zone_identifier(path: &Path) -> Option<String> {
     let mut stream = path.as_os_str().to_owned();
@@ -634,6 +682,8 @@ fn write_report(path: &Path, found: &Found, failure: Option<&str>, started: Inst
         "internal_title": found.internal_title,
         "dialogs": found.dialogs,
         "preference_on_a_made_browser": found.preference,
+        "preference_facts": found.preference_facts,
+        "preference_isolation": found.preference_isolation,
         "find_matches": found.find_matches,
         "find_attempts": found.find_attempts,
         "page_text_when_searched": found.page_text,
@@ -662,6 +712,20 @@ fn write_report(path: &Path, found: &Found, failure: Option<&str>, started: Inst
         ("script_ran", found.script_ms.is_some()),
         ("page_loaded_200", found.loaded_status == Some(200)),
         ("no_load_error", found.load_error.is_none()),
+        (
+            "request_context_preference_roundtrip",
+            found
+                .preference
+                .as_ref()
+                .is_some_and(|(changed, _)| *changed),
+        ),
+        (
+            "request_context_preferences_are_isolated",
+            found
+                .preference_isolation
+                .as_ref()
+                .is_some_and(Result::is_ok),
+        ),
         (
             "download_saved_where_the_browser_said",
             report["download_is_the_file"] == true && found.offers == 1,
