@@ -193,6 +193,11 @@ pub enum ViewEvent {
         message: String,
         default_text: String,
     },
+    /// The engine took back a page's dialog not yet answered (the page
+    /// went on): its question is no longer to be asked.
+    DialogGone {
+        request: u64,
+    },
     /// A site asked for a permission; answered with `resolve_permission`.
     Permission {
         request: u64,

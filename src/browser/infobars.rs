@@ -417,6 +417,15 @@ impl Infobars {
         added
     }
 
+    /// Takes away the bar of a page's dialog the engine took back. Returns
+    /// whether there was one.
+    pub fn dialog_gone(&mut self, tab: TabId, request: u64) -> bool {
+        let tag = dialog_tag(tab, request);
+        let before = self.bars.len();
+        self.bars.retain(|bar| bar.tag != tag);
+        self.bars.len() != before
+    }
+
     /// Asks, in a bar of `tab`, for the user name and password the site at
     /// `origin` wants (HTTP authentication; `realm` is the site's own name
     /// for what is protected, shown as it says it). Returns whether the bar
@@ -536,6 +545,19 @@ impl Infobars {
 #[cfg(test)]
 mod dialog_tests {
     use super::*;
+
+    #[test]
+    fn a_dialog_the_engine_took_back_leaves_its_tab() {
+        let mut bars = Infobars::default();
+        bars.ask_dialog(3, 9, "https://example.com", "alert", "Hi", "");
+        bars.ask_dialog(3, 10, "https://example.com", "confirm", "Sure?", "");
+        assert!(bars.dialog_gone(3, 9));
+        assert!(!bars.dialog_gone(3, 9));
+        // Only that question: the other one, and one of another tab, stay.
+        assert!(!bars.dialog_gone(4, 10));
+        let left: Vec<_> = bars.shown(Some(3)).map(|bar| bar.tag.clone()).collect();
+        assert_eq!(left, vec![dialog_tag(3, 10)]);
+    }
 
     #[test]
     fn a_page_asks_in_a_bar_of_its_tab_and_is_answered() {

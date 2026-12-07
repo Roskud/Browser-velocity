@@ -1060,6 +1060,7 @@ fn tab_event(
             message,
             default_text,
         }),
+        Cef::DialogGone { id } => sink.send(ViewEvent::DialogGone { request: id }),
         Cef::FileDialog {
             id,
             mode,

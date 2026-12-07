@@ -107,6 +107,11 @@ pub enum ViewEvent {
         message: String,
         default_text: String,
     },
+    /// The engine took back a dialog not yet answered (the page went on):
+    /// the browser takes away its question.
+    DialogGone {
+        id: u64,
+    },
     /// A right click: the browser shows its own menu (CEF's is never shown).
     ContextMenu(MenuTarget),
     /// The page asks for files: answered with [`ContentView::choose_files`].
@@ -863,6 +868,7 @@ wrap_jsdialog_handler! {
                 let waiting = self.shared.waiting.borrow_mut().remove(&id);
                 if let Some(waiting) = waiting {
                     refuse(waiting);
+                    self.shared.send(ViewEvent::DialogGone { id });
                 }
             }
         }

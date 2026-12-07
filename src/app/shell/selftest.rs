@@ -670,6 +670,9 @@ pub struct SelfTest {
     /// Progress of the find step, and the selected match it saw first.
     find_phase: u8,
     dialog_tab: Option<TabId>,
+    /// The tab whose page goes on while its question is open, and whether
+    /// it was sent on.
+    dialog_left: Option<(TabId, bool)>,
     login_tab: Option<TabId>,
     find_first: u32,
     /// The tab of the stand-in script step.
@@ -1075,6 +1078,11 @@ impl SelfTest {
                     run: step_page_dialog,
                 },
                 Step {
+                    name: "a_page_that_goes_on_takes_its_question_away",
+                    timeout: second(20),
+                    run: step_page_dialog_left,
+                },
+                Step {
                     name: "site_sign_in_is_asked_in_a_bar_of_the_tab",
                     timeout: second(20),
                     run: step_site_login,
@@ -1290,6 +1298,7 @@ impl SelfTest {
             surrogate_tab: None,
             find_phase: 0,
             dialog_tab: None,
+            dialog_left: None,
             login_tab: None,
             find_first: 0,
             language_phase: 0,
@@ -6021,6 +6030,58 @@ fn step_page_dialog(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                 );
             }
         }
+    }
+    Poll::Pending
+}
+
+/// A page sent elsewhere while its question is open: the engine takes the
+/// question back, and its bar leaves the tab - no answer is left waiting for
+/// a page that is gone.
+fn step_page_dialog_left(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    if !cfg!(feature = "cef-engine") {
+        return Poll::Skip("WebView2 shows a page's dialogs itself".into());
+    }
+    let core = &mut app.core;
+    let Some(win) =
+        main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
+    else {
+        return Poll::Fail("no window".into());
+    };
+    if first {
+        let tab = win.open_tab(
+            core,
+            &test.server.url("/dialog-page"),
+            InsertAt::End,
+            true,
+            None,
+            DEFAULT_CONTEXT,
+        );
+        test.dialog_left = Some((tab, false));
+        return Poll::Pending;
+    }
+    let Some((tab, sent_on)) = test.dialog_left else {
+        return Poll::Fail("no tab".into());
+    };
+    let asked = win
+        .infobars
+        .shown(Some(tab))
+        .any(|bar| bar.tag.starts_with("dialog:"));
+    if !sent_on {
+        if asked {
+            let url = test.server.url("/page2");
+            win.navigate_input(core, tab, &url, true);
+            test.dialog_left = Some((tab, true));
+        }
+        return Poll::Pending;
+    }
+    let title = win
+        .strip
+        .get(tab)
+        .map(|tab| tab.title.clone())
+        .unwrap_or_default();
+    if title == "Velocity Test Page 2" && !asked {
+        win.close_tab(core, tab);
+        return Poll::Pass("the page went on and its question left the tab".into());
     }
     Poll::Pending
 }
