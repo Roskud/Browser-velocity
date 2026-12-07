@@ -420,6 +420,8 @@ fn list_of(installed: &[Installed], core_state: &ListState) -> Value {
         // Held back with the pages of ordinary tabs, until the restart a
         // mandatory proxy waits for (see `Core::extensions_held`).
         "held": core_state.held,
+        // The engine can limit an extension to sites the user chose.
+        "sites_supported": cfg!(all(windows, feature = "cef-engine")),
         "piece_bytes": PIECE_BYTES,
         "max_bytes": MAX_PACKAGE_BYTES,
         "extensions": extensions,
@@ -849,6 +851,44 @@ pub fn handle(
             let enable = parse!(Enable);
             core.db_then(
                 move |conn| store::set_enabled(conn, &enable.id, enable.enabled),
+                move |app, changed| match changed {
+                    Ok(true) => reply_with_list(app, responder, json!({})),
+                    Ok(false) => responder.send(Err(CmdError::not_found("no such extension"))),
+                    Err(err) => responder.send(Err(err.into())),
+                },
+            );
+            None
+        }
+        "extensions.set_sites" => {
+            #[derive(Deserialize)]
+            struct Sites {
+                id: String,
+                /// `None`: every site the extension asks for.
+                sites: Option<Vec<String>>,
+            }
+            let asked = parse!(Sites);
+            if !is_valid_id(&asked.id) {
+                return Some(Err(CmdError::not_found("no such extension")));
+            }
+            let sites = match asked.sites {
+                None => None,
+                Some(list) => {
+                    if list.len() > store::MAX_SITES {
+                        return Some(Err(CmdError::invalid("too many sites")));
+                    }
+                    let mut hosts = Vec::new();
+                    for text in &list {
+                        match store::site_host(text) {
+                            Some(host) if !hosts.contains(&host) => hosts.push(host),
+                            Some(_) => {}
+                            None => return Some(Err(CmdError::invalid("not a site"))),
+                        }
+                    }
+                    Some(hosts)
+                }
+            };
+            core.db_then(
+                move |conn| store::set_sites(conn, &asked.id, sites.as_deref()),
                 move |app, changed| match changed {
                     Ok(true) => reply_with_list(app, responder, json!({})),
                     Ok(false) => responder.send(Err(CmdError::not_found("no such extension"))),

@@ -1614,3 +1614,32 @@ mod tests {
         assert!(is_directory_name(&b), "{b:?}");
     }
 }
+
+#[cfg(test)]
+mod site_tests {
+    use super::site_host;
+
+    #[test]
+    fn a_site_is_named_by_its_host() {
+        assert_eq!(
+            site_host("https://Mail.Example.com/inbox?x=1").as_deref(),
+            Some("mail.example.com")
+        );
+        assert_eq!(
+            site_host("example.com:8443").as_deref(),
+            Some("example.com")
+        );
+        assert_eq!(site_host("*.example.com").as_deref(), Some("*.example.com"));
+        for bad in [
+            "",
+            "localhost",
+            "exa mple.com",
+            "*.",
+            "a..b",
+            "javascript:alert(1)",
+            "*://x/*",
+        ] {
+            assert_eq!(site_host(bad), None, "{bad}");
+        }
+    }
+}

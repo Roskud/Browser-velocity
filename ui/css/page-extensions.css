@@ -311,3 +311,28 @@
   gap: 4px 16px;
   margin-top: 6px;
 }
+
+/* Where an extension may run (in its details). */
+.ext-where {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 10px 0;
+}
+.ext-where-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.ext-where-only {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  align-items: flex-start;
+}
+.ext-where-list {
+  width: 100%;
+  min-height: 64px;
+  font-family: var(--font-mono, monospace);
+  resize: vertical;
+}

@@ -1160,3 +1160,33 @@ test("the details of each extension link to its pages, or say there are none", a
   expect(page.url()).toContain("/pages/extensions.html");
   expect(errors).toEqual([]);
 });
+
+test("an extension is limited to the sites the user names, and given every site again", async ({ page }) => {
+  const list = clone(extensionList);
+  list.sites_supported = true;
+  const errors = await open(page, { "extensions.list": list, "extensions.set_sites": list });
+  const card = page.locator(".ext-card", { hasText: "uBlock Origin Lite" });
+  await card.locator('[data-action="details"]').click();
+  const where = card.locator(".ext-where");
+  await expect(where).toBeVisible();
+  await expect(where.locator(".ext-where-only")).toBeHidden();
+  await where.locator("select").selectOption("only");
+  await expect(where.locator(".ext-where-only")).toBeVisible();
+  await where.locator("textarea").fill("mail.example.com\n*.example.org, news.example");
+  await where.locator('[data-action="save-sites"]').click();
+  expect(await last(page, "extensions.set_sites")).toEqual({
+    id: "ddkjiahejlhfcafbddmgiahcphecmpfh",
+    sites: ["mail.example.com", "*.example.org", "news.example"],
+  });
+  await where.locator("select").selectOption("all");
+  expect(await last(page, "extensions.set_sites")).toEqual({ id: "ddkjiahejlhfcafbddmgiahcphecmpfh", sites: null });
+  expect(errors).toEqual([]);
+});
+
+test("the choice of sites is not offered where the engine cannot limit an extension", async ({ page }) => {
+  const errors = await open(page);
+  const card = page.locator(".ext-card", { hasText: "uBlock Origin Lite" });
+  await card.locator('[data-action="details"]').click();
+  await expect(card.locator(".ext-where")).toHaveCount(0);
+  expect(errors).toEqual([]);
+});

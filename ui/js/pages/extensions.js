@@ -8,7 +8,7 @@ import { h, icon, initial, mount } from "../lib/dom.js";
 import { t, has } from "../lib/i18n.js";
 import { formatBytes } from "../lib/format.js";
 import { RECOMMENDED } from "../lib/recommended.js";
-import { initPage, confirmDialog, dialog, emptyState, errorText, notice, showError, toast, toggle } from "../lib/page.js";
+import { initPage, confirmDialog, dialog, emptyState, errorText, notice, select, showError, toast, toggle } from "../lib/page.js";
 
 // Extensions do not run in private windows: their pages cannot be opened
 // from one.
@@ -239,6 +239,49 @@ async function act(work) {
 }
 
 /**
+ * Where the extension may run: on every site it asks for, or only on those
+ * the user names (one per line). Offered where the engine can limit it -
+ * for an extension that asks for sites.
+ */
+function siteChoice(extension) {
+  const asks = extension.assessment && extension.assessment.sites && extension.assessment.sites.kind !== "none";
+  if (!data.sites_supported || !asks) return null;
+  const limited = Array.isArray(extension.sites);
+  const list = h("textarea.input.ext-where-list", {
+    rows: 3,
+    spellcheck: false,
+    placeholder: t("ext.where.placeholder"),
+    attrs: { "aria-label": t("ext.where.only") },
+    value: limited ? extension.sites.join("\n") : "",
+  });
+  const save = h("button.btn.small", {
+    attrs: { "data-action": "save-sites" },
+    text: t("ext.where.save"),
+    onclick: () => {
+      const sites = list.value.split(/[\s,]+/).map((site) => site.trim()).filter(Boolean);
+      act(() => call("extensions.set_sites", { id: extension.id, sites }));
+    },
+  });
+  const only = h("div.ext-where-only", { class: limited ? "" : "hidden" }, list, h("div.hint", { text: t("ext.where.hint") }), save);
+  const choose = select(
+    [
+      ["all", t("ext.where.all")],
+      ["only", t("ext.where.only")],
+    ],
+    limited ? "only" : "all",
+    (value) => {
+      if (value === "all") {
+        act(() => call("extensions.set_sites", { id: extension.id, sites: null }));
+      } else {
+        only.classList.remove("hidden");
+        list.focus();
+      }
+    }
+  );
+  return h("div.ext-where", h("div.ext-where-head", h("span", { text: t("ext.where.title") }), choose), only);
+}
+
+/**
  * The pages about the extension that it and its install name: its page in
  * the store it came from, and its own site. They open in a new tab; this
  * page stays. None named: said so.
@@ -270,6 +313,7 @@ function card(extension) {
     "div.ext-details",
     { class: open ? "" : "hidden" },
     accessList(extension.assessment),
+    siteChoice(extension),
     h("div.ext-meta", h("span", { text: `${sourceText(extension)} · ` }), h("span.mono", { text: extension.id })),
     pageLinks(extension)
   );
