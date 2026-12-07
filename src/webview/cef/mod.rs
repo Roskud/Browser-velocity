@@ -37,15 +37,25 @@ thread_local! {
     static SECONDARY_COUNTS: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
     /// CEF as the browser runs it: started once, on the main thread.
     static RUNTIME: std::cell::RefCell<Option<Runtime>> = const { std::cell::RefCell::new(None) };
+    /// When CEF last asked for work, or a page of its was made or went:
+    /// until a while after that, the loop comes back often (see `pump`).
+    static LAST_ACTIVITY: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// Something of CEF's happened that may need turns it does not ask for.
+fn active() {
+    LAST_ACTIVITY.set(Some(Instant::now()));
 }
 
 /// A page of CEF's was made (`on_after_created`).
 pub(crate) fn browser_made() {
+    active();
     LIVE_BROWSERS.set(LIVE_BROWSERS.get() + 1);
 }
 
 /// A page of CEF's is gone (`on_before_close`).
 pub(crate) fn browser_gone() {
+    active();
     LIVE_BROWSERS.set(LIVE_BROWSERS.get().saturating_sub(1));
 }
 
@@ -103,9 +113,28 @@ pub fn stop() -> bool {
     RUNTIME.take().is_none_or(Runtime::shutdown)
 }
 
-/// Longest wait between two turns of CEF's work while it runs (as cefclient
-/// does): CEF does not ask for every turn it needs.
+/// Longest wait between two turns of CEF's work while it is busy (as
+/// cefclient does): CEF does not ask for every turn it needs - around the
+/// making and closing of its pages above all.
 pub const MAX_PUMP_DELAY: Duration = Duration::from_millis(33);
+
+/// The same once CEF has been quiet for [`BUSY_FOR`]: it asks for the work
+/// it knows of, and an idle browser is not to wake 30 times a second.
+pub const IDLE_PUMP_DELAY: Duration = Duration::from_millis(250);
+
+/// How long CEF counts as busy after it asked for work, or a page of its
+/// was made or went.
+pub const BUSY_FOR: Duration = Duration::from_secs(2);
+
+/// The longest wait before the next turn, as busy as CEF is at `now`.
+fn fallback_delay(now: Instant, last_activity: Option<Instant>) -> Duration {
+    match last_activity {
+        Some(at) if now.saturating_duration_since(at) < BUSY_FOR => MAX_PUMP_DELAY,
+        // Never told of anything yet: starting, busy.
+        None => MAX_PUMP_DELAY,
+        Some(_) => IDLE_PUMP_DELAY,
+    }
+}
 
 /// If this process is one of CEF's sub-processes (renderer, GPU, network,
 /// utility), runs it and returns its exit code. Must be the first thing the
@@ -563,6 +592,7 @@ impl Runtime {
 
     /// CEF asked for a turn of work after `delay`.
     pub fn schedule(&self, delay: Duration) {
+        active();
         let at = Instant::now() + delay;
         if self.due.get().is_none_or(|due| at < due) {
             self.due.set(Some(at));
@@ -570,12 +600,14 @@ impl Runtime {
     }
 
     /// Does CEF's work if it is due. Returns when the loop should come back:
-    /// when CEF asked, and at least every [`MAX_PUMP_DELAY`], including
-    /// while the first browser is still being created.
+    /// when CEF asked, and at least every [`MAX_PUMP_DELAY`] while it is
+    /// busy (the first browser being created included), every
+    /// [`IDLE_PUMP_DELAY`] once it is quiet.
     pub fn pump(&self) -> Instant {
         let now = Instant::now();
         let requested = self.due.get().is_some_and(|due| due <= now);
-        if requested || now >= self.last_pump.get() + MAX_PUMP_DELAY {
+        let fallback = fallback_delay(now, LAST_ACTIVITY.get());
+        if requested || now >= self.last_pump.get() + fallback {
             self.due.set(None);
             self.last_pump.set(now);
             let (regular, fallback) = PUMP_COUNTS.get();
@@ -587,7 +619,7 @@ impl Runtime {
         }
         // Creation and closure also require work before or after a live
         // browser exists. CEF does not schedule every required pump turn.
-        let latest = self.last_pump.get() + MAX_PUMP_DELAY;
+        let latest = self.last_pump.get() + fallback_delay(now, LAST_ACTIVITY.get());
         self.due.get().map_or(latest, |due| due.min(latest))
     }
 
@@ -626,4 +658,18 @@ impl Runtime {
 
 fn cef_path(path: &Path) -> CefString {
     CefString::from(path.to_string_lossy().as_ref())
+}
+
+#[cfg(test)]
+mod pump_tests {
+    use super::*;
+
+    #[test]
+    fn the_loop_comes_back_often_only_while_cef_is_busy() {
+        let now = Instant::now();
+        assert_eq!(fallback_delay(now, None), MAX_PUMP_DELAY);
+        assert_eq!(fallback_delay(now, Some(now)), MAX_PUMP_DELAY);
+        let quiet = now + BUSY_FOR + Duration::from_millis(1);
+        assert_eq!(fallback_delay(quiet, Some(now)), IDLE_PUMP_DELAY);
+    }
 }
