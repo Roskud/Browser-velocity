@@ -508,7 +508,7 @@ impl Runtime {
     pub fn pump(&self) -> Instant {
         let now = Instant::now();
         let requested = self.due.get().is_some_and(|due| due <= now);
-        if requested || (LIVE_BROWSERS.get() > 0 && now >= self.last_pump.get() + MAX_PUMP_DELAY) {
+        if requested || now >= self.last_pump.get() + MAX_PUMP_DELAY {
             self.due.set(None);
             self.last_pump.set(now);
             let (regular, fallback) = PUMP_COUNTS.get();
@@ -518,11 +518,9 @@ impl Runtime {
             ));
             do_message_loop_work();
         }
-        let latest = if LIVE_BROWSERS.get() > 0 {
-            self.last_pump.get() + MAX_PUMP_DELAY
-        } else {
-            now + Duration::from_secs(3600)
-        };
+        // Creation and closure also require work before or after a live
+        // browser exists. CEF does not schedule every required pump turn.
+        let latest = self.last_pump.get() + MAX_PUMP_DELAY;
         self.due.get().map_or(latest, |due| due.min(latest))
     }
 
