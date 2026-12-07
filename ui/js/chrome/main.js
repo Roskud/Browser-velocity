@@ -403,6 +403,15 @@ function beginTabPointer(event, node, id) {
   node.addEventListener("pointermove", moveTabPointer);
   node.addEventListener("pointerup", endTabPointer);
   node.addEventListener("pointercancel", endTabPointer);
+  // The pointer can go without a pointerup: the Windows key, Alt+Tab or a
+  // window taking the focus. The drag is then called off, not left hanging.
+  node.addEventListener("lostpointercapture", endTabPointer);
+  window.addEventListener("blur", cancelTabPointer);
+  document.addEventListener("visibilitychange", cancelTabPointer);
+}
+
+function cancelTabPointer() {
+  if (drag) endTabPointer({ type: "pointercancel" });
 }
 
 // How far above or below the tab strip a dragged tab has to be taken to
@@ -532,6 +541,9 @@ function endTabPointer(event) {
   node.removeEventListener("pointermove", moveTabPointer);
   node.removeEventListener("pointerup", endTabPointer);
   node.removeEventListener("pointercancel", endTabPointer);
+  node.removeEventListener("lostpointercapture", endTabPointer);
+  window.removeEventListener("blur", cancelTabPointer);
+  document.removeEventListener("visibilitychange", cancelTabPointer);
   if (node.hasPointerCapture(pointerId)) node.releasePointerCapture(pointerId);
   const away = detached && event && event.type === "pointerup";
   for (const other of siblings) {

@@ -43,6 +43,16 @@ use crate::extensions::{
     EngineReport,
 };
 
+/// Where the hidden pages are made: off every screen and one pixel large.
+/// CEF shows a page of Chrome's runtime whatever its window was made as,
+/// and one in sight would cover the browser's own.
+const HIDDEN_BOUNDS: Pixels = Pixels {
+    x: -32000,
+    y: -32000,
+    width: 1,
+    height: 1,
+};
+
 /// The page that carries the orders out.
 pub const MANAGER_URL: &str = "chrome://extensions/";
 
@@ -269,12 +279,7 @@ impl Job {
         };
         let view = ContentView::create_with(
             self.parent,
-            Pixels {
-                x: 0,
-                y: 0,
-                width: 1,
-                height: 1,
-            },
+            HIDDEN_BOUNDS,
             crate::proxy::front::PRIMER_URL,
             &self.context,
             owner,
@@ -302,12 +307,7 @@ impl Job {
         };
         let view = ContentView::create_with(
             self.parent,
-            Pixels {
-                x: 0,
-                y: 0,
-                width: 800,
-                height: 600,
-            },
+            HIDDEN_BOUNDS,
             MANAGER_URL,
             &self.context,
             owner,
@@ -585,12 +585,7 @@ impl Job {
         };
         let view = ContentView::create_with(
             self.parent,
-            Pixels {
-                x: 0,
-                y: 0,
-                width: 100,
-                height: 100,
-            },
+            HIDDEN_BOUNDS,
             &url,
             &self.context,
             owner,

@@ -212,6 +212,49 @@ impl App {
         }
     }
 
+    /// What extensions opened as Chrome windows of the engine's own, as tabs
+    /// of the last window used that is not private.
+    #[cfg(all(windows, feature = "cef-engine"))]
+    fn open_stray_urls(&mut self) {
+        let urls = crate::webview::cef::take_stray_urls();
+        if urls.is_empty() {
+            return;
+        }
+        let window = self
+            .focus_order
+            .iter()
+            .rev()
+            .chain(self.windows.keys())
+            .find(|id| self.windows.get(id).is_some_and(|win| !win.private))
+            .copied();
+        let Some(win) = window.and_then(|id| self.windows.get_mut(&id)) else {
+            return;
+        };
+        for url in urls {
+            if crate::navigation::is_web_url(&url) {
+                win.open_url(
+                    &mut self.core,
+                    &url,
+                    crate::browser::window::Disposition::Foreground,
+                    None,
+                );
+            } else if self.core.is_offered_extension_page(&url) {
+                win.open_tab(
+                    &mut self.core,
+                    &url,
+                    InsertAt::End,
+                    true,
+                    None,
+                    DEFAULT_CONTEXT,
+                );
+            } else {
+                tracing::info!(
+                    "an extension's window for an address not opened as a tab was dropped"
+                );
+            }
+        }
+    }
+
     pub fn current_window_id(&self) -> Option<WindowId> {
         self.focus_order
             .iter()
@@ -1958,6 +2001,8 @@ impl App {
         self.process_actions(target);
         watchdog::note("windows after the actions");
         self.refocus_after_extension_window();
+        #[cfg(all(windows, feature = "cef-engine"))]
+        self.open_stray_urls();
         {
             let now = Instant::now();
             let core = &mut self.core;

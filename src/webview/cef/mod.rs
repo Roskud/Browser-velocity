@@ -35,6 +35,11 @@ thread_local! {
     static SECONDARY_BROWSERS: std::cell::RefCell<BTreeMap<i32, Browser>> =
         const { std::cell::RefCell::new(BTreeMap::new()) };
     static SECONDARY_COUNTS: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+    /// Addresses that Chrome windows of the engine's own (an extension's
+    /// `tabs.create` or `windows.create`) were to show: the browser opens
+    /// them as its tabs instead (`take_stray_urls`).
+    static STRAY_URLS: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
     /// CEF as the browser runs it: started once, on the main thread.
     static RUNTIME: std::cell::RefCell<Option<Runtime>> = const { std::cell::RefCell::new(None) };
     /// When CEF last asked for work, or a page of its was made or went:
@@ -183,6 +188,15 @@ wrap_life_span_handler! {
                 SECONDARY_BROWSERS.with_borrow_mut(|browsers| {
                     browsers.insert(id, browser.clone());
                 });
+                // Chrome shows its window once it is made: hidden then too.
+                hide_secondary_window(browser);
+                on_main_thread(move || {
+                    let browser =
+                        SECONDARY_BROWSERS.with_borrow(|browsers| browsers.get(&id).cloned());
+                    if let Some(browser) = browser {
+                        hide_secondary_window(&browser);
+                    }
+                });
                 let (created, closed) = SECONDARY_COUNTS.get();
                 SECONDARY_COUNTS.set((created + 1, closed));
                 tracing::debug!(id, "a secondary Chrome browser was created");
@@ -203,12 +217,96 @@ wrap_life_span_handler! {
     }
 }
 
+/// The addresses Chrome windows of the engine's own were to show since the
+/// last call: the browser opens them as tabs of its own.
+pub fn take_stray_urls() -> Vec<String> {
+    STRAY_URLS.with_borrow_mut(std::mem::take)
+}
+
+/// Hides the top-level window of a Chrome window of the engine's own: the
+/// browser shows what it was to show as a tab instead.
+fn hide_secondary_window(browser: &Browser) {
+    use windows::Win32::{
+        Foundation::HWND,
+        UI::WindowsAndMessaging::{GetAncestor, ShowWindow, GA_ROOT, SW_HIDE},
+    };
+    let Some(host) = browser.host() else {
+        return;
+    };
+    let handle = host.window_handle();
+    if handle.0.is_null() {
+        return;
+    }
+    // SAFETY: the handle is the browser's own window, alive while the
+    // browser is; both calls accept any window handle.
+    unsafe {
+        let root = GetAncestor(HWND(handle.0.cast()), GA_ROOT);
+        let window = if root.0.is_null() {
+            HWND(handle.0.cast())
+        } else {
+            root
+        };
+        let _ = ShowWindow(window, SW_HIDE);
+    }
+}
+
+/// Closes a Chrome window of the engine's own, outside the handler that
+/// asks for it (closing from inside one is not safe).
+fn close_secondary_later(id: i32) {
+    on_main_thread(move || {
+        let browser = SECONDARY_BROWSERS.with_borrow(|browsers| browsers.get(&id).cloned());
+        if let Some(host) = browser.and_then(|browser| browser.host()) {
+            host.close_browser(1);
+        }
+    });
+}
+
+wrap_request_handler! {
+    struct SecondaryRequests;
+
+    impl RequestHandler {
+        fn on_before_browse(
+            &self,
+            browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            request: Option<&mut Request>,
+            _user_gesture: ::std::os::raw::c_int,
+            _is_redirect: ::std::os::raw::c_int,
+        ) -> ::std::os::raw::c_int {
+            if !frame.is_some_and(|frame| frame.is_main() == 1) {
+                return 0;
+            }
+            let url = request
+                .map(|request| CefString::from(&request.url()).to_string())
+                .unwrap_or_default();
+            if url.is_empty() || url == "about:blank" {
+                return 0;
+            }
+            tracing::info!("a Chrome window of the engine's own is opened as a tab instead");
+            STRAY_URLS.with_borrow_mut(|urls| {
+                if urls.len() < 16 {
+                    urls.push(url);
+                }
+            });
+            if let Some(browser) = browser {
+                close_secondary_later(browser.identifier());
+            }
+            // Never shown in the engine's window.
+            1
+        }
+    }
+}
+
 wrap_client! {
     struct SecondaryClient;
 
     impl Client {
         fn life_span_handler(&self) -> Option<LifeSpanHandler> {
             Some(SecondaryLife::new())
+        }
+
+        fn request_handler(&self) -> Option<RequestHandler> {
+            Some(SecondaryRequests::new())
         }
     }
 }
