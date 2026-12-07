@@ -527,12 +527,11 @@ html[data-animations="on"][data-page-motion="on"] body > #app {
 .file-badge[data-kind="audio"] { --kind: #a56bff; }
 .file-badge[data-kind="document"] { --kind: #e5544b; }
 
-/* A press gives way a little under the pointer. */
-html[data-animations="on"] .icon-btn,
-html[data-animations="on"] .btn {
-  transition-property: background, color, border-color, box-shadow, transform;
+/* A press gives way a little under the pointer: the icon, not the button,
+   whose box anchors the popups it opens. */
+html[data-animations="on"] .icon-btn > .icon {
+  transition: transform var(--fast) var(--ease);
 }
-html[data-animations="on"] .icon-btn:not(:disabled):active,
-html[data-animations="on"] .btn:not(:disabled):not([aria-disabled="true"]):active {
-  transform: scale(0.94);
+html[data-animations="on"] .icon-btn:not(:disabled):active > .icon {
+  transform: scale(0.86);
 }
