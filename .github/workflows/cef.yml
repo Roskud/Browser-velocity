@@ -153,7 +153,7 @@ jobs:
           data="$RUNNER_TEMP/velocity-cef-selftest"
           report="$RUNNER_TEMP/cef-selftest-report.json"
           rm -rf "$data" "$report"
-          timeout 600 ./velocity.exe --user-data-dir "$(cygpath -w "$data")" --self-test "$(cygpath -w "$report")" --log-level debug
+          timeout 600 ./velocity.exe --user-data-dir "$(cygpath -w "$data")" --self-test "$(cygpath -w "$report")" --allow-extensions --log-level debug
           sleep 3
           powershell.exe -NoProfile -File "$GITHUB_WORKSPACE/scripts/cef-check-processes.ps1" -Action Wait -ExecutablePath "$GITHUB_WORKSPACE/target/fastrel/velocity.exe" -TimeoutSeconds 600
           # Judged by the report: the process started may be a copy's parent.
