@@ -193,6 +193,7 @@ pub fn create_ui_view(
         &*context_of(context, false)?,
         owner,
         Options {
+            chrome_style: false,
             visible: spec.visible,
             background: spec.appearance.background(),
             document_scripts: Vec::new(),
@@ -687,6 +688,7 @@ pub fn create_content_view(
         &*context_of(context, spec.private)?,
         owner,
         Options {
+            chrome_style: false,
             visible: spec.visible,
             background: spec.settings.appearance.background(),
             document_scripts: {

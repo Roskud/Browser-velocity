@@ -1410,6 +1410,8 @@ fn document_scripts(scripts: &[String]) -> Option<DictionaryValue> {
 /// How a page's window starts.
 #[derive(Debug, Clone)]
 pub struct Options {
+    /// Enables Chrome runtime semantics for the extension compatibility probe.
+    pub chrome_style: bool,
     pub visible: bool,
     /// RGBA painted before the document renders.
     pub background: (u8, u8, u8, u8),
@@ -1420,6 +1422,7 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Options {
         Options {
+            chrome_style: false,
             visible: true,
             background: (255, 255, 255, 255),
             document_scripts: Vec::new(),
@@ -1480,7 +1483,11 @@ impl ContentView {
             }
             let mut client = ViewClient::new(made.clone(), LifeSpan::new(made.clone()));
             let mut window_info = WindowInfo {
-                runtime_style: RuntimeStyle::ALLOY,
+                runtime_style: if options.chrome_style {
+                    RuntimeStyle::CHROME
+                } else {
+                    RuntimeStyle::ALLOY
+                },
                 ..WindowInfo::default()
             }
             .set_as_child(sys::HWND(parent as *mut _), &cef_rect(bounds));

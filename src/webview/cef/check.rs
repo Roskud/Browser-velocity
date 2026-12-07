@@ -146,6 +146,7 @@ enum Wakeup {
 
 /// Runs the check; the exit code of the program.
 pub fn run(report: &Path) -> i32 {
+    let chrome_style = std::env::var_os("VELOCITY_CEF_CHECK_CHROME").is_some();
     let started = Instant::now();
     let work = std::env::temp_dir().join(format!("velocity-cef-check-{}", std::process::id()));
     let downloads = work.join("downloads");
@@ -246,12 +247,16 @@ pub fn run(report: &Path) -> i32 {
             return 1;
         }
     };
-    let view = ContentView::create(
+    let view = ContentView::create_with(
         window.hwnd(),
         Pixels::from_layout(layout, scale),
         &url,
         &context,
         owner,
+        super::view::Options {
+            chrome_style,
+            ..Default::default()
+        },
     );
 
     // A private context, kept in memory, whose every request goes through
@@ -264,7 +269,7 @@ pub fn run(report: &Path) -> i32 {
     .ok()
     .map(|private| {
         let events = private_events.clone();
-        let view = ContentView::create(
+        let view = ContentView::create_with(
             window.hwnd(),
             Pixels::from_layout(
                 crate::browser::layout::Rect {
@@ -283,6 +288,10 @@ pub fn run(report: &Path) -> i32 {
                 navigation: Box::new(|_| true),
                 shortcuts: Box::new(|_| false),
                 net: Default::default(),
+            },
+            super::view::Options {
+                chrome_style,
+                ..Default::default()
             },
         );
         (private, view)
@@ -529,6 +538,7 @@ fn write_report(path: &Path, found: &Found, failure: Option<&str>, started: Inst
         .and_then(|path| std::fs::read(path).ok());
     let zone = found.download_path.as_deref().and_then(zone_identifier);
     let mut report = json!({
+        "runtime_style": if std::env::var_os("VELOCITY_CEF_CHECK_CHROME").is_some() { "chrome" } else { "alloy" },
         "created_ms": found.created_ms,
         "title_ms": found.title_ms,
         "script_ms": found.script_ms,
