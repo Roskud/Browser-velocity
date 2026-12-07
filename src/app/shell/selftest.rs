@@ -9296,6 +9296,12 @@ fn step_engine_exit(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     if !cfg!(windows) {
         return Poll::Skip("the engine's processes are WebView2's".into());
     }
+    if cfg!(feature = "cef-engine") {
+        return Poll::Skip(
+            "on CEF the engine's browser process is the browser's own: there is no process of the engine's apart from it to end, and the browser ending is not recovered from within itself (not tested here)"
+                .into(),
+        );
+    }
     if first {
         let pid = app
             .core
