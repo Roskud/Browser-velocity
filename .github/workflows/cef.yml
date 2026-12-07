@@ -153,6 +153,16 @@ jobs:
           data="$RUNNER_TEMP/velocity-cef-selftest"
           report="$RUNNER_TEMP/cef-selftest-report.json"
           rm -rf "$data" "$report"
+          # The extensions of the machine's own Velocity profile, read only,
+          # to be run in the test's profile (step the_users_extensions_run_and_go).
+          for found in "$LOCALAPPDATA"/Velocity\ Browser/profiles/*/extensions; do
+            if ls -d "$found"/*/*/manifest.json >/dev/null 2>&1; then
+              export VELOCITY_SELFTEST_EXTENSIONS_FROM="$(cygpath -w "$found")"
+              echo "the user's extensions: $VELOCITY_SELFTEST_EXTENSIONS_FROM"
+              ls "$found"
+              break
+            fi
+          done
           timeout 600 ./velocity.exe --user-data-dir "$(cygpath -w "$data")" --self-test "$(cygpath -w "$report")" --allow-extensions --log-level debug
           sleep 3
           powershell.exe -NoProfile -File "$GITHUB_WORKSPACE/scripts/cef-check-processes.ps1" -Action Wait -ExecutablePath "$GITHUB_WORKSPACE/target/fastrel/velocity.exe" -TimeoutSeconds 600

@@ -742,6 +742,12 @@ pub struct SelfTest {
     /// (and how many were asked), and whether the extension got a script
     /// into a web page by asking the engine to.
     extension_phase: u8,
+    /// The user's own extensions, copied in to be run (see
+    /// `step_users_extensions`): what was installed (identifier, name), the
+    /// phase, and the engine's last report.
+    users_extensions: Vec<(String, String)>,
+    users_extensions_phase: u8,
+    users_extensions_report: Arc<std::sync::Mutex<Option<crate::extensions::EngineReport>>>,
     extension_id: String,
     extension_report:
         Arc<std::sync::Mutex<Option<Result<crate::extensions::EngineReport, String>>>>,
@@ -1218,6 +1224,11 @@ impl SelfTest {
                     run: step_extension,
                 },
                 Step {
+                    name: "the_users_extensions_run_and_go",
+                    timeout: second(120),
+                    run: step_users_extensions,
+                },
+                Step {
                     name: "webauthn_signs_in_with_a_passkey_in_a_tab",
                     timeout: second(60),
                     run: step_webauthn,
@@ -1353,6 +1364,9 @@ impl SelfTest {
             extension_phase: 0,
             extension_id: String::new(),
             extension_report: Arc::new(std::sync::Mutex::new(None)),
+            users_extensions: Vec::new(),
+            users_extensions_phase: 0,
+            users_extensions_report: Arc::new(std::sync::Mutex::new(None)),
             extension_since: None,
             extension_answers: Arc::new(std::sync::Mutex::new(Vec::new())),
             extension_asked: 0,
@@ -5954,6 +5968,209 @@ fn step_extension(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             })
         }
     }
+}
+
+/// Where `step_users_extensions` takes extensions from: the extensions'
+/// folder of a profile (`<identifier>/<version folder>/manifest.json`).
+const USERS_EXTENSIONS: &str = "VELOCITY_SELFTEST_EXTENSIONS_FROM";
+
+/// The newest version folder of each extension under `root`, as a package
+/// (a ZIP archive of its files): read only, the folder is left as it is.
+fn packages_of(root: &std::path::Path) -> Vec<Result<Vec<u8>, String>> {
+    use crate::extensions::zip::testkit::{archive, File};
+    fn files(
+        base: &std::path::Path,
+        dir: &std::path::Path,
+        out: &mut Vec<File>,
+    ) -> std::io::Result<()> {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if entry.file_type()?.is_dir() {
+                files(base, &path, out)?;
+            } else {
+                let name = path
+                    .strip_prefix(base)
+                    .map_err(std::io::Error::other)?
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                out.push(File::stored(&name, &std::fs::read(&path)?));
+            }
+        }
+        Ok(())
+    }
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut packages = Vec::new();
+    for entry in entries.flatten() {
+        if !entry.path().is_dir() {
+            continue;
+        }
+        let newest = std::fs::read_dir(entry.path()).ok().and_then(|versions| {
+            versions
+                .flatten()
+                .filter(|version| version.path().join("manifest.json").is_file())
+                .max_by_key(|version| version.metadata().and_then(|m| m.modified()).ok())
+        });
+        let Some(version) = newest else {
+            continue;
+        };
+        let dir = version.path();
+        let mut list = Vec::new();
+        packages.push(
+            files(&dir, &dir, &mut list)
+                .map(|()| archive(&list))
+                .map_err(|err| format!("{}: {err}", dir.display())),
+        );
+    }
+    packages
+}
+
+/// The extensions installed in a profile of the user's (taken from the
+/// folder `VELOCITY_SELFTEST_EXTENSIONS_FROM` names, read only) are copied
+/// in, run by the engine of ordinary tabs - each listed by the engine and
+/// running - and removed again, the engine having them no more.
+fn step_users_extensions(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    use crate::extensions::{package::Package, store};
+    let Some(from) = std::env::var_os(USERS_EXTENSIONS) else {
+        return Poll::Skip(format!("{USERS_EXTENSIONS} names no extensions to run"));
+    };
+    if !app.core.extensions_allowed {
+        return Poll::Skip("extensions are not allowed in this run (--allow-extensions)".into());
+    }
+    let slot = test.users_extensions_report.clone();
+    let sync =
+        move |app: &mut App,
+              slot: Arc<std::sync::Mutex<Option<crate::extensions::EngineReport>>>| {
+            app.sync_extensions(Box::new(move |_, report| {
+                if let Ok(mut slot) = slot.lock() {
+                    *slot = Some(report.clone());
+                }
+            }));
+        };
+    let root = store::root_of(app.core.profile_paths.dir());
+    if first {
+        let mut packages = Vec::new();
+        for package in packages_of(std::path::Path::new(&from)) {
+            let bytes = match package {
+                Ok(bytes) => bytes,
+                Err(err) => return Poll::Fail(format!("an extension could not be read: {err}")),
+            };
+            match Package::from_bytes(&bytes, &["en"]) {
+                Ok(package) => packages.push(package),
+                Err(err) => return Poll::Fail(format!("an extension is not a package: {err}")),
+            }
+        }
+        if packages.is_empty() {
+            return Poll::Skip(format!("no extension under {}", from.to_string_lossy()));
+        }
+        test.users_extensions = packages
+            .iter()
+            .map(|package| (package.id.clone(), package.manifest.name.clone()))
+            .collect();
+        test.users_extensions_phase = 0;
+        app.core.db_then(
+            move |conn| {
+                Ok(packages
+                    .iter()
+                    .map(|package| {
+                        store::install(conn, &root, package, "self-test")
+                            .map(|_| ())
+                            .map_err(|err| format!("{}: {err}", package.id))
+                    })
+                    .collect::<Vec<_>>())
+            },
+            move |app, installed| {
+                let failed: Vec<String> = match installed {
+                    Ok(results) => results.into_iter().filter_map(Result::err).collect(),
+                    Err(err) => vec![err.to_string()],
+                };
+                if !failed.is_empty() {
+                    tracing::warn!(?failed, "the user's extensions could not all be installed");
+                }
+                sync(app, slot);
+            },
+        );
+        return Poll::Pending;
+    }
+    let Some(report) = test
+        .users_extensions_report
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take())
+    else {
+        return Poll::Pending;
+    };
+    let named = |id: &str| {
+        test.users_extensions
+            .iter()
+            .find(|(own, _)| own == id)
+            .map(|(_, name)| format!("{name} ({id})"))
+            .unwrap_or_else(|| id.to_string())
+    };
+    if let Some(why) = &report.unavailable {
+        return Poll::Fail(format!("the engine could not be asked: {why}"));
+    }
+    if test.users_extensions_phase == 0 {
+        let mut problems = Vec::new();
+        for (id, _) in &test.users_extensions {
+            if let Some((_, why)) = report.refused.iter().find(|(refused, _)| refused == id) {
+                problems.push(format!("{} refused: {why}", named(id)));
+            } else if !report
+                .present
+                .iter()
+                .any(|(present, on)| present == id && *on)
+            {
+                problems.push(format!("{} not running", named(id)));
+            }
+        }
+        if !problems.is_empty() {
+            return Poll::Fail(problems.join("; "));
+        }
+        test.users_extensions_phase = 1;
+        let ids: Vec<String> = test
+            .users_extensions
+            .iter()
+            .map(|(id, _)| id.clone())
+            .collect();
+        app.core.db_then(
+            move |conn| {
+                for id in &ids {
+                    store::remove(conn, &root, id)?;
+                }
+                Ok(())
+            },
+            move |app, _| sync(app, slot),
+        );
+        return Poll::Pending;
+    }
+    let left: Vec<String> = test
+        .users_extensions
+        .iter()
+        .filter(|(id, _)| !report.removed.contains(id))
+        .map(|(id, _)| {
+            let why = report
+                .refused
+                .iter()
+                .find(|(refused, _)| refused == id)
+                .map(|(_, why)| why.as_str())
+                .unwrap_or("not reported removed");
+            format!("{}: {why}", named(id))
+        })
+        .collect();
+    if !left.is_empty() {
+        return Poll::Fail(format!("removed, the engine kept: {}", left.join("; ")));
+    }
+    let names: Vec<String> = test
+        .users_extensions
+        .iter()
+        .map(|(id, _)| named(id))
+        .collect();
+    Poll::Pass(format!(
+        "installed, the engine ran every one of them, and removed, it had them no more: {}",
+        names.join(", ")
+    ))
 }
 
 fn step_zoom(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
