@@ -171,6 +171,11 @@ pub enum ViewEvent {
     /// Script asked to close the window (`window.close()`).
     CloseRequested,
     Download(DownloadEvent),
+    /// The address of the link under the pointer, or empty when there is
+    /// none (the status line).
+    StatusText {
+        text: String,
+    },
     /// The page asks the user something (`alert`, `confirm`, `prompt`, or
     /// "leave this page?": `kind`); answered with `answer_dialog`. The
     /// browser asks in a bar of the tab, never in a window of the engine's.

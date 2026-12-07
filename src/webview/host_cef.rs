@@ -1067,7 +1067,7 @@ fn tab_event(
                 ask_for_files(scale_hwnd, page, id, mode, &title);
             }
         }
-        Cef::Status(_) => {}
+        Cef::Status(text) => sink.send(ViewEvent::StatusText { text }),
         Cef::Focused => {
             // The browser's doing if it asked for the focus a moment ago.
             let by_browser = shared

@@ -41,6 +41,8 @@ pub(crate) mod extension_popup;
 mod held_downloads;
 mod passwords;
 pub mod recovery;
+#[cfg(windows)]
+mod status_bubble;
 mod tab_move;
 pub use tab_move::MovingTab;
 
@@ -239,6 +241,9 @@ pub struct BrowserWindow {
     pub window: Window,
     #[cfg(not(windows))]
     fixed: gtk::Fixed,
+    /// The status line (the link under the pointer), made when first shown.
+    #[cfg(windows)]
+    status: Option<status_bubble::StatusBubble>,
     pub private: bool,
     chrome: UiView,
     chrome_token: Option<String>,
@@ -483,6 +488,8 @@ impl BrowserWindow {
             window,
             #[cfg(not(windows))]
             fixed,
+            #[cfg(windows)]
+            status: None,
             private: options.private,
             chrome,
             chrome_token: None,
@@ -672,6 +679,37 @@ impl BrowserWindow {
         if let Some(view) = self.active_view() {
             view.place(layout.content(), epoch);
         }
+    }
+
+    /// Shows the address of the link under the pointer of the tab in front
+    /// in the status line (hides it for an empty one).
+    pub fn show_status(&mut self, text: &str, dark: bool) {
+        #[cfg(windows)]
+        {
+            use tao::platform::windows::WindowExtWindows;
+            if text.is_empty() {
+                if let Some(status) = &mut self.status {
+                    status.hide();
+                }
+                return;
+            }
+            if self.status.is_none() {
+                self.status = status_bubble::StatusBubble::new(self.window.hwnd());
+            }
+            let scale = self.window.scale_factor();
+            let content = self.layout_now().content();
+            let area = (
+                (content.x * scale).round() as i32,
+                (content.y * scale).round() as i32,
+                (content.width * scale).round() as i32,
+                (content.height * scale).round() as i32,
+            );
+            if let Some(status) = &mut self.status {
+                status.show(text, area, dark);
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = (text, dark);
     }
 
     /// The toolbar reported its height (find bar, info bars...), measured
@@ -1250,6 +1288,10 @@ impl BrowserWindow {
         }
         let started = Instant::now();
         let previous = self.strip.active_id();
+        // The line spoke of the tab that goes back.
+        if previous != Some(id) {
+            self.show_status("", false);
+        }
         // A plain switch: both tabs already have their views.
         let plain_switch = previous != Some(id)
             && self.views.contains_key(&id)

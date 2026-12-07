@@ -589,6 +589,14 @@ impl BrowserWindow {
             // Reported for extension windows only.
             ViewEvent::FocusLost => {}
             ViewEvent::CloseRequested => self.close_tab(core, id),
+            // Only the tab in front has a pointer over it.
+            ViewEvent::StatusText { text } => {
+                if is_active {
+                    let text = core.to_display_url(&text);
+                    let dark = core.appearance().dark;
+                    self.show_status(&text, dark);
+                }
+            }
             ViewEvent::Dialog {
                 request,
                 kind,
