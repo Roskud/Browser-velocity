@@ -55,6 +55,7 @@ pub fn create_extension_popup_view(
         .ok_or_else(|| HostError::Platform("not a page of an extension".into()))?
         .to_string();
     let id = spec.id;
+    let windows = spec.windows;
     let page = create_page_view(
         parent,
         context,
@@ -81,6 +82,13 @@ pub fn create_extension_popup_view(
         },
         sink,
         Some(extension),
+        // `chrome.windows` from Velocity, as under WebView2: for an
+        // extension whose bridge page is open to answer its calls.
+        if windows {
+            vec![crate::extensions::windows::SHIM.to_string()]
+        } else {
+            Vec::new()
+        },
     )?;
     Ok(ExtensionPopupView { id, page })
 }
@@ -114,10 +122,19 @@ impl ExtensionPopupView {
     ) -> Option<super::super::win_common::Placement> {
         use windows::Win32::{
             Foundation::POINT,
+            Graphics::Gdi::ClientToScreen,
             UI::WindowsAndMessaging::{ChildWindowFromPointEx, CWP_SKIPINVISIBLE},
         };
         let hwnd = windows::Win32::Foundation::HWND(self.page.view.hwnd()? as *mut _);
-        let (rect, _) = self.page.geometry(parent)?;
+        // The window's rectangle is on the screen; where it was placed is in
+        // the parent's client area, as under WebView2 (`win::placement`).
+        let ((left, top, width, height), _) = self.page.geometry(parent)?;
+        let mut origin = POINT::default();
+        // SAFETY: a query on the live parent window; `origin` is valid.
+        if !unsafe { ClientToScreen(parent, &mut origin) }.as_bool() {
+            return None;
+        }
+        let rect = (left - origin.x, top - origin.y, width, height);
         let point = POINT {
             x: rect.0 + rect.2 / 2,
             y: rect.1 + rect.3 / 2,

@@ -3850,15 +3850,26 @@ fn step_site_switch(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                     check.phase = 4;
                     check.since = Some(Instant::now());
                     check.asked = None;
+                    // An answer the page gave before it was loaded again is
+                    // not about the page loaded again.
+                    if let Ok(mut slot) = check.answer.lock() {
+                        *slot = None;
+                    }
                 }
                 _ => ask_page(app, check),
             }
             Poll::Pending
         }
-        // Loaded again: the switch is still on.
+        // Loaded again: the switch is still on. The page that was there
+        // heard the switch change ("changed"); one loaded after it has
+        // heard of no change - only that is the page loaded again.
         4 => {
             match seen {
-                Some(seen) if seen["ready"] == "1" && seen.get("stored").is_some() => {
+                Some(seen)
+                    if seen["ready"] == "1"
+                        && seen.get("stored").is_some()
+                        && seen.get("changed").is_none() =>
+                {
                     if seen["stored"] != "true" {
                         return Poll::Fail(format!(
                             "the switch flipped on was not kept: the page loaded again found {seen}"

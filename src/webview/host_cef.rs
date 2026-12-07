@@ -111,8 +111,7 @@ fn folder_of(net: &NetContext) -> Result<std::path::PathBuf> {
 
 /// Carries out the extension plan waiting with `net`, if any, in its
 /// ordinary profile, through a hidden page made in the window `parent`
-/// (see `cef::extensions`). What the browser gave the profile is recorded
-/// in the profile's folder: it is this engine's, not WebView2's.
+/// (see `cef::extensions`).
 fn carry_out_extension_plan(parent: isize, net: &mut NetContext) {
     let Ok(folder) = folder_of(net) else {
         // Not started yet: the plan waits for a view made later.
@@ -122,7 +121,12 @@ fn carry_out_extension_plan(parent: isize, net: &mut NetContext) {
         tracing::warn!(%err, "the folder of a CEF profile could not be made");
         return;
     }
-    let Some(order) = net.extension_order(&folder) else {
+    // The record of what the browser gave the engine is where the browser
+    // writes it once the engine has answered (`extensions_reported`): the
+    // context's own folder. What the engine has is read from the engine
+    // all the same, so a record of another engine's makes no difference.
+    let record = net.data_dir.clone();
+    let Some(order) = net.extension_order(&record) else {
         return;
     };
     match context_of(net, false) {
@@ -652,7 +656,7 @@ pub fn create_content_view(
     spec: ContentSpec,
     sink: ViewSink,
 ) -> Result<ContentView> {
-    create_page_view(parent, context, spec, sink, None)
+    create_page_view(parent, context, spec, sink, None, Vec::new())
 }
 
 /// A popup shares tab downloads and network policy, but its main frame and
@@ -663,6 +667,9 @@ fn create_page_view(
     spec: ContentSpec,
     sink: ViewSink,
     extension: Option<String>,
+    // Scripts of the page beside the browser's own, from its documents'
+    // start (an extension window's `chrome.windows`).
+    extra_scripts: Vec<String>,
 ) -> Result<ContentView> {
     use crate::security::attribution::Attribution;
     let flavor = spec.flavor;
@@ -831,6 +838,7 @@ fn create_page_view(
                 if extension.is_some() {
                     scripts.push(extension_popup::FOCUS_SCRIPT.to_string());
                 }
+                scripts.extend(extra_scripts);
                 // WebRTC kept to the proxy where the context promises it
                 // (the engine's switch is the profile's, one for all).
                 if context.webrtc_guarded {
