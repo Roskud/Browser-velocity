@@ -2127,7 +2127,10 @@ impl ContentView {
     pub fn open_devtools(&self) {
         self.with_host(|host| {
             let window_info = WindowInfo::default();
-            host.show_dev_tools(Some(&window_info), None, None, None);
+            // A client of its own: the engine's default one is for the
+            // windows of extensions, which are opened as tabs instead.
+            let mut client = super::DevToolsClient::new();
+            host.show_dev_tools(Some(&window_info), Some(&mut client), None, None);
         });
     }
 

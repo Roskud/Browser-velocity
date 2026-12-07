@@ -377,6 +377,8 @@ let drag = null;
 
 function beginTabPointer(event, node, id) {
   if (event.button !== 0 || event.target.closest(".tab-close, .tab-audio")) return;
+  // A drag whose end went unseen is over.
+  cancelTabPointer();
   send("tabs.activate", { id });
   const siblings = Array.from(els.tabs.querySelectorAll(".tab:not(.leaving)")).filter(
     (other) => other.classList.contains("pinned") === node.classList.contains("pinned")
@@ -404,9 +406,9 @@ function beginTabPointer(event, node, id) {
   node.addEventListener("pointerup", endTabPointer);
   node.addEventListener("pointercancel", endTabPointer);
   // The pointer can go without a pointerup: the Windows key, Alt+Tab or a
-  // window taking the focus. The drag is then called off, not left hanging.
+  // window taking the pointer. The drag is then called off, not left
+  // hanging. (Not on blur: making a tab active gives its page the focus.)
   node.addEventListener("lostpointercapture", endTabPointer);
-  window.addEventListener("blur", cancelTabPointer);
   document.addEventListener("visibilitychange", cancelTabPointer);
 }
 
@@ -420,6 +422,11 @@ const DETACH_DISTANCE = 32;
 
 function moveTabPointer(event) {
   if (!drag) return;
+  // The button was let go where this document did not see it.
+  if (event.buttons === 0) {
+    cancelTabPointer();
+    return;
+  }
   drag.lastX = event.clientX;
   drag.lastY = event.clientY;
   const strip = els.tabs.getBoundingClientRect();
@@ -546,7 +553,6 @@ function endTabPointer(event) {
   node.removeEventListener("pointerup", endTabPointer);
   node.removeEventListener("pointercancel", endTabPointer);
   node.removeEventListener("lostpointercapture", endTabPointer);
-  window.removeEventListener("blur", cancelTabPointer);
   document.removeEventListener("visibilitychange", cancelTabPointer);
   if (node.hasPointerCapture(pointerId)) node.releasePointerCapture(pointerId);
   const away = detached && event && event.type === "pointerup";

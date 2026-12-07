@@ -704,7 +704,13 @@ impl BrowserWindow {
                 }
                 return;
             };
-            let Some(title) = self.strip.get(id).map(|tab| tab.title.clone()) else {
+            let Some(title) = self.strip.get(id).map(|tab| {
+                if tab.title.trim().is_empty() {
+                    tab.url.clone()
+                } else {
+                    tab.title.clone()
+                }
+            }) else {
                 return;
             };
             if self.drag_card.is_none() {

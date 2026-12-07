@@ -179,7 +179,10 @@ pub struct RuntimeSettings {
 pub type Wake = Arc<dyn Fn(Duration) + Send + Sync>;
 
 wrap_life_span_handler! {
-    struct SecondaryLife;
+    struct SecondaryLife {
+        // A window of an extension's, shown as a tab instead: kept hidden.
+        hidden: bool,
+    }
 
     impl LifeSpanHandler {
         fn on_after_created(&self, browser: Option<&mut Browser>) {
@@ -189,8 +192,14 @@ wrap_life_span_handler! {
                     browsers.insert(id, browser.clone());
                 });
                 // Chrome shows its window once it is made: hidden then too.
-                hide_secondary_window(browser);
+                if self.hidden {
+                    hide_secondary_window(browser);
+                }
+                let hidden = self.hidden;
                 on_main_thread(move || {
+                    if !hidden {
+                        return;
+                    }
                     let browser =
                         SECONDARY_BROWSERS.with_borrow(|browsers| browsers.get(&id).cloned());
                     if let Some(browser) = browser {
@@ -307,11 +316,23 @@ wrap_client! {
 
     impl Client {
         fn life_span_handler(&self) -> Option<LifeSpanHandler> {
-            Some(SecondaryLife::new())
+            Some(SecondaryLife::new(true))
         }
 
         fn request_handler(&self) -> Option<RequestHandler> {
             Some(SecondaryRequests::new())
+        }
+    }
+}
+
+// The client of a DevTools window: shown as it is, and closed with the
+// browser like the engine's other windows.
+wrap_client! {
+    pub(crate) struct DevToolsClient;
+
+    impl Client {
+        fn life_span_handler(&self) -> Option<LifeSpanHandler> {
+            Some(SecondaryLife::new(false))
         }
     }
 }
