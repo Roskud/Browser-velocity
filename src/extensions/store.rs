@@ -53,6 +53,9 @@ pub struct Installed {
     pub enabled: bool,
     /// Shown on the toolbar (the rest are in its extensions menu).
     pub pinned: bool,
+    /// The sites it may run on: `None` for every site its manifest asks
+    /// for, or only these hosts (as the user chose).
+    pub sites: Option<Vec<String>>,
     /// Name of the directory of the installed version, under the
     /// extension's own. Not told to pages.
     #[serde(skip)]
@@ -86,6 +89,8 @@ pub struct Wanted {
     /// directory: its settings, and the window its toolbar button shows.
     pub options_page: Option<String>,
     pub popup_page: Option<String>,
+    /// The sites it may run on (see [`Installed::sites`]).
+    pub sites: Option<Vec<String>>,
 }
 
 impl Wanted {
@@ -102,7 +107,8 @@ pub fn root_of(profile_dir: &Path) -> PathBuf {
 
 const COLUMNS: &str =
     "id, name, version, description, enabled, directory, origin, source, verified,
-    manifest_version, assessment, options_page, popup_page, icon, installed_at, updated_at, pinned";
+    manifest_version, assessment, options_page, popup_page, icon, installed_at, updated_at, pinned,
+    sites";
 
 fn row_to_installed(row: &rusqlite::Row<'_>) -> rusqlite::Result<Installed> {
     Ok(Installed {
@@ -124,6 +130,9 @@ fn row_to_installed(row: &rusqlite::Row<'_>) -> rusqlite::Result<Installed> {
         installed_at: row.get(14)?,
         updated_at: row.get(15)?,
         pinned: row.get::<_, i64>(16)? != 0,
+        sites: row
+            .get::<_, Option<String>>(17)?
+            .and_then(|text| serde_json::from_str(&text).ok()),
     })
 }
 
@@ -184,6 +193,7 @@ fn wanted_of(installed: Vec<Installed>, root: &Path) -> Vec<Wanted> {
             id: extension.id,
             directory: extension.directory,
             enabled: extension.enabled,
+            sites: extension.sites,
         })
         .filter(|wanted| wanted.path.join("manifest.json").is_file())
         .collect()
@@ -579,6 +589,57 @@ pub fn install(
     install_with(root, package, source, NewState::default(), |staged| {
         record(conn, &staged)
     })
+}
+
+/// The most sites one extension may be limited to, and the longest name.
+pub const MAX_SITES: usize = 500;
+const MAX_SITE_LEN: usize = 253;
+
+/// A host as the user names a site for an extension: lower case, without a
+/// scheme, path or port; `*.` before it for its subdomains too. `None` for
+/// anything else.
+pub fn site_host(text: &str) -> Option<String> {
+    let text = text.trim().to_ascii_lowercase();
+    let text = text
+        .split_once("://")
+        .map_or(text.as_str(), |(_, rest)| rest)
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
+    let text = text.rsplit_once(':').map_or(text, |(host, port)| {
+        if port.chars().all(|c| c.is_ascii_digit()) {
+            host
+        } else {
+            text
+        }
+    });
+    let (wild, host) = match text.strip_prefix("*.") {
+        Some(host) => (true, host),
+        None => (false, text),
+    };
+    let valid = !host.is_empty()
+        && host.len() <= MAX_SITE_LEN
+        && host.contains('.')
+        && host.split('.').all(|label| {
+            !label.is_empty() && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        });
+    valid.then(|| {
+        if wild {
+            format!("*.{host}")
+        } else {
+            host.to_string()
+        }
+    })
+}
+
+/// Sets the sites an extension may run on: `None` for every site. False if
+/// there is none of that identifier.
+pub fn set_sites(conn: &Connection, id: &str, sites: Option<&[String]>) -> storage::Result<bool> {
+    let text = sites.map(|sites| serde_json::Value::from(sites.to_vec()).to_string());
+    Ok(conn.execute(
+        "UPDATE extensions SET sites = ?2, updated_at = ?3 WHERE id = ?1",
+        params![id, text, now_ms()],
+    )? > 0)
 }
 
 /// Enables or disables an extension. False if there is none of that
@@ -1502,6 +1563,7 @@ mod tests {
             description: String::new(),
             enabled,
             pinned: false,
+            sites: None,
             directory: "1".into(),
             origin: "zip".into(),
             source: String::new(),
@@ -1524,6 +1586,7 @@ mod tests {
             enabled: true,
             options_page: None,
             popup_page: None,
+            sites: None,
         }
     }
 

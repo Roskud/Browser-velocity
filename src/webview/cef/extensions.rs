@@ -35,8 +35,8 @@ use super::{
 };
 use crate::extensions::{
     chromium::{
-        evaluated, load_unpacked, outcome, parse_list, script, set_enabled, EngineExtension, LIST,
-        REMOVAL_DOCUMENT, REMOVE_SELF,
+        evaluated, load_unpacked, outcome, parse_list, script, set_enabled, set_sites,
+        EngineExtension, LIST, REMOVAL_DOCUMENT, REMOVE_SELF,
     },
     store::Wanted,
     sync::{self, Listed},
@@ -62,6 +62,7 @@ enum Task {
     Remove(String),
     Install(Wanted),
     SetEnabled(String, bool),
+    SetSites(String, Option<Vec<String>>),
     Report,
 }
 
@@ -74,6 +75,7 @@ impl Task {
                 format!("install {} from {}", wanted.id, wanted.path.display())
             }
             Task::SetEnabled(id, on) => format!("set {id} enabled={on}"),
+            Task::SetSites(id, sites) => format!("set {id} sites={sites:?}"),
             Task::Report => "report".into(),
         }
     }
@@ -421,6 +423,17 @@ impl Job {
                     job.next();
                 });
             }
+            Some(Task::SetSites(id, sites)) => {
+                self.evaluate(set_sites(&id, sites.as_deref()), move |job, answer| {
+                    if let Err(err) = answer {
+                        job.report
+                            .borrow_mut()
+                            .refused
+                            .push((id, format!("its sites could not be set: {err}")));
+                    }
+                    job.next();
+                });
+            }
             Some(Task::Remove(id)) => self.remove(id),
             Some(Task::Report) => self.evaluate(script(LIST), |job, answer| {
                 match answer.and_then(|value| parse_list(&value)) {
@@ -438,6 +451,7 @@ impl Job {
             .map(|extension| Listed {
                 id: extension.id.clone(),
                 enabled: extension.enabled,
+                sites: extension.sites.clone(),
             })
             .collect();
         self.report.borrow_mut().listed =
@@ -451,7 +465,13 @@ impl Job {
         for wanted in steps.install {
             let enabled = wanted.enabled;
             let id = wanted.id.clone();
+            let sites = wanted.sites.clone();
             tasks.push_back(Task::Install(wanted));
+            // Installed, it runs on every site it asks for: limited after,
+            // if it is to be.
+            if sites.is_some() {
+                tasks.push_back(Task::SetSites(id.clone(), sites));
+            }
             // Installed, it runs: one wanted off is turned off after.
             if !enabled {
                 tasks.push_back(Task::SetEnabled(id, false));
@@ -459,6 +479,9 @@ impl Job {
         }
         for (id, enabled) in steps.set_enabled {
             tasks.push_back(Task::SetEnabled(id, enabled));
+        }
+        for (id, sites) in steps.set_sites {
+            tasks.push_back(Task::SetSites(id, sites));
         }
         tasks.push_back(Task::Report);
         drop(tasks);

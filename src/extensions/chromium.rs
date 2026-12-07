@@ -13,6 +13,8 @@ pub struct EngineExtension {
     pub enabled: bool,
     /// Its folder, as the engine loaded it.
     pub path: String,
+    /// The sites it runs on, as far as the engine limits them.
+    pub sites: super::sync::Sites,
 }
 
 /// Reads `getExtensionsInfo`'s answer. Extensions that are not of the
@@ -37,6 +39,7 @@ pub fn parse_list(value: &Value) -> Result<Vec<EngineExtension>, String> {
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_string(),
+                sites: sites_of(item.get("sites")),
             })
         })
         .collect()
@@ -71,7 +74,70 @@ pub fn script(body: &str) -> String {
 
 pub const LIST: &str = "const all = await chrome.developerPrivate.getExtensionsInfo(\
     {includeDisabled: true, includeTerminated: true}); \
-    return all.map(e => ({id: e.id, state: e.state, path: e.path || ''}));";
+    return all.map(e => ({id: e.id, state: e.state, path: e.path || '', \
+    sites: e.permissions && e.permissions.runtimeHostPermissions || null}));";
+
+/// What the engine says of an extension's sites (`runtimeHostPermissions`:
+/// absent where it asks for none).
+pub fn sites_of(value: Option<&Value>) -> super::sync::Sites {
+    use super::sync::Sites;
+    let Some(value) = value.filter(|value| value.is_object()) else {
+        return Sites::Unlimited;
+    };
+    match value.get("hostAccess").and_then(Value::as_str) {
+        Some("ON_ALL_SITES") => Sites::All,
+        Some(_) => Sites::Only(
+            value
+                .get("hosts")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter(|host| host.get("granted").and_then(Value::as_bool) == Some(true))
+                .filter_map(|host| host.get("host").and_then(Value::as_str))
+                .filter_map(host_of_pattern)
+                .collect(),
+        ),
+        None => Sites::Unlimited,
+    }
+}
+
+/// The host of a match pattern the browser gave (`*://host/*`).
+fn host_of_pattern(pattern: &str) -> Option<String> {
+    let rest = pattern.split_once("://")?.1;
+    Some(rest.split('/').next()?.to_string()).filter(|host| !host.is_empty())
+}
+
+/// The pattern an extension is let onto `host` with.
+pub fn pattern_of_host(host: &str) -> String {
+    format!("*://{host}/*")
+}
+
+/// Limits extension `id` to `sites` (`None`: every site it asks for).
+pub fn set_sites(id: &str, sites: Option<&[String]>) -> String {
+    let id = json!(id);
+    match sites {
+        None => script(&format!(
+            "await chrome.developerPrivate.updateExtensionConfiguration(\
+             {{extensionId: {id}, hostAccess: 'ON_ALL_SITES'}}); return true;"
+        )),
+        Some(sites) => {
+            let wanted = json!(sites
+                .iter()
+                .map(|host| pattern_of_host(host))
+                .collect::<Vec<_>>());
+            script(&format!(
+                "const dp = chrome.developerPrivate; const id = {id}; const wanted = {wanted}; \
+                 await dp.updateExtensionConfiguration({{extensionId: id, hostAccess: 'ON_SPECIFIC_SITES'}}); \
+                 const info = await dp.getExtensionInfo(id); \
+                 const have = ((info.permissions.runtimeHostPermissions || {{}}).hosts || []) \
+                   .filter(h => h.granted).map(h => h.host); \
+                 for (const host of have) if (!wanted.includes(host)) await dp.removeHostPermission(id, host); \
+                 for (const host of wanted) if (!have.includes(host)) await dp.addHostPermission(id, host); \
+                 return true;"
+            ))
+        }
+    }
+}
 
 pub fn load_unpacked() -> String {
     script("await chrome.developerPrivate.loadUnpacked({failQuietly: true}); return true;")
@@ -115,6 +181,32 @@ pub fn same_folder(engine: &str, ours: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_sites_are_read_as_the_engine_limits_them() {
+        use crate::extensions::sync::Sites;
+        assert_eq!(sites_of(None), Sites::Unlimited);
+        assert_eq!(sites_of(Some(&Value::Null)), Sites::Unlimited);
+        assert_eq!(
+            sites_of(Some(&json!({"hostAccess": "ON_ALL_SITES", "hosts": []}))),
+            Sites::All
+        );
+        assert_eq!(
+            sites_of(Some(&json!({"hostAccess": "ON_SPECIFIC_SITES", "hosts": [
+                {"host": "*://a.example/*", "granted": true},
+                {"host": "*://b.example/*", "granted": false},
+                {"host": "https://*.c.example/*", "granted": true},
+            ]}))),
+            Sites::Only(vec!["a.example".into(), "*.c.example".into()])
+        );
+        assert_eq!(
+            sites_of(Some(&json!({"hostAccess": "ON_CLICK", "hosts": []}))),
+            Sites::Only(vec![])
+        );
+        let script = set_sites("abc", Some(&["a.example".to_string()]));
+        assert!(script.contains(r#"const wanted = ["*://a.example/*"]"#));
+        assert!(set_sites("abc", None).contains("ON_ALL_SITES"));
+    }
 
     #[test]
     fn the_list_says_which_run() {

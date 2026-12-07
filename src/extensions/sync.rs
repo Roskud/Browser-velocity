@@ -8,6 +8,39 @@ use super::store::Wanted;
 pub struct Listed {
     pub id: String,
     pub enabled: bool,
+    /// The sites it runs on, if the engine can limit them (it asks for
+    /// sites in its manifest): `None` for all of them, or these hosts.
+    /// `Unlimited` for an extension the engine cannot limit.
+    pub sites: Sites,
+}
+
+/// What an engine says of an extension's sites.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Sites {
+    /// It asks for no sites, or the engine cannot limit them.
+    #[default]
+    Unlimited,
+    /// Every site it asks for.
+    All,
+    /// Only these hosts.
+    Only(Vec<String>),
+}
+
+impl Sites {
+    /// Whether it is as `wanted` says (`None`: every site).
+    fn is(&self, wanted: Option<&[String]>) -> bool {
+        match (self, wanted) {
+            (Sites::Unlimited, _) | (Sites::All, None) => true,
+            (Sites::Only(have), Some(wanted)) => {
+                let mut have = have.clone();
+                let mut wanted = wanted.to_vec();
+                have.sort();
+                wanted.sort();
+                have == wanted
+            }
+            _ => false,
+        }
+    }
 }
 
 /// What an engine is to do, in this order: take away, install, turn on or
@@ -20,6 +53,8 @@ pub struct Steps {
     pub install: Vec<Wanted>,
     /// There, but turned the other way.
     pub set_enabled: Vec<(String, bool)>,
+    /// Limited to other sites than wanted (`None`: every site).
+    pub set_sites: Vec<(String, Option<Vec<String>>)>,
     /// There as wanted.
     pub present: Vec<(String, bool)>,
     /// Listed by the engine but never given by the browser: its own, left as
@@ -52,6 +87,13 @@ pub fn steps(
             .iter()
             .find(|listed| listed.id == wanted.id)
             .filter(|_| !renew.contains(&wanted.id));
+        if let Some(listed) = existing {
+            if !listed.sites.is(wanted.sites.as_deref()) {
+                steps
+                    .set_sites
+                    .push((listed.id.clone(), wanted.sites.clone()));
+            }
+        }
         match existing {
             Some(listed) if listed.enabled == wanted.enabled => {
                 steps.present.push((listed.id.clone(), listed.enabled))
@@ -76,6 +118,7 @@ mod tests {
             enabled,
             options_page: None,
             popup_page: None,
+            sites: None,
         }
     }
 
@@ -83,7 +126,33 @@ mod tests {
         Listed {
             id: id.into(),
             enabled,
+            sites: Sites::All,
         }
+    }
+
+    #[test]
+    fn sites_are_set_only_where_the_engine_has_others() {
+        let mut only = wanted("a", true);
+        only.sites = Some(vec!["b.example".into(), "a.example".into()]);
+        let mut there = listed("a", true);
+        there.sites = Sites::Only(vec!["a.example".into(), "b.example".into()]);
+        assert!(steps(&[there.clone()], &[only.clone()], &[], &[])
+            .set_sites
+            .is_empty());
+        let all = listed("a", true);
+        assert_eq!(
+            steps(&[all], &[only.clone()], &[], &[]).set_sites,
+            vec![("a".to_string(), only.sites.clone())]
+        );
+        // Back to every site.
+        assert_eq!(
+            steps(&[there], &[wanted("a", true)], &[], &[]).set_sites,
+            vec![("a".to_string(), None)]
+        );
+        // An extension the engine cannot limit is left as it is.
+        let mut unlimited = listed("a", true);
+        unlimited.sites = Sites::Unlimited;
+        assert!(steps(&[unlimited], &[only], &[], &[]).set_sites.is_empty());
     }
 
     #[test]

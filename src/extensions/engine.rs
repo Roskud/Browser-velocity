@@ -265,6 +265,7 @@ mod tests {
             enabled,
             options_page: None,
             popup_page: None,
+            sites: None,
         }
     }
 

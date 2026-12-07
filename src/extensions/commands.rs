@@ -1012,6 +1012,7 @@ mod tests {
             enabled,
             options_page: Some("options.html".into()),
             popup_page: Some("popup.html".into()),
+            sites: None,
         }
     }
 
@@ -1044,6 +1045,7 @@ mod tests {
             description: String::new(),
             enabled,
             pinned: false,
+            sites: None,
             directory: "1".into(),
             origin: "zip".into(),
             source: String::new(),

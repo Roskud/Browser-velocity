@@ -446,6 +446,15 @@ CREATE TABLE proxy_subscription_dropped (
 ALTER TABLE downloads ADD COLUMN context TEXT NOT NULL DEFAULT 'default';
 "#,
     },
+    Migration {
+        version: 14,
+        name: "the sites an extension may run on",
+        // NULL: every site its manifest asks for; otherwise a JSON list of
+        // the hosts the user chose.
+        sql: r#"
+ALTER TABLE extensions ADD COLUMN sites TEXT;
+"#,
+    },
 ];
 
 /// Schema of the installation-wide database (`global.db`).

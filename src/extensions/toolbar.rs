@@ -167,6 +167,7 @@ mod tests {
             description: String::new(),
             enabled,
             pinned,
+            sites: None,
             directory: "1.0-ab".into(),
             origin: "crx".into(),
             source: "chrome_web_store".into(),
