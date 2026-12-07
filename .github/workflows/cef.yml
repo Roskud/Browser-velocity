@@ -168,6 +168,25 @@ jobs:
           python -c "import json,sys; r=json.load(open(sys.argv[1],encoding='utf-8')); print('ok:', r.get('ok'), 'passed:', r.get('passed'), 'failed:', r.get('failed'), 'skipped:', r.get('skipped')); [print(' FAIL', s.get('name'), '-', str(s.get('detail',''))[:300]) for s in r.get('steps', []) if s.get('status') == 'fail']" "$report" || echo "no report"
           echo "== self-test steps =="
           grep -h "self-test step" "$data/logs/velocity.log" 2>/dev/null | sed 's/.*step="\([^"]*\)" status="\([^"]*\)"\( detail=\)\?/\2 \1 /' | cut -c1-300
+          echo "== browser log: around each failed step =="
+          # What the browser logged while a failed step ran: from the end of
+          # the step before it to its own end.
+          python -c "
+          import json, re, sys
+          report = json.load(open(sys.argv[1], encoding='utf-8'))
+          failed = {s.get('name') for s in report.get('steps', []) if s.get('status') == 'fail'}
+          lines = open(sys.argv[2], encoding='utf-8', errors='replace').read().splitlines()
+          start = 0
+          for i, line in enumerate(lines):
+              if 'self-test step' not in line:
+                  continue
+              m = re.search(r'step=\"([^\"]*)\"', line)
+              if m and m.group(1) in failed:
+                  print('--', m.group(1))
+                  for part in lines[start:i + 1][-80:]:
+                      print(part[:260])
+              start = i + 1
+          " "$report" "$data/logs/velocity.log" 2>/dev/null || echo "no log"
           echo "== browser log: CEF's views and navigations =="
           grep -h -E "self-test:|webview::host:|webview::cef|navigation failed|NavResult|context menu|front door|credentials|proxy gateway|into the history|private" "$data/logs/velocity.log" 2>/dev/null | cut -c1-260 | tail -n 150
           echo "== browser log: errors =="
