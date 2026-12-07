@@ -24,6 +24,7 @@ pub mod host;
 #[cfg(all(windows, feature = "cef-engine"))]
 #[path = "host_cef.rs"]
 pub mod host;
+pub mod icons;
 
 pub mod net_log;
 #[cfg(all(windows, not(feature = "cef-engine")))]

@@ -1088,6 +1088,26 @@ fn tab_event(
                 sink.send(ViewEvent::UrlChanged { url });
             }
         }
+        Cef::FaviconUrls(urls) => {
+            let page = state.page.borrow().clone();
+            use super::icons::{icon_data_url, icon_to_fetch, site_of, ICON_PIXELS};
+            if let (Some(page), Some(url)) = (page, icon_to_fetch(&urls)) {
+                let asked_for = site_of(&page.url());
+                let sink = sink.clone();
+                let still = page.clone();
+                page.fetch_icon(&url, ICON_PIXELS, move |png| {
+                    // The page moved on to another site meanwhile: the
+                    // icon is not its.
+                    if site_of(&still.url()) != asked_for {
+                        return;
+                    }
+                    sink.send(ViewEvent::Favicon {
+                        data_url: png.and_then(|png| icon_data_url(&png)),
+                    });
+                });
+            }
+            // None the browser can show: the icon it keeps for the site stays.
+        }
         Cef::Title(title) => sink.send(ViewEvent::TitleChanged(title)),
         Cef::Loading {
             loading,

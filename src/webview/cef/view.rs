@@ -107,6 +107,9 @@ pub enum ViewEvent {
         message: String,
         default_text: String,
     },
+    /// The icons the page names for itself (`<link rel=icon>`, or the
+    /// site's `/favicon.ico`), best first.
+    FaviconUrls(Vec<String>),
     /// The engine took back a dialog not yet answered (the page went on):
     /// the browser takes away its question.
     DialogGone {
@@ -507,6 +510,47 @@ wrap_display_handler! {
             fullscreen: ::std::os::raw::c_int,
         ) {
             self.shared.send(ViewEvent::Fullscreen(fullscreen == 1));
+        }
+
+        fn on_favicon_urlchange(
+            &self,
+            _browser: Option<&mut Browser>,
+            icon_urls: Option<&mut CefStringList>,
+        ) {
+            let urls: Vec<String> = icon_urls
+                .map(|list| list.clone().into_iter().collect())
+                .unwrap_or_default();
+            self.shared.send(ViewEvent::FaviconUrls(urls));
+        }
+    }
+}
+
+/// What becomes of an icon fetched for the page (PNG bytes, or nothing).
+type IconDone = Rc<RefCell<Option<Box<dyn FnOnce(Option<Vec<u8>>)>>>>;
+
+wrap_download_image_callback! {
+    struct IconFetched {
+        done: IconDone,
+    }
+
+    impl DownloadImageCallback {
+        fn on_download_image_finished(
+            &self,
+            _image_url: Option<&CefString>,
+            _http_status_code: ::std::os::raw::c_int,
+            image: Option<&mut Image>,
+        ) {
+            let png = image.and_then(|image| {
+                let (mut width, mut height) = (0, 0);
+                let bytes = image.as_png(1.0, 1, Some(&mut width), Some(&mut height))?;
+                let mut buffer = vec![0u8; bytes.size()];
+                let read = bytes.data(Some(&mut buffer), 0);
+                buffer.truncate(read);
+                (!buffer.is_empty()).then_some(buffer)
+            });
+            if let Some(done) = self.done.borrow_mut().take() {
+                done(png);
+            }
         }
     }
 }
@@ -1702,6 +1746,19 @@ impl ContentView {
         let browser = self.shared.browser.borrow().clone()?;
         let handle = browser.host()?.window_handle();
         Some(handle.0 as isize)
+    }
+
+    /// Fetches an icon of the page through the page's own network (its
+    /// proxy and filter), at most `size` pixels on a side; `done` gets it as
+    /// PNG, or nothing.
+    pub fn fetch_icon(&self, url: &str, size: u32, done: impl FnOnce(Option<Vec<u8>>) + 'static) {
+        let browser = self.shared.browser.borrow().clone();
+        let Some(host) = browser.and_then(|browser| browser.host()) else {
+            done(None);
+            return;
+        };
+        let mut callback = IconFetched::new(Rc::new(RefCell::new(Some(Box::new(done)))));
+        host.download_image(Some(&CefString::from(url)), 1, size, 0, Some(&mut callback));
     }
 
     /// Puts the page's window above its siblings.
