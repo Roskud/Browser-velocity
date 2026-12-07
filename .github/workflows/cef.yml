@@ -13,6 +13,7 @@ on:
     paths:
       - "engines/cef-probe/**"
       - "src/**"
+      - "ui/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "build.rs"
@@ -184,3 +185,18 @@ jobs:
             ${{ runner.temp }}/cef-check-report.json
             ${{ runner.temp }}/cef-selftest-report.json
           if-no-files-found: ignore
+      - name: Keep the browser to try
+        # The program and CEF's files, as a folder to unpack and run.
+        uses: actions/upload-artifact@v4
+        with:
+          name: velocity-cef-windows-x64
+          retention-days: 7
+          path: |
+            target/fastrel/velocity.exe
+            target/fastrel/*.dll
+            target/fastrel/*.pak
+            target/fastrel/*.bin
+            target/fastrel/*.dat
+            target/fastrel/*.json
+            target/fastrel/locales/
+          if-no-files-found: error
