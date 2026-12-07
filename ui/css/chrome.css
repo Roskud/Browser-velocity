@@ -1007,6 +1007,25 @@ html[data-animations="on"] .icon-btn:active {
 html[data-animations="on"][data-tab-motion="on"] .tab[data-opening] {
   animation: tab-open var(--medium) var(--ease);
 }
+/* A closed tab folds away where it was, taking nothing from the pointer. */
+@keyframes tab-close {
+  from {
+    flex-basis: var(--leaving-from);
+    max-width: var(--leaving-from);
+  }
+  to {
+    flex-basis: 0;
+    max-width: 0;
+    min-width: 0;
+    padding: 0;
+    opacity: 0;
+  }
+}
+.tab.leaving {
+  overflow: hidden;
+  pointer-events: none;
+  animation: tab-close var(--medium) var(--ease) forwards;
+}
 html[data-animations="on"][data-tab-motion="on"] .tab.active::after {
   animation: tab-accent-in var(--medium) var(--ease);
 }

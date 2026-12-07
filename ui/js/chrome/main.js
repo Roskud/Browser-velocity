@@ -263,16 +263,18 @@ function renderTabs() {
       }
     }
 
-    // Keep DOM order equal to the model order with minimal moves.
-    const expected = previous ? previous.nextSibling : els.tabs.firstChild;
+    // Keep DOM order equal to the model order with minimal moves; a tab
+    // closing out stays where it was until it is gone.
+    let expected = previous ? previous.nextSibling : els.tabs.firstChild;
+    while (expected && expected.classList.contains("leaving")) expected = expected.nextSibling;
     if (node !== expected) els.tabs.insertBefore(node, expected);
     previous = node;
   }
   for (const [id, node] of tabNodes) {
     if (!seen.has(id)) {
-      node.remove();
       tabNodes.delete(id);
       favicons.delete(id);
+      closeOut(node);
     }
   }
   tabsShown = true;
@@ -280,6 +282,32 @@ function renderTabs() {
   // Only a tab made active, or one opened or closed, moves the strip: a
   // title that changes elsewhere leaves it where the user scrolled it.
   if (state.active !== revealed.id || state.tabs.length !== revealed.count) revealActiveTab();
+}
+
+/**
+ * A closed tab folds away where it was (see .tab.leaving in chrome.css)
+ * instead of vanishing; with the animations off, or while the strip is
+ * being dragged, it goes at once.
+ */
+function closeOut(node) {
+  const motion = document.documentElement.dataset;
+  const width = node.getBoundingClientRect().width;
+  if (motion.animations !== "on" || motion.tabMotion !== "on" || width === 0 || node.classList.contains("dragging")) {
+    node.remove();
+    return;
+  }
+  node.classList.add("leaving");
+  node.classList.remove("active");
+  node.removeAttribute("role");
+  node.setAttribute("aria-hidden", "true");
+  node.style.setProperty("--leaving-from", `${width}px`);
+  const gone = () => {
+    node.remove();
+    fitTabScroll();
+  };
+  node.addEventListener("animationend", gone, { once: true });
+  // Should the animation never run (the document hidden), it goes anyway.
+  setTimeout(gone, 600);
 }
 
 // ------------------------------------------------------------ tab scroll --
@@ -342,7 +370,7 @@ let drag = null;
 function beginTabPointer(event, node, id) {
   if (event.button !== 0 || event.target.closest(".tab-close, .tab-audio")) return;
   send("tabs.activate", { id });
-  const siblings = Array.from(els.tabs.querySelectorAll(".tab")).filter(
+  const siblings = Array.from(els.tabs.querySelectorAll(".tab:not(.leaving)")).filter(
     (other) => other.classList.contains("pinned") === node.classList.contains("pinned")
   );
   drag = {
@@ -1331,7 +1359,7 @@ function wire() {
     const current = event.target.closest(".tab");
     if (!step || !current) return;
     event.preventDefault();
-    const tabs = Array.from(els.tabs.querySelectorAll(".tab"));
+    const tabs = Array.from(els.tabs.querySelectorAll(".tab:not(.leaving)"));
     const at = tabs.indexOf(current);
     if (at === -1) return;
     const next = tabs[(at + step + tabs.length) % tabs.length];

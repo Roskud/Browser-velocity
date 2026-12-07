@@ -2066,3 +2066,24 @@ test("a rest of the pointer on a tab shows its card, the next tab's at once, and
   await expect.poll(async () => (await closes()).length).toBe(2);
   expect(errors).toEqual([]);
 });
+
+test("a closed tab folds away where it was, and the tabs after it keep their order", async ({ page }) => {
+  const errors = await open(page);
+  const next = JSON.parse(JSON.stringify(snapshot));
+  next.tabs = next.tabs.filter((tab) => tab.id !== 3);
+  await page.evaluate((state) => window.__mock.emit("state", state), next);
+  const leaving = page.locator('.tab.leaving[data-id="3"]');
+  await expect(leaving).toHaveCount(1);
+  await expect(leaving).toHaveAttribute("aria-hidden", "true");
+  await expect(page.locator('[role="tab"]')).toHaveCount(3);
+  await expect(leaving).toHaveCount(0);
+  await expect(page.locator(".tab")).toHaveCount(3);
+  expect(await page.locator(".tab").evaluateAll((tabs) => tabs.map((tab) => tab.dataset.id))).toEqual(["1", "2", "4"]);
+
+  // With the animations off it goes at once.
+  await page.evaluate(() => (document.documentElement.dataset.animations = "off"));
+  next.tabs = next.tabs.filter((tab) => tab.id !== 4);
+  await page.evaluate((state) => window.__mock.emit("state", state), next);
+  expect(await page.locator(".tab").count()).toBe(2);
+  expect(errors).toEqual([]);
+});
