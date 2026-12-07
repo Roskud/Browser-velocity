@@ -1,10 +1,9 @@
 # Velocity на CEF
 
-Ветка `CEF-Chromium`: перевод браузера с WebView2 на Chromium Embedded
-Framework (CEF, Chromium 158). Цель — свой интерфейс без окон Edge (загрузки,
-меню, диалоги), свои оптимизации и обновление движка вместе с браузером.
-В `main` браузер остаётся на WebView2, пока сборка на CEF не проходит
-самотест на Windows.
+Переход браузера на Chromium Embedded Framework (CEF, Chromium 158) завершён:
+в `main` CEF стал движком по умолчанию на Windows, а WebView2 и связанные
+зависимости удалены. Цель — свой интерфейс без окон Edge (загрузки, меню,
+диалоги), свои оптимизации и обновление движка вместе с браузером.
 
 Rust-обёртка — крейт [`cef`](https://crates.io/crates/cef) (tauri-apps/cef-rs).
 Готовые сборки CEF он скачивает сам при сборке; собирать Chromium не нужно.
@@ -245,8 +244,9 @@ NexusMods Bypass, Rutube Focus, Signal Skip, VOT) из профиля машин
 (`VELOCITY_SELFTEST_EXTENSIONS_FROM`, только чтение) — шаг
 `the_users_extensions_run_and_go` проходит.
 
-Сборка CEF не содержит wry и webview2-com: `--no-default-features
---features cef-engine` (WebView2 — функция `webview2`, по умолчанию).
+Сборка Windows использует CEF по умолчанию (`cargo build --release`), без
+зависимостей `wry` и `webview2-com` (`linux-dev-shell` остаётся только для
+Linux-оболочки разработки).
 
 - Установщик вырастет примерно на 200 МБ: CEF поставляется с программой.
 - Обновлять движок будем мы: новая версия крейта `cef` выходит под каждую

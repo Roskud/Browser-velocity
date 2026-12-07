@@ -8,19 +8,17 @@ dependencies change.
 
 | Component | Use | License / terms |
 | --- | --- | --- |
-| Chromium Embedded Framework (CEF) | Bundled Chromium runtime in CEF builds. The distribution includes `CREDITS.html` with third-party notices. | BSD-3-Clause (CEF); Chromium and its dependencies retain the licenses listed in `CREDITS.html`. |
-| Microsoft Edge WebView2 Runtime | Web engine. **Not bundled**: the installer downloads Microsoft's Evergreen bootstrapper from Microsoft when the runtime is missing. | Microsoft Software License Terms (accepted by the user when the runtime is installed) |
-| WebView2 loader (`WebView2Loader`) | Locates the runtime. Linked statically in MSVC builds; shipped as `WebView2Loader.dll` next to the executable in GNU-toolchain builds. Comes from the WebView2 SDK inside the `webview2-com-sys` crate. | BSD-3-Clause style license of the Microsoft WebView2 SDK (Copyright (C) Microsoft Corporation) |
+| Chromium Embedded Framework (CEF) | Bundled Chromium runtime. The distribution includes `CREDITS.html` with third-party notices. | BSD-3-Clause (CEF); Chromium and its dependencies retain the licenses listed in `CREDITS.html`. |
 | SQLite | Embedded database (compiled in through `libsqlite3-sys`). | Public domain |
 | IANA TLD list | `src/navigation/tld_data.rs`, used to tell host names from search queries. | Published by IANA for unrestricted use |
 
 ## Rust crates
 
-242 crates. License expressions as declared by each crate:
+236 crates. License expressions as declared by each crate:
 
-- `MIT OR Apache-2.0`: 134
-- `Apache-2.0 OR MIT`: 30
-- `MIT`: 30
+- `MIT OR Apache-2.0`: 133
+- `Apache-2.0 OR MIT`: 29
+- `MIT`: 27
 - `Unicode-3.0`: 18
 - `MIT/Apache-2.0`: 6
 - `BSD-3-Clause`: 4
@@ -35,15 +33,10 @@ dependencies change.
 - `Apache-2.0 AND ISC`: 1
 - `Apache-2.0 AND MIT`: 1
 - `Apache-2.0 OR ISC OR MIT`: 1
-- `CC0-1.0 OR MIT-0 OR Apache-2.0`: 1
 - `CDLA-Permissive-2.0`: 1
 - `MIT OR Zlib OR Apache-2.0`: 1
 - `Zlib OR Apache-2.0 OR MIT`: 1
 - `bzip2-1.0.6`: 1
-
-Modified:
-
-- `webview2-com` 0.39.1 is built from a copy in `vendor/webview2-com` with one change (how it waits for WebView2); `vendor/webview2-com/VELOCITY.md` describes it, and the copy keeps the crate's MIT license in `vendor/webview2-com/LICENSE`.
 
 | Crate | Version | License | Source |
 | --- | --- | --- | --- |
@@ -61,7 +54,6 @@ Modified:
 | base64 | 0.23.1 | MIT OR Apache-2.0 | https://github.com/marshallpierce/rust-base64 |
 | base64ct | 1.8.3 | Apache-2.0 OR MIT | https://github.com/RustCrypto/formats |
 | bitflags | 2.13.2 | MIT OR Apache-2.0 | https://github.com/bitflags/bitflags |
-| block-buffer | 0.12.1 | MIT OR Apache-2.0 | https://github.com/RustCrypto/utils |
 | bytes | 1.12.2 | MIT | https://github.com/tokio-rs/bytes |
 | bzip2 | 0.6.1 | MIT OR Apache-2.0 | https://github.com/trifectatechfoundation/bzip2-rs |
 | cc | 1.12.0 | MIT OR Apache-2.0 | https://github.com/rust-lang/cc-rs |
@@ -97,7 +89,6 @@ Modified:
 | document-features | 0.2.12 | MIT OR Apache-2.0 | https://github.com/slint-ui/document-features |
 | download-cef | 3.0.1 | Apache-2.0 OR MIT | https://github.com/tauri-apps/cef-rs |
 | dpi | 0.1.2 | Apache-2.0 AND MIT | https://github.com/rust-windowing/winit |
-| dunce | 1.0.5 | CC0-1.0 OR MIT-0 OR Apache-2.0 | https://gitlab.com/kornelski/dunce |
 | encode_unicode | 1.0.0 | Apache-2.0 OR MIT | https://github.com/tormol/encode_unicode |
 | equivalent | 1.0.3 | Apache-2.0 OR MIT | https://github.com/indexmap-rs/equivalent |
 | fallible-iterator | 0.3.0 | MIT/Apache-2.0 | https://github.com/sfackler/rust-fallible-iterator |
@@ -257,9 +248,6 @@ Modified:
 | vcpkg | 0.2.15 | MIT/Apache-2.0 | https://github.com/mcgoo/vcpkg-rs |
 | version_check | 0.9.5 | MIT/Apache-2.0 | https://github.com/SergioBenitez/version_check |
 | webpki-roots | 1.0.12 | CDLA-Permissive-2.0 | https://github.com/rustls/webpki-roots |
-| webview2-com | 0.39.1 | MIT | https://github.com/wravery/webview2-rs |
-| webview2-com-macros | 0.8.1 | MIT | https://github.com/wravery/webview2-rs |
-| webview2-com-sys | 0.39.1 | MIT | https://github.com/wravery/webview2-rs |
 | windows | 0.62.2 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
 | windows-collections | 0.3.2 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
 | windows-core | 0.62.2 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
@@ -276,7 +264,6 @@ Modified:
 | winnow | 1.0.5 | MIT | https://github.com/winnow-rs/winnow |
 | winresource | 0.1.34 | MIT | https://github.com/BenjaminRi/winresource |
 | writeable | 0.6.4 | Unicode-3.0 | https://github.com/unicode-org/icu4x |
-| wry | 0.58.2 | Apache-2.0 OR MIT | https://github.com/tauri-apps/wry |
 | x25519-dalek | 2.0.1 | BSD-3-Clause | https://github.com/dalek-cryptography/curve25519-dalek/tree/main/x25519-dalek |
 | yoke | 0.8.4 | Unicode-3.0 | https://github.com/unicode-org/icu4x |
 | yoke-derive | 0.8.4 | Unicode-3.0 | https://github.com/unicode-org/icu4x |

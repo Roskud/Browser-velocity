@@ -196,7 +196,7 @@ Velocity не делает пользователя анонимным: прок
 
 ```bash
 rustup default stable
-cargo build --release --no-default-features --features cef-engine   # target\release\velocity.exe
+cargo build --release   # target\release\velocity.exe
 ```
 
 Установщик собирается NSIS, проверки перед коммитом — `cargo fmt`, `cargo

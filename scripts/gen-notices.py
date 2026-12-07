@@ -18,8 +18,7 @@ TARGET = "x86_64-pc-windows-msvc"
 def main() -> None:
     metadata = json.loads(
         subprocess.check_output(
-            ["cargo", "metadata", "--format-version", "1", "--filter-platform", TARGET,
-             "--features", "cef-engine"],
+            ["cargo", "metadata", "--format-version", "1", "--filter-platform", TARGET],
             text=True,
         )
     )
@@ -59,9 +58,7 @@ def main() -> None:
         "",
         "| Component | Use | License / terms |",
         "| --- | --- | --- |",
-        "| Chromium Embedded Framework (CEF) | Bundled Chromium runtime in CEF builds. The distribution includes `CREDITS.html` with third-party notices. | BSD-3-Clause (CEF); Chromium and its dependencies retain the licenses listed in `CREDITS.html`. |",
-        "| Microsoft Edge WebView2 Runtime | Web engine. **Not bundled**: the installer downloads Microsoft's Evergreen bootstrapper from Microsoft when the runtime is missing. | Microsoft Software License Terms (accepted by the user when the runtime is installed) |",
-        "| WebView2 loader (`WebView2Loader`) | Locates the runtime. Linked statically in MSVC builds; shipped as `WebView2Loader.dll` next to the executable in GNU-toolchain builds. Comes from the WebView2 SDK inside the `webview2-com-sys` crate. | BSD-3-Clause style license of the Microsoft WebView2 SDK (Copyright (C) Microsoft Corporation) |",
+        "| Chromium Embedded Framework (CEF) | Bundled Chromium runtime. The distribution includes `CREDITS.html` with third-party notices. | BSD-3-Clause (CEF); Chromium and its dependencies retain the licenses listed in `CREDITS.html`. |",
         "| SQLite | Embedded database (compiled in through `libsqlite3-sys`). | Public domain |",
         "| IANA TLD list | `src/navigation/tld_data.rs`, used to tell host names from search queries. | Published by IANA for unrestricted use |",
         "",
@@ -70,15 +67,8 @@ def main() -> None:
         f"{len(rows)} crates. License expressions as declared by each crate:",
         "",
     ]
-    # Crates built from a modified copy in vendor/ rather than as published.
-    modified = [
-        "- `webview2-com` 0.39.1 is built from a copy in `vendor/webview2-com` with one change "
-        "(how it waits for WebView2); `vendor/webview2-com/VELOCITY.md` describes it, and the "
-        "copy keeps the crate's MIT license in `vendor/webview2-com/LICENSE`.",
-    ]
     for license, count in sorted(licenses.items(), key=lambda item: (-item[1], item[0])):
         out.append(f"- `{license}`: {count}")
-    out += ["", "Modified:", ""] + modified
     out += ["", "| Crate | Version | License | Source |", "| --- | --- | --- | --- |"]
     for name, version, license, repository in rows:
         out.append(f"| {name} | {version} | {license} | {repository} |")
