@@ -452,12 +452,16 @@ function moveTabPointer(event) {
     } else if (drag.ghost) {
       drag.ghost.remove();
       drag.ghost = null;
+      send("tabs.drag_card", { id: null });
     }
     // Back on the strip: the tabs are placed again from where it is.
     if (!away) drag.to = -1;
   }
   dragTabTo(event.clientX);
   scrollWhileDragging();
+  // Off the strip, a card of the tab follows the pointer over the whole
+  // screen, also past this window.
+  if (drag.detached) send("tabs.drag_card", { id: drag.id, x: event.screenX, y: event.screenY });
 }
 
 // A tab held at an end of a strip that scrolls makes it scroll on, a little
@@ -552,6 +556,7 @@ function endTabPointer(event) {
     other.style.transform = "";
   }
   drag = null;
+  if (detached) send("tabs.drag_card", { id: null });
   if (ghost) {
     // The copy melts away where it was let go while the tab's window opens.
     ghost.classList.add("torn-off");

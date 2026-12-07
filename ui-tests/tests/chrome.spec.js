@@ -720,6 +720,10 @@ test("a tab dragged off the strip goes to where it is let go; brought back, it i
   expect(await page.evaluate(() => window.__mock.count("tabs.move"))).toBe(0);
   await expect(page.locator(".tab.detaching")).toHaveCount(0);
   await expect(ghost).toHaveCount(0);
+  // Off the strip the host showed a card of it over the whole screen, and
+  // takes it away when the tab is let go.
+  expect(await page.evaluate(() => window.__mock.count("tabs.drag_card"))).toBeGreaterThan(1);
+  expect(await page.evaluate(() => window.__mock.last("tabs.drag_card"))).toEqual({ id: null });
   // It melts away while its window opens; left in this window after all
   // (the host here moves nothing), it comes back.
   await expect(second).toHaveClass(/torn-off/);

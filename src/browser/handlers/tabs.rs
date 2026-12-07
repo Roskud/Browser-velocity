@@ -172,6 +172,28 @@ pub fn handle(
             });
             done()
         }
+        // A tab being dragged off the strip, at a point of the screen
+        // (logical pixels): its card follows the pointer over the whole
+        // screen. Without a point, the drag is over.
+        "tabs.drag_card" => {
+            #[derive(Deserialize)]
+            struct Card {
+                id: Option<TabId>,
+                #[serde(default)]
+                x: f64,
+                #[serde(default)]
+                y: f64,
+            }
+            let card: Card = parse!(raw);
+            let dark = core.appearance().dark;
+            match card.id {
+                Some(id) if card.x.is_finite() && card.y.is_finite() => {
+                    win.show_drag_card(Some((id, card.x, card.y)), dark)
+                }
+                _ => win.show_drag_card(None, dark),
+            }
+            done()
+        }
         "tabs.bounds" => {
             // Where the toolbar shows each tab: a tab dropped onto this
             // window goes between the two it is dropped between.
