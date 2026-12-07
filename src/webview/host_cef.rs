@@ -1762,16 +1762,45 @@ impl ContentView {
         true
     }
 
-    /// CEF cannot suspend a page and give it back as it was: the browser
-    /// unloads a background tab instead (see `tabs::lifecycle`).
-    pub fn suspend(&self, _answered: impl FnOnce(bool) + 'static) -> bool {
-        false
+    /// Freezes a background tab's page, as Chrome freezes its background
+    /// tabs: its timers, tasks and scripts stop, the page stays as it was
+    /// (Chromium's page lifecycle, through DevTools). `answered` hears
+    /// whether the engine froze it.
+    pub fn suspend(&self, answered: impl FnOnce(bool) + 'static) -> bool {
+        self.view.devtools_call(
+            "Page.setWebLifecycleState",
+            r#"{"state":"frozen"}"#,
+            move |result| {
+                if let Err(err) = &result {
+                    tracing::debug!(%err, "the engine did not freeze a page");
+                }
+                answered(result.is_ok())
+            },
+        );
+        true
     }
 
-    pub fn resume(&self) {}
+    /// A frozen page runs again.
+    pub fn resume(&self) {
+        self.view.devtools_call(
+            "Page.setWebLifecycleState",
+            r#"{"state":"active"}"#,
+            |result| {
+                if let Err(err) = result {
+                    tracing::debug!(%err, "a frozen page could not be woken");
+                }
+            },
+        );
+    }
 
-    /// A hidden page already runs at the background's pace on CEF.
-    pub fn set_low_memory(&self, _low: bool) {}
+    /// A frozen page gives back what its scripts can do without (a full
+    /// garbage collection in its renderer); waking needs nothing undone.
+    pub fn set_low_memory(&self, low: bool) {
+        if low {
+            self.view
+                .devtools_call("Memory.forciblyPurgeJavaScriptMemory", "{}", |_| {});
+        }
+    }
 
     /// The content filter of CEF's tabs reads the whole list on every
     /// request (on CEF's network thread): nothing to register.

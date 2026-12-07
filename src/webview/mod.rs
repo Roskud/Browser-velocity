@@ -7,10 +7,10 @@
 //! Windows (`host_cef.rs`) or WebKitGTK on Linux (`host_linux.rs`) and only
 //! exists with `cfg(shell)`.
 
-/// Whether the engine can suspend a page and give it back as it was: neither
-/// CEF nor WebKitGTK exposes WebView2's `TrySuspend`, so background tabs rely on
-/// sleep timers and unloading (see `tabs::lifecycle`).
-pub const CAN_SUSPEND: bool = false;
+/// Whether the engine can suspend a page and give it back as it was: CEF
+/// freezes it (Chromium's page lifecycle); WebKitGTK cannot, so background
+/// tabs of the development shell are unloaded instead (see `tabs::lifecycle`).
+pub const CAN_SUSPEND: bool = cfg!(windows);
 
 pub mod args;
 #[cfg(all(windows, feature = "cef-engine"))]
