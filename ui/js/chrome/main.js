@@ -292,7 +292,13 @@ function renderTabs() {
 function closeOut(node) {
   const motion = document.documentElement.dataset;
   const width = node.getBoundingClientRect().width;
-  if (motion.animations !== "on" || motion.tabMotion !== "on" || width === 0 || node.classList.contains("dragging")) {
+  if (
+    motion.animations !== "on" ||
+    motion.tabMotion !== "on" ||
+    width === 0 ||
+    node.classList.contains("dragging") ||
+    node.classList.contains("torn-off")
+  ) {
     node.remove();
     return;
   }
@@ -377,7 +383,9 @@ function beginTabPointer(event, node, id) {
     id,
     node,
     startX: event.clientX,
+    startY: event.clientY,
     lastX: event.clientX,
+    lastY: event.clientY,
     // Where the strip was scrolled: the rectangles below are as it was then.
     scroll: els.tabs.scrollLeft,
     frame: 0,
@@ -402,6 +410,7 @@ const DETACH_DISTANCE = 32;
 function moveTabPointer(event) {
   if (!drag) return;
   drag.lastX = event.clientX;
+  drag.lastY = event.clientY;
   const strip = els.tabs.getBoundingClientRect();
   const away =
     event.clientY > strip.bottom + DETACH_DISTANCE ||
@@ -411,8 +420,30 @@ function moveTabPointer(event) {
   if (away !== drag.detached && (drag.moved || away)) {
     drag.detached = away;
     drag.moved = true;
+    if (away) drag.node.classList.add("dragging");
     drag.node.classList.toggle("detaching", away);
     document.documentElement.classList.toggle("tab-detaching", away);
+    // The strip clips what leaves it: off it, a copy of the tab follows
+    // the pointer over the whole toolbar.
+    if (away) {
+      // Where the tab stood when it was taken, so the pointer holds the
+      // copy by the same spot.
+      const box = drag.rects[drag.from];
+      const scrolled = els.tabs.scrollLeft - drag.scroll;
+      drag.ghost = drag.node.cloneNode(true);
+      drag.ghost.className = "tab tab-ghost";
+      drag.ghost.removeAttribute("role");
+      drag.ghost.removeAttribute("tabindex");
+      drag.ghost.setAttribute("aria-hidden", "true");
+      drag.ghost.style.cssText = `left:${box.left - scrolled}px;top:${box.top}px;width:${box.width}px;height:${box.height}px`;
+      drag.ghostFrom = { x: drag.startX - scrolled, y: drag.startY };
+      document.body.append(drag.ghost);
+    } else if (drag.ghost) {
+      drag.ghost.remove();
+      drag.ghost = null;
+    }
+    // Back on the strip: the tabs are placed again from where it is.
+    if (!away) drag.to = -1;
   }
   dragTabTo(event.clientX);
   scrollWhileDragging();
@@ -451,6 +482,22 @@ function dragTabTo(clientX) {
   const own = drag.rects[drag.from];
   const first = drag.rects[0];
   const last = drag.rects[drag.rects.length - 1];
+  if (drag.detached) {
+    // Off the strip the tab follows the pointer, lifted, and the tabs after
+    // it close up as if it were gone.
+    if (drag.ghost) {
+      const gx = drag.lastX - drag.ghostFrom.x;
+      const gy = drag.lastY - drag.ghostFrom.y;
+      drag.ghost.style.transform = `translate(${gx}px, ${gy}px) rotate(${Math.max(-3, Math.min(3, gx / 60))}deg)`;
+    }
+    drag.to = drag.from;
+    drag.siblings.forEach((other, index) => {
+      if (other === drag.node) return;
+      other.classList.add("shifting");
+      other.style.transform = index > drag.from ? `translateX(${-own.width}px)` : "";
+    });
+    return;
+  }
   const clamped = Math.max(first.left - own.left, Math.min(last.right - own.right, dx));
   drag.node.style.transform = `translateX(${clamped}px)`;
   const center = own.left + own.width / 2 + clamped;
@@ -476,7 +523,7 @@ function dragTabTo(clientX) {
 
 function endTabPointer(event) {
   if (!drag) return;
-  const { node, id, moved, from, to, siblings, pointerId, frame, detached } = drag;
+  const { node, id, moved, from, to, siblings, pointerId, frame, detached, ghost } = drag;
   node.classList.remove("detaching");
   document.documentElement.classList.remove("tab-detaching");
   if (frame) cancelAnimationFrame(frame);
@@ -484,12 +531,26 @@ function endTabPointer(event) {
   node.removeEventListener("pointerup", endTabPointer);
   node.removeEventListener("pointercancel", endTabPointer);
   if (node.hasPointerCapture(pointerId)) node.releasePointerCapture(pointerId);
+  const away = detached && event && event.type === "pointerup";
   for (const other of siblings) {
+    if (away && other === node) continue;
     other.classList.remove("shifting", "dragging");
     other.style.transform = "";
   }
   drag = null;
-  if (detached && event && event.type === "pointerup") {
+  if (ghost) {
+    // The copy melts away where it was let go while the tab's window opens.
+    ghost.classList.add("torn-off");
+    setTimeout(() => ghost.remove(), 400);
+  }
+  if (away) {
+    // Should the tab stay in this window after all, it comes back.
+    node.classList.add("torn-off");
+    setTimeout(() => {
+      if (!node.isConnected || node.classList.contains("leaving")) return;
+      node.classList.remove("torn-off", "dragging");
+      node.style.transform = "";
+    }, 1500);
     // Dropped off the strip: the host puts it where it was dropped - onto
     // another window's tabs, or into a new window there.
     send("tabs.detach", { id, x: event.screenX, y: event.screenY });

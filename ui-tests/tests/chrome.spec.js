@@ -699,6 +699,17 @@ test("a tab dragged off the strip goes to where it is let go; brought back, it i
   // Well below the strip: it comes off it, and shows so.
   await page.mouse.move(from.x + from.width / 2 + 40, strip.y + strip.height + 160, { steps: 10 });
   await expect(second).toHaveClass(/detaching/);
+  // A copy of it follows the pointer over the toolbar, and the tabs after
+  // it close up.
+  const ghost = page.locator(".tab-ghost");
+  await expect(ghost).toHaveCount(1);
+  await expect(ghost).toHaveAttribute("aria-hidden", "true");
+  await expect(page.locator('[role="tab"]')).toHaveCount(4);
+  // Held by the spot it was taken by (its middle, give or take its tilt).
+  const held = await ghost.boundingBox();
+  const pointer = { x: from.x + from.width / 2 + 40, y: strip.y + strip.height + 160 };
+  expect(Math.abs(held.x + held.width / 2 - pointer.x)).toBeLessThan(3);
+  expect(Math.abs(held.y + held.height / 2 - pointer.y)).toBeLessThan(3);
   const screen = await page.evaluate(() => ({ x: window.screenX, y: window.screenY }));
   await page.mouse.up();
   const detach = await page.evaluate(() => window.__mock.last("tabs.detach"));
@@ -708,6 +719,12 @@ test("a tab dragged off the strip goes to where it is let go; brought back, it i
   expect(Math.round(detach.y - screen.y)).toBe(Math.round(strip.y + strip.height + 160));
   expect(await page.evaluate(() => window.__mock.count("tabs.move"))).toBe(0);
   await expect(page.locator(".tab.detaching")).toHaveCount(0);
+  await expect(ghost).toHaveCount(0);
+  // It melts away while its window opens; left in this window after all
+  // (the host here moves nothing), it comes back.
+  await expect(second).toHaveClass(/torn-off/);
+  await expect(second).not.toHaveClass(/torn-off/, { timeout: 3000 });
+  await expect(second).not.toHaveAttribute("style", /translate/);
   // Off the strip and back onto it before letting go: no new window.
   const fourth = await page.locator(".tab").nth(3).boundingBox();
   await page.mouse.move(from.x + from.width / 2, from.y + from.height / 2);
