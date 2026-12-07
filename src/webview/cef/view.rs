@@ -115,7 +115,8 @@ pub enum ViewEvent {
         mode: FileDialogKind,
         title: String,
         default_path: String,
-        accept: Vec<String>,
+        /// The types the page accepts: (label, "*.png;*.jpg").
+        accept: Vec<(String, String)>,
     },
     /// A certificate error: the load was refused (never continued).
     CertificateError {
@@ -917,8 +918,8 @@ wrap_dialog_handler! {
             title: Option<&CefString>,
             default_file_path: Option<&CefString>,
             accept_filters: Option<&mut CefStringList>,
-            _accept_extensions: Option<&mut CefStringList>,
-            _accept_descriptions: Option<&mut CefStringList>,
+            accept_extensions: Option<&mut CefStringList>,
+            accept_descriptions: Option<&mut CefStringList>,
             callback: Option<&mut FileDialogCallback>,
         ) -> ::std::os::raw::c_int {
             let Some(callback) = callback else {
@@ -933,9 +934,42 @@ wrap_dialog_handler! {
             } else {
                 FileDialogKind::Open
             };
-            let accept = accept_filters
+            // Each accepted type as CEF expands it: its file extensions
+            // (".png;.jpg") and, when it has one, its description.
+            let filters: Vec<String> = accept_filters
                 .map(|list| list.clone().into_iter().collect())
                 .unwrap_or_default();
+            let extensions: Vec<String> = accept_extensions
+                .map(|list| list.clone().into_iter().collect())
+                .unwrap_or_default();
+            let descriptions: Vec<String> = accept_descriptions
+                .map(|list| list.clone().into_iter().collect())
+                .unwrap_or_default();
+            let accept = filters
+                .iter()
+                .enumerate()
+                .filter_map(|(index, filter)| {
+                    let patterns: Vec<String> = extensions
+                        .get(index)
+                        .map(String::as_str)
+                        .unwrap_or(filter)
+                        .split(';')
+                        .filter_map(|extension| {
+                            let extension = extension.trim().trim_start_matches('*');
+                            extension.starts_with('.').then(|| format!("*{extension}"))
+                        })
+                        .collect();
+                    (!patterns.is_empty()).then(|| {
+                        let spec = patterns.join(";");
+                        let label = descriptions
+                            .get(index)
+                            .filter(|label| !label.is_empty())
+                            .cloned()
+                            .unwrap_or_else(|| spec.clone());
+                        (label, spec)
+                    })
+                })
+                .collect();
             let id = self.shared.wait(Waiting::Files(callback.clone()));
             self.shared.send(ViewEvent::FileDialog {
                 id,

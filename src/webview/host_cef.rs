@@ -1061,10 +1061,14 @@ fn tab_event(
             default_text,
         }),
         Cef::FileDialog {
-            id, mode, title, ..
+            id,
+            mode,
+            title,
+            accept,
+            ..
         } => {
             if let Some(page) = state.page.borrow().clone() {
-                ask_for_files(scale_hwnd, page, id, mode, &title);
+                ask_for_files(scale_hwnd, page, id, mode, &title, accept);
             }
         }
         Cef::Status(text) => sink.send(ViewEvent::StatusText { text }),
@@ -1793,6 +1797,7 @@ fn ask_for_files(
     id: u64,
     mode: cef_view::FileDialogKind,
     title: &str,
+    accept: Vec<(String, String)>,
 ) {
     let key = keep_asking(page);
     let title = title.to_string();
@@ -1806,7 +1811,7 @@ fn ask_for_files(
             let prepared =
                 unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) }
                     .is_ok();
-            let chosen = pick_files(owner, mode, &title).unwrap_or_else(|err| {
+            let chosen = pick_files(owner, mode, &title, &accept).unwrap_or_else(|err| {
                 tracing::warn!(%err, "the file dialog failed");
                 None
             });
@@ -1832,6 +1837,7 @@ fn pick_files(
     owner: isize,
     mode: cef_view::FileDialogKind,
     title: &str,
+    accept: &[(String, String)],
 ) -> windows::core::Result<Option<Vec<std::path::PathBuf>>> {
     use cef_view::FileDialogKind;
     use std::os::windows::ffi::OsStringExt;
@@ -1883,6 +1889,25 @@ fn pick_files(
         dialog.SetOptions(options)?;
         if !title.is_empty() {
             IFileDialog::SetTitle(&dialog, &HSTRING::from(title))?;
+        }
+        // The types the page accepts first, then every file (the page only
+        // says what it prefers: a user may pick another file on purpose).
+        if !accept.is_empty() && mode != FileDialogKind::OpenFolder {
+            let mut texts: Vec<(HSTRING, HSTRING)> = accept
+                .iter()
+                .map(|(label, spec)| (HSTRING::from(label.as_str()), HSTRING::from(spec.as_str())))
+                .collect();
+            texts.push((HSTRING::from("*.*"), HSTRING::from("*.*")));
+            let specs: Vec<windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC> = texts
+                .iter()
+                .map(
+                    |(label, spec)| windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC {
+                        pszName: windows::core::PCWSTR(label.as_ptr()),
+                        pszSpec: windows::core::PCWSTR(spec.as_ptr()),
+                    },
+                )
+                .collect();
+            IFileDialog::SetFileTypes(&dialog, &specs)?;
         }
         match dialog.Show(owner) {
             Ok(()) => {}
