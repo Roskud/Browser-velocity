@@ -112,7 +112,7 @@ jobs:
       - name: Build
         run: |
           set -o pipefail
-          cargo build --profile fastrel --features cef-engine --bin velocity 2>&1 | grep -v "^\s*Compiling " | tail -n 80
+          cargo build --profile fastrel --no-default-features --features cef-engine --bin velocity 2>&1 | grep -v "^\s*Compiling " | tail -n 80
       - name: CEF's files next to the program
         run: |
           dll=$(find target -name libcef.dll -not -path "target/fastrel/libcef.dll" | head -n 1)

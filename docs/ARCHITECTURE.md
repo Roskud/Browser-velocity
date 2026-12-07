@@ -40,8 +40,12 @@ Velocity Browser — оболочка браузера на Rust для Windows 
   история, прокси, фильтр, политика безопасности). Компилируется и тестируется
   на любой ОС;
 * **оболочка** (`cfg(shell)`) — цикл событий, окна, WebView2. Существует на
-  Windows; на Linux её можно собрать с флагом `linux-dev-shell` (WebKitGTK) —
-  только для разработки, это не поддерживаемая конфигурация для пользователей.
+  Windows; на Linux её можно собрать с флагом `linux-dev-shell` (WebKitGTK,
+  `--no-default-features --features linux-dev-shell`) — только для
+  разработки, это не поддерживаемая конфигурация для пользователей.
+  Движок Windows выбирается функциями Cargo: `webview2` (по умолчанию) или
+  `cef-engine` (`--no-default-features --features cef-engine`, без wry и
+  webview2-com).
 
 ## 2. Карта модулей
 

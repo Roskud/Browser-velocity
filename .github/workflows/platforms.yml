@@ -64,7 +64,7 @@ jobs:
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
           rustup show
-          cargo build --release --features linux-dev-shell
+          cargo build --release --no-default-features --features linux-dev-shell
         env:
           VELOCITY_REPORT_URL: ${{ vars.VELOCITY_REPORT_URL }}
 
@@ -72,12 +72,12 @@ jobs:
         if: matrix.arch == 'x86_64'
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
-          cargo clippy --release --features linux-dev-shell --all-targets -- -D warnings
+          cargo clippy --release --no-default-features --features linux-dev-shell --all-targets -- -D warnings
 
       - name: Unit and integration tests
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
-          cargo test --release --features linux-dev-shell --lib
+          cargo test --release --no-default-features --features linux-dev-shell --lib
 
       # On a virtual display with a window manager, and with the browser's
       # resolver pointed at a recording DNS server (only for the browser:

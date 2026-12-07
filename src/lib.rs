@@ -7,6 +7,14 @@
 //!
 //! See `docs/ARCHITECTURE.md` for the module map and data flow.
 
+// WebView2's wry is named apart from the development shell's (another
+// target's dependency), to be left out of a build on CEF.
+#[cfg(all(windows, feature = "webview2"))]
+extern crate wry_webview2 as wry;
+
+#[cfg(all(windows, shell, not(feature = "webview2"), not(feature = "cef-engine")))]
+compile_error!("a browser for Windows needs an engine: the feature webview2 or cef-engine");
+
 pub mod app;
 pub mod bookmarks;
 pub mod browser;
