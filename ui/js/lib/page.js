@@ -12,10 +12,26 @@ import { applyUi } from "./appearance.js";
  */
 export async function initPage(titleKey) {
   if (titleKey) document.title = t(titleKey);
+  document.addEventListener("keydown", focusSearchOnSlash);
   on("ui.config", applyUi);
   const info = await call("page.init");
   applyUi(info.ui);
   return info;
+}
+
+/**
+ * "/" puts the cursor in the page's search field, as on many sites; typed
+ * into a field, it is the field's.
+ */
+function focusSearchOnSlash(event) {
+  if (event.key !== "/" || event.ctrlKey || event.altKey || event.metaKey || event.defaultPrevented) return;
+  const target = event.target;
+  if (target && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName))) return;
+  const field = [...document.querySelectorAll('input[type="search"]')].find((input) => input.offsetParent !== null);
+  if (!field) return;
+  event.preventDefault();
+  field.focus();
+  field.select();
 }
 
 /** Opens a URL through the host. Ctrl/middle click opens a background tab. */

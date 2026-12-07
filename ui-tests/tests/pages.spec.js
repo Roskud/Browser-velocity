@@ -1144,3 +1144,16 @@ test("bookmarks: a row is dragged to another place or into a folder, and moved w
   await expect(page.locator('.list-item[data-id="20"]')).not.toHaveAttribute("draggable", "true");
   expect(errors).toEqual([]);
 });
+
+test("a slash puts the cursor in the page's search field, and is typed as is in a field", async ({ page }) => {
+  const errors = await open(page, "history");
+  const search = page.locator('input[type="search"]');
+  await expect(search).toBeVisible();
+  await page.locator("body").click({ position: { x: 5, y: 5 } });
+  await page.keyboard.press("/");
+  await expect(search).toBeFocused();
+  await expect(search).toHaveValue("");
+  await page.keyboard.type("a/b");
+  await expect(search).toHaveValue("a/b");
+  expect(errors).toEqual([]);
+});
