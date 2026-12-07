@@ -108,7 +108,7 @@ jobs:
           cmake --version | head -n 1
           ninja --version
       - name: No check of a run before is left running
-        run: taskkill //F //T //IM velocity.exe 2>/dev/null || true
+        run: powershell.exe -NoProfile -File "$GITHUB_WORKSPACE/scripts/cef-check-processes.ps1" -Action Stop -ExecutablePath "$GITHUB_WORKSPACE/target/fastrel/velocity.exe" -TimeoutSeconds 10
       - name: Build
         run: |
           set -o pipefail
@@ -132,18 +132,15 @@ jobs:
           code=$?
           # With an administrator's rights the browser starts itself again
           # without them and exits; the copy writes the report. Done when
-          # no velocity.exe is left, and judged by the report alone.
+          # no copy of this check is left, and judged by the report alone.
           sleep 2
-          for i in $(seq 1 180); do
-            tasklist //FI "IMAGENAME eq velocity.exe" | grep -qi "velocity.exe" || break
-            sleep 1
-          done
+          powershell.exe -NoProfile -File "$GITHUB_WORKSPACE/scripts/cef-check-processes.ps1" -Action Wait -ExecutablePath "$GITHUB_WORKSPACE/target/fastrel/velocity.exe" -TimeoutSeconds 180
           if grep -q '"ok": true' "$report" 2>/dev/null; then code=0; else code=1; fi
           echo "== exit code $code =="
           cat "$report" || echo "no report"
           echo "== CEF's log =="
           tail -n 120 "$TEMP"/velocity-cef-check-*/profile/engine.log 2>/dev/null || echo "no log"
-          taskkill //F //T //IM velocity.exe 2>/dev/null || true
+          powershell.exe -NoProfile -File "$GITHUB_WORKSPACE/scripts/cef-check-processes.ps1" -Action Stop -ExecutablePath "$GITHUB_WORKSPACE/target/fastrel/velocity.exe" -TimeoutSeconds 10
           exit $code
       - name: The browser's self-test with CEF (informative while the views move)
         # Stage 1 moves the views to CEF one by one: the self-test tells what
@@ -152,16 +149,13 @@ jobs:
         working-directory: target/fastrel
         run: |
           set +e
-          taskkill //F //T //IM velocity.exe 2>/dev/null || true
+          powershell.exe -NoProfile -File "$GITHUB_WORKSPACE/scripts/cef-check-processes.ps1" -Action Stop -ExecutablePath "$GITHUB_WORKSPACE/target/fastrel/velocity.exe" -TimeoutSeconds 10
           data="$RUNNER_TEMP/velocity-cef-selftest"
           report="$RUNNER_TEMP/cef-selftest-report.json"
           rm -rf "$data" "$report"
           timeout 600 ./velocity.exe --user-data-dir "$(cygpath -w "$data")" --self-test "$(cygpath -w "$report")" --log-level debug
           sleep 3
-          for i in $(seq 1 600); do
-            tasklist //FI "IMAGENAME eq velocity.exe" | grep -qi "velocity.exe" || break
-            sleep 1
-          done
+          powershell.exe -NoProfile -File "$GITHUB_WORKSPACE/scripts/cef-check-processes.ps1" -Action Wait -ExecutablePath "$GITHUB_WORKSPACE/target/fastrel/velocity.exe" -TimeoutSeconds 600
           # Judged by the report: the process started may be a copy's parent.
           if python -c "import json,sys; sys.exit(0 if json.load(open(sys.argv[1],encoding='utf-8')).get('ok') else 1)" "$report" 2>/dev/null; then code=0; else code=1; fi
           echo "== self-test: $code =="
@@ -193,7 +187,7 @@ jobs:
           grep -h -E " (ERROR|WARN) " "$data/logs/velocity.log" 2>/dev/null | tail -n 60
           echo "== CEF's log (tail) =="
           find "$data" -name engine.log -exec tail -n 80 {} \; 2>/dev/null || echo "no log"
-          taskkill //F //T //IM velocity.exe 2>/dev/null || true
+          powershell.exe -NoProfile -File "$GITHUB_WORKSPACE/scripts/cef-check-processes.ps1" -Action Stop -ExecutablePath "$GITHUB_WORKSPACE/target/fastrel/velocity.exe" -TimeoutSeconds 10
           test "$code" = 0
       - name: Keep the report
         if: always()
