@@ -83,7 +83,19 @@ html[data-surfaces="on"] .popup {
 }
 .menu-item:hover .icon,
 .menu-item.selected .icon {
-  color: var(--text-1);
+  color: var(--accent);
+}
+/* The row under the pointer lights up at once and fades out a little
+   slower, so a pass of the pointer down the menu leaves a soft trail. */
+html[data-animations="on"] .menu-item {
+  transition: background 120ms var(--ease);
+}
+html[data-animations="on"] .menu-item .icon {
+  transition: color 120ms var(--ease);
+}
+html[data-animations="on"] .menu-item:hover,
+html[data-animations="on"] .menu-item:hover .icon {
+  transition-duration: 0ms;
 }
 .menu-item:disabled {
   color: var(--text-3);
