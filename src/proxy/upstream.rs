@@ -1020,6 +1020,14 @@ mod tests {
     use super::*;
     use crate::proxy::testkit::{self, MockProxy, ProxyBehavior};
 
+    fn refused_socket() -> tokio::net::TcpSocket {
+        // Reserve the endpoint without listening. Closing an ephemeral
+        // listener lets a parallel test claim its supposedly dead port.
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        socket
+    }
+
     fn options() -> ConnectOptions {
         ConnectOptions {
             connect_timeout: Duration::from_secs(5),
@@ -1111,13 +1119,13 @@ mod tests {
 
     #[tokio::test]
     async fn connect_first_moves_on_from_a_dead_address_to_a_live_one() {
-        let dead = testkit::closed_port().await;
+        let dead = refused_socket();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let live = listener.local_addr().unwrap().port();
         let accepted = tokio::spawn(async move { listener.accept().await });
 
         let stream = connect_first(vec![
-            SocketAddr::from(([127, 0, 0, 1], dead)),
+            dead.local_addr().unwrap(),
             SocketAddr::from(([127, 0, 0, 1], live)),
         ])
         .await
@@ -1128,14 +1136,10 @@ mod tests {
 
     #[tokio::test]
     async fn connect_first_tries_every_address_before_giving_up() {
-        let dead = [
-            testkit::closed_port().await,
-            testkit::closed_port().await,
-            testkit::closed_port().await,
-        ];
+        let dead = [refused_socket(), refused_socket(), refused_socket()];
         let err = connect_first(
             dead.iter()
-                .map(|&p| SocketAddr::from(([127, 0, 0, 1], p)))
+                .map(|socket| socket.local_addr().unwrap())
                 .collect(),
         )
         .await
@@ -1148,14 +1152,14 @@ mod tests {
         // The live address is the last one tried: a regression that
         // returns as soon as the first attempt is merely spawned, rather
         // than racing every attempt in flight, would miss it.
-        let dead = [testkit::closed_port().await, testkit::closed_port().await];
+        let dead = [refused_socket(), refused_socket()];
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let live = listener.local_addr().unwrap().port();
         let accepted = tokio::spawn(async move { listener.accept().await });
 
         let mut addrs: Vec<SocketAddr> = dead
             .iter()
-            .map(|&p| SocketAddr::from(([127, 0, 0, 1], p)))
+            .map(|socket| socket.local_addr().unwrap())
             .collect();
         addrs.push(SocketAddr::from(([127, 0, 0, 1], live)));
         let stream = tokio::time::timeout(Duration::from_secs(5), connect_first(addrs))
