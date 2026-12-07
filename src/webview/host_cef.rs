@@ -110,6 +110,28 @@ pub fn stray_pages() -> Vec<(String, String)> {
         .collect()
 }
 
+/// What the engine saves without asking Velocity (an extension's downloads,
+/// which no page of Velocity's has) goes to Velocity's download folder too.
+fn downloads_go_to(context: &Rc<Context>, dir: &std::path::Path) {
+    if dir.as_os_str().is_empty() {
+        return;
+    }
+    let target = context.clone();
+    let dir = dir.to_string_lossy().into_owned();
+    context.when_ready(move |ready| {
+        if ready.is_err() {
+            return;
+        }
+        let value = serde_json::json!(dir);
+        if target.preference("download.default_directory").as_ref() == Some(&value) {
+            return;
+        }
+        if let Err(err) = target.set_preference("download.default_directory", &value) {
+            tracing::debug!(%err, "the engine's download folder could not be set");
+        }
+    });
+}
+
 /// The CEF request context of a network context: its folder is the
 /// context's own inside CEF's root folder. A private one is kept in memory
 /// only, apart from the ordinary one: nothing of it is written, and it
@@ -936,11 +958,13 @@ fn create_page_view(
         }
     };
     let url = spec.url.clone().unwrap_or_else(|| "about:blank".into());
+    let request_context = context_of(context, spec.private)?;
+    downloads_go_to(&request_context, &spec.settings.download_dir);
     let view = cef_view::ContentView::create_with(
         hwnd_of(parent.window),
         pixels(parent.window, spec.bounds),
         &url,
-        &*context_of(context, spec.private)?,
+        &request_context,
         owner,
         Options {
             // Chrome's runtime for an extension's window, and for the tabs
