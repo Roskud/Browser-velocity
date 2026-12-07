@@ -176,6 +176,13 @@ pub enum ViewEvent {
     StatusText {
         text: String,
     },
+    /// A site wants a user name and password (HTTP authentication);
+    /// answered with `answer_login`.
+    LoginRequired {
+        request: u64,
+        origin: String,
+        realm: String,
+    },
     /// The page asks the user something (`alert`, `confirm`, `prompt`, or
     /// "leave this page?": `kind`); answered with `answer_dialog`. The
     /// browser asks in a bar of the tab, never in a window of the engine's.

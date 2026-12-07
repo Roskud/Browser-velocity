@@ -897,6 +897,8 @@ const BAR_ICONS = {
   "dialog.confirm": "info",
   "dialog.prompt": "edit",
   "dialog.beforeunload": "alert",
+  "login.ask": "key",
+  "login.ask_realm": "key",
 };
 
 function actionLabel(bar, action) {
@@ -931,21 +933,23 @@ function renderInfobars() {
             })
           )
         : null;
-      // A page's prompt: the text the user answers with.
-      const textInput = bar.input
-        ? h("input.input.infobar-input", {
-            type: "text",
-            value: bar.input.value || "",
-            attrs: { "aria-label": t("dialog.answer") },
-            onkeydown: (event) => {
-              if (event.key === "Enter") sendAction("ok");
-            },
-          })
-        : null;
+      // A page's prompt, a site's login: what the user answers with.
+      const fields = (bar.inputs || []).map((input) => ({
+        id: input.id,
+        node: h("input.input.infobar-input", {
+          type: input.secret ? "password" : "text",
+          value: input.value || "",
+          placeholder: input.label_key ? t(input.label_key) : "",
+          attrs: { "aria-label": input.label_key ? t(input.label_key) : "" },
+          onkeydown: (event) => {
+            if (event.key === "Enter") sendAction((bar.actions || []).find((action) => action.primary)?.id || "ok");
+          },
+        }),
+      }));
       const sendAction = (actionId) => {
         const payload = { id: bar.id, action: actionId };
         if (checkInput) payload.checked = !!checkInput.checked;
-        if (textInput) payload.text = textInput.value;
+        if (fields.length) payload.values = Object.fromEntries(fields.map((field) => [field.id, field.node.value]));
         send("infobar.action", payload);
       };
       return h(
@@ -953,7 +957,7 @@ function renderInfobars() {
         { class: bar.kind || "info" },
         icon(BAR_ICONS[bar.text_key] || (bar.kind === "danger" || bar.kind === "warn" ? "alert" : "info")),
         h("span.text", { text: bar.text_key ? t(bar.text_key, barParams(bar.params)) : bar.text || "" }),
-        textInput,
+        fields.map((field) => field.node),
         checkNode,
         h(
           "div.actions",

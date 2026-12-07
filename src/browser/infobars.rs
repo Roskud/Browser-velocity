@@ -33,10 +33,25 @@ pub struct InfobarCheckbox {
     pub checked: bool,
 }
 
-/// A text the user types into a bar (a page's `prompt`).
+/// A text the user types into a bar (a page's `prompt`, a site's login).
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 pub struct InfobarInput {
+    /// What the field is called in the answer.
+    pub id: String,
     pub value: String,
+    /// Its label in the dictionary.
+    pub label_key: String,
+    /// A password: typed out of sight.
+    pub secret: bool,
+}
+
+fn field(id: &str, value: &str, label_key: &str, secret: bool) -> InfobarInput {
+    InfobarInput {
+        id: id.to_string(),
+        value: value.to_string(),
+        label_key: label_key.to_string(),
+        secret,
+    }
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -49,8 +64,8 @@ pub struct Infobar {
     pub actions: Vec<InfobarAction>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checkbox: Option<InfobarCheckbox>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub input: Option<InfobarInput>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub inputs: Vec<InfobarInput>,
     /// What the bar is about, so the same notice is not shown twice.
     #[serde(skip)]
     pub tag: String,
@@ -161,7 +176,37 @@ pub fn dialog_answer(bar: &Infobar, action: &str, text: Option<&str>) -> Option<
         tab: tab.parse().ok()?,
         request: request.parse().ok()?,
         ok,
-        text: (ok && bar.input.is_some()).then(|| text.unwrap_or_default().to_string()),
+        text: (ok && !bar.inputs.is_empty()).then(|| text.unwrap_or_default().to_string()),
+    })
+}
+
+/// The tag of the bar that asks for a site's login `request` in `tab`.
+fn login_tag(tab: TabId, request: u64) -> String {
+    format!("login:{tab}:{request}")
+}
+
+/// The user's answer to a site's request for a login.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoginAnswer {
+    pub tab: TabId,
+    pub request: u64,
+    /// `(user, password)` when the user signed in; `None` cancels.
+    pub login: Option<(String, String)>,
+}
+
+/// Reads what pressing `action` (with the fields' `values`) on `bar`
+/// answers, if `bar` asks for a site's login.
+pub fn login_answer(
+    bar: &Infobar,
+    action: &str,
+    values: &std::collections::HashMap<String, String>,
+) -> Option<LoginAnswer> {
+    let (tab, request) = bar.tag.strip_prefix("login:")?.split_once(':')?;
+    let value = |id: &str| values.get(id).cloned().unwrap_or_default();
+    Some(LoginAnswer {
+        tab: tab.parse().ok()?,
+        request: request.parse().ok()?,
+        login: (action == "sign_in").then(|| (value("user"), value("password"))),
     })
 }
 
@@ -225,7 +270,7 @@ impl Infobars {
             params,
             actions,
             checkbox: None,
-            input: None,
+            inputs: Vec::new(),
             tag: tag.to_string(),
             tab,
         });
@@ -365,10 +410,40 @@ impl Infobars {
         );
         if kind == "prompt" {
             if let Some(bar) = self.bars.iter_mut().find(|bar| bar.id == id) {
-                bar.input = Some(InfobarInput {
-                    value: default_text.chars().take(MAX_DIALOG_TEXT).collect(),
-                });
+                let value: String = default_text.chars().take(MAX_DIALOG_TEXT).collect();
+                bar.inputs = vec![field("text", &value, "dialog.answer", false)];
             }
+        }
+        added
+    }
+
+    /// Asks, in a bar of `tab`, for the user name and password the site at
+    /// `origin` wants (HTTP authentication; `realm` is the site's own name
+    /// for what is protected, shown as it says it). Returns whether the bar
+    /// is new.
+    pub fn ask_login(&mut self, tab: TabId, request: u64, origin: &str, realm: &str) -> bool {
+        let realm: String = realm.chars().take(200).collect();
+        let tag = login_tag(tab, request);
+        let (id, added) = self.add(
+            Some(tab),
+            "info",
+            &tag,
+            if realm.is_empty() {
+                "login.ask"
+            } else {
+                "login.ask_realm"
+            },
+            json!({ "site": display_site(origin), "realm": realm }),
+            vec![
+                action("sign_in", "login.sign_in", true),
+                action("cancel", "dialog.cancel", false),
+            ],
+        );
+        if let Some(bar) = self.bars.iter_mut().find(|bar| bar.id == id) {
+            bar.inputs = vec![
+                field("user", "", "login.user", false),
+                field("password", "", "login.password", true),
+            ];
         }
         added
     }
@@ -468,7 +543,7 @@ mod dialog_tests {
         assert!(bars.ask_dialog(3, 9, "https://example.com", "prompt", "Your name?", "Ann"));
         let bar = bars.shown(Some(3)).next().unwrap().clone();
         assert_eq!(bars.shown(Some(4)).count(), 0);
-        assert_eq!(bar.input.as_ref().unwrap().value, "Ann");
+        assert_eq!(bar.inputs[0].value, "Ann");
         assert_eq!(bar.params["site"], "example.com");
         assert_eq!(
             dialog_answer(&bar, "ok", Some("Bob")),
@@ -491,12 +566,32 @@ mod dialog_tests {
     }
 
     #[test]
+    fn a_site_login_is_asked_with_a_hidden_password_and_answered() {
+        let mut bars = Infobars::default();
+        assert!(bars.ask_login(2, 5, "https://intranet.example", "Staff"));
+        let bar = bars.shown(Some(2)).next().unwrap().clone();
+        assert!(bar
+            .inputs
+            .iter()
+            .any(|input| input.id == "password" && input.secret));
+        let values = std::collections::HashMap::from([
+            ("user".to_string(), "ann".to_string()),
+            ("password".to_string(), "pw".to_string()),
+        ]);
+        assert_eq!(
+            login_answer(&bar, "sign_in", &values).unwrap().login,
+            Some(("ann".into(), "pw".into()))
+        );
+        assert_eq!(login_answer(&bar, "dismiss", &values).unwrap().login, None);
+    }
+
+    #[test]
     fn a_long_message_is_cut_and_an_alert_has_one_button() {
         let mut bars = Infobars::default();
         bars.ask_dialog(1, 1, "https://a.test", "alert", &"x".repeat(5000), "");
         let bar = bars.shown(Some(1)).next().unwrap();
         assert_eq!(bar.actions.len(), 1);
-        assert!(bar.input.is_none());
+        assert!(bar.inputs.is_empty());
         assert_eq!(
             bar.params["message"].as_str().unwrap().chars().count(),
             1001

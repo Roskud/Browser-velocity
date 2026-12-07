@@ -1068,6 +1068,11 @@ fn tab_event(
             }
         }
         Cef::Status(text) => sink.send(ViewEvent::StatusText { text }),
+        Cef::Login { id, origin, realm } => sink.send(ViewEvent::LoginRequired {
+            request: id,
+            origin,
+            realm,
+        }),
         Cef::Focused => {
             // The browser's doing if it asked for the focus a moment ago.
             let by_browser = shared
@@ -1608,6 +1613,11 @@ impl ContentView {
 
     pub fn resolve_permission(&self, request: u64, allow: Option<bool>) {
         self.view.resolve_permission(request, allow);
+    }
+
+    /// Answers a site's request for a login: `None` cancels.
+    pub fn answer_login(&self, request: u64, login: Option<(&str, &str)>) {
+        self.view.answer_login(request, login);
     }
 
     /// Answers a page's dialog (`ViewEvent::Dialog`).

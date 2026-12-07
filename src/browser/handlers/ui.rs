@@ -70,9 +70,9 @@ struct InfobarArgs {
     action: String,
     #[serde(default)]
     checked: bool,
-    /// What was typed into the bar (a page's prompt).
+    /// What was typed into the bar's fields, by their ids.
     #[serde(default)]
-    text: Option<String>,
+    values: std::collections::HashMap<String, String>,
 }
 
 pub fn handle(
@@ -321,7 +321,7 @@ pub fn handle(
                 action.id,
                 &action.action,
                 action.checked,
-                action.text.as_deref(),
+                &action.values,
             );
             done()
         }
@@ -410,12 +410,21 @@ fn infobar_action(
     id: u64,
     action: &str,
     checked: bool,
-    text: Option<&str>,
+    values: &std::collections::HashMap<String, String>,
 ) {
     let Some(bar) = win.remove_infobar(id) else {
         return;
     };
     let tag = bar.tag.as_str();
+    if let Some(answer) = crate::browser::infobars::login_answer(&bar, action, values) {
+        let login = answer
+            .login
+            .as_ref()
+            .map(|(user, password)| (user.as_str(), password.as_str()));
+        win.answer_login(answer.tab, answer.request, login);
+        return;
+    }
+    let text = values.get("text").map(String::as_str);
     if let Some(answer) = crate::browser::infobars::dialog_answer(&bar, action, text) {
         // A prompt's answer is the page's to have; kept to a sane length.
         let text: Option<String> = answer.text.map(|text| text.chars().take(10_000).collect());

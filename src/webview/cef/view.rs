@@ -128,6 +128,13 @@ pub enum ViewEvent {
         code: i32,
         text: String,
     },
+    /// A site wants a user name and password (HTTP authentication):
+    /// answered with [`ContentView::answer_login`].
+    Login {
+        id: u64,
+        origin: String,
+        realm: String,
+    },
     /// The address under the pointer (a link), or empty.
     Status(String),
     /// The page went into or out of full screen.
@@ -208,6 +215,7 @@ enum Waiting {
     Media(MediaAccessCallback, u32),
     Dialog(JsdialogCallback),
     Files(FileDialogCallback),
+    Login(AuthCallback),
     Download(BeforeDownloadCallback),
 }
 
@@ -427,6 +435,7 @@ fn refuse(waiting: Waiting) {
         Waiting::Media(callback, _) => callback.cancel(),
         Waiting::Dialog(callback) => callback.cont(0, None),
         Waiting::Files(callback) => callback.cancel(),
+        Waiting::Login(callback) => callback.cancel(),
         // Not continued: CEF drops the download.
         Waiting::Download(_) => {}
     }
@@ -434,6 +443,12 @@ fn refuse(waiting: Waiting) {
 
 fn text(value: Option<&CefString>) -> String {
     value.map(|value| value.to_string()).unwrap_or_default()
+}
+
+thread_local! {
+    /// The pages of this process by CEF's browser id, for what CEF asks on
+    /// other threads and the main thread answers (a site's login).
+    static PAGES: RefCell<HashMap<i32, std::rc::Weak<Shared>>> = RefCell::default();
 }
 
 /// Whether CEF's frame is the page's own (not one of its iframes).
@@ -575,6 +590,9 @@ wrap_life_span_handler! {
                 return;
             };
             *self.shared.browser.borrow_mut() = Some(browser.clone());
+            PAGES.with_borrow_mut(|pages| {
+                pages.insert(browser.identifier(), Rc::downgrade(&self.shared))
+            });
             super::browser_made();
             self.shared.send(ViewEvent::Created);
             let pending = std::mem::take(&mut *self.shared.pending.borrow_mut());
@@ -597,7 +615,10 @@ wrap_life_span_handler! {
             1
         }
 
-        fn on_before_close(&self, _browser: Option<&mut Browser>) {
+        fn on_before_close(&self, browser: Option<&mut Browser>) {
+            if let Some(browser) = browser {
+                PAGES.with_borrow_mut(|pages| pages.remove(&browser.identifier()));
+            }
             if self.shared.browser.borrow_mut().take().is_some() {
                 super::browser_gone();
             }
@@ -1084,17 +1105,17 @@ wrap_request_handler! {
         }
 
         // Called on CEF's IO thread: only `net` is touched here. The
-        // browser's proxy is answered at once; a site's login is not given
-        // (the browser's own dialog for it comes in stage 2).
+        // browser's proxy is answered at once; a site's login goes to the
+        // main thread, where the page is found by its browser id.
         #[allow(clippy::too_many_arguments)]
         fn auth_credentials(
             &self,
-            _browser: Option<&mut Browser>,
-            _origin_url: Option<&CefString>,
+            browser: Option<&mut Browser>,
+            origin_url: Option<&CefString>,
             is_proxy: ::std::os::raw::c_int,
             _host: Option<&CefString>,
             _port: ::std::os::raw::c_int,
-            _realm: Option<&CefString>,
+            realm: Option<&CefString>,
             _scheme: Option<&CefString>,
             callback: Option<&mut AuthCallback>,
         ) -> ::std::os::raw::c_int {
@@ -1105,7 +1126,31 @@ wrap_request_handler! {
             );
             match (is_proxy == 1, &self.net.proxy_login, callback) {
                 (true, Some((user, secret)), Some(callback)) => {
-                    callback.cont(Some(&CefString::from(user.as_str())), Some(&CefString::from(secret.as_str())));
+                    callback.cont(
+                        Some(&CefString::from(user.as_str())),
+                        Some(&CefString::from(secret.as_str())),
+                    );
+                    1
+                }
+                // A site's login: the browser asks the user, on the main
+                // thread, in a bar of the page's tab.
+                (false, _, Some(callback)) => {
+                    let Some(page) = browser.map(|browser| browser.identifier()) else {
+                        return 0;
+                    };
+                    let callback = callback.clone();
+                    let origin = text(origin_url);
+                    let realm = text(realm);
+                    super::on_main_thread(move || {
+                        let shared = PAGES.with_borrow(|pages| pages.get(&page).and_then(std::rc::Weak::upgrade));
+                        match shared {
+                            Some(shared) => {
+                                let id = shared.wait(Waiting::Login(callback));
+                                shared.send(ViewEvent::Login { id, origin, realm });
+                            }
+                            None => callback.cancel(),
+                        }
+                    });
                     1
                 }
                 _ => 0,
@@ -1768,6 +1813,24 @@ impl ContentView {
     /// Are downloads of this page still running?
     pub fn has_active_downloads(&self) -> bool {
         !self.shared.downloads.borrow().is_empty()
+    }
+
+    /// The browser's answer to [`ViewEvent::Login`]: `None` cancels.
+    pub fn answer_login(&self, id: u64, login: Option<(&str, &str)>) {
+        let waiting = self.shared.waiting.borrow_mut().remove(&id);
+        match waiting {
+            Some(Waiting::Login(callback)) => match login {
+                Some((user, password)) => callback.cont(
+                    Some(&CefString::from(user)),
+                    Some(&CefString::from(password)),
+                ),
+                None => callback.cancel(),
+            },
+            Some(other) => {
+                self.shared.waiting.borrow_mut().insert(id, other);
+            }
+            None => {}
+        }
     }
 
     /// An editing command in the focused frame (the browser's menu).

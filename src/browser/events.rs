@@ -597,6 +597,15 @@ impl BrowserWindow {
                     self.show_status(&text, dark);
                 }
             }
+            ViewEvent::LoginRequired {
+                request,
+                origin,
+                realm,
+            } => {
+                if self.infobars.ask_login(id, request, &origin, &realm) {
+                    self.mark_dirty();
+                }
+            }
             ViewEvent::Dialog {
                 request,
                 kind,
@@ -1374,6 +1383,13 @@ impl BrowserWindow {
         // another document first, it is refused (`forget_tab_requests`).
         if self.infobars.ask_permission(id, request, &site, &kind) {
             self.mark_dirty();
+        }
+    }
+
+    /// Answers a site's request for a login.
+    pub fn answer_login(&mut self, id: TabId, request: u64, login: Option<(&str, &str)>) {
+        if let Some(view) = self.view(id) {
+            view.answer_login(request, login);
         }
     }
 

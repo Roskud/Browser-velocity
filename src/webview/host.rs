@@ -1931,6 +1931,10 @@ impl ContentView {
         }
     }
 
+    /// Answers a site's request for a login. WebView2 asks the user itself
+    /// (no `ViewEvent::LoginRequired` comes from it): nothing to answer.
+    pub fn answer_login(&self, _request: u64, _login: Option<(&str, &str)>) {}
+
     /// Answers a page's dialog. WebView2 shows its own and asks the browser
     /// nothing (no `ViewEvent::Dialog` comes from it): nothing to answer.
     pub fn answer_dialog(&self, _request: u64, _ok: bool, _text: Option<&str>) {}
