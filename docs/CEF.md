@@ -63,14 +63,22 @@ Rust-обёртка — крейт [`cef`](https://crates.io/crates/cef) (tauri-
    - контекстное меню — пункты Edge вперемешку со своими; теперь меню
      целиком своё (`ContextMenuHandler`);
    - `alert`/`confirm`/`prompt` и «покинуть страницу?» — были окна Edge;
-     теперь свои (`JsdialogHandler`);
-   - вход на сайт по паролю HTTP (Basic/Digest) — было окно Edge; теперь своё
-     (`RequestHandler::auth_credentials`);
+     теперь бар вкладки в стиле Velocity (`JsdialogHandler` →
+     `ViewEvent::Dialog` → `infobars::ask_dialog`): только со своей вкладкой,
+     сайт назван как в адресной строке, текст страницы — простым текстом,
+     поле для `prompt`. Самотест: `page_dialogs_are_asked_in_a_bar_of_the_tab`
+     (проходит на Windows);
+   - вход на сайт по паролю HTTP (Basic/Digest) — было окно Edge; теперь бар
+     вкладки с полями имени и скрытого пароля (`auth_credentials` на потоке
+     IO → главный поток по id браузера → `infobars::ask_login`). Самотест:
+     `site_sign_in_is_asked_in_a_bar_of_the_tab` (проходит на Windows);
    - сохранение паролей и автозаполнение — были всплывающие окна Edge
      (`IsPasswordAutosaveEnabled`, `IsGeneralAutofillEnabled`); теперь только
      свои (`passwords::assist`);
-   - строка состояния (адрес ссылки под курсором) — была Edge; теперь своя
-     (`DisplayHandler::on_status_message`);
+   - строка состояния (адрес ссылки под курсором) — была Edge; теперь своё
+     маленькое окно Windows в цветах темы (`browser/window/status_bubble.rs`,
+     `ViewEvent::StatusText`): мышь проходит сквозь, фокус не берёт;
+   - выбор файлов — окно Windows, с типами, которые принимает страница;
    - страницы ошибок — уже свои и под WebView2 (`error.html`), но Edge
      подставлял пустую страницу; на CEF ошибка приходит событием сразу;
    - печать — было окно предпросмотра Edge; теперь системный диалог или

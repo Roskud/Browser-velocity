@@ -321,6 +321,7 @@ fn serve(
     // Headers: whether the test cookie came back, and - for the report -
     // what a navigation carries.
     let mut has_cookie = false;
+    let mut signed_in = false;
     let mut header_lines = Vec::new();
     loop {
         let mut line = String::new();
@@ -330,6 +331,10 @@ fn serve(
                 let line = line.to_ascii_lowercase();
                 if line.starts_with("cookie:") && line.contains(COOKIE_NAME) {
                     has_cookie = true;
+                }
+                // "ann" : "pw", as the self-test signs in.
+                if line.starts_with("authorization:") && line.contains("basic yw5uonb3") {
+                    signed_in = true;
                 }
             }
             _ => break,
@@ -354,6 +359,31 @@ fn serve(
             path.to_string()
         });
         load = seen.iter().filter(|seen| seen.as_str() == path).count();
+    }
+    if path == "/sign-in" {
+        // A site that asks for a login (HTTP Basic), then shows its page.
+        let (status, extra, body) = if signed_in {
+            (
+                "200 OK",
+                "",
+                "<!doctype html><title>Velocity Signed In</title><p>in</p>",
+            )
+        } else {
+            (
+                "401 Unauthorized",
+                "WWW-Authenticate: Basic realm=\"Velocity Test\"\r\n",
+                "<!doctype html><title>Velocity Not Signed In</title>",
+            )
+        };
+        let mut stream = stream;
+        let head = format!(
+            "HTTP/1.1 {status}\r\n{extra}Content-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(head.as_bytes());
+        let _ = stream.write_all(body.as_bytes());
+        let _ = stream.flush();
+        return;
     }
     if path == "/redirect-internal" {
         // A server that answers with a redirect to one of the browser's own
@@ -640,6 +670,7 @@ pub struct SelfTest {
     /// Progress of the find step, and the selected match it saw first.
     find_phase: u8,
     dialog_tab: Option<TabId>,
+    login_tab: Option<TabId>,
     find_first: u32,
     /// The tab of the stand-in script step.
     surrogate_tab: Option<TabId>,
@@ -1044,6 +1075,11 @@ impl SelfTest {
                     run: step_page_dialog,
                 },
                 Step {
+                    name: "site_sign_in_is_asked_in_a_bar_of_the_tab",
+                    timeout: second(20),
+                    run: step_site_login,
+                },
+                Step {
                     name: "find_in_page_counts_matches",
                     timeout: second(20),
                     run: step_find,
@@ -1254,6 +1290,7 @@ impl SelfTest {
             surrogate_tab: None,
             find_phase: 0,
             dialog_tab: None,
+            login_tab: None,
             find_first: 0,
             language_phase: 0,
             language_initial: String::new(),
@@ -5982,6 +6019,75 @@ fn step_page_dialog(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                     answer.ok,
                     answer.text.as_deref(),
                 );
+            }
+        }
+    }
+    Poll::Pending
+}
+
+/// A site that wants a login (HTTP Basic) is answered from a bar of its tab,
+/// the password typed out of sight, and its page comes.
+fn step_site_login(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    if !cfg!(feature = "cef-engine") {
+        return Poll::Skip("WebView2 asks for a site's login itself".into());
+    }
+    let core = &mut app.core;
+    let Some(win) =
+        main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
+    else {
+        return Poll::Fail("no window".into());
+    };
+    if first {
+        test.login_tab = Some(win.open_tab(
+            core,
+            &test.server.url("/sign-in"),
+            InsertAt::End,
+            true,
+            None,
+            DEFAULT_CONTEXT,
+        ));
+        return Poll::Pending;
+    }
+    let Some(tab) = test.login_tab else {
+        return Poll::Fail("no tab".into());
+    };
+    let title = win
+        .strip
+        .get(tab)
+        .map(|tab| tab.title.clone())
+        .unwrap_or_default();
+    if title == "Velocity Signed In" {
+        win.close_tab(core, tab);
+        return Poll::Pass(
+            "the site's request for a login was asked in a bar of its tab, with a hidden password field, and the site let the browser in".into(),
+        );
+    }
+    let asked = win
+        .infobars
+        .shown(Some(tab))
+        .find(|bar| bar.tag.starts_with("login:"))
+        .map(|bar| {
+            let hidden = bar
+                .inputs
+                .iter()
+                .any(|input| input.id == "password" && input.secret);
+            (bar.id, hidden)
+        });
+    if let Some((id, hidden)) = asked {
+        if !hidden {
+            return Poll::Fail("the password field of the bar is not hidden".into());
+        }
+        if let Some(bar) = win.remove_infobar(id) {
+            let values = std::collections::HashMap::from([
+                ("user".to_string(), "ann".to_string()),
+                ("password".to_string(), "pw".to_string()),
+            ]);
+            if let Some(answer) = crate::browser::infobars::login_answer(&bar, "sign_in", &values) {
+                let login = answer
+                    .login
+                    .as_ref()
+                    .map(|(user, password)| (user.as_str(), password.as_str()));
+                win.answer_login(answer.tab, answer.request, login);
             }
         }
     }
