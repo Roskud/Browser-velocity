@@ -2,18 +2,13 @@
 //!
 //! The crate is split into platform-independent core modules (everything that
 //! can be unit-tested on any OS) and the GUI shell (`cfg(shell)`), which hosts
-//! WebView2 through wry and is compiled on Windows, or on Linux with the
-//! development-only `linux-dev-shell` feature.
+//! Chromium (CEF) on Windows, or WebKitGTK on Linux with the development-only
+//! `linux-dev-shell` feature.
 //!
 //! See `docs/ARCHITECTURE.md` for the module map and data flow.
 
-// WebView2's wry is named apart from the development shell's (another
-// target's dependency), to be left out of a build on CEF.
-#[cfg(all(windows, feature = "webview2"))]
-extern crate wry_webview2 as wry;
-
-#[cfg(all(windows, shell, not(feature = "webview2"), not(feature = "cef-engine")))]
-compile_error!("a browser for Windows needs an engine: the feature webview2 or cef-engine");
+#[cfg(all(windows, shell, not(feature = "cef-engine")))]
+compile_error!("a browser for Windows needs the cef-engine feature");
 
 pub mod app;
 pub mod bookmarks;

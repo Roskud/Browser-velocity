@@ -1281,7 +1281,7 @@ fn make_view(
     create_extension_popup_view(&parent, context, spec, sink).map_err(|err| err.to_string())
 }
 
-/// Only WebView2 runs extensions: elsewhere no bridge or window is wanted.
+/// Only Windows (CEF) runs extensions: elsewhere no bridge or window is wanted.
 #[cfg(not(windows))]
 fn make_view(
     _window: &Window,
@@ -1290,5 +1290,5 @@ fn make_view(
     _sink: crate::webview::host::ViewSink,
 ) -> Result<ExtensionPopupView, String> {
     let _ = create_extension_popup_view;
-    Err("extensions need the WebView2 engine".into())
+    Err("extensions need the Windows CEF engine".into())
 }

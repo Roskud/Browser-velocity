@@ -1,5 +1,4 @@
-//! The browser's views on CEF (docs/CEF.md, stage 1), behind the interface
-//! of the WebView2 views (`host.rs`).
+//! The browser's views on CEF (Windows).
 //!
 //! What does not depend on the engine - appearance, the navigation policy
 //! of a tab, the kinds of data, cookies and downloads as the browser sees
@@ -773,10 +772,6 @@ fn create_page_view(
         frame_navigations: crate::privacy::FrameNavigations::default(),
         filter: spec.settings.filter.clone(),
         attribution: Attribution::new(flavor, spec.url.as_deref()),
-        latest_navigation: std::cell::Cell::new(0),
-        shown_content: std::cell::Cell::new((0, false)),
-        // CEF hands external protocols to the browser (never launches them).
-        external_policy: std::cell::Cell::new(false),
         focus_requested: std::cell::Cell::new(None),
         file_urls_enabled: std::cell::Cell::new(spec.settings.file_urls),
         rejected_messages: std::cell::Cell::new(0),

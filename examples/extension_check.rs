@@ -2,7 +2,7 @@
 //! fetched from the Chrome Web Store through the same parsing and
 //! permission-assessment path `extensions::commands` uses, to see whether
 //! Velocity's own code handles real, popular extensions' actual manifests -
-//! not whether WebView2 then runs them (that needs real Windows).
+//! not whether the Windows CEF engine then runs them (that needs real Windows).
 //!
 //!   cargo run --example extension_check -- a.crx b.crx ...
 

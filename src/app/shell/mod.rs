@@ -96,8 +96,6 @@ const MEMORY_WARNING_GAP: Duration = Duration::from_secs(600);
 /// How often a translated page is asked for text added since (a chat's new
 /// messages, more of an endless list): only while one is shown.
 const TRANSLATE_FOLLOW_GAP: Duration = Duration::from_secs(2);
-/// Exit code when the Microsoft Edge WebView2 Runtime is not installed.
-pub const EXIT_NO_RUNTIME: i32 = 3;
 /// Delay before the popup WebView is created in the background.
 const WARMUP_DELAY: Duration = Duration::from_millis(350);
 /// A spare WebView is prepared this long after the previous one was used,
@@ -2372,45 +2370,6 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
 
     if let Some(pid) = args.restart_of {
         platform::wait_for_process_exit(pid, Duration::from_secs(10));
-    }
-
-    #[cfg(all(windows, not(feature = "cef-engine")))]
-    {
-        match crate::webview::win::runtime_version() {
-            Some(version) => tracing::info!(%version, "WebView2 Runtime found"),
-            None => {
-                tracing::error!("the WebView2 Runtime is not installed");
-                if let Some(report) = &args.self_test {
-                    // Nobody is there to answer a question: say why and leave.
-                    watchdog::disarm();
-                    selftest::write_missing_runtime_report(report);
-                    return EXIT_NO_RUNTIME;
-                }
-                let open = platform::message_box(
-                    crate::PRODUCT_NAME,
-                    "Velocity Browser needs the Microsoft Edge WebView2 Runtime, which is not installed \
-                     on this computer.\n\nOpen the download page now?",
-                    true,
-                );
-                if open {
-                    // Waits for the shell (a little while at most): the
-                    // process ends right after, and the shell with it.
-                    let page =
-                        "https://developer.microsoft.com/microsoft-edge/webview2/#download-section";
-                    if let Err(err) = platform::open_external_url(page) {
-                        tracing::warn!(%err, "cannot open the download page of the WebView2 Runtime");
-                        platform::message_box(
-                            crate::PRODUCT_NAME,
-                            &format!(
-                                "The download page could not be opened. Its address is:\n\n{page}"
-                            ),
-                            false,
-                        );
-                    }
-                }
-                return EXIT_NO_RUNTIME;
-            }
-        }
     }
 
     let global_db = match Db::open(&paths.global_db(), &GLOBAL_SCHEMA) {

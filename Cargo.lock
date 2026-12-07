@@ -3600,7 +3600,6 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
- "webview2-com",
  "windows",
  "winresource",
  "wry",
@@ -3776,6 +3775,8 @@ dependencies = [
 [[package]]
 name = "webview2-com"
 version = "0.39.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f89fca7a704cee10dcb3654c1dbb8941d1783132f1917358af75bec37a7d7e6"
 dependencies = [
  "webview2-com-macros",
  "webview2-com-sys",

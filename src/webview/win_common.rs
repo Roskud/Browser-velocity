@@ -21,21 +21,3 @@ pub type Placement = ((i32, i32, i32, i32), bool);
 /// A view's outer rectangle `(x, y, width, height)` and its parent's client
 /// size `(width, height)`, in physical pixels.
 pub type Geometry = ((i32, i32, i32, i32), (i32, i32));
-
-/// Ends a process at once. The self-test's stand-in for the engine's browser
-/// process crashing.
-pub fn terminate_process(pid: u32) -> bool {
-    use windows::Win32::{
-        Foundation::CloseHandle,
-        System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE},
-    };
-    // SAFETY: the handle is opened, used and closed here.
-    unsafe {
-        let Ok(handle) = OpenProcess(PROCESS_TERMINATE, false, pid) else {
-            return false;
-        };
-        let ended = TerminateProcess(handle, 1).is_ok();
-        let _ = CloseHandle(handle);
-        ended
-    }
-}

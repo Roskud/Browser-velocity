@@ -628,8 +628,6 @@ pub struct SelfTest {
     toolbar_before_crash: Option<(String, TabId, String)>,
     #[cfg(all(windows, feature = "cef-engine"))]
     tab_before_crash: Option<(TabId, String, String, crate::webview::events::ViewId, bool)>,
-    #[cfg(not(all(windows, target_arch = "x86_64", feature = "cef-engine")))]
-    engine_exit: Option<(crate::webview::events::ViewId, TabId, String, String)>,
     #[cfg(all(windows, target_arch = "x86_64", feature = "cef-engine"))]
     cef_engine_exit: Option<super::recovery_probe::RecoveryCheck>,
     finished: bool,
@@ -940,28 +938,6 @@ pub fn write_stuck_report(
             "version": crate::VERSION,
             "os": super::platform::os_description(),
             "session": super::platform::session_facts(),
-            "engine": crate::webview::engine_description(),
-            "engine_version": crate::webview::engine_version(),
-        },
-    });
-    let text = serde_json::to_string_pretty(&report).unwrap_or_default();
-    eprintln!("{text}");
-    if let Err(err) = std::fs::write(report_path, text) {
-        tracing::error!(%err, "cannot write the self-test report");
-    }
-}
-
-/// The report of a run that could not start because the web engine is not
-/// installed.
-#[cfg(all(windows, not(feature = "cef-engine")))]
-pub fn write_missing_runtime_report(report_path: &std::path::Path) {
-    let report = json!({
-        "ok": false,
-        "error": "webview2_runtime_missing",
-        "detail": "The Microsoft Edge WebView2 Runtime is not installed; the browser cannot start without it.",
-        "environment": {
-            "version": crate::VERSION,
-            "os": super::platform::os_description(),
             "engine": crate::webview::engine_description(),
             "engine_version": crate::webview::engine_version(),
         },
@@ -1308,8 +1284,6 @@ impl SelfTest {
             toolbar_before_crash: None,
             #[cfg(all(windows, feature = "cef-engine"))]
             tab_before_crash: None,
-            #[cfg(not(all(windows, target_arch = "x86_64", feature = "cef-engine")))]
-            engine_exit: None,
             #[cfg(all(windows, target_arch = "x86_64", feature = "cef-engine"))]
             cef_engine_exit: None,
             finished: false,
@@ -5026,38 +5000,9 @@ fn extension_window_settings(_win: &BrowserWindow, _core: &super::Core) -> Resul
     Ok("CEF keeps no settings of the window to read back (its background is given when it is made; forms and passwords are Velocity's own) - not checked here".into())
 }
 
-/// What the engine has of the extension window's settings, against what the
-/// browser gives it: white behind a page that paints no background, no drag
-/// regions of the window declared by its page, and forms as the user chose.
-#[cfg(all(windows, not(feature = "cef-engine")))]
-fn extension_window_settings(win: &BrowserWindow, core: &super::Core) -> Result<String, String> {
-    let Some(seen) = win
-        .extension_popup_view()
-        .and_then(|view| view.engine_settings())
-    else {
-        return Err("the engine did not say how the extension's window is set up".into());
-    };
-    let wanted = crate::webview::win_common::PopupSettings {
-        background: crate::webview::host::EXTENSION_BACKGROUND,
-        drag_regions: false,
-        general_autofill: core.settings.general_autofill,
-        password_autosave: core.settings.password_autosave,
-    };
-    if seen != wanted {
-        return Err(format!(
-            "the engine has the extension's window set up as {seen:?}, expected {wanted:?}"
-        ));
-    }
-    Ok(format!(
-        "the engine has white behind its page, no drag regions of the window for it, and form filling {} and password saving {} as chosen",
-        if seen.general_autofill { "on" } else { "off" },
-        if seen.password_autosave { "on" } else { "off" }
-    ))
-}
-
 #[cfg(not(windows))]
 fn extension_window_settings(_win: &BrowserWindow, _core: &super::Core) -> Result<String, String> {
-    Err("extension windows are WebView2's".into())
+    Err("extension windows are Windows/CEF only".into())
 }
 
 /// What a document answered to `EXTENSION_PROBE`.
@@ -9370,78 +9315,8 @@ fn step_engine_exit(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
 }
 
 #[cfg(not(all(windows, target_arch = "x86_64", feature = "cef-engine")))]
-fn step_engine_exit(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
-    if !cfg!(windows) {
-        return Poll::Skip("the engine's processes are WebView2's".into());
-    }
-    if cfg!(feature = "cef-engine") {
-        return Poll::Skip(
-            "on CEF the engine's browser process is the browser's own: there is no process of the engine's apart from it to end, and the browser ending is not recovered from within itself (not tested here)"
-                .into(),
-        );
-    }
-    if first {
-        let pid = app
-            .core
-            .contexts
-            .get(crate::tabs::DEFAULT_CONTEXT)
-            .and_then(|context| {
-                context
-                    .process_kinds()
-                    .into_iter()
-                    .find(|(_, kind)| kind == "browser")
-            })
-            .map(|(pid, _)| pid);
-        let Some(pid) = pid else {
-            return Poll::Fail("the engine's browser process was not found".into());
-        };
-        let Some(win) = window(app) else {
-            return Poll::Fail("no window".into());
-        };
-        let Some((tab, url, title, _)) = active_tab(win) else {
-            return Poll::Fail("no active tab".into());
-        };
-        test.engine_exit = Some((win.chrome_view().id, tab, url, title));
-        #[cfg(windows)]
-        if !crate::webview::win_common::terminate_process(pid) {
-            return Poll::Fail(format!(
-                "the engine's browser process {pid} could not be ended"
-            ));
-        }
-        #[cfg(not(windows))]
-        let _ = pid;
-        return Poll::Pending;
-    }
-    let Some((old_chrome, tab, url, _title)) = test.engine_exit.clone() else {
-        return Poll::Fail("nothing was recorded before the engine was ended".into());
-    };
-    let Some(win) = window(app) else {
-        return Poll::Fail("the window is gone".into());
-    };
-    let rebuilt = win.chrome_view().id != old_chrome;
-    let ready = win.chrome_ready();
-    let told = win.has_infobar(crate::browser::window::recovery::RESTARTED_TAG);
-    let shown = win.strip.active().map(|t| {
-        (
-            t.id == tab,
-            t.url == url,
-            !t.title.is_empty(),
-            t.loading,
-            t.state,
-        )
-    });
-    let view = win.active_view().is_some();
-    test.progress = Some(format!(
-        "toolbar rebuilt {rebuilt}, ready {ready}, notice {told}, tab view {view}, tab {shown:?}"
-    ));
-    match shown {
-        Some((true, true, true, false, TabState::Live)) if rebuilt && ready && told && view => {
-            Poll::Pass(format!(
-                "after the engine's browser process ended: new toolbar, {url} shown again, user told"
-            ))
-        }
-        _ => Poll::Pending,
-    }
+fn step_engine_exit(_test: &mut SelfTest, _app: &mut App, _first: bool) -> Poll {
+    Poll::Skip("supervisor engine exit recovery check runs on Windows x86_64 (CEF)".into())
 }
 
 /// The window goes to the taskbar and comes back. While it is there its

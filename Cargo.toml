@@ -18,17 +18,12 @@ name = "velocity"
 path = "src/main.rs"
 
 [features]
-default = ["webview2"]
-# Microsoft Edge WebView2 as the engine (Windows), through wry. The engine
-# of the released browser; a build on CEF leaves it out
-# (`--no-default-features --features cef-engine`).
-webview2 = ["dep:wry-webview2", "dep:webview2-com"]
+default = ["cef-engine"]
 # Development-only shell for Linux (WebKitGTK through wry). It exists so the
 # cross-platform parts of the browser shell can be exercised without Windows.
 # It is NOT a supported end-user configuration.
 linux-dev-shell = ["dep:wry", "dep:tao", "dep:gtk"]
-# Chromium Embedded Framework as the engine (docs/CEF.md, branch CEF-Chromium).
-# Windows only; the browser still runs on WebView2 until stage 3.
+# Chromium Embedded Framework as the engine (Windows).
 cef-engine = ["dep:cef"]
 
 [dependencies]
@@ -67,9 +62,7 @@ quinn = { version = "0.11.12", default-features = false, features = ["runtime-to
 
 [target.'cfg(windows)'.dependencies]
 cef = { version = "=158.1.0", default-features = false, optional = true }
-wry-webview2 = { package = "wry", version = "0.58", default-features = false, features = ["os-webview", "devtools"], optional = true }
 tao = { version = "0.38", default-features = false, features = ["rwh_06"] }
-webview2-com = { version = "0.39", optional = true }
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
@@ -139,8 +132,3 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 opt-level = 1
-
-# webview2-com is built from a copy in vendor/: its wait for WebView2 had no
-# time limit and could starve timer messages (see vendor/webview2-com/VELOCITY.md).
-[patch.crates-io]
-webview2-com = { path = "vendor/webview2-com" }

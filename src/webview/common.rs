@@ -1,6 +1,6 @@
 //! What the browser's views are made with and report, whatever the engine:
-//! shared by the WebView2 views (`host.rs`) and the CEF views
-//! (`host_cef.rs`).
+//! shared by the Windows CEF views (`host_cef.rs`) and the Linux development
+//! shell (`host_linux.rs`).
 
 use std::{
     cell::{Cell, RefCell},
@@ -26,9 +26,8 @@ pub const LIGHT_BACKGROUND: (u8, u8, u8, u8) = (232, 234, 240, 255);
 
 /// Matches `--radius-m` in `ui/css/tokens.css`: the corner radius the
 /// overlay's own page draws its popup box with. Windows clips the window
-/// itself to the same curve (`win::round_window_corners`), so the plain
-/// rectangle WebView2 otherwise gives it does not show a sharp corner past
-/// the page's own rounded border.
+/// itself to the same curve, so the plain rectangle the engine otherwise
+/// gives it does not show a sharp corner past the page's own rounded border.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub const POPUP_RADIUS_DIP: f64 = 10.0;
 
@@ -195,17 +194,6 @@ pub struct ContentShared {
     /// What the browser asked the engine to do, to tell its own navigations
     /// from a page's.
     pub(crate) attribution: Attribution,
-    /// The engine's number of the navigation that started last (0: unknown).
-    #[cfg_attr(any(not(windows), feature = "cef-engine"), allow(dead_code))]
-    pub(crate) latest_navigation: Cell<u64>,
-    /// The navigation whose content the engine began to show last, and
-    /// whether that content is the engine's own error page.
-    #[cfg_attr(any(not(windows), feature = "cef-engine"), allow(dead_code))]
-    pub(crate) shown_content: Cell<(u64, bool)>,
-    /// Is the policy for launching external applications in place? Links to
-    /// other programs are let through to the engine only if it is.
-    #[cfg_attr(not(windows), allow(dead_code))]
-    pub(crate) external_policy: Cell<bool>,
     /// When the browser last asked the engine to give this view the focus,
     /// if the engine has not reported the focus since.
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -280,16 +268,12 @@ impl ContentShared {
                 sink.send(ViewEvent::NavStarting { url: target });
                 true
             }
-            // WebView2 runs its external-protocol flow next, where the
-            // launch policy (and the engine's own confirmation) applies -
-            // provided the policy could be attached. On a runtime too old
-            // for that, such links go nowhere.
+            // The browser decides whether to launch the external application.
             NavDecision::External => {
-                // The navigation ends as "aborted" whatever becomes of the
-                // launch; the browser is told first, so that it keeps the
-                // tab's page instead of showing an error for it.
+                // The navigation ends as "aborted"; the browser is told first, so
+                // that it keeps the tab's page instead of showing an error for it.
                 sink.send(ViewEvent::ExternalStarting { url: target });
-                cfg!(windows) && self.external_policy.get()
+                false
             }
             NavDecision::Deny(_) => {
                 self.denied_navigations
@@ -379,7 +363,7 @@ pub enum DownloadAction {
 
 #[derive(Debug, thiserror::Error)]
 pub enum HostError {
-    #[cfg(not(all(windows, feature = "cef-engine")))]
+    #[cfg(all(shell, not(windows)))]
     #[error("WebView error: {0}")]
     Wry(#[from] wry::Error),
     #[error("{0}")]
@@ -388,9 +372,9 @@ pub enum HostError {
 
 pub type Result<T> = std::result::Result<T, HostError>;
 
-/// A network context: one WebView2 environment (browser process group) with
-/// its own user data folder and browser arguments. Tabs with different proxy
-/// settings live in different contexts.
+/// A network context (profile/proxy group) with its own user data folder and
+/// browser arguments. Tabs with different proxy settings live in different
+/// contexts.
 pub struct NetContext {
     pub name: String,
     pub data_dir: PathBuf,
@@ -402,8 +386,8 @@ pub struct NetContext {
     /// The engine of this context is started with extensions allowed.
     pub extensions: bool,
     /// WebRTC must not send UDP around the proxy here: every document of
-    /// the context gets [`WEBRTC_GUARD`], since WebView2 does not honour the
-    /// engine's switch for that policy.
+    /// the context gets [`WEBRTC_GUARD`] as defense in depth alongside the
+    /// engine switch.
     pub webrtc_guarded: bool,
     /// What the engine should run for extensions, waiting for a view of
     /// this context through which it can be told.
@@ -412,9 +396,6 @@ pub struct NetContext {
     /// plan at a time: each is worked out from what the engine has at that
     /// moment, and two at once would each see what the other is changing.
     pub(crate) extension_plan_told: Rc<Cell<Option<std::time::Instant>>>,
-    #[cfg(all(windows, not(feature = "cef-engine")))]
-    pub(crate) environment:
-        Option<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment>,
     #[cfg(not(windows))]
     pub(crate) web_context: wry::WebContext,
 }
@@ -439,8 +420,6 @@ impl NetContext {
             browser_args,
             gateway_port,
             live: Rc::new(Cell::new(0)),
-            #[cfg(all(windows, not(feature = "cef-engine")))]
-            environment: None,
         }
     }
 
@@ -488,7 +467,7 @@ impl NetContext {
                 unavailable: Some(if cfg!(windows) {
                     "extensions are not allowed in this run of the engine".into()
                 } else {
-                    "extensions need the WebView2 engine".into()
+                    "extensions are not supported in the Linux development shell".into()
                 }),
                 ..Default::default()
             });
@@ -533,5 +512,22 @@ impl NetContext {
                 done(report)
             }),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_css_radius_scales_with_the_windows_dpi() {
+        // 100%: the document's own pixels are the window's.
+        assert_eq!(physical_radius_px(10.0, 96), 10);
+        // 150% and 200%: the same curve, as many physical pixels wide.
+        assert_eq!(physical_radius_px(10.0, 144), 15);
+        assert_eq!(physical_radius_px(10.0, 192), 20);
+        // Rounds rather than truncating, and never goes negative.
+        assert_eq!(physical_radius_px(10.0, 120), 13);
+        assert_eq!(physical_radius_px(0.0, 192), 0);
     }
 }

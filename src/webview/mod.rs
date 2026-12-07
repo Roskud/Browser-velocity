@@ -1,15 +1,16 @@
 //! WebView integration.
 //!
 //! [`args`] (always compiled, unit-tested everywhere) builds the Chromium
-//! arguments for WebView2 environments, [`events`] defines what a WebView
-//! reports and [`net_log`] reads the engine's record of its network activity
-//! for the self-test. The rest of this module is the GUI shell's glue around wry /
-//! WebView2 and only exists with `cfg(shell)`.
+//! arguments for engine contexts, [`events`] defines what a WebView reports
+//! and [`net_log`] reads the engine's record of its network activity for the
+//! self-test. The rest of this module is the GUI shell's glue around CEF on
+//! Windows (`host_cef.rs`) or WebKitGTK on Linux (`host_linux.rs`) and only
+//! exists with `cfg(shell)`.
 
-/// Whether the engine can suspend a page and give it back as it was: WebView2
-/// can (`TrySuspend`); WebKitGTK has no such thing, so there a background
-/// tab is only ever unloaded (see `tabs::lifecycle`).
-pub const CAN_SUSPEND: bool = cfg!(all(windows, not(feature = "cef-engine")));
+/// Whether the engine can suspend a page and give it back as it was: neither
+/// CEF nor WebKitGTK exposes WebView2's `TrySuspend`, so background tabs rely on
+/// sleep timers and unloading (see `tabs::lifecycle`).
+pub const CAN_SUSPEND: bool = false;
 
 pub mod args;
 #[cfg(all(windows, feature = "cef-engine"))]
@@ -17,27 +18,22 @@ pub mod cef;
 #[cfg(shell)]
 pub mod common;
 pub mod events;
-#[cfg(all(shell, not(feature = "cef-engine")))]
+#[cfg(all(shell, not(windows)))]
+#[path = "host_linux.rs"]
 pub mod host;
-/// With CEF: the views on CEF, behind the interface of `host.rs`, which is
-/// kept as `host_wv` for what does not depend on the engine.
-#[cfg(all(windows, feature = "cef-engine"))]
+#[cfg(all(shell, windows, feature = "cef-engine"))]
 #[path = "host_cef.rs"]
 pub mod host;
 pub mod icons;
 
 pub mod net_log;
-#[cfg(all(windows, not(feature = "cef-engine")))]
-pub mod win;
 #[cfg(windows)]
 pub mod win_common;
 
 /// Human-readable name of the web engine in use.
 pub fn engine_description() -> &'static str {
-    if cfg!(all(windows, feature = "cef-engine")) {
+    if cfg!(windows) {
         "Chromium (CEF)"
-    } else if cfg!(windows) {
-        "Microsoft Edge WebView2 (Chromium)"
     } else {
         "WebKitGTK (development shell)"
     }
@@ -55,7 +51,7 @@ pub fn engine_version() -> Option<String> {
     Some(format!("{major}.{minor}.{build}.{patch}"))
 }
 
-#[cfg(all(shell, not(all(windows, feature = "cef-engine"))))]
+#[cfg(all(shell, not(windows)))]
 pub fn engine_version() -> Option<String> {
     wry::webview_version().ok().filter(|v| !v.is_empty())
 }
