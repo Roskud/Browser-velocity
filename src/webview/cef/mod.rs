@@ -196,6 +196,20 @@ wrap_app! {
                     None => command_line.append_switch(Some(&CefString::from(switch))),
                 }
             }
+            // Chromium 158's actor overlay assumes TabInterface is attached
+            // before WebContentsAttached. CEF creates that association later,
+            // so this Chrome UI feature dereferences a null tab on creation.
+            let feature_name = CefString::from("disable-features");
+            let disabled = CefString::from(&command_line.switch_value(Some(&feature_name))).to_string();
+            let disabled = if disabled.is_empty() {
+                String::from("GlicActorUi")
+            } else {
+                format!("{disabled},GlicActorUi")
+            };
+            command_line.append_switch_with_value(
+                Some(&feature_name),
+                Some(&CefString::from(disabled.as_str())),
+            );
         }
     }
 }
@@ -503,8 +517,8 @@ impl Runtime {
     }
 
     /// Does CEF's work if it is due. Returns when the loop should come back:
-    /// when CEF asked, and at least every [`MAX_PUMP_DELAY`] while a page of
-    /// CEF's lives (with none, only when CEF asks: an idle browser sleeps).
+    /// when CEF asked, and at least every [`MAX_PUMP_DELAY`], including
+    /// while the first browser is still being created.
     pub fn pump(&self) -> Instant {
         let now = Instant::now();
         let requested = self.due.get().is_some_and(|due| due <= now);
