@@ -209,17 +209,14 @@ pub fn handle(
                 y: f64,
             }
             let card: Card = parse!(raw);
-            let dark = core.appearance().dark;
             let scale = win.window.scale_factor();
+            // The card itself is the toolbar's; where the tab would go is
+            // shown by the window under it.
             let at = match card.id {
-                Some(id) if card.x.is_finite() && card.y.is_finite() => {
-                    win.show_drag_card(Some((id, card.x, card.y)), dark);
+                Some(_) if card.x.is_finite() && card.y.is_finite() => {
                     Some(((card.x * scale) as i32, (card.y * scale) as i32))
                 }
-                _ => {
-                    win.show_drag_card(None, dark);
-                    None
-                }
+                _ => None,
             };
             core.queue(crate::app::shell::state::AppAction::TabDragHint { from: win.id(), at });
             done()

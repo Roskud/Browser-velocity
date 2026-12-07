@@ -247,9 +247,6 @@ pub struct BrowserWindow {
     /// The status line (the link under the pointer), made when first shown.
     #[cfg(windows)]
     status: Option<status_bubble::StatusBubble>,
-    /// The card of a tab dragged off the tab strip, over the whole screen.
-    #[cfg(windows)]
-    drag_card: Option<status_bubble::StatusBubble>,
     pub private: bool,
     chrome: UiView,
     chrome_token: Option<String>,
@@ -498,8 +495,6 @@ impl BrowserWindow {
             fixed,
             #[cfg(windows)]
             status: None,
-            #[cfg(windows)]
-            drag_card: None,
             private: options.private,
             chrome,
             chrome_token: None,
@@ -690,43 +685,6 @@ impl BrowserWindow {
         if let Some(view) = self.active_view() {
             view.place(layout.content(), epoch);
         }
-    }
-
-    /// Shows the card of tab `tab` dragged off the strip at the screen point
-    /// `at` (logical pixels), or hides it for `None`.
-    pub fn show_drag_card(&mut self, tab: Option<(TabId, f64, f64)>, dark: bool) {
-        #[cfg(windows)]
-        {
-            use tao::platform::windows::WindowExtWindows;
-            let Some((id, x, y)) = tab else {
-                if let Some(card) = &mut self.drag_card {
-                    card.hide();
-                }
-                return;
-            };
-            let Some(title) = self.strip.get(id).map(|tab| {
-                if tab.title.trim().is_empty() {
-                    tab.url.clone()
-                } else {
-                    tab.title.clone()
-                }
-            }) else {
-                return;
-            };
-            if self.drag_card.is_none() {
-                self.drag_card = status_bubble::StatusBubble::new_floating(self.window.hwnd());
-            }
-            let scale = self.window.scale_factor();
-            if let Some(card) = &mut self.drag_card {
-                card.show_at(
-                    &title,
-                    ((x * scale).round() as i32, (y * scale).round() as i32),
-                    dark,
-                );
-            }
-        }
-        #[cfg(not(windows))]
-        let _ = (tab, dark);
     }
 
     /// Shows the address of the link under the pointer of the tab in front

@@ -24,11 +24,9 @@ use windows::{
             HiDpi::GetDpiForWindow,
             WindowsAndMessaging::{
                 CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, RegisterClassW,
-                SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-                GWLP_USERDATA, HTTRANSPARENT, HWND_TOP, HWND_TOPMOST, LWA_ALPHA, SWP_NOACTIVATE,
-                SW_HIDE, SW_SHOWNA, WINDOW_EX_STYLE, WINDOW_STYLE, WM_NCHITTEST, WM_PAINT,
-                WNDCLASSW, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-                WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+                SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_USERDATA, HTTRANSPARENT,
+                HWND_TOP, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNA, WM_NCHITTEST, WM_PAINT, WNDCLASSW,
+                WS_CHILD, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE,
             },
         },
     },
@@ -52,29 +50,11 @@ struct Painted {
 pub struct StatusBubble {
     hwnd: HWND,
     shown: bool,
-    /// A window over the whole screen (the card of a dragged tab), not a
-    /// child of the browser's.
-    floating: bool,
 }
-
-/// Width of the card of a dragged tab, in DIPs.
-const CARD_WIDTH_DIP: i32 = 220;
-const CARD_HEIGHT_DIP: i32 = 32;
 
 impl StatusBubble {
     /// Makes the (hidden) line in the window `parent`.
     pub fn new(parent: isize) -> Option<StatusBubble> {
-        Self::make(parent, false)
-    }
-
-    /// Makes the (hidden) card of a tab dragged out of the window `owner`:
-    /// it follows the pointer over the whole screen, above every window, and
-    /// lets the pointer through.
-    pub fn new_floating(owner: isize) -> Option<StatusBubble> {
-        Self::make(owner, true)
-    }
-
-    fn make(parent: isize, floating: bool) -> Option<StatusBubble> {
         static REGISTER: Once = Once::new();
         // SAFETY: a window class of this module and a child window of the
         // browser's, made and used on the window thread.
@@ -89,23 +69,11 @@ impl StatusBubble {
                 };
                 RegisterClassW(&class);
             });
-            let (ex_style, style): (WINDOW_EX_STYLE, WINDOW_STYLE) = if floating {
-                (
-                    WS_EX_NOACTIVATE
-                        | WS_EX_TOOLWINDOW
-                        | WS_EX_TOPMOST
-                        | WS_EX_LAYERED
-                        | WS_EX_TRANSPARENT,
-                    WS_POPUP,
-                )
-            } else {
-                (WS_EX_NOACTIVATE, WS_CHILD | WS_CLIPSIBLINGS)
-            };
             let hwnd = CreateWindowExW(
-                ex_style,
+                WS_EX_NOACTIVATE,
                 CLASS,
                 PCWSTR::null(),
-                style,
+                WS_CHILD | WS_CLIPSIBLINGS,
                 0,
                 0,
                 0,
@@ -123,14 +91,7 @@ impl StatusBubble {
                 font_dpi: 0,
             });
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(painted) as isize);
-            if floating {
-                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 235, LWA_ALPHA);
-            }
-            Some(StatusBubble {
-                hwnd,
-                shown: false,
-                floating,
-            })
+            Some(StatusBubble { hwnd, shown: false })
         }
     }
 
@@ -190,53 +151,6 @@ impl StatusBubble {
                 let _ = DeleteObject(HGDIOBJ(region.0));
             }
             let _ = InvalidateRect(Some(self.hwnd), None, true);
-            if !self.shown {
-                let _ = ShowWindow(self.hwnd, SW_SHOWNA);
-                self.shown = true;
-            }
-        }
-    }
-
-    /// Shows the card of a dragged tab titled `text` centered on the screen
-    /// point `at` (physical pixels), where the toolbar's copy of the tab is.
-    pub fn show_at(&mut self, text: &str, at: (i32, i32), dark: bool) {
-        if !self.floating {
-            return;
-        }
-        // SAFETY: as in `show`.
-        unsafe {
-            let painted = &mut *(GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *mut Painted);
-            let text: Vec<u16> = text.encode_utf16().collect();
-            let changed = painted.text != text || painted.dark != dark;
-            painted.text = text;
-            painted.dark = dark;
-            let dpi = GetDpiForWindow(self.hwnd).max(96);
-            let px = |dip: i32| dip * dpi as i32 / 96;
-            ensure_font(painted, dpi);
-            let (width, height) = (px(CARD_WIDTH_DIP), px(CARD_HEIGHT_DIP));
-            let _ = SetWindowPos(
-                self.hwnd,
-                Some(HWND_TOPMOST),
-                at.0 - width / 2,
-                at.1 - height / 2,
-                width,
-                height,
-                SWP_NOACTIVATE,
-            );
-            if !self.shown || changed {
-                let region = CreateRoundRectRgn(
-                    0,
-                    0,
-                    width + 1,
-                    height + 1,
-                    px(RADIUS_DIP) * 2,
-                    px(RADIUS_DIP) * 2,
-                );
-                if SetWindowRgn(self.hwnd, Some(region), true) == 0 {
-                    let _ = DeleteObject(HGDIOBJ(region.0));
-                }
-                let _ = InvalidateRect(Some(self.hwnd), None, true);
-            }
             if !self.shown {
                 let _ = ShowWindow(self.hwnd, SW_SHOWNA);
                 self.shown = true;
