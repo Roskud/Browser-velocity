@@ -75,6 +75,13 @@ for (let i = 0; i < 3; i++) {
 const PAGE2: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Velocity Test Page 2</title></head>
 <body><p>page two</p></body></html>"#;
 
+/// A page that asks the user at once, and writes the answer into its title.
+const DIALOG_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Velocity Dialog Page</title></head>
+<body><p>dialog</p><script>
+var answer = prompt("Velocity asks: your name?", "Ann");
+document.title = "Velocity Dialog: " + (confirm("Velocity asks: sure?") ? "yes" : "no") + " " + answer;
+</script></body></html>"#;
+
 const PAGE3: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Velocity Test Page 3</title></head>
 <body><p>page three</p></body></html>"#;
 
@@ -409,6 +416,12 @@ fn serve(
             "",
             PAGE2.as_bytes().to_vec(),
         ),
+        "/dialog-page" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            "",
+            DIALOG_PAGE.as_bytes().to_vec(),
+        ),
         "/page3" => (
             "200 OK",
             "text/html; charset=utf-8",
@@ -626,6 +639,7 @@ pub struct SelfTest {
     translate_answer: Arc<std::sync::Mutex<Option<String>>>,
     /// Progress of the find step, and the selected match it saw first.
     find_phase: u8,
+    dialog_tab: Option<TabId>,
     find_first: u32,
     /// The tab of the stand-in script step.
     surrogate_tab: Option<TabId>,
@@ -1025,6 +1039,11 @@ impl SelfTest {
                     run: step_zoom,
                 },
                 Step {
+                    name: "page_dialogs_are_asked_in_a_bar_of_the_tab",
+                    timeout: second(20),
+                    run: step_page_dialog,
+                },
+                Step {
                     name: "find_in_page_counts_matches",
                     timeout: second(20),
                     run: step_find,
@@ -1234,6 +1253,7 @@ impl SelfTest {
             translate_answer: Arc::new(std::sync::Mutex::new(None)),
             surrogate_tab: None,
             find_phase: 0,
+            dialog_tab: None,
             find_first: 0,
             language_phase: 0,
             language_initial: String::new(),
@@ -5904,6 +5924,70 @@ fn step_zoom(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
 
 /// The find bar finds with the engine's own find: the number of matches
 /// and which one is selected come back, and "next" moves on.
+/// A page's `prompt` and `confirm` are asked in a bar of its tab - in the
+/// browser's style, not in a window of the engine's - and the page gets the
+/// answers: the typed text, and "yes".
+fn step_page_dialog(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    if !cfg!(feature = "cef-engine") {
+        return Poll::Skip("WebView2 shows a page's dialogs itself".into());
+    }
+    let core = &mut app.core;
+    let Some(win) =
+        main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
+    else {
+        return Poll::Fail("no window".into());
+    };
+    if first {
+        test.dialog_tab = Some(win.open_tab(
+            core,
+            &test.server.url("/dialog-page"),
+            InsertAt::End,
+            true,
+            None,
+            DEFAULT_CONTEXT,
+        ));
+        return Poll::Pending;
+    }
+    let Some(tab) = test.dialog_tab else {
+        return Poll::Fail("no tab".into());
+    };
+    let title = win
+        .strip
+        .get(tab)
+        .map(|tab| tab.title.clone())
+        .unwrap_or_default();
+    if title == "Velocity Dialog: yes Bob" {
+        win.close_tab(core, tab);
+        return Poll::Pass(
+            "the prompt and the confirm were asked in a bar of the tab, and the page got \"Bob\" and \"yes\"".into(),
+        );
+    }
+    if title.starts_with("Velocity Dialog: ") {
+        win.close_tab(core, tab);
+        return Poll::Fail(format!("the page got other answers: {title:?}"));
+    }
+    // Answered as the user would: "Bob" typed into the prompt, then "OK".
+    let asked = win
+        .infobars
+        .shown(Some(tab))
+        .find(|bar| bar.tag.starts_with("dialog:"))
+        .map(|bar| (bar.id, bar.text_key.clone()));
+    if let Some((id, text_key)) = asked {
+        if let Some(bar) = win.remove_infobar(id) {
+            let typed = (text_key == "dialog.prompt").then_some("Bob");
+            if let Some(answer) = crate::browser::infobars::dialog_answer(&bar, "ok", typed) {
+                win.answer_dialog(
+                    answer.tab,
+                    answer.request,
+                    answer.ok,
+                    answer.text.as_deref(),
+                );
+            }
+        }
+    }
+    Poll::Pending
+}
+
 fn step_find(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     if !cfg!(windows) {
         return Poll::Skip("the engine's find is WebView2's".into());
