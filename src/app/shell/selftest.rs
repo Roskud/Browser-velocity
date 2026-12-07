@@ -565,6 +565,8 @@ pub struct SelfTest {
     minimize_phase: u8,
     #[cfg(all(windows, feature = "cef-engine"))]
     toolbar_before_crash: Option<(String, TabId, String)>,
+    #[cfg(all(windows, feature = "cef-engine"))]
+    tab_before_crash: Option<(TabId, String, String, crate::webview::events::ViewId, bool)>,
     engine_exit: Option<(crate::webview::events::ViewId, TabId, String, String)>,
     finished: bool,
     /// The stand-in upstream proxy of the proxy steps.
@@ -1173,6 +1175,12 @@ impl SelfTest {
                     timeout: second(30),
                     run: step_toolbar_renderer_exit,
                 },
+                #[cfg(all(windows, feature = "cef-engine"))]
+                Step {
+                    name: "crashed_tab_reloads_in_a_new_renderer",
+                    timeout: second(30),
+                    run: step_tab_renderer_exit,
+                },
                 Step {
                     name: "engine_crash_is_recovered_from",
                     timeout: second(60),
@@ -1190,6 +1198,8 @@ impl SelfTest {
             minimize_phase: 0,
             #[cfg(all(windows, feature = "cef-engine"))]
             toolbar_before_crash: None,
+            #[cfg(all(windows, feature = "cef-engine"))]
+            tab_before_crash: None,
             engine_exit: None,
             finished: false,
             proxy: None,
@@ -8593,6 +8603,56 @@ fn step_session(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             }
         }
         None => Poll::Pending,
+    }
+}
+
+#[cfg(all(windows, feature = "cef-engine"))]
+fn step_tab_renderer_exit(test: &mut SelfTest, app: &mut App, _first: bool) -> Poll {
+    let Some(id) = app.current_window_id() else {
+        return Poll::Fail("no browser window".into());
+    };
+    let Some(win) = app.windows.get_mut(&id) else {
+        return Poll::Fail("browser window disappeared".into());
+    };
+    if test.tab_before_crash.is_none() {
+        let Some((tab, url, title, loading)) = active_tab(win) else {
+            return Poll::Fail("no active tab".into());
+        };
+        if loading || title.is_empty() {
+            return Poll::Pending;
+        }
+        let Some(view) = win.active_view() else {
+            return Poll::Fail("no active page view".into());
+        };
+        test.tab_before_crash = Some((tab, url, title, view.id, false));
+        view.devtools_call("Page.crash", "{}", |_| {});
+        return Poll::Pending;
+    }
+    let Some((tab, url, title, old_view, reloading)) = &mut test.tab_before_crash else {
+        return Poll::Pending;
+    };
+    let Some(shown) = win.strip.get(*tab) else {
+        return Poll::Fail("crashed tab disappeared".into());
+    };
+    if !*reloading {
+        if shown.state == TabState::Crashed {
+            *reloading = true;
+            win.reload_tab(&mut app.core, *tab, false);
+        }
+        return Poll::Pending;
+    }
+    if shown.state == TabState::Live
+        && !shown.loading
+        && shown.url == *url
+        && shown.title == *title
+        && win.active_view().is_some_and(|view| view.id != *old_view)
+        && win.chrome_ready()
+    {
+        Poll::Pass(
+            "crashed tab reloaded its original page in a new view with the toolbar ready".into(),
+        )
+    } else {
+        Poll::Pending
     }
 }
 
