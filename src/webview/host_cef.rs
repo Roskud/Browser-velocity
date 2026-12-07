@@ -826,7 +826,11 @@ fn create_page_view(
         &*context_of(context, spec.private)?,
         owner,
         Options {
-            chrome_style: extension.is_some(),
+            // Chrome's runtime for an extension's window, and for the tabs
+            // of a profile that runs extensions: chrome.tabs, sendMessage
+            // and the rest of what an extension asks about tabs know only
+            // pages of Chrome's runtime. A private tab runs none.
+            chrome_style: extension.is_some() || (context.extensions && !spec.private),
             visible: spec.visible,
             background: if extension.is_some() {
                 EXTENSION_BACKGROUND
