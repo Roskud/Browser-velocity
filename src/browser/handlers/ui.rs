@@ -22,6 +22,7 @@ const POPUP_KINDS: &[&str] = &[
     "main_menu",
     "tab_menu",
     "tab_search",
+    "tab_card",
     "bookmark_folder",
     "bookmark_menu",
     "bookmark",
@@ -238,9 +239,19 @@ pub fn handle(
             struct Close {
                 #[serde(default)]
                 reason: String,
+                /// Closes the popup only if it is of this kind: the toolbar
+                /// takes away a tab's card, never a menu opened meanwhile.
+                #[serde(default)]
+                kind: Option<String>,
+            }
+            let close = args::<Close>(raw).ok();
+            if let Some(kind) = close.as_ref().and_then(|close| close.kind.as_deref()) {
+                if win.overlay_kind() != Some(kind) {
+                    return done();
+                }
             }
             // Why the popup closed itself is for the log only.
-            let why = match args::<Close>(raw).map(|close| close.reason) {
+            let why = match close.map(|close| close.reason).ok_or(()) {
                 Ok(reason) if reason == "blur" => "the popup lost the focus",
                 Ok(reason) if reason == "escape" => "Escape in the popup",
                 _ => "the popup closed itself",
@@ -379,6 +390,24 @@ fn popup_data(win: &BrowserWindow, core: &Core, kind: &str, data: Value) -> Valu
                 .take(4096)
                 .collect();
             json!({ "text": text })
+        }
+        // What the card under the pointer says of a tab: the host's own
+        // facts of it, never what the toolbar said.
+        "tab_card" => {
+            let id = data.get("id").and_then(Value::as_u64).unwrap_or(0);
+            match win.strip.get(id) {
+                Some(tab) => json!({
+                    "id": tab.id,
+                    "title": tab.title,
+                    "url": tab.url,
+                    "state": tab.state,
+                    "proxied": tab.context != crate::tabs::DEFAULT_CONTEXT,
+                    "audible": tab.audible,
+                    "muted": tab.muted,
+                    "blocked": tab.blocked,
+                }),
+                None => json!({}),
+            }
         }
         "tab_menu" | "bookmark_menu" => {
             json!({ "id": data.get("id").and_then(Value::as_u64).unwrap_or(0) })

@@ -413,6 +413,34 @@ const views = {
     return node;
   },
 
+  /** What a tab under the pointer is: its title, its site, and how it is. */
+  tab_card(data) {
+    if (!data.id) return null;
+    const url = data.url || "";
+    let site = url;
+    try {
+      const parsed = new URL(url);
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") site = parsed.host;
+    } catch {
+      // Kept as it was given.
+    }
+    const facts = [];
+    const fact = (name, text, kind) => facts.push(h(`div.tab-card-fact${kind ? "." + kind : ""}`, icon(name), h("span", { text })));
+    if (data.state === "sleeping") fact("moon", t("tabcard.sleeping"));
+    if (data.state === "unloaded") fact("moon", t("tabcard.unloaded"));
+    if (data.state === "crashed") fact("alert", t("tabcard.crashed"), "warn");
+    if (data.proxied) fact("proxy", t("tabcard.proxied"), "accent");
+    if (data.muted) fact("volume-off", t("tabcard.muted"));
+    else if (data.audible) fact("volume", t("tabcard.audible"));
+    if (data.blocked > 0) fact("shield", t("tabcard.blocked", { count: data.blocked }));
+    return h(
+      "div.tab-card",
+      h("div.tab-card-title", { text: data.title || site }),
+      site && site !== data.title ? h("div.tab-card-site", { text: site }) : null,
+      facts.length ? h("div.tab-card-facts", facts) : null
+    );
+  },
+
   async tab_menu(data) {
     const { tabs, closed_count: closedCount, windows: otherWindows = [] } = await call("tabs.list");
     const tab = tabs.find((candidate) => candidate.id === data.id);

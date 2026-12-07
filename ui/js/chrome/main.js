@@ -123,8 +123,57 @@ function createTabNode(id) {
       data: { id },
     });
   });
-  node.addEventListener("pointerdown", (event) => beginTabPointer(event, node, id));
+  node.addEventListener("pointerdown", (event) => {
+    hideTabCard();
+    beginTabPointer(event, node, id);
+  });
+  node.addEventListener("pointerenter", (event) => {
+    if (event.pointerType === "mouse") tabCardWanted(node, id);
+  });
+  node.addEventListener("pointerleave", () => tabCardLeft(id));
+  node.addEventListener("contextmenu", hideTabCard);
   return node;
+}
+
+// ---------------------------------------------------------------- tab card --
+// The card of the tab under the pointer: shown after a rest of the pointer
+// on a tab, and at once on the next tab while one is shown; it takes no
+// keyboard and never the place of a menu (the host sees to both).
+
+const TAB_CARD_DELAY_MS = 600;
+/** Pointer left the tab, the card is taken away after this, unless it moves
+    onto another tab meanwhile. */
+const TAB_CARD_LINGER_MS = 120;
+let tabCard = { id: null, shown: false, timer: 0, hideTimer: 0 };
+
+function tabCardWanted(node, id) {
+  clearTimeout(tabCard.timer);
+  clearTimeout(tabCard.hideTimer);
+  if (node.classList.contains("dragging")) return;
+  const open = () => {
+    tabCard.id = id;
+    tabCard.shown = true;
+    send("overlay.open", { kind: "tab_card", anchor: rectOf(node), align: "start", data: { id } });
+  };
+  if (tabCard.shown) {
+    if (tabCard.id !== id) open();
+  } else {
+    tabCard.timer = setTimeout(open, TAB_CARD_DELAY_MS);
+  }
+}
+
+function tabCardLeft(id) {
+  clearTimeout(tabCard.timer);
+  if (!tabCard.shown || tabCard.id !== id) return;
+  clearTimeout(tabCard.hideTimer);
+  tabCard.hideTimer = setTimeout(hideTabCard, TAB_CARD_LINGER_MS);
+}
+
+function hideTabCard() {
+  clearTimeout(tabCard.timer);
+  clearTimeout(tabCard.hideTimer);
+  if (tabCard.shown) send("overlay.close", { kind: "tab_card", reason: "the pointer left the tab" });
+  tabCard = { id: null, shown: false, timer: 0, hideTimer: 0 };
 }
 
 function renderTabIcon(node, tab) {
@@ -197,8 +246,9 @@ function renderTabs() {
     node.setAttribute("tabindex", active ? "0" : "-1");
     const title = tab.title || tab.url || t("chrome.new_tab");
     if (node.parts.title.textContent !== title) node.parts.title.textContent = title;
-    const tooltip = tab.url && tab.url !== title ? `${title}\n${tab.url}` : title;
-    if (node.title !== tooltip) node.title = tooltip;
+    // The card says what the tab is (see tabCardWanted); no system tooltip
+    // under it. Screen readers have the title.
+    if (node.getAttribute("aria-label") !== title) node.setAttribute("aria-label", title);
     renderTabIcon(node, tab);
 
     const audio = node.parts.audio;
@@ -1263,6 +1313,7 @@ function wire() {
   strip.addEventListener(
     "wheel",
     (event) => {
+      hideTabCard();
       if (!tabsOverflow()) return;
       const delta = Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY;
       if (!delta) return;

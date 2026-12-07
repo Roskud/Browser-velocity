@@ -2040,3 +2040,29 @@ test.describe("tab animations", () => {
   });
 });
 
+
+test("a rest of the pointer on a tab shows its card, the next tab's at once, and leaving takes only the card away", async ({ page }) => {
+  const errors = await open(page);
+  const cards = () =>
+    page.evaluate(() => window.__mock.calls.filter((c) => c.cmd === "overlay.open" && c.args.kind === "tab_card").map((c) => c.args.data.id));
+  const closes = () => page.evaluate(() => window.__mock.calls.filter((c) => c.cmd === "overlay.close").map((c) => c.args));
+  const tabs = page.locator(".tab");
+  await expect(tabs.nth(1)).not.toHaveAttribute("title", /./);
+  await expect(tabs.nth(1)).toHaveAttribute("aria-label", "Rust Programming Language");
+
+  await tabs.nth(1).hover();
+  expect(await cards()).toEqual([]);
+  await expect.poll(cards).toEqual([2]);
+  await tabs.nth(2).hover();
+  await expect.poll(cards).toEqual([2, 3]);
+
+  await page.mouse.move(640, 200);
+  await expect.poll(closes).toEqual([{ kind: "tab_card", reason: "the pointer left the tab" }]);
+
+  // A press on a tab takes the card away before anything else.
+  await tabs.nth(3).hover();
+  await expect.poll(cards).toEqual([2, 3, 4]);
+  await tabs.nth(3).click();
+  await expect.poll(async () => (await closes()).length).toBe(2);
+  expect(errors).toEqual([]);
+});

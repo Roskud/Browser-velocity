@@ -891,3 +891,55 @@ html[data-animations="on"][data-popup-motion="on"] .popup.entering > * {
   order: 9;
   margin-left: 4px;
 }
+
+/* ---- A tab's card: what the tab under the pointer is ------------------- */
+.tab-card {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  width: 280px;
+  padding: 10px 12px;
+}
+.tab-card-title {
+  display: -webkit-box;
+  overflow: hidden;
+  color: var(--text-1);
+  font-weight: 600;
+  line-height: 1.35;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow-wrap: anywhere;
+}
+.tab-card-site {
+  overflow: hidden;
+  color: var(--text-3);
+  font-size: var(--font-size-xs);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tab-card-facts {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+.tab-card-fact {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--text-2);
+  font-size: var(--font-size-xs);
+}
+.tab-card-fact .icon {
+  width: 13px;
+  height: 13px;
+  flex: none;
+}
+.tab-card-fact.accent .icon {
+  color: var(--accent);
+}
+.tab-card-fact.warn .icon {
+  color: var(--warn);
+}

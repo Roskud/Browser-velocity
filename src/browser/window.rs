@@ -48,6 +48,9 @@ pub use tab_move::MovingTab;
 
 /// The least time between two states sent to the toolbar.
 const STATE_GAP: std::time::Duration = std::time::Duration::from_millis(33);
+/// The popup that shows what a tab under the pointer is: it never takes a
+/// menu's place nor the keyboard (see `open_overlay`).
+const TAB_CARD: &str = "tab_card";
 
 /// The toolbar's height as the window follows it: the latest height its
 /// document reported, and the number of the state snapshot it was measured
@@ -2219,8 +2222,14 @@ impl BrowserWindow {
                 return;
             }
         }
+        // The card of a tab under the pointer never takes the place of a
+        // popup the user opened, and one card takes another's place.
+        let open_kind = self.overlay_open.as_ref().map(|o| o.kind.as_str());
+        if kind == TAB_CARD && open_kind.is_some_and(|open| open != TAB_CARD) {
+            return;
+        }
         // Clicking the button of the popup that is already open closes it.
-        if self.overlay_open.as_ref().map(|o| o.kind.as_str()) == Some(kind) && request.is_none() {
+        if kind != TAB_CARD && open_kind == Some(kind) && request.is_none() {
             self.close_overlay(core, "its button was pressed again");
             return;
         }
@@ -2315,8 +2324,11 @@ impl BrowserWindow {
             if first {
                 overlay.raise();
                 overlay.set_visible(true);
-                self.focus_later.set(false);
-                overlay.focus();
+                // A tab's card only shows: the keyboard stays where it is.
+                if open.kind != TAB_CARD {
+                    self.focus_later.set(false);
+                    overlay.focus();
+                }
             }
         }
     }
@@ -2490,7 +2502,8 @@ impl BrowserWindow {
             overlay.set_visible(false);
         }
         self.overlay_event("overlay.hide", &json!({}));
-        if open.shown && refocus {
+        // A tab's card never had the keyboard to give back.
+        if open.shown && refocus && open.kind != TAB_CARD {
             if let Some(view) = self.active_view() {
                 view.focus();
             }

@@ -2223,3 +2223,26 @@ test.describe("popup animations", () => {
   });
 });
 
+
+test("a tab's card says its title, its site and how it is", async ({ page }) => {
+  const errors = await openPopup(page, "tab_card", {
+    id: 3,
+    title: "A page <b>title</b>",
+    url: "https://пример.рф/path?q=1",
+    state: "sleeping",
+    proxied: true,
+    audible: false,
+    muted: true,
+    blocked: 4,
+  });
+  await expect(page.locator(".tab-card-title")).toHaveText("A page <b>title</b>");
+  await expect(page.locator(".tab-card-site")).toHaveText(new URL("https://пример.рф/").host);
+  await expect(page.locator(".tab-card-fact")).toHaveText(["Sleeping to save memory", "Through its own proxy", "Muted", "Blocked: 4"]);
+  expect(errors).toEqual([]);
+});
+
+test("a tab's card of a tab the host no longer has closes", async ({ page }) => {
+  await openPopup(page, "tab_card", { id: 5, title: "x", url: "https://a.example/" });
+  await page.evaluate(() => window.__mock.emit("overlay.show", { kind: "tab_card", data: {}, generation: 8, max_width: 900, max_height: 600, anchor_width: 640 }));
+  await expect.poll(() => page.evaluate(() => window.__mock.count("overlay.close"))).toBe(1);
+});
