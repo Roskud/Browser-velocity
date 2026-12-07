@@ -668,6 +668,9 @@ pub struct SelfTest {
     /// until then by the browser process and by the engine (ms).
     #[cfg(all(windows, feature = "cef-engine"))]
     idle_cef_pumps: (u64, u64),
+    /// Processor time of each engine process when the idle measurement
+    /// began: pid -> (kind, ms).
+    idle_engine_start: std::collections::HashMap<u32, (String, u64)>,
     idle_settle: Option<Instant>,
     idle_start: Option<(Instant, u64, u64)>,
     /// Progress of the page-menu step, what its menu looked like and which
@@ -1239,6 +1242,11 @@ impl SelfTest {
                     run: step_site_switch,
                 },
                 Step {
+                    name: "idle_with_extensions_allowed",
+                    timeout: second(30),
+                    run: step_idle_with_extensions,
+                },
+                Step {
                     name: "private_window_leaves_no_history",
                     timeout: second(40),
                     run: step_private,
@@ -1306,6 +1314,7 @@ impl SelfTest {
             webrtc: None,
             #[cfg(all(windows, feature = "cef-engine"))]
             idle_cef_pumps: (0, 0),
+            idle_engine_start: std::collections::HashMap::new(),
             idle_settle: None,
             idle_start: None,
             menu_phase: 0,
@@ -8421,6 +8430,12 @@ fn step_idle(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         {
             test.idle_cef_pumps = crate::webview::cef::pump_counts();
         }
+        test.idle_engine_start = app
+            .core
+            .engine_processes()
+            .into_iter()
+            .map(|process| (process.pid, (process.kind, process.usage.cpu_ms)))
+            .collect();
         test.idle_start = Some((Instant::now(), own, engine_cpu_ms(app)));
         return Poll::Pending;
     }
@@ -8450,12 +8465,41 @@ fn step_idle(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             fallback - start_fallback
         )
     };
+    // Which of the engine's processes used it, by kind (a process made
+    // during the measurement counts from nothing).
+    let detail = {
+        let mut by_kind: std::collections::BTreeMap<String, (u64, usize)> = Default::default();
+        for process in app.core.engine_processes() {
+            let before = test
+                .idle_engine_start
+                .get(&process.pid)
+                .map_or(0, |(_, ms)| *ms);
+            let used = process.usage.cpu_ms.saturating_sub(before);
+            let entry = by_kind.entry(process.kind).or_default();
+            entry.0 += used;
+            entry.1 += 1;
+        }
+        let parts: Vec<String> = by_kind
+            .iter()
+            .map(|(kind, (ms, count))| format!("{kind} x{count} {ms} ms"))
+            .collect();
+        format!("{detail}; engine by kind: {}", parts.join(", "))
+    };
     // A tenth of a core for an idle window is far more than the event loop
     // and the self-test's own polling can account for.
     if own_used * 10 > wall_ms {
         return Poll::Fail(format!("{detail} - the browser process is busy while idle"));
     }
     Poll::Pass(detail)
+}
+
+/// The idle measurement again once extensions have run, with the tabs as
+/// the engine runs them then: what extensions cost while nothing happens.
+fn step_idle_with_extensions(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    if first && !app.core.extensions_allowed {
+        return Poll::Skip("this run allows no extensions".into());
+    }
+    step_idle(test, app, first)
 }
 
 /// What the Performance page says about the graphics, read on a real
