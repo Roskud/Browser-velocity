@@ -513,11 +513,13 @@ pub fn run(report: &Path) -> i32 {
         if (step == Step::Done && private_closed) || timed_out {
             view.take();
             private_view.take();
-            let failure = timed_out.then(|| format!("timed out in step {step:?}"));
-            let ok = write_report(&report, &found.borrow(), failure.as_deref(), started);
+            let mut failure = timed_out.then(|| format!("timed out in step {step:?}"));
             if let Some(rt) = runtime.take() {
-                rt.shutdown();
+                if !rt.shutdown() {
+                    failure = Some("CEF windows did not close before shutdown".into());
+                }
             }
+            let ok = write_report(&report, &found.borrow(), failure.as_deref(), started);
             std::process::exit(if ok { 0 } else { 1 });
         }
         *control_flow = ControlFlow::WaitUntil(find_at.map_or(next, |at| at.min(next)));
@@ -537,7 +539,9 @@ fn write_report(path: &Path, found: &Found, failure: Option<&str>, started: Inst
         .as_ref()
         .and_then(|path| std::fs::read(path).ok());
     let zone = found.download_path.as_deref().and_then(zone_identifier);
+    let (secondary_created, secondary_closed) = super::secondary_browser_counts();
     let mut report = json!({
+        "secondary_browsers": { "created": secondary_created, "closed": secondary_closed },
         "runtime_style": if std::env::var_os("VELOCITY_CEF_CHECK_CHROME").is_some() { "chrome" } else { "alloy" },
         "created_ms": found.created_ms,
         "title_ms": found.title_ms,
@@ -574,6 +578,10 @@ fn write_report(path: &Path, found: &Found, failure: Option<&str>, started: Inst
         "events": found.events,
     });
     let checks = [
+        (
+            "secondary_browsers_closed",
+            secondary_created == secondary_closed,
+        ),
         ("browser_created", found.created_ms.is_some()),
         ("page_title", found.title_ms.is_some()),
         ("script_ran", found.script_ms.is_some()),

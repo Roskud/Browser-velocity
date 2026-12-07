@@ -2555,7 +2555,9 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
                 tracing::info!("exiting");
                 // CEF last, its pages gone with the windows.
                 #[cfg(feature = "cef-engine")]
-                crate::webview::cef::stop();
+                if !crate::webview::cef::stop() {
+                    std::process::exit(1);
+                }
             }
             _ => {}
         }

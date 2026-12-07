@@ -18,6 +18,7 @@ pub mod view;
 
 use std::{
     cell::Cell,
+    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -29,6 +30,10 @@ thread_local! {
     /// Pages of CEF's that live now (made, not yet closed).
     static LIVE_BROWSERS: Cell<usize> = const { Cell::new(0) };
     static PUMP_COUNTS: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+    /// Chrome windows created internally, including an extension's tabs.
+    static SECONDARY_BROWSERS: std::cell::RefCell<BTreeMap<i32, Browser>> =
+        const { std::cell::RefCell::new(BTreeMap::new()) };
+    static SECONDARY_COUNTS: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
     /// CEF as the browser runs it: started once, on the main thread.
     static RUNTIME: std::cell::RefCell<Option<Runtime>> = const { std::cell::RefCell::new(None) };
 }
@@ -46,6 +51,11 @@ pub(crate) fn browser_gone() {
 /// How many pages of CEF's live now.
 pub fn live_browsers() -> usize {
     LIVE_BROWSERS.get()
+}
+
+/// Native Chrome windows observed by the default client's lifecycle handler.
+pub(crate) fn secondary_browser_counts() -> (u64, u64) {
+    SECONDARY_COUNTS.get()
 }
 
 /// Starts CEF for the browser (once; later calls change nothing).
@@ -88,10 +98,8 @@ pub(crate) fn pump_counts() -> (u64, u64) {
 }
 
 /// Stops CEF, after its pages have closed.
-pub fn stop() {
-    if let Some(runtime) = RUNTIME.take() {
-        runtime.shutdown();
-    }
+pub fn stop() -> bool {
+    RUNTIME.take().is_none_or(Runtime::shutdown)
 }
 
 /// Longest wait between two turns of CEF's work while it runs (as cefclient
@@ -135,12 +143,56 @@ pub struct RuntimeSettings {
 /// after a delay. Called from any thread.
 pub type Wake = Arc<dyn Fn(Duration) + Send + Sync>;
 
+wrap_life_span_handler! {
+    struct SecondaryLife;
+
+    impl LifeSpanHandler {
+        fn on_after_created(&self, browser: Option<&mut Browser>) {
+            if let Some(browser) = browser {
+                let id = browser.identifier();
+                SECONDARY_BROWSERS.with_borrow_mut(|browsers| {
+                    browsers.insert(id, browser.clone());
+                });
+                let (created, closed) = SECONDARY_COUNTS.get();
+                SECONDARY_COUNTS.set((created + 1, closed));
+                tracing::debug!(id, "a secondary Chrome browser was created");
+            }
+        }
+
+        fn on_before_close(&self, browser: Option<&mut Browser>) {
+            if let Some(browser) = browser {
+                let id = browser.identifier();
+                SECONDARY_BROWSERS.with_borrow_mut(|browsers| {
+                    browsers.remove(&id);
+                });
+                let (created, closed) = SECONDARY_COUNTS.get();
+                SECONDARY_COUNTS.set((created, closed + 1));
+                tracing::debug!(id, "a secondary Chrome browser closed");
+            }
+        }
+    }
+}
+
+wrap_client! {
+    struct SecondaryClient;
+
+    impl Client {
+        fn life_span_handler(&self) -> Option<LifeSpanHandler> {
+            Some(SecondaryLife::new())
+        }
+    }
+}
+
 wrap_browser_process_handler! {
     struct ProcessHandler {
         wake: Wake,
     }
 
     impl BrowserProcessHandler {
+        fn default_client(&self) -> Option<Client> {
+            Some(SecondaryClient::new())
+        }
+
         fn on_schedule_message_pump_work(&self, delay_ms: i64) {
             (self.wake)(Duration::from_millis(delay_ms.max(0) as u64));
         }
@@ -539,12 +591,35 @@ impl Runtime {
     }
 
     /// Stops CEF: every browser must have closed (`on_before_close`).
-    pub fn shutdown(self) {
-        // What is still queued is done first, as CEF asks.
-        for _ in 0..10 {
+    pub fn shutdown(self) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut idle_since = None;
+        loop {
+            let secondary = SECONDARY_BROWSERS
+                .with_borrow(|browsers| browsers.values().cloned().collect::<Vec<_>>());
+            for browser in secondary {
+                if let Some(host) = browser.host() {
+                    host.close_browser(1);
+                }
+            }
             do_message_loop_work();
+            let closed = live_browsers() == 0 && SECONDARY_BROWSERS.with_borrow(BTreeMap::is_empty);
+            if closed {
+                let since = idle_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= Duration::from_millis(50) {
+                    break;
+                }
+            } else {
+                idle_since = None;
+            }
+            if Instant::now() >= deadline {
+                tracing::error!("CEF windows did not finish closing before shutdown");
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
         }
         shutdown();
+        true
     }
 }
 
