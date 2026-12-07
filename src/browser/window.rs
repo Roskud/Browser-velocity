@@ -284,7 +284,7 @@ pub struct BrowserWindow {
     /// A WebView created ahead of need, holding nothing but the engine's
     /// initial empty document. The next tab that needs a view in the default
     /// context takes it instead of waiting for a new one to be created.
-    spare: Option<ContentView>,
+    pub(crate) spare: Option<ContentView>,
     /// Closed tabs whose WebView is kept until its downloads finish.
     detached: HashMap<ViewId, ContentView>,
     /// Popups that were not opened because no user gesture was behind them,

@@ -78,6 +78,7 @@ pub fn create_extension_popup_view(
                 filter: Default::default(),
                 tracking: Default::default(),
                 password_assist: false,
+                extensions_run: false,
             },
         },
         sink,

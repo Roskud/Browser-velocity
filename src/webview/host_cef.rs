@@ -921,13 +921,16 @@ fn create_page_view(
         owner,
         Options {
             // Chrome's runtime for an extension's window, and for the tabs
-            // of a profile that runs extensions: chrome.tabs, sendMessage
+            // of a profile where an extension runs: chrome.tabs, sendMessage
             // and the rest of what an extension asks about tabs know only
             // pages of Chrome's runtime. A private tab runs none. (What the
             // self-test once took for such tabs going around a proxy was an
             // ordinary tab's own icon request, counted with the proxy's, and
             // WebRTC before its policy was the profile's.)
-            chrome_style: extension.is_some() || (context.extensions && !spec.private),
+            // Only where an extension runs: a tab of Chrome's runtime costs
+            // the browser more while idle (services of Chrome's per tab).
+            chrome_style: extension.is_some()
+                || (context.extensions && spec.settings.extensions_run && !spec.private),
             visible: spec.visible,
             background: if extension.is_some() {
                 EXTENSION_BACKGROUND

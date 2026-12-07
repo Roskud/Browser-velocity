@@ -2499,6 +2499,37 @@ impl BrowserWindow {
     }
 
     /// Drops a tab's WebView without touching the tab (crash recovery).
+    /// The tabs' views were made before an extension ran in the profile:
+    /// on CEF those pages are not ones extensions see (`chrome.tabs`). The
+    /// views of web pages are made again - the active tab's page loads
+    /// again at once, the others when they are next shown - and so is the
+    /// spare view.
+    pub fn remake_tab_views(&mut self, core: &mut Core) {
+        if self.private {
+            return;
+        }
+        self.spare = None;
+        let active = self.strip.active_id();
+        let ids: Vec<TabId> = self.views.keys().copied().collect();
+        for id in ids {
+            // The browser's own pages are none of the extensions' to see,
+            // and one may be busy (the extensions page installing one).
+            let Some(url) = self
+                .strip
+                .get(id)
+                .map(|tab| tab.url.clone())
+                .filter(|url| crate::navigation::is_web_url(url))
+            else {
+                continue;
+            };
+            self.discard_view(id);
+            if Some(id) == active {
+                self.navigate_display(core, id, &url, false, false);
+            }
+        }
+        self.mark_dirty();
+    }
+
     fn discard_view(&mut self, id: TabId) {
         self.forget_page_token(id);
         self.remove_view(id);

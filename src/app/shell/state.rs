@@ -706,6 +706,11 @@ impl Core {
             password_assist: self.settings.password_autofill
                 || self.settings.password_offer_save
                 || self.settings.password_suggest,
+            extensions_run: self.extensions_allowed
+                && self
+                    .extensions_wanted
+                    .iter()
+                    .any(|extension| extension.enabled),
         }
     }
 

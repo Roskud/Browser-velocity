@@ -143,7 +143,17 @@ impl App {
             move |app, read| {
                 match read {
                     Ok((installed, wanted)) => {
+                        // The first extension to run on CEF: the tabs made
+                        // before it are made again as pages it sees.
+                        let ran = app.core.content_settings().extensions_run;
                         app.core.extensions_wanted = wanted;
+                        let runs = app.core.content_settings().extensions_run;
+                        if cfg!(all(windows, feature = "cef-engine")) && runs && !ran {
+                            let core = &mut app.core;
+                            for win in app.windows.values_mut() {
+                                win.remake_tab_views(core);
+                            }
+                        }
                         app.core.extensions_installed = installed;
                         app.extensions_changed();
                     }

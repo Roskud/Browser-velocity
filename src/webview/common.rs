@@ -319,6 +319,9 @@ pub struct ContentSettings {
     /// Web pages get the password page script (`passwords::assist`): saved
     /// passwords may be offered to them, or what they sign in with saved.
     pub password_assist: bool,
+    /// An extension is set to run in the profile: its tabs are to be what
+    /// extensions see (on CEF, pages of Chrome's runtime).
+    pub extensions_run: bool,
 }
 
 pub struct ContentSpec {
