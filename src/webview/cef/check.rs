@@ -145,6 +145,9 @@ struct Found {
     popup_script: Option<String>,
     popup_id: Option<String>,
     popup_storage: bool,
+    early_close_wanted: u32,
+    early_close_created: u32,
+    early_close_closed: u32,
 }
 
 enum Wakeup {
@@ -278,6 +281,7 @@ pub fn run(report: &Path) -> i32 {
             ..Default::default()
         },
     );
+    let mut early_closed = check_early_close(&window, &context, &found, chrome_style);
 
     // Optional real-extension probe: use the production popup factory, not
     // a bare CEF view. The caller supplies an extension loaded into this
@@ -605,7 +609,13 @@ pub fn run(report: &Path) -> i32 {
         }
         let timed_out = started.elapsed() > LIMIT;
         let popup_ready = !found.borrow().popup_requested || (found.borrow().popup_script.is_some() && found.borrow().popup_storage);
-        if (step == Step::Done && private_closed && popup_ready) || timed_out {
+        let early_close_ready = {
+            let found = found.borrow();
+            found.early_close_created == found.early_close_wanted
+                && found.early_close_closed == found.early_close_wanted
+        };
+        if (step == Step::Done && private_closed && popup_ready && early_close_ready) || timed_out {
+            early_closed.clear();
             popup.take();
             view.take();
             private_view.take();
@@ -618,6 +628,68 @@ pub fn run(report: &Path) -> i32 {
         }
         *control_flow = ControlFlow::WaitUntil(find_at.map_or(next, |at| at.min(next)));
     })
+}
+
+/// Close before creation, then from inside OnAfterCreated itself. CEF
+/// still has initialization work after that callback returns.
+fn check_early_close(
+    window: &tao::window::Window,
+    context: &super::context::Context,
+    found: &Rc<RefCell<Found>>,
+    chrome_style: bool,
+) -> Vec<Rc<RefCell<Option<ContentView>>>> {
+    found.borrow_mut().early_close_wanted = 2;
+    [false, true]
+        .into_iter()
+        .map(|inside_created| {
+            let slot: Rc<RefCell<Option<ContentView>>> = Rc::default();
+            let weak = Rc::downgrade(&slot);
+            let found = found.clone();
+            let view = ContentView::create_with(
+                window.hwnd(),
+                Pixels {
+                    width: 1,
+                    height: 1,
+                    ..Default::default()
+                },
+                "about:blank",
+                context,
+                Owner {
+                    events: Box::new(move |event| match event {
+                        ViewEvent::Created => {
+                            found.borrow_mut().early_close_created += 1;
+                            if inside_created {
+                                if let Some(slot) = weak.upgrade() {
+                                    if let Some(view) = slot.borrow().as_ref() {
+                                        view.close();
+                                    }
+                                }
+                            }
+                        }
+                        ViewEvent::Closed => found.borrow_mut().early_close_closed += 1,
+                        _ => {}
+                    }),
+                    download_path: Box::new(|_| super::view::DownloadDecision::Refuse),
+                    navigation: Box::new(|request| request.url == "about:blank"),
+                    shortcuts: Box::new(|_| false),
+                    net: Arc::new(super::view::NetPolicy {
+                        refuse_network: true,
+                        ..Default::default()
+                    }),
+                },
+                super::view::Options {
+                    chrome_style,
+                    visible: false,
+                    ..Default::default()
+                },
+            );
+            *slot.borrow_mut() = Some(view);
+            if !inside_created {
+                slot.borrow().as_ref().expect("created view handle").close();
+            }
+            slot
+        })
+        .collect()
 }
 
 /// A real extension-management setting changes in one profile, is read
@@ -664,6 +736,7 @@ fn write_report(path: &Path, found: &Found, failure: Option<&str>, started: Inst
     let (secondary_created, secondary_closed) = super::secondary_browser_counts();
     let mut report = json!({
         "secondary_browsers": { "created": secondary_created, "closed": secondary_closed },
+        "early_close": {"wanted": found.early_close_wanted, "created": found.early_close_created, "closed": found.early_close_closed},
         "extension_popup": {"requested": found.popup_requested, "loaded": found.popup_loaded, "script": found.popup_script, "storage_roundtrip": found.popup_storage},
         "runtime_style": if std::env::var_os("VELOCITY_CEF_CHECK_CHROME").is_some() { "chrome" } else { "alloy" },
         "created_ms": found.created_ms,
@@ -768,6 +841,13 @@ fn write_report(path: &Path, found: &Found, failure: Option<&str>, started: Inst
         ),
     ];
     let mut checks = checks.to_vec();
+    if found.early_close_wanted > 0 {
+        checks.push((
+            "views_close_before_and_during_creation",
+            found.early_close_created == found.early_close_wanted
+                && found.early_close_closed == found.early_close_wanted,
+        ));
+    }
     if found.popup_requested {
         let actual = found
             .popup_script

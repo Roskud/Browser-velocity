@@ -415,6 +415,9 @@ struct Shared {
     next_waiting: Cell<u64>,
     next_eval: Cell<i32>,
     browser: RefCell<Option<Browser>>,
+    /// CEF still uses its platform delegate after OnAfterCreated returns.
+    /// Commands that can tear it down wait for the next UI task.
+    commands_ready: Cell<bool>,
     pending: RefCell<Pending>,
 }
 
@@ -631,8 +634,15 @@ wrap_life_span_handler! {
             });
             super::browser_made();
             self.shared.send(ViewEvent::Created);
-            let pending = std::mem::take(&mut *self.shared.pending.borrow_mut());
-            apply(&self.shared, pending);
+            let id = browser.identifier();
+            super::on_main_thread(move || {
+                let shared = PAGES.with_borrow(|pages| pages.get(&id).and_then(std::rc::Weak::upgrade));
+                if let Some(shared) = shared {
+                    shared.commands_ready.set(true);
+                    let pending = std::mem::take(&mut *shared.pending.borrow_mut());
+                    apply(&shared, pending);
+                }
+            });
         }
 
         fn do_close(&self, browser: Option<&mut Browser>) -> ::std::os::raw::c_int {
@@ -652,6 +662,7 @@ wrap_life_span_handler! {
         }
 
         fn on_before_close(&self, browser: Option<&mut Browser>) {
+            self.shared.commands_ready.set(false);
             if let Some(browser) = browser {
                 PAGES.with_borrow_mut(|pages| pages.remove(&browser.identifier()));
             }
@@ -1525,7 +1536,7 @@ fn document_scripts(scripts: &[String]) -> Option<DictionaryValue> {
 /// How a page's window starts.
 #[derive(Debug, Clone)]
 pub struct Options {
-    /// Enables Chrome runtime semantics for the extension compatibility probe.
+    /// Chrome runtime semantics, required by native extension pages.
     pub chrome_style: bool,
     pub visible: bool,
     /// RGBA painted before the document renders.
@@ -1584,6 +1595,7 @@ impl ContentView {
             next_devtools: Cell::new(1),
             devtools_observer: RefCell::new(None),
             browser: RefCell::new(None),
+            commands_ready: Cell::new(false),
             pending: RefCell::new(Pending::default()),
         });
         // Made once the context is set up - its proxy above all - and never
@@ -1636,7 +1648,7 @@ impl ContentView {
 
     fn ask(&self, change: impl FnOnce(&mut Pending)) {
         let mut pending = Pending::default();
-        if self.shared.browser.borrow().is_some() {
+        if self.shared.commands_ready.get() && self.shared.browser.borrow().is_some() {
             change(&mut pending);
             apply(&self.shared, pending);
         } else {
