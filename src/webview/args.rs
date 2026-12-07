@@ -137,6 +137,16 @@ pub fn check_args_are_safe(args: &str) -> Result<(), ArgsError> {
 const NO_ENGINE_LOOKUPS: &str = "--host-resolver-rules=\"MAP * ~NOTFOUND , EXCLUDE 127.0.0.1 , \
 EXCLUDE localhost , EXCLUDE *.localhost , EXCLUDE ::1 , EXCLUDE [::1]\"";
 
+/// A CEF process behind Velocity's fixed loopback gateway never needs to
+/// resolve external web names itself. A guarded tab can be added after
+/// startup, so the process must already have this rule when it starts.
+#[cfg(all(windows, feature = "cef-engine"))]
+pub(crate) fn guard_cef_gateway_dns(config: &BrowserArgsConfig, switches: &mut Vec<String>) {
+    if matches!(config.network, NetworkMode::Gateway { .. }) && !engine_lookups_blocked(config) {
+        switches.extend(split_browser_args(NO_ENGINE_LOOKUPS));
+    }
+}
+
 /// Whether the engine is kept from looking up names itself. In the strict
 /// mode - every request to the gateway, which has the proxy resolve names,
 /// and WebRTC kept to the proxy - the engine has no name to look up, yet
@@ -568,6 +578,43 @@ mod tests {
             assert!(check_args_are_safe(args).is_err(), "{args}");
         }
         check_args_are_safe("--disable-features=msWebOOUI,msPdfOOUI --disable-gpu").unwrap();
+    }
+
+    #[cfg(all(windows, feature = "cef-engine"))]
+    #[test]
+    fn cef_gateway_dns_guard_adds_rule_once_for_gateway_only() {
+        let mut gateway = config(NetworkMode::Gateway { port: 8080 });
+        gateway.kill_switch = false;
+        let mut switches = split_browser_args(&build_browser_args(&gateway).unwrap());
+        guard_cef_gateway_dns(&gateway, &mut switches);
+        assert_eq!(
+            switches
+                .iter()
+                .filter(|s| s.starts_with("--host-resolver-rules="))
+                .count(),
+            1
+        );
+
+        let mut blocked = config(NetworkMode::Gateway { port: 8080 });
+        blocked.kill_switch = true;
+        blocked.webrtc = WebRtcPolicy::DisableNonProxiedUdp;
+        assert!(engine_lookups_blocked(&blocked));
+        let mut switches = split_browser_args(&build_browser_args(&blocked).unwrap());
+        guard_cef_gateway_dns(&blocked, &mut switches);
+        assert_eq!(
+            switches
+                .iter()
+                .filter(|s| s.starts_with("--host-resolver-rules="))
+                .count(),
+            1
+        );
+
+        let direct = config(NetworkMode::Direct);
+        let mut switches = split_browser_args(&build_browser_args(&direct).unwrap());
+        guard_cef_gateway_dns(&direct, &mut switches);
+        assert!(switches
+            .iter()
+            .all(|s| !s.starts_with("--host-resolver-rules=")));
     }
 }
 

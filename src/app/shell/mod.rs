@@ -2601,6 +2601,13 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
                 app.on_window_event(window_id, event);
                 app.pump(target);
             }
+            #[cfg(feature = "cef-engine")]
+            Event::UserEvent(event @ UserEvent::Engine(_)) => {
+                // This notification only schedules CEF work. The shell's
+                // timers are serviced on NewEvents, and events CEF emits
+                // while pumping still go through their normal handlers.
+                app.on_user_event(event);
+            }
             Event::UserEvent(event) => {
                 watchdog::note("an event of a page or of the browser");
                 app.on_user_event(event);
@@ -2686,6 +2693,7 @@ fn start_engine(core: &mut Core) -> Result<(), String> {
     let mut switches = crate::webview::args::build_browser_args(&config)
         .map(|args| crate::webview::args::split_browser_args(&args))
         .map_err(|err| err.to_string())?;
+    crate::webview::args::guard_cef_gateway_dns(&config, &mut switches);
     if core.args.self_test.is_some() {
         let dir = core.paths.root().join("selftest-netlog");
         std::fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
