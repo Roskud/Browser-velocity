@@ -1,0 +1,500 @@
+//! The extensions of one request context, carried out through Chromium's own
+//! extensions page in that context (docs/CEF.md, "Подключение расширений").
+//!
+//! CEF 158 has no call that installs an extension into a context. Chromium's
+//! `chrome://extensions` does, for the profile it is opened in, through
+//! `chrome.developerPrivate`: a hidden Chrome-style page of that context is
+//! opened, and what it is to do is said to it through the DevTools protocol.
+//!
+//! - An extension is installed as an unpacked one: `loadUnpacked` asks for
+//!   its folder, and the page's folder dialog is answered with the folder
+//!   the browser keeps it in - only while that install is asked, only for
+//!   that page. Installed again from another folder, it is the same
+//!   extension (its identifier comes from the key in its manifest).
+//! - Unpacked extensions run only with the profile's developer mode on: it
+//!   is set in every context that runs extensions, before anything else.
+//! - Chromium confirms with the user every removal one extension or page
+//!   asks of another. An extension may remove itself without that: a blank
+//!   page of its own is opened, and it is asked there. The page is a file
+//!   the browser writes into the extension's folder for the moment.
+//! - What the engine has, and what it refused and why, is read back from
+//!   the page: the report says what the engine did, never what was asked.
+
+use std::{
+    cell::{Cell, RefCell},
+    collections::VecDeque,
+    path::PathBuf,
+    rc::Rc,
+};
+
+use serde_json::{json, Value};
+
+use super::{
+    context::Context,
+    view::{ContentView, DownloadDecision, NetPolicy, Options, Owner, Pixels, ViewEvent},
+};
+use crate::extensions::{
+    chromium::{
+        evaluated, load_unpacked, outcome, parse_list, script, set_enabled, EngineExtension, LIST,
+        REMOVAL_DOCUMENT, REMOVE_SELF,
+    },
+    store::Wanted,
+    sync::{self, Listed},
+    EngineReport,
+};
+
+/// The page that carries the orders out.
+pub const MANAGER_URL: &str = "chrome://extensions/";
+
+/// The preference without which unpacked extensions do not run.
+pub const DEVELOPER_MODE: &str = "extensions.ui.developer_mode";
+
+/// The page an extension removes itself from (written for the moment).
+const REMOVAL_PAGE: &str = "velocity-removal.html";
+
+/// The longest an order may take before it is given up on: the engine's
+/// answer is then reported as missing.
+const TIME_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// One thing the manager is doing.
+enum Task {
+    List,
+    Remove(String),
+    Install(Wanted),
+    SetEnabled(String, bool),
+    Report,
+}
+
+/// Who hears what the engine did.
+type Done = Box<dyn FnOnce(EngineReport)>;
+
+/// An order being carried out.
+struct Job {
+    view: RefCell<Option<ContentView>>,
+    context: Rc<Context>,
+    parent: isize,
+    tasks: RefCell<VecDeque<Task>>,
+    wanted: Vec<Wanted>,
+    renew: Vec<String>,
+    given_before: Vec<String>,
+    report: RefCell<EngineReport>,
+    done: RefCell<Option<Done>>,
+    /// The folder the page's folder dialog is answered with now.
+    folder: RefCell<Option<PathBuf>>,
+    loaded: Cell<bool>,
+    started: std::time::Instant,
+    /// Each listed extension's folder, as the engine loaded it.
+    removal_paths: RefCell<std::collections::HashMap<String, PathBuf>>,
+    /// The removal under way.
+    removal: RefCell<Option<Removal>>,
+}
+
+/// A page of an extension opened for it to remove itself.
+struct Removal {
+    id: String,
+    view: ContentView,
+    /// The page's file, and the folder if it was made for it.
+    file: PathBuf,
+    made_folder: Option<PathBuf>,
+    asked: Cell<bool>,
+}
+
+impl Removal {
+    /// Takes away what was written for the page.
+    fn clean_up(&self) {
+        let _ = std::fs::remove_file(&self.file);
+        if let Some(folder) = &self.made_folder {
+            let _ = std::fs::remove_dir(folder);
+        }
+    }
+}
+
+/// Carries out `order` in `context`, through a hidden page made in the
+/// window `parent`. `done` gets what the engine did.
+pub fn carry_out(
+    parent: isize,
+    context: Rc<Context>,
+    wanted: Vec<Wanted>,
+    renew: Vec<String>,
+    given_before: Vec<String>,
+    done: Done,
+) {
+    let job = Rc::new(Job {
+        view: RefCell::new(None),
+        context: context.clone(),
+        parent,
+        tasks: RefCell::new(VecDeque::from([Task::List])),
+        wanted,
+        renew,
+        given_before,
+        report: RefCell::new(EngineReport::default()),
+        done: RefCell::new(Some(done)),
+        folder: RefCell::new(None),
+        loaded: Cell::new(false),
+        started: std::time::Instant::now(),
+        removal_paths: RefCell::default(),
+        removal: RefCell::new(None),
+    });
+    let ready = job.clone();
+    context.when_ready(move |outcome| {
+        if let Err(err) = outcome {
+            return ready.fail(format!("the engine's profile is not ready: {err}"));
+        }
+        // Unpacked extensions run only in developer mode; without it the
+        // engine would turn every one of them off.
+        if let Err(err) = ready
+            .context
+            .set_preference(DEVELOPER_MODE, &Value::Bool(true))
+        {
+            return ready.fail(format!("the engine's developer mode is refused: {err}"));
+        }
+        ready.open();
+    });
+}
+
+impl Job {
+    fn open(self: &Rc<Self>) {
+        let events = Rc::downgrade(self);
+        let owner = Owner {
+            events: Box::new(move |event| {
+                if let Some(job) = events.upgrade() {
+                    job.on_event(event);
+                }
+            }),
+            download_path: Box::new(|_| DownloadDecision::Refuse),
+            // The manager page and nothing else.
+            navigation: Box::new(|request| request.url.starts_with(MANAGER_URL)),
+            shortcuts: Box::new(|_| false),
+            net: std::sync::Arc::new(NetPolicy::default()),
+        };
+        let view = ContentView::create_with(
+            self.parent,
+            Pixels {
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600,
+            },
+            MANAGER_URL,
+            &self.context,
+            owner,
+            Options {
+                chrome_style: true,
+                visible: false,
+                ..Options::default()
+            },
+        );
+        *self.view.borrow_mut() = Some(view);
+    }
+
+    fn on_event(self: &Rc<Self>, event: ViewEvent) {
+        match event {
+            ViewEvent::Loaded(_) if !self.loaded.replace(true) => self.next(),
+            ViewEvent::CreateFailed(err) => self.fail(format!("the manager page: {err}")),
+            ViewEvent::LoadFailed { text, .. } if !self.loaded.get() => {
+                self.fail(format!("the manager page did not load: {text}"))
+            }
+            ViewEvent::RendererGone { text, .. } => {
+                self.fail(format!("the manager page ended: {text}"))
+            }
+            // Only the folder of the install asked now; any other dialog
+            // of the page is refused.
+            ViewEvent::FileDialog { id, .. } => {
+                let folder = self.folder.borrow_mut().take();
+                if let Some(view) = self.view.borrow().as_ref() {
+                    view.choose_files(id, folder.map(|folder| vec![folder]));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn evaluate(
+        self: &Rc<Self>,
+        expression: String,
+        then: impl FnOnce(&Rc<Self>, Result<Value, String>) + 'static,
+    ) {
+        let Some(view) = self.view.borrow().clone() else {
+            return;
+        };
+        let job = self.clone();
+        let params = json!({
+            "expression": expression,
+            "awaitPromise": true,
+            "returnByValue": true,
+        })
+        .to_string();
+        view.devtools_call("Runtime.evaluate", &params, move |answer| {
+            then(&job, outcome(answer));
+        });
+    }
+
+    /// The next task, or the end.
+    fn next(self: &Rc<Self>) {
+        if self.started.elapsed() > TIME_LIMIT {
+            return self.fail("the engine took too long".into());
+        }
+        let task = self.tasks.borrow_mut().pop_front();
+        match task {
+            None => self.finish(),
+            Some(Task::List) => self.evaluate(script(LIST), |job, answer| {
+                match answer.and_then(|value| parse_list(&value)) {
+                    Ok(list) => job.plan(&list),
+                    Err(err) => job.fail(format!("the engine did not list its extensions: {err}")),
+                }
+            }),
+            Some(Task::Install(wanted)) => {
+                *self.folder.borrow_mut() = Some(wanted.path.clone());
+                self.evaluate(load_unpacked(), move |job, answer| {
+                    job.folder.borrow_mut().take();
+                    if let Err(err) = answer {
+                        job.report
+                            .borrow_mut()
+                            .refused
+                            .push((wanted.id.clone(), err));
+                    }
+                    job.next();
+                });
+            }
+            Some(Task::SetEnabled(id, enabled)) => {
+                self.evaluate(set_enabled(&id, enabled), move |job, answer| {
+                    if let Err(err) = answer {
+                        job.report.borrow_mut().refused.push((id, err));
+                    }
+                    job.next();
+                });
+            }
+            Some(Task::Remove(id)) => self.remove(id),
+            Some(Task::Report) => self.evaluate(script(LIST), |job, answer| {
+                match answer.and_then(|value| parse_list(&value)) {
+                    Ok(list) => job.read_back(&list),
+                    Err(err) => job.fail(format!("the engine did not list its extensions: {err}")),
+                }
+            }),
+        }
+    }
+
+    /// What to do, from what the engine lists before anything is done.
+    fn plan(self: &Rc<Self>, list: &[EngineExtension]) {
+        let listed: Vec<Listed> = list
+            .iter()
+            .map(|extension| Listed {
+                id: extension.id.clone(),
+                enabled: extension.enabled,
+            })
+            .collect();
+        self.report.borrow_mut().listed =
+            list.iter().map(|extension| extension.id.clone()).collect();
+        let steps = sync::steps(&listed, &self.wanted, &self.renew, &self.given_before);
+        self.report.borrow_mut().engines_own = steps.engines_own;
+        let mut tasks = self.tasks.borrow_mut();
+        for id in steps.remove {
+            tasks.push_back(Task::Remove(id));
+        }
+        for wanted in steps.install {
+            let enabled = wanted.enabled;
+            let id = wanted.id.clone();
+            tasks.push_back(Task::Install(wanted));
+            // Installed, it runs: one wanted off is turned off after.
+            if !enabled {
+                tasks.push_back(Task::SetEnabled(id, false));
+            }
+        }
+        for (id, enabled) in steps.set_enabled {
+            tasks.push_back(Task::SetEnabled(id, enabled));
+        }
+        tasks.push_back(Task::Report);
+        drop(tasks);
+        self.remember_paths(list);
+        self.next();
+    }
+
+    fn remember_paths(&self, list: &[EngineExtension]) {
+        self.removal_paths.replace(
+            list.iter()
+                .map(|extension| (extension.id.clone(), PathBuf::from(&extension.path)))
+                .collect(),
+        );
+    }
+
+    /// The report, from what the engine lists after everything was done.
+    fn read_back(self: &Rc<Self>, list: &[EngineExtension]) {
+        let mut report = self.report.borrow_mut();
+        for wanted in &self.wanted {
+            if report.refused.iter().any(|(id, _)| *id == wanted.id) {
+                continue;
+            }
+            match list.iter().find(|extension| extension.id == wanted.id) {
+                Some(extension)
+                    if crate::extensions::chromium::same_folder(&extension.path, &wanted.path) =>
+                {
+                    report
+                        .present
+                        .push((extension.id.clone(), extension.enabled))
+                }
+                Some(extension) => report.refused.push((
+                    wanted.id.clone(),
+                    format!(
+                        "the engine keeps it from another folder: {}",
+                        extension.path
+                    ),
+                )),
+                None => report
+                    .refused
+                    .push((wanted.id.clone(), "the engine does not have it".into())),
+            }
+        }
+        // Asked to go: gone only if the engine no longer lists it.
+        let asked: Vec<String> = std::mem::take(&mut report.removed);
+        for id in asked {
+            if list.iter().any(|extension| extension.id == id) {
+                report.refused.push((id, "the engine still has it".into()));
+            } else {
+                report.removed.push(id);
+            }
+        }
+        drop(report);
+        self.finish();
+    }
+
+    /// Has extension `id` remove itself, from a blank page of its own.
+    fn remove(self: &Rc<Self>, id: String) {
+        let Some(folder) = self.removal_paths.borrow().get(&id).cloned() else {
+            self.report
+                .borrow_mut()
+                .refused
+                .push((id, "the engine did not say where it is".into()));
+            return self.next();
+        };
+        // A page of a turned-off extension does not open: it is turned on
+        // for the moment it takes to go.
+        self.evaluate(set_enabled(&id, true), move |job, answer| {
+            if let Err(err) = answer {
+                job.report.borrow_mut().refused.push((id, err));
+                return job.next();
+            }
+            job.open_removal(id, folder);
+        });
+    }
+
+    fn open_removal(self: &Rc<Self>, id: String, folder: PathBuf) {
+        let made_folder = (!folder.exists()).then(|| folder.clone());
+        let file = folder.join(REMOVAL_PAGE);
+        let written =
+            std::fs::create_dir_all(&folder).and_then(|()| std::fs::write(&file, REMOVAL_DOCUMENT));
+        if let Err(err) = written {
+            self.report.borrow_mut().refused.push((
+                id,
+                format!("its page for leaving could not be written: {err}"),
+            ));
+            return self.next();
+        }
+        let url = format!("chrome-extension://{id}/{REMOVAL_PAGE}");
+        let events = Rc::downgrade(self);
+        let own = url.clone();
+        let owner = Owner {
+            events: Box::new(move |event| {
+                if let Some(job) = events.upgrade() {
+                    job.on_removal_event(event);
+                }
+            }),
+            download_path: Box::new(|_| DownloadDecision::Refuse),
+            navigation: Box::new(move |request| request.url == own),
+            shortcuts: Box::new(|_| false),
+            net: std::sync::Arc::new(NetPolicy::default()),
+        };
+        let view = ContentView::create_with(
+            self.parent,
+            Pixels {
+                x: 0,
+                y: 0,
+                width: 100,
+                height: 100,
+            },
+            &url,
+            &self.context,
+            owner,
+            Options {
+                chrome_style: true,
+                visible: false,
+                ..Options::default()
+            },
+        );
+        *self.removal.borrow_mut() = Some(Removal {
+            id,
+            view,
+            file,
+            made_folder,
+            asked: Cell::new(false),
+        });
+    }
+
+    fn on_removal_event(self: &Rc<Self>, event: ViewEvent) {
+        let failed = match &event {
+            ViewEvent::Loaded(_) => None,
+            ViewEvent::CreateFailed(err) => Some(err.clone()),
+            ViewEvent::LoadFailed { text, .. } => Some(text.clone()),
+            ViewEvent::RendererGone { text, .. } => Some(text.clone()),
+            _ => return,
+        };
+        let view = {
+            let removal = self.removal.borrow();
+            let Some(removal) = removal.as_ref() else {
+                return;
+            };
+            if removal.asked.replace(true) {
+                return;
+            }
+            removal.view.clone()
+        };
+        if let Some(why) = failed {
+            return self.end_removal(Err(format!("its page did not open: {why}")));
+        }
+        let job = self.clone();
+        let params = json!({ "expression": REMOVE_SELF, "returnByValue": true }).to_string();
+        // The page goes with the extension: an answer that the page went
+        // is as good as one. Whether it is gone is read back at the end.
+        view.devtools_call("Runtime.evaluate", &params, move |answer| {
+            let result = match answer.as_deref().map(evaluated) {
+                Ok(Err(err)) => Err(err),
+                _ => Ok(()),
+            };
+            job.end_removal(result);
+        });
+    }
+
+    fn end_removal(self: &Rc<Self>, result: Result<(), String>) {
+        let Some(removal) = self.removal.borrow_mut().take() else {
+            return;
+        };
+        removal.clean_up();
+        removal.view.close();
+        let mut report = self.report.borrow_mut();
+        match result {
+            // Counted as gone once the engine no longer lists it.
+            Ok(()) => report.removed.push(removal.id),
+            Err(err) => report.refused.push((removal.id, err)),
+        }
+        drop(report);
+        self.next();
+    }
+
+    fn fail(self: &Rc<Self>, why: String) {
+        tracing::warn!(%why, "extensions of a CEF profile");
+        self.report.borrow_mut().unavailable = Some(why);
+        self.finish();
+    }
+
+    fn finish(self: &Rc<Self>) {
+        if let Some(removal) = self.removal.borrow_mut().take() {
+            removal.clean_up();
+            removal.view.close();
+        }
+        if let Some(view) = self.view.borrow_mut().take() {
+            view.close();
+        }
+        if let Some(done) = self.done.borrow_mut().take() {
+            done(std::mem::take(&mut *self.report.borrow_mut()));
+        }
+    }
+}

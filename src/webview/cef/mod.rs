@@ -12,6 +12,7 @@
 
 pub mod check;
 pub mod context;
+pub mod extensions;
 pub mod ipc;
 mod scheme;
 pub mod view;

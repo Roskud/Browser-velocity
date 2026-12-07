@@ -315,10 +315,12 @@ impl NetContext {
         }
     }
 
-    /// Carries out the waiting plan through `webview`, if there is one and
+    /// The waiting plan as an order for the engine, if there is one and
     /// the engine is not busy with another (the caller comes back when that
-    /// one has been answered).
-    fn apply_extension_plan(&mut self, webview: &WebView) {
+    /// one has been answered). `record_dir` keeps what the browser gave this
+    /// engine. A context without extensions answers the plan at once and
+    /// gives no order.
+    pub fn extension_order(&mut self, record_dir: &std::path::Path) -> Option<ExtensionOrder> {
         // An answer that does not come - the view it was asked through is
         // gone, say - must not keep every later plan waiting.
         const GIVEN_UP_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
@@ -327,67 +329,80 @@ impl NetContext {
             .get()
             .is_some_and(|told| told.elapsed() < GIVEN_UP_AFTER)
         {
-            return;
+            return None;
         }
-        let Some(plan) = self.extension_plan.take() else {
+        let plan = self.extension_plan.take()?;
+        if !self.extensions {
+            (plan.done)(crate::extensions::EngineReport {
+                unavailable: Some(if cfg!(windows) {
+                    "extensions are not allowed in this run of the engine".into()
+                } else {
+                    "extensions need the WebView2 engine".into()
+                }),
+                ..Default::default()
+            });
+            return None;
+        }
+        use crate::extensions::store;
+        let ExtensionPlan { wanted, done } = plan;
+        let synced = store::read_synced(record_dir);
+        // A version the engine was not given yet is installed over the one
+        // it has.
+        let renew = wanted
+            .iter()
+            .filter(|extension| synced.get(&extension.id) != Some(&extension.directory))
+            .map(|extension| extension.id.clone())
+            .collect();
+        // Written down before the engine has them: should its answer never
+        // come, they are still known as the browser's.
+        let ahead = store::synced_ahead(
+            &synced,
+            wanted.iter().map(|extension| extension.id.as_str()),
+        );
+        if ahead != synced {
+            store::write_synced(record_dir, &ahead);
+        }
+        let given_before: Vec<String> = synced.into_keys().collect();
+        let told = self.extension_plan_told.clone();
+        let asked = std::time::Instant::now();
+        told.set(Some(asked));
+        Some(ExtensionOrder {
+            wanted,
+            renew,
+            given_before: given_before.clone(),
+            done: Box::new(move |mut report| {
+                report.given_before = given_before;
+                // An answer after this plan was given up on: a later plan
+                // may have been told since, and what this one saw is not
+                // written down.
+                report.late = told.get() != Some(asked);
+                if !report.late {
+                    told.set(None);
+                }
+                done(report)
+            }),
+        })
+    }
+
+    /// Carries out the waiting plan through `webview` (see
+    /// [`NetContext::extension_order`]).
+    fn apply_extension_plan(&mut self, webview: &WebView) {
+        let data_dir = self.data_dir.clone();
+        let Some(order) = self.extension_order(&data_dir) else {
             return;
         };
         #[cfg(windows)]
         {
-            if self.extensions {
-                use crate::extensions::store;
-                let ExtensionPlan { wanted, done } = plan;
-                let synced = store::read_synced(&self.data_dir);
-                // A version the engine was not given yet is installed over
-                // the one it has.
-                let renew = wanted
-                    .iter()
-                    .filter(|extension| synced.get(&extension.id) != Some(&extension.directory))
-                    .map(|extension| extension.id.clone())
-                    .collect();
-                // Written down before the engine has them: should its answer
-                // never come, they are still known as the browser's.
-                let ahead = store::synced_ahead(
-                    &synced,
-                    wanted.iter().map(|extension| extension.id.as_str()),
-                );
-                if ahead != synced {
-                    store::write_synced(&self.data_dir, &ahead);
-                }
-                let given_before: Vec<String> = synced.into_keys().collect();
-                let told = self.extension_plan_told.clone();
-                let asked = std::time::Instant::now();
-                told.set(Some(asked));
-                return super::win::sync_extensions(
-                    webview,
-                    ExtensionOrder {
-                        wanted,
-                        renew,
-                        given_before: given_before.clone(),
-                        done: Box::new(move |mut report| {
-                            report.given_before = given_before;
-                            // An answer after this plan was given up on: a
-                            // later plan may have been told since, and what
-                            // this one saw is not written down.
-                            report.late = told.get() != Some(asked);
-                            if !report.late {
-                                told.set(None);
-                            }
-                            done(report)
-                        }),
-                    },
-                );
-            }
+            super::win::sync_extensions(webview, order);
         }
-        let _ = webview;
-        (plan.done)(crate::extensions::EngineReport {
-            unavailable: Some(if cfg!(windows) {
-                "extensions are not allowed in this run of the engine".into()
-            } else {
-                "extensions need the WebView2 engine".into()
-            }),
-            ..Default::default()
-        });
+        #[cfg(not(windows))]
+        {
+            let _ = webview;
+            (order.done)(crate::extensions::EngineReport {
+                unavailable: Some("extensions need the WebView2 engine".into()),
+                ..Default::default()
+            });
+        }
     }
 }
 

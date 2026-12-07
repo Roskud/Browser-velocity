@@ -14,6 +14,7 @@
 //! their own, which no extension is given access to (see
 //! `navigation::internal`).
 
+pub mod chromium;
 #[cfg(shell)]
 pub mod commands;
 pub mod crx;
@@ -24,6 +25,7 @@ pub mod manifest;
 pub mod package;
 pub mod permissions;
 pub mod store;
+pub mod sync;
 pub mod toolbar;
 pub mod webstore;
 pub mod windows;

@@ -80,18 +80,7 @@ fn context_of(net: &NetContext, private: bool) -> Result<Rc<Context>> {
     let data_dir = if private {
         None
     } else {
-        let root = super::cef::data_dir()
-            .ok_or_else(|| HostError::Platform("the web engine is not started".into()))?;
-        // Apart from CEF's own `Default` (the global context's): Windows
-        // does not tell `default` from it, and two contexts may not share a
-        // folder. Directly in CEF's root: Chromium makes profiles nowhere
-        // deeper.
-        let name = net
-            .data_dir
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "default".into());
-        let folder = root.join(format!("context-{name}"));
+        let folder = folder_of(net)?;
         std::fs::create_dir_all(&folder).map_err(|err| HostError::Platform(err.to_string()))?;
         Some(folder)
     };
@@ -104,6 +93,53 @@ fn context_of(net: &NetContext, private: bool) -> Result<Rc<Context>> {
     );
     CONTEXTS.with_borrow_mut(|contexts| contexts.insert(key, context.clone()));
     Ok(context)
+}
+
+/// The folder of a network context's ordinary profile in CEF: apart from
+/// CEF's own `Default` (the global context's) - Windows does not tell
+/// `default` from it, and two contexts may not share a folder - and directly
+/// in CEF's root: Chromium makes profiles nowhere deeper.
+fn folder_of(net: &NetContext) -> Result<std::path::PathBuf> {
+    let root = super::cef::data_dir()
+        .ok_or_else(|| HostError::Platform("the web engine is not started".into()))?;
+    let name = net
+        .data_dir
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "default".into());
+    Ok(root.join(format!("context-{name}")))
+}
+
+/// Carries out the extension plan waiting with `net`, if any, in its
+/// ordinary profile, through a hidden page made in the window `parent`
+/// (see `cef::extensions`). What the browser gave the profile is recorded
+/// in the profile's folder: it is this engine's, not WebView2's.
+fn carry_out_extension_plan(parent: isize, net: &mut NetContext) {
+    let Ok(folder) = folder_of(net) else {
+        // Not started yet: the plan waits for a view made later.
+        return;
+    };
+    if let Err(err) = std::fs::create_dir_all(&folder) {
+        tracing::warn!(%err, "the folder of a CEF profile could not be made");
+        return;
+    }
+    let Some(order) = net.extension_order(&folder) else {
+        return;
+    };
+    match context_of(net, false) {
+        Ok(context) => super::cef::extensions::carry_out(
+            parent,
+            context,
+            order.wanted,
+            order.renew,
+            order.given_before,
+            order.done,
+        ),
+        Err(err) => (order.done)(crate::extensions::EngineReport {
+            unavailable: Some(err.to_string()),
+            ..Default::default()
+        }),
+    }
 }
 
 /// A layout rectangle (DIPs) of `parent` in its pixels.
@@ -296,9 +332,11 @@ impl UiView {
         self.view.eval_with_result(script, done);
     }
 
-    /// Extensions on CEF are not in place yet (docs/CEF.md, stage 2):
-    /// nothing is told, and the plan stays with the context.
-    pub fn apply_extension_plan(&self, _context: &mut NetContext) {}
+    /// Carries out the extension plan waiting with `context` through a
+    /// hidden page in this view's window.
+    pub fn apply_extension_plan(&self, context: &mut NetContext) {
+        carry_out_extension_plan(self.parent_hwnd, context);
+    }
 
     /// Loads a document of the UI bundle (with its query) again.
     pub fn load_document(&self, flavor: UrlFlavor, document: &str) {
@@ -757,6 +795,12 @@ fn create_page_view(
         },
     );
     *state.page.borrow_mut() = Some(view.clone());
+    // A plan left before the context had a view is carried out now. A
+    // private tab's profile runs no extensions, and an extension's window
+    // leaves plans to the others.
+    if !spec.private && extension.is_none() {
+        carry_out_extension_plan(hwnd_of(parent.window), context);
+    }
     Ok(ContentView {
         id: spec.id,
         view,
@@ -1295,8 +1339,11 @@ fn copy_text(text: &str) {
 }
 
 impl ContentView {
-    /// Extensions on CEF are not in place yet (docs/CEF.md, stage 2).
-    pub fn apply_extension_plan(&self, _context: &mut NetContext) {}
+    /// Carries out the extension plan waiting with `context` through a
+    /// hidden page in this view's window.
+    pub fn apply_extension_plan(&self, context: &mut NetContext) {
+        carry_out_extension_plan(self.parent_hwnd.get(), context);
+    }
 
     /// Navigates as the browser (address bar, bookmark, restore...).
     pub fn navigate(&self, platform_url: &str) {
