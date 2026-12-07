@@ -79,6 +79,23 @@ impl Task {
     }
 }
 
+thread_local! {
+    /// Pages to close once the handler that decided it has returned.
+    static TO_CLOSE: RefCell<Vec<ContentView>> = RefCell::default();
+}
+
+/// Closes a page in a task of its own: never from inside one of its own
+/// handlers, where the page is still in the middle of telling something.
+fn close_later(view: ContentView) {
+    TO_CLOSE.with_borrow_mut(|pages| pages.push(view));
+    super::on_main_thread(|| {
+        let pages = TO_CLOSE.with_borrow_mut(std::mem::take);
+        for page in pages {
+            page.close();
+        }
+    });
+}
+
 /// Who hears what the engine did.
 type Done = Box<dyn FnOnce(EngineReport)>;
 
@@ -236,7 +253,7 @@ impl Job {
                 );
                 if let (true, Some(job)) = (over, events.upgrade()) {
                     if let Some(primer) = job.primer.borrow_mut().take() {
-                        primer.close();
+                        close_later(primer);
                     }
                 }
             }),
@@ -608,7 +625,7 @@ impl Job {
             return;
         };
         removal.clean_up();
-        removal.view.close();
+        close_later(removal.view.clone());
         let mut report = self.report.borrow_mut();
         match result {
             // Counted as gone once the engine no longer lists it.
@@ -639,14 +656,14 @@ impl Job {
             "extensions of a CEF profile: done"
         );
         if let Some(primer) = self.primer.borrow_mut().take() {
-            primer.close();
+            close_later(primer);
         }
         if let Some(removal) = self.removal.borrow_mut().take() {
             removal.clean_up();
-            removal.view.close();
+            close_later(removal.view.clone());
         }
         if let Some(view) = self.view.borrow_mut().take() {
-            view.close();
+            close_later(view);
         }
         if let Some(done) = self.done.borrow_mut().take() {
             done(std::mem::take(&mut *self.report.borrow_mut()));

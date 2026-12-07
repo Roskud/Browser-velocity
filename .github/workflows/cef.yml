@@ -196,7 +196,9 @@ jobs:
           echo "== browser log: CEF's views and navigations =="
           grep -h -E "self-test:|webview::host:|webview::cef|navigation failed|NavResult|context menu|front door|credentials|proxy gateway|into the history|private" "$data/logs/velocity.log" 2>/dev/null | cut -c1-260 | tail -n 150
           echo "== browser log: errors =="
-          grep -h -E " (ERROR|WARN) " "$data/logs/velocity.log" 2>/dev/null | tail -n 60
+          grep -h -E " (ERROR|WARN) |^PANIC" "$data/logs/velocity.log" 2>/dev/null | tail -n 60
+          echo "== browser log: its end =="
+          tail -n 40 "$data/logs/velocity.log" 2>/dev/null | cut -c1-400
           echo "== CEF's log (tail) =="
           find "$data" -name engine.log -exec tail -n 80 {} \; 2>/dev/null || echo "no log"
           powershell.exe -NoProfile -File "$GITHUB_WORKSPACE/scripts/cef-check-processes.ps1" -Action Stop -ExecutablePath "$GITHUB_WORKSPACE/target/fastrel/velocity.exe" -TimeoutSeconds 10
