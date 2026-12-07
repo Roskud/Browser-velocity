@@ -870,7 +870,7 @@ pub fn write_stuck_report(
 
 /// The report of a run that could not start because the web engine is not
 /// installed.
-#[cfg(windows)]
+#[cfg(all(windows, not(feature = "cef-engine")))]
 pub fn write_missing_runtime_report(report_path: &std::path::Path) {
     let report = json!({
         "ok": false,
