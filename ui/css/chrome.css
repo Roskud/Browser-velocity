@@ -848,6 +848,16 @@ body.chrome {
   margin: 0;
   cursor: pointer;
 }
+.infobar .text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+/* A page's prompt: room to type, as wide as the bar can spare. */
+.infobar-input {
+  flex: 0 1 260px;
+  min-width: 120px;
+  height: 28px;
+}
 .infobar .actions {
   display: flex;
   gap: 6px;

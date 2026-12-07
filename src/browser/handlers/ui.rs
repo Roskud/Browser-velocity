@@ -70,6 +70,9 @@ struct InfobarArgs {
     action: String,
     #[serde(default)]
     checked: bool,
+    /// What was typed into the bar (a page's prompt).
+    #[serde(default)]
+    text: Option<String>,
 }
 
 pub fn handle(
@@ -312,7 +315,14 @@ pub fn handle(
                 Ok(v) => v,
                 Err(err) => return Some(Err(err)),
             };
-            infobar_action(win, core, action.id, &action.action, action.checked);
+            infobar_action(
+                win,
+                core,
+                action.id,
+                &action.action,
+                action.checked,
+                action.text.as_deref(),
+            );
             done()
         }
 
@@ -394,11 +404,24 @@ fn popup_data(win: &BrowserWindow, core: &Core, kind: &str, data: Value) -> Valu
     }
 }
 
-fn infobar_action(win: &mut BrowserWindow, core: &mut Core, id: u64, action: &str, checked: bool) {
+fn infobar_action(
+    win: &mut BrowserWindow,
+    core: &mut Core,
+    id: u64,
+    action: &str,
+    checked: bool,
+    text: Option<&str>,
+) {
     let Some(bar) = win.remove_infobar(id) else {
         return;
     };
     let tag = bar.tag.as_str();
+    if let Some(answer) = crate::browser::infobars::dialog_answer(&bar, action, text) {
+        // A prompt's answer is the page's to have; kept to a sane length.
+        let text: Option<String> = answer.text.map(|text| text.chars().take(10_000).collect());
+        win.answer_dialog(answer.tab, answer.request, answer.ok, text.as_deref());
+        return;
+    }
     if tag.starts_with("permission:") {
         // Dismissed, it is refused this time and nothing is remembered; the
         // answer is remembered for the site's origin, not for the name the

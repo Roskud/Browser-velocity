@@ -33,6 +33,12 @@ pub struct InfobarCheckbox {
     pub checked: bool,
 }
 
+/// A text the user types into a bar (a page's `prompt`).
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct InfobarInput {
+    pub value: String,
+}
+
 #[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct Infobar {
     pub id: u64,
@@ -43,6 +49,8 @@ pub struct Infobar {
     pub actions: Vec<InfobarAction>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checkbox: Option<InfobarCheckbox>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input: Option<InfobarInput>,
     /// What the bar is about, so the same notice is not shown twice.
     #[serde(skip)]
     pub tag: String,
@@ -125,6 +133,38 @@ pub fn permission_answer(bar: &Infobar, action: &str) -> Option<PermissionAnswer
     })
 }
 
+/// The tag of the bar that holds the page's question `request` in `tab`.
+fn dialog_tag(tab: TabId, request: u64) -> String {
+    format!("dialog:{tab}:{request}")
+}
+
+/// The longest message of a page a bar shows.
+const MAX_DIALOG_TEXT: usize = 1000;
+
+/// What the user's answer on a page's dialog bar is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DialogAnswer {
+    pub tab: TabId,
+    pub request: u64,
+    /// "OK" (or "leave the page"); anything else, dismissing too, is "no".
+    pub ok: bool,
+    /// What the user typed, for a `prompt` answered "OK".
+    pub text: Option<String>,
+}
+
+/// Reads what pressing `action` (with `text` typed) on `bar` answers, if
+/// `bar` holds a page's dialog.
+pub fn dialog_answer(bar: &Infobar, action: &str, text: Option<&str>) -> Option<DialogAnswer> {
+    let (tab, request) = bar.tag.strip_prefix("dialog:")?.split_once(':')?;
+    let ok = action == "ok";
+    Some(DialogAnswer {
+        tab: tab.parse().ok()?,
+        request: request.parse().ok()?,
+        ok,
+        text: (ok && bar.input.is_some()).then(|| text.unwrap_or_default().to_string()),
+    })
+}
+
 /// What the user's choice on an external-protocol bar decides.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExternalAnswer {
@@ -185,6 +225,7 @@ impl Infobars {
             params,
             actions,
             checkbox: None,
+            input: None,
             tag: tag.to_string(),
             tab,
         });
@@ -271,6 +312,67 @@ impl Infobars {
             .1
     }
 
+    /// Puts the page's question - `kind` is "alert", "confirm", "prompt" or
+    /// "beforeunload" - in a bar of `tab`: the site named as the address bar
+    /// names it, its message as plain text, cut short when long. Returns
+    /// whether the bar is new.
+    pub fn ask_dialog(
+        &mut self,
+        tab: TabId,
+        request: u64,
+        origin: &str,
+        kind: &str,
+        message: &str,
+        default_text: &str,
+    ) -> bool {
+        let mut text: String = message.chars().take(MAX_DIALOG_TEXT).collect();
+        if message.chars().count() > MAX_DIALOG_TEXT {
+            text.push('…');
+        }
+        let site = if origin.is_empty() {
+            String::new()
+        } else {
+            display_site(origin)
+        };
+        let (text_key, actions) = match kind {
+            "confirm" | "prompt" => (
+                format!("dialog.{kind}"),
+                vec![
+                    action("ok", "dialog.ok", true),
+                    action("cancel", "dialog.cancel", false),
+                ],
+            ),
+            "beforeunload" => (
+                "dialog.beforeunload".to_string(),
+                vec![
+                    action("ok", "dialog.leave", true),
+                    action("cancel", "dialog.stay", false),
+                ],
+            ),
+            _ => (
+                "dialog.alert".to_string(),
+                vec![action("ok", "dialog.ok", true)],
+            ),
+        };
+        let tag = dialog_tag(tab, request);
+        let (id, added) = self.add(
+            Some(tab),
+            "info",
+            &tag,
+            &text_key,
+            json!({ "site": site, "message": text }),
+            actions,
+        );
+        if kind == "prompt" {
+            if let Some(bar) = self.bars.iter_mut().find(|bar| bar.id == id) {
+                bar.input = Some(InfobarInput {
+                    value: default_text.chars().take(MAX_DIALOG_TEXT).collect(),
+                });
+            }
+        }
+        added
+    }
+
     /// Says, in a bar of `tab`, that its page (at `page_url`) was refused
     /// pop-ups, `count` of them so far, and offers to open the latest.
     pub fn note_blocked_popup(&mut self, tab: TabId, page_url: &str, count: u32) {
@@ -353,6 +455,52 @@ impl Infobars {
 
     pub fn is_empty(&self) -> bool {
         self.bars.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod dialog_tests {
+    use super::*;
+
+    #[test]
+    fn a_page_asks_in_a_bar_of_its_tab_and_is_answered() {
+        let mut bars = Infobars::default();
+        assert!(bars.ask_dialog(3, 9, "https://example.com", "prompt", "Your name?", "Ann"));
+        let bar = bars.shown(Some(3)).next().unwrap().clone();
+        assert_eq!(bars.shown(Some(4)).count(), 0);
+        assert_eq!(bar.input.as_ref().unwrap().value, "Ann");
+        assert_eq!(bar.params["site"], "example.com");
+        assert_eq!(
+            dialog_answer(&bar, "ok", Some("Bob")),
+            Some(DialogAnswer {
+                tab: 3,
+                request: 9,
+                ok: true,
+                text: Some("Bob".into())
+            })
+        );
+        assert_eq!(
+            dialog_answer(&bar, "dismiss", Some("Bob")),
+            Some(DialogAnswer {
+                tab: 3,
+                request: 9,
+                ok: false,
+                text: None
+            })
+        );
+    }
+
+    #[test]
+    fn a_long_message_is_cut_and_an_alert_has_one_button() {
+        let mut bars = Infobars::default();
+        bars.ask_dialog(1, 1, "https://a.test", "alert", &"x".repeat(5000), "");
+        let bar = bars.shown(Some(1)).next().unwrap();
+        assert_eq!(bar.actions.len(), 1);
+        assert!(bar.input.is_none());
+        assert_eq!(
+            bar.params["message"].as_str().unwrap().chars().count(),
+            1001
+        );
     }
 }
 

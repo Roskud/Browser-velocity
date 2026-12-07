@@ -1931,6 +1931,10 @@ impl ContentView {
         }
     }
 
+    /// Answers a page's dialog. WebView2 shows its own and asks the browser
+    /// nothing (no `ViewEvent::Dialog` comes from it): nothing to answer.
+    pub fn answer_dialog(&self, _request: u64, _ok: bool, _text: Option<&str>) {}
+
     /// Answers a pending site permission request.
     pub fn resolve_permission(&self, request: u64, allow: Option<bool>) {
         #[cfg(windows)]

@@ -1040,17 +1040,26 @@ fn tab_event(
         // system's message box and file dialog, on a thread of their own,
         // the answer back on this one. A login is not asked for yet: the
         // site gets none.
+        // The browser asks in a bar of the tab, in its own style.
         Cef::Dialog {
             id,
             kind,
             origin,
             message,
-            ..
-        } => {
-            if let Some(page) = state.page.borrow().clone() {
-                ask_in_message_box(scale_hwnd, page, id, kind, &origin, &message);
+            default_text,
+        } => sink.send(ViewEvent::Dialog {
+            request: id,
+            kind: match kind {
+                cef_view::DialogKind::Alert => "alert",
+                cef_view::DialogKind::Confirm => "confirm",
+                cef_view::DialogKind::Prompt => "prompt",
+                cef_view::DialogKind::BeforeUnload { .. } => "beforeunload",
             }
-        }
+            .into(),
+            origin,
+            message,
+            default_text,
+        }),
         Cef::FileDialog {
             id, mode, title, ..
         } => {
@@ -1601,6 +1610,11 @@ impl ContentView {
         self.view.resolve_permission(request, allow);
     }
 
+    /// Answers a page's dialog (`ViewEvent::Dialog`).
+    pub fn answer_dialog(&self, request: u64, ok: bool, text: Option<&str>) {
+        self.view.answer_dialog(request, ok, text);
+    }
+
     /// Does what the user chose from the browser's menu for a right click.
     pub fn select_context_menu_item(&self, request: u64, item: Option<i32>) {
         let target = self.state.menus.borrow_mut().remove(&request);
@@ -1760,70 +1774,6 @@ fn keep_asking(page: cef_view::ContentView) -> u64 {
 
 fn take_asking(key: u64) -> Option<cef_view::ContentView> {
     ASKING.with_borrow_mut(|asking| asking.remove(&key))
-}
-
-/// `alert`, `confirm` or "leave this page?" in the system's message box.
-/// A `prompt` is answered "cancelled": a message box takes no text.
-fn ask_in_message_box(
-    owner: isize,
-    page: cef_view::ContentView,
-    id: u64,
-    kind: cef_view::DialogKind,
-    origin: &str,
-    message: &str,
-) {
-    use cef_view::DialogKind;
-    if kind == DialogKind::Prompt {
-        page.answer_dialog(id, false, None);
-        return;
-    }
-    let key = keep_asking(page);
-    let title = if origin.is_empty() {
-        crate::PRODUCT_NAME.to_string()
-    } else {
-        origin.to_string()
-    };
-    let text = match kind {
-        DialogKind::BeforeUnload { .. } => {
-            "Leave this page? Changes you made may not be saved.".to_string()
-        }
-        _ => message.to_string(),
-    };
-    let with_cancel = !matches!(kind, DialogKind::Alert);
-    let spawned = std::thread::Builder::new()
-        .name("velocity-page-dialog".into())
-        .spawn(move || {
-            use windows::{
-                core::HSTRING,
-                Win32::{
-                    Foundation::HWND,
-                    UI::WindowsAndMessaging::{
-                        MessageBoxW, IDOK, MB_ICONINFORMATION, MB_OK, MB_OKCANCEL, MB_SETFOREGROUND,
-                    },
-                },
-            };
-            let style = if with_cancel { MB_OKCANCEL } else { MB_OK };
-            // SAFETY: a modal message box owned by the browser's window.
-            let answer = unsafe {
-                MessageBoxW(
-                    Some(HWND(owner as *mut _)),
-                    &HSTRING::from(text.as_str()),
-                    &HSTRING::from(title.as_str()),
-                    style | MB_ICONINFORMATION | MB_SETFOREGROUND,
-                )
-            };
-            let ok = answer == IDOK;
-            super::cef::on_main_thread(move || {
-                if let Some(page) = take_asking(key) {
-                    page.answer_dialog(id, ok, None);
-                }
-            });
-        });
-    if spawned.is_err() {
-        if let Some(page) = take_asking(key) {
-            page.answer_dialog(id, false, None);
-        }
-    }
 }
 
 /// The page asks for files: the system's dialog, on a thread of its own.

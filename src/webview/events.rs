@@ -171,6 +171,16 @@ pub enum ViewEvent {
     /// Script asked to close the window (`window.close()`).
     CloseRequested,
     Download(DownloadEvent),
+    /// The page asks the user something (`alert`, `confirm`, `prompt`, or
+    /// "leave this page?": `kind`); answered with `answer_dialog`. The
+    /// browser asks in a bar of the tab, never in a window of the engine's.
+    Dialog {
+        request: u64,
+        kind: String,
+        origin: String,
+        message: String,
+        default_text: String,
+    },
     /// A site asked for a permission; answered with `resolve_permission`.
     Permission {
         request: u64,

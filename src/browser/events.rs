@@ -589,6 +589,23 @@ impl BrowserWindow {
             // Reported for extension windows only.
             ViewEvent::FocusLost => {}
             ViewEvent::CloseRequested => self.close_tab(core, id),
+            ViewEvent::Dialog {
+                request,
+                kind,
+                origin,
+                message,
+                default_text,
+            } => {
+                // In a bar of the tab that asked: shown while that tab is in
+                // front; the page waits (the engine holds it) until it is
+                // answered, or refused when the tab closes or moves on.
+                if self
+                    .infobars
+                    .ask_dialog(id, request, &origin, &kind, &message, &default_text)
+                {
+                    self.mark_dirty();
+                }
+            }
             ViewEvent::Permission {
                 request,
                 origin,
@@ -1349,6 +1366,14 @@ impl BrowserWindow {
         // another document first, it is refused (`forget_tab_requests`).
         if self.infobars.ask_permission(id, request, &site, &kind) {
             self.mark_dirty();
+        }
+    }
+
+    /// Answers a page's dialog: "OK" (with what was typed into a prompt) or
+    /// not.
+    pub fn answer_dialog(&mut self, id: TabId, request: u64, ok: bool, text: Option<&str>) {
+        if let Some(view) = self.view(id) {
+            view.answer_dialog(request, ok, text);
         }
     }
 

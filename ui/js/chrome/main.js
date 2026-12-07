@@ -893,6 +893,10 @@ const BAR_ICONS = {
   "infobar.password_save": "key",
   "infobar.password_update": "key",
   "infobar.password_suggest": "key",
+  "dialog.alert": "info",
+  "dialog.confirm": "info",
+  "dialog.prompt": "edit",
+  "dialog.beforeunload": "alert",
 };
 
 function actionLabel(bar, action) {
@@ -927,9 +931,21 @@ function renderInfobars() {
             })
           )
         : null;
+      // A page's prompt: the text the user answers with.
+      const textInput = bar.input
+        ? h("input.input.infobar-input", {
+            type: "text",
+            value: bar.input.value || "",
+            attrs: { "aria-label": t("dialog.answer") },
+            onkeydown: (event) => {
+              if (event.key === "Enter") sendAction("ok");
+            },
+          })
+        : null;
       const sendAction = (actionId) => {
         const payload = { id: bar.id, action: actionId };
         if (checkInput) payload.checked = !!checkInput.checked;
+        if (textInput) payload.text = textInput.value;
         send("infobar.action", payload);
       };
       return h(
@@ -937,6 +953,7 @@ function renderInfobars() {
         { class: bar.kind || "info" },
         icon(BAR_ICONS[bar.text_key] || (bar.kind === "danger" || bar.kind === "warn" ? "alert" : "info")),
         h("span.text", { text: bar.text_key ? t(bar.text_key, barParams(bar.params)) : bar.text || "" }),
+        textInput,
         checkNode,
         h(
           "div.actions",
