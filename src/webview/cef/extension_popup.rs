@@ -104,14 +104,14 @@ impl ExtensionPopupView {
 
     /// CEF does not expose WebView2's settings getters. Do not report the
     /// requested values as though they had been read from the engine.
-    pub fn engine_settings(&self) -> Option<super::super::win::PopupSettings> {
+    pub fn engine_settings(&self) -> Option<super::super::win_common::PopupSettings> {
         None
     }
 
     pub fn placement(
         &self,
         parent: windows::Win32::Foundation::HWND,
-    ) -> Option<super::super::win::Placement> {
+    ) -> Option<super::super::win_common::Placement> {
         use windows::Win32::{
             Foundation::POINT,
             UI::WindowsAndMessaging::{ChildWindowFromPointEx, CWP_SKIPINVISIBLE},
@@ -150,7 +150,7 @@ impl ExtensionPopupView {
     pub fn geometry(
         &self,
         parent: windows::Win32::Foundation::HWND,
-    ) -> Option<super::super::win::Geometry> {
+    ) -> Option<super::super::win_common::Geometry> {
         self.page.geometry(parent)
     }
 

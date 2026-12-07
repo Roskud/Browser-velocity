@@ -396,7 +396,7 @@ impl UiView {
     pub fn geometry(
         &self,
         parent: windows::Win32::Foundation::HWND,
-    ) -> Option<super::win::Geometry> {
+    ) -> Option<super::win_common::Geometry> {
         geometry(self.view.hwnd()?, parent)
     }
 
@@ -504,7 +504,10 @@ fn run_calls(view: &cef_view::ContentView, calls: Vec<(&'static str, String)>, d
 }
 
 /// Outer rectangle of a view's window and the parent's client size.
-fn geometry(hwnd: isize, parent: windows::Win32::Foundation::HWND) -> Option<super::win::Geometry> {
+fn geometry(
+    hwnd: isize,
+    parent: windows::Win32::Foundation::HWND,
+) -> Option<super::win_common::Geometry> {
     use windows::Win32::{
         Foundation::{HWND, RECT},
         UI::WindowsAndMessaging::{GetClientRect, GetWindowRect},
@@ -699,6 +702,27 @@ fn create_page_view(
                 {
                     if let Some(event) = extension_popup::ipc_event(extension, source_url, body) {
                         events_sink.send(event);
+                    }
+                    return;
+                }
+                // An extension's window gets only what the user's own click
+                // gives it (the same rule as under WebView2); CEF does not
+                // tell a click, so none of it - answered here, never asked
+                // of the user, never left waiting.
+                if let (
+                    Some(_),
+                    cef_view::ViewEvent::Permission {
+                        id, kinds, media, ..
+                    },
+                ) = (&ipc_extension, &event)
+                {
+                    let kind = permission_kind(*kinds, *media);
+                    let allowed =
+                        crate::browser::window::extension_popup::extension_window_permission(
+                            &kind, false,
+                        );
+                    if let Some(page) = events_state.page.borrow().as_ref() {
+                        page.resolve_permission(*id, Some(allowed));
                     }
                     return;
                 }
@@ -1679,7 +1703,7 @@ impl ContentView {
     pub fn geometry(
         &self,
         parent: windows::Win32::Foundation::HWND,
-    ) -> Option<super::win::Geometry> {
+    ) -> Option<super::win_common::Geometry> {
         geometry(self.view.hwnd()?, parent)
     }
 

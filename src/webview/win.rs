@@ -10,6 +10,7 @@
 //! state shared with the view); none of them touches browser state, because
 //! they run re-entrantly inside the message loop.
 
+pub use super::win_common::{terminate_process, Geometry, Placement, PopupSettings};
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
@@ -633,17 +634,6 @@ fn attach_extension_popup_menu(webview: &WebView, sink: ViewSink) -> WinResult<(
     }
 }
 
-/// What the engine has of the settings of an extension's window.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PopupSettings {
-    /// What it paints behind a page that paints no background.
-    pub background: (u8, u8, u8, u8),
-    /// Its page may declare drag regions of the window.
-    pub drag_regions: bool,
-    pub general_autofill: bool,
-    pub password_autosave: bool,
-}
-
 /// Reads back what the engine has of the settings of an extension's window
 /// (the self-test), or None if a runtime too old to say.
 pub fn popup_settings(webview: &WebView) -> Option<PopupSettings> {
@@ -667,12 +657,6 @@ pub fn popup_settings(webview: &WebView) -> Option<PopupSettings> {
         })
     }
 }
-
-/// Where a view is: its rectangle `(x, y, width, height)` in its parent's
-/// client area, and whether it is the topmost of the parent's child windows
-/// at its middle (nothing of the browser's covers it there), in physical
-/// pixels.
-pub type Placement = ((i32, i32, i32, i32), bool);
 
 /// Where a view is, as Windows has it (the self-test).
 pub fn placement(webview: &WebView, parent: HWND) -> Option<Placement> {
@@ -948,10 +932,6 @@ pub fn set_low_memory(webview: &WebView, low: bool) {
     };
     let _ = webview.set_memory_usage_level(level);
 }
-
-/// A view's outer rectangle `(x, y, width, height)` and its parent's client
-/// size `(width, height)`, in physical pixels.
-pub type Geometry = ((i32, i32, i32, i32), (i32, i32));
 
 /// Outer rectangle of a WebView's container and the parent's client size, in
 /// physical pixels (diagnostics and the self-test).
@@ -3210,24 +3190,6 @@ pub fn runtime_version() -> Option<String> {
 }
 
 /// Roles of the engine's processes as WebView2 reports them: `(pid, kind)`.
-/// Ends a process at once. The self-test's stand-in for the engine's browser
-/// process crashing.
-pub fn terminate_process(pid: u32) -> bool {
-    use windows::Win32::{
-        Foundation::CloseHandle,
-        System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE},
-    };
-    // SAFETY: the handle is opened, used and closed here.
-    unsafe {
-        let Ok(handle) = OpenProcess(PROCESS_TERMINATE, false, pid) else {
-            return false;
-        };
-        let ended = TerminateProcess(handle, 1).is_ok();
-        let _ = CloseHandle(handle);
-        ended
-    }
-}
-
 pub fn process_kinds(environment: &ICoreWebView2Environment) -> Vec<(u32, String)> {
     let mut kinds = Vec::new();
     // SAFETY: plain method calls on a live environment.

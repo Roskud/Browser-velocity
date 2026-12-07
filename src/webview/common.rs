@@ -196,11 +196,11 @@ pub struct ContentShared {
     /// from a page's.
     pub(crate) attribution: Attribution,
     /// The engine's number of the navigation that started last (0: unknown).
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg_attr(any(not(windows), feature = "cef-engine"), allow(dead_code))]
     pub(crate) latest_navigation: Cell<u64>,
     /// The navigation whose content the engine began to show last, and
     /// whether that content is the engine's own error page.
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg_attr(any(not(windows), feature = "cef-engine"), allow(dead_code))]
     pub(crate) shown_content: Cell<(u64, bool)>,
     /// Is the policy for launching external applications in place? Links to
     /// other programs are let through to the engine only if it is.

@@ -26,8 +26,10 @@ pub mod host;
 pub mod host;
 
 pub mod net_log;
-#[cfg(windows)]
+#[cfg(all(windows, not(feature = "cef-engine")))]
 pub mod win;
+#[cfg(windows)]
+pub mod win_common;
 
 /// Human-readable name of the web engine in use.
 pub fn engine_description() -> &'static str {

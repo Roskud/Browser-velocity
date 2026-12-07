@@ -5004,7 +5004,7 @@ fn extension_window_settings(win: &BrowserWindow, core: &super::Core) -> Result<
     else {
         return Err("the engine did not say how the extension's window is set up".into());
     };
-    let wanted = crate::webview::win::PopupSettings {
+    let wanted = crate::webview::win_common::PopupSettings {
         background: crate::webview::host::EXTENSION_BACKGROUND,
         drag_regions: false,
         general_autofill: core.settings.general_autofill,
@@ -9255,7 +9255,7 @@ fn step_engine_exit(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         };
         test.engine_exit = Some((win.chrome_view().id, tab, url, title));
         #[cfg(windows)]
-        if !crate::webview::win::terminate_process(pid) {
+        if !crate::webview::win_common::terminate_process(pid) {
             return Poll::Fail(format!(
                 "the engine's browser process {pid} could not be ended"
             ));
