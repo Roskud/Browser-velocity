@@ -2071,11 +2071,17 @@ test("a closed tab folds away where it was, and the tabs after it keep their ord
   const errors = await open(page);
   const next = JSON.parse(JSON.stringify(snapshot));
   next.tabs = next.tabs.filter((tab) => tab.id !== 3);
-  await page.evaluate((state) => window.__mock.emit("state", state), next);
+  // Looked at in the same turn the state comes in: the fold is short.
+  const rightAfter = await page.evaluate(async (state) => {
+    // The tests run with the motion of a reduced-motion system (0 ms).
+    document.documentElement.style.setProperty("--medium", "300ms");
+    window.__mock.emit("state", state);
+    await new Promise((resolve) => requestAnimationFrame(resolve));
+    const node = document.querySelector('.tab[data-id="3"]');
+    return { leaving: node && node.classList.contains("leaving"), hidden: node && node.getAttribute("aria-hidden"), tabs: document.querySelectorAll('[role="tab"]').length };
+  }, next);
+  expect(rightAfter).toEqual({ leaving: true, hidden: "true", tabs: 3 });
   const leaving = page.locator('.tab.leaving[data-id="3"]');
-  await expect(leaving).toHaveCount(1);
-  await expect(leaving).toHaveAttribute("aria-hidden", "true");
-  await expect(page.locator('[role="tab"]')).toHaveCount(3);
   await expect(leaving).toHaveCount(0);
   await expect(page.locator(".tab")).toHaveCount(3);
   expect(await page.locator(".tab").evaluateAll((tabs) => tabs.map((tab) => tab.dataset.id))).toEqual(["1", "2", "4"]);
