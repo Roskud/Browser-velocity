@@ -469,6 +469,20 @@ pub(super) async fn connect_tcp(
         Stage::Proxy => "the proxy",
         Stage::Target => "the site",
     };
+    // RFC 6761 section 6.4 reserves this entire suffix as nonexistent.
+    // Avoid waiting on a system resolver that retries these names.
+    if host
+        .trim_end_matches('.')
+        .rsplit('.')
+        .next()
+        .is_some_and(|label| label.eq_ignore_ascii_case("invalid"))
+    {
+        return Err(ConnectError::new(
+            FailureKind::Dns,
+            stage,
+            format!("the address of {what} ({host}) is reserved as nonexistent"),
+        ));
+    }
     let work = async {
         let addrs: Vec<SocketAddr> = match host.parse::<IpAddr>() {
             Ok(ip) => vec![SocketAddr::new(ip, port)],
@@ -1075,6 +1089,24 @@ mod tests {
         .err()
         .unwrap();
         assert_eq!((err.kind, err.stage), (FailureKind::Dns, Stage::Target));
+    }
+
+    #[tokio::test]
+    async fn invalid_names_fail_without_waiting_for_the_system_resolver() {
+        for host in [
+            "invalid",
+            "INVALID.",
+            "no-such-host.invalid",
+            "nested.INVALID.",
+        ] {
+            for stage in [Stage::Proxy, Stage::Target] {
+                let err = connect_tcp(host, 80, Duration::ZERO, stage)
+                    .await
+                    .err()
+                    .unwrap();
+                assert_eq!((err.kind, err.stage), (FailureKind::Dns, stage));
+            }
+        }
     }
 
     #[tokio::test]
