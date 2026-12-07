@@ -1886,8 +1886,13 @@ on("overlay.show", async (payload) => {
   }
   popup.classList.toggle("fill", !!current.fill);
   mount(popup, node);
-  // Played once per popup shown (see .popup.entering in overlay.css).
+  // Played once per popup shown (see .popup.entering in overlay.css), and
+  // over then: rows made again while it is open (a search typed into it)
+  // just appear.
   popup.classList.add("entering");
+  setTimeout(() => {
+    if (mine === generation) popup.classList.remove("entering");
+  }, 320);
   if (!current.fill && ROW_KEY_KINDS.has(payload.kind)) enableRowKeys(popup, ".menu-item");
   reportSize();
 });
