@@ -3,7 +3,7 @@
 ; Build (from the repository root, after `cargo build --release` with CEF
 ; runtime files staged alongside velocity.exe):
 ;
-;   makensis /DVERSION=0.1.66 /DBIN_DIR=target\release installer\velocity.nsi
+;   makensis /DVERSION=0.1.67 /DBIN_DIR=target\release installer\velocity.nsi
 ;
 ; BIN_DIR is the folder that contains velocity.exe and the bundled Chromium/CEF
 ; runtime files (libcef.dll, chrome_elf.dll, *.pak, *.bin, *.dat, locales/).
@@ -23,7 +23,7 @@ Unicode true
 RequestExecutionLevel user
 
 !ifndef VERSION
-  !define VERSION "0.1.66"
+  !define VERSION "0.1.67"
 !endif
 !ifndef BIN_DIR
   !define BIN_DIR "..\target\release"

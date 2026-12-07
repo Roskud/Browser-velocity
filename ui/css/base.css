@@ -326,12 +326,34 @@ textarea {
   background: var(--text-2);
   transition: transform var(--medium) var(--ease), background var(--medium) var(--ease);
 }
-.switch input:checked + .track {
+/* The accent comes in over the track as a fade (a gradient itself does
+   not change gradually). */
+.switch .track::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
   background: var(--accent-gradient);
+  opacity: 0;
+  transition: opacity var(--medium) var(--ease);
+}
+.switch input:checked + .track::before {
+  opacity: 1;
+}
+.switch .track::after {
+  transition: transform var(--medium) var(--ease-spring), background var(--medium) var(--ease),
+    width var(--fast) var(--ease);
 }
 .switch input:checked + .track::after {
   transform: translateX(16px);
   background: #fff;
+}
+/* Held down, the knob stretches towards where it will go. */
+.switch input:active:not(:disabled) + .track::after {
+  width: 18px;
+}
+.switch input:checked:active:not(:disabled) + .track::after {
+  transform: translateX(12px);
 }
 .switch input:focus-visible + .track {
   outline: 2px solid var(--accent-ring);

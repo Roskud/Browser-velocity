@@ -550,8 +550,31 @@ export function segmented(options, value, onChange) {
         })
       )
     );
+    // The highlight of the choice moves over to it (see .seg-thumb).
+    node.append(thumb);
+    placeThumb();
     if (focus) node.querySelector('[tabindex="0"]').focus();
   };
+  const thumb = h("span.seg-thumb", { attrs: { "aria-hidden": "true" } });
+  const placeThumb = () => {
+    const chosen = node.querySelector("button.active");
+    if (!chosen || !chosen.offsetWidth) {
+      thumb.style.opacity = "0";
+      return;
+    }
+    thumb.style.opacity = "";
+    thumb.style.width = `${chosen.offsetWidth}px`;
+    thumb.style.height = `${chosen.offsetHeight}px`;
+    thumb.style.transform = `translate(${chosen.offsetLeft}px, ${chosen.offsetTop}px)`;
+  };
+  node.classList.add("has-thumb");
+  // Placed once it is laid out, and again whenever its size changes; it
+  // moves only once it has been placed.
+  new ResizeObserver(() => {
+    node.classList.remove("thumb-ready");
+    placeThumb();
+    requestAnimationFrame(() => node.classList.add("thumb-ready"));
+  }).observe(node);
   const choose = (optionValue, focus) => {
     active = optionValue;
     render(focus);

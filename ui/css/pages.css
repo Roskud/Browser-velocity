@@ -338,6 +338,29 @@ body.page {
   background: var(--bg-3);
   color: var(--text-1);
 }
+.segmented.has-thumb {
+  position: relative;
+}
+.segmented.has-thumb button {
+  position: relative;
+  z-index: 1;
+  transition: color var(--fast) var(--ease);
+}
+.segmented.has-thumb button.active {
+  background: transparent;
+}
+.seg-thumb {
+  position: absolute;
+  top: 0;
+  left: 0;
+  border-radius: calc(6px * var(--round));
+  background: var(--bg-3);
+  box-shadow: 0 1px 2px rgb(0 0 0 / 0.18);
+  pointer-events: none;
+}
+html[data-animations="on"] .segmented.thumb-ready .seg-thumb {
+  transition: transform var(--medium) var(--ease), width var(--medium) var(--ease);
+}
 /* In the light theme the track and --bg-3 are nearly the same grey: the
  * chosen button is white and lifted instead. */
 :root[data-theme="light"] .segmented button.active {
