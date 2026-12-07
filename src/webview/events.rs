@@ -198,6 +198,11 @@ pub enum ViewEvent {
     DialogGone {
         request: u64,
     },
+    /// A site's login not yet given that its page no longer waits for (it
+    /// went elsewhere): its question is no longer to be asked.
+    LoginGone {
+        request: u64,
+    },
     /// A site asked for a permission; answered with `resolve_permission`.
     Permission {
         request: u64,

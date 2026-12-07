@@ -112,6 +112,11 @@ pub enum ViewEvent {
     DialogGone {
         id: u64,
     },
+    /// A login not yet given that the page no longer waits for (it went
+    /// elsewhere): the browser takes away its question.
+    LoginGone {
+        id: u64,
+    },
     /// A right click: the browser shows its own menu (CEF's is never shown).
     ContextMenu(MenuTarget),
     /// The page asks for files: answered with [`ContentView::choose_files`].
@@ -1132,14 +1137,34 @@ wrap_request_handler! {
             const TT_RELOAD: i32 = 8;
             const TT_SOURCE_MASK: i32 = 0xff;
             const TT_FORWARD_BACK_FLAG: i32 = 0x0100_0000;
+            let main_frame = is_main(frame);
             let allowed = (self.shared.owner.navigation)(&NavigationRequest {
                 url,
-                main_frame: is_main(frame),
+                main_frame,
                 user_gesture: user_gesture == 1,
                 redirect: is_redirect == 1,
                 reload: transition & TT_SOURCE_MASK == TT_RELOAD,
                 back_forward: transition & TT_FORWARD_BACK_FLAG != 0,
             });
+            // The page goes elsewhere: a login it asked for is not to be
+            // given any more (the engine dropped that request).
+            if allowed && main_frame && is_redirect == 0 {
+                let logins: Vec<u64> = self
+                    .shared
+                    .waiting
+                    .borrow()
+                    .iter()
+                    .filter(|(_, waiting)| matches!(waiting, Waiting::Login(_)))
+                    .map(|(id, _)| *id)
+                    .collect();
+                for id in logins {
+                    let waiting = self.shared.waiting.borrow_mut().remove(&id);
+                    if let Some(waiting) = waiting {
+                        refuse(waiting);
+                        self.shared.send(ViewEvent::LoginGone { id });
+                    }
+                }
+            }
             // 1 cancels the navigation.
             i32::from(!allowed)
         }

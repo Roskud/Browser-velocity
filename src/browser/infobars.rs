@@ -426,6 +426,15 @@ impl Infobars {
         self.bars.len() != before
     }
 
+    /// Takes away the bar of a site's login its page no longer waits for.
+    /// Returns whether there was one.
+    pub fn login_gone(&mut self, tab: TabId, request: u64) -> bool {
+        let tag = login_tag(tab, request);
+        let before = self.bars.len();
+        self.bars.retain(|bar| bar.tag != tag);
+        self.bars.len() != before
+    }
+
     /// Asks, in a bar of `tab`, for the user name and password the site at
     /// `origin` wants (HTTP authentication; `realm` is the site's own name
     /// for what is protected, shown as it says it). Returns whether the bar
@@ -557,6 +566,17 @@ mod dialog_tests {
         assert!(!bars.dialog_gone(4, 10));
         let left: Vec<_> = bars.shown(Some(3)).map(|bar| bar.tag.clone()).collect();
         assert_eq!(left, vec![dialog_tag(3, 10)]);
+    }
+
+    #[test]
+    fn a_login_the_page_no_longer_waits_for_leaves_its_tab() {
+        let mut bars = Infobars::default();
+        bars.ask_login(3, 5, "https://example.com", "Area");
+        bars.ask_dialog(3, 5, "https://example.com", "alert", "Hi", "");
+        assert!(bars.login_gone(3, 5));
+        assert!(!bars.login_gone(3, 5));
+        let left: Vec<_> = bars.shown(Some(3)).map(|bar| bar.tag.clone()).collect();
+        assert_eq!(left, vec![dialog_tag(3, 5)]);
     }
 
     #[test]

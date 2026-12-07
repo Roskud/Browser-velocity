@@ -629,6 +629,11 @@ impl BrowserWindow {
                     self.mark_dirty();
                 }
             }
+            ViewEvent::LoginGone { request } => {
+                if self.infobars.login_gone(id, request) {
+                    self.mark_dirty();
+                }
+            }
             ViewEvent::Permission {
                 request,
                 origin,
