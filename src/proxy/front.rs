@@ -31,6 +31,20 @@ Proxy-Authenticate: Basic realm=\"Velocity\"\r\n\
 Content-Length: 0\r\n\
 Connection: close\r\n\r\n";
 
+/// A host the front door answers itself, for a context that gave its
+/// credentials: a page of a profile loads it once so that the profile's
+/// engine knows them before anything else of the profile - an extension's
+/// service worker, which no page answers for - asks the front door.
+pub const PRIMER_HOST: &str = "velocity-front.invalid";
+
+/// The address of [`PRIMER_HOST`] a page loads.
+pub const PRIMER_URL: &str = "http://velocity-front.invalid/";
+
+const PRIMED: &[u8] = b"HTTP/1.1 204 No Content\r\n\
+Cache-Control: no-store\r\n\
+Content-Length: 0\r\n\
+Connection: close\r\n\r\n";
+
 /// Where each network context's connections go: its gateway's port.
 pub type Routes = Arc<RwLock<HashMap<String, u16>>>;
 
@@ -106,6 +120,9 @@ pub(crate) enum Door {
     Through { context: String, head: Vec<u8> },
     /// Ask for credentials.
     Challenge,
+    /// A known context asked for [`PRIMER_HOST`]: answered here, nothing
+    /// goes out.
+    Primed { context: String },
 }
 
 /// Decides on a complete request head.
@@ -124,12 +141,42 @@ pub(crate) fn decide(head: &[u8], secret: &str, routes: &HashMap<String, u16>) -
         kept.push_str(line);
     }
     match credentials {
-        Some((context, key)) if key == secret && routes.contains_key(&context) => Door::Through {
-            context,
-            head: kept.into_bytes(),
-        },
+        Some((context, key)) if key == secret && routes.contains_key(&context) => {
+            if asks_for_primer(text) {
+                Door::Primed { context }
+            } else {
+                Door::Through {
+                    context,
+                    head: kept.into_bytes(),
+                }
+            }
+        }
         _ => Door::Challenge,
     }
+}
+
+/// Whether a request's target is [`PRIMER_HOST`] (as a proxy is asked: an
+/// absolute address, or `CONNECT host:port`).
+fn asks_for_primer(head: &str) -> bool {
+    let target = head
+        .split("\r\n")
+        .next()
+        .and_then(|line| line.split(' ').nth(1))
+        .unwrap_or("");
+    let authority = target
+        .strip_prefix("http://")
+        .or_else(|| target.strip_prefix("https://"))
+        .unwrap_or(target);
+    let host = authority
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .rsplit_once(':')
+        .map_or(
+            authority.split(['/', '?', '#']).next().unwrap_or(""),
+            |(host, _)| host,
+        );
+    host.eq_ignore_ascii_case(PRIMER_HOST)
 }
 
 fn basic(value: &str) -> Option<(String, String)> {
@@ -184,6 +231,9 @@ async fn handle(mut client: TcpStream, secret: &str, routes: &Routes) -> std::io
         Door::Through { context, .. } => {
             tracing::debug!(context, "the front door lets a connection through")
         }
+        Door::Primed { context } => {
+            tracing::debug!(context, "the front door answers a profile's primer itself")
+        }
         Door::Challenge => tracing::debug!(
             credentials = head_part
                 .windows(20)
@@ -195,6 +245,10 @@ async fn handle(mut client: TcpStream, secret: &str, routes: &Routes) -> std::io
     match decided {
         Door::Challenge => {
             client.write_all(CHALLENGE).await?;
+            client.shutdown().await
+        }
+        Door::Primed { .. } => {
+            client.write_all(PRIMED).await?;
             client.shutdown().await
         }
         Door::Through { context, head } => {
@@ -228,6 +282,51 @@ mod tests {
             .unwrap_or_default();
         format!("CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n{auth}\r\n")
             .into_bytes()
+    }
+
+    fn primer(credentials: Option<&str>, line: &str) -> Vec<u8> {
+        let mut head = String::from_utf8(head(credentials)).unwrap();
+        head.replace_range(..head.find("\r\n").unwrap(), line);
+        head.into_bytes()
+    }
+
+    #[test]
+    fn the_primer_is_answered_here_for_a_known_context_only() {
+        let line = "GET http://velocity-front.invalid/ HTTP/1.1";
+        assert_eq!(
+            decide(&primer(Some("proxy:7:s3cret"), line), "s3cret", &routes()),
+            Door::Primed {
+                context: "proxy:7".into()
+            }
+        );
+        assert_eq!(
+            decide(
+                &primer(
+                    Some("default:s3cret"),
+                    "CONNECT VELOCITY-FRONT.INVALID:443 HTTP/1.1"
+                ),
+                "s3cret",
+                &routes()
+            ),
+            Door::Primed {
+                context: "default".into()
+            }
+        );
+        // Without the context's credentials it is asked for them.
+        assert_eq!(
+            decide(&primer(None, line), "s3cret", &routes()),
+            Door::Challenge
+        );
+        assert_eq!(
+            decide(&primer(Some("default:guess"), line), "s3cret", &routes()),
+            Door::Challenge
+        );
+        // A look-alike goes through, as any other host.
+        let other = "GET http://velocity-front.invalid.example/ HTTP/1.1";
+        assert!(matches!(
+            decide(&primer(Some("default:s3cret"), other), "s3cret", &routes()),
+            Door::Through { .. }
+        ));
     }
 
     #[test]

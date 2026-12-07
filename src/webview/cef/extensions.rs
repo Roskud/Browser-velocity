@@ -87,6 +87,10 @@ struct Job {
     removal_paths: RefCell<std::collections::HashMap<String, PathBuf>>,
     /// The removal under way.
     removal: RefCell<Option<Removal>>,
+    /// The credentials the profile answers the browser's proxy with, and
+    /// the page that gives them to the profile first (see `prime`).
+    proxy_login: Option<(String, String)>,
+    primer: RefCell<Option<ContentView>>,
 }
 
 /// A page of an extension opened for it to remove itself.
@@ -117,6 +121,7 @@ pub fn carry_out(
     wanted: Vec<Wanted>,
     renew: Vec<String>,
     given_before: Vec<String>,
+    proxy_login: Option<(String, String)>,
     done: Done,
 ) {
     let job = Rc::new(Job {
@@ -134,6 +139,8 @@ pub fn carry_out(
         started: std::time::Instant::now(),
         removal_paths: RefCell::default(),
         removal: RefCell::new(None),
+        proxy_login,
+        primer: RefCell::new(None),
     });
     let ready = job.clone();
     context.when_ready(move |outcome| {
@@ -148,11 +155,65 @@ pub fn carry_out(
         {
             return ready.fail(format!("the engine's developer mode is refused: {err}"));
         }
+        ready.prime();
         ready.open();
     });
 }
 
 impl Job {
+    /// Gives the profile the credentials it answers the browser's proxy
+    /// with, before its extensions ask it for anything. Chromium answers a
+    /// proxy from what it was told for the profile; an extension's service
+    /// worker has no page to tell it, and until a page of the profile has,
+    /// what it sends is refused (never sent any other way). A hidden page
+    /// loads the front door's own address, which the front door answers
+    /// itself: nothing goes out.
+    fn prime(self: &Rc<Self>) {
+        let Some(login) = self.proxy_login.clone() else {
+            return;
+        };
+        let events = Rc::downgrade(self);
+        let owner = Owner {
+            events: Box::new(move |event| {
+                let over = matches!(
+                    event,
+                    ViewEvent::Loaded(_)
+                        | ViewEvent::LoadFailed { .. }
+                        | ViewEvent::CreateFailed(_)
+                );
+                if let (true, Some(job)) = (over, events.upgrade()) {
+                    if let Some(primer) = job.primer.borrow_mut().take() {
+                        primer.close();
+                    }
+                }
+            }),
+            download_path: Box::new(|_| DownloadDecision::Refuse),
+            navigation: Box::new(|request| request.url == crate::proxy::front::PRIMER_URL),
+            shortcuts: Box::new(|_| false),
+            net: std::sync::Arc::new(NetPolicy {
+                proxy_login: Some(login),
+                ..NetPolicy::default()
+            }),
+        };
+        let view = ContentView::create_with(
+            self.parent,
+            Pixels {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+            },
+            crate::proxy::front::PRIMER_URL,
+            &self.context,
+            owner,
+            Options {
+                visible: false,
+                ..Options::default()
+            },
+        );
+        *self.primer.borrow_mut() = Some(view);
+    }
+
     fn open(self: &Rc<Self>) {
         let events = Rc::downgrade(self);
         let owner = Owner {
@@ -486,6 +547,9 @@ impl Job {
     }
 
     fn finish(self: &Rc<Self>) {
+        if let Some(primer) = self.primer.borrow_mut().take() {
+            primer.close();
+        }
         if let Some(removal) = self.removal.borrow_mut().take() {
             removal.clean_up();
             removal.view.close();
