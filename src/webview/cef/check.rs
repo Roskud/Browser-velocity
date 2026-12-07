@@ -29,7 +29,7 @@ use tao::{
 
 use super::{
     view::{ContentView, DownloadOffer, Owner, Pixels, ViewEvent},
-    Runtime, RuntimeSettings,
+    RuntimeSettings,
 };
 
 const TITLE: &str = "Velocity CEF check";
@@ -138,6 +138,11 @@ struct Found {
     private_error: Option<String>,
     confirm_json: Option<String>,
     events: Vec<String>,
+    popup_requested: bool,
+    popup_loaded: bool,
+    popup_script: Option<String>,
+    popup_id: Option<String>,
+    popup_storage: bool,
 }
 
 enum Wakeup {
@@ -161,7 +166,7 @@ pub fn run(report: &Path) -> i32 {
             let _ = proxy.send_event(Wakeup::Pump(delay));
         }
     });
-    let runtime = match Runtime::start(
+    match super::start(
         &RuntimeSettings {
             data_dir: work.join("profile"),
             locale: "en-US".into(),
@@ -180,7 +185,7 @@ pub fn run(report: &Path) -> i32 {
         },
         wake,
     ) {
-        Ok(runtime) => runtime,
+        Ok(()) => {}
         Err(err) => {
             write_report(report, &Found::default(), Some(&err.to_string()), started);
             return 1;
@@ -246,7 +251,7 @@ pub fn run(report: &Path) -> i32 {
         Ok(context) => context,
         Err(err) => {
             write_report(report, &found.borrow(), Some(&err.to_string()), started);
-            runtime.shutdown();
+            super::stop();
             return 1;
         }
     };
@@ -261,6 +266,49 @@ pub fn run(report: &Path) -> i32 {
             ..Default::default()
         },
     );
+
+    // Optional real-extension probe: use the production popup factory, not
+    // a bare CEF view. The caller supplies an extension loaded into this
+    // isolated run; no extension from the user's profile is modified.
+    let popup_events = Rc::new(RefCell::new(Vec::new()));
+    let popup_result: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
+    let mut popup = std::env::var("VELOCITY_CEF_CHECK_POPUP")
+        .ok()
+        .and_then(|url| {
+            use crate::webview::host;
+            found.borrow_mut().popup_requested = true;
+            found.borrow_mut().popup_id =
+                crate::extensions::id::extension_of_url(&url).map(str::to_string);
+            let mut net = host::NetContext::new(
+                "popup-check",
+                work.join("popup-check"),
+                String::new(),
+                None,
+                true,
+            );
+            let events = popup_events.clone();
+            host::create_extension_popup_view(
+                &host::Parent { window: &window },
+                &mut net,
+                host::ExtensionPopupSpec {
+                    id: 100,
+                    url,
+                    bounds: layout,
+                    appearance: host::Appearance {
+                        theme: crate::settings::Theme::Light,
+                        dark: false,
+                    },
+                    devtools: false,
+                    general_autofill: false,
+                    password_autosave: false,
+                    download_dir: downloads.clone(),
+                    windows: false,
+                },
+                host::ViewSink::new(move |event| events.borrow_mut().push(event)),
+            )
+            .map_err(|err| tracing::error!(%err, "extension popup probe creation failed"))
+            .ok()
+        });
 
     // A private context, kept in memory, whose every request goes through
     // the server as through the gateway.
@@ -312,21 +360,44 @@ pub fn run(report: &Path) -> i32 {
     let page_text: Rc<RefCell<Option<String>>> = Rc::default();
     let mut find_tries = 0u32;
     let mut step = Step::Loading;
-    let mut runtime = Some(runtime);
     let mut view = Some(view);
     let report = report.to_path_buf();
     let ms = move || started.elapsed().as_millis();
     event_loop.run(move |event, _target, control_flow| {
-        let Some(rt) = runtime.as_ref() else {
+        if !super::is_started() {
             *control_flow = ControlFlow::Exit;
             return;
-        };
+        }
         match event {
-            Event::UserEvent(Wakeup::Pump(delay)) => rt.schedule(delay),
-            Event::NewEvents(StartCause::Init) => rt.schedule(Duration::ZERO),
+            Event::UserEvent(Wakeup::Pump(delay)) => super::schedule(delay),
+            Event::NewEvents(StartCause::Init) => super::schedule(Duration::ZERO),
             _ => {}
         }
-        let next = rt.pump();
+        let next = super::pump().unwrap_or_else(Instant::now);
+        for event in std::mem::take(&mut *popup_events.borrow_mut()) {
+            if matches!(
+                event,
+                crate::webview::events::ViewEvent::LoadFinished { .. }
+            ) {
+                found.borrow_mut().popup_loaded = true;
+                if let Some(popup) = &popup {
+                    let result = popup_result.clone();
+                    popup.eval_with_result(
+                        "({id: chrome.runtime.id, title: document.title})",
+                        move |json| *result.lock().expect("popup result") = Some(json),
+                    );
+                    popup.eval("if (chrome.runtime.getManifest().permissions?.includes('storage')) { chrome.storage.local.set({velocityCefPopupProbe: 42}, () => chrome.storage.local.get('velocityCefPopupProbe', data => { if (!chrome.runtime.lastError && data.velocityCefPopupProbe === 42) window.ipc.postMessage('velocity:popup-storage=42'); chrome.storage.local.remove('velocityCefPopupProbe'); })); } else { localStorage.setItem('velocityCefPopupProbe', '42'); if (localStorage.getItem('velocityCefPopupProbe') === '42') window.ipc.postMessage('velocity:popup-storage=42'); localStorage.removeItem('velocityCefPopupProbe'); }");
+                }
+            }
+            if let crate::webview::events::ViewEvent::Ipc { source_url, body } = &event {
+                if body == "velocity:popup-storage=42" && crate::extensions::id::extension_of_url(source_url) == found.borrow().popup_id.as_deref() {
+                    found.borrow_mut().popup_storage = true;
+                }
+            }
+        }
+        if let Some(result) = popup_result.lock().expect("popup result").take() {
+            found.borrow_mut().popup_script = Some(result);
+        }
 
         let happened: Vec<ViewEvent> = std::mem::take(&mut *events.borrow_mut());
         for event in happened {
@@ -513,14 +584,14 @@ pub fn run(report: &Path) -> i32 {
             found.borrow_mut().eval_json = Some(json);
         }
         let timed_out = started.elapsed() > LIMIT;
-        if (step == Step::Done && private_closed) || timed_out {
+        let popup_ready = !found.borrow().popup_requested || (found.borrow().popup_script.is_some() && found.borrow().popup_storage);
+        if (step == Step::Done && private_closed && popup_ready) || timed_out {
+            popup.take();
             view.take();
             private_view.take();
             let mut failure = timed_out.then(|| format!("timed out in step {step:?}"));
-            if let Some(rt) = runtime.take() {
-                if !rt.shutdown() {
-                    failure = Some("CEF windows did not close before shutdown".into());
-                }
+            if !super::stop() {
+                failure = Some("CEF windows did not close before shutdown".into());
             }
             let ok = write_report(&report, &found.borrow(), failure.as_deref(), started);
             std::process::exit(if ok { 0 } else { 1 });
@@ -545,6 +616,7 @@ fn write_report(path: &Path, found: &Found, failure: Option<&str>, started: Inst
     let (secondary_created, secondary_closed) = super::secondary_browser_counts();
     let mut report = json!({
         "secondary_browsers": { "created": secondary_created, "closed": secondary_closed },
+        "extension_popup": {"requested": found.popup_requested, "loaded": found.popup_loaded, "script": found.popup_script, "storage_roundtrip": found.popup_storage},
         "runtime_style": if std::env::var_os("VELOCITY_CEF_CHECK_CHROME").is_some() { "chrome" } else { "alloy" },
         "created_ms": found.created_ms,
         "title_ms": found.title_ms,
@@ -631,6 +703,21 @@ fn write_report(path: &Path, found: &Found, failure: Option<&str>, started: Inst
             found.eval_json.as_deref() == Some("[42,\"/page\"]"),
         ),
     ];
+    let mut checks = checks.to_vec();
+    if found.popup_requested {
+        let actual = found
+            .popup_script
+            .as_deref()
+            .and_then(|text| serde_json::from_str::<Value>(text).ok());
+        checks.push((
+            "extension_popup_runs_in_cef",
+            found.popup_loaded
+                && found.popup_id.is_some()
+                && actual.as_ref().and_then(|value| value["id"].as_str())
+                    == found.popup_id.as_deref(),
+        ));
+        checks.push(("extension_popup_storage_and_ipc", found.popup_storage));
+    }
     let ok = failure.is_none() && checks.iter().all(|(_, passed)| *passed);
     report["checks"] = Value::from(
         checks

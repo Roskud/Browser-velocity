@@ -9,11 +9,15 @@
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 pub use super::host_wv::{
-    create_extension_popup_view, physical_radius_px, Appearance, ContentSettings, ContentShared,
-    ContentSpec, DataKinds, DownloadAction, ExtensionOrder, ExtensionPlan, ExtensionPopupSpec,
-    ExtensionPopupView, HostError, NetContext, Parent, Result, StoredCookie, UiSpec, ViewSink,
-    BACKGROUND, EXTENSION_BACKGROUND, LIGHT_BACKGROUND, WEBRTC_GUARD,
+    physical_radius_px, Appearance, ContentSettings, ContentShared, ContentSpec, DataKinds,
+    DownloadAction, ExtensionOrder, ExtensionPlan, ExtensionPopupSpec, HostError, NetContext,
+    Parent, Result, StoredCookie, UiSpec, ViewSink, BACKGROUND, EXTENSION_BACKGROUND,
+    LIGHT_BACKGROUND, WEBRTC_GUARD,
 };
+
+#[path = "cef/extension_popup.rs"]
+mod extension_popup;
+pub use extension_popup::{create_extension_popup_view, ExtensionPopupView};
 
 use super::{
     cef::{
@@ -580,6 +584,18 @@ pub fn create_content_view(
     spec: ContentSpec,
     sink: ViewSink,
 ) -> Result<ContentView> {
+    create_page_view(parent, context, spec, sink, None)
+}
+
+/// A popup shares tab downloads and network policy, but its main frame and
+/// IPC are restricted to the extension whose toolbar button opened it.
+fn create_page_view(
+    parent: &Parent<'_>,
+    context: &mut NetContext,
+    spec: ContentSpec,
+    sink: ViewSink,
+    extension: Option<String>,
+) -> Result<ContentView> {
     use crate::security::attribution::Attribution;
     let flavor = spec.flavor;
     let shared = Rc::new(ContentShared {
@@ -619,8 +635,31 @@ pub fn create_content_view(
         let dl_sink = sink.clone();
         let keys_sink = sink.clone();
         let blocked = state.blocked.clone();
+        let ipc_extension = extension.clone();
+        let nav_extension = extension.clone();
         Owner {
             events: Box::new(move |event| {
+                if let (
+                    Some(extension),
+                    cef_view::ViewEvent::Ipc {
+                        source_url, body, ..
+                    },
+                ) = (&ipc_extension, &event)
+                {
+                    if let Some(event) = extension_popup::ipc_event(extension, source_url, body) {
+                        events_sink.send(event);
+                    }
+                    return;
+                }
+                if ipc_extension.is_some() {
+                    match &event {
+                        cef_view::ViewEvent::FileDialog { .. } => {
+                            events_sink.send(ViewEvent::FileDialogOpening)
+                        }
+                        cef_view::ViewEvent::Closed => events_sink.send(ViewEvent::CloseRequested),
+                        _ => {}
+                    }
+                }
                 tab_event(
                     &events_shared,
                     &events_state,
@@ -633,6 +672,9 @@ pub fn create_content_view(
             navigation: Box::new(move |request| {
                 if !request.main_frame {
                     return true;
+                }
+                if let Some(extension) = &nav_extension {
+                    return extension_popup::navigate(extension, request, &nav_sink);
                 }
                 use crate::security::attribution::NavKind;
                 // The policy of WebView2's tabs, with what CEF tells about
@@ -688,11 +730,18 @@ pub fn create_content_view(
         &*context_of(context, spec.private)?,
         owner,
         Options {
-            chrome_style: false,
+            chrome_style: extension.is_some(),
             visible: spec.visible,
-            background: spec.settings.appearance.background(),
+            background: if extension.is_some() {
+                EXTENSION_BACKGROUND
+            } else {
+                spec.settings.appearance.background()
+            },
             document_scripts: {
                 let mut scripts = Vec::new();
+                if extension.is_some() {
+                    scripts.push(extension_popup::FOCUS_SCRIPT.to_string());
+                }
                 // WebRTC kept to the proxy where the context promises it
                 // (the engine's switch is the profile's, one for all).
                 if context.webrtc_guarded {

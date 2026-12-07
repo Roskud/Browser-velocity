@@ -1,0 +1,228 @@
+//! Extension windows hosted by CEF in their existing request context.
+
+use super::*;
+
+pub(super) const FOCUS_LOST: &str = "velocity:extension-focus-lost";
+// IPC is installed before a blur can occur. Only this extension's own
+// frame may report it; native file dialogs are accounted for by the shell.
+pub(super) const FOCUS_SCRIPT: &str = "window.addEventListener('blur', () => window.ipc?.postMessage('velocity:extension-focus-lost'))";
+
+pub(super) fn ipc_event(extension: &str, source: &str, body: &str) -> Option<ViewEvent> {
+    if body.len() > MAX_MESSAGE_BYTES
+        || crate::extensions::id::extension_of_url(source) != Some(extension)
+    {
+        return None;
+    }
+    Some(if body == FOCUS_LOST {
+        ViewEvent::FocusLost
+    } else {
+        ViewEvent::Ipc {
+            source_url: source.to_string(),
+            body: body.to_string(),
+        }
+    })
+}
+
+pub(super) fn navigate(
+    extension: &str,
+    request: &cef_view::NavigationRequest,
+    sink: &ViewSink,
+) -> bool {
+    let own = crate::extensions::id::extension_of_url(&request.url) == Some(extension);
+    if !own && crate::navigation::is_web_url(&request.url) {
+        sink.send(ViewEvent::NewWindow {
+            url: request.url.clone(),
+            user_gesture: request.user_gesture,
+        });
+    }
+    own
+}
+
+/// A hidden Chrome-style child, measured before the shell shows it. The
+/// shared page implementation supplies CEF downloads and network policy.
+pub struct ExtensionPopupView {
+    pub id: ViewId,
+    page: ContentView,
+}
+
+pub fn create_extension_popup_view(
+    parent: &Parent<'_>,
+    context: &mut NetContext,
+    spec: ExtensionPopupSpec,
+    sink: ViewSink,
+) -> Result<ExtensionPopupView> {
+    let extension = crate::extensions::id::extension_of_url(&spec.url)
+        .ok_or_else(|| HostError::Platform("not a page of an extension".into()))?
+        .to_string();
+    let id = spec.id;
+    let page = create_page_view(
+        parent,
+        context,
+        ContentSpec {
+            id,
+            url: Some(spec.url),
+            bounds: spec.bounds,
+            visible: false,
+            private: false,
+            flavor: UrlFlavor::current(),
+            settings: ContentSettings {
+                devtools: spec.devtools,
+                file_urls: false,
+                general_autofill: spec.general_autofill,
+                password_autosave: spec.password_autosave,
+                appearance: spec.appearance,
+                download_dir: spec.download_dir,
+                ask_download_location: false,
+                block_notification_requests: true,
+                filter: Default::default(),
+                tracking: Default::default(),
+                password_assist: false,
+            },
+        },
+        sink,
+        Some(extension),
+    )?;
+    Ok(ExtensionPopupView { id, page })
+}
+
+impl ExtensionPopupView {
+    pub fn eval(&self, script: &str) {
+        self.page.eval(script);
+    }
+
+    pub fn eval_with_result(&self, script: &str, done: impl Fn(String) + Send + 'static) -> bool {
+        if !self.page.view.is_created() {
+            return false;
+        }
+        self.page.eval_with_result(script, done);
+        true
+    }
+
+    pub fn open_devtools(&self) {
+        self.page.open_devtools();
+    }
+
+    /// CEF does not expose WebView2's settings getters. Do not report the
+    /// requested values as though they had been read from the engine.
+    pub fn engine_settings(&self) -> Option<super::super::win::PopupSettings> {
+        None
+    }
+
+    pub fn placement(
+        &self,
+        parent: windows::Win32::Foundation::HWND,
+    ) -> Option<super::super::win::Placement> {
+        use windows::Win32::{
+            Foundation::POINT,
+            UI::WindowsAndMessaging::{ChildWindowFromPointEx, CWP_SKIPINVISIBLE},
+        };
+        let hwnd = windows::Win32::Foundation::HWND(self.page.view.hwnd()? as *mut _);
+        let (rect, _) = self.page.geometry(parent)?;
+        let point = POINT {
+            x: rect.0 + rect.2 / 2,
+            y: rect.1 + rect.3 / 2,
+        };
+        // SAFETY: a window query for the live CEF child in its parent.
+        let topmost = unsafe { ChildWindowFromPointEx(parent, point, CWP_SKIPINVISIBLE) == hwnd };
+        Some((rect, topmost))
+    }
+
+    pub fn set_bounds(&self, bounds: Rect) {
+        self.page.set_bounds(bounds);
+    }
+
+    pub fn set_visible(&self, visible: bool) {
+        self.page.set_visible(visible);
+    }
+
+    pub fn focus(&self) {
+        self.page.focus();
+    }
+
+    pub fn raise(&self) {
+        self.page.raise();
+    }
+
+    pub fn url(&self) -> String {
+        self.page.view.url()
+    }
+
+    pub fn geometry(
+        &self,
+        parent: windows::Win32::Foundation::HWND,
+    ) -> Option<super::super::win::Geometry> {
+        self.page.geometry(parent)
+    }
+
+    pub fn control_download(&self, key: u64, action: DownloadAction) -> bool {
+        self.page.control_download(key, action)
+    }
+
+    pub fn has_active_downloads(&self) -> bool {
+        self.page.has_active_downloads()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    #[test]
+    fn another_origin_cannot_report_popup_actions() {
+        let own = format!("chrome-extension://{ID}/popup.html");
+        assert_eq!(ipc_event(ID, &own, FOCUS_LOST), Some(ViewEvent::FocusLost));
+        for origin in [
+            "https://example.com/popup.html",
+            "chrome-extension://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/popup.html",
+            "velocity-ui://localhost/toolbar.html",
+        ] {
+            assert_eq!(ipc_event(ID, origin, FOCUS_LOST), None);
+            assert_eq!(ipc_event(ID, origin, "velocity:extension-options"), None);
+        }
+        assert_eq!(
+            ipc_event(ID, &own, &"x".repeat(MAX_MESSAGE_BYTES + 1)),
+            None
+        );
+    }
+
+    #[test]
+    fn sites_leave_the_popup_and_keep_the_real_gesture() {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let seen = events.clone();
+        let sink = ViewSink::new(move |event| seen.borrow_mut().push(event));
+        let mut request = cef_view::NavigationRequest {
+            url: format!("chrome-extension://{ID}/popup.html"),
+            main_frame: true,
+            user_gesture: false,
+            redirect: false,
+            reload: false,
+            back_forward: false,
+        };
+        assert!(navigate(ID, &request, &sink));
+        assert!(events.borrow().is_empty());
+        for gesture in [false, true] {
+            request.url = "https://example.com/".into();
+            request.user_gesture = gesture;
+            assert!(!navigate(ID, &request, &sink));
+            assert_eq!(
+                events.borrow_mut().pop(),
+                Some(ViewEvent::NewWindow {
+                    url: request.url.clone(),
+                    user_gesture: gesture,
+                })
+            );
+        }
+        for forbidden in [
+            "chrome-extension://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/popup.html",
+            "velocity-ui://localhost/toolbar.html",
+            "file:///C:/Windows/win.ini",
+            "javascript:alert(1)",
+        ] {
+            request.url = forbidden.into();
+            assert!(!navigate(ID, &request, &sink));
+            assert!(events.borrow().is_empty());
+        }
+    }
+}
