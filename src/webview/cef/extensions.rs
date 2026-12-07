@@ -112,8 +112,9 @@ struct Job {
 }
 
 thread_local! {
-    /// The jobs under way, for the time limit to reach them by number.
-    static JOBS: RefCell<std::collections::HashMap<u64, std::rc::Weak<Job>>> = RefCell::default();
+    /// The jobs under way: kept here until they answer (their pages hold
+    /// them only weakly), and reached by number at the time limit.
+    static JOBS: RefCell<std::collections::HashMap<u64, Rc<Job>>> = RefCell::default();
     static NEXT_JOB: Cell<u64> = const { Cell::new(1) };
 }
 
@@ -169,7 +170,7 @@ pub fn carry_out(
         finished: Cell::new(false),
     });
     let number = job.number;
-    JOBS.with_borrow_mut(|jobs| jobs.insert(number, Rc::downgrade(&job)));
+    JOBS.with_borrow_mut(|jobs| jobs.insert(number, job.clone()));
     tracing::debug!(
         job = number,
         "extensions of a CEF profile: an order is carried out"
@@ -182,8 +183,7 @@ pub fn carry_out(
         .spawn(move || {
             std::thread::sleep(TIME_LIMIT);
             super::on_main_thread(move || {
-                let job =
-                    JOBS.with_borrow(|jobs| jobs.get(&number).and_then(std::rc::Weak::upgrade));
+                let job = JOBS.with_borrow(|jobs| jobs.get(&number).cloned());
                 if let Some(job) = job {
                     job.fail(format!(
                         "the engine did not answer within {} s",
@@ -632,7 +632,7 @@ impl Job {
         if self.finished.replace(true) {
             return;
         }
-        JOBS.with_borrow_mut(|jobs| jobs.remove(&self.number));
+        let _job = JOBS.with_borrow_mut(|jobs| jobs.remove(&self.number));
         tracing::debug!(
             job = self.number,
             report = ?self.report.borrow(),

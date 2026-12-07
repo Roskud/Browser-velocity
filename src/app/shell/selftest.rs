@@ -748,6 +748,8 @@ pub struct SelfTest {
     users_extensions: Vec<(String, String)>,
     users_extensions_phase: u8,
     users_extensions_report: Arc<std::sync::Mutex<Option<crate::extensions::EngineReport>>>,
+    /// Their packages, made apart from the window's thread.
+    users_extensions_packages: Arc<std::sync::Mutex<Option<PackagesMade>>>,
     extension_id: String,
     extension_report:
         Arc<std::sync::Mutex<Option<Result<crate::extensions::EngineReport, String>>>>,
@@ -1367,6 +1369,7 @@ impl SelfTest {
             users_extensions: Vec::new(),
             users_extensions_phase: 0,
             users_extensions_report: Arc::new(std::sync::Mutex::new(None)),
+            users_extensions_packages: Arc::new(std::sync::Mutex::new(None)),
             extension_since: None,
             extension_answers: Arc::new(std::sync::Mutex::new(Vec::new())),
             extension_asked: 0,
@@ -5970,6 +5973,9 @@ fn step_extension(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     }
 }
 
+/// The user's extensions as packages, or why they could not be made.
+type PackagesMade = Result<Vec<crate::extensions::package::Package>, String>;
+
 /// Where `step_users_extensions` takes extensions from: the extensions'
 /// folder of a profile (`<identifier>/<version folder>/manifest.json`).
 const USERS_EXTENSIONS: &str = "VELOCITY_SELFTEST_EXTENSIONS_FROM";
@@ -6051,17 +6057,56 @@ fn step_users_extensions(test: &mut SelfTest, app: &mut App, first: bool) -> Pol
         };
     let root = store::root_of(app.core.profile_paths.dir());
     if first {
-        let mut packages = Vec::new();
-        for package in packages_of(std::path::Path::new(&from)) {
-            let bytes = match package {
-                Ok(bytes) => bytes,
-                Err(err) => return Poll::Fail(format!("an extension could not be read: {err}")),
-            };
-            match Package::from_bytes(&bytes, &["en"]) {
-                Ok(package) => packages.push(package),
-                Err(err) => return Poll::Fail(format!("an extension is not a package: {err}")),
-            }
+        // Read and packed on a thread of their own: an extension may be
+        // large, and the window's thread is not to wait for it.
+        test.users_extensions_phase = 0;
+        let made = test.users_extensions_packages.clone();
+        let folder = std::path::PathBuf::from(&from);
+        let spawned = std::thread::Builder::new()
+            .name("velocity-selftest-extensions".into())
+            .spawn(move || {
+                let mut packages = Vec::new();
+                let mut failure = None;
+                for package in packages_of(&folder) {
+                    let made = package
+                        .map_err(|err| format!("an extension could not be read: {err}"))
+                        .and_then(|bytes| {
+                            Package::from_bytes(&bytes, &["en"])
+                                .map_err(|err| format!("an extension is not a package: {err}"))
+                        });
+                    match made {
+                        Ok(package) => packages.push(package),
+                        Err(err) => {
+                            failure = Some(err);
+                            break;
+                        }
+                    }
+                }
+                if let Ok(mut slot) = made.lock() {
+                    *slot = Some(match failure {
+                        Some(err) => Err(err),
+                        None => Ok(packages),
+                    });
+                }
+            });
+        if let Err(err) = spawned {
+            return Poll::Fail(format!("no thread to read the extensions: {err}"));
         }
+        return Poll::Pending;
+    }
+    if test.users_extensions_phase == 0 {
+        let Some(made) = test
+            .users_extensions_packages
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+        else {
+            return Poll::Pending;
+        };
+        let packages = match made {
+            Ok(packages) => packages,
+            Err(err) => return Poll::Fail(err),
+        };
         if packages.is_empty() {
             return Poll::Skip(format!("no extension under {}", from.to_string_lossy()));
         }
@@ -6069,7 +6114,7 @@ fn step_users_extensions(test: &mut SelfTest, app: &mut App, first: bool) -> Pol
             .iter()
             .map(|package| (package.id.clone(), package.manifest.name.clone()))
             .collect();
-        test.users_extensions_phase = 0;
+        test.users_extensions_phase = 1;
         app.core.db_then(
             move |conn| {
                 Ok(packages
@@ -6112,7 +6157,7 @@ fn step_users_extensions(test: &mut SelfTest, app: &mut App, first: bool) -> Pol
     if let Some(why) = &report.unavailable {
         return Poll::Fail(format!("the engine could not be asked: {why}"));
     }
-    if test.users_extensions_phase == 0 {
+    if test.users_extensions_phase == 1 {
         let mut problems = Vec::new();
         for (id, _) in &test.users_extensions {
             if let Some((_, why)) = report.refused.iter().find(|(refused, _)| refused == id) {
@@ -6128,7 +6173,7 @@ fn step_users_extensions(test: &mut SelfTest, app: &mut App, first: bool) -> Pol
         if !problems.is_empty() {
             return Poll::Fail(problems.join("; "));
         }
-        test.users_extensions_phase = 1;
+        test.users_extensions_phase = 2;
         let ids: Vec<String> = test
             .users_extensions
             .iter()
