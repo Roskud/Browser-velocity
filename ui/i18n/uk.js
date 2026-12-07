@@ -1636,6 +1636,8 @@ export default {
   "perf.kind.host": "Velocity (вікна, вкладки, шлюз проксі)",
   "perf.kind.browser": "Рушій: браузер",
   "perf.kind.renderer": "Рушій: сторінка",
+  "perf.kind.extension": "Рушій: розширення",
+  "perf.kind.network": "Рушій: мережа",
   "perf.kind.gpu": "Рушій: графіка",
   "perf.kind.utility": "Рушій: служба",
   "perf.kind.engine": "Рушій: інше",

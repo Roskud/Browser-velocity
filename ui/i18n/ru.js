@@ -1639,6 +1639,8 @@ export default {
   "perf.kind.host": "Velocity (окна, вкладки, шлюз прокси)",
   "perf.kind.browser": "Движок: браузер",
   "perf.kind.renderer": "Движок: страница",
+  "perf.kind.extension": "Движок: расширение",
+  "perf.kind.network": "Движок: сеть",
   "perf.kind.gpu": "Движок: графика",
   "perf.kind.utility": "Движок: служба",
   "perf.kind.engine": "Движок: прочее",

@@ -1637,6 +1637,8 @@ export default {
   "perf.kind.host": "Velocity (windows, tabs, proxy gateway)",
   "perf.kind.browser": "Engine: browser",
   "perf.kind.renderer": "Engine: page",
+  "perf.kind.extension": "Engine: extension",
+  "perf.kind.network": "Engine: network",
   "perf.kind.gpu": "Engine: graphics",
   "perf.kind.utility": "Engine: service",
   "perf.kind.engine": "Engine: other",

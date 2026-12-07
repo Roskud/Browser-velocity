@@ -194,6 +194,7 @@ wrap_life_span_handler! {
                 // Chrome shows its window once it is made: hidden then too.
                 if self.hidden {
                     hide_secondary_window(browser);
+                    close_if_still_blank(id);
                 }
                 let hidden = self.hidden;
                 on_main_thread(move || {
@@ -258,6 +259,32 @@ fn hide_secondary_window(browser: &Browser) {
         };
         let _ = ShowWindow(window, SW_HIDE);
     }
+}
+
+/// A hidden window of an extension's that has shown nothing after a while
+/// (left on `about:blank`) is closed: kept, Chrome would show its own
+/// panels for it (downloads), over everything and with no window to go
+/// with them.
+fn close_if_still_blank(id: i32) {
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(5));
+        on_main_thread(move || {
+            let browser = SECONDARY_BROWSERS.with_borrow(|browsers| browsers.get(&id).cloned());
+            let Some(browser) = browser else {
+                return;
+            };
+            let blank = browser.main_frame().is_none_or(|frame| {
+                let url = CefString::from(&frame.url()).to_string();
+                url.is_empty() || url == "about:blank"
+            });
+            if blank {
+                tracing::info!("a hidden window of an extension's showed nothing and is closed");
+                if let Some(host) = browser.host() {
+                    host.close_browser(1);
+                }
+            }
+        });
+    });
 }
 
 /// Closes a Chrome window of the engine's own, outside the handler that

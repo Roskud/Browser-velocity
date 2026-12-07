@@ -438,7 +438,9 @@ mod tests {
         assert!(!logged.contains("proxy.pac"), "{logged}");
         assert!(logged.contains("--proxy-pac-url=<script on pac.example.com>"));
         // Everything else is logged as it is.
-        assert!(logged.contains("--disable-features=MediaRouter,OptimizationHints,AutofillServerCommunication"));
+        assert!(logged.contains(
+            "--disable-features=MediaRouter,OptimizationHints,AutofillServerCommunication"
+        ));
         let plain = build_browser_args(&config(NetworkMode::Gateway { port: 4321 })).unwrap();
         assert_eq!(args_for_log(&plain), plain);
     }

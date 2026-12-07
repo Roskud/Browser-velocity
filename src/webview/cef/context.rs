@@ -87,6 +87,16 @@ fn configure(context: &RequestContext, policy: &str) -> Result<(), ContextError>
         &serde_json::json!(policy),
     )
     .map_err(ContextError::Preference)?;
+    // Chrome's own download panel is never to show itself: downloads are
+    // shown by Velocity. (A preference of Chrome's: an engine without it
+    // has no such panel either.)
+    if let Err(err) = set_preference(
+        context,
+        "download_bubble.partial_view_enabled",
+        &serde_json::json!(false),
+    ) {
+        tracing::debug!(%err, "Chrome's download panel could not be turned off");
+    }
     super::scheme::serve_on(context);
     Ok(())
 }

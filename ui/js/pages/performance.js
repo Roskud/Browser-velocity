@@ -82,7 +82,7 @@ function cellsRow(classes) {
   return { node: h("tr", cells), cells };
 }
 
-const KIND_ORDER = ["browser", "renderer", "gpu", "utility", "engine"];
+const KIND_ORDER = ["browser", "renderer", "extension", "gpu", "network", "utility", "engine"];
 
 // ---------------------------------------------------------------- layout --
 

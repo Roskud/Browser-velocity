@@ -149,6 +149,78 @@ fn kind_from_name(name: &str) -> &'static str {
     }
 }
 
+/// A Chromium process's role from its command line (`--type=`): a page's,
+/// an extension's (its renderer), the graphics', the network service's or
+/// another service's.
+fn kind_from_command_line(line: &str) -> &'static str {
+    let value = |name: &str| {
+        line.split_whitespace()
+            .find_map(|token| token.trim_matches('"').strip_prefix(name))
+            .map(|value| value.trim_matches('"').to_string())
+    };
+    match value("--type=").as_deref() {
+        None => "browser",
+        Some("renderer") if line.contains("--extension-process") => "extension",
+        Some("renderer") => "renderer",
+        Some("gpu-process") => "gpu",
+        Some("utility")
+            if value("--utility-sub-type=").is_some_and(|sub| sub.starts_with("network.")) =>
+        {
+            "network"
+        }
+        Some(_) => "utility",
+    }
+}
+
+/// The command line of process `pid`, if this process may read it.
+#[cfg(windows)]
+fn command_line_of(pid: u32) -> Option<String> {
+    use windows::{
+        Wdk::System::Threading::{NtQueryInformationProcess, PROCESSINFOCLASS},
+        Win32::{
+            Foundation::{CloseHandle, UNICODE_STRING},
+            System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+        },
+    };
+    // ProcessCommandLineInformation (Windows 8.1 and later).
+    const COMMAND_LINE: PROCESSINFOCLASS = PROCESSINFOCLASS(60);
+    // SAFETY: a handle opened here and closed below; the buffer is as large
+    // as Windows asked for, and the string it returns points into it.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut needed = 0u32;
+        let _ =
+            NtQueryInformationProcess(process, COMMAND_LINE, std::ptr::null_mut(), 0, &mut needed);
+        let mut line = None;
+        if needed as usize >= std::mem::size_of::<UNICODE_STRING>() && needed < 1 << 20 {
+            // u64s: aligned for the UNICODE_STRING at its start.
+            let mut buffer = vec![0u64; (needed as usize).div_ceil(8)];
+            let status = NtQueryInformationProcess(
+                process,
+                COMMAND_LINE,
+                buffer.as_mut_ptr().cast(),
+                needed,
+                &mut needed,
+            );
+            if status.is_ok() {
+                let text = &*(buffer.as_ptr() as *const UNICODE_STRING);
+                if !text.Buffer.is_null() {
+                    let chars =
+                        std::slice::from_raw_parts(text.Buffer.0, usize::from(text.Length) / 2);
+                    line = Some(String::from_utf16_lossy(chars));
+                }
+            }
+        }
+        let _ = CloseHandle(process);
+        line
+    }
+}
+
+#[cfg(not(windows))]
+fn command_line_of(_pid: u32) -> Option<String> {
+    None
+}
+
 /// All processes descended from the current process, with their usage.
 /// `kinds` supplies roles reported by the engine, by process id.
 pub fn engine_processes_with(kinds: &[(u32, String)]) -> Vec<EngineProcess> {
@@ -182,6 +254,9 @@ pub fn engine_processes_with(kinds: &[(u32, String)]) -> Vec<EngineProcess> {
                 .iter()
                 .find(|(candidate, _)| *candidate == pid)
                 .map(|(_, kind)| kind.clone())
+                .or_else(|| {
+                    command_line_of(pid).map(|line| kind_from_command_line(&line).to_string())
+                })
                 .unwrap_or_else(|| kind_from_name(&name).to_string());
             process_usage(pid).map(|usage| EngineProcess {
                 pid,
@@ -250,6 +325,29 @@ mod tests {
         assert!(!is_descendant_of(u32::MAX - 7, me));
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    #[test]
+    fn chromium_processes_are_told_by_their_command_line() {
+        let kind = kind_from_command_line;
+        assert_eq!(
+            kind(r#""C:\\v\\velocity.exe" --type=renderer --lang=ru"#),
+            "renderer"
+        );
+        assert_eq!(
+            kind("velocity.exe --type=renderer --extension-process --lang=ru"),
+            "extension"
+        );
+        assert_eq!(kind("velocity.exe --type=gpu-process"), "gpu");
+        assert_eq!(
+            kind("velocity.exe --type=utility --utility-sub-type=network.mojom.NetworkService"),
+            "network"
+        );
+        assert_eq!(
+            kind("velocity.exe --type=utility --utility-sub-type=storage.mojom.StorageService"),
+            "utility"
+        );
+        assert_eq!(kind("velocity.exe --type=crashpad-handler"), "utility");
     }
 
     #[test]
